@@ -2180,6 +2180,11 @@ function xanReservedOpP(sym_2) {
                     case sym("strbuf-push-u32!"):
                     case sym("strbuf-push-u56!"):
                     case sym("strbuf-push-u64!"):
+                    case sym("bytes-f64-at"):
+                    case sym("bytes-f32-at"):
+                    case sym("bytes-f64be-at"):
+                    case sym("bytes-ascii-upcase"):
+                    case sym("bytes-ascii-downcase"):
                     {
                       return true;
                     }

@@ -52,7 +52,11 @@ fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
                         if (callee == "rt_b_at") {
                             true
                         } else {
-                            (if (callee == "rt_b_f32_vec_ref") { true } else { string_eq_at(callee, 0, "rt_b_f64") })
+                            if (callee == "rt_b_f32_vec_ref") {
+                                true
+                            } else {
+                                al_or(string_eq_at(callee, 0, "rt_b_f64"), || xa_word_rt_f64_p(callee))
+                            }
                         }
                     }
                 } else {
@@ -567,6 +571,8 @@ pub fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Va
                 (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
                 true
             } else if al_truthy(&(xa_air_h2l_tvec_float_p(xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl)))) {
+                true
+            } else if al_truthy(&(xa_air_h2l_word_f64_p(cname, args, valtbl))) {
                 true
             } else {
                 None

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -43,6 +43,18 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [2n, "rt_b_strbuf_push_u56", "rt_clo_strbuf_push_u56"];
   } else if (al_equal(name, "strbuf-push-u64!")) {
     return [2n, "rt_b_strbuf_push_u64", "rt_clo_strbuf_push_u64"];
+  } else if (al_equal(name, "bytes-f64-at")) {
+    return [2n, "rt_b_bytes_f64_at", "rt_clo_bytes_f64_at"];
+  } else if (al_equal(name, "bytes-f32-at")) {
+    return [2n, "rt_b_bytes_f32_at", "rt_clo_bytes_f32_at"];
+  } else if (al_equal(name, "bytes-f64be-at")) {
+    return [2n, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"];
+  } else if (al_equal(name, "f64-vec-make")) {
+    return [2n, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"];
+  } else if (al_equal(name, "bytes-ascii-upcase")) {
+    return [1n, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
+  } else if (al_equal(name, "bytes-ascii-downcase")) {
+    return [1n, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase"];
   } else {
     return null;
   }
@@ -69,6 +81,74 @@ export function xaWordPure2P(hn: unknown): unknown {
   );
 }
 
+/** The float string loads: little-endian f64, little-endian f32 widened to f64 and big-endian f64. */
+export function xaWordF64loadP(hn: unknown): unknown {
+  return xaStrIn(hn, "bytes-f64-at", "bytes-f32-at", "bytes-f64be-at");
+}
+
+/** The ASCII case maps, each returning its argument itself when no byte changes. */
+export function xaWordCaseP(hn: unknown): unknown {
+  return xaStrIn(hn, "bytes-ascii-upcase", "bytes-ascii-downcase");
+}
+
+/**
+ * Static return type of a wave-2 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
+ * f64-vec-make and a string for the ASCII case maps.
+ */
+export function xaWordRetType(hn: unknown, argc: unknown): unknown {
+  if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
+    return "f64";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "f64-vec-make"))) {
+    return "f64-vec";
+  } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
+    return "str";
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Static argument type of a wave-2 builtin call (0 = any): the loads take a string and an integer offset,
+ * f64-vec-make an integer count and any number, the ASCII case maps a string.
+ */
+export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown {
+  if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
+    if (al_equal(idx, 0n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "f64-vec-make"))) {
+    if (al_equal(idx, 0n)) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
+    return "str";
+  } else {
+    return 0n;
+  }
+}
+
+/** Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed. */
+export function xaWordRtF64P(rtn: unknown): unknown {
+  return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at");
+}
+
+/** Proven result kind of a wave-2 runtime label for the AIR-H facts and the H-to-L kind map, or nil. */
+export function xaWordRtKind(rtn: unknown): unknown {
+  if (al_truthy(xaWordRtF64P(rtn))) {
+    return "f64";
+  } else if (al_equal(rtn, "rt_b_f64_vec_make")) {
+    return "f64-vec";
+  } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
+    return "string";
+  } else {
+    return null;
+  }
+}
+
 /** Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint. */
 export function xaWordRtFixP(rtn: unknown): unknown {
   return xaStrIn(
@@ -90,9 +170,35 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
   return al_or(xaWordRtFixP(rtn), () => al_equal(rtn, "rt_w1d_strbuf_writable"));
 }
 
-/** Runtime labels of the word builtins and their affine appends, all of fixed arity two (AArch64 ABI descriptor). */
+/**
+ * Runtime labels of the word builtins, their affine appends, the float loads and f64-vec-make, all of fixed
+ * arity two (backend ABI descriptors).
+ */
 export function xaWordRtArity2P(rtn: unknown): unknown {
-  return al_or(xaWordRtFixP(rtn), () => al_bool((xaWordPushRtWidth(rtn) > 0n)));
+  return al_or(
+    xaWordRtFixP(rtn),
+    () => (
+      (xaWordPushRtWidth(rtn) > 0n)
+        ? true
+        : al_or(xaWordRtF64P(rtn), () => al_equal(rtn, "rt_b_f64_vec_make"))
+    )
+  );
+}
+
+/**
+ * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
+ * FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
+ * x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+ */
+export function xaWordRtArity1P(rtn: unknown): unknown {
+  return xaStrIn(
+    rtn,
+    "rt_b_bytes_ascii_upcase",
+    "rt_b_bytes_ascii_downcase",
+    "rt_w1d_strbuf_writable",
+    "rt_w1d_vec_writable",
+    "rt_w1d_in_nursery"
+  );
 }
 
 /** Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label. */
@@ -196,6 +302,26 @@ export function xaAirH2lWordGuard(cmp: unknown, args: unknown, fail: unknown, sr
 }
 
 /**
+ * In-place ownership guard of the inline FBIP fast paths for a tagged heap object `v-op` (a string builder; the
+ * packed-vector setters emit the same probe): `rt_w1d_vec_writable` on its base address, the nursery or current
+ * arena, or old space outside arenas and the sandbox, exactly the test the runtime FBIP routines and
+ * `rt_w1d_strbuf_writable` apply, so large builders stay inline (x86-64 expands the probe without a call). Returns
+ * the state in the block where `v-op` may be updated in place; a frozen, arena-foreign or sandboxed object
+ * branches to `fail`.
+ */
+export function xaAirH2lWordOwnerGuard(vOp: unknown, fail: unknown, src: unknown, st: unknown): unknown {
+  const vw = xaAirH2lEmitFresh("i64", "l.val.bits", [vOp], st);
+  const obj = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(vw)], [sym("imm-i"), 5n]], tail(vw));
+  const own = xaAirH2lEmitFresh(
+    "i64",
+    "call.rt",
+    [[sym("imm-sym"), "rt_w1d_vec_writable"], [sym("var"), head(obj)]],
+    tail(obj)
+  );
+  return xaAirH2lWordGuard("l.ne", [[sym("var"), head(own)], [sym("imm-i"), 0n]], fail, src, tail(own));
+}
+
+/**
  * Store the low `k` bytes of raw word `raw` at the builder's length `n`: one exact-width store for 2, 4 or 8 bytes,
  * one 8-byte store for 7 (the guard reserved 8 bytes; the extra byte lies past the new length and is never read).
  */
@@ -220,7 +346,7 @@ export function xaAirH2lWordPushStore(sbOp: unknown, nOp: unknown, rawOp: unknow
 }
 
 /**
- * Inline an affine strbuf integer append into a writable builder with room for the store (rt_w1d_strbuf_writable:
+ * Inline an affine strbuf integer append into a writable builder with room for the store (xa-air-h2l-word-owner-guard:
  * the nursery or current arena, or old space outside arenas, so large builders stay inline): length and capacity
  * loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short builder and a non-fixnum
  * value (BigInts included) branch to the cold `rt_fbip_strbuf_push_uN` routine, which owns those cases.
@@ -241,8 +367,7 @@ export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, dst
   const s0 = xaAirH2lWordGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
   const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
   const s2 = (al_truthy(kf) ? s1 : xaAirH2lEmitFixGuard(xOp, fail, src, s1));
-  const owner = xaAirH2lEmitFresh("i64", "call.rt", [[sym("imm-sym"), "rt_w1d_strbuf_writable"], sbOp], s2);
-  const s3 = xaAirH2lWordGuard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0n]], fail, src, tail(owner));
+  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s2);
   const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
   const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
   const endr = xaAirH2lEmitFresh(
@@ -365,7 +490,6 @@ export function xaAirH2lWordStrGuards(sOp: unknown, idxOp: unknown, knownStr: un
 export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unknown, knownStr: unknown, knownFixIdx: unknown, constK: unknown, ty: unknown, rtn: unknown, dst: unknown, st: unknown): unknown {
   const src = xaAirH2lStSrc(st);
   const hasConstK = al_bool((!(constK === null)));
-  const span = xaAirH2lWordSpan(ty);
   const mem = xaAirH2lWordMem(ty);
   const brf = xaAirH2lFreshBlk(st);
   const fblk = head(brf);
@@ -374,33 +498,9 @@ export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unkn
   const brj = xaAirH2lFreshBlk(tail(brs));
   const jblk = head(brj);
   const st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, (al_truthy(isI64Idx) ? isI64Idx : (al_truthy(knownFixIdx) ? knownFixIdx : hasConstK)), sblk, src, tail(brj));
-  const uir = (al_truthy(hasConstK) ? cons([sym("imm-i"), constK], st4) : (al_truthy(isI64Idx) ? cons(idxOp, st4) : (() => {
-    const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [idxOp], st4);
-    const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
-    return cons([sym("var"), head(sr)], tail(sr));
-  })()));
+  const uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4);
   const uiOp = head(uir);
-  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], tail(uir));
-  const bndr = (
-    (span === 1n)
-      ? xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr))
-      : (() => {
-        const first = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
-        const more = xaAirH2lFreshBlk(tail(first));
-        const sb = (() => {
-          const __th_1 = tail(more);
-          const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(first), head(more), null, sblk, null, src), __th_1);
-          return xaAirH2lOpenBlk(head(more), null, null, __th_2);
-        })();
-        const last = xaAirH2lEmitFresh("i64", "l.add", [uiOp, [sym("imm-i"), al_wrap((span - 1n))]], sb);
-        return xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(last)], [sym("var"), head(lr)]], tail(last));
-      })()
-  );
-  const st6 = (() => {
-    const __th_1 = tail(bndr);
-    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(bndr), fblk, null, sblk, null, src), __th_1);
-    return xaAirH2lOpenBlk(fblk, null, null, __th_2);
-  })();
+  const st6 = xaAirH2lWordBounds(sOp, uiOp, xaAirH2lWordSpan(ty), fblk, sblk, src, tail(uir));
   const b8r = (
     al_truthy(hasConstK)
       ? xaAirH2lEmitFresh(
@@ -425,5 +525,135 @@ export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unkn
   const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtn], sOp, head(boxr)], tail(boxr));
   const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
   return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
+}
+
+/**
+ * Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
+ * index, as `(operand . state)`.
+ */
+export function xaAirH2lWordRawIdx(idxOp: unknown, isI64Idx: unknown, constK: unknown, st: unknown): unknown {
+  if ((!(constK === null))) {
+    return cons([sym("imm-i"), constK], st);
+  } else if (al_truthy(isI64Idx)) {
+    return cons(idxOp, st);
+  } else {
+    const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [idxOp], st);
+    const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+    return cons([sym("var"), head(sr)], tail(sr));
+  }
+}
+
+/**
+ * Unsigned bounds check of a span-byte string read at raw index ui-op against the length at +6: the first byte,
+ * then (span > 1) the last one, since adding span - 1 to an index below the length cannot wrap. Returns the state
+ * opened in `fblk`, where both held; a failure branches to `sblk`.
+ */
+export function xaAirH2lWordBounds(sOp: unknown, uiOp: unknown, span: unknown, fblk: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], st);
+  const bndr = (
+    (span === 1n)
+      ? xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr))
+      : (() => {
+        const first = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
+        const more = xaAirH2lFreshBlk(tail(first));
+        const sb = (() => {
+          const __th_1 = tail(more);
+          const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(first), head(more), null, sblk, null, src), __th_1);
+          return xaAirH2lOpenBlk(head(more), null, null, __th_2);
+        })();
+        const last = xaAirH2lEmitFresh("i64", "l.add", [uiOp, [sym("imm-i"), al_wrap((span - 1n))]], sb);
+        return xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(last)], [sym("var"), head(lr)]], tail(last));
+      })()
+  );
+  const __th_1 = tail(bndr);
+  const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(bndr), fblk, null, sblk, null, src), __th_1);
+  return xaAirH2lOpenBlk(fblk, null, null, __th_2);
+}
+
+/**
+ * Selects the float string load `call.rt` sites lowered inline by xa-air-h2l-word-emit-f64 (two tagged arguments);
+ * the H-to-L box-elision scan uses the same test, since every such site joins an unboxed f64.
+ */
+export function xaAirH2lWordF64P(cname: unknown, args: unknown, valtbl: unknown): unknown {
+  return (
+    al_truthy(xaWordRtF64P(cname))
+      ? (
+        al_bool((xaListLen(args) === 3n)) &&
+        (
+          al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+          al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * Load the float at raw index ui-op (constant offset ck when known) as `(f64-var . state)`: one unaligned f64 load,
+ * an f32 load widened by `l.cvt.f64.f32` (exact), or a byte-swapped i64 bitcast to f64 for the big-endian load.
+ */
+export function xaAirH2lWordF64Load(cname: unknown, sOp: unknown, uiOp: unknown, ck: unknown, st: unknown): unknown {
+  const mty = (al_equal(cname, "rt_b_bytes_f64_at") ? "f64" : (al_equal(cname, "rt_b_bytes_f32_at") ? "f32" : "i64"));
+  const lr = (
+    (ck === null)
+      ? xaAirH2lEmitFresh(
+        mty,
+        "l.loadx",
+        [[sym("imm-type"), mty], sOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), 14n]],
+        st
+      )
+      : xaAirH2lEmitFresh(mty, "l.load", [[sym("imm-type"), mty], sOp, [sym("imm-i"), (14n + ck)]], st)
+  );
+  if (al_equal(mty, "f64")) {
+    return lr;
+  } else if (al_equal(mty, "f32")) {
+    return xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(lr)]], tail(lr));
+  } else {
+    const sw = xaAirH2lEmitFresh("i64", "l.bswap", [[sym("var"), head(lr)]], tail(lr));
+    return xaAirH2lEmitFresh("f64", "l.bitcast", [[sym("imm-type"), "f64"], [sym("var"), head(sw)]], tail(sw));
+  }
+}
+
+/**
+ * Lowers a float string load inline: string tag and fixnum index guards (each skipped when proven), the unsigned
+ * bounds check, one load converted to an unboxed f64 and its box, which an f64 consumer elides. A failed check
+ * calls the runtime routine (cold) for the error, whose boxed result the join unboxes.
+ */
+export function xaAirH2lWordEmitF64(cname: unknown, args: unknown, origArgs: unknown, ak1: unknown, ak2: unknown, kmap: unknown, valtbl: unknown, blocks: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+  const sOp = nth(1n, args);
+  const idxOp = nth(2n, args);
+  const ck = xaAirH2lConstNonnegIdx(idxOp, null, xaAirH2lConstFixnum(idxOp, valtbl, blocks), 268435450n);
+  const kf = (
+    (!(ck === null))
+      ? true
+      : (
+        al_equal(ak2, "fix")
+          ? true
+          : al_or(xaAirH2lOpIsKindP(idxOp, kmap, "fix"), () => xaAirH2lOpKnownFixP(idxOp, valtbl, blocks))
+      )
+  );
+  const src = xaAirH2lStSrc(st);
+  const brf = xaAirH2lFreshBlk(st);
+  const brs = xaAirH2lFreshBlk(tail(brf));
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const st4 = xaAirH2lWordStrGuards(sOp, idxOp, xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "string"), kf, sblk, src, tail(brj));
+  const uir = xaAirH2lWordRawIdx(idxOp, null, ck, st4);
+  const st6 = xaAirH2lWordBounds(sOp, head(uir), (al_equal(cname, "rt_b_bytes_f32_at") ? 4n : 8n), head(brf), sblk, src, tail(uir));
+  const fr = xaAirH2lWordF64Load(cname, sOp, head(uir), ck, st6);
+  const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fr)], src), tail(fr));
+  const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], st7);
+  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), cname], sOp, idxOp], st8);
+  const uvr = xaAirH2lEmitFresh(
+    "f64",
+    "call.rt",
+    [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(svr)]],
+    tail(svr)
+  );
+  const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(uvr)], src), tail(uvr));
+  const fvr = xaAirH2lFreshVal(st9);
+  const st10 = xaAirH2lOpenBlk(jblk, [[head(fvr), "f64", null]], null, tail(fvr));
+  return tail(xaAirH2lBoxF64To(head(fvr), dst, facts, attrs, st10));
 }
 

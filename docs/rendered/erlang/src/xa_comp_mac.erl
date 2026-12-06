@@ -1041,7 +1041,7 @@ xa_builtin_info_f64(Name) ->
                                                                                                                         true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
                                                                                                                         false -> case (Name =:= "f64-vec-mask-dot") of
                                                                                                                             true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
-                                                                                                                            false -> nil
+                                                                                                                            false -> xa_word_builtin_info(Name)
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end
@@ -4048,7 +4048,7 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                                             false -> case (((Argc =:= 0) andalso (Hname =:= "self")) orelse
                                                                                 ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["spawn", "make-pid"])))) of
                                                                                 true -> "pid";
-                                                                                false -> 0
+                                                                                false -> xa_word_ret_type(Hname, Argc)
                                                                             end
                                                                         end
                                                                     end

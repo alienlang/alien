@@ -747,7 +747,7 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_strbuf_len"))) {
       return "fix";
     } else {
-      return null;
+      return xaWordRtKind(rtn);
     }
   } else {
     return null;

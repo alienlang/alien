@@ -409,6 +409,9 @@ xaire_builtin_rt_alias(Bname) ->
         "strbuf-push-u32!" -> "rt_b_strbuf_push_u32";
         "strbuf-push-u56!" -> "rt_b_strbuf_push_u56";
         "strbuf-push-u64!" -> "rt_b_strbuf_push_u64";
+        "f64-vec-make" -> "rt_b_f64_vec_make";
+        "bytes-ascii-upcase" -> "rt_b_bytes_ascii_upcase";
+        "bytes-ascii-downcase" -> "rt_b_bytes_ascii_downcase";
         "strbuf-clear!" -> "rt_b_strbuf_clear";
         "vec-len" -> "rt_b_vec_len";
         "length" -> "rt_b_length";

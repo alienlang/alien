@@ -129,7 +129,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                     else xaire_trap("type", "rt_i64_to_val expects i64")
                 )
         )(xaire_unwrap_int(nth(0, vals)))
-    ) if al_equal(__xar_k, "rt_i64_to_val") else (xaire_req_arity(1, rname, vals, (True, [xaire_mk_i64(0)])) if al_equal(__xar_k, "rt_w1d_in_nursery") or al_equal(__xar_k, "rt_w1d_strbuf_writable") else (xaire_req_arity(
+    ) if al_equal(__xar_k, "rt_i64_to_val") else (xaire_req_arity(1, rname, vals, (True, [xaire_mk_i64(0)])) if al_equal(__xar_k, "rt_w1d_in_nursery") or al_equal(__xar_k, "rt_w1d_strbuf_writable") or al_equal(__xar_k, "rt_w1d_vec_writable") else (xaire_req_arity(
         2,
         rname,
         vals,
@@ -324,6 +324,14 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
         )
     ) if al_equal(__xar_k, "rt_b_string_downcase") else (xaire_req_arity(
         1,
+        rname,
+        vals,
+        xaire_ok_star_(
+            (dv(xaire_deref_mem(nth(0, vals), dgen, mem)))(),
+            (xaire_trap("type", "Expected string") if (not stringp(dv)) else ((True, [xaire_wrap_arena(bytes_ascii_upcase(dv), astk)]) if al_equal(rname, "rt_b_bytes_ascii_upcase") else (True, [xaire_wrap_arena(bytes_ascii_downcase(dv), astk)])))
+        )
+    ) if al_equal(__xar_k, "rt_b_bytes_ascii_upcase") or al_equal(__xar_k, "rt_b_bytes_ascii_downcase") else (xaire_req_arity(
+        1,
         "rt_b_string_to_number",
         vals,
         xaire_ok_star_(
@@ -349,7 +357,7 @@ def xaire_call_rt_num_str(rname: str, vals: XaaeAnyList, st: XaaeState):
                 else xaire_trap("type", "rt_b_string_to_symbol expects string")
             )
         )
-    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st))))))))))))))))))))))(rname))
+    ) if al_equal(__xar_k, "rt_b_string_to_symbol") else xaire_call_rt_conv(rname, vals, st)))))))))))))))))))))))(rname))
 
 # Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
 # construction/length, falling through to `xaire-call-rt-map`.
@@ -874,6 +882,11 @@ def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeG
                 return (None, None)
             else:
                 return (True, xaire_mk_int_typed(word, mty))
+        elif (stringp(dv) and
+            (al_equal(mty, "f64") or al_equal(mty, "f32")) and
+            (off >= 14) and
+            (((off - 14) + (8 if al_equal(mty, "f64") else 4)) <= al_len(dv))):
+            return (True, xaire_mk_f64((bytes_f64_at(dv, (off - 14)) if al_equal(mty, "f64") else bytes_f32_at(dv, (off - 14)))))
         elif (mapp(dv) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(xaire_map_count(dv)))
         elif (mapp(dv) and al_num_eq(off, 11)):
@@ -933,7 +946,7 @@ def xaire_host_str_load(s: str, o: int, w: int, k: int, acc: Any):
             return xaire_host_str_load(s, o, w, (k + 1), (acc + (b * xaire_pow2((8 * k)))))
 
 # Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-# words anywhere in the string object).
+# words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: Any, dgen: XaaeGenSet):
     okd, dv = xaire_deref(base, dgen)
     if (okd is None):
@@ -972,6 +985,12 @@ def xaire_host_loadx_shortcut(base: Any, idx: Any, scale: Any, disp: Any, mty: A
             return (sym("err"), [sym("trap"), "bounds", ("l.loadx " + str(mty) + " outside the string object")])
         else:
             return (True, xaire_mk_int_typed(word, mty))
+    elif (stringp(dv) and (al_equal(mty, "f64") or al_equal(mty, "f32"))):
+        p = (((idx * scale) + disp) - 14)
+        if ((p < 0) or ((p + (8 if al_equal(mty, "f64") else 4)) > al_len(dv))):
+            return (sym("err"), [sym("trap"), "bounds", ("l.loadx " + str(mty) + " outside the string payload")])
+        else:
+            return (True, xaire_mk_f64((bytes_f64_at(dv, p) if al_equal(mty, "f64") else bytes_f32_at(dv, p))))
     else:
         return (None, None)
 

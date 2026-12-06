@@ -773,6 +773,7 @@ function xaO2FreshVecP(expr, shad, mod) {
         return xaStrIn(
           hn,
           "i64-vec-make",
+          "f64-vec-make",
           "f64-vec-add",
           "f64-vec-mul",
           "f64-vec-scale",

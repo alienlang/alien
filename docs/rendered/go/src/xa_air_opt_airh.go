@@ -457,6 +457,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_sqrt") ||
 		alEqual(rtn, "rt_f64_box") ||
 		alEqual(rtn, "rt_b_f64_vec_ref") ||
+		alTruthy(xaWordRtF64P(rtn)) ||
 		alEqual(rtn, "rt_b_f32_vec_ref") ||
 		alEqual(rtn, "rt_b_f32_vec_sum") ||
 		alEqual(rtn, "rt_b_f32_vec_dot") ||
@@ -470,6 +471,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_str") ||
 		alEqual(rtn, "rt_b_string_downcase") ||
 		alEqual(rtn, "rt_b_string_append") ||
+		alEqual(xaWordRtKind(rtn), "string") ||
 		alEqual(rtn, "rt_str_append2") ||
 		alEqual(rtn, "rt_b_symbol_to_string") ||
 		alEqual(rtn, "rt_b_string_ref") ||
@@ -588,7 +590,8 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_to_f64_vec") ||
 		alEqual(rtn, "rt_ffi_read_f64_vec") ||
 		alEqual(rtn, "rt_b_f64_vec_scatter_add") ||
-		alEqual(rtn, "rt_b_f64_vec_mul_add1")) {
+		alEqual(rtn, "rt_b_f64_vec_mul_add1") ||
+		alEqual(rtn, "rt_b_f64_vec_make")) {
 		return []any{"kind", "f64-vec"}
 	} else {
 		return nil

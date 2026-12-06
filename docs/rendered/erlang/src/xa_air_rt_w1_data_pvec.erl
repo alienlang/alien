@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_find_byte_raw_routine/0, xa_air_rt_w1d_pvec_routines/0]).
 
@@ -5945,6 +5945,119 @@ xa_air_rt_w1d_pvec_hash_sum() ->
         ]
     ].
 
+%% f64-vec-make, the f64 twin of f32-vec-make: a fast bump-allocated fill and an exact slow path.
+% local
+xa_air_rt_w1d_pvec_f64_make() ->
+    [
+        [
+            routine,
+            "rt_w1d_f64_vec_make_slow",
+            [[n, i64], [init, val]],
+            '->',
+            [val],
+            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+            [
+                'let*',
+                [
+                    [bits, i64, ['f64->bits', [call, "rt_w1d_val_to_f64", init]]],
+                    [totb, i64, ['+', 16, [shl, n, 3]]],
+                    [p, i64, [call, "rt_alloc", totb]],
+                    [pp, ptr, ['i64->ptr', p]],
+                    [dp, ptr, ['i64->ptr', ['+', p, 16]]],
+                    [k, i64, n]
+                ],
+                [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
+                [store, i64, pp, 8, n],
+                [
+                    'if',
+                    ['==', bits, 0],
+                    [memset, dp, [trunc, i8, 0], [shl, n, 3]],
+                    [
+                        while,
+                        ['>', k, 0],
+                        [store, i64, dp, 0, bits],
+                        ['set!', dp, ['ptr+', dp, 8]],
+                        ['set!', k, ['-', k, 1]]
+                    ]
+                ],
+                [ret, ['i64->val', ['or', p, 5]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_f64_vec_make",
+            [[n_v, val], [init, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wn, i64, ['val->i64', n_v]]],
+                ['if', ['!=', ['and', wn, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
+                [
+                    'let',
+                    [[n, i64, [sar, wn, 3]]],
+                    ['if', ['u>', n, 33554432], [tailcall, "rt_w1d_err_vsz_val", 33554432]],
+                    ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_f64_vec_make_slow", n, init]],
+                    [
+                        'let*',
+                        [[wi, i64, ['val->i64', init]], [tg, i64, ['and', wi, 7]], [bits, i64, 0]],
+                        [
+                            'if',
+                            ['and', ['==', tg, 5], ['==', ['and', [load, i64, ['i64->ptr', wi], -5], 248], 216]],
+                            ['set!', bits, [load, i64, ['i64->ptr', wi], 3]],
+                            [
+                                'if',
+                                ['==', tg, 0],
+                                ['set!', bits, ['f64->bits', ['i64->f64', [sar, wi, 3]]]],
+                                [tailcall, "rt_w1d_f64_vec_make_slow", n, ['i64->val', wi]]
+                            ]
+                        ],
+                        [
+                            'let*',
+                            [[totb, i64, ['+', 16, [shl, n, 3]]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
+                            [
+                                'if',
+                                ['or', ['u<', nxt, cur], ['u>', nxt, ['hl-get']]],
+                                [tailcall, "rt_w1d_f64_vec_make_slow", n, ['i64->val', wi]]
+                            ],
+                            ['hp-set', nxt],
+                            [
+                                'let',
+                                [[pp, ptr, ['i64->ptr', cur]], [dp, ptr, ['i64->ptr', ['+', cur, 16]]], [k, i64, [shr, n, 3]]],
+                                [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
+                                [store, i64, pp, 8, n],
+                                [
+                                    while,
+                                    ['>', k, 0],
+                                    [store, i64, dp, 0, bits],
+                                    [store, i64, dp, 8, bits],
+                                    [store, i64, dp, 16, bits],
+                                    [store, i64, dp, 24, bits],
+                                    [store, i64, dp, 32, bits],
+                                    [store, i64, dp, 40, bits],
+                                    [store, i64, dp, 48, bits],
+                                    [store, i64, dp, 56, bits],
+                                    ['set!', dp, ['ptr+', dp, 64]],
+                                    ['set!', k, ['-', k, 1]]
+                                ],
+                                ['set!', k, ['and', n, 7]],
+                                [
+                                    while,
+                                    ['>', k, 0],
+                                    [store, i64, dp, 0, bits],
+                                    ['set!', dp, ['ptr+', dp, 8]],
+                                    ['set!', k, ['-', k, 1]]
+                                ],
+                                [ret, ['i64->val', ['or', cur, 5]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
 %% FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
 xa_air_rt_w1d_pvec_routines() ->
@@ -5959,6 +6072,7 @@ xa_air_rt_w1d_pvec_routines() ->
         xa_air_rt_w1d_pvec_part_07(),
         xa_air_rt_w1d_pvec_part_08(),
         xa_air_rt_w1d_pvec_part_09(),
+        xa_air_rt_w1d_pvec_f64_make(),
         xa_air_rt_w1d_pvec_part_10(),
         xa_air_rt_w1d_pvec_part_11(),
         xa_air_rt_w1d_pvec_part_12(),

@@ -951,14 +951,18 @@ export function xavBuildMaskMapLoop<K, V>(xs: readonly K[], mask: V, m: Readonly
 
 /**
  * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
- * in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`).
+ * in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
+ * `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
  */
 export function xavRtI64UnboxP(tgt: unknown): unknown {
   return (
     al_equal(tgt, "rt_val_to_i64") ||
     (
       al_equal(tgt, "rt_val_to_raw_i64") ||
-      (al_equal(tgt, "rt_w1d_in_nursery") || al_equal(tgt, "rt_w1d_strbuf_writable"))
+      (
+        al_equal(tgt, "rt_w1d_in_nursery") ||
+        (al_equal(tgt, "rt_w1d_strbuf_writable") || al_equal(tgt, "rt_w1d_vec_writable"))
+      )
     )
   );
 }

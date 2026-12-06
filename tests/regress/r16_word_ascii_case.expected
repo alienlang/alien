@@ -1,0 +1,1 @@
+(t t t t t "HELLO, WORLD! ZZ" "hello, world! zz" "ABCDEFGHZ" "abcdefghz" t t "" "" "FIRST-CLASS" "first-class" "UNTYPED X" "untyped x" #(err "Expected string\n") #(err "Expected string\n"))

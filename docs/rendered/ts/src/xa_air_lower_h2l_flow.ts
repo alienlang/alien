@@ -82,7 +82,11 @@ function xaAirH2lF64SiteP(op: unknown, args: unknown): unknown {
                     return (
                       al_equal(callee, "rt_b_at")
                         ? true
-                        : (al_equal(callee, "rt_b_f32_vec_ref") ? true : stringEqAt(callee, 0n, "rt_b_f64"))
+                        : (
+                          al_equal(callee, "rt_b_f32_vec_ref")
+                            ? true
+                            : al_or(stringEqAt(callee, 0n, "rt_b_f64"), () => xaWordRtF64P(callee))
+                        )
                     );
                   })()
                   : null
@@ -612,6 +616,8 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
         return true;
       } else if (al_truthy(xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)))) {
+        return true;
+      } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
         return true;
       } else {
         return null;

@@ -3056,6 +3056,8 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(1, f32VecFromList)
 	case "rt_b_f32_vec_make":
 		return alCons(2, f32VecMake)
+	case "rt_b_f64_vec_make":
+		return alCons(2, f64VecMake)
 	case "rt_b_f32_vecp":
 		return alCons(1, f32Vecp)
 	case "rt_b_f32_vec_len":
@@ -3361,6 +3363,12 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_u16be_at", 2, alSym("u16be-at"), 2}
 	case "bytes-u32be-at", "rt_b_bytes_u32be_at":
 		return []any{"rt_b_bytes_u32be_at", 2, alSym("u32be-at"), 4}
+	case "bytes-f64-at", "rt_b_bytes_f64_at":
+		return []any{"rt_b_bytes_f64_at", 2, alSym("f64-at"), 8}
+	case "bytes-f32-at", "rt_b_bytes_f32_at":
+		return []any{"rt_b_bytes_f32_at", 2, alSym("f32-at"), 4}
+	case "bytes-f64be-at", "rt_b_bytes_f64be_at":
+		return []any{"rt_b_bytes_f64be_at", 2, alSym("f64be-at"), 8}
 	case "bytes-u64-at", "rt_b_bytes_u64_at":
 		return []any{"rt_b_bytes_u64_at", 2, alSym("u64-at"), 8}
 	case "bytes-i64-at", "rt_b_bytes_i64_at":
@@ -3480,6 +3488,12 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 				return bytesU16beAt(text, i)
 			case alSym("u32be-at"):
 				return bytesU32beAt(text, i)
+			case alSym("f64-at"):
+				return bytesF64At(text, i)
+			case alSym("f32-at"):
+				return bytesF32At(text, i)
+			case alSym("f64be-at"):
+				return bytesF64beAt(text, i)
 			default:
 				return bytesI64At(text, i)
 			}

@@ -2638,6 +2638,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		)
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), nil, usePre)
 		k27 := xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), nil, usePre)
+		k28 := xalStNativePrimReject()
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2713,7 +2714,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																		return alAnd(
 																																																			k24,
 																																																			func() any {
-																																																				return alAnd(k25, func() any { return alAnd(k26, func() any { return k27 }) })
+																																																				return alAnd(
+																																																					k25,
+																																																					func() any {
+																																																						return alAnd(k26, func() any { return alAnd(k27, func() any { return k28 }) })
+																																																					},
+																																																				)
 																																																			},
 																																																		)
 																																																	},
@@ -2871,6 +2877,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k25 := xalStFinishScannerLiveBypasses(leanBin, tmpDir, p25, resMap, true)
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, p26, resMap, true)
 		k27 := xalStFinishT12(leanBin, tmpDir, p27, resMap, true)
+		k28 := xalStNativePrimReject()
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2946,7 +2953,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																		return alAnd(
 																																																			k24,
 																																																			func() any {
-																																																				return alAnd(k25, func() any { return alAnd(k26, func() any { return k27 }) })
+																																																				return alAnd(
+																																																					k25,
+																																																					func() any {
+																																																						return alAnd(k26, func() any { return alAnd(k27, func() any { return k28 }) })
+																																																					},
+																																																				)
 																																																			},
 																																																		)
 																																																	},

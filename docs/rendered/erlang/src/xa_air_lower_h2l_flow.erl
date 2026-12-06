@@ -55,7 +55,11 @@ xa_air_h2l_f64_site_p(Op, Args) ->
                                                 case (Callee =:= "rt_b_f32_vec_ref") of
                                                     AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                                     _ ->
-                                                        string_eq_at(Callee, 0, "rt_b_f64")
+                                                        case string_eq_at(Callee, 0, "rt_b_f64") of
+                                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                            _ ->
+                                                                xa_word_rt_f64_p(Callee)
+                                                        end
                                                 end
                                         end
                                     end;
@@ -700,7 +704,10 @@ xa_air_h2l_is_f64_box_cand_p(Op, Args, OrigArgs, Dsts, Attrs, Valtbl, Blocks, Km
                                 true -> true;
                                 false -> case al_truthy(xa_air_h2l_tvec_float_p(xa_air_h2l_tvec_ref_kind(Cname, Args, OrigArgs, Dsts, Attrs, Kmap, Valtbl))) of
                                     true -> true;
-                                    false -> nil
+                                    false -> case al_truthy(xa_air_h2l_word_f64_p(Cname, Args, Valtbl)) of
+                                        true -> true;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end

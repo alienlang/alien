@@ -3133,6 +3133,10 @@ function xairePackedRtSpec(rname) {
     {
       return cons(2n, f32VecMake);
     }
+    case "rt_b_f64_vec_make":
+    {
+      return cons(2n, f64VecMake);
+    }
     case "rt_b_f32_vecp":
     {
       return cons(1n, f32Vecp);
@@ -3598,6 +3602,21 @@ function xaireByteOp(key) {
     {
       return ["rt_b_bytes_u32be_at", 2n, sym("u32be-at"), 4n];
     }
+    case "bytes-f64-at":
+    case "rt_b_bytes_f64_at":
+    {
+      return ["rt_b_bytes_f64_at", 2n, sym("f64-at"), 8n];
+    }
+    case "bytes-f32-at":
+    case "rt_b_bytes_f32_at":
+    {
+      return ["rt_b_bytes_f32_at", 2n, sym("f32-at"), 4n];
+    }
+    case "bytes-f64be-at":
+    case "rt_b_bytes_f64be_at":
+    {
+      return ["rt_b_bytes_f64be_at", 2n, sym("f64be-at"), 8n];
+    }
     case "bytes-u64-at":
     case "rt_b_bytes_u64_at":
     {
@@ -3765,6 +3784,18 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
         case sym("u32be-at"):
         {
           return bytesU32beAt(text, i);
+        }
+        case sym("f64-at"):
+        {
+          return bytesF64At(text, i);
+        }
+        case sym("f32-at"):
+        {
+          return bytesF32At(text, i);
+        }
+        case sym("f64be-at"):
+        {
+          return bytesF64beAt(text, i);
         }
         default:
         {

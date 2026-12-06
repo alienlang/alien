@@ -2395,6 +2395,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre)
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre)
         k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k28 = xal_st_native_prim_reject()
         return (
             (
                 (
@@ -2419,7 +2420,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                                             (
                                                                                                 (
                                                                                                     (
-                                                                                                        (((k27 if al_truthy(k26) else None) if al_truthy(k25) else None) if al_truthy(k24) else None)
+                                                                                                        (
+                                                                                                            (((k28 if al_truthy(k27) else None) if al_truthy(k26) else None) if al_truthy(k25) else None)
+                                                                                                            if al_truthy(k24)
+                                                                                                            else None
+                                                                                                        )
                                                                                                         if al_truthy(k23)
                                                                                                         else None
                                                                                                     )
@@ -2594,6 +2599,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, p25, res_map, True)
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, True)
         k27 = xal_st_finish_t12(lean_bin, tmp_dir, p27, res_map, True)
+        k28 = xal_st_native_prim_reject()
         return (
             (
                 (
@@ -2618,7 +2624,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                             (
                                                                                                 (
                                                                                                     (
-                                                                                                        (((k27 if al_truthy(k26) else None) if al_truthy(k25) else None) if al_truthy(k24) else None)
+                                                                                                        (
+                                                                                                            (((k28 if al_truthy(k27) else None) if al_truthy(k26) else None) if al_truthy(k25) else None)
+                                                                                                            if al_truthy(k24)
+                                                                                                            else None
+                                                                                                        )
                                                                                                         if al_truthy(k23)
                                                                                                         else None
                                                                                                     )

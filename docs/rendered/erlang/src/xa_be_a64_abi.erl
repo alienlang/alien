@@ -188,8 +188,9 @@ xa_be_a64_rt_nogc_p(RtName) ->
 xa_be_a64_rt_fixed_arity_1(RtName) ->
     case al_truthy(xa_word_rt_arity2_p(RtName)) of
         true -> 2;
-        false ->
-            case al_len(RtName) of
+        false -> case al_truthy(xa_word_rt_arity1_p(RtName)) of
+            true -> 1;
+            false -> case al_len(RtName) of
                 6 -> case (RtName =:= "rt_neg") of
                     true -> 1;
                     false -> case (RtName =:= "rt_cmp") of
@@ -475,6 +476,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                 end;
                 _ -> xa_be_a64_rt_fixed_arity_1_g2(RtName)
             end
+        end
     end.
 
 %% Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
