@@ -84,32 +84,25 @@
   (struct MdOpts (max-bytes i64) (max-depth i64) (max-output-bytes i64) (heading-ids bool) (hard-breaks bool))
 
   ;; Default maximum accepted input document size (16 MiB).
-  (def md-default-max-bytes () -> i64
-    16777216)
+  (def md-default-max-bytes () -> i64 16777216)
 
   ;; Default maximum nesting depth for blockquotes, lists, links, and emphasis (64 levels).
-  (def md-default-max-depth () -> i64
-    64)
+  (def md-default-max-depth () -> i64 64)
 
   ;; Default maximum rendered HTML output size (64 MiB, matching the runtime string ceiling).
-  (def md-default-max-output-bytes () -> i64
-    67108864)
+  (def md-default-max-output-bytes () -> i64 67108864)
 
   ;; Hard upper bound on configurable nesting depth to protect the native call stack.
-  (def- hard-max-depth () -> i64
-    512)
+  (def- hard-max-depth () -> i64 512)
 
   ;; Global cap on total GFM table cells per document to prevent wide-header padding OOM bombs.
-  (def- max-table-cells () -> i64
-    100000)
+  (def- max-table-cells () -> i64 100000)
 
   ;; Cap on inline emphasis delimiters per inline span so the packed i64-vec arena stays well below runtime limits.
-  (def- max-inline-delims () -> i64
-    500000)
+  (def- max-inline-delims () -> i64 500000)
 
   ;; Default options: 16 MiB input cap, depth 64, 64 MiB output cap, no heading ids, standard soft breaks.
-  (def md-default-opts () -> MdOpts
-    (make-mdopts (md-default-max-bytes) (md-default-max-depth) (md-default-max-output-bytes) nil nil))
+  (def md-default-opts () -> MdOpts (make-mdopts (md-default-max-bytes) (md-default-max-depth) (md-default-max-output-bytes) nil nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Options, error signaling, and the bounded rendering macro
@@ -666,29 +659,29 @@
               (bq-line-open-para-p lv)))))))
 
   ;; Collects body lines of one list item starting after its opening line, collapsing lazy runs into O(1) chunks.
-  ;; Returns (next-line, item-lines, trailing-blank-before-next).
+  ;; Returns (next-line, item-lines, trailing-blank-before-next, number of blank lines that ended the item).
   (def- collect-list-item ((lines (pvec LineView)) (i i64) (end i64) (content-col i64) (acc (pvec LineView))
-                           (empty-first bool) (can-lazy bool) (in-fch i64) (in-flen i64)) -> (tuple i64 (pvec LineView) bool)
+                           (empty-first bool) (can-lazy bool) (in-fch i64) (in-flen i64)) -> (tuple i64 (pvec LineView) bool i64)
     (if (fx>= i end)
-      (vec i acc nil)
+      (vec i acc nil 0)
       (let ((lv (pvec-ref lines i)))
         (cond
           ((lv-lazy-chunk-p lv)
            (if (and can-lazy (fx= in-fch 0))
              (collect-list-item lines (fx+ i 1) end content-col (pvec-push acc lv) nil t 0 0)
-             (vec i acc nil)))
+             (vec i acc nil 0)))
           ((lv-blank-p lv)
            (let ((k (skip-blank-lines lines i end)))
              (cond
-               ((fx>= k end) (vec k acc nil))
+               ((fx>= k end) (vec k acc nil (fx- k i)))
                ((and empty-first (fx= (pvec-len acc) 1))
-                (vec k acc t))
+                (vec k acc t 0))
                (t
                 (let* ((next-lv (pvec-ref lines k))
                        (next-ind (if (lv-lazy-chunk-p next-lv) 0 (at (lv-after-indent next-lv) 0))))
                   (if (fx>= next-ind content-col)
                     (collect-list-item lines k end content-col (push-blank-lvs acc (fx- k i)) nil nil in-fch in-flen)
-                    (vec k acc t)))))))
+                    (vec k acc t (fx- k i))))))))
           (t
            (let* ((ai (lv-after-indent lv))
                   (ind (at ai 0)))
@@ -705,7 +698,7 @@
                ((and can-lazy (fx= in-fch 0) (not (lazy-stop-p lines i end t)))
                 (let ((lr (collect-lazy-run lines i end t (strbuf-new 64) t (hard-max-output-bytes))))
                   (collect-list-item lines (at lr 0) end content-col (pvec-push acc (at lr 1)) nil t 0 0)))
-               (t (vec i acc nil)))))))))
+               (t (vec i acc nil 0)))))))))
 
   ;; Extracts a leading GFM task checkbox ([ ] / [x] / [X]) from a list item's first paragraph, if present.
   (def- extract-task-checkbox ((blocks (list RawBlock))) -> (tuple MdTask (list RawBlock))
@@ -734,17 +727,28 @@
         (apply-list-tight (cdr items) tight
           (cons (make-rawlistitem (rawlistitem-task it) tight (rawlistitem-blocks it)) acc)))))
 
+  ;; Appends n newlines to the unclosed fence ending blocks or its nested list's last item (blank lines ending an item).
+  (def- absorb-blanks ((blocks (list RawBlock)) (n i64)) -> (list RawBlock)
+    (let ((rev (reverse blocks)))
+      (match (if (null rev) (RThematicBreak) (car rev))
+        ((RCodeBlock info code) (reverse (cons (RCodeBlock info (cat code (repeat-byte-loop (strbuf-new n) 10 n))) (cdr rev))))
+        ((RList ord st items)
+         (let* ((ir (reverse items)) (it (car ir))
+                (it2 (make-rawlistitem (rawlistitem-task it) (rawlistitem-tight it) (absorb-blanks (rawlistitem-blocks it) n))))
+           (reverse (cons (RList ord st (reverse (cons it2 (cdr ir)))) (cdr rev)))))
+        (_ blocks))))
+
   ;; Collects all consecutive compatible list items into one RList block while tracking global table-cell usage.
   (def- collect-list-items ((lines (pvec LineView)) (i i64) (end i64) (ordered bool) (delim i64)
                             (depth i64) (max-depth i64) (refs RefMap) (tcells i64) (acc (list RawListItem))
-                            (loose bool) (prev-trail-blank bool)) -> (tuple i64 (list RawListItem) RefMap bool i64)
+                            (loose bool) (prev-trail-blank bool) (tail bool)) -> (tuple i64 (list RawListItem) RefMap bool i64 bool)
     (if (fx>= i end)
-      (vec i (reverse acc) refs loose tcells)
+      (vec i (reverse acc) refs loose tcells tail)
       (let ((lm (try-list-marker (pvec-ref lines i))))
         (if (or (null lm)
                 (not (eq (listmarker-ordered lm) ordered))
                 (not (fx= (listmarker-delim lm) delim)))
-          (vec i (reverse acc) refs loose tcells)
+          (vec i (reverse acc) refs loose tcells tail)
           (let* ((first-lv (listmarker-first-lv lm))
                  (empty-first (listmarker-empty-first lm))
                  (fo (if empty-first nil (try-fence-open first-lv)))
@@ -757,16 +761,16 @@
                                              init-acc empty-first init-lazy init-fch init-flen))
                  (next-i (at col-res 0))
                  (item-lvs (at col-res 1))
-                 (trail-blank (at col-res 2))
-                 (parsed (parse-blocks-range item-lvs 0 (pvec-len item-lvs) depth max-depth refs tcells nil 0))
-                 (raw-blocks (at parsed 0))
+                 (parsed (parse-blocks-range item-lvs 0 (pvec-len item-lvs) depth max-depth refs tcells nil 0 nil))
+                 (trail-blank (and (at col-res 2) (not (at parsed 4))))
+                 (raw-blocks (if (and (fx> (at col-res 3) 0) (at parsed 4)) (absorb-blanks (at parsed 0) (at col-res 3)) (at parsed 0)))
                  (refs2 (at parsed 1))
                  (tcells2 (at parsed 2))
                  (task-res (extract-task-checkbox raw-blocks))
                  (item (make-rawlistitem (at task-res 0) t (at task-res 1)))
                  (next-loose (or loose prev-trail-blank (at parsed 3))))
             (collect-list-items lines next-i end ordered delim depth max-depth refs2 tcells2
-                                (cons item acc) next-loose trail-blank))))))
+                                (cons item acc) next-loose trail-blank (at parsed 4)))))))
 
   ;; Collects body rows of a GFM pipe table until a blank line or block-level interrupt, enforcing max-table-cells.
   (def- collect-table-rows ((lines (pvec LineView)) (i i64) (end i64) (ncols i64) (tcells i64)
@@ -807,15 +811,15 @@
                (let ((trimmed (ltrim-hws (lv-to-str lv))))
                  (collect-paragraph lines (fx+ i 1) end (cons trimmed acc))))))))))
 
-  ;; Main Pass-1 block parser over lines[i..end), enforcing max-depth and max-table-cells while collecting ref defs;
-  ;; sep: 0 = no direct child yet, 1 = a block or ref def seen, 2 = a blank line between two of them (loosens a list).
+  ;; Main Pass-1 block parser over lines[i..end) enforcing max-depth/max-table-cells and collecting ref defs; sep: 0 = no
+  ;; child yet, 1 = child seen, 2 = blank line between children (loose); tail: last child ends in an unclosed fence.
   (def- parse-blocks-range ((lines (pvec LineView)) (i i64) (end i64) (depth i64) (max-depth i64)
-                            (refs RefMap) (tcells i64) (acc (list RawBlock)) (sep i64)) -> (tuple (list RawBlock) RefMap i64 bool)
+                            (refs RefMap) (tcells i64) (acc (list RawBlock)) (sep i64) (tail bool)) -> (tuple (list RawBlock) RefMap i64 bool bool)
     (if (fx>= i end)
-      (vec (reverse acc) refs tcells (fx= sep 2))
+      (vec (reverse acc) refs tcells (fx= sep 2) tail)
       (let* ((lv (pvec-ref lines i))
              (s2 (cond ((or (fx= sep 2) (lv-blank-p lv)) sep)
-                       ((and (fx= sep 1) (lv-blank-p (pvec-ref lines (fx- i 1)))) 2)
+                       ((and (fx= sep 1) (not tail) (lv-blank-p (pvec-ref lines (fx- i 1)))) 2)
                        (t 1))))
         (cond
           ((lv-lazy-chunk-p lv)
@@ -824,23 +828,23 @@
                   (slvl (at pres 1))
                   (raw-p (at pres 2))
                   (blk (if (fx> slvl 0) (RHeading slvl raw-p) (RParagraph raw-p))))
-             (parse-blocks-range lines next-i end depth max-depth refs tcells (cons blk acc) s2)))
+             (parse-blocks-range lines next-i end depth max-depth refs tcells (cons blk acc) s2 nil)))
           ((lv-blank-p lv)
-           (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells acc s2))
+           (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells acc s2 tail))
           ((fx>= (at (lv-after-indent lv) 0) 4)
            (let ((res (collect-indented-code lines i end nil nil)))
              (parse-blocks-range lines (at res 0) end depth max-depth refs tcells
-                                 (cons (RCodeBlock "" (at res 1)) acc) s2)))
+                                 (cons (RCodeBlock "" (at res 1)) acc) s2 nil)))
           (t
            (let ((atx (try-atx-heading lv)))
              (if (not (null atx))
                (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells
-                                   (cons (RHeading (at atx 0) (at atx 1)) acc) s2)
+                                   (cons (RHeading (at atx 0) (at atx 1)) acc) s2 nil)
                (let ((fo (try-fence-open lv)))
                  (if (not (null fo))
                    (let ((res (collect-fenced-code lines (fx+ i 1) end (at fo 0) (at fo 1) (at fo 2) (strbuf-new 64))))
                      (parse-blocks-range lines (at res 0) end depth max-depth refs tcells
-                                         (cons (RCodeBlock (at fo 3) (at res 1)) acc) s2))
+                                         (cons (RCodeBlock (at fo 3) (at res 1)) acc) s2 (at res 2)))
                    (let ((bq (lv-strip-bq lv)))
                      (cond
                        ((not (null bq))
@@ -850,12 +854,12 @@
                                  (next-i (at col 0))
                                  (inner-lvs (at col 1))
                                  (inner (parse-blocks-range inner-lvs 0 (pvec-len inner-lvs)
-                                                            (fx+ depth 1) max-depth refs tcells nil 0)))
+                                                            (fx+ depth 1) max-depth refs tcells nil 0 nil)))
                             (parse-blocks-range lines next-i end depth max-depth (at inner 1) (at inner 2)
-                                                (cons (RBlockQuote (at inner 0)) acc) s2))))
+                                                (cons (RBlockQuote (at inner 0)) acc) s2 nil))))
                        ((thematic-break-p lv)
                         (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells
-                                            (cons (RThematicBreak) acc) s2))
+                                            (cons (RThematicBreak) acc) s2 nil))
                        (t
                         (let ((lm (try-list-marker lv)))
                           (if (not (null lm))
@@ -865,13 +869,13 @@
                                      (st (listmarker-start lm))
                                      (dlm (listmarker-delim lm))
                                      (lres (collect-list-items lines i end ord dlm (fx+ depth 1) max-depth
-                                                               refs tcells nil nil nil))
+                                                               refs tcells nil nil nil nil))
                                      (next-i (at lres 0))
                                      (items (apply-list-tight (at lres 1) (not (at lres 3)) nil))
                                      (refs2 (at lres 2))
                                      (tcells2 (at lres 4)))
                                 (parse-blocks-range lines next-i end depth max-depth refs2 tcells2
-                                                    (cons (RList ord st items) acc) s2)))
+                                                    (cons (RList ord st items) acc) s2 (at lres 5))))
                             (let ((rdef (try-parse-ref-def lines i end)))
                               (if (not (null rdef))
                                 (let* ((next-i (at rdef 0))
@@ -881,7 +885,7 @@
                                        (refs2 (if (has refs lbl)
                                                 refs
                                                 (put refs lbl (cons (md-sanitize-url url) title)))))
-                                  (parse-blocks-range lines next-i end depth max-depth refs2 tcells acc s2))
+                                  (parse-blocks-range lines next-i end depth max-depth refs2 tcells acc s2 nil))
                                 (let ((tbl (try-table-start lines i end)))
                                   (if (not (null tbl))
                                     (let* ((aligns (at tbl 0))
@@ -892,7 +896,7 @@
                                         (fail "table cell limit exceeded")
                                         (let ((rres (collect-table-rows lines (fx+ i 2) end ncols tcells1 nil)))
                                           (parse-blocks-range lines (at rres 0) end depth max-depth refs (at rres 2)
-                                                              (cons (RTable aligns hcells (at rres 1)) acc) s2))))
+                                                              (cons (RTable aligns hcells (at rres 1)) acc) s2 nil))))
                                     (let* ((first-txt (ltrim-hws (lv-to-str lv)))
                                            (pres (collect-paragraph lines (fx+ i 1) end (list first-txt)))
                                            (next-i (at pres 0))
@@ -900,7 +904,7 @@
                                            (raw-p (at pres 2))
                                            (blk (if (fx> slvl 0) (RHeading slvl raw-p) (RParagraph raw-p))))
                                       (parse-blocks-range lines next-i end depth max-depth refs tcells
-                                                          (cons blk acc) s2))))))))))))))))))))
+                                                          (cons blk acc) s2 nil))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 2: Strictly Linear-Time Inline Parser (O(N), Zero ReDoS)
@@ -1961,7 +1965,7 @@
           (fail "input exceeds max-bytes")
           (let* ((norm (normalize-input src))
                  (lines (split-lines norm))
-                 (p1 (parse-blocks-range lines 0 (pvec-len lines) 0 md (map) 0 nil 0))
+                 (p1 (parse-blocks-range lines 0 (pvec-len lines) 0 md (map) 0 nil 0 nil))
                  (blocks (resolve-blocks (at p1 0) (at p1 1) 0 md nil)))
             (res/Ok blocks))))))
 
