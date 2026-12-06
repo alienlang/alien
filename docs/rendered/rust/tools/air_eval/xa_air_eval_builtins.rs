@@ -459,6 +459,12 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "strbuf-push-u64!" => {
             "rt_b_strbuf_push_u64"
         }
+        "strbuf-push-f64!" => {
+            "rt_b_strbuf_push_f64"
+        }
+        "strbuf-push-f32!" => {
+            "rt_b_strbuf_push_f32"
+        }
         "f64-vec-make" => {
             "rt_b_f64_vec_make"
         }

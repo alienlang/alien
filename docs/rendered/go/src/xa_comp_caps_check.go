@@ -2306,7 +2306,9 @@ func xaUqCont3(kind any, fr any, val any, dead any, uid any, rem any, state any)
 }
 
 // Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
-// `*-set`/`put` ownership transfers.
+// `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
+// place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
+// own fallback too) always returns a freshly allocated vector, an empty one included.
 func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any) any {
 	if alEq(kind, alSym("upd-sym-axpy")) {
 		targ := nth(1, fr)
@@ -2331,6 +2333,8 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 		if (pairp(c1) && alEq(alHead(c1), alSym("uvar"))) {
 			cu := xaUqConsumeAny(c1, env, alTail(cs), nth(3, state))
 			return xaUqCont([]any{alSym("ufresh"), xaUqUpdResultBase(hn, nth(1, c1))}, alTail(cu), uid, rem, state)
+		} else if alEqual(hn, "f64-vec-axpy") {
+			return xaUqCont([]any{alSym("ufresh"), "f64-vec"}, alTail(cs), uid, rem, state)
 		} else {
 			return xaUqCont(alSym("shared"), alTail(cs), uid, rem, state)
 		}
@@ -2364,16 +2368,8 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 			state,
 		)
 	} else if alEq(kind, alSym("upd-cmpd-axpy3")) {
-		env := nth(1, fr)
-		c := xaUqConsumeAny(val, env, dead, nth(3, state))
-		wasu := (pairp(alHead(c)) && alEq(alHead(alHead(c)), alSym("ufresh")))
-		return xaUqCont(
-			func() any { if alTruthy(wasu) { return []any{alSym("ufresh"), "f64-vec"} }; return alSym("shared") }(),
-			alTail(c),
-			uid,
-			rem,
-			state,
-		)
+		c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
+		return xaUqCont([]any{alSym("ufresh"), "f64-vec"}, alTail(c), uid, rem, state)
 	} else if alEq(kind, alSym("upd-cmpd-target")) {
 		hn := nth(1, fr)
 		rest := nth(2, fr)

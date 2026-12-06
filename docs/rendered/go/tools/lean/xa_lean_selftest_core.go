@@ -1863,16 +1863,18 @@ func xalStBareCtorReject() any {
 	)
 }
 
-// One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+// One negative source per primitive name: a call with the parameter list `params` (also the argument list) when
+// `call` is true, else a bare reference as a value.
 // local
-func xalStNativePrimSrcs(ops []string, call bool, acc []string) []string {
+func xalStNativePrimSrcs(ops []string, call bool, params string, acc []string) []string {
 	if (ops == nil) {
 		return acc
 	} else {
 		return xalStNativePrimSrcs(
 			alTail(ops),
 			call,
-			alCons(func() any { if alTruthy(call) { return alCat("(def f (a b) (", alHead(ops), " a b))") }; return alCat("(def g () ", alHead(ops), ")") }(), acc),
+			params,
+			alCons(func() any { if alTruthy(call) { return alCat("(def f (", params, ") (", alHead(ops), " ", params, "))") }; return alCat("(def g () ", alHead(ops), ")") }(), acc),
 		)
 	}
 }
@@ -1900,9 +1902,12 @@ func xalStNativePrimReject() any {
 		"bytes-f64be-at",
 		"bytes-ascii-upcase",
 		"bytes-ascii-downcase",
+		"strbuf-push-f64!",
+		"strbuf-push-f32!",
 	}
-	calls := xalStNativePrimSrcs(ops, true, nil)
-	values := xalStNativePrimSrcs(ops, nil, nil)
+	ops4 := []any{"bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"}
+	calls := xalStNativePrimSrcs(ops, true, "a b", xalStNativePrimSrcs(ops4, true, "s a b k", nil))
+	values := xalStNativePrimSrcs(ops, nil, "", xalStNativePrimSrcs(ops4, nil, "", nil))
 	alias := []any{
 		"(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
 		"(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))",
@@ -1916,7 +1921,7 @@ func xalStNativePrimReject() any {
 	return xalStReport(
 		"native-primitive-fail-closed",
 		pass,
-		func() any { if alTruthy(pass) { return "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted" }; return alCat("calls=", func() any { if alTruthy(callRej) { return "t" }; return "nil" }(), " values=", func() any { if alTruthy(valRej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }()) }(),
+		func() any { if alTruthy(pass) { return "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted" }; return alCat("calls=", func() any { if alTruthy(callRej) { return "t" }; return "nil" }(), " values=", func() any { if alTruthy(valRej) { return "t" }; return "nil" }(), " good=", func() any { if alTruthy(goodOk) { return "t" }; return "nil" }()) }(),
 	)
 }
 

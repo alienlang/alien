@@ -707,8 +707,8 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 	}
 }
 
-// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
-// `'bin`) that can read `f64-unbox-map` directly.
+// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
+// `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
 func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any) any {
 	if (alEqual(op, "h.f64.unbox") &&
 		(xaListLen(args) == 1) &&
@@ -744,6 +744,8 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
 			alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
 			return alSym("f64-set")
+		} else if alTruthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0, alHead(dsts)))) {
+			return alSym("f64-push")
 		} else if (((!(xaAirH2lF64BinLop(cname) == nil)) || (!(xaAirH2lF64CmpPred(cname) == nil))) &&
 			(xaListLen(args) == 3) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
@@ -984,6 +986,9 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 			} else if alEq(ckind, alSym("f64-set")) {
 				mb1 := xaAirH2lMarkVarsStk([]any{nth(1, origArgs), nth(2, origArgs)}, subst, mustBox)
 				return xaAirH2lMarkF64Arg(nth(3, args), nth(3, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mb1)
+			} else if alEq(ckind, alSym("f64-push")) {
+				mb1 := xaAirH2lMarkVarsStk([]any{nth(1, origArgs)}, subst, mustBox)
+				return xaAirH2lMarkF64Arg(nth(2, args), nth(2, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mb1)
 			} else if alEq(ckind, alSym("bin")) {
 				mb1 := xaAirH2lMarkF64Arg(
 					nth(1, args),

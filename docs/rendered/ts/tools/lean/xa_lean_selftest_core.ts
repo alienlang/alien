@@ -1700,14 +1700,21 @@ export function xalStBareCtorReject(): unknown {
   );
 }
 
-/** One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value. */
+/**
+ * One negative source per primitive name: a call with the parameter list `params` (also the argument list) when
+ * `call` is true, else a bare reference as a value.
+ */
 // local
-function xalStNativePrimSrcs(ops: readonly string[], call: boolean, acc: readonly string[]): readonly string[] {
+function xalStNativePrimSrcs(ops: readonly string[], call: boolean, params: string, acc: readonly string[]): readonly string[] {
   if ((ops === null)) {
     return acc;
   } else {
-    return xalStNativePrimSrcs(tail(ops), call, cons(
-      (al_truthy(call) ? ("(def f (a b) (" + head(ops) + " a b))") : ("(def g () " + head(ops) + ")")),
+    return xalStNativePrimSrcs(tail(ops), call, params, cons(
+      (
+        al_truthy(call)
+          ? ("(def f (" + params + ") (" + head(ops) + " " + params + "))")
+          : ("(def g () " + head(ops) + ")")
+      ),
       acc
     ));
   }
@@ -1737,10 +1744,13 @@ export function xalStNativePrimReject(): unknown {
     "bytes-f32-at",
     "bytes-f64be-at",
     "bytes-ascii-upcase",
-    "bytes-ascii-downcase"
+    "bytes-ascii-downcase",
+    "strbuf-push-f64!",
+    "strbuf-push-f32!"
   ];
-  const calls = xalStNativePrimSrcs(ops, true, null);
-  const values = xalStNativePrimSrcs(ops, null, null);
+  const ops4 = ["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"];
+  const calls = xalStNativePrimSrcs(ops, true, "a b", xalStNativePrimSrcs(ops4, true, "s a b k", null));
+  const values = xalStNativePrimSrcs(ops, null, "", xalStNativePrimSrcs(ops4, null, "", null));
   const alias = [
     "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
     "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1756,7 +1766,7 @@ export function xalStNativePrimReject(): unknown {
     pass,
     (
       al_truthy(pass)
-        ? "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+        ? "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         : ("calls=" + (al_truthy(callRej) ? "t" : "nil") + " values=" + (al_truthy(valRej) ? "t" : "nil") + " good=" + (al_truthy(goodOk) ? "t" : "nil"))
     )
   );
