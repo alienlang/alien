@@ -217,12 +217,9 @@
 
   ;; Encode bytes s[i..n) as lowercase hex into sb.
   (def- oid-hex-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((b (byte s i))
-             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
-        (oid-hex-loop s2 s (fx+ i 1) n))))
+    (if (fx>= i n) sb
+      (let* ((b (byte s i)) (hi (hex-nib (fxshr b 4))) (lo (hex-nib (fxand b 15))))
+        (oid-hex-loop (strbuf-push-u16! sb (fxor hi (fxshl lo 8))) s (fx+ i 1) n))))
 
   ;; Append raw binary OID bytes encoded as lowercase hex directly into affine strbuf sb.
   (def oid-push-hex! ((sb !strbuf) (oid str)) -> !strbuf
@@ -606,6 +603,19 @@
   (def parse-commit ((oid str) (data str)) -> (res/Result GitCommitData str)
     (commit-loop oid data 0 (len data) "" nil nil nil "" "" nil))
 
+  ;; Returns the key width for the three revwalk fields, zero for another valid header, and -1 otherwise.
+  (def- meta-key ((data str) (pos i64) (eol i64)) -> i64
+    (let* ((n (fx- eol pos))
+           (k (case (byte data pos)
+                (116 (if (and (fx>= n 5) (string-eq-at data pos "tree ")) 4 0))
+                (112 (if (and (fx>= n 7) (string-eq-at data pos "parent ")) 6 0))
+                (99 (if (and (fx>= n 10) (string-eq-at data pos "committer ")) 9 0))
+                (else 0))))
+      (cond
+        ((fx> k 0) k)
+        ((fx> (bytes-find-byte-in data pos eol 32) pos) 0)
+        (t -1))))
+
   ;; Scan only tree, parent OIDs, and committer timestamp from raw commit bytes for fast revwalk.
   (def- commit-meta-loop ((oid str) (data str) (pos i64) (n i64) (tree str) (parents (list str))
                           (has-ct bool) (ct i64)) -> (res/Result GitCommitMeta str)
@@ -622,31 +632,24 @@
             ((not (fx= (len tree) 20)) (res/Err "git: commit missing tree header"))
             ((not has-ct) (res/Err "git: commit missing committer header"))
             (t (res/Ok (make-gitcommitmeta oid tree (reverse parents) ct))))
-          (let ((sp (bytes-find-byte-in data pos eol 32)))
-            (if (fx<= sp pos)
-              (res/Err "git: malformed commit header line")
-              (let ((klen (fx- sp pos))
-                    (vstart (fx+ sp 1)))
-                (cond
-                  ((and (fx= klen 4) (bytes-span-eq data pos "tree"))
-                   (cond
-                     ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
-                     ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
-                     (t (match (oid-from-hex-span data vstart)
-                          ((res/Err m) (res/Err m))
-                          ((res/Ok toid) (commit-meta-loop oid data nxt n toid parents has-ct ct))))))
-                  ((and (fx= klen 6) (bytes-span-eq data pos "parent"))
-                   (if (not (fx= (fx- eol vstart) 40))
-                     (res/Err "git: invalid commit parent oid")
+          (let ((klen (meta-key data pos eol)))
+            (case klen
+              (-1 (res/Err "git: malformed commit header line"))
+              (4 (let ((vstart (fx+ pos 5)))
+                   (cond ((fx> (len tree) 0) (res/Err "git: duplicate tree header in commit"))
+                         ((not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit tree oid"))
+                         (t (match (oid-from-hex-span data vstart)
+                              ((res/Err m) (res/Err m))
+                              ((res/Ok toid) (commit-meta-loop oid data nxt n toid parents has-ct ct)))))))
+              (6 (let ((vstart (fx+ pos 7)))
+                   (if (not (fx= (fx- eol vstart) 40)) (res/Err "git: invalid commit parent oid")
                      (match (oid-from-hex-span data vstart)
                        ((res/Err m) (res/Err m))
-                       ((res/Ok poid)
-                        (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct)))))
-                  ((and (fx= klen 9) (bytes-span-eq data pos "committer"))
-                   (match (parse-ident-time-only data vstart eol)
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok ts) (commit-meta-loop oid data nxt n tree parents t ts))))
-                  (t (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))))))))))
+                       ((res/Ok poid) (commit-meta-loop oid data nxt n tree (cons poid parents) has-ct ct))))))
+              (9 (match (parse-ident-time-only data (fx+ pos 10) eol)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok ts) (commit-meta-loop oid data nxt n tree parents t ts))))
+              (else (commit-meta-loop oid data (skip-cont-lines data nxt n) n tree parents has-ct ct))))))))
 
   ;; Extract lightweight commit metadata (tree, parents, committer timestamp) without full header allocation.
   (def parse-commit-meta ((oid str) (data str)) -> (res/Result GitCommitMeta str)

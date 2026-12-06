@@ -79,17 +79,19 @@
   (def idx-parse ((raw str)) -> (res/Result GitIdx str)
     (idx-parse-with raw (obj/default-limits)))
 
-  ;; Binary search the sorted 20-byte OID table in raw[1032..] over half-open index range [lo, hi).
-  (def- idx-bsearch ((raw str) (oid20 str) (lo i64) (hi i64)) -> (res/Option i64)
+  ;; Searches the fanout window by the leading word (already loaded for the query), comparing the full OID
+  ;; only on a prefix collision. All offsets are within the index tables validated at open.
+  (def- idx-bsearch ((raw str) (oid20 str) (prefix i64) (lo i64) (hi i64)) -> (res/Option i64)
     (if (fx>= lo hi)
       (res/None)
       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
              (off (fx+ 1032 (fx* mid 20)))
-             (cmp (obj/oid-compare-at raw off oid20)))
+             (word (bytes-u32be-at raw off))
+             (cmp (if (fx= word prefix) (obj/oid-compare-at raw off oid20) (fx- word prefix))))
         (cond
           ((fx= cmp 0) (res/Some mid))
-          ((fx< cmp 0) (idx-bsearch raw oid20 (fx+ mid 1) hi))
-          (t (idx-bsearch raw oid20 lo mid))))))
+          ((fx< cmp 0) (idx-bsearch raw oid20 prefix (fx+ mid 1) hi))
+          (t (idx-bsearch raw oid20 prefix lo mid))))))
 
   ;; Find the 0-based table index of raw 20-byte oid20 inside idx using its fanout table.
   (def idx-find-index ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
@@ -99,7 +101,7 @@
              (b0 (byte oid20 0))
              (lo (if (fx= b0 0) 0 (obj/be32-at raw (fx+ 8 (fxshl (fx- b0 1) 2)))))
              (hi (obj/be32-at raw (fx+ 8 (fxshl b0 2)))))
-        (res/Ok (idx-bsearch raw oid20 lo hi)))))
+        (res/Ok (idx-bsearch raw oid20 (bytes-u32be-at oid20 0) lo hi)))))
 
   ;; Decode the packfile byte offset for 0-based entry i of idx, resolving 64-bit large offsets safely.
   (def idx-offset-at ((idx GitIdx) (i i64)) -> (res/Result i64 str)
@@ -158,6 +160,39 @@
            (res/Ok (cons nxt (fx+ pos 1)))
            (delta-varint delta (fx+ pos 1) dlen nxt (fx+ shift 7)))))))
 
+  ;; The low four command bits describe offset bytes, the next three size bytes. Dense flags use word loads.
+  (defmacro copy-field (s p mask)
+    `(case ,mask
+       (0 0)
+       (1 (byte ,s ,p))
+       (3 (bytes-u16-at ,s ,p))
+       (7 (fxor (bytes-u16-at ,s ,p) (fxshl (byte ,s (fx+ ,p 2)) 16)))
+       (15 (bytes-u32-at ,s ,p))
+       (else (sparse-copy-field ,s ,p ,mask 0 0))))
+
+  ;; Noncontiguous flags omit a byte of the value, not a byte of the input stream.
+  (def- sparse-copy-field ((s str) (p i64) (mask i64) (shift i64) (v i64)) -> i64
+    (cond ((fx= mask 0) v)
+          ((fx= (fxand mask 1) 0) (sparse-copy-field s p (fxshr mask 1) (fx+ shift 8) v))
+          (t (sparse-copy-field s (fx+ p 1) (fxshr mask 1) (fx+ shift 8) (fxor v (fxshl (byte s p) shift))))))
+
+  ;; Validates decoded ranges before appending a copy directly to the affine output.
+  (defmacro copy-step (base src delta next dlen dst out off n)
+    `(let* ((off# ,off) (n# ,n) (size# (if (fx= n# 0) 65536 n#)))
+       (cond ((fx> off# (fx- ,src size#)) (res/Err "git: delta copy out of base bounds"))
+             ((fx> (fx+ (strbuf-len ,out) size#) ,dst) (res/Err "git: delta copy exceeds target size"))
+             (t (delta-exec ,base ,src ,delta ,next ,dlen ,dst (strbuf-push-slice! ,out ,base off# (fx+ off# size#)))))))
+
+  ;; Handles arbitrary optional-byte flags after checking both packed fields fit in the delta stream.
+  (defmacro delta-copy (base src delta p dlen dst cmd out)
+    `(let* ((om# (fxand ,cmd 15)) (sm# (fxand (fxshr ,cmd 4) 7))
+            (counts# "0112122312232334")
+            (split# (fx+ ,p (fx- (byte counts# om#) 48)))
+            (end# (fx+ split# (fx- (byte counts# sm#) 48))))
+       (if (fx> end# ,dlen) (res/Err "git: truncated delta copy instruction")
+         (copy-step ,base ,src ,delta end# ,dlen ,dst ,out
+           (copy-field ,delta ,p om#) (copy-field ,delta split# sm#)))))
+
   ;; Execute Git delta copy and insert instructions from delta[pos..dlen) into affine strbuf out.
   (def- delta-exec ((base str) (src-sz i64) (delta str) (pos i64) (dlen i64)
                     (dst-sz i64) (out !strbuf)) -> (res/Result str str)
@@ -165,44 +200,14 @@
       (if (fx= (strbuf-len out) dst-sz)
         (res/Ok (strbuf-to-str out))
         (res/Err "git: delta output size mismatch"))
-      (let* ((cmd (byte delta pos))
-             (p0 (fx+ pos 1)))
+      (let* ((cmd (byte delta pos)) (p0 (fx+ pos 1)))
         (cond
-          ((not (fx= (fxand cmd 128) 0))
-           (let* ((n0 (if (fx= (fxand cmd 1) 0) 0 1))
-                  (n1 (if (fx= (fxand cmd 2) 0) 0 1))
-                  (n2 (if (fx= (fxand cmd 4) 0) 0 1))
-                  (n3 (if (fx= (fxand cmd 8) 0) 0 1))
-                  (n4 (if (fx= (fxand cmd 16) 0) 0 1))
-                  (n5 (if (fx= (fxand cmd 32) 0) 0 1))
-                  (n6 (if (fx= (fxand cmd 64) 0) 0 1))
-                  (need (fx+ (fx+ (fx+ n0 n1) (fx+ n2 n3)) (fx+ (fx+ n4 n5) n6))))
-             (if (fx> p0 (fx- dlen need))
-               (res/Err "git: truncated delta copy instruction")
-               (let* ((o0 (if (fx= n0 1) (byte delta p0) 0))
-                      (p1 (fx+ p0 n0))
-                      (o1 (if (fx= n1 1) (fxshl (byte delta p1) 8) 0))
-                      (p2 (fx+ p1 n1))
-                      (o2 (if (fx= n2 1) (fxshl (byte delta p2) 16) 0))
-                      (p3 (fx+ p2 n2))
-                      (o3 (if (fx= n3 1) (fxshl (byte delta p3) 24) 0))
-                      (p4 (fx+ p3 n3))
-                      (s0 (if (fx= n4 1) (byte delta p4) 0))
-                      (p5 (fx+ p4 n4))
-                      (s1 (if (fx= n5 1) (fxshl (byte delta p5) 8) 0))
-                      (p6 (fx+ p5 n5))
-                      (s2 (if (fx= n6 1) (fxshl (byte delta p6) 16) 0))
-                      (p7 (fx+ p6 n6))
-                      (cp-off (fxor (fxor o0 o1) (fxor o2 o3)))
-                      (cp-sz0 (fxor (fxor s0 s1) s2))
-                      (cp-sz (if (fx= cp-sz0 0) 65536 cp-sz0)))
-                 (cond
-                   ((or (fx< cp-off 0) (fx> cp-off (fx- src-sz cp-sz)))
-                    (res/Err "git: delta copy out of base bounds"))
-                   ((fx> (fx+ (strbuf-len out) cp-sz) dst-sz)
-                    (res/Err "git: delta copy exceeds target size"))
-                   (t (delta-exec base src-sz delta p7 dlen dst-sz
-                                  (strbuf-push-slice! out base cp-off (fx+ cp-off cp-sz)))))))))
+          ;; Two low offset bytes followed by one low size byte.
+          ((fx= cmd 147)
+           (let ((end (fx+ p0 3)))
+             (if (fx> end dlen) (res/Err "git: truncated delta copy instruction")
+               (copy-step base src-sz delta end dlen dst-sz out (bytes-u16-at delta p0) (byte delta (fx+ p0 2))))))
+          ((fx>= cmd 128) (delta-copy base src-sz delta p0 dlen dst-sz cmd out))
           ((fx> cmd 0)
            (cond
              ((fx> p0 (fx- dlen cmd)) (res/Err "git: truncated delta insert instruction"))
