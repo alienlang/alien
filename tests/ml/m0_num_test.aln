@@ -812,14 +812,15 @@
          (ge205 (mp/gelu-exact -2.05))
          (e25 (mp/erf 2.5))
          (e65 (mp/erf 6.5)))
-    ;; gelu-tanh(-7.3) = -5.6095459442945495e-17 (verify <= 4 ULP)
+    ;; gelu-tanh(-7.3) = -5.609545944294599e-17, correctly rounded from 80 digits with the exact constants
+    ;; sqrt(2/pi) and decimal 0.044715 (verify <= 4 ULP)
     (assert-true "gelu-tanh(-7.3) non-zero & accurate"
-                 (and (fx>= (bc/f64-ulp-diff gt73 -5.6095459442945495e-17) 0)
-                      (fx<= (bc/f64-ulp-diff gt73 -5.6095459442945495e-17) 4)))
-    ;; gelu-tanh(-5.0) = -2.2917961966295044e-7 (verify <= 4 ULP)
+                 (and (fx>= (bc/f64-ulp-diff gt73 -5.609545944294599e-17) 0)
+                      (fx<= (bc/f64-ulp-diff gt73 -5.609545944294599e-17) 4)))
+    ;; gelu-tanh(-5.0) = -2.291796196629506e-7, correctly rounded the same way (verify <= 4 ULP)
     (assert-true "gelu-tanh(-5.0) accurate"
-                 (and (fx>= (bc/f64-ulp-diff gt50 -2.2917961966295044e-7) 0)
-                      (fx<= (bc/f64-ulp-diff gt50 -2.2917961966295044e-7) 4)))
+                 (and (fx>= (bc/f64-ulp-diff gt50 -2.291796196629506e-7) 0)
+                      (fx<= (bc/f64-ulp-diff gt50 -2.291796196629506e-7) 4)))
     ;; gelu-exact(-3.11) = -2.9092081976888509e-3 (verify <= 4 ULP)
     (assert-true "gelu-exact(-3.11) accurate"
                  (and (fx>= (bc/f64-ulp-diff ge311 -2.9092081976888509e-3) 0)

@@ -535,7 +535,7 @@
         ((or (equal s "aarch64-linux") (equal s "arm64-linux") (equal s "aarch64"))
          (list "aarch64-linux" "aarch64" "linux" "elf64" "" 0 0
                (list "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")))
-        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos"))
+        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos") (equal s "aarch64-darwin"))
          (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
                (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
@@ -544,7 +544,7 @@
         ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
          (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
-        ((or (equal s "aarch64-linux-android") (equal s "arm64-android") (equal s "android-arm64"))
+        ((or (equal s "aarch64-linux-android") (equal s "aarch64-android") (equal s "arm64-android") (equal s "android-arm64"))
          (list "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android)
                (list "aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
         ((or (equal s "x86-64-linux-android") (equal s "x86_64-linux-android") (equal s "android-x64"))
@@ -958,6 +958,8 @@
     ((equal op "l.fma")          '("l" "op" 3 3 0   0))
     ((equal op "l.fmsub")        '("l" "op" 3 3 0   0))
     ((equal op "l.fcmp")         '("l" "op" 2 3 0   0))
+    ((equal op "l.fmin")         '("l" "op" 2 2 0   0))
+    ((equal op "l.fmax")         '("l" "op" 2 2 0   0))
     ((equal op "l.fence")        '("l" "op" 0 1 128 24))
     ((equal op "l.fp.get")       '("l" "op" 0 0 1   1040))
     ((equal op "l.fix.word")     '("l" "op" 1 1 0   0))
@@ -2231,3 +2233,19 @@
              (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
+
+;; Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+;; omit safepoint flags and avoid forcing counted GC frames.
+(def xa-air-ffi-nogc-p (nm)
+  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
+      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
+      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
+      (equal nm "rt_ffi_parse_f64_to")
+      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
+      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))

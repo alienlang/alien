@@ -1115,6 +1115,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_xxh64_low") or
             al_equal(nm, "rt_b_bytes_aes128_gcm_seal") or
             al_equal(nm, "rt_b_bytes_aes128_gcm_open") or
+            al_equal(nm, "rt_b_bytes_aes256_gcm_seal") or
+            al_equal(nm, "rt_b_bytes_aes256_gcm_open") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") or
             al_equal(nm, "rt_b_bytes_chacha20_poly1305_open")):
             return 4

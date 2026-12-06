@@ -121,9 +121,14 @@
   (def- le64 ((v i64)) -> str
     (cat (le32 v) (le32 (fxshr v 32))))
 
-  ;; Emit n zero bytes.
+  ;; Emit n zero bytes in O(n) via zero-copy !strbuf.
+  (def- zeros-sb ((n i64) (sb !strbuf)) -> str
+    (if (<= n 0)
+      (strbuf-to-str sb)
+      (zeros-sb (- n 1) (strbuf-push-byte! sb 0))))
+
   (def- zeros ((n i64)) -> str
-    (if (<= n 0) "" (cat (b1 0) (zeros (- n 1)))))
+    (if (<= n 0) "" (zeros-sb n (strbuf-new n))))
 
   ;; Pad raw bytes bs with trailing zeros so the result length is a multiple of align.
   (def- pad-to ((bs str) (align i64)) -> str
@@ -1163,25 +1168,24 @@
   ;; Full Milestone 2 Mach-O & ELF64 Writers (arbitrary compiled MIR modules)
   ;; ---------------------------------------------------------------------------
 
-  ;; Append interned CstrEntry bytes (each NUL-terminated) after profile+schema_desc,
-  ;; returning (rodata-bytes . list-of-(cstr-idx . rodata-off)).
+  ;; Append interned CstrEntry bytes (each NUL-terminated) into a zero-copy !strbuf.
   (def- build-full-rodata-loop ((cs (list mir/CstrEntry)) (off i64)
-                                (parts (list str)) (offs (list (pair i64 i64))))
+                                (sb !strbuf) (offs (list (pair i64 i64))))
       -> (pair str (list (pair i64 i64)))
     (if (null cs)
-      (cons (bytes-concat (reverse parts)) (reverse offs))
+      (cons (strbuf-to-str sb) (reverse offs))
       (let* ((c (car cs))
              (bs (mir/cstrentry-bytes c))
              (n (len bs)))
         (build-full-rodata-loop (cdr cs) (+ off n 1)
-                                (cons (b1 0) (cons bs parts))
+                                (strbuf-push-byte! (strbuf-push-str! sb bs) 0)
                                 (cons (cons (mir/cstrentry-idx c) off) offs)))))
 
   (def- build-full-rodata ((profile i64) (desc str) (cs (list mir/CstrEntry)))
       -> (pair str (list (pair i64 i64)))
     (let* ((head (rodata-bytes profile desc))
            (hsz (len head)))
-      (build-full-rodata-loop cs hsz (list head) nil)))
+      (build-full-rodata-loop cs hsz (strbuf-push-str! (strbuf-new (+ hsz 512)) head) nil)))
 
   ;; Build Mach-O local symbols for cstrs: L_<prefix>_cstr_<idx> in section 2 (__const).
   (def- macho-cstr-syms ((sym-prefix str) (rodata-addr i64)

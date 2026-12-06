@@ -1015,6 +1015,8 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
     case 192n:
     case 193n:
     case 194n:
@@ -1310,6 +1312,8 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
     case 192n:
     case 193n:
     case 194n:
@@ -1614,6 +1618,8 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         (op === 179n) ||
         (op === 180n) ||
         (op === 181n) ||
+        (op === 184n) ||
+        (op === 185n) ||
         (op === 192n) ||
         (op === 193n) ||
         (op === 194n) ||

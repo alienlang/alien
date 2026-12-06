@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 17 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -830,7 +830,7 @@ def xav_a64_neg_round2_cases() -> list[Any]:
                 [sym("str-x"), 0, 2, 0],
                 [sym("ret")]
             ]),
-            "store through unknown-offset frame/TC pointer x2"
+            "unverified catch record field store at [x28 + 8704]"
         ],
         [
             "a64-neg-a2-adr-str-escape-x28",
@@ -892,7 +892,687 @@ def xav_a64_neg_round2_cases() -> list[Any]:
                 [sym("lbl"), ".Lbh2_z"],
                 [sym("ret")]
             ]),
-            "catch unwind tail without verified non-null catch-top in x9"
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ]
+    ]
+
+# Negative AArch64 MIR fixtures group 6 (B4 red-team, part 1): the B4-1 ldp-post x29/x30 reload and B4-3 catch
+# record head fixes, then LSE/exclusive/indexed stores, TC span edges, sp arithmetic and frame pairing shapes.
+# local
+def xav_a64_neg_b4_cases_a() -> list[Any]:
+    return [
+        [
+            "a64-neg-b4-ldp-post-x30",
+            None,
+            xav_a64_dump("xfn_b4n1", [
+                [sym("lbl"), "xfn_b4n1"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-post"), 1, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        [
+            "a64-neg-b4-ldp-post-x29",
+            None,
+            xav_a64_dump("xfn_b4n2", [
+                [sym("lbl"), "xfn_b4n2"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-post"), 29, 2, 31, 2],
+                [sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        [
+            "a64-neg-b4-ldp-post-9-30-unverified",
+            None,
+            xav_a64_dump("xfn_b4n3", [
+                [sym("lbl"), "xfn_b4n3"],
+                [sym("stp-pre"), 9, 0, 31, -2],
+                [sym("ldp-post"), 9, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "ldp-post reloads x29/x30 from an unverified stack slot"
+        ],
+        [
+            "a64-neg-b4-fps-unframed-clobber-lr",
+            True,
+            xav_a64_dump("xfn_b4r1", [
+                [sym("lbl"), "xfn_b4r1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("str-x"), 0, 31, 8],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "store overwrites saved x29/x30 or caller frame"
+        ],
+        [
+            "a64-neg-b4-forge-initial-frame-handler",
+            True,
+            xav_a64_dump("xfn_b4r2", [
+                [sym("lbl"), "xfn_b4r2"],
+                [sym("add-i12"), 1, 28, 2],
+                [sym("add-i"), 1, 1, 512],
+                [sym("str-x"), 0, 1, 24],
+                [sym("str-x"), 1, 28, 208],
+                [sym("ldr-x"), 9, 28, 208],
+                [sym("cbz"), 9, ".Lb4r2"],
+                [sym("ldr-x"), 29, 9, 8],
+                [sym("ldr-x"), 16, 9, 16],
+                [sym("mov-rr"), 31, 16],
+                [sym("ldr-x"), 16, 9, 24],
+                [sym("br"), 16],
+                [sym("lbl"), ".Lb4r2"],
+                [sym("ret")]
+            ]),
+            "unverified catch record field store at [x28 + 8728]"
+        ],
+        [
+            "a64-neg-b4-catch-top-integer",
+            True,
+            xav_a64_dump("xfn_b4r3", [[sym("lbl"), "xfn_b4r3"], [sym("movz"), 0, 4660, 0], [sym("str-x"), 0, 28, 208], [sym("ret")]]),
+            "catch top [x28 + 208] set to an unverified catch record"
+        ],
+        [
+            "a64-neg-b4-catch-top-str-w-212",
+            True,
+            xav_a64_dump("xfn_b4r6", [[sym("lbl"), "xfn_b4r6"], [sym("movz"), 0, 4660, 0], [sym("str-w"), 0, 28, 212], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 212]"
+        ],
+        [
+            "a64-neg-b4-catch-top-str-b-209",
+            True,
+            xav_a64_dump("xfn_b4r7", [[sym("lbl"), "xfn_b4r7"], [sym("movz"), 0, 52, 0], [sym("str-b"), 0, 28, 209], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 209]"
+        ],
+        [
+            "a64-neg-b4-catch-top-stur-204",
+            True,
+            xav_a64_dump("xfn_b4r8", [[sym("lbl"), "xfn_b4r8"], [sym("movz"), 0, 52, 0], [sym("stur-x"), 0, 28, 204], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 204]"
+        ],
+        [
+            "a64-neg-b4-crec-handler-integer",
+            True,
+            xav_a64_dump("xfn_b4r4", [
+                [sym("lbl"), "xfn_b4r4"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("ldr-x"), 9, 28, 208],
+                [sym("add-i"), 10, 9, 32],
+                [sym("movz"), 12, 63392, 0],
+                [sym("add-r"), 11, 28, 12],
+                [sym("cmp-r"), 10, 11],
+                [sym("bcond"), "cs", ".Lb4r4"],
+                [sym("movz"), 0, 4660, 0],
+                [sym("str-x"), 9, 10, 0],
+                [sym("str-x"), 29, 10, 8],
+                [sym("mov-rr"), 12, 31],
+                [sym("str-x"), 12, 10, 16],
+                [sym("str-x"), 0, 10, 24],
+                [sym("str-x"), 10, 28, 208],
+                [sym("lbl"), ".Lb4r4"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "unverified catch record field store at offset 24"
+        ],
+        [
+            "a64-neg-b4-stp-head-wrong-field",
+            True,
+            xav_a64_dump("xfn_b4r5", [
+                [sym("lbl"), "xfn_b4r5"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("add-i12"), 2, 28, 2],
+                [sym("add-i"), 2, 2, 528],
+                [sym("stp-off"), 1, 29, 2, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "unverified catch record field store at [x28 + 8720]"
+        ],
+        [
+            "a64-neg-b4-crec-stp-head-plain",
+            True,
+            xav_a64_dump("xfn_b4n4", [
+                [sym("lbl"), "xfn_b4n4"],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("add-i"), 2, 1, 32],
+                [sym("movz"), 12, 63392, 0],
+                [sym("add-r"), 11, 28, 12],
+                [sym("cmp-r"), 2, 11],
+                [sym("bcond"), "cs", ".Lf"],
+                [sym("movz"), 0, 5, 0],
+                [sym("stp-off"), 0, 29, 2, 0],
+                [sym("lbl"), ".Lf"],
+                [sym("ret")]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-b4-crec-stp-head-not-fp",
+            True,
+            xav_a64_dump("xfn_b4n5", [
+                [sym("lbl"), "xfn_b4n5"],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("add-i"), 2, 1, 32],
+                [sym("movz"), 12, 63392, 0],
+                [sym("add-r"), 11, 28, 12],
+                [sym("cmp-r"), 2, 11],
+                [sym("bcond"), "cs", ".Lf"],
+                [sym("stp-off"), 1, 29, 2, 1],
+                [sym("lbl"), ".Lf"],
+                [sym("ret")]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-b4-stlxr-x28",
+            None,
+            xav_a64_dump("xfn_b4n6", [[sym("lbl"), "xfn_b4n6"], [sym("stlxr-x"), 1, 0, 28], [sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x28"
+        ],
+        [
+            "a64-neg-b4-ldaddal-sp",
+            None,
+            xav_a64_dump("xfn_b4n7", [[sym("lbl"), "xfn_b4n7"], [sym("ldaddal-x"), 0, 1, 31], [sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x31"
+        ],
+        [
+            "a64-neg-b4-swpal-x29",
+            None,
+            xav_a64_dump("xfn_b4n8", [
+                [sym("lbl"), "xfn_b4n8"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("swpal-x"), 0, 1, 29],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden indexed/atomic store through frame/stack/TC base x29"
+        ],
+        [
+            "a64-neg-b4-str-rx-sp",
+            None,
+            xav_a64_dump("xfn_b4n9", [[sym("lbl"), "xfn_b4n9"], [sym("str-rx"), 0, 31, 1, 0], [sym("ret")]]),
+            "forbidden indexed/atomic store through frame/stack/TC base x31"
+        ],
+        [
+            "a64-neg-b4-stur-neg-tc",
+            None,
+            xav_a64_dump("xfn_b4n10", [[sym("lbl"), "xfn_b4n10"], [sym("stur-x"), 0, 28, -8], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + -8]"
+        ],
+        [
+            "a64-neg-b4-tc-pair-span",
+            None,
+            xav_a64_dump("xfn_b4n11", [[sym("lbl"), "xfn_b4n11"], [sym("stp-off"), 0, 1, 28, 32], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 256]"
+        ],
+        [
+            "a64-neg-b4-sp-add-ext-dyn",
+            None,
+            xav_a64_dump("xfn_b4n12", [[sym("lbl"), "xfn_b4n12"], [sym("add-ext"), 31, 31, 0], [sym("ret")]]),
+            "unknown dynamic sp adjustment"
+        ],
+        [
+            "a64-neg-b4-sp-mov-rr",
+            None,
+            xav_a64_dump("xfn_b4n13", [[sym("lbl"), "xfn_b4n13"], [sym("mov-rr"), 31, 0], [sym("ret")]]),
+            "untracked modification of sp"
+        ],
+        [
+            "a64-neg-b4-sp-from-gpr",
+            None,
+            xav_a64_dump("xfn_b4n14", [[sym("lbl"), "xfn_b4n14"], [sym("add-i"), 31, 0, 16], [sym("ret")]]),
+            "sp set from non-sp base register"
+        ],
+        [
+            "a64-neg-b4-sp-unaligned-sub12",
+            None,
+            xav_a64_dump("xfn_b4n15", [[sym("lbl"), "xfn_b4n15"], [sym("sub-i"), 31, 31, 24], [sym("ret")]]),
+            "unaligned stack pointer sp (-24)"
+        ],
+        [
+            "a64-neg-b4-sp-raise-unframed",
+            None,
+            xav_a64_dump("xfn_b4n16", [[sym("lbl"), "xfn_b4n16"], [sym("add-i"), 31, 31, 16], [sym("ret")]]),
+            "stack pointer sp raised above frame base"
+        ],
+        [
+            "a64-neg-b4-stp-pre-positive",
+            None,
+            xav_a64_dump("xfn_b4n17", [[sym("lbl"), "xfn_b4n17"], [sym("stp-pre"), 0, 1, 31, 2], [sym("ret")]]),
+            "unbalanced or out-of-frame stp-pre on sp"
+        ],
+        [
+            "a64-neg-b4-ldp-post-above-entry",
+            None,
+            xav_a64_dump("xfn_b4n18", [[sym("lbl"), "xfn_b4n18"], [sym("ldp-post"), 0, 1, 31, 2], [sym("ret")]]),
+            "unbalanced ldp-post on sp"
+        ],
+        [
+            "a64-neg-b4-x30-adr",
+            None,
+            xav_a64_dump("xfn_b4n19", [[sym("lbl"), "xfn_b4n19"], [sym("adr-lbl"), 30, ".Lx"], [sym("lbl"), ".Lx"], [sym("ret")]]),
+            "corrupted link register x30"
+        ],
+        [
+            "a64-neg-b4-x29-ldp-off",
+            None,
+            xav_a64_dump("xfn_b4n20", [
+                [sym("lbl"), "xfn_b4n20"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-off"), 29, 0, 31, 0],
+                [sym("ldp-post"), 2, 3, 31, 2],
+                [sym("ret")]
+            ]),
+            "corrupted frame pointer x29"
+        ],
+        [
+            "a64-neg-b4-x25-ldp-post",
+            None,
+            xav_a64_dump("xfn_b4n21", [
+                [sym("lbl"), "xfn_b4n21"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-post"), 25, 0, 31, 2],
+                [sym("ret")]
+            ]),
+            "unrestored callee-saved register"
+        ],
+        [
+            "a64-neg-b4-cs-wrong-slot",
+            None,
+            xav_a64_dump("xfn_b4n22", [
+                [sym("lbl"), "xfn_b4n22"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("stur-x"), 19, 29, -16],
+                [sym("movz"), 19, 1, 0],
+                [sym("ldur-x"), 19, 29, -8],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "unrestored callee-saved register"
+        ],
+        [
+            "a64-neg-b4-blr-frameless",
+            None,
+            xav_a64_dump("xfn_b4n23", [
+                [sym("lbl"), "xfn_b4n23"],
+                [sym("and-bm"), 17, 0, 0, 2],
+                [sym("cmp-i"), 17, 4],
+                [sym("bcond"), "ne", ".Lx"],
+                [sym("ldur-x"), 16, 0, 4],
+                [sym("blr"), 16],
+                [sym("lbl"), ".Lx"],
+                [sym("ret")]
+            ]),
+            "call clobbers unsaved link register x30"
+        ],
+        [
+            "a64-neg-b4-x18-ldp-off",
+            None,
+            xav_a64_dump("xfn_b4n24", [
+                [sym("lbl"), "xfn_b4n24"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-off"), 18, 0, 31, 0],
+                [sym("ldp-post"), 2, 3, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden write to platform register x18"
+        ]
+    ]
+
+# Negative AArch64 MIR fixtures group 7 (B4 red-team, part 2): reserved registers, provenance laundering into FP and
+# global stores, call/branch policy, operand shapes, and the B4-2 and-bm0 jump-table bound fix with table edges.
+# local
+def xav_a64_neg_b4_cases_b() -> list[Any]:
+    return [
+        [
+            "a64-neg-b4-x28-ldaddal-rt",
+            None,
+            xav_a64_dump("xfn_b4n25", [[sym("lbl"), "xfn_b4n25"], [sym("ldaddal-x"), 0, 28, 1], [sym("ret")]]),
+            "forbidden modification of TC register x28"
+        ],
+        [
+            "a64-neg-b4-x26-csel",
+            None,
+            xav_a64_dump("xfn_b4n26", [[sym("lbl"), "xfn_b4n26"], [sym("csel"), 26, 0, 1, "eq"], [sym("ret")]]),
+            "forbidden modification of heap-limit register x26"
+        ],
+        [
+            "a64-neg-b4-x27-bump-12",
+            None,
+            xav_a64_dump("xfn_b4n27", [[sym("lbl"), "xfn_b4n27"], [sym("movz"), 1, 12, 0], [sym("add-r"), 27, 27, 1], [sym("ret")]]),
+            "unchecked heap pointer bump on x27 without x26 limit proof"
+        ],
+        [
+            "a64-neg-b4-x27-ld-wrong-tc",
+            None,
+            xav_a64_dump("xfn_b4n28", [[sym("lbl"), "xfn_b4n28"], [sym("ldr-x"), 27, 28, 8], [sym("ret")]]),
+            "corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-b4-adr-str-code",
+            None,
+            xav_a64_dump("xfn_b4n29", [[sym("lbl"), "xfn_b4n29"], [sym("adr-str-x"), 0, 17, "xfn_b4n29"], [sym("ret")]]),
+            "forbidden adr-str-x to non-global/counter label: xfn_b4n"
+        ],
+        [
+            "a64-neg-b4-tc-add-r-unk",
+            None,
+            xav_a64_dump("xfn_b4n30", [[sym("lbl"), "xfn_b4n30"], [sym("add-r"), 0, 28, 1], [sym("str-x"), 2, 0, 504], [sym("ret")]]),
+            "store through unknown-offset frame/TC pointer x0"
+        ],
+        [
+            "a64-neg-b4-fmov-sx-x28",
+            None,
+            xav_a64_dump("xfn_b4n31", [[sym("lbl"), "xfn_b4n31"], [sym("fmov-sx"), 0, 28], [sym("ret")]]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        [
+            "a64-neg-b4-scvtf-x29",
+            None,
+            xav_a64_dump("xfn_b4n32", [
+                [sym("lbl"), "xfn_b4n32"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("scvtf-dx"), 0, 29],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        [
+            "a64-neg-b4-vdup-x28",
+            None,
+            xav_a64_dump("xfn_b4n33", [[sym("lbl"), "xfn_b4n33"], [sym("v-dup-gpr"), sym("d2"), 0, 28], [sym("ret")]]),
+            "forbidden move of TC/frame/stack pointer into FP/SIMD register"
+        ],
+        [
+            "a64-neg-b4-bl-data",
+            None,
+            xav_a64_dump("xfn_b4n34", [
+                [sym("lbl"), "xfn_b4n34"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("bl"), "xstr_1"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "forbidden transfer to data/closure label: xstr_1"
+        ],
+        [
+            "a64-neg-b4-b-rt-gc",
+            None,
+            xav_a64_dump("xfn_b4n35", [[sym("lbl"), "xfn_b4n35"], [sym("b"), "rt_gc_run"]]),
+            "non-user-callable runtime routine: rt_gc_run"
+        ],
+        [
+            "a64-neg-b4-tail-framed",
+            None,
+            xav_a64_dump("xfn_b4n36", [
+                [sym("lbl"), "xfn_b4n36"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("b"), "xfn_other"]
+            ]),
+            "tail branch to xfn_other with unbalanced x29/x30 frame still active"
+        ],
+        [
+            "a64-neg-b4-nested-frame",
+            None,
+            xav_a64_dump("xfn_b4n37", [
+                [sym("lbl"), "xfn_b4n37"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("ret")]
+            ]),
+            "nested stp-pre x29/x30 while frame is active"
+        ],
+        [
+            "a64-neg-b4-cond-fall-off",
+            None,
+            xav_a64_dump("xfn_b4n38", [[sym("lbl"), "xfn_b4n38"], [sym("cbz"), 0, ".Lx"], [sym("lbl"), ".Lx"], [sym("cbz"), 1, ".Lx"]]),
+            "conditional branch falls off end of function"
+        ],
+        [
+            "a64-neg-b4-unknown-op",
+            None,
+            xav_a64_dump("xfn_b4n39", [[sym("lbl"), "xfn_b4n39"], [sym("frobnicate"), 1, 2], [sym("ret")]]),
+            "unknown or disallowed AArch64 opcode: frobnicate"
+        ],
+        [
+            "a64-neg-b4-ldp-post-same-reg",
+            None,
+            xav_a64_dump("xfn_b4n40", [
+                [sym("lbl"), "xfn_b4n40"],
+                [sym("stp-pre"), 0, 1, 31, -2],
+                [sym("ldp-post"), 0, 0, 31, 2],
+                [sym("ret")]
+            ]),
+            "invalid ldp-post operand"
+        ],
+        [
+            "a64-neg-b4-stlxr-status-alias",
+            None,
+            xav_a64_dump("xfn_b4n41", [[sym("lbl"), "xfn_b4n41"], [sym("stlxr-x"), 1, 1, 0], [sym("ret")]]),
+            "invalid stlxr operand"
+        ],
+        [
+            "a64-neg-b4-orr-bm0-sp",
+            None,
+            xav_a64_dump("xfn_b4n42", [[sym("lbl"), "xfn_b4n42"], [sym("orr-bm0"), 31, 0, 0, 3], [sym("ret")]]),
+            "invalid logical bitmask operand (rd=31 writes sp)"
+        ],
+        [
+            "a64-neg-b4-cbz-xzr",
+            None,
+            xav_a64_dump("xfn_b4n43", [[sym("lbl"), "xfn_b4n43"], [sym("cbz"), 31, ".Lx"], [sym("lbl"), ".Lx"], [sym("ret")]]),
+            "invalid cbz/cbnz operand"
+        ],
+        [
+            "a64-neg-b4-no-entry-label",
+            None,
+            xav_a64_dump("xfn_b4n44", [[sym("lbl"), "xfn_other"], [sym("ret")]]),
+            "AArch64 function must start with (lbl"
+        ],
+        [
+            "a64-neg-b4-add-ext-sp-unaligned",
+            None,
+            xav_a64_dump("xfn_b4n45", [[sym("lbl"), "xfn_b4n45"], [sym("movz"), 1, 24, 0], [sym("sub-ext"), 31, 31, 1], [sym("ret")]]),
+            "unaligned or out-of-range sp ext adjustment"
+        ],
+        [
+            "a64-neg-b4-stp-pre-out-of-frame",
+            None,
+            xav_a64_dump("xfn_b4n46", [
+                [sym("lbl"), "xfn_b4n46"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("stp-pre"), 0, 1, 31, 0],
+                [sym("ret")]
+            ]),
+            "unbalanced or out-of-frame stp-pre on sp"
+        ],
+        [
+            "a64-neg-b4-tc-ffi-slot-strict",
+            True,
+            xav_a64_dump("xfn_b4n47", [[sym("lbl"), "xfn_b4n47"], [sym("add-i12"), 17, 28, 17], [sym("str-x"), 0, 17, 384], [sym("ret")]]),
+            "forbidden write to private TC slot [x28 + 70016]"
+        ],
+        [
+            "a64-neg-b4-x27-ld-ffi-strict",
+            True,
+            xav_a64_dump("xfn_b4n48", [[sym("lbl"), "xfn_b4n48"], [sym("add-i12"), 17, 28, 17], [sym("ldr-x"), 27, 17, 384], [sym("ret")]]),
+            "corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-b4-jtbl-and-bm0",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j1", [
+                [sym("lbl"), "xfn_b4j1"],
+                [sym("and-bm0"), 1, 0, 0, 1],
+                [sym("adr-lbl"), 16, "xjtbl_b4j1"],
+                [sym("ldr-rx"), 16, 16, 1, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j1"],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")],
+                [sym("lbl"), "xjtd_b4j1"],
+                [sym("movz"), 0, 15, 0],
+                [sym("ret")]
+            ], [["xjtbl_b4j1", "xjta_b4j1", "xjtd_b4j1", "xjtd_b4j1", "xjtd_b4j1"]]),
+            "index x1 not proven in [0, 4)"
+        ],
+        [
+            "a64-neg-b4-jtbl-hi-span",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j2", [
+                [sym("lbl"), "xfn_b4j2"],
+                [sym("cmp-i"), 0, 3],
+                [sym("bcond"), "hi", "xjtd_b4j2"],
+                [sym("adr-lbl"), 16, "xjtbl_b4j2"],
+                [sym("ldr-rx"), 16, 16, 0, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j2"],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")],
+                [sym("lbl"), "xjtd_b4j2"],
+                [sym("movz"), 0, 15, 0],
+                [sym("ret")]
+            ], [["xjtbl_b4j2", "xjta_b4j2", "xjtd_b4j2", "xjtd_b4j2"]]),
+            "bound 4 exceeds table span 3"
+        ],
+        [
+            "a64-neg-b4-jtbl-idx-is-base",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j3", [
+                [sym("lbl"), "xfn_b4j3"],
+                [sym("and-bm"), 16, 0, 0, 1],
+                [sym("adr-lbl"), 16, "xjtbl_b4j3"],
+                [sym("ldr-rx"), 16, 16, 16, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j3"],
+                [sym("ret")]
+            ], [["xjtbl_b4j3", "xjta_b4j3", "xjta_b4j3", "xjta_b4j3", "xjta_b4j3"]]),
+            "unvalidated indirect branch br x16"
+        ],
+        [
+            "a64-neg-b4-jtbl-unscaled",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j4", [
+                [sym("lbl"), "xfn_b4j4"],
+                [sym("and-bm"), 1, 0, 0, 1],
+                [sym("adr-lbl"), 16, "xjtbl_b4j4"],
+                [sym("ldr-rx"), 16, 16, 1, 0],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j4"],
+                [sym("ret")]
+            ], [["xjtbl_b4j4", "xjta_b4j4", "xjta_b4j4", "xjta_b4j4", "xjta_b4j4"]]),
+            "unvalidated indirect branch br x16"
+        ],
+        [
+            "a64-neg-b4-jtbl-nonlocal-slot",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j5", [
+                [sym("lbl"), "xfn_b4j5"],
+                [sym("and-bm"), 1, 0, 0, 0],
+                [sym("adr-lbl"), 16, "xjtbl_b4j5"],
+                [sym("ldr-rx"), 16, 16, 1, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j5"],
+                [sym("ret")]
+            ], [["xjtbl_b4j5", "xjta_b4j5", "xfn_other"]]),
+            "target xfn_other is not a local label"
+        ],
+        [
+            "a64-neg-b4-jtbl-cbz-other-reg",
+            None,
+            xav_a64_jtbl_dump("xfn_b4j6", [
+                [sym("lbl"), "xfn_b4j6"],
+                [sym("cbz"), 1, ".Lb4j6"],
+                [sym("ret")],
+                [sym("lbl"), ".Lb4j6"],
+                [sym("adr-lbl"), 16, "xjtbl_b4j6"],
+                [sym("ldr-rx"), 16, 16, 0, 1],
+                [sym("br"), 16],
+                [sym("lbl"), "xjta_b4j6"],
+                [sym("ret")]
+            ], [["xjtbl_b4j6", "xjta_b4j6"]]),
+            "index x0 not proven in [0, 1)"
+        ]
+    ]
+
+# B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
+# pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+# local
+def xav_a64_b4_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-b4-catch-enter-pair",
+            True,
+            xav_a64_dump("xfn_b4p1", [
+                [sym("lbl"), "xfn_b4p1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("cbz"), 1, ".Lb4p1i"],
+                [sym("add-i"), 2, 1, 32],
+                [sym("add-i12"), 0, 28, 15],
+                [sym("add-i"), 0, 0, 1952],
+                [sym("cmp-r"), 2, 0],
+                [sym("bcond"), "cs", ".Lb4p1f"],
+                [sym("b"), ".Lb4p1g"],
+                [sym("lbl"), ".Lb4p1i"],
+                [sym("add-i12"), 2, 28, 2],
+                [sym("add-i"), 2, 2, 512],
+                [sym("lbl"), ".Lb4p1g"],
+                [sym("stp-off"), 1, 29, 2, 0],
+                [sym("mov-rr"), 0, 31],
+                [sym("str-x"), 0, 2, 16],
+                [sym("adr-lbl"), 0, ".Lb4p1h"],
+                [sym("str-x"), 0, 2, 24],
+                [sym("str-x"), 2, 28, 208],
+                [sym("ldr-x"), 16, 28, 208],
+                [sym("ldr-x"), 16, 16, 0],
+                [sym("str-x"), 16, 28, 208],
+                [sym("lbl"), ".Lb4p1h"],
+                [sym("lbl"), ".Lb4p1f"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-b4-catch-top-spill",
+            True,
+            xav_a64_dump("xfn_b4p2", [
+                [sym("lbl"), "xfn_b4p2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldr-x"), 9, 28, 208],
+                [sym("cbz"), 9, "rt_unwind_return"],
+                [sym("stp-pre"), 9, 30, 31, -2],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldp-post"), 9, 30, 31, 2],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
         ]
     ]
 
@@ -1026,7 +1706,7 @@ def xav_a64_run_real_dumps(comp: str, td: str, rt_a: list[Any], rt_b: list[Any],
                             )
                             return (True, tot_f, tot_i, logs, None)
 
-# Run the complete AArch64 MIR verifier self-test suite (positives + 73 negatives + real compiled dumps).
+# Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
 # Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 # !caps: (!fs !exec !try)
 def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[Any]:
@@ -1037,11 +1717,14 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
             xav_a64_neg_frame_cases(),
             append(
                 xav_a64_neg_policy_cases(),
-                append(xav_a64_neg_hardening_cases(), xav_a64_neg_round2_cases())
+                append(
+                    xav_a64_neg_hardening_cases(),
+                    append(xav_a64_neg_round2_cases(), append(xav_a64_neg_b4_cases_a(), xav_a64_neg_b4_cases_b()))
+                )
             )
         )
     )
-    okp, np, errp = xav_a64_run_pos_loop(xav_a64_pos_cases(), rt_a, rt_b, 0)
+    okp, np, errp = xav_a64_run_pos_loop(append(xav_a64_pos_cases(), xav_a64_b4_pos_cases()), rt_a, rt_b, 0)
     if (okp is None):
         return [None, 0, np, None, errp]
     else:

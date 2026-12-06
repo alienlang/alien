@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1833,6 +1833,7 @@ func xrtCompilerModules() any {
 		"src/xa_be_a64_term.aln",
 		"src/xa_be_a64_api_a.aln",
 		"src/xa_be_a64_api_b.aln",
+		"src/xa_be_a64_peep.aln",
 		"src/xa_be_a64_prog_a.aln",
 		"src/xa_be_a64_prog_b.aln",
 		"src/xa_be_a64_selftest_a.aln",
@@ -1880,6 +1881,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_modscope.aln",
 		"src/xa_comp_word.aln",
 		"src/xa_comp_aead_x64.aln",
+		"src/xa_comp_aead_a64.aln",
 		"src/xa_dwarf_cfi.aln",
 		"src/xa_dwarf.aln",
 		"src/xa_dwarf_obj.aln",
@@ -2849,17 +2851,10 @@ func xrtToolShardFiles(repoRoot any) any {
 	}
 }
 
-// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-// !caps: !fs-ro
-func xrtFmtCheckFiles(repoRoot any) any {
-	srcFs := xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln")
-	toolFs := xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", nil)
-	toolShardFs := xrtToolShardFiles(repoRoot)
-	libFs := xrtListMatchingFiles(repoRoot, "lib", "", ".aln", nil)
-	expFs := xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", nil)
-	mlFs := xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", nil)
-	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
-	benchFs := []any{
+// Static benchmark source paths checked by alien-fmt --check.
+// local
+func xrtFmtCheckBenchFiles() any {
+	return []any{
 		"bench/mini_alien.aln",
 		"bench/workload_eval.aln",
 		"bench/f64_bench_run.aln",
@@ -2907,6 +2902,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/scicomp/bench_scicomp.aln",
 		"bench/fem/run.aln",
 		"bench/fem/alien.aln",
+		"bench/cfd/run.aln",
+		"bench/cfd/alien.aln",
 		"bench/raytrace/run.aln",
 		"bench/raytrace/raytrace_alien.aln",
 		"bench/vision/vision_alien.aln",
@@ -2925,9 +2922,37 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/spice/run.aln",
 		"bench/quant/alien_arm.aln",
 		"bench/quant/run.aln",
+		"bench/html5/alien_arm.aln",
+		"bench/html5/run.aln",
+		"bench/jsonschema/run.aln",
+		"bench/jsonschema/alien_arm.aln",
+		"bench/jsonschema/fixtures.aln",
+		"bench/datalog/fixtures.aln",
+		"bench/datalog/datalog_alien.aln",
+		"bench/datalog/run.aln",
+		"bench/geom3d/alien_arm.aln",
+		"bench/geom3d/run.aln",
+		"bench/delaunay/alien_arm.aln",
+		"bench/delaunay/run.aln",
+		"bench/nbody/alien_arm.aln",
+		"bench/nbody/run.aln",
+		"bench/cheb/alien_arm.aln",
+		"bench/cheb/run.aln",
+		"bench/ann/alien_arm.aln",
+		"bench/ann/run.aln",
+		"bench/ddg/alien_arm.aln",
+		"bench/ddg/run.aln",
+		"bench/slam/alien_arm.aln",
+		"bench/slam/run.aln",
+		"bench/ann/alien_arm.aln",
+		"bench/ann/run.aln",
 	}
-	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
-	testFs := []any{
+}
+
+// Static test source paths checked by alien-fmt --check.
+// local
+func xrtFmtCheckTestFiles() any {
+	return []any{
 		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
@@ -2956,6 +2981,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_bio_edge_test.aln",
 		"tests/exp_smt_test.aln",
 		"tests/exp_smt_edge_test.aln",
+		"tests/exp_cfd_test.aln",
+		"tests/exp_cfd_edge_test.aln",
+		"tests/exp_cfd_ns_regress_test.aln",
 		"tests/exp_bzip2_xz_test.aln",
 		"tests/exp_bzip2_xz_edge_test.aln",
 		"tests/run_exp_bzip2_xz_oracle.aln",
@@ -3063,6 +3091,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_stats_test.aln",
 		"tests/exp_stats_numeric_review_test.aln",
 		"tests/exp_trees_test.aln",
+		"tests/exp_cheb_test.aln",
+		"tests/exp_cheb_edge_test.aln",
+		"tests/exp_cheb_review_test.aln",
 		"tests/exp_combopt_test.aln",
 		"tests/exp_combopt_edge_test.aln",
 		"tests/exp_combopt_milp_review_test.aln",
@@ -3082,6 +3113,25 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_autodiff_test.aln",
 		"tests/exp_autodiff_edge_test.aln",
 		"tests/exp_autodiff_review_test.aln",
+		"tests/exp_geom3d_test.aln",
+		"tests/exp_geom3d_edge_test.aln",
+		"tests/exp_geom3d_review_test.aln",
+		"tests/exp_ddg_test.aln",
+		"tests/exp_ddg_edge_test.aln",
+		"tests/exp_ddg_review_test.aln",
+		"tests/exp_slam_test.aln",
+		"tests/exp_slam_edge_test.aln",
+		"tests/exp_slam_review_test.aln",
+		"tests/exp_geom3d_test.aln",
+		"tests/exp_geom3d_edge_test.aln",
+		"tests/exp_geom3d_review_test.aln",
+		"tests/exp_delaunay_test.aln",
+		"tests/exp_delaunay_edge_test.aln",
+		"tests/exp_delaunay_review_test.aln",
+		"tests/exp_nbody_test.aln",
+		"tests/exp_nbody_edge_test.aln",
+		"tests/exp_ann_test.aln",
+		"tests/exp_ann_edge_test.aln",
 		"tests/exp_binfmt_test.aln",
 		"tests/exp_binfmt_hostile_test.aln",
 		"tests/exp_binfmt_oracle_test.aln",
@@ -3157,7 +3207,30 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_quant_test.aln",
 		"tests/exp_quant_hostile_test.aln",
 		"tests/exp_quant_regress_test.aln",
+		"tests/exp_html5_test.aln",
+		"tests/exp_html5_hostile_test.aln",
+		"tests/exp_html5_regress_test.aln",
+		"tests/exp_jsonschema_test.aln",
+		"tests/exp_jsonschema_hostile_test.aln",
+		"tests/exp_jsonschema_regress_test.aln",
+		"tests/exp_datalog_test.aln",
+		"tests/exp_datalog_hostile_test.aln",
 	}
+}
+
+// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+// !caps: !fs-ro
+func xrtFmtCheckFiles(repoRoot any) any {
+	srcFs := xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln")
+	toolFs := xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", nil)
+	toolShardFs := xrtToolShardFiles(repoRoot)
+	libFs := xrtListMatchingFiles(repoRoot, "lib", "", ".aln", nil)
+	expFs := xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", nil)
+	mlFs := xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", nil)
+	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
+	benchFs := xrtFmtCheckBenchFiles()
+	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
+	testFs := xrtFmtCheckTestFiles()
 	return append(
 		srcFs,
 		append(
@@ -3779,9 +3852,25 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-cheb-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cheb"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-stats-trees-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"stats", "trees"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-cfd-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cfd"}),
 			envS,
 			wd,
 			nil,
@@ -3830,6 +3919,46 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-autodiff-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"autodiff"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-geom3d-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"geom3d"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-delaunay-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"delaunay"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-nbody-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"nbody"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-ann-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ann"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-ddg-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ddg"}),
 			envS,
 			wd,
 			nil,
@@ -4083,6 +4212,22 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-quant-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-html5-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"html5"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-prob-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prob"}),
@@ -4094,6 +4239,30 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-quant-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-jsonschema-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"jsonschema"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-datalog-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"datalog"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-slam-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"slam"}),
 			envS,
 			wd,
 			nil,

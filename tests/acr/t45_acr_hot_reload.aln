@@ -631,21 +631,31 @@
 (def- calibrated-spin ((n i64)) -> i64
   (pure-spin n 1))
 
+;; Take the fastest duration across `reps` samples so VM preemption or cold clocks cannot under-estimate cycles.
+(def- min-spin-ns ((n i64) (reps i64) (best i64)) -> i64 !io
+  (if (fx<= reps 0)
+    (if (fx> best 0) best 1)
+    (let* ((start (sys-time-ns))
+           (sample (calibrated-spin n))
+           (elapsed (- (sys-time-ns) start))
+           (ns (if (fx> elapsed 0) elapsed 1))
+           (next-best (if (or (fx<= best 0) (fx< ns best)) ns best)))
+      (assert-ok "timing calibration" (fx> sample 1))
+      (min-spin-ns n (fx- reps 1) next-best))))
+
 ;; Give code-change and health check identical work, calibrated on this host/target.
 (def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try !dyn)
   (let* (((meta (map sym str)) (map))
-         (start (sys-time-ns))
-         (sample (calibrated-spin 50000000))
-         (elapsed (- (sys-time-ns) start))
-         (ns (if (fx> elapsed 0) elapsed 1))
-         (cycles (/ (* 50000000 450000000) ns))
+         (warm (calibrated-spin 10000000))
+         (ns (min-spin-ns 10000000 5 0))
+         (cycles (/ (* 10000000 450000000) ns))
          ((change (fn (sym AppState str) (res/Result AppState str)))
           (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
             (if (fx> (calibrated-spin cycles) 1) (v2-code-change v st x) (res/Err "missing migration work"))))
          ((health (fn (AppState) (res/Result bool str)))
           (lambda ((st AppState)) -> (res/Result bool str)
             (if (fx> (calibrated-spin cycles) 1) (v2-health st) (res/Err "missing health work")))))
-    (assert-ok "timing calibration" (fx> sample 1))
+    (assert-ok "timing calibration" (fx> warm 1))
     (require-ok "slow version" (reload/reload-register-version reg
                                   (reload/make-version-spec 'v2-slow v2-call v2-cast change nil health meta)))
     cycles))
@@ -699,7 +709,7 @@
       (send srv (reload/SrvGetStatus 103 inbox))
       (recv-match
         ((reload/SrvUpgradeReply 101 outcome) (require-ok "FIFO upgrade" outcome))
-        ((:after 4000) (error "FIFO upgrade missing")))
+        ((:after 6000) (error "FIFO upgrade missing")))
       (recv-match
         ((reload/SrvBoolReply 102 ok) (assert-ok "FIFO suspend" ok))
         ((:after 1000) (error "FIFO suspend missing")))

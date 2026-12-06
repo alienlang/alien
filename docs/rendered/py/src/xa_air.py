@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -774,7 +774,8 @@ def xa_tgt_lookup(raw_name):
             ]
         elif (al_equal(s, "aarch64-apple-darwin") or
             al_equal(s, "arm64-apple-darwin") or
-            al_equal(s, "arm64-macos")):
+            al_equal(s, "arm64-macos") or
+            al_equal(s, "aarch64-darwin")):
             return [
                 "aarch64-apple-darwin",
                 "aarch64",
@@ -808,6 +809,7 @@ def xa_tgt_lookup(raw_name):
                 ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
             ]
         elif (al_equal(s, "aarch64-linux-android") or
+            al_equal(s, "aarch64-android") or
             al_equal(s, "arm64-android") or
             al_equal(s, "android-arm64")):
             return [
@@ -1525,6 +1527,10 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 3, 3, 0, 0]
     elif al_equal(op, "l.fcmp"):
         return ["l", "op", 2, 3, 0, 0]
+    elif al_equal(op, "l.fmin"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "l.fmax"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "l.fence"):
         return ["l", "op", 0, 1, 128, 24]
     elif al_equal(op, "l.fp.get"):
@@ -3170,4 +3176,78 @@ def xa_air_l_ident_data(pfx, kind, src, payload, st):
         ndata = cons([lbl, kind, payload], xa_air_l_st_datarev(st))
         st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)))
         return cons(lbl, st1)
+
+# Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+# omit safepoint flags and avoid forcing counted GC frames.
+def xa_air_ffi_nogc_p(nm):
+    return (
+        al_equal(nm, "rt_ffi_find_json_special") or
+        (
+            al_equal(nm, "rt_ffi_skip_json_ws") or
+            (
+                al_equal(nm, "rt_ffi_span_eq") or
+                (
+                    al_equal(nm, "rt_ffi_memeq") or
+                    (
+                        al_equal(nm, "rt_ffi_copy_at") or
+                        (
+                            al_equal(nm, "rt_ffi_memcpy") or
+                            (
+                                al_equal(nm, "rt_ffi_memset") or
+                                (
+                                    al_equal(nm, "rt_ffi_read_u8") or
+                                    (
+                                        al_equal(nm, "rt_ffi_write_u8") or
+                                        (
+                                            al_equal(nm, "rt_ffi_read_i64_fx") or
+                                            (
+                                                al_equal(nm, "rt_ffi_read_i32") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_read_u32") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_write_i32") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_write_f64") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 

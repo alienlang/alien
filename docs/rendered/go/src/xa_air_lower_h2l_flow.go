@@ -742,9 +742,9 @@ func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
 	}
 }
 
-// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
-// `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
-// `f64-unbox-map` directly.
+// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
+// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
+// can read `f64-unbox-map` directly.
 func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any) any {
 	if (alEqual(op, "h.f64.unbox") &&
 		(xaListLen(args) == 1) &&
@@ -783,6 +783,8 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 		} else if alTruthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0, alHead(dsts)))) {
 			return alSym("f64-push")
 		} else if alTruthy(xaAirH2lWordF2bP(cname, args, valtbl, nth(0, alHead(dsts)))) {
+			return alSym("sqrt")
+		} else if alTruthy(xaAirH2lF2iP(cname, args, valtbl, nth(0, alHead(dsts)))) {
 			return alSym("sqrt")
 		} else if (((!(xaAirH2lF64BinLop(cname) == nil)) || (!(xaAirH2lF64CmpPred(cname) == nil))) &&
 			(xaListLen(args) == 3) &&
@@ -984,9 +986,18 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 		dsts := xaAirInstDsts(ins)
 		origArgs := xaAirInstArgs(ins)
 		args := xaAirH2lSubstOps(origArgs, subst)
-		ckind := xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
+		ckind := func() any {
+			if (alEqual(op, "h.check") &&
+				alTruthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap))) {
+				return alSym("skip")
+			} else {
+				return xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
+			}
+		}()
 		nmb := func() any {
-			if alEq(ckind, alSym("unbox")) {
+			if alEq(ckind, alSym("skip")) {
+				return mustBox
+			} else if alEq(ckind, alSym("unbox")) {
 				return xaAirH2lMarkF64Arg(
 					nth(0, args),
 					nth(0, origArgs),
@@ -1467,7 +1478,10 @@ func xaAirH2lFpScanInsts(insts any, i any, n any, subst any, valtbl any, cands a
 		origArgs := xaAirInstArgs(ins)
 		args := xaAirH2lSubstOps(origArgs, subst)
 		ck := func() any {
-			if (!(alEqual(op, "h.refine"))) {
+			if (alEqual(op, "h.check") &&
+				alTruthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap))) {
+				return alSym("skip")
+			} else if (!(alEqual(op, "h.refine"))) {
 				return xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl)
 			} else if alTruthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) {
 				return nil
@@ -4391,25 +4405,27 @@ func xaAirH2lBceDenyAdd(ks any, deny any) any {
 	}
 }
 
-// True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
-func xaAirH2lVsDomByP(x any, b any, idom any, n any) any {
+// True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
+// `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+func xaAirH2lVsDomBelowP(x any, b any, d any, idom any, n any) any {
 	if (x == b) {
 		return true
-	} else if (n <= 0) {
+	} else if ((x == d) || (n <= 0)) {
 		return nil
 	} else {
-		d := xaSbGetVal(x, idom)
-		if (d == nil) {
+		i := xaSbGetVal(x, idom)
+		if (i == nil) {
 			return nil
 		} else {
-			return xaAirH2lVsDomByP(d, b, idom, alWrap((n - 1)))
+			return xaAirH2lVsDomBelowP(i, b, d, idom, alWrap((n - 1)))
 		}
 	}
 }
 
 // True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
 // blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
-// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
+// dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
 func xaAirH2lVsFwdEdgeP(ps any, d any, b any, idom any, seenD any) any {
 	if (ps == nil) {
 		return seenD
@@ -4419,7 +4435,7 @@ func xaAirH2lVsFwdEdgeP(ps any, d any, b any, idom any, seenD any) any {
 		} else {
 			return xaAirH2lVsFwdEdgeP(alTail(ps), d, b, idom, true)
 		}
-	} else if alTruthy(xaAirH2lVsDomByP(alHead(ps), b, idom, 100000)) {
+	} else if alTruthy(xaAirH2lVsDomBelowP(alHead(ps), b, d, idom, 100000)) {
 		return xaAirH2lVsFwdEdgeP(alTail(ps), d, b, idom, seenD)
 	} else {
 		return nil
