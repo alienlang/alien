@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
@@ -934,6 +934,94 @@ xa_air_rt_pal_ffi_wide_scalars() ->
                     [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
                 ],
                 ['let', [[x, f64, [call, "rt_f64_unbox", v]]], [store, f64, ['i64->ptr', addr], 0, x], [ret, [nil]]]
+            ]
+        ]
+    ].
+
+%% Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+%% dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+% local
+xa_air_rt_pal_ffi_secret_memory() ->
+    [
+        [
+            routine,
+            "rt_ffi_secret_alloc",
+            [[nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                [
+                    'if',
+                    ['or', ['<=', n, 0], ['u>', n, 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [[sz, i64, ['and', ['+', n, 4095], -4096]], [m, i64, [call, "rt_pal_mmap_anon", sz]]],
+                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
+                    [call, "rt_pal_madvise", m, sz, 16],
+                    [call, "rt_pal_madvise", m, sz, 18],
+                    [tailcall, "rt_ffi_u64_to_val", m]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_zeroize",
+            [[pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let*',
+                [[d, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                [
+                    'if',
+                    ['==', d, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', n, 0], ['u>', n, 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['>', n, 0],
+                    [
+                        progn,
+                        [call, "rt_ffi_ptr_add_raw", d, n],
+                        [
+                            'let',
+                            [[i, i64, 0]],
+                            [
+                                while,
+                                ['and', ['<', i, n], ['!=', ['and', ['+', d, i], 7], 0]],
+                                ['store-rel', i8, ['i64->ptr', ['+', d, i]], 0, [trunc, i8, 0]],
+                                ['set!', i, ['+', i, 1]]
+                            ],
+                            [
+                                while,
+                                ['<=', ['+', i, 8], n],
+                                ['store-rel', i64, ['i64->ptr', ['+', d, i]], 0, 0],
+                                ['set!', i, ['+', i, 8]]
+                            ],
+                            [
+                                while,
+                                ['<', i, n],
+                                ['store-rel', i8, ['i64->ptr', ['+', d, i]], 0, [trunc, i8, 0]],
+                                ['set!', i, ['+', i, 1]]
+                            ]
+                        ],
+                        [fence]
+                    ]
+                ],
+                [tailcall, "rt_ffi_i64_to_val", n]
             ]
         ]
     ].
@@ -2581,11 +2669,12 @@ xa_air_rt_pal_ffi_routines() ->
     _Th7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), _Th6),
     _Th8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th7),
     _Th9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th12),
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th13).
+    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th13),
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th14).
 
 %% Scan the remaining JSON string with bounded word loads, then copy only after validation.
 % local

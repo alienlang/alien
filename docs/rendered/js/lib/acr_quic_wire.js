@@ -667,10 +667,18 @@ function acr_quic_wire__seedBytes(seed, label) {
   return hmacSha256(seed, label);
 }
 
-/** 32-byte seed from three kernel CSPRNG UUIDs. */
+/**
+ * Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+ * BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
+ */
 /** @caps !fs-ro @returns {string} */
 function acr_quic_wire__randomSeed() {
-  return sha256((readFile("/proc/sys/kernel/random/uuid") + readFile("/proc/sys/kernel/random/uuid") + readFile("/proc/sys/kernel/random/uuid")));
+  const r = sysRandomBytes(32n);
+  if ((al_len(r) === 32n)) {
+    return r;
+  } else {
+    throw new Error("acr_quic: OS CSPRNG returned short output");
+  }
 }
 
 /** Sum the in-flight bytes of sent packets. */

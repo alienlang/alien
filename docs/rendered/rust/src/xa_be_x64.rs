@@ -1127,9 +1127,10 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
                 (rt_name == "rt_fbip_reverse") ||
-                (rt_name == "rt_ffi_alloc_buf")) {
+                (rt_name == "rt_ffi_alloc_buf") ||
+                (rt_name == "rt_ffi_secret_alloc")) {
                 1
-            } else if (rt_name == "rt_ffi_free_buf") {
+            } else if ((rt_name == "rt_ffi_free_buf") || (rt_name == "rt_ffi_zeroize")) {
                 2
             } else if ((rt_name == "rt_fbip_vec_set") ||
                 (rt_name == "rt_fbip_map_put") ||

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 150 fns, 3 structs | 61 effectful]
+// [Alien pure view (ts) | 149 fns, 3 structs | 60 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -99,37 +99,27 @@ export namespace acr_tls {
     return pemLoadSystemCa();
   }
 
-  /** Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure. */
-  // local
-  /** @caps !fs-ro */
-  function randomUuid(): string {
-    const u = readFile("/proc/sys/kernel/random/uuid");
-    if ((al_len(u) === 37n)) {
-      return u;
-    } else {
-      throw new Error("Could not read kernel random UUID");
-    }
-  }
-
-  /** Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits. */
-  // local
-  /** @caps !fs-ro */
-  function random32(): string {
-    return sha256((randomUuid() + randomUuid() + randomUuid()));
-  }
-
   /**
-   * Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-   * random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+   * 32 fresh bytes straight from the OS CSPRNG (getrandom / arc4random_buf / BCryptGenRandom via the runtime PAL),
+   * with no userspace pool to duplicate across fork; sys-random-bytes raises instead of returning short output.
    */
   // local
   /** @caps !fs-ro */
+  function random32(): string {
+    const r = sysRandomBytes(32n);
+    if ((al_len(r) === 32n)) {
+      return r;
+    } else {
+      throw new Error("acr_tls: OS CSPRNG returned short output");
+    }
+  }
+
+  /** Two independent 32-byte secrets for one handshake: an ephemeral X25519 key and a hello random. */
+  // local
+  /** @caps !fs-ro */
   function random32Pair(): [string, string] {
-    const seed = random32();
-    return cons(
-      hkdfExpandLabelImpl(seed, "alien key share", "", 32n),
-      hkdfExpandLabelImpl(seed, "alien hello random", "", 32n)
-    );
+    const k = random32();
+    return cons(k, random32());
   }
 
   /** Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys. */
