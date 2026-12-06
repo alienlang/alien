@@ -579,7 +579,7 @@
   (def- pick-f64-scale ((cap f64) (s f64) (steps i64)) -> f64
     (cond
       ((fx>= steps 1100) s)
-      ((and (f64< (f64* s 2.0) cap) (f64< s 1e300)) (pick-f64-scale cap (f64* s 2.0) (fx+ steps 1)))
+      ((and (f64< s 4.5e307) (f64< (f64* s 2.0) cap)) (pick-f64-scale cap (f64* s 2.0) (fx+ steps 1)))
       ((and (f64> s cap) (f64> s 1e-300)) (pick-f64-scale cap (f64* s 0.5) (fx+ steps 1)))
       (t s)))
 
@@ -627,7 +627,7 @@
              ((res/Err e) (res/Err e))
              ((res/Ok max-w)
               (let ((scale (if (f64> max-w 0.0)
-                             (pick-f64-scale (f64/ (f64 (safe-max-w ni)) (f64* 2.0 max-w)) 1.0 0)
+                             (pick-f64-scale (f64/ (f64* 0.5 (f64 (safe-max-w ni))) max-w) 1.0 0)
                              1.0)))
                 (match (scale-f64-weights ws scale 0 m (i64-vec-make m 0))
                   ((res/Err e) (res/Err e))
@@ -649,6 +649,21 @@
              (not (f64> y 1e100)) (not (f64< y -1e100))
              (check-coords-finite xs ys (fx+ i 1) n)))))
 
+  ;; Max-component scaled Euclidean norm sqrt(dx^2 + dy^2) for sub-1e-145 deltas whose squares underflow.
+  (def- f64-hypot-scaled ((dx f64) (dy f64)) -> f64
+    (let* ((ax (if (f64< dx 0.0) (f64- 0.0 dx) dx))
+           (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+           (hi (if (f64> ax ay) ax ay))
+           (lo (if (f64> ax ay) ay ax)))
+      (if (not (f64> hi 0.0)) 0.0
+        (let ((r (f64/ lo hi)))
+          (f64* hi (f64sqrt (f64+ 1.0 (f64* r r))))))))
+
+  ;; Overflow- and underflow-safe Euclidean norm sqrt(dx^2 + dy^2) with direct sqrt fast path above 1e-290.
+  (def- f64-hypot ((dx f64) (dy f64)) -> f64
+    (let ((s2 (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (f64> s2 1.0e-290) (f64sqrt s2) (f64-hypot-scaled dx dy))))
+
   ;; Computes the largest provably consistent inverse-speed bound so integer truncated potentials never overestimate.
   (def- calc-inv-speed ((g RoadGraph) (xs f64-vec) (ys f64-vec)
                         (u i64) (ei i64) (hi i64) (best f64)) -> f64
@@ -665,7 +680,7 @@
               (w (i64-vec-ref (roadgraph-fwd-w g) ei))
               (dx (f64- (f64-vec-ref xs v) (f64-vec-ref xs u)))
               (dy (f64- (f64-vec-ref ys v) (f64-vec-ref ys u)))
-              (d (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
+              (d (f64-hypot dx dy)))
          (cond
            ((not (f64> d 0.0)) (calc-inv-speed g xs ys u (fx+ ei 1) hi best))
            ((fx<= w 1) 0.0)
@@ -809,16 +824,28 @@
   ;; Bidirectional Dijkstra / A* with exact mu <= top_f + top_b termination
   ;; ---------------------------------------------------------------------------
 
+  ;; Scaled balanced potential for tiny-coordinate graphs (inv-speed > 1e130) where dx^2 + dy^2 can underflow.
+  (def- bidir-pot-scaled ((g RoadGraph) (v i64) (s i64) (t-node i64) (inv f64)) -> i64
+    (let* ((xs (roadgraph-xs g)) (ys (roadgraph-ys g))
+           (vx (f64-vec-ref xs v)) (vy (f64-vec-ref ys v))
+           (ht (f64-hypot (f64- vx (f64-vec-ref xs t-node)) (f64- vy (f64-vec-ref ys t-node))))
+           (hs (f64-hypot (f64- vx (f64-vec-ref xs s)) (f64- vy (f64-vec-ref ys s)))))
+      (f64->int (f64* 0.5 (f64* inv (f64- ht hs))))))
+
   ;; Consistent balanced potential pf(v) = floor(0.5 * inv-speed * (euc(v, t) - euc(v, s))), or 0 without coords.
+  ;; Delegates to f64-hypot only when inv-speed > 1e130 (below that, sub-1e-153 underflow changes pf by < 3e-23).
   (def- bidir-pot ((g RoadGraph) (v i64) (s i64) (t-node i64)) -> i64
     (if (not (roadgraph-has-coords g)) 0
-      (let* ((xs (roadgraph-xs g)) (ys (roadgraph-ys g))
-             (vx (f64-vec-ref xs v)) (vy (f64-vec-ref ys v))
-             (dxt (f64- vx (f64-vec-ref xs t-node))) (dyt (f64- vy (f64-vec-ref ys t-node)))
-             (dxs (f64- vx (f64-vec-ref xs s))) (dys (f64- vy (f64-vec-ref ys s)))
-             (ht (f64sqrt (f64+ (f64* dxt dxt) (f64* dyt dyt))))
-             (hs (f64sqrt (f64+ (f64* dxs dxs) (f64* dys dys)))))
-        (f64->int (f64* 0.5 (f64* (roadgraph-inv-speed g) (f64- ht hs)))))))
+      (let ((inv (roadgraph-inv-speed g)))
+        (if (f64> inv 1.0e130)
+          (bidir-pot-scaled g v s t-node inv)
+          (let* ((xs (roadgraph-xs g)) (ys (roadgraph-ys g))
+                 (vx (f64-vec-ref xs v)) (vy (f64-vec-ref ys v))
+                 (dxt (f64- vx (f64-vec-ref xs t-node))) (dyt (f64- vy (f64-vec-ref ys t-node)))
+                 (dxs (f64- vx (f64-vec-ref xs s))) (dys (f64- vy (f64-vec-ref ys s)))
+                 (ht (f64sqrt (f64+ (f64* dxt dxt) (f64* dyt dyt))))
+                 (hs (f64sqrt (f64+ (f64* dxs dxs) (f64* dys dys)))))
+            (f64->int (f64* 0.5 (f64* inv (f64- ht hs)))))))))
 
   ;; Counts vertices along forward parent chain in fused ws (stride 4: df, mf, db, mb).
   (def- bidir-recon-fwd-len ((cfg BidirCfg) (mu i64) (meet i64) (cur i64) (fsteps i64)

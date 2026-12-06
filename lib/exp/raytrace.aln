@@ -87,6 +87,21 @@
   ;; Surface interactions (each consumes and returns the scratch vector)
   ;; ---------------------------------------------------------------------------
 
+  ;; Cold path of set-hit for subnormal, huge, zero or non-finite triangle cross products: rescales by 2^+-1000 so
+  ;; tiny triangles still yield exact unit-length oriented normals.
+  (def- set-hit-cold ((st !f64-vec) (px f64) (py f64) (pz f64) (dx f64) (dy f64) (dz f64)
+                      (nx f64) (ny f64) (nz f64) (l f64)) -> !f64-vec
+    (if (and (f64> l 0.0) (f64= (f64- l l) 0.0))
+      (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+             (sx (f64* nx s)) (sy (f64* ny s)) (sz (f64* nz s))
+             (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz)))))
+             (ux (f64* sx si)) (uy (f64* sy si)) (uz (f64* sz si))
+             (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
+        (if front
+          (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
+          (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0)))
+      (f64-vec-set (set3 (set3 st 25 px py pz) 28 0.0 0.0 0.0) 33 0.0)))
+
   ;; Records the hit of the ray in lanes 0..7 (t in lane 11, leaf slot k): hit point, unit geometric normal flipped
   ;; to face the incoming ray, and the front-face flag.
   (def- set-hit ((st !f64-vec) (tv f64-vec) (k i64)) -> !f64-vec
@@ -98,12 +113,14 @@
            (e2x (f64- (f64-vec-ref tv (fx+ o 6)) (f64-vec-ref tv o))) (e2y (f64- (f64-vec-ref tv (fx+ o 7)) (f64-vec-ref tv (fx+ o 1))))
            (e2z (f64- (f64-vec-ref tv (fx+ o 8)) (f64-vec-ref tv (fx+ o 2))))
            (nx (f64- (f64* e1y e2z) (f64* e1z e2y))) (ny (f64- (f64* e1z e2x) (f64* e1x e2z))) (nz (f64- (f64* e1x e2y) (f64* e1y e2x)))
-           (inv (f64/ 1.0 (len3 nx ny nz)))
-           (ux (f64* nx inv)) (uy (f64* ny inv)) (uz (f64* nz inv))
-           (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
-      (if front
-        (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
-        (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0))))
+           (l (len3 nx ny nz)))
+      (if (and (f64> l 1.0e-300) (f64< l 1.0e300))
+        (let* ((inv (f64/ 1.0 l)) (ux (f64* nx inv)) (uy (f64* ny inv)) (uz (f64* nz inv))
+               (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
+          (if front
+            (f64-vec-set (set3 (set3 st 25 px py pz) 28 ux uy uz) 33 1.0)
+            (f64-vec-set (set3 (set3 st 25 px py pz) 28 (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0)) 33 0.0)))
+        (set-hit-cold st px py pz dx dy dz nx ny nz l))))
 
   ;; Adds factor * (fr, fg, fb) times the throughput to the path radiance.
   (def- add-radiance ((st !f64-vec) (fr f64) (fg f64) (fb f64)) -> !f64-vec
@@ -301,6 +318,19 @@
                       ((s4 !f64-vec) (if (f64= (f64-vec-ref s3 32) 1.0) (roulette s3 ss base depth) s3)))
                  (if (f64= (f64-vec-ref s4 32) 1.0) (path-loop b tv tmat mats lights cdf s4 ss (fx+ depth 1) maxd) s4)))))))))
 
+  ;; Cold path of camera-ray for subnormal or huge direction vectors: rescales by 2^+-1000 for unit precision.
+  (def- camera-ray-cold ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64) (l f64)) -> !f64-vec
+    (if (and (f64> l 0.0) (f64= (f64- l l) 0.0))
+      (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+             (sx (f64* dx s)) (sy (f64* dy s)) (sz (f64* dz s))
+             (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))))
+        (f64-vec-set (f64-vec-set (set3 (set3 (set-ray st ox oy oz (f64* sx si) (f64* sy si) (f64* sz si)) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0)
+                                  31 1.0)
+                     32 1.0))
+      (f64-vec-set (f64-vec-set (set3 (set3 (set-ray st ox oy oz 0.0 0.0 0.0) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0)
+                                31 1.0)
+                   32 1.0)))
+
   ;; Writes the jittered camera ray of sample seed ss for pixel (x, y) into lanes 0..7 and resets the path lanes; the
   ;; direction is lower-left offset + fu * horizontal + fv * vertical (camera lanes 3..11), independent of where
   ;; the camera is.
@@ -311,10 +341,13 @@
            (dx (f64+ (f64+ (f64-vec-ref cam 3) (f64* fu (f64-vec-ref cam 6))) (f64* fv (f64-vec-ref cam 9))))
            (dy (f64+ (f64+ (f64-vec-ref cam 4) (f64* fu (f64-vec-ref cam 7))) (f64* fv (f64-vec-ref cam 10))))
            (dz (f64+ (f64+ (f64-vec-ref cam 5) (f64* fu (f64-vec-ref cam 8))) (f64* fv (f64-vec-ref cam 11))))
-           (inv (f64/ 1.0 (len3 dx dy dz))))
-      (f64-vec-set (f64-vec-set (set3 (set3 (set-ray st ox oy oz (f64* dx inv) (f64* dy inv) (f64* dz inv)) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0)
-                                31 1.0)
-                   32 1.0)))
+           (l (len3 dx dy dz)))
+      (if (and (f64> l 1.0e-300) (f64< l 1.0e300))
+        (let ((inv (f64/ 1.0 l)))
+          (f64-vec-set (f64-vec-set (set3 (set3 (set-ray st ox oy oz (f64* dx inv) (f64* dy inv) (f64* dz inv)) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0)
+                                    31 1.0)
+                       32 1.0))
+        (camera-ray-cold st ox oy oz dx dy dz l))))
 
   ;; Renders samples [s, spp) of pixel (x, y), summing each path's radiance (each channel clamped to lane 47) into
   ;; lanes 22..24.
