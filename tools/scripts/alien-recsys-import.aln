@@ -28,11 +28,14 @@
        "Golden: floating logits [items] or [items,tasks] and request_json metadata\n"
        "  (a /v1/predict JSON body). Optional torch_median_us metadata gives the\n"
        "  PyTorch CPU latency for that batch; --bench reports warm daemon median/p95.\n"
-       "  Reference parity must pass before the bundle is published. Quantized parity\n"
-       "  checks max absolute error, reference-normalized RMS error, and cosine.\n"
+       "  Every reference check first requires FP32 max absolute error <= 1e-5.\n"
+       "  Quantized engines also check std-normalized RMS error and scaled absolute\n"
+       "  error against golden and FP32, and Pearson correlation against golden.\n"
        "ALIEN_ML_RT_BIN overrides build/alien-ml-rt. The bundle stores portable FP32\n"
        "  shards. Serving v2.5 packs BF16/INT8/INT4 when loading DLRM with that engine.\n"
-       "  Select the same --quant in the serving process. Other rankers use FP32.\n"))
+       "  Select the same --quant in the serving process. Other rankers use FP32.\n"
+       "  Published directories retain mode 0700. Grant access explicitly if the\n"
+       "  serving process runs as a different user.\n"))
 
 ;; Collects strict, non-repeated CLI options without guessing unknown flags.
 (def- options ((args (list str)) (opts (map str any))) -> (pair sym any)
@@ -86,8 +89,9 @@
     (lambda ((h i64)) -> (pair sym any) (rt/rt-download-bytes sess h))
     "cpu"))
 
-;; Holds accumulators so parity comparisons update in a single tail loop.
-(struct Metrics (max-abs f64) (max-rel f64) (squared-error f64) (dot f64) (aa f64) (bb f64))
+;; Tracks errors and centered second moments without subtracting large raw sums of squares.
+(struct Metrics (n i64) (max-abs f64) (max-rel f64) (squared-error f64)
+  (mean-ref f64) (mean-got f64) (var-ref-sum f64) (var-got-sum f64) (cov-sum f64))
 
 ;; Computes absolute values for differences and the denominator floor.
 (def- abs-f ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -95,54 +99,79 @@
 ;; Chooses the larger f64 without converting to integers.
 (def- max-f ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
 
-;; Compares equal-length finite logit vectors and accumulates their norm and dot products.
+;; Updates the means, variances and covariance with Welford's recurrence for stable centering.
+(def- parity-step ((m Metrics) (a f64) (b f64)) -> Metrics
+  (let* ((n (fx+ (metrics-n m) 1)) (d (abs-f (f64- a b)))
+         (da (f64- a (metrics-mean-ref m))) (db (f64- b (metrics-mean-got m)))
+         (ma (f64+ (metrics-mean-ref m) (f64/ da (f64 n))))
+         (mb (f64+ (metrics-mean-got m) (f64/ db (f64 n))))
+         (ra (f64- a ma)) (rb (f64- b mb)))
+    (make-metrics n (max-f d (metrics-max-abs m))
+                  (max-f (f64/ d (max-f (abs-f a) 0.00000001)) (metrics-max-rel m))
+                  (f64+ (metrics-squared-error m) (f64* d d)) ma mb
+                  (f64+ (metrics-var-ref-sum m) (f64* da ra))
+                  (f64+ (metrics-var-got-sum m) (f64* db rb))
+                  (f64+ (metrics-cov-sum m) (f64* da rb)))))
+
+;; Rejects malformed daemon output before accumulating statistics over corresponding logits.
 (def- parity ((ref (list f64)) (got (list f64)) (m Metrics)) -> (pair sym any)
   (cond
-    ((and (null ref) (null got)) (cons 'ok m))
+    ((and (null ref) (null got))
+     (if (fx= (metrics-n m) 0) (cons 'err "parity requires nonempty logits") (cons 'ok m)))
     ((or (null ref) (null got)) (cons 'err "daemon and reference output lengths disagree"))
     ((not (num/f64-finite-p (car got))) (cons 'err "daemon returned a non-finite logit"))
-    (t (let* ((a (car ref)) (b (car got)) (d (abs-f (f64- a b))))
-         (parity (cdr ref) (cdr got)
-           (make-metrics (max-f d (metrics-max-abs m))
-                         (max-f (f64/ d (max-f (abs-f a) 0.00000001)) (metrics-max-rel m))
-                         (f64+ (metrics-squared-error m) (f64* d d))
-                         (f64+ (metrics-dot m) (f64* a b)) (f64+ (metrics-aa m) (f64* a a))
-                         (f64+ (metrics-bb m) (f64* b b))))))))
+    (t (parity (cdr ref) (cdr got) (parity-step m (car ref) (car got))))))
 
-;; Uses tighter limits for finer quantization. FP32 uses only its small absolute budget.
-(struct Limits (abs f64) (rms f64) (cos f64))
+;; Quantized error budgets tighten for finer representations. FP32 uses only its absolute budget.
+(struct Limits (abs f64) (rms f64) (pearson f64))
 
-;; Bounds both absolute and scale-independent error so small logits cannot hide mapping drift.
+;; Caps deviations against both golden and the staged FP32 output.
 (def- parity-limits ((quant str)) -> Limits
   (cond
-    ((equal quant "bf16") (make-limits 0.006 0.01 0.999))
-    ((equal quant "int8") (make-limits 0.01 0.02 0.999))
-    ((equal quant "int4") (make-limits 0.03 0.10 0.995))
+    ((equal quant "bf16") (make-limits 0.006 0.08 0.998))
+    ((equal quant "int8") (make-limits 0.01 0.12 0.998))
+    ((equal quant "int4") (make-limits 0.03 0.20 0.99))
     (t (make-limits 0.00001 0.0 0.0))))
 
-;; Reports cosine safely for all-zero vectors; negative or orthogonal vectors are not hidden.
-(def- cosine ((m Metrics)) -> f64
-  (cond
-    ((and (f64= (metrics-aa m) 0.0) (f64= (metrics-bb m) 0.0)) 1.0)
-    ((or (f64= (metrics-aa m) 0.0) (f64= (metrics-bb m) 0.0)) 0.0)
-    (t (f64/ (metrics-dot m) (f64* (f64sqrt (metrics-aa m)) (f64sqrt (metrics-bb m)))))))
+;; Two constant vectors (including singletons) leave agreement to the error gates.
+;; If only one is constant, it cannot correlate with the other.
+(def- pearson ((m Metrics)) -> f64
+  (let ((a (metrics-var-ref-sum m)) (b (metrics-var-got-sum m)))
+    (cond
+      ((and (f64= a 0.0) (f64= b 0.0)) 1.0)
+      ((or (f64= a 0.0) (f64= b 0.0)) 0.0)
+      (t (let ((r (f64/ (metrics-cov-sum m) (f64sqrt (f64* a b)))))
+           (if (f64> r 1.0) 1.0 (max-f -1.0 r)))))))
 
-;; Reports parity and its pass/fail thresholds; the reference RMS floor stabilizes near-zero logits.
-(def- parity-report ((gold (list any)) (got (list f64)) (quant str)) -> (pair sym any)
+;; Normalizes RMS error by reference spread, not level; a quantization-induced bias still counts.
+(def- comparison ((ref (list f64)) (got (list f64)) (quant str) (require-pearson bool)) -> (pair sym any)
+  (let ((r (parity ref got (make-metrics 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+    (if (eq (car r) 'err) r
+      (let* ((m (cdr r)) (l (parity-limits quant)) (n (f64 (metrics-n m)))
+             (quantized (not (equal quant "fp32")))
+             (std (f64sqrt (f64/ (metrics-var-ref-sum m) n)))
+             (rms (f64/ (f64sqrt (f64/ (metrics-squared-error m) n)) (max-f std 0.000001)))
+             (corr (pearson m))
+             (abs-limit (if quantized (f64* (limits-abs l) (max-f 1.0 std)) (limits-abs l)))
+             (passed (and (num/f64-le (metrics-max-abs m) abs-limit)
+                          (or (not quantized) (num/f64-le rms (limits-rms l)))
+                          (or (not require-pearson) (num/f64-ge corr (limits-pearson l)))))
+             (p (map "max_abs_diff" (metrics-max-abs m) "max_rel_diff" (metrics-max-rel m)
+                     "std_ref" std "normalized_rms_diff" rms "pearson" corr
+                     "abs_tolerance" abs-limit "passed" (json/json-bool passed)))
+             (p1 (if quantized (put p "normalized_rms_tolerance" (limits-rms l)) p)))
+        (cons 'ok (if require-pearson (put p1 "min_pearson" (limits-pearson l)) p1))))))
+
+;; Checks quantization against the independently verified FP32 output as well as golden.
+(def- parity-report ((gold (list any)) (got (list f64)) (quant str) (fp32 (list f64))) -> (pair sym any)
   (if (null gold) (cons 'ok (map))
-    (let ((r (parity (nth 2 gold) got (make-metrics 0.0 0.0 0.0 0.0 0.0 0.0))))
-      (if (eq (car r) 'err) r
-        (let* ((m (cdr r)) (l (parity-limits quant)) (n (f64 (if (null got) 1 (len got))))
-               (rms (f64/ (f64sqrt (f64/ (metrics-squared-error m) n))
-                          (max-f (f64sqrt (f64/ (metrics-aa m) n)) 0.000001)))
-               (cos (cosine m)) (quantized (not (equal quant "fp32")))
-               (passed (and (num/f64-le (metrics-max-abs m) (limits-abs l))
-                            (or (not quantized) (and (num/f64-le rms (limits-rms l))
-                                                     (num/f64-ge cos (limits-cos l))))))
-               (p (map "max_abs_diff" (metrics-max-abs m) "max_rel_diff" (metrics-max-rel m)
-                       "normalized_rms_diff" rms "cosine_sim" cos "abs_tolerance" (limits-abs l)
-                       "passed" (json/json-bool passed))))
-          (cons 'ok (if quantized (put (put p "normalized_rms_tolerance" (limits-rms l)) "min_cosine" (limits-cos l)) p)))))))
+    (let ((g (comparison (nth 2 gold) got quant (not (equal quant "fp32")))))
+      (if (or (eq (car g) 'err) (equal quant "fp32")) g
+        (let ((d (comparison fp32 got quant nil)))
+          (if (eq (car d) 'err) d
+            (let* ((p (cdr g)) (delta (cdr d))
+                   (passed (and (json/json-true-p (get p "passed")) (json/json-true-p (get delta "passed")))))
+              (cons 'ok (put (put p "vs_fp32" delta) "passed" (json/json-bool passed))))))))))
 
 ;; Collects warm end-to-end daemon times (upload, plan run, and download) and threads the plan cache.
 (def- samples! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (model sq/ServeModel)
@@ -172,48 +201,69 @@
   (or (null gold) (equal (nth 1 gold) (list items tasks))
       (and (fx= tasks 1) (equal (nth 1 gold) (list items)))))
 
+;; Keeps logits available for the second pass without serializing them in the receipt.
+(struct Verification (report (map str any)) (logits (list f64)))
+
 ;; Runs parity before timing, excluding plan warmup from every latency sample.
 (def- run-request! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (m sq/ServeModel)
-                     (req rs/PredictRequest) (gold (list any)) (quant str) (bench bool))
+                     (req rs/PredictRequest) (gold (list any)) (quant str) (bench bool) (fp32 (list f64)))
   -> (pair sq/ServeModel (pair sym any)) (!io !fs !fs-ro !net !try)
   (let* ((n (len (rs/predictrequest-items req))) (nt (sq/servemodel-num-tasks m)))
     (if (not (golden-shape-p gold n nt)) (cons m (cons 'err "golden logits shape disagrees with request/model"))
       (let ((r (sq/eval-batch-with! link m (list req) 256)))
         (if (eq (car r) 'err) (cons m r)
-          (let* ((m1 (nth 1 (cdr r))) (p (parity-report gold (nth 0 (cdr r)) quant)))
+          (let* ((m1 (nth 1 (cdr r))) (logits (nth 0 (cdr r))) (p (parity-report gold logits quant fp32)))
             (cond
               ((eq (car p) 'err) (cons m1 p))
               ((json/json-false-p (map-get-or (cdr p) "passed" nil))
                (print-err (cat "parity: " (json/encode (cdr p))))
-               (cons m1 (cons 'err "parity tolerance exceeded")))
+               (cons m1 (cons 'err (cat quant " parity tolerance exceeded"))))
               (t (let ((tm (if bench (samples! link m1 req 31 nil) (cons 'ok (cons m1 nil)))))
                    (if (eq (car tm) 'err) (cons (car (cdr tm)) (cons 'err (cdr (cdr tm))))
-                     (cons (car (cdr tm)) (cons 'ok (map "parity" (cdr p)
-                       "latency" (latency-report (cdr (cdr tm)) gold) "items" n "tasks" nt)))))))))))))
+                     (let ((report (map "parity" (cdr p) "latency" (latency-report (cdr (cdr tm)) gold)
+                                        "items" n "tasks" nt)))
+                       (cons (car (cdr tm)) (cons 'ok (make-verification report logits))))))))))))))
 
 ;; Parses and checks the same request body as production serving, then frees every resident handle.
 (def- verify-model! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (m sq/ServeModel)
-                      (gold (list any)) (quant str) (bench bool)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+                      (gold (list any)) (quant str) (bench bool) (fp32 (list f64)))
+  -> (pair sym any) (!io !fs !fs-ro !net !try)
   (let* ((schema (sq/servemodel-schema m))
          (p (rs/parse-predict-request-schema (if (null gold) (synthetic schema) (car gold)) schema 256))
-         (r (if (eq (car p) 'err) (cons m p) (run-request! link m (cdr p) gold quant bench)))
-         (_ (sq/free-model-with! link (car r))) (report (cdr r)))
-    (if (eq (car report) 'err) report
-      (cons 'ok (put (cdr report) "measured_resident_bytes" (sq/servemodel-active-bytes m))))))
+         (r (if (eq (car p) 'err) (cons m p) (run-request! link m (cdr p) gold quant bench fp32)))
+         (_ (sq/free-model-with! link (car r))) (v (cdr r)))
+    (if (eq (car v) 'err) v
+      (let ((result (cdr v)))
+        (cons 'ok (make-verification (put (verification-report result) "measured_resident_bytes"
+                                        (sq/servemodel-active-bytes m)) (verification-logits result)))))))
 
-;; Measures daemon resource usage after release and rejects resource leaks.
-(def- verify-session! ((sess rt/RtSession) (out str) (quant str) (gold (list any)) (bench bool))
-  -> (pair sym any) (!io !fs !fs-ro !net !try !dyn)
-  (let* ((link (live-link sess)) (engine (or (sq/engine-from-string quant) 'fused))
+;; Loads one engine at a time and checks that its handles are released before any second pass.
+(def- verify-pass! ((sess rt/RtSession) (link (sq/RtLink (!io !fs !fs-ro !net !try))) (out str)
+                     (quant str) (gold (list any)) (bench bool) (fp32 (list f64)))
+  -> (pair sym any) (!io !fs !fs-ro !net !try)
+  (let* ((engine (or (sq/engine-from-string quant) 'fused))
          (r (sq/load-model-bundle-with! link out engine))
-         (v (if (eq (car r) 'err) r (verify-model! link (cdr r) gold quant bench))))
+         (v (if (eq (car r) 'err) r (verify-model! link (cdr r) gold quant bench fp32))))
     (if (eq (car v) 'err) v
       (let ((info (rt/rt-info sess)))
         (cond
           ((eq (car info) 'err) info)
           ((not (equal (map-get-or (cdr info) "active_handles" "") "0"))
            (cons 'err (cat "daemon did not release all handles: " (map-get-or (cdr info) "active_handles" "unknown"))))
-          (t (cons 'ok (put (cdr v) "active_handles_after_free" 0))))))))
+          (t v))))))
+
+;; Always checks staged FP32 weights against golden before loading a quantized engine.
+;; Bench-only runs need only the requested engine, and only that engine is timed.
+(def- verify-session! ((sess rt/RtSession) (out str) (quant str) (gold (list any)) (bench bool))
+  -> (pair sym any) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((link (live-link sess)) (dual (and (not (null gold)) (not (equal quant "fp32"))))
+         (first (verify-pass! sess link out (if dual "fp32" quant) gold (and bench (not dual)) nil)))
+    (if (eq (car first) 'err) first
+      (let* ((fp (cdr first))
+             (r (if dual (verify-pass! sess link out quant gold bench (verification-logits fp)) first)))
+        (if (eq (car r) 'err) r
+          (let ((report (put (verification-report (cdr r)) "active_handles_after_free" 0)))
+            (cons 'ok (if dual (put report "fp32_parity" (get (verification-report fp) "parity")) report))))))))
 
 ;; Runs the verifier in a private daemon session and always stops it, even on an exception.
 (def- verify! ((out str) (quant str) (gold (list any)) (bench bool)) -> (pair sym any)
@@ -235,11 +285,11 @@
 ;; Prints a stable JSON record plus a compact human-readable Markdown table.
 (def- report! ((receipt (map str any))) -> bool !io
   (let* ((v (get receipt "verification")) (p (map-get-or v "parity" (map))) (lat (map-get-or v "latency" (map))))
-    (print "| Architecture | Engine | Max abs diff | Normalized RMS | Cosine | Daemon p50 µs | Speedup |")
+    (print "| Architecture | Engine | Max abs diff | Std-normalized RMS | Pearson | Daemon p50 µs | Speedup |")
     (print "|---|---|---:|---:|---:|---:|---:|")
     (print (cat "| " (get receipt "arch") " | " (get receipt "quant") " | "
                   (str (map-get-or p "max_abs_diff" "n/a")) " | " (str (map-get-or p "normalized_rms_diff" "n/a"))
-                  " | " (str (map-get-or p "cosine_sim" "n/a")) " | " (str (map-get-or lat "daemon_p50_us" "n/a"))
+                  " | " (str (map-get-or p "pearson" "n/a")) " | " (str (map-get-or lat "daemon_p50_us" "n/a"))
                   " | " (str (map-get-or lat "speedup" "n/a")) " |"))
     (print (json/encode receipt))
     t))
