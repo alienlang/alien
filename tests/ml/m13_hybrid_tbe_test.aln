@@ -805,8 +805,8 @@
          (_a (write-table-file! ap acc 'f32))
          (cfg (ht/make-hybridtbeconfig 1 dim 1 dtype 'rw wp ap))
          (table (assert-ok "hot create" (hrt/hybrid-tbe-create! sess cfg)))
-         (grad (make-table (fx* dim 3) 'f32))
-         (ref (check-bwd-step! sess table weights acc (repeat-hot 512 nil) (list 0 1 4 512)
+         (grad (make-table (fx* dim 4) 'f32))
+         (ref (check-bwd-step! sess table weights acc (repeat-hot 512 nil) (list 0 1 1 4 512)
                                mode grad dim 0.25 1.0e-5 dtype 1 "hot row")))
     (assert-ok "hot flush" (hrt/hybrid-tbe-flush! sess table))
     (assert-eq "hot exact weights" (pack-table-bytes (car ref) dtype) (read-file wp))
@@ -1108,6 +1108,91 @@
   (assert-ok "bf16 accumulator is per row, not per lane"
              (ht/hybrid-tbe-config-validate (ht/make-hybridtbeconfig 5000000 4096 10 'bf16 'rw "weights" "acc"))))
 
+;; Replicates a small CSR fixture across disjoint row/offset ranges.
+(def- cpu-tile-i64 ((v !i64-vec) (tile (list i64)) (n i64) (stride i64) (i i64)) -> !i64-vec
+  (if (fx= i n)
+    v
+    (let* ((width (len tile))
+           (x (fx+ (nth (fxmod i width) tile) (fx* (fx/ i width) stride))))
+      (cpu-tile-i64 (put v i x) tile n stride (fx+ i 1)))))
+
+;; Reuses the small reference gradient verbatim in each independent tile.
+(def- cpu-tile-f32 ((v !f32-vec) (tile f32-vec) (n i64) (i i64)) -> !f32-vec
+  (if (fx= i n)
+    v
+    (cpu-tile-f32 (put v i (f32-vec-ref tile (fxmod i (len tile)))) tile n (fx+ i 1))))
+
+;; Compares every bag against the small reference, including empty bags and the SIMD tail.
+(def- check-cpu-tiles ((got f32-vec) (tile f32-vec) (n i64) (i i64)) -> bool
+  (cond
+    ((fx= i n) t)
+    ((fx= (bc/f32-to-bits (f32-vec-ref got i)) (bc/f32-to-bits (f32-vec-ref tile (fxmod i (len tile)))))
+     (check-cpu-tiles got tile n (fx+ i 1)))
+    (t (error (cat "CPU hybrid worker parity at lane " (str i))))))
+
+;; Exercises both CPU pool dispatches with thousands of distinct rows. Repeated
+;; IDs and mixed bag lengths within each tile test the exact ordered FP32 fold.
+(def- test-cpu-tiles! ((sess rt/RtSession) (dtype sym)) (!io !fs !fs-ro !net !try)
+  (let* ((dim 129)
+         (tiles 1536)
+         (rows (fx* tiles 4))
+         (ids '(0 1 0 2 1 0 2 2 3 3))
+         (offs '(0 0 4 7 9 10))
+         (dout (make-table (fx* 5 dim) 'f32))
+         (ref (ref-bwd (make-zeros (fx* 4 dim)) (make-zeros 4) dout ids offs dim 'mean 0.1 0.00001 dtype 4))
+         (ref2 (ref-bwd (car ref) (car (cdr ref)) dout ids offs dim 'mean 0.1 0.00001 dtype 4))
+         (expected (ref-fwd (car ref2) ids offs 'mean dim))
+         (n (fx* tiles 10))
+         (m (fx+ (fx* tiles 5) 1))
+         (lanes (fx* (fx- m 1) dim))
+         (table (assert-ok "CPU tiled table" (hrt/hybrid-tbe-create! sess (ht/make-hybridtbeconfig rows dim rows dtype 'ram "-" "-"))))
+         (ix (assert-ok "CPU tiled IDs" (rt/rt-upload-i64 sess (cpu-tile-i64 (i64-vec-make n 0) ids n 4 0))))
+         (os (assert-ok "CPU tiled offsets" (rt/rt-upload-i64 sess (cpu-tile-i64 (i64-vec-make m 0) '(0 0 4 7 9) m 10 0))))
+         (g (assert-ok "CPU tiled gradient" (rt/rt-upload-f32 sess (cpu-tile-f32 (f32-vec-make lanes 0.0) dout lanes 0))))
+         (updated (assert-ok "CPU tiled backward" (hrt/hybrid-tbe-bwd-adagrad! sess table ix os 'mean g 0.1 0.00001)))
+         (updated2 (assert-ok "CPU tiled backward 2" (hrt/hybrid-tbe-bwd-adagrad! sess table ix os 'mean g 0.1 0.00001)))
+         (out (assert-ok "CPU tiled forward" (hrt/hybrid-tbe-fwd! sess table ix os 'mean)))
+         (got (assert-ok "CPU tiled download" (rt/rt-download-f32 sess out))))
+    (assert-eq "CPU tiled updated rows" rows updated)
+    (assert-eq "CPU tiled updated rows 2" rows updated2)
+    (assert-eq "CPU tiled result length" lanes (len got))
+    (check-cpu-tiles got expected lanes 0)
+    (assert-ok "CPU tiled table free" (hrt/hybrid-tbe-free! sess table))
+    (rt/rt-free sess out)
+    (rt/rt-free sess g)
+    (rt/rt-free sess os)
+    (rt/rt-free sess ix)
+    (print (cat "  [OK] exact CPU tiled forward/backward " (str dtype)))))
+
+;; Checks masked BF16 stores at both the vector body and scalar tail. Only
+;; the active signaling NaN must quiet; zero gradients must not touch -0.
+(def- test-cpu-bf16-mask! ((sess rt/RtSession) (tmpdir str)) (!io !fs !fs-ro !net !try)
+  (let* ((path (sh/path-join tmpdir "masked-bf16.bin"))
+         ;; Little-endian BF16 lanes: -0, 1, sNaN (payload 1), zeros, -0.
+         (weights (cat (bytes-u32 1065385984) (bytes-u32 32641)
+                       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                       (bytes-byte 0) (bytes-byte 128)))
+         (_ (write-file path weights))
+         (cfg (ht/make-hybridtbeconfig 1 17 1 'bf16 'rw path "-"))
+         (table (assert-ok "masked BF16 create" (hrt/hybrid-tbe-create! sess cfg)))
+         (ix (upload-ids! sess '(0) t))
+         (os (upload-offs! sess '(0 1) nil))
+         ((v !f32-vec) (f32-vec-make 17 0.0))
+         (g (assert-ok "masked BF16 gradient" (rt/rt-upload-f32 sess (put (put v 1 0.5) 2 0.5)))))
+    (assert-eq "masked BF16 updated row" 1 (assert-ok "masked BF16 backward"
+                                                       (hrt/hybrid-tbe-bwd-adagrad! sess table ix os 'sum g 0.1 0.00001)))
+    (assert-ok "masked BF16 flush" (hrt/hybrid-tbe-flush! sess table))
+    (let ((out (read-file path)))
+      (assert-eq "masked BF16 vector -0" (sub weights 0 2) (sub out 0 2))
+      (assert-eq "masked BF16 tail -0" (sub weights 32 34) (sub out 32 34))
+      (assert-eq "masked BF16 quiet NaN" 32705 (fxand (bytes-u32-at out 4) 65535)))
+    (assert-ok "masked BF16 free" (hrt/hybrid-tbe-free! sess table))
+    (rt/rt-free sess g)
+    (rt/rt-free sess os)
+    (rt/rt-free sess ix)
+    (print "  [OK] masked BF16 preserves zero-gradient bits")))
+
 ;; Runs every gate for backend, reporting skips for unavailable pieces.
 (def run-gates! (sess backend tmpdir) (!io !fs !fs-ro !net !exec !try)
   (test-validation)
@@ -1133,6 +1218,9 @@
   (test-hot-row! sess tmpdir 129 'f32 'mean)
   (test-hot-row! sess tmpdir 129 'bf16 'mean)
   (test-hot-row! sess tmpdir 256 'f32 'sum)
+  (if (equal backend "cpu")
+    (progn (test-cpu-tiles! sess 'f32) (test-cpu-tiles! sess 'bf16) (test-cpu-bf16-mask! sess tmpdir))
+    nil)
   (if (equal backend "cuda")
     (progn
       (test-pipelined-prefetch! sess tmpdir)
