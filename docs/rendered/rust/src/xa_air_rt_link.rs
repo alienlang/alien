@@ -532,6 +532,7 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_copy_at", 5, "rt_ffi_copy_at"],
         vec!["ffi_scan_copy_json_str", 6, "rt_ffi_scan_copy_json_str"],
         vec!["ffi_parse_i64_to", 5, "rt_ffi_parse_i64_to"],
+        vec!["ffi_parse_f64_to", 5, "rt_ffi_parse_f64_to"],
         vec!["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
         vec!["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
         vec!["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],

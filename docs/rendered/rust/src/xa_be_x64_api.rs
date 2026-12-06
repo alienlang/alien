@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2580,6 +2580,27 @@ pub fn xa_be_x64_nogc_fixture_cli() -> Val {
     let obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None);
     xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj));
     0
+}
+
+/// Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+pub fn xa_be_x64_emit_air_raw_elf(forms: Val) -> Val {
+    let pr = xa_air_parse_mod(head(forms));
+    let cr = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
+    } else {
+        xa_air_err(concat("parse: ", tail(pr).to_string()))
+    };
+    if al_truthy(&(xa_air_err_p(cr))) {
+        panic!("{}", concat("xa-be-x64-emit-air-raw-elf: ", tail(cr).to_string()));
+    } else {
+        let drv = xa_norm_insts(head(tail(forms)));
+        let dat = xa_append_fast(
+            xa_norm_insts(nth(2, forms)),
+            xa_norm_insts(reverse(xa_cmod_xcmdata(nth(1, tail(cr)))))
+        );
+        let code = xa_append_fast(drv, xa_norm_insts(xa_obj_flatten_irs_rev(nth(0, tail(cr)), None)));
+        xa_emit_elf_packed(code, dat, 0)
+    }
 }
 
 /// Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.

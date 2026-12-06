@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 934 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 933 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3201,6 +3201,8 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{6, 6, "rt_ffi_scan_copy_json_str", "ffi"}
 	} else if alEqual(hn, "ffi-parse-i64-to") {
 		return []any{5, 5, "rt_ffi_parse_i64_to", "ffi"}
+	} else if alEqual(hn, "ffi-parse-f64-to") {
+		return []any{5, 5, "rt_ffi_parse_f64_to", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec") {
 		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec-into!") {
@@ -3856,36 +3858,42 @@ func xaAirLEmitTupRetguard(v any, n any, bok0 any, bfail any, st any) any {
 	trr := xaAirLGuardFailBlk("tgtr_", bfail, alTail(okr))
 	bok := alHead(okr)
 	btr := alHead(trr)
-	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
-	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
-	vvr := xaAirLEmit1(
-		"tgv",
-		"val",
-		"h.refine",
-		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", "vec"}}},
-		st2,
-	)
-	lnr := xaAirLEmit1(
-		"tgln",
-		"i64",
-		"l.load",
-		[]any{
-			[]any{alSym("imm-type"), "i64"},
-			[]any{alSym("var"), alHead(vvr)},
-			[]any{alSym("imm-i"), 3},
-		},
-		alTail(vvr),
-	)
-	lck := xaAirLEmit1(
-		"tglk",
-		"b1",
-		"l.eq",
-		[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), n}},
-		alTail(lnr),
-	)
-	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), bok, btr), alTail(lck))
-	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
-	return alCons(alHead(vvr), __th_2)
+	if (n == nil) {
+		__th_1 := xaAirLEmitPlainVecGuardBr(v, bok, btr, alTail(trr))
+		__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+		return alCons(v, __th_2)
+	} else {
+		st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
+		st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
+		vvr := xaAirLEmit1(
+			"tgv",
+			"val",
+			"h.refine",
+			[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", "vec"}}},
+			st2,
+		)
+		lnr := xaAirLEmit1(
+			"tgln",
+			"i64",
+			"l.load",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				[]any{alSym("var"), alHead(vvr)},
+				[]any{alSym("imm-i"), 3},
+			},
+			alTail(vvr),
+		)
+		lck := xaAirLEmit1(
+			"tglk",
+			"b1",
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), n}},
+			alTail(lnr),
+		)
+		__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), bok, btr), alTail(lck))
+		__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+		return alCons(alHead(vvr), __th_2)
+	}
 }
 
 // Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
@@ -13640,11 +13648,15 @@ func xaAirLVnPfxP(s any, p any) any {
 // Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 // when the suffix is not a decimal count.
 func xaAirLVnMk(kind any, ns any) any {
-	n := xaAirLParseUint(ns)
-	if (n == nil) {
-		return nil
+	if alTruthy(xaVecnSymSuffixP(ns)) {
+		return alCons(kind, nil)
 	} else {
-		return alCons(kind, n)
+		n := xaAirLParseUint(ns)
+		if (n == nil) {
+			return nil
+		} else {
+			return alCons(kind, n)
+		}
 	}
 }
 
@@ -13694,6 +13706,8 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 		return []any{alSym("__xa_b_stringp"), varSym}
 	} else if alEqual(pt, "sym") {
 		return []any{alSym("__xa_b_symbolp"), varSym}
+	} else if alTruthy(xaSymLitP(pt)) {
+		return xaSymGuardAst(varSym, xaSymLitName(pt))
 	} else if alEqual(pt, "pair") {
 		return []any{alSym("__xa_b_pairp"), varSym}
 	} else if alEqual(pt, "list") {
@@ -13733,20 +13747,22 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 func xaAirLCmodStructGuardNonopt(varSym any, pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
+	} else if alTruthy(xaSymLitP(pt)) {
+		return xaSymGuardAst(varSym, xaSymLitName(pt))
 	} else if (!(xaAirLVnSpec(pt) == nil)) {
 		sp := xaAirLVnSpec(pt)
 		if alEqual(alHead(sp), "vec") {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				[]any{alSym("__xa_plain_vec_p"), varSym},
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, alTail(sp)},
-			}
+				[]any{alSym("__xa_b_vec-len"), varSym},
+				alTail(sp),
+			)
 		} else {
-			return []any{
-				alSym("and"),
+			return xaVecnGuardAndLen(
 				xaAirLCmodPrimGuardExpr(varSym, alHead(sp)),
-				[]any{alSym("__xa_b_fx="), []any{alSym("__xa_b_len"), varSym}, alTail(sp)},
-			}
+				[]any{alSym("__xa_b_len"), varSym},
+				alTail(sp),
+			)
 		}
 	} else if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "tup:")) {
 		n := xaAirLParseUint(alSub(pt, 4, alLen(pt)))
@@ -14052,7 +14068,8 @@ func xaAirLCmodWrapParamGuardsRev(rparams []any, rptypes []any, body []any, cmod
 	} else {
 		p := alHead(rparams)
 		pt := alHead(rptypes)
-		g := xaAirLCmodStructGuardExpr(p, pt, cmod)
+		g0 := xaAirLCmodStructGuardExpr(p, pt, cmod)
+		g := xaVecnJoinGuard(g0, xaVecnParamLenGuard(p, pt, alTail(rparams), alTail(rptypes)))
 		nbody := func() any {
 			if (g == nil) {
 				return body
@@ -14184,6 +14201,8 @@ func xaAirLCmodTypeSymName(tc any, allowbig any) any {
 		return "i64"
 	} else if (!(xaAirLVnSpec(tc) == nil)) {
 		return nil
+	} else if alTruthy(xaSymLitP(tc)) {
+		return nil
 	} else if stringp(tc) {
 		if (((alLen(tc) >= 7) && alEqual(alSub(tc, 0, 7), "struct:")) ||
 			((alLen(tc) >= 4) && alEqual(alSub(tc, 0, 4), "adt:")) ||
@@ -14269,6 +14288,8 @@ func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 		sp := xaAirLVnSpec(pt)
 		if alEqual(alHead(sp), "vec") {
 			return []any{alSym("tup"), alTail(sp)}
+		} else if (alTail(sp) == nil) {
+			return xaAirLCmodGuardKindStr(alHead(sp))
 		} else {
 			return []any{alSym("tvec"), alHead(sp), alTail(sp)}
 		}
@@ -14386,7 +14407,8 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 		ptypes := func() any { if (fthit == nil) { return nil }; return alHead(alTail(fthit)) }()
 		rtype := func() any { if (fthit == nil) { return 0 }; return alTail(alTail(fthit)) }()
 		sguard := xaAirLCmodStructRetGuard(rtype, cmod)
-		guardP := xaAirLCmodHasStructParamP(ptypes, cmod)
+		symret := func() any { if (sguard == nil) { return xaAirLCmodStructGuardExpr(alSym("__air_ret"), rtype, cmod) }; return nil }()
+		guardP := alOr((!(symret == nil)), func() any { return xaAirLCmodHasStructParamP(ptypes, cmod) })
 		renameP := alAnd(guardP, func() any { return xaAirLCmodAnyReservedParamP(oparams0) })
 		params0 := func() any { if alTruthy(renameP) { return xaAirLCmodGuardFreshParams(oparams0, 0, nil) }; return oparams0 }()
 		body1 := func() any { if alTruthy(renameP) { return []any{alCons(alSym("let"), alCons(xaTraceParamBnds(oparams0, params0, nil), obody1))} }; return obody1 }()
@@ -14394,12 +14416,13 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 		tr := func() any { if alTruthy(tracedP) { return xaMaybeTraceFn(fname, params0, body1, cmod) }; return alCons(params0, body1) }()
 		useParams := alHead(tr)
 		body3 := alTail(tr)
+		body3r := xaVecnWrapRetGuards(body3, rtype, symret, useParams, ptypes, cmod)
 		body4 := func() any {
 			if (!alTruthy(guardP)) {
-				return body3
+				return body3r
 			} else {
 				rp := xaAirLCmodRevParamTypes(useParams, ptypes, nil, nil)
-				return xaAirLCmodWrapParamGuardsRev(alHead(rp), alTail(rp), body3, cmod)
+				return xaAirLCmodWrapParamGuardsRev(alHead(rp), alTail(rp), body3r, cmod)
 			}
 		}()
 		body := xaAirLStripContracts(body4)
@@ -14458,7 +14481,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 					func() any { if alTruthy(guardP) { return xaAirLCmodRawStructParams(useParams, ptypes, cmod, nil) }; return nil }(),
 					xaAirLCmodUniqParams(fname, useParams, cmod),
 				)
-				sgi := func() any { if (alTruthy(guardP) && (!alTruthy(tracedP))) { return []any{body3, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, nil)} }; return nil }()
+				sgi := func() any { if (alTruthy(guardP) && (!alTruthy(tracedP))) { return []any{body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, nil)} }; return nil }()
 				return xaAirOk(
 					[]any{
 						fname,
@@ -16726,7 +16749,7 @@ func xaAirLCwHookNameP(nm string) bool {
 }
 
 // A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
-// wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+// wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
 func xaAirLCwGuards(d any) any {
 	sg := func() any { if (xaListLen(d) > 12) { return nth(12, d) }; return nil }()
 	if (sg == nil) {
@@ -16952,23 +16975,10 @@ func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 	}
 }
 
-// Parameter types with each dropped struct parameter's type replaced by untyped `0`.
-func xaAirLCwDropTypes(pts any, drops any, acc any) any {
-	if (pts == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirLCwDropTypes(
-			alTail(pts),
-			func() any { if pairp(drops) { return alTail(drops) }; return nil }(),
-			alCons(func() any { if (pairp(drops) && alTruthy(alHead(drops))) { return 0 }; return alHead(pts) }(), acc),
-		)
-	}
-}
-
-// Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+// Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
 // leaving out the struct guards of the dropped parameters.
 func xaAirLCwRewrapBody(sgi any, drops any, cmod any) any {
-	rp := xaAirLCmodRevParamTypes(nth(1, sgi), xaAirLCwDropTypes(nth(2, sgi), drops, nil), nil, nil)
+	rp := xaAirLCmodRevParamTypes(nth(1, sgi), xaVecnCwDropTypes(nth(2, sgi), drops, nil), nil, nil)
 	return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(alHead(rp), alTail(rp), nth(0, sgi), cmod))
 }
 

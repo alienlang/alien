@@ -626,7 +626,9 @@ xar_cge_m_twin(
 # Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 def xar_go_render_defun_env(form, kind_tag, env0, stbl):
     _fn_sym, fn_raw, tparams0 = xar_split_fn_hdr(head(tail(form)))
-    tparams, evars = xar_partition_tparams(tparams0)
+    tparams_all, evars = xar_partition_tparams(tparams0)
+    lenvs = xar_t12_len_tparams(form, tparams_all)
+    tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None)
     params = head(tail(tail(form)))
     rest = tail(tail(tail(form)))
     kw = xar_env_kw(env0)
@@ -638,7 +640,8 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
         else base_fn
     )
     mod_ctx = xar_env_to_mod_ctx(env0)
-    tvars, tpset = xar_disambig_tparams(tparams, kw, True)
+    tvars, tpset0 = xar_disambig_tparams(tparams, kw, True)
+    tpset = xar_t12_tpset_with_lens(tpset0, lenvs)
     bounds = xar_tparam_bounds(tparams, xar_hdr_constraints(head(tail(form))), None)
     tdecl = xar_go_fmt_tparams_decl(tvars, None)
     req_note = (

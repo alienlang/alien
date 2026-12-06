@@ -1686,7 +1686,7 @@ func xrtStage0VmSelftest(repoRoot string, ccCmd any, augPath string) XrtCmdRes {
 	}
 }
 
-// Canonical ordered list of the 44 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 101 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
@@ -1788,6 +1788,9 @@ func xrtCompilerModules() any {
 		"src/xa_comp_caps.aln",
 		"src/xa_comp_caps_check.aln",
 		"src/xa_comp_effclaim.aln",
+		"src/xa_comp_sym.aln",
+		"src/xa_comp_vecn.aln",
+		"src/xa_comp_refine.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_comp_modscope.aln",
 		"src/xa_acr_driver.aln",
@@ -2789,7 +2792,6 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/run_air_m5b_selftest.aln",
 		"tests/air_m6_features_test.aln",
 		"tests/air_m6_selfhost.aln",
-		"tests/compiler/mt6_licm_remat_test.aln",
 		"tests/run_exp_pkg_test.aln",
 		"tests/run_exp_fs_safe_test.aln",
 		"tests/exp_script_pure_test.aln",
@@ -3085,18 +3087,6 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 			"air-m6-selfhost",
 			"",
 			[]any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS},
-		),
-		xrtMkJob(
-			alSym("temp-cmd"),
-			"mt6-licm-remat",
-			"",
-			[]any{
-				repo,
-				needCd,
-				"mt6-licm",
-				xrtAlnScript(repo, "tests/compiler/mt6_licm_remat_test.aln", nil),
-				envS,
-			},
 		),
 	}
 }

@@ -46,12 +46,14 @@
             (moff i64 (sar (val->i64 off_v) 3)))
        (if (or (<= mlen 0) (< moff 0) (!= (and moff 4095) 0))
          (ret (fix-word (shl -22 3))))
-       ;; fstat guard: verify offset + len <= st_size to prevent SIGBUS past EOF.
+       ;; fstat guard: require regular file and verify offset + len <= st_size to prevent SIGBUS past EOF.
        (let ((st ptr (alloca 48)))
          (let ((src i64 (call "rt_w1s_stat_fd" fd st)))
            (if (!= src 0) (ret (fix-word (shl -22 3))))
-           (let ((st_size i64 (load i64 st 8)))
-             (if (or (<= st_size 0) (u> moff st_size) (u> mlen (- st_size moff)))
+           (let* ((st_mode i64 (load i64 st 0))
+                  (st_size i64 (load i64 st 8)))
+             (if (or (!= (and st_mode 61440) 32768)
+                     (<= st_size 0) (u> moff st_size) (u> mlen (- st_size moff)))
                (ret (fix-word (shl -22 3))))
              (call-void "rt_w1u_lock")
              (let* ((slot_idx i64 -1) (si i64 0))

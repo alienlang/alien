@@ -41,9 +41,9 @@ export class AlienWebHost {
     const v = new DataView(this.mem.buffer, this.outPtr, 32), u = (o) => v.getUint32(o, true);
     return { status: v.getInt32(0, true), flags: u(4), token: v.getBigUint64(8, true), ptr: u(16), len: u(20), meta0: u(24) };
   }
-  okOut(o) { return o.status === 0 && o.ptr + o.len <= this.mem.buffer.byteLength; }
-  span(o) {
-    if (!this.okOut(o)) this.fault("bad AmWasmOut");
+  okOut(o, st = 0) { return o.status === st && o.ptr + o.len <= this.mem.buffer.byteLength; }
+  span(o, st = 0) {
+    if (!this.okOut(o, st)) this.fault("bad AmWasmOut");
     return new Uint8Array(this.mem.buffer).slice(o.ptr, o.ptr + o.len);
   }
   write(kind, b) {
@@ -170,7 +170,7 @@ export class AlienWebHost {
       const o = this.out();
       if (o.flags !== 2) this.fault("measure out");
       if (o.meta0 !== this.envGen) { this.call("am_wasm_abort", o.token, 1); this.viewport(); return 0; }
-      const m = this.measurer.measureAmmq(this.span(o), this.envGen);
+      const m = this.measurer.measureAmmq(this.span(o, 1), this.envGen);
       if (!this.write(2, m)) this.fault("ammr cap");
       rc = this.call("am_wasm_provide_measures", o.token, m.length);
       if (rc < 0 && this.call("am_wasm_turn_state") === 3) { this.call("am_wasm_abort", o.token, 1); return rc; }
@@ -181,7 +181,7 @@ export class AlienWebHost {
     const o = this.out(), retry = () => (recovery ? false : this.recover());
     if (o.flags !== 1) this.fault("patch out");
     let prep;
-    try { prep = prepare(decodeAmbp(this.span(o), this.profile), this.rec.committed, this.ledger); } catch (e) {
+    try { prep = prepare(decodeAmbp(this.span(o, 2), this.profile), this.rec.committed, this.ledger); } catch (e) {
       if (!(e instanceof AmInvalid)) throw e;
       this.call("am_wasm_abort", o.token, 1);
       if (this.breaker.hit()) this.fault("validation breaker");

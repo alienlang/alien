@@ -8447,6 +8447,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-span-eq") ||
                     (nm == "ffi-scan-copy-json-str") ||
                     (nm == "ffi-parse-i64-to") ||
+                    (nm == "ffi-parse-f64-to") ||
                     (nm == "ffi-read-f64-vec") ||
                     (nm == "ffi-read-f64-vec-into!") ||
                     (nm == "ffi-write-f64-vec") ||

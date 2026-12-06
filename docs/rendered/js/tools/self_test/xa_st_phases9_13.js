@@ -2159,7 +2159,7 @@ function xatP10PerfSrc() {
       "(def p10-run-all ()",
       "  (let* (((va p10v3) (make-p10v3 (f64 1) (f64 2) (f64 3)))",
       "         ((vb p10v3) (make-p10v3 (f64 4) (f64 5) (f64 6)))",
-      "         ((va2 p10v3) (put va 1 (f64 9)))",
+      "         ((va2 p10v3) (p10v3-with-x va (f64 9)))",
       "         ((vz1 p10v3) (make-p10v3 (f64 0) (f64 2) (f64 3)))",
       "         ((vz2 p10v3) (make-p10v3 (f64* (f64 0) (f64 -1)) (f64 2) (f64 3)))",
       "         ((iv0 i64-vec) (i64-vec-make 4 10))",
@@ -2871,7 +2871,7 @@ function xatRunPhase10(cfg, td) {
 function xatP11SimdI64Src() {
   return stringJoin(
     [
-      "(struct p11span (lo i64) (hi i64))",
+      "(struct p11span (lo i64) (hi i64))\n(def- p11-dyn ((x any)) -> any x)",
       "(def- p11-seq-list ((i i64) (n i64) (base f64) (acc list)) -> list",
       "  (if (fx>= i n)",
       "    (reverse acc)",
@@ -2895,9 +2895,9 @@ function xatP11SimdI64Src() {
       "          (f64->int (f64-vec-sum fxp)))))",
       "(def p11-run-a () !fs-ro",
       "  (let* ((s0 (make-p11span 10 20))",
-      "         (s1 (put s0 1 99))",
+      "         (s1 (p11span-with-lo s0 99))",
       "         (s2 (p11span-with-hi s0 42))",
-      "         (sb (put s0 1 \"str\"))",
+      "         (sb (put (p11-dyn s0) 1 \"str\"))",
       "         (tn (+ 1152921504606846976 9876543210))",
       "         (tbig (+ tn 1234567))",
       "         (st (make-p11span tn tbig))",

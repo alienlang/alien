@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: `-> (f64-vec N)` propagates the literal length through the call, so the result of a generic
+;; call is accepted where an exactly-4-element vector is required.
+(def (scale N) ((v (f64-vec N)) (k f64)) -> (f64-vec N) (f64-vec-scale v k))
+(def take4 ((v (f64-vec 4))) -> f64 (f64-vec-sum v))
+(def main () -> f64 (take4 (scale (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) 2.0)))

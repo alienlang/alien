@@ -1282,7 +1282,7 @@ function xanVcEvalLambda(expr, env, st, genv, expK) {
                   const fnK = cons(sym("fn"), cons(pkinds, finalRk));
                   const stCnt = xanStWithCounts(st, al_wrap((baseVc + al_at(chk, 1n))), al_wrap((baseCert + al_at(chk, 2n))));
                   const lamDesc = [pnames, pkinds, pguards, hasRet, finalRk, body, env];
-                  const ar = xanStAllocFresh(stCnt, [sym("var"), "__lambda", fnK, lamDesc]);
+                  const ar = xanStAllocFresh(stCnt, [sym("var"), "__lambda", xanT12TermKindView(fnK), lamDesc]);
                   return cons(true, [[head(ar), fnK, tail(ar)]]);
                 })()
               );
@@ -1485,11 +1485,18 @@ function xanVcEvalApp(hd, args, alen, expr, env, st, genv, expK) {
     return cons(null, ("Hygiene violation: cannot call local variable '" + al_str(hd) + "'"));
   } else if (al_eq(hd, sym("__xan_float"))) {
     return cons(null, "Unsupported float literal syntax in Alien");
+  } else if (((al_eq(hd, sym("vec-set")) || al_eq(hd, sym("pvec-set")) || al_eq(hd, sym("put"))) &&
+    (alen >= 1n) &&
+    al_truthy(xanT12StructValuedP(head(args), env, xanGeSmap(genv), xanGeDmap(genv))))) {
+    return cons(
+      null,
+      ("Raw positional write (" + al_str(hd) + ") on a declared struct/ADT value is rejected: " + "it could install a field violating that type's declared invariant")
+    );
   } else if ((al_eq(hd, sym("quote")) && (alen === 1n))) {
     const qv = head(args);
     if (symbolp(qv)) {
       const ar = xanStLit(st, qv, sym("sym"));
-      return cons(true, [[head(ar), sym("sym"), tail(ar)]]);
+      return cons(true, [[head(ar), xanT12SymLitKind(qv), tail(ar)]]);
     } else if ((qv === null)) {
       const lk = (((!(expK === null)) && al_truthy(xanListKindP(expK))) ? expK : sym("empty-list"));
       const ar = xanStLit(st, null, lk);
@@ -1870,7 +1877,7 @@ function xanVcCaseOneKey(k, sv, sk, sts, macc, facc) {
         xanStAddLe(st, xanLinAdd(xanLinVarC(sv, -1n), xanLinConst((k + 1n)))),
         cons(xanStAddLe(st, xanLinAdd(xanLinVar(sv), xanLinConst((1n + (0n - k))))), facc)
       ));
-    } else if ((symbolp(k) && al_eq(sk, sym("sym")))) {
+    } else if ((symbolp(k) && al_eq(xanT12SymView(sk), sym("sym")))) {
       const lr = xanStLit(st, k, sym("sym"));
       return xanVcCaseOneKey(k, sv, sk, tail(sts), cons(xanStAddTeq(tail(lr), sv, head(lr)), macc), cons(xanStAddTne(tail(lr), sv, head(lr)), facc));
     } else if ((stringp(k) && al_eq(sk, sym("str")))) {
@@ -1918,7 +1925,14 @@ function xanVcCaseSplitSts(keys, sv, sk, sts, macc, facc) {
   }
 }
 
-/** Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee. */
+/**
+ * Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee.
+ * The Wave-T12 arm audit (closed-union membership and exhaustiveness) belongs to the scrutinee's DECLARED
+ * type, so it runs only at inline depth 0, on the function's own specification. Inside an inlined callee the
+ * scrutinee kind is narrowed by the call site (a literal `(idem 'get)` argument makes it the singleton
+ * `'get`), under which every arm for another member would read as unreachable; each callee is audited on its
+ * own spec pass instead, so nothing is lost by skipping it here.
+ */
 function xanVcEvalCaseBrs(cls, sbrs, env, genv, expK, acc) {
   if ((sbrs === null)) {
     return cons(true, reverse(acc));
@@ -1928,7 +1942,7 @@ function xanVcEvalCaseBrs(cls, sbrs, env, genv, expK, acc) {
       return cons(null, "Multi-value (values ...) cannot be used as case scrutinee");
     } else {
       return xanLetOk(
-        (r(xanVcEvalCaseClauses(cls, al_at(b, 0n), al_at(b, 1n), env, [al_at(b, 2n)], genv, expK, null)))(),
+        (_ex(((xanGeIdepth(genv) === 0n) ? xanT12CaseSymsetCheck(cls, al_at(b, 1n)) : cons(true, null))))(r(xanVcEvalCaseClauses(cls, al_at(b, 0n), al_at(b, 1n), env, [al_at(b, 2n)], genv, expK, null))),
         xanVcEvalCaseBrs(cls, tail(sbrs), env, genv, expK, xanRevAppend(r, acc))
       );
     }
@@ -2046,7 +2060,8 @@ function xanVcEvalConsBrs(brs, expK, acc) {
  * declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
  * in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
  */
-function xanFieldTypeGuardedP(ty, tps) {
+function xanFieldTypeGuardedP(ty0, tps) {
+  const ty = xanT12FtyBase(ty0);
   if (symbolp(ty)) {
     const s = stringDowncase(al_str(ty));
     return al_bool((!((!(member(ty, tps) === null)) ||
@@ -2146,10 +2161,11 @@ function xanVcEvalAdtCtor(cname, brs, genv, expK, acc) {
                     xanStAddIntFacts(se, aids, aks),
                     ("ADT " + al_str(cname) + " i64 field fix61")
                   )
-                )
+                ),
+                finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, al_str(cname)))
               ),
               (() => {
-                const sr = xanStSizeof(brng, cid);
+                const sr = xanStSizeof(finv, cid);
                 const s2 = xanVcAddAdtSizeofEq(
                   head(sr),
                   aids,
@@ -2310,9 +2326,10 @@ function xanVcEvalStructOp(sinfo, brs, genv, expK, acc) {
                       xanStAddIntFacts(se, aids, aks),
                       ("make-" + al_str(sn) + (al_truthy(isRaw) ? " i64 raw64" : " i64 fix61"))
                     )
-                  )
+                  ),
+                  finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, ("make-" + al_str(sn))))
                 ),
-                xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk, brng], acc))
+                xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk, finv], acc))
               );
             }
           }
@@ -2383,7 +2400,10 @@ function xanVcEvalStructOp(sinfo, brs, genv, expK, acc) {
                     ? xanStAddTeq(s1b, gid, nth(fidx, al_at(sd, 2n)))
                     : s1b
                 );
-                return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([gid, rk, s2], acc));
+                return xanLetOk(
+                  (asts(xanT12AccessorSts((al_truthy(xanUtdP(nth(0n, aks))) ? null : fty), gid, rk, s2, genv)))(),
+                  xanVcEvalStructOp(sinfo, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(asts, gid, rk, null), acc))
+                );
               })()
             );
           }
@@ -2435,13 +2455,24 @@ function xanVcEvalStructOp(sinfo, brs, genv, expK, acc) {
                     (al_str(sn) + "-with i64" + (al_truthy(isRaw) ? " raw64" : " fix61"))
                   )
                 ),
-                fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0n, brng, genv, null))
+                finv(
+                  xanT12ProveFieldInvs(
+                    [nth(fidx, fspecs)],
+                    [vid],
+                    [vk],
+                    brng,
+                    genv,
+                    (stringDowncase(al_str(sn)) + "-with-" + al_str(head(nth(fidx, fspecs))))
+                  )
+                ),
+                fr(xanVcBuildUpdatedFields(sn, fspecs, tpBind, sid, fidx, vid, 0n, finv, genv, null))
               ),
               (() => {
                 const fids = head(fr);
                 const s1 = tail(fr);
+                const rk2 = (al_truthy(xanUtdP(nth(0n, aks))) ? xanUtdKind(sk) : sk);
                 const ar = xanStApp(s1, ("smake:" + al_str(sn)), cons(sym("smake"), sn), fids, sk);
-                return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), sk, tail(ar)], acc));
+                return xanVcEvalStructOp(sinfo, tail(brs), genv, expK, cons([head(ar), rk2, tail(ar)], acc));
               })()
             );
           }
@@ -2493,7 +2524,7 @@ function xanVcInstFnSig(sig, aks, expK, smap, dmap, fname) {
       if ((head(ur1) === null)) {
         return xanErrCat("Return type mismatch in polymorphic call to ", al_str(fname));
       } else {
-        const tr = xanResolveTpArgs(fnTps, tail(ur1), null);
+        const tr = xanResolveTpArgs(fnTps, xanT12BindLengthTps(ptypes, retTy, fnTps, tail(ur1)), null);
         if ((head(tr) === null)) {
           return xanErrCat("Cannot infer type parameters in call to ", al_str(fname));
         } else {
@@ -2685,7 +2716,7 @@ function xanVcAllocParamsG(pnames, pkinds, pguards, idx, st, env, pids, adtPs, b
     const pk = head(pkinds);
     const pg = (pairp(pguards) ? head(pguards) : true);
     const nextPgs = (pairp(pguards) ? tail(pguards) : null);
-    const ar = xanStAllocFresh(st, [sym("var"), al_str(pn), xanStripUtd(pk)]);
+    const ar = xanStAllocFresh(st, [sym("var"), al_str(pn), xanT12TermKindView(xanStripUtd(pk))]);
     const vid = head(ar);
     const s1 = ((al_truthy(pg) && al_truthy(boundI64P) && al_eq(pk, sym("int"))) ? xanStAssumeRange(tail(ar), vid, xanFxMin(), xanFxMax()) : ((al_truthy(pg) && al_truthy(xanTupleKindP(pk))) ? xanStAssumeTupleLen(tail(ar), vid, pk) : tail(ar)));
     const bk = ((!al_truthy(pg)) ? xanUtdKind(pk) : ((al_truthy(xanBoolOrOptBoolP(pk)) || al_truthy(xanKindHasAnyP(pk))) ? xanUtdKind(pk) : pk));

@@ -902,7 +902,9 @@ func init() {
 // Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
-	tparams, evars := xarPartitionTparams(tparams0)
+	tparamsAll, evars := xarPartitionTparams(tparams0)
+	lenvs := xarT12LenTparams(form, tparamsAll)
+	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
@@ -910,7 +912,8 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	baseFn := xarGoSanitizeIdent(fnRaw, kw)
 	fnName := func() any { if ((!(cm == nil)) && (!(alTruthy(xarGoSoleModP(cm, stbl))))) { return xarGoFixHead(alCat(xarGoModFlatPfx(cm, kw), "__", baseFn), kw) }; return baseFn }()
 	modCtx := xarEnvToModCtx(env0)
-	tvars, tpset := xarDisambigTparams(tparams, kw, true)
+	tvars, tpset0 := xarDisambigTparams(tparams, kw, true)
+	tpset := xarT12TpsetWithLens(tpset0, lenvs)
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	reqNote := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return alCat("// requires: ", xarSanitizeComment(xarBoundsNote(tvars, bounds, stbl, kw, nil), nil), " (checked by Alien; Go reaches impls through the trait forwarders)\n") }; return "" }()

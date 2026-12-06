@@ -570,7 +570,7 @@
     (if (null lok)
       (values expr nil t nil nil)
       (let* ((psh (xao-shadow-add-params params shadow))
-             (piv0 (xao-intvars-update-binder-params params int-vars))
+             (piv0 (xao-intvars-update-binder-params-al params int-vars (xao-tctx-aliases epset)))
              (piv (xao-drop-setq-iv-list body has-setq piv0)))
         (bind (obody0 ok chg0 certs0)
           (xao-opt-expr-list body laws max-iters node-cap impure-fns psh piv has-setq epset nil nil t nil)
@@ -651,6 +651,36 @@
                ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc (sym (cat sn "-" fstr))))
                ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat sn "-with-" fstr)))))
           (xao-shadow-struct-fields sn (cdr fields) m2))))))
+
+;; A one-field struct body `(S (a b))` is ambiguous when `b` is a bare symbol that names no recognized field type
+;; and no type parameter: it reads either as one typed field `a : b` or as two untyped fields `a` and `b`. Returns
+;; the second reading's extra field specs, whose generated names may not exist at runtime, or nil when the parse is
+;; unambiguous.
+(def- xao-struct-ambiguous-extra (r2 (tpset xao-str-set))
+  (if (and (pairp r2) (null (cdr r2)) (pairp (car r2)) (not (pairp (car (car r2)))))
+    (let ((f0 (car r2)))
+      (if (and (xao-list-len-eq f0 2)
+               (xao-non-nil-sym-p (cadr f0))
+               (not (xao-known-field-type-p (cadr f0)))
+               (not (has tpset (string-downcase (str (cadr f0))))))
+        (cdr f0)
+        nil))
+    nil))
+
+;; Register the accessor and updater names of an AMBIGUOUS struct field reading as shadow-only (`'type`) entries:
+;; they still block a same-named builtin rewrite, but they never assert that the name is a defined total value, so
+;; a reference to one is not treated as non-trapping and cannot be dropped by an `if-same` style rewrite.
+(def- xao-shadow-struct-fields-uncertain ((sn str) (fields (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
+  (if (null fields)
+    acc
+    (let* ((fld (car fields))
+           (fsym (if (pairp fld) (car fld) fld)))
+      (if (not (symbolp fsym))
+        (xao-shadow-struct-fields-uncertain sn (cdr fields) acc)
+        (let* ((fstr (str fsym))
+               ((m1 xao-uniq-shadow-set) (xao-put-sym-type acc (sym (cat sn "-" fstr))))
+               ((m2 xao-uniq-shadow-set) (xao-put-sym-type m1 (sym (cat sn "-with-" fstr)))))
+          (xao-shadow-struct-fields-uncertain sn (cdr fields) m2))))))
 
 ;; Add auto-generated ADT variant field accessor (V-field) names to the top-level shadow map.
 (def xao-shadow-data-var-fields ((vn str) (fields (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
@@ -753,6 +783,19 @@
       ((xao-num-type-p base) 'ret-num)
       (t nil))))
 
+;; Alias-aware result taint: a declared `(type ...)` alias of `int` or `num`, plain, refined or generic, taints the
+;; result exactly like the builtin spelling, so a call or field read through an alias can never reach a fixnum-only
+;; or trusted custom rewrite as an untyped value.
+(def xao-decl-result-taint-kind-al (ty aliases)
+  (let ((k (xao-decl-result-taint-kind ty)))
+    (if (not (null k))
+      k
+      (let ((rk (xao-declared-type-kind-al ty aliases)))
+        (cond
+          ((eq rk 'exact-int) 'ret-exact-int)
+          ((eq rk 'num) 'ret-num)
+          (t nil))))))
+
 ;; Record a taint kind under both the exact and the lowercased spelling of a name, matching how shadow entries are
 ;; keyed, so a call site spelled either way is covered.
 (def- xao-taints-put-sym ((acc xao-sym-any-map) s k) -> xao-sym-any-map
@@ -771,48 +814,50 @@
 
 ;; Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 ;; The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
-(def- xao-taints-fields ((pfx str) (fields (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+(def- xao-taints-fields ((pfx str) (fields (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null fields)
     acc
     (let ((fld (car fields)))
       (if (not (and (pairp fld) (symbolp (car fld)) (pairp (cdr fld))))
-        (xao-taints-fields pfx (cdr fields) acc)
+        (xao-taints-fields pfx (cdr fields) acc aliases)
         (xao-taints-fields pfx (cdr fields)
           (xao-taints-put-sym acc (sym (cat pfx "-" (str (car fld))))
-            (xao-decl-result-taint-kind (cadr fld))))))))
+            (xao-decl-result-taint-kind-al (cadr fld) aliases))
+          aliases)))))
 
 ;; Record the field taints of every variant of an ADT declaration.
-(def- xao-taints-data-variants ((vs (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+(def- xao-taints-data-variants ((vs (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null vs)
     acc
     (let ((v (car vs)))
       (if (and (pairp v) (symbolp (car v)) (xao-proper-list-p (cdr v)))
-        (xao-taints-data-variants (cdr vs) (xao-taints-fields (str (car v)) (cdr v) acc))
-        (xao-taints-data-variants (cdr vs) acc)))))
+        (xao-taints-data-variants (cdr vs) (xao-taints-fields (str (car v)) (cdr v) acc aliases) aliases)
+        (xao-taints-data-variants (cdr vs) acc aliases)))))
 
 ;; Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
 ;; bodyless Wave-T9C spec `(m (params) -> R ...)`.
-(def- xao-taints-trait-member (m (acc xao-sym-any-map)) -> xao-sym-any-map
+(def- xao-taints-trait-member (m (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (cond
     ((not (and (pairp m) (xao-proper-list-p m) (pairp (cdr m)))) acc)
     ((xao-defun-head-p (car m))
      (if (fx>= (xao-proper-list-len m) 4)
-       (xao-taints-put-sym acc (xao-fn-hdr-name (cadr m)) (xao-decl-result-taint-kind (xao-defun-decl-ret-type m)))
+       (xao-taints-put-sym acc (xao-fn-hdr-name (cadr m))
+         (xao-decl-result-taint-kind-al (xao-defun-decl-ret-type m) aliases))
        acc))
     ((xao-non-nil-sym-p (car m))
      (let ((rest (cddr m)))
        (if (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
                 (equal (string-downcase (str (car rest))) "->")
                 (pairp (cdr rest)))
-         (xao-taints-put-sym acc (car m) (xao-decl-result-taint-kind (cadr rest)))
+         (xao-taints-put-sym acc (car m) (xao-decl-result-taint-kind-al (cadr rest) aliases))
          acc)))
     (t acc)))
 
 ;; Record the return taints of every member of a trait or impl block.
-(def- xao-taints-members ((ms (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+(def- xao-taints-members ((ms (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null ms)
     acc
-    (xao-taints-members (cdr ms) (xao-taints-trait-member (car ms) acc))))
+    (xao-taints-members (cdr ms) (xao-taints-trait-member (car ms) acc aliases) aliases)))
 
 ;; Add the module-qualified `m/name` spelling of every name a module body declares as tainted.
 (def- xao-taints-prefix-all ((ks (list any)) (sub xao-sym-any-map) (mpfx str) (acc xao-sym-any-map)) -> xao-sym-any-map
@@ -826,46 +871,70 @@
 ;; and struct/ADT field accessors, module-qualified names included. The optimizer keeps no type for a call result,
 ;; so without this index an `int` field or an `int`-returning callee would reach a fixnum-only or trusted custom
 ;; rewrite as an untyped value; with it, every such operand fails closed exactly like an `int` parameter.
-(def xao-collect-taint-decls ((forms (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+(def xao-collect-taint-decls-al ((forms (list any)) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
   (if (null forms)
     acc
     (let ((f (car forms)))
       (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (xao-proper-list-p f)))
-        (xao-collect-taint-decls (cdr forms) acc)
+        (xao-collect-taint-decls-al (cdr forms) acc aliases)
         (let ((hd (car f)))
           (cond
             ((and (xao-defun-head-p hd) (fx>= (xao-proper-list-len f) 4) (xao-fn-hdr-valid-p (cadr f)))
-             (xao-collect-taint-decls (cdr forms)
+             (xao-collect-taint-decls-al (cdr forms)
                (xao-taints-put-sym acc (xao-fn-hdr-name (cadr f))
-                 (xao-decl-result-taint-kind (xao-defun-decl-ret-type f)))))
+                 (xao-decl-result-taint-kind-al (xao-defun-decl-ret-type f) aliases))
+               aliases))
             ((or (eq hd 'struct) (eq hd 'defstruct))
              (let ((sn-sym (xao-type-hdr-name (cadr f))))
                (if (null sn-sym)
-                 (xao-collect-taint-decls (cdr forms) acc)
-                 (let ((tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map))))
-                   (xao-collect-taint-decls (cdr forms)
-                     (xao-taints-fields (str sn-sym) (xao-extract-struct-fields-with (cddr f) tpset) acc))))))
+                 (xao-collect-taint-decls-al (cdr forms) acc aliases)
+                 (let* ((tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map)))
+                        (fields (xao-extract-struct-fields-with (cddr f) tpset))
+                        ;; A one-field struct whose field type is an alias parses two ways; taint BOTH readings,
+                        ;; since an extra taint only blocks a rewrite while a missing one would let an aliased
+                        ;; `int` or `num` field read reach a fixnum-only or trusted custom law.
+                        (acc1 (if (null (xao-struct-ambiguous-extra (cddr f) tpset))
+                                acc
+                                (xao-taints-fields (str sn-sym) (cddr f) acc aliases))))
+                   (xao-collect-taint-decls-al (cdr forms)
+                     (xao-taints-fields (str sn-sym) fields acc1 aliases)
+                     aliases)))))
             ((eq hd 'data)
              (if (xao-proper-list-p (cddr f))
-               (xao-collect-taint-decls (cdr forms) (xao-taints-data-variants (cddr f) acc))
-               (xao-collect-taint-decls (cdr forms) acc)))
+               (xao-collect-taint-decls-al (cdr forms) (xao-taints-data-variants (cddr f) acc aliases) aliases)
+               (xao-collect-taint-decls-al (cdr forms) acc aliases)))
             ((and (eq hd 'module) (symbolp (cadr f)))
              (let* ((mpfx (string-downcase (str (cadr f))))
-                    (sub (xao-collect-taint-decls (cddr f) (map))))
-               (xao-collect-taint-decls (cdr forms) (xao-taints-prefix-all (map-keys sub) sub mpfx acc))))
+                    (mal (xao-taint-module-aliases (cddr f) aliases))
+                    (sub (xao-collect-taint-decls-al (cddr f) (map) mal)))
+               (xao-collect-taint-decls-al (cdr forms) (xao-taints-prefix-all (map-keys sub) sub mpfx acc) aliases)))
             ((xao-opt-trait-form-p f)
-             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cddr f) acc)))
+             (xao-collect-taint-decls-al (cdr forms) (xao-taints-members (cddr f) acc aliases) aliases))
             ((xao-opt-impl-form-p f)
-             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cddr f) acc)))
+             (xao-collect-taint-decls-al (cdr forms) (xao-taints-members (cddr f) acc aliases) aliases))
             ((xao-opt-param-impl-form-p f)
-             (xao-collect-taint-decls (cdr forms) (xao-taints-members (cdr (cddr f)) acc)))
-            (t (xao-collect-taint-decls (cdr forms) acc))))))))
+             (xao-collect-taint-decls-al (cdr forms) (xao-taints-members (cdr (cddr f)) acc aliases) aliases))
+            (t (xao-collect-taint-decls-al (cdr forms) acc aliases))))))))
+
+;; A module body's own `(type ...)` declarations are in scope for its taints, so collect them over the enclosing
+;; scope; a malformed declaration set falls back to the enclosing aliases rather than dropping the scope.
+(def- xao-taint-module-aliases ((body (list any)) aliases)
+  (let ((r (xao-collect-type-aliases-loop body (if (null aliases) (map) aliases))))
+    (if (car r) (cdr r) aliases)))
+
+;; Index declared `int`/`num` result positions with no alias scope.
+(def xao-collect-taint-decls ((forms (list any)) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (xao-collect-taint-decls-al forms acc nil))
 
 ;; Index the declared `int`/`num` result positions of a module body under both their plain and module-qualified
 ;; spellings, so a call inside the module and a qualified call outside it fail closed alike.
-(def xao-collect-module-taints ((body (list any)) (mpfx str) (acc xao-sym-any-map)) -> xao-sym-any-map
-  (let ((sub (xao-collect-taint-decls body (map))))
+(def xao-collect-module-taints-al ((body (list any)) (mpfx str) (acc xao-sym-any-map) aliases) -> xao-sym-any-map
+  (let ((sub (xao-collect-taint-decls-al body (map) aliases)))
     (xao-taints-prefix-all (map-keys sub) sub mpfx (xao-taints-merge (map-keys sub) sub acc))))
+
+;; Index a module body's declared result positions with no alias scope.
+(def xao-collect-module-taints ((body (list any)) (mpfx str) (acc xao-sym-any-map)) -> xao-sym-any-map
+  (xao-collect-module-taints-al body mpfx acc nil))
 
 ;; Merge one taint map into another, keeping every entry of both.
 (def xao-taints-merge ((ks (list any)) (src xao-sym-any-map) (dst xao-sym-any-map)) -> xao-sym-any-map
@@ -911,10 +980,15 @@
                  (let* ((sn (str sn-sym))
                         (tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map)))
                         (fields (xao-extract-struct-fields-with (cddr f) tpset))
+                        (extra (xao-struct-ambiguous-extra (cddr f) tpset))
                         ((m1 xao-uniq-shadow-set) (xao-put-sym-type acc sn-sym))
                         ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat "make-" sn))))
                         ((m3 xao-uniq-shadow-set) (xao-put-sym-both m2 (sym (cat sn "-p"))))
-                        ((m4 xao-uniq-shadow-set) (xao-shadow-struct-fields sn fields m3)))
+                        ((m4 xao-uniq-shadow-set)
+                         (if (null extra)
+                           (xao-shadow-struct-fields sn fields m3)
+                           (xao-shadow-struct-fields-uncertain sn extra
+                             (xao-shadow-struct-fields sn (list (car fields)) m3)))))
                    (xao-collect-top-shadow (cdr forms) m4)))))
             ((eq hd 'data)
              (let ((tn-sym (xao-type-hdr-name (cadr f))))
@@ -1321,14 +1395,16 @@
         (bind (prefix body) (xao-split-def-parts-with rest epset)
           (let* ((rawret (xao-prefix-ret-type prefix))
                  (rbase (if (null rawret) nil (car (xao-split-ret-refinement-with-ctx rawret tpset tctx top-shadow))))
-                 (rok (or (null rawret)
-                          (xao-type-expr-p-with-eff rbase tpset tctx t))))
+                 (rok (and (or (null rawret)
+                               (and (not (xao-inline-refine-type-p rawret tpset tctx))
+                                    (xao-type-expr-p-with-eff rbase tpset tctx t)))
+                           (not (xao-def-length-clash-p params rawret tpset (xao-env-al aliases))))))
             (if (null rok)
               (values f 1 0 0 nil)
               (let ((allow-big (xao-user-struct-base-with-p rbase tpset)))
                 ;; Seed with the program's declared `int`/`num` result positions: a call or field read of one of
                 ;; them must fail closed exactly like an `int` parameter. Parameters of the same name shadow them.
-                (bind (psh piv0) (xao-split-param-info params top-shadow (xao-env-taints aliases) allow-big)
+                (bind (psh piv0) (xao-split-param-info-al params top-shadow (xao-env-taints aliases) allow-big (xao-env-al aliases))
                   (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                          (has-setq (not (null setq-vars)))
                          (piv (if has-setq (xao-intvars-del-mut-syms setq-vars piv0) piv0)))
@@ -1393,8 +1469,8 @@
              (xao-opt-program-loop-ex-a (cddr f) laws max-iters node-cap impure-fns mod-shadow mod-exps
                                         require-lean-cert bmap allow-par
                                         (xao-pack-tdecls (at mar 1) (at mar 2)
-                                          (xao-collect-module-taints (cddr f)
-                                            (string-downcase (str (cadr f))) (xao-env-taints aliases))))
+                                          (xao-collect-module-taints-al (cddr f)
+                                            (string-downcase (str (cadr f))) (xao-env-taints aliases) (at mar 1))))
              (values (cons 'module (cons (cadr f) mobody))
                      (at mcnts 0) (at mcnts 1) (at mcnts 2) mcrecs))))))
     ;; Impl members are ordinary defs: optimize each one, and let the sibling member names shadow same-named builtins
@@ -1461,7 +1537,7 @@
       (xao-opt-program-seq-loop-m-a forms (xao-ensure-law-index laws) max-iters node-cap impure-fns top-shadow
                                     (xao-collect-mod-exports forms (map))
                                     require-lean-cert bmap allow-par
-                                    (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map)))
+                                    (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls-al forms (map) (at ar 1)))
                                     acc crecs dcnt rcnt vcnt))))
 
 ;; Pre-tag each top-level form with its effective shadow map across sequential (import ...) forms
@@ -1634,7 +1710,7 @@
       (values forms (vec (xao-count-defuns forms 0) 0 0) nil)
       (xao-opt-program-loop-ex-a forms laws max-iters node-cap impure-fns top-shadow
                                  (xao-collect-mod-exports forms (map)) require-lean-cert bmap t
-                                 (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map)))))))
+                                 (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls-al forms (map) (at ar 1)))))))
 
 ;; Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
 (def- xao-optimize-program-cert-with-shadow-ex-t ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) mod-tdecls)
@@ -1642,7 +1718,7 @@
          (ar (xao-collect-and-validate-aliases-with forms (map) (if (null mod-tdecls) (map) mod-tdecls))))
     (if (null (at ar 0))
       (values forms (vec (xao-count-defuns forms 0) 0 0 orig-nodes orig-nodes 0) nil)
-      (let* ((aliases (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls forms (map))))
+      (let* ((aliases (xao-pack-tdecls (at ar 1) (at ar 2) (xao-collect-taint-decls-al forms (map) (at ar 1))))
              (impure-fns (xao-find-impure-defuns-with forms aliases))
              (law-idx (xao-ensure-law-index laws))
              (bmap (xao-builtin-law-names-map)))

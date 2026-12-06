@@ -103,10 +103,11 @@ func alPut(m any, k, v any) any {
 	return m
 }
 
-// Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+// Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 // or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 // fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
+// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
+// T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -136,6 +137,7 @@ func xanRunSelfTest() any {
 	p24 := xanStT9bEffDataAndLenVecs()
 	p25 := xanStT9cTraitsConstrainedGenerics()
 	p26 := xanStT11IntNumModtraitsV2()
+	p27 := xanStT12SymPolyvecRefine()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -205,7 +207,12 @@ func xanRunSelfTest() any {
 																																													return alAnd(
 																																														p23,
 																																														func() any {
-																																															return alAnd(p24, func() any { return alAnd(p25, func() any { return p26 }) })
+																																															return alAnd(
+																																																p24,
+																																																func() any {
+																																																	return alAnd(p25, func() any { return alAnd(p26, func() any { return p27 }) })
+																																																},
+																																															)
 																																														},
 																																													)
 																																												},

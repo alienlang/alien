@@ -7191,6 +7191,7 @@ func xaoRunSelfTestIn(tmpDir any) any {
 			print(alCat("  [", func() any { if (badVer == nil) { return "PASS" }; return "FAIL" }(), "] thread-last-verify-reject"))
 			return (badVer == nil)
 		}(),
+		xaoStTestT12(laws, tmpDir),
 		xaoStFinishLeanChain(chain, certs),
 	)
 	ms := xaoFormatMs((sysTimeNs() - t0))

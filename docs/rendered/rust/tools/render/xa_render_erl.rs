@@ -961,7 +961,11 @@ pub fn xar_erl_tvar_name(tp: Val) -> Val {
 pub fn xar_erl_render_type(ty0: Val, env: Val, stbl: Val, tpset: Val) -> Val {
     let ty = xar_canon_or_nil_ty(ty0);
     let eff_tp = xar_eff_tpset(tpset, stbl);
-    if symbolp(ty) {
+    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+        xar_t12_sym_union_erl(vec![xar_t12_sym_lit_name(ty)], xar_erl_env_kw(env), None)
+    } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
+        xar_erl_render_type(xar_t12_refine_base(ty), env, stbl, tpset)
+    } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
             (&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -1073,11 +1077,16 @@ pub fn xar_erl_render_type(ty0: Val, env: Val, stbl: Val, tpset: Val) -> Val {
                 "any()"
             }
         } else if (hn == "or") {
-            let ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None));
-            if ts.is_none() {
-                "any()"
+            let sn = xar_t12_sym_union_names(xar_flatten_or_args(args));
+            if (!sn.is_none()) {
+                xar_t12_sym_union_erl(sn, xar_erl_env_kw(env), None)
             } else {
-                string_join(ts, " | ")
+                let ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None));
+                if ts.is_none() {
+                    "any()"
+                } else {
+                    string_join(ts, " | ")
+                }
             }
         } else if (hn == "pid") {
             "pid()"

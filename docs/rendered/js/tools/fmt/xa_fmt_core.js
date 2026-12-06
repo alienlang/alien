@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 144 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1331,8 +1331,16 @@ function xafCollectScopeTypes(items, owner, acc) {
         ));
       } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data")) &&
         pairp(tail(xs)))) {
-        const sname = xafTypeHdrName(xafItemNode(head(tail(xs))));
-        return xafCollectScopeTypes(tail(items), owner, (((sname === null) || acc.has(sname)) ? acc : mapPut(acc, sname, sym("nominal"))));
+        const hdrNd = xafItemNode(head(tail(xs)));
+        const sname = xafTypeHdrName(hdrNd);
+        const tag = (
+          (al_eq(al_at(hdrNd, 0n), sym("list")) &&
+            pairp(al_at(hdrNd, 1n)) &&
+            pairp(tail(al_at(hdrNd, 1n))))
+            ? sym("nominal-param")
+            : sym("nominal")
+        );
+        return xafCollectScopeTypes(tail(items), owner, (((sname === null) || acc.has(sname)) ? acc : mapPut(acc, sname, tag)));
       } else {
         return xafCollectScopeTypes(tail(items), owner, acc);
       }
@@ -2112,6 +2120,302 @@ function xafPushTypeItems(items, tmap, tps, topP, stk) {
   }
 }
 
+/** Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table. */
+function xafNominalEntryP(ent) {
+  return (al_eq(ent, sym("nominal")) || al_eq(ent, sym("nominal-param")));
+}
+
+/** Recognize a singleton symbol literal type (`'ok` or `(quote ok)`). */
+function xafIsSingletonTypeP(nd) {
+  const k = al_at(nd, 0n);
+  if (al_eq(k, sym("quote"))) {
+    return (al_equal(al_at(nd, 1n), "'") ? xafIsSymNode(xafItemNode(al_at(nd, 2n))) : null);
+  } else if (al_eq(k, sym("list"))) {
+    const items = al_at(nd, 1n);
+    return (
+      pairp(items)
+        ? (
+          pairp(tail(items))
+            ? (
+              (tail(tail(items)) === null)
+                ? (
+                  al_equal(xafSymLow(xafItemNode(head(items))), "quote")
+                    ? xafIsSymNode(xafItemNode(head(tail(items))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Check whether any item in a union type arm list is a singleton symbol literal type. */
+/** @param {readonly (readonly unknown[])[]} items @returns {boolean} */
+function xafItemsHaveSingletonTypeP(items) {
+  return xafAnyP(items, ((it) => {
+    return xafIsSingletonTypeP(xafItemNode(it));
+  }));
+}
+
+/** Recognize built-in non-parameterized atomic base types valid as refinement bases. */
+function xafIsAtomicBaseTypeP(s) {
+  return (
+    al_equal(s, "i64") ||
+    (
+      al_equal(s, "int") ||
+      (
+        al_equal(s, "fixnum") ||
+        (
+          al_equal(s, "f64") ||
+          (
+            al_equal(s, "float") ||
+            (
+              al_equal(s, "num") ||
+              (
+                al_equal(s, "number") ||
+                (
+                  al_equal(s, "str") ||
+                  (
+                    al_equal(s, "string") ||
+                    (
+                      al_equal(s, "bool") ||
+                      (
+                        al_equal(s, "boolean") ||
+                        (
+                          al_equal(s, "sym") ||
+                          (
+                            al_equal(s, "symbol") ||
+                            (al_equal(s, "bytes") || (al_equal(s, "slice") || al_equal(s, "any")))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments). */
+function xafIsTypeCtorHeadP(s) {
+  return (
+    al_equal(s, "?") ||
+    (
+      al_equal(s, "list") ||
+      (
+        al_equal(s, "vec") ||
+        (
+          al_equal(s, "vector") ||
+          (
+            al_equal(s, "pvec") ||
+            (
+              al_equal(s, "map") ||
+              (
+                al_equal(s, "pair") ||
+                (
+                  al_equal(s, "tuple") ||
+                  (
+                    al_equal(s, "future") ||
+                    (
+                      al_equal(s, "fn") ||
+                      (
+                        al_equal(s, "function") ||
+                        (
+                          al_equal(s, "values") ||
+                          (
+                            al_equal(s, "pid") ||
+                            (
+                              al_equal(s, "chan") ||
+                              (
+                                al_equal(s, "f64-vec") ||
+                                (
+                                  al_equal(s, "i64-vec") ||
+                                  (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Reject parameterized type constructors, keywords, and parameterized user types as refinement bases. */
+function xafIsRefinementBaseSymP(s, tmap) {
+  return (
+    (!(s === null))
+      ? (
+        (al_len(s) > 0n)
+          ? (
+            (!(al_at(s, 0n) === 58n))
+              ? (
+                (!(al_at(s, 0n) === 33n))
+                  ? (
+                    (!(al_equal(s, "or") ||
+                      al_truthy(xafIsTypeCtorHeadP(s)) ||
+                      al_equal(s, "quote") ||
+                      al_equal(s, "quasiquote") ||
+                      al_equal(s, "unquote") ||
+                      al_equal(s, "unquote-splicing") ||
+                      al_equal(s, "struct") ||
+                      al_equal(s, "defstruct") ||
+                      al_equal(s, "data") ||
+                      al_equal(s, "type") ||
+                      al_equal(s, "module") ||
+                      al_equal(s, "import") ||
+                      al_equal(s, "trait") ||
+                      al_equal(s, "impl") ||
+                      al_equal(s, "->") ||
+                      al_equal(s, "nil") ||
+                      al_equal(s, "t") ||
+                      al_equal(s, "_")))
+                      ? (
+                        ((!(tmap === null)) && tmap.has(s))
+                          ? (() => {
+                            const ent = tmap.get(s);
+                            if (al_eq(ent, sym("nominal"))) {
+                              return true;
+                            } else if (al_eq(ent, sym("nominal-param"))) {
+                              return null;
+                            } else {
+                              return al_bool((al_len(al_at(ent, 0n)) === 0n));
+                            }
+                          })()
+                          : true
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+ * non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+ * heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+ */
+function xafIsRefinementTypeP(nd, tmap) {
+  return (
+    al_eq(al_at(nd, 0n), sym("list"))
+      ? (() => {
+        const items = al_at(nd, 1n);
+        return (
+          pairp(items)
+            ? (
+              pairp(tail(items))
+                ? (
+                  pairp(tail(tail(items)))
+                    ? (() => {
+                      const base = xafItemNode(head(items));
+                      const binder = xafItemNode(head(tail(items)));
+                      const preds = tail(tail(items));
+                      return (
+                        al_truthy(xafIsSymNode(base))
+                          ? (() => {
+                            const bs = al_at(base, 2n);
+                            return (
+                              al_truthy(xafIsRefinementBaseSymP(bs, tmap))
+                                ? (
+                                  al_truthy(xafIsSymNode(binder))
+                                    ? (() => {
+                                      const bnm = al_at(binder, 2n);
+                                      return (
+                                        (!(al_equal(bnm, "nil")))
+                                          ? (
+                                            (!al_truthy(xafIsKwSymP(binder)))
+                                              ? (
+                                                al_truthy(xafAllP(preds, ((it) => {
+                                                  const pnd = xafItemNode(it);
+                                                  return (al_eq(al_at(pnd, 0n), sym("list")) && pairp(al_at(pnd, 1n)));
+                                                })))
+                                                  ? al_or(
+                                                    xafIsAtomicBaseTypeP(bs),
+                                                    () => (
+                                                      ((!(tmap === null)) && tmap.has(bs))
+                                                        ? true
+                                                        : (
+                                                          al_truthy(xafItemsMentionSym(preds, bnm))
+                                                            ? xafAllP(preds, ((it) => {
+                                                              const ph = xafListHeadLow(xafItemNode(it));
+                                                              return (al_bool((ph === null)) || al_bool((!al_truthy(xafIsTypeCtorHeadP(ph)))));
+                                                            }))
+                                                            : null
+                                                        )
+                                                    )
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      );
+                                    })()
+                                    : null
+                                )
+                                : null
+                            );
+                          })()
+                          : null
+                      );
+                    })()
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** Check whether an untouched single-line CST node extends past the given column budget. */
+function xafNodeOverColP(nd, src, limit) {
+  const st = xafNodeStart(nd);
+  return (
+    (st >= 0n)
+      ? (
+        (!(src === null))
+          ? (() => {
+            const en = xafNodeEnd(nd);
+            const col = xafNodeCol(nd);
+            const nl = bytesFindByte(src, st, 10n);
+            return (
+              (al_bool((nl < 0n)) || al_bool((nl >= en))) &&
+              al_bool((al_wrap((col + al_wrap((en - st)))) > limit))
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
 /** Return true when a parameterized type alias body can expose a type argument at top-level position. */
 function xafTypeAliasArgTopP(ebody, etps, ntmap) {
   if (al_truthy(xafIsSymNode(ebody))) {
@@ -2126,7 +2430,7 @@ function xafTypeAliasArgTopP(ebody, etps, ntmap) {
         al_equal(hs, "or") ||
         (
           al_bool((!al_truthy(xafIsBuiltinTypeNameP(hs)))) &&
-          al_bool((!((!(ntmap === null)) && al_eq(ntmap.get(hs), sym("nominal")))))
+          al_bool((!((!(ntmap === null)) && al_truthy(xafNominalEntryP(ntmap.get(hs))))))
         )
       );
     }
@@ -2171,7 +2475,7 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
         return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
       } else if (((!(tmap === null)) && tmap.has(s))) {
         const ent = tmap.get(s);
-        if ((al_eq(ent, sym("nominal")) || (al_len(al_at(ent, 0n)) > 0n))) {
+        if ((al_truthy(xafNominalEntryP(ent)) || (al_len(al_at(ent, 0n)) > 0n))) {
           return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
         } else {
           const eowner = al_at(ent, 2n);
@@ -2201,11 +2505,16 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
           const hs = al_at(hdNd, 2n);
           if (al_truthy(xafBangTypeSymP(hs))) {
             return true;
-          } else if ((al_equal(hs, "struct") || al_equal(hs, "fn") || al_equal(hs, "function"))) {
+          } else if ((al_equal(hs, "struct") ||
+            al_equal(hs, "fn") ||
+            al_equal(hs, "function") ||
+            al_equal(hs, "quote"))) {
             return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
+          } else if (al_truthy(xafIsRefinementTypeP(nd, tmap))) {
+            return xafNodeHasBangTypeLoop(cons([hdNd, tmap, tps, topP], rem), allTmaps, hasExtImp, evars, seen);
           } else if (((!((!(tps === null)) && tps.has(hs))) && (!(tmap === null)) && tmap.has(hs))) {
             const ent = tmap.get(hs);
-            if (al_eq(ent, sym("nominal"))) {
+            if (al_truthy(xafNominalEntryP(ent))) {
               return xafNodeHasBangTypeLoop(xafPushTypeItems(args, tmap, tps, null, rem), allTmaps, hasExtImp, evars, seen);
             } else {
               const etps = al_at(ent, 0n);
@@ -2387,6 +2696,11 @@ function xafMkSymItem(name) {
 /** Create a synthetic list CST node (start=-1) that will be formatted by the emitter. */
 function xafMkListNode(items, trail) {
   return [sym("list"), items, trail, -1n, -1n, -1n];
+}
+
+/** Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout. */
+function xafMkTypeOrNode(items, trail) {
+  return [sym("list"), items, trail, -1n, -1n, -1n, sym("type-or")];
 }
 
 /** Split a non-empty list into its leading prefix elements and its final element. */

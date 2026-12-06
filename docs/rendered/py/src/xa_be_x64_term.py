@@ -2755,22 +2755,39 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st):
                                         lambda d0:
                                             (
                                                 lambda d0_xloc:
-                                                    xa_be_x64_emit_fma(
-                                                        d0_xloc,
-                                                        xa_air_v_dst_type(d0),
-                                                        nth(0, args),
-                                                        nth(1, args),
-                                                        nth(2, args),
-                                                        al_at(ctx, 2),
-                                                        al_at(ctx, 3),
-                                                        al_at(ctx, 4),
-                                                        al_at(ctx, 1),
-                                                        st
+                                                    (
+                                                        xa_be_x64_emit_fmsub(
+                                                            d0_xloc,
+                                                            xa_air_v_dst_type(d0),
+                                                            nth(0, args),
+                                                            nth(1, args),
+                                                            nth(2, args),
+                                                            al_at(ctx, 2),
+                                                            al_at(ctx, 3),
+                                                            al_at(ctx, 4),
+                                                            al_at(ctx, 1),
+                                                            st
+                                                        )
+                                                        if al_equal(opstr, "l.fmsub")
+                                                        else xa_be_x64_emit_fma(
+                                                            d0_xloc,
+                                                            xa_air_v_dst_type(d0),
+                                                            nth(0, args),
+                                                            nth(1, args),
+                                                            nth(2, args),
+                                                            al_at(ctx, 2),
+                                                            al_at(ctx, 3),
+                                                            al_at(ctx, 4),
+                                                            al_at(ctx, 1),
+                                                            st
+                                                        )
                                                     )
                                             )(xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
                                     )(head(xa_air_inst_dsts(ins)))
                             )(xa_air_inst_args(ins))
-                            if (al_num_eq(c0, 108) and al_num_eq(c2, 102) and al_equal(opstr, "l.fma"))
+                            if (al_num_eq(c0, 108) and
+                                al_num_eq(c2, 102) and
+                                (al_equal(opstr, "l.fma") or al_equal(opstr, "l.fmsub")))
                             else xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0, c2)
                         )
                         return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st1)

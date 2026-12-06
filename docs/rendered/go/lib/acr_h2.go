@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 19 structs | 81 effectful]
+// [Alien pure view (go) | 138 fns, 19 structs | 81 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -2839,14 +2839,34 @@ func cliCancelStream(cs H2CliState, sid int64, errCode int64) H2CliState {
 	}
 }
 
-// Register a PING waiter; a payload already outstanding (live or stale) or more than 64
-// outstanding pings are refused so ACKs always correlate with exactly one waiter.
+// Find the payload key of the oldest stale (timed-out, reply-to=nil) PING entry, or nil if none.
+// local
+func cliOldestStalePing(pings map[string]H2PingWait, ks []string, bestK *string, bestTok int64) *string {
+	if (ks == nil) {
+		return bestK
+	} else {
+		k := alHead(ks)
+		w := alGet(pings, k)
+		tok := h2pingwaitToken(w)
+		if ((h2pingwaitReplyTo(w) == nil) && ((bestK == nil) || (tok < bestTok))) {
+			return cliOldestStalePing(pings, alTail(ks), k, tok)
+		} else {
+			return cliOldestStalePing(pings, alTail(ks), bestK, bestTok)
+		}
+	}
+}
+
+// Register a PING waiter; refuses any payload already in the 64-slot table (live or stale) to
+// prevent ACK aliasing, and refuses when all 64 slots hold live waiters. When full for a distinct
+// fresh payload, evicts the oldest stale timed-out entry so transient timeouts cannot wedge PINGs.
 // local
 // !caps: !actors
 func cliOnPingReq(cs H2CliState, replyTo AlPid[H2ClientReply], opaque8 string) H2CliState {
-	pings := h2clistatePings(cs)
+	pings0 := h2clistatePings(cs)
 	cself := self()
 	tok := h2clistatePingSeq(cs)
+	evict := func() any { if ((!(alHas(pings0, opaque8))) && (alLen(pings0) >= 64)) { return cliOldestStalePing(pings0, mapKeys(pings0), nil, 0) }; return nil }()
+	pings := func() any { if (evict == nil) { return pings0 }; return alDel(pings0, evict) }()
 	if (alHas(pings, opaque8) || (alLen(pings) >= 64)) {
 		send(replyTo, H2PingStarted{From: cself, Token: -1})
 		return cs
@@ -3210,8 +3230,9 @@ func acrH2CancelStream(client H2Client, streamId int64) bool {
 }
 
 // Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
-// nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
-// when 64 pings are already outstanding.
+// nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+// table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+// payloads when keepalives may time out.
 // !caps: !actors
 func acrH2Ping(client H2Client, opaque8 string, timeoutMs int64) *string {
 	if (!(alLen(opaque8) == 8)) {

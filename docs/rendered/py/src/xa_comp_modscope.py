@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 93 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 92 fns, 0 structs | 16 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -182,7 +182,7 @@ def xa_mod_uses_loop(stk, acc):
         elif al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit")):
             return xa_mod_uses_loop(rem, acc)
         elif al_equal(hn, "quasiquote"):
-            return xa_mod_uses_loop(xa_mod_uses_unquotes([x], bnd, rem), acc)
+            return xa_mod_uses_loop(xa_mod_uses_push(xa_chk_push_qq_unq_raw([cons(xa_list_nth_safe(x, 1), 0)], None), bnd, rem), acc)
         elif al_truthy(xa_str_in(hn, "let", "let*", "par-let")):
             return xa_mod_uses_loop(xa_mod_uses_let(x, hn, bnd, rem), acc)
         elif al_truthy(xa_str_in(hn, "lambda", "bind", "mv-let")):
@@ -214,21 +214,6 @@ def xa_mod_uses_let_inits(bs, seq, bnd, stk):
         return stk
     else:
         return xa_mod_uses_let_inits(tail(bs), seq, (xa_mod_uses_bind_one(xa_mod_uses_bind_name(head(bs)), bnd) if al_truthy(seq) else bnd), xa_mod_uses_push(xa_list_tail_safe(head(bs), 1), bnd, stk))
-
-# Pushes the unquoted expressions of a quasiquote template: only they become code.
-def xa_mod_uses_unquotes(stk, bnd, acc):
-    if (stk is None):
-        return acc
-    else:
-        x = head(stk)
-        rem = tail(stk)
-        hn = (xa_mpm_head(x) if pairp(x) else "")
-        if (pairp(x) is None):
-            return xa_mod_uses_unquotes(rem, bnd, acc)
-        elif al_truthy(xa_str_in(hn, "unquote", "unquote-splicing")):
-            return xa_mod_uses_unquotes(rem, bnd, xa_mod_uses_push(xa_list_tail_safe(x, 1), bnd, acc))
-        else:
-            return xa_mod_uses_unquotes(cons(head(x), cons(tail(x), rem)), bnd, acc)
 
 # Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 def xa_mod_uses_steps(xs, bnd, stk):

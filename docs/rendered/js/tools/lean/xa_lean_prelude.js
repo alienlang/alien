@@ -106,7 +106,9 @@ function xalTaExpandTypeBudget(ty, taenv, subst, active, depth, budget) {
     const n = xalProperListLen(args);
     const s = xalUnbangTypeStr(hd);
     const b1 = al_wrap((budget - 1n));
-    if (al_equal(s, "?")) {
+    if (al_eq(hd, sym("quote"))) {
+      return cons(true, cons(ty, b1));
+    } else if (al_equal(s, "?")) {
       if ((!(n === 1n))) {
         return cons(null, ("Type error: nullable type ? expects 1 type argument, got " + al_str(n)));
       } else {
@@ -961,7 +963,7 @@ function xalModeledNameConflict(names) {
 /** Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records. */
 function xalVerifyPurityAndParse(forms0) {
   return xalLetOk(
-    forms(xalExpandTypeAliases(forms0))(),
+    t12forms(xalT12DesugarForms(forms0))(forms(xalExpandTypeAliases(t12forms))),
     (() => {
       const tmap = xalCollectTypeNamesLoop(forms, new Map());
       const ae = xalCollectAllowedOpsLoop(forms, tmap, new Map(), new Map(), null);

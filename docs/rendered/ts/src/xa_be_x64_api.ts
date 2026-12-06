@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2847,6 +2847,24 @@ export function xaBeX64NogcFixtureCli(): unknown {
   const obj = xaEmitX64ObjBundle(code, null, 0n, null, exts, null);
   xaObjWriteFile(head(tail(args)), xaObjElfEmit(obj));
   return 0n;
+}
+
+/** Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary. */
+export function xaBeX64EmitAirRawElf(forms: unknown): unknown {
+  const pr = xaAirParseMod(head(forms));
+  const cr = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr(("parse: " + al_str(tail(pr))))
+  );
+  if (al_truthy(xaAirErrP(cr))) {
+    throw new Error(("xa-be-x64-emit-air-raw-elf: " + al_str(tail(cr))));
+  } else {
+    const drv = xaNormInsts(head(tail(forms)));
+    const dat = xaAppendFast(xaNormInsts(nth(2n, forms)), xaNormInsts(reverse(xaCmodXcmdata(nth(1n, tail(cr))))));
+    const code = xaAppendFast(drv, xaNormInsts(xaObjFlattenIrsRev(nth(0n, tail(cr)), null)));
+    return xaEmitElfPacked(code, dat, 0n);
+  }
 }
 
 /** Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist. */

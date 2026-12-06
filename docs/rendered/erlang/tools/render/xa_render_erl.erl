@@ -1000,46 +1000,52 @@ xar_erl_tvar_name(Tp) ->
 xar_erl_render_type(Ty0, Env, Stbl, Tpset) ->
     Ty = xar_canon_or_nil_ty(Ty0),
     EffTp = xar_eff_tpset(Tpset, Stbl),
-    case is_atom(Ty) of
-        true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        RawSym = case al_truthy(Isb) of
-            true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
-            false -> al_str(Ty)
-        end,
-        case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
-            true -> xar_erl_tvar_name(Nm);
-            false -> case ((Nm =:= "i64") orelse (Nm =:= "int") orelse (Nm =:= "fixnum")) of
-                true -> "integer()";
-                false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
-                    true -> "number()";
-                    false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                        true -> "float()";
-                        false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                            true -> "boolean()";
-                            false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                                true -> "string()";
-                                false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                    true -> "atom()";
-                                    false -> case (Nm =:= "pid") of
-                                        true -> "pid()";
-                                        false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                            true -> "any()";
-                                            false -> case ((Nm =:= "f64-vec") orelse (Nm =:= "f32-vec")) of
-                                                true -> "list(float())";
-                                                false -> case ((Nm =:= "i64-vec") orelse (Nm =:= "i32-vec") orelse (Nm =:= "u8-vec")) of
-                                                    true -> "list(integer())";
-                                                    false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                        true -> "list()";
-                                                        false -> case (Nm =:= "map") of
-                                                            true -> "map()";
-                                                            false -> case (Nm =:= "pair") of
-                                                                true -> "{any(), any()}";
-                                                                false -> case (Nm =:= "tuple") of
-                                                                    true -> "tuple()";
-                                                                    false -> case (Nm =:= "future") of
-                                                                        true -> "any()";
-                                                                        false -> {values, Tatom, _Rem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
-                                                                        (Tatom ++ "()")
+    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+        true -> xar_t12_sym_union_erl([xar_t12_sym_lit_name(Ty)], xar_erl_env_kw(Env), nil);
+        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+            true -> xar_erl_render_type(xar_t12_refine_base(Ty), Env, Stbl, Tpset);
+            false -> case is_atom(Ty) of
+                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                RawSym = case al_truthy(Isb) of
+                    true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
+                    false -> al_str(Ty)
+                end,
+                case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
+                    true -> xar_erl_tvar_name(Nm);
+                    false -> case ((Nm =:= "i64") orelse (Nm =:= "int") orelse (Nm =:= "fixnum")) of
+                        true -> "integer()";
+                        false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                            true -> "number()";
+                            false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                                true -> "float()";
+                                false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                    true -> "boolean()";
+                                    false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                        true -> "string()";
+                                        false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                            true -> "atom()";
+                                            false -> case (Nm =:= "pid") of
+                                                true -> "pid()";
+                                                false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                                    true -> "any()";
+                                                    false -> case ((Nm =:= "f64-vec") orelse (Nm =:= "f32-vec")) of
+                                                        true -> "list(float())";
+                                                        false -> case ((Nm =:= "i64-vec") orelse (Nm =:= "i32-vec") orelse (Nm =:= "u8-vec")) of
+                                                            true -> "list(integer())";
+                                                            false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                                true -> "list()";
+                                                                false -> case (Nm =:= "map") of
+                                                                    true -> "map()";
+                                                                    false -> case (Nm =:= "pair") of
+                                                                        true -> "{any(), any()}";
+                                                                        false -> case (Nm =:= "tuple") of
+                                                                            true -> "tuple()";
+                                                                            false -> case (Nm =:= "future") of
+                                                                                true -> "any()";
+                                                                                false -> {values, Tatom, _Rem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
+                                                                                (Tatom ++ "()")
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1053,93 +1059,98 @@ xar_erl_render_type(Ty0, Env, Stbl, Tpset) ->
                             end
                         end
                     end
-                end
-            end
-        end;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
-            RawHd = case al_truthy(Isb_1) of
-                true -> al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))));
-                false -> al_str(al_car(Ty))
-            end,
-            case (Hn =:= "?") of
-                true -> El = case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
-                    false -> "any()"
-                end,
-                (El ++ " | nil");
-                false -> case (Hn =:= "tuple") of
-                    true -> Ts = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
-                    ("{" ++ string_join(Ts, ", ") ++ "}");
-                    false -> case (Hn =:= "future") of
-                        true -> "any()";
-                        false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                            true -> El_1 = case (is_list(Args) andalso Args =/= []) of
-                                true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
-                                false -> "any()"
-                            end,
-                            ("list(" ++ El_1 ++ ")");
-                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                true -> case (xar_prim_vec_len(Args) < 0) of
-                                    true -> xar_erl_render_type(al_car(Ty), Env, Stbl, EffTp);
-                                    false -> ("list(" ++ xar_erl_prim_vec_elem(Hn) ++ ")")
-                                end;
-                                false -> case (Hn =:= "map") of
-                                    true -> Kt = case (is_list(Args) andalso Args =/= []) of
+                end;
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                    true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                    Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
+                    RawHd = case al_truthy(Isb_1) of
+                        true -> al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))));
+                        false -> al_str(al_car(Ty))
+                    end,
+                    case (Hn =:= "?") of
+                        true -> El = case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
+                            false -> "any()"
+                        end,
+                        (El ++ " | nil");
+                        false -> case (Hn =:= "tuple") of
+                            true -> Ts = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
+                            ("{" ++ string_join(Ts, ", ") ++ "}");
+                            false -> case (Hn =:= "future") of
+                                true -> "any()";
+                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
+                                    true -> El_1 = case (is_list(Args) andalso Args =/= []) of
                                         true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
                                         false -> "any()"
                                     end,
-                                    Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> xar_erl_render_type(al_car(al_cdr(Args)), Env, Stbl, EffTp);
-                                        false -> "any()"
-                                    end,
-                                    ("#{" ++ Kt ++ " => " ++ Vt ++ "}");
-                                    false -> case (Hn =:= "pair") of
-                                        true -> At = case (is_list(Args) andalso Args =/= []) of
-                                            true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
-                                            false -> "any()"
-                                        end,
-                                        Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                            true -> xar_erl_render_type(al_car(al_cdr(Args)), Env, Stbl, EffTp);
-                                            false -> "any()"
-                                        end,
-                                        ("{" ++ At ++ ", " ++ Bt ++ "}");
-                                        false -> case (Hn =:= "values") of
-                                            true -> Ts_1 = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
-                                            case (Ts_1 =:= nil orelse Ts_1 =:= []) of
-                                                true -> "{}";
-                                                false -> case al_null(al_cdr(Ts_1)) of
-                                                    true -> al_car(Ts_1);
-                                                    false -> ("{" ++ string_join(Ts_1, ", ") ++ "}")
-                                                end
-                                            end;
-                                            false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                                true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
-                                                    true -> xar_erl_render_type_list(al_car(Args), Env, Stbl, EffTp, nil);
-                                                    false -> nil
+                                    ("list(" ++ El_1 ++ ")");
+                                    false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                        true -> case (xar_prim_vec_len(Args) < 0) of
+                                            true -> xar_erl_render_type(al_car(Ty), Env, Stbl, EffTp);
+                                            false -> ("list(" ++ xar_erl_prim_vec_elem(Hn) ++ ")")
+                                        end;
+                                        false -> case (Hn =:= "map") of
+                                            true -> Kt = case (is_list(Args) andalso Args =/= []) of
+                                                true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
+                                                false -> "any()"
+                                            end,
+                                            Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                true -> xar_erl_render_type(al_car(al_cdr(Args)), Env, Stbl, EffTp);
+                                                false -> "any()"
+                                            end,
+                                            ("#{" ++ Kt ++ " => " ++ Vt ++ "}");
+                                            false -> case (Hn =:= "pair") of
+                                                true -> At = case (is_list(Args) andalso Args =/= []) of
+                                                    true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
+                                                    false -> "any()"
                                                 end,
-                                                Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                     true -> xar_erl_render_type(al_car(al_cdr(Args)), Env, Stbl, EffTp);
                                                     false -> "any()"
                                                 end,
-                                                ("fun((" ++ string_join(Ps, ", ") ++ ") -> " ++ Rt ++ ")");
-                                                false -> case (Hn =:= "struct") of
-                                                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                                        true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
-                                                        false -> "any()"
+                                                ("{" ++ At ++ ", " ++ Bt ++ "}");
+                                                false -> case (Hn =:= "values") of
+                                                    true -> Ts_1 = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
+                                                    case (Ts_1 =:= nil orelse Ts_1 =:= []) of
+                                                        true -> "{}";
+                                                        false -> case al_null(al_cdr(Ts_1)) of
+                                                            true -> al_car(Ts_1);
+                                                            false -> ("{" ++ string_join(Ts_1, ", ") ++ "}")
+                                                        end
                                                     end;
-                                                    false -> case (Hn =:= "or") of
-                                                        true -> Ts_2 = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(Args), Env, Stbl, EffTp, nil)),
-                                                        case (Ts_2 =:= nil orelse Ts_2 =:= []) of
-                                                            true -> "any()";
-                                                            false -> string_join(Ts_2, " | ")
-                                                        end;
-                                                        false -> case (Hn =:= "pid") of
-                                                            true -> "pid()";
-                                                            false -> {values, Tatom_1, _Rem_1} = xar_erl_resolve_type_atom(RawHd, Env, Stbl),
-                                                            Ts_3 = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
-                                                            (Tatom_1 ++ "(" ++ string_join(Ts_3, ", ") ++ ")")
+                                                    false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                                        true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
+                                                            true -> xar_erl_render_type_list(al_car(Args), Env, Stbl, EffTp, nil);
+                                                            false -> nil
+                                                        end,
+                                                        Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                            true -> xar_erl_render_type(al_car(al_cdr(Args)), Env, Stbl, EffTp);
+                                                            false -> "any()"
+                                                        end,
+                                                        ("fun((" ++ string_join(Ps, ", ") ++ ") -> " ++ Rt ++ ")");
+                                                        false -> case (Hn =:= "struct") of
+                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                                                true -> xar_erl_render_type(al_car(Args), Env, Stbl, EffTp);
+                                                                false -> "any()"
+                                                            end;
+                                                            false -> case (Hn =:= "or") of
+                                                                true -> Sn = xar_t12_sym_union_names(xar_flatten_or_args(Args)),
+                                                                case (not (Sn =:= nil orelse Sn =:= [])) of
+                                                                    true -> xar_t12_sym_union_erl(Sn, xar_erl_env_kw(Env), nil);
+                                                                    false ->
+                                                                        Ts_2 = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(Args), Env, Stbl, EffTp, nil)),
+                                                                        case (Ts_2 =:= nil orelse Ts_2 =:= []) of
+                                                                            true -> "any()";
+                                                                            false -> string_join(Ts_2, " | ")
+                                                                        end
+                                                                end;
+                                                                false -> case (Hn =:= "pid") of
+                                                                    true -> "pid()";
+                                                                    false -> {values, Tatom_1, _Rem_1} = xar_erl_resolve_type_atom(RawHd, Env, Stbl),
+                                                                    Ts_3 = xar_erl_render_type_list(Args, Env, Stbl, EffTp, nil),
+                                                                    (Tatom_1 ++ "(" ++ string_join(Ts_3, ", ") ++ ")")
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -1149,10 +1160,10 @@ xar_erl_render_type(Ty0, Env, Stbl, Tpset) ->
                                 end
                             end
                         end
-                    end
+                    end;
+                    false -> "any()"
                 end
-            end;
-            false -> "any()"
+            end
         end
     end.
 
