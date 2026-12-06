@@ -430,9 +430,19 @@
       (make-raftlog (raftlog-snap-index lg) (raftlog-snap-term lg) (raftlog-snap-data lg)
                     (raftlog-snap-peers lg) pv2 (fx+ cnt 1))))
 
-  ;; Append a list of entries in order.
+  ;; Append a batch to the backing vector before wrapping it once. Truncated slots still get reused.
+  (def- append-pvec ((pv (pvec LogEntry)) (cnt i64) (es (list LogEntry))) -> (pvec LogEntry)
+    (if (null es) pv
+      (append-pvec (if (fx< cnt (pvec-len pv)) (pvec-set pv cnt (car es)) (pvec-push pv (car es)))
+        (fx+ cnt 1) (cdr es))))
+
+  ;; Append a list in order, retaining the original log on empty input.
   (def raft-log-append-list ((lg RaftLog) (es (list LogEntry))) -> RaftLog
-    (if (null es) lg (raft-log-append-list (raft-log-append-one lg (car es)) (cdr es))))
+    (cond ((null es) lg)
+          ((null (cdr es)) (raft-log-append-one lg (car es)))
+          (t (let* ((cnt (raftlog-count lg)) (pv (append-pvec (raftlog-entries lg) cnt es)))
+               (make-raftlog (raftlog-snap-index lg) (raftlog-snap-term lg) (raftlog-snap-data lg)
+                             (raftlog-snap-peers lg) pv (fx+ cnt (len es)))))))
 
   ;; Rebuild a fresh pvec holding slots [start, end) from pv.
   (def- copy-pvec-range ((pv (pvec LogEntry)) (i i64) (end i64) (dst (pvec LogEntry))) -> (pvec LogEntry)
@@ -575,33 +585,37 @@
                            (cons (bytes-u32 (bits bits (fxand i 255) (* 8 (+ 1 (fxshr i 8))))) acc))))))
       (rows rows 0 nil)))
 
-  ;; Inline one CRC-32 table lookup at a constant row base.
-  (defmacro rcrc-entry (tbl row octet)
-    `(bytes-u32-at ,tbl (fx+ ,row (fxshl ,octet 2))))
+  ;; Fold one byte lane with its pre-scaled offset inside the constant table row.
+  (defmacro rcrc-entry (tbl row offset)
+    `(bytes-u32-at ,tbl (fxor ,row ,offset)))
 
-  ;; Four independent CRC-32 lookups for one 32-bit word.
+  ;; Four independent CRC-32 loads. Shift directly to the address scale, then mask.
   (defmacro rcrc-four (tbl word row)
     `(let ((x# ,word))
-       (fxxor (fxxor (rcrc-entry ,tbl ,(+ row 3072) (fxand x# 255))
-                     (rcrc-entry ,tbl ,(+ row 2048) (fxand (fxshr x# 8) 255)))
-              (fxxor (rcrc-entry ,tbl ,(+ row 1024) (fxand (fxshr x# 16) 255))
-                     (rcrc-entry ,tbl ,row (fxshr x# 24))))))
+       (fxxor (fxxor (rcrc-entry ,tbl ,(+ row 3072) (fxand (fxshl x# 2) 1020))
+                     (rcrc-entry ,tbl ,(+ row 2048) (fxand (fxshr x# 6) 1020)))
+              (fxxor (rcrc-entry ,tbl ,(+ row 1024) (fxand (fxshr x# 14) 1020))
+                     (rcrc-entry ,tbl ,row (fxand (fxshr x# 22) 1020))))))
 
-  ;; Process remaining tail bytes [i, end) for IEEE CRC-32.
-  (def- rcrc-tail ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+  ;; At most three bytes remain after folding a final full word, if one is present.
+  (def- rcrc-tail ((s str) (i i64) (end i64) (c i64)) -> i64
     (if (fx>= i end) (fxxor c 4294967295)
-      (rcrc-tail tbl s (fx+ i 1) end
-                 (fxxor (rcrc-entry tbl 0 (fxand (fxxor c (byte s i)) 255)) (fxshr c 8)))))
+      (rcrc-tail s (fx+ i 1) end
+        (fxxor (rcrc-entry (raft-crc-table) 0 (fxand (fxshl (fxxor c (byte s i)) 2) 1020)) (fxshr c 8)))))
 
-  ;; Process 8 bytes per iteration over s[i..end) without allocating any substring.
-  (def- rcrc-loop ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
-    (if (fx> (fx+ i 8) end) (rcrc-tail tbl s i end c)
-      (let ((a (fxxor c (bytes-u32-at s i))) (b (bytes-u32-at s (fx+ i 4))))
-        (rcrc-loop tbl s (fx+ i 8) end (fxxor (rcrc-four tbl a 4096) (rcrc-four tbl b 0))))))
+  ;; A literal table exposes the fixed bounds of each slicing row to the compiler.
+  (def- rcrc-loop ((s str) (i i64) (end i64) (c i64)) -> i64
+    (let ((tbl (raft-crc-table)))
+      (cond ((fx<= (fx+ i 8) end)
+             (let ((a (fxxor c (bytes-u32-at s i))) (b (bytes-u32-at s (fx+ i 4))))
+               (rcrc-loop s (fx+ i 8) end (fxxor (rcrc-four tbl a 4096) (rcrc-four tbl b 0)))))
+            ((fx<= (fx+ i 4) end)
+             (rcrc-tail s (fx+ i 4) end (rcrc-four tbl (fxxor c (bytes-u32-at s i)) 0)))
+            (t (rcrc-tail s i end c)))))
 
   ;; Zero-alloc IEEE 802.3 CRC-32 over byte range s[0..end).
   (def- crc32-prefix ((s str) (end i64)) -> i64
-    (rcrc-loop (raft-crc-table) s 0 end 4294967295))
+    (rcrc-loop s 0 end 4294967295))
 
   ;; Append a 4-byte IEEE CRC-32 trailer to a completed frame body.
   (def- finish-crc-frame ((sb !strbuf)) -> str
