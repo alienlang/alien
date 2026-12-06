@@ -2801,6 +2801,8 @@ xrt_fmt_check_bench_files() ->
         "bench/datalog/run.aln",
         "bench/geom3d/alien_arm.aln",
         "bench/geom3d/run.aln",
+        "bench/delaunay/alien_arm.aln",
+        "bench/delaunay/run.aln",
         "bench/nbody/alien_arm.aln",
         "bench/nbody/run.aln",
         "bench/cheb/alien_arm.aln",
@@ -2991,6 +2993,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_geom3d_test.aln",
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
+        "tests/exp_delaunay_test.aln",
+        "tests/exp_delaunay_edge_test.aln",
+        "tests/exp_delaunay_review_test.aln",
         "tests/exp_nbody_test.aln",
         "tests/exp_nbody_edge_test.aln",
         "tests/exp_ann_test.aln",
@@ -3777,6 +3782,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-geom3d-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geom3d"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-delaunay-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["delaunay"]),
             EnvS,
             Wd,
             nil
