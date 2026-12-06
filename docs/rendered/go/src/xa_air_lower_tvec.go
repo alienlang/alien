@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -360,9 +360,192 @@ func xaAirH2lTvecRefFinish(ek any, rtn any, xOp any, iOp any, er any, sblk any, 
 	}
 }
 
-// Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
-// bounds comparison when `inb` proves the constant index is inside the vector's length.
+// Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
+// `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 func xaAirH2lEmitTvecRefChk(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
+	if alTruthy(xaAirH2lTvecTrapP(ek, rtn, known)) {
+		return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
+	} else {
+		return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
+	}
+}
+
+// True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
+// receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+// local
+func xaAirH2lTvecTrapP(ek any, rtn any, known any) any {
+	return alAnd(
+		(!(alEq(ek, alSym("i64")))),
+		func() any {
+			return alOr(known, func() any { return (!(alEqual(rtn, "rt_b_at"))) })
+		},
+	)
+}
+
+// Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
+// error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+func xaAirH2lEmitTvecRefTrap(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
+	src := xaAirH2lStSrc(st)
+	brg := xaAirH2lFreshBlk(st)
+	gblk := alHead(brg)
+	bce := alAnd(inb, func() any { return (!(constK == nil)) })
+	brt := func() any { if alTruthy(bce) { return alCons(nil, alTail(brg)) }; return xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg)) }()
+	tblk := alHead(brt)
+	st1 := func() any { if alTruthy(known) { return alTail(brt) }; return xaAirH2lEmitSubtagGuard(xOp, xaAirH2lTvecSubtag(ek), gblk, src, alTail(brt)) }()
+	st2 := func() any { if ((!(constK == nil)) || alTruthy(knownFix)) { return st1 }; return xaAirH2lEmitFixGuard(iOp, tblk, src, st1) }()
+	cr := func() any {
+		if (constK == nil) {
+			return xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2)
+		} else if (!alTruthy(inb)) {
+			return xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2)
+		} else if alTruthy(known) {
+			return nil
+		} else {
+			brl := xaAirH2lFreshBlk(st2)
+			return alCons(alHead(brl), alCons(nil, xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(brl), nil, src), alTail(brl))))
+		}
+	}()
+	st3 := func() any {
+		if (cr == nil) {
+			return st2
+		} else {
+			s0 := func() any { if alTruthy(bce) { return alTail(alTail(cr)) }; return xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, alTail(alTail(cr))) }()
+			s1 := func() any { if alTruthy(known) { return s0 }; return xaAirH2lTvecEmitTrapBlk(gblk, rtn, xOp, iOp, src, s0) }()
+			return xaAirH2lOpenBlk(
+				alHead(cr),
+				func() any { if (nth(1, cr) == nil) { return nil }; return []any{[]any{nth(1, cr), "i64", nil}} }(),
+				nil,
+				s1,
+			)
+		}
+	}()
+	uiOp := func() any { if ((!(cr == nil)) && (!(nth(1, cr) == nil))) { return []any{alSym("var"), nth(1, cr)} }; return nil }()
+	er := xaAirH2lTvecLoadRaw(ek, xOp, uiOp, constK, st3)
+	return xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, alTail(er))
+}
+
+// Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
+// enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+// local
+func xaAirH2lTvecVidxChk(xOp any, iOp any, tblk any, src any, st any) any {
+	wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{iOp}, st)
+	sr := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+		alTail(wir),
+	)
+	lr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
+		alTail(sr),
+	)
+	cr := xaAirH2lEmitFresh(
+		"b1",
+		"l.ult",
+		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("var"), alHead(lr)}},
+		alTail(lr),
+	)
+	brl := xaAirH2lFreshBlk(alTail(cr))
+	brn := xaAirH2lFreshBlk(alTail(brl))
+	st1 := func() any {
+		__th_1 := alTail(brn)
+		__th_2 := xaAirH2lCloseBlk(
+			xaAirH2lBrTerm(alHead(cr), alHead(brl), []any{alHead(sr)}, alHead(brn), nil, src),
+			__th_1,
+		)
+		return xaAirH2lOpenBlk(alHead(brn), nil, []any{"cold"}, __th_2)
+	}()
+	ar := xaAirH2lEmitFresh(
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(sr)}, []any{alSym("var"), alHead(lr)}},
+		st1,
+	)
+	c2r := xaAirH2lEmitFresh(
+		"b1",
+		"l.ult",
+		[]any{[]any{alSym("var"), alHead(ar)}, []any{alSym("var"), alHead(lr)}},
+		alTail(ar),
+	)
+	st2 := xaAirH2lCloseBlk(
+		xaAirH2lBrTerm(alHead(c2r), alHead(brl), []any{alHead(ar)}, tblk, nil, src),
+		alTail(c2r),
+	)
+	pr := xaAirH2lFreshVal(st2)
+	return alCons(alHead(brl), alCons(alHead(pr), alTail(pr)))
+}
+
+// Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
+// returns `(load-blk nil . st)`.
+// local
+func xaAirH2lTvecCidxChk(constK any, xOp any, tblk any, src any, st any) any {
+	lr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), 3}},
+		st,
+	)
+	cr := xaAirH2lEmitFresh(
+		"b1",
+		"l.ult",
+		[]any{[]any{alSym("imm-i"), constK}, []any{alSym("var"), alHead(lr)}},
+		alTail(lr),
+	)
+	brl := xaAirH2lFreshBlk(alTail(cr))
+	return alCons(alHead(brl), alCons(nil, xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(cr), alHead(brl), nil, tblk, nil, src), alTail(brl))))
+}
+
+// Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error.
+// local
+func xaAirH2lTvecEmitTrapBlk(tblk any, rtn any, xOp any, iOp any, src any, st any) any {
+	return xaAirH2lCloseTrapCall(rtn, xOp, iOp, src, xaAirH2lOpenBlk(tblk, nil, []any{"cold"}, st))
+}
+
+// Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
+// returns), then `unreachable`. Shared by the typed-vector and string reads.
+func xaAirH2lCloseTrapCall(rtn any, xOp any, iOp any, src any, st any) any {
+	cr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtn}, xOp, iOp}, st)
+	return xaAirH2lCloseBlk(xaAirMkTerm("unreachable", nil, src, nil), alTail(cr))
+}
+
+// Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
+// fixnums directly in `dst`.
+// local
+func xaAirH2lTvecRefFinishTr(ek any, er any, dst any, facts any, attrs any, st any) any {
+	if alEq(ek, alSym("f64")) {
+		return alTail(xaAirH2lBoxF64To(alHead(er), dst, facts, attrs, st))
+	} else if alEq(ek, alSym("f32")) {
+		wr := xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(er)}}, st)
+		return alTail(xaAirH2lBoxF64To(alHead(wr), dst, facts, attrs, alTail(wr)))
+	} else {
+		xr := xaAirH2lEmitFresh(
+			"i64",
+			func() any { if alEq(ek, alSym("u8")) { return "l.zext" }; return "l.sext" }(),
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(er)}},
+			st,
+		)
+		sr := xaAirH2lEmitFresh(
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(xr)}, []any{alSym("imm-i"), 3}},
+			alTail(xr),
+		)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(sr)}},
+			[]any{[]any{"tag0", true}},
+			alTail(sr),
+		)
+	}
+}
+
+// Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
+// failing check calls `rtn` in one cold block that rejoins the fast path's result.
+func xaAirH2lEmitTvecRefJoin(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
 	src := xaAirH2lStSrc(st)
 	brs := xaAirH2lFreshBlk(st)
 	sblk := alHead(brs)

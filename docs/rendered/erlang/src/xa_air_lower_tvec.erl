@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 14 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_packed_set/7]).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
 
 %% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 xa_air_h2l_tvec_kind_str(Ek) ->
@@ -271,9 +271,188 @@ xa_air_h2l_tvec_ref_finish(Ek, Rtn, XOp, IOp, Er, Sblk, Jblk, Src, Dst, Facts, A
         end
     end.
 
-%% Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
-%% bounds comparison when `inb` proves the constant index is inside the vector's length.
+%% Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
+%% `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 xa_air_h2l_emit_tvec_ref_chk(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
+    case al_truthy(xa_air_h2l_tvec_trap_p(Ek, Rtn, Known)) of
+        true ->
+            xa_air_h2l_emit_tvec_ref_trap(
+                Ek,
+                Rtn,
+                XOp,
+                IOp,
+                Known,
+                ConstK,
+                KnownFix,
+                Inb,
+                Dst,
+                Facts,
+                Attrs,
+                St
+            );
+        false ->
+            xa_air_h2l_emit_tvec_ref_join(
+                Ek,
+                Rtn,
+                XOp,
+                IOp,
+                Known,
+                ConstK,
+                KnownFix,
+                Inb,
+                Dst,
+                Facts,
+                Attrs,
+                St
+            )
+    end.
+
+%% True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
+%% receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+% local
+xa_air_h2l_tvec_trap_p(Ek, Rtn, Known) ->
+    case (not (Ek =:= i64)) of
+        true ->
+            case Known of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (not (Rtn =:= "rt_b_at"))
+            end;
+        false -> nil
+    end.
+
+%% Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
+%% error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+xa_air_h2l_emit_tvec_ref_trap(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
+    Src = xa_air_h2l_st_src(St),
+    Brg = xa_air_h2l_fresh_blk(St),
+    Gblk = al_car(Brg),
+    Bce = case al_truthy(Inb) of true -> (not (ConstK =:= nil orelse ConstK =:= [])); false -> nil end,
+    Brt = case al_truthy(Bce) of
+        true -> al_cons(nil, al_cdr(Brg));
+        false -> xa_air_h2l_ensure_type_trap_blk("bounds", Src, al_cdr(Brg))
+    end,
+    Tblk = al_car(Brt),
+    St1 = case al_truthy(Known) of
+        true -> al_cdr(Brt);
+        false -> xa_air_h2l_emit_subtag_guard(XOp, xa_air_h2l_tvec_subtag(Ek), Gblk, Src, al_cdr(Brt))
+    end,
+    St2 = case ((not (ConstK =:= nil orelse ConstK =:= [])) orelse al_truthy(KnownFix)) of
+        true -> St1;
+        false -> xa_air_h2l_emit_fix_guard(IOp, Tblk, Src, St1)
+    end,
+    Cr = case (ConstK =:= nil orelse ConstK =:= []) of
+        true -> xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St2);
+        false -> case (not al_truthy(Inb)) of
+            true -> xa_air_h2l_tvec_cidx_chk(ConstK, XOp, Tblk, Src, St2);
+            false -> case al_truthy(Known) of
+                true -> nil;
+                false -> Brl = xa_air_h2l_fresh_blk(St2),
+                [al_car(Brl) | al_cons(nil, xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brl), nil, Src), al_cdr(Brl)))]
+            end
+        end
+    end,
+    St3 = case (Cr =:= nil orelse Cr =:= []) of
+        true -> St2;
+        false ->
+            S0 = case al_truthy(Bce) of
+                true -> al_cdr(al_cdr(Cr));
+                false -> xa_air_h2l_finish_local_trap_blk("bounds", Tblk, Src, al_cdr(al_cdr(Cr)))
+            end,
+            S1 = case al_truthy(Known) of
+                true -> S0;
+                false -> xa_air_h2l_tvec_emit_trap_blk(Gblk, Rtn, XOp, IOp, Src, S0)
+            end,
+            xa_air_h2l_open_blk(
+                al_car(Cr),
+                case al_null(al_nth(1, Cr)) of
+                    true -> nil;
+                    false -> [[al_nth(1, Cr), "i64", nil]]
+                end,
+                nil,
+                S1
+            )
+    end,
+    UiOp = case ((not (Cr =:= nil orelse Cr =:= [])) andalso (not al_null(al_nth(1, Cr)))) of
+        true -> [var, al_nth(1, Cr)];
+        false -> nil
+    end,
+    Er = xa_air_h2l_tvec_load_raw(Ek, XOp, UiOp, ConstK, St3),
+    xa_air_h2l_tvec_ref_finish_tr(Ek, Er, Dst, Facts, Attrs, al_cdr(Er)).
+
+%% Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
+%% enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+% local
+xa_air_h2l_tvec_vidx_chk(XOp, IOp, Tblk, Src, St) ->
+    Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IOp], St),
+    Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir)], ['imm-i', 3]], al_cdr(Wir)),
+    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], al_cdr(Sr)),
+    Cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Sr)], [var, al_car(Lr)]], al_cdr(Lr)),
+    Brl = xa_air_h2l_fresh_blk(al_cdr(Cr)),
+    Brn = xa_air_h2l_fresh_blk(al_cdr(Brl)),
+    St1 = begin
+        _Th1 = al_cdr(Brn),
+        _Th2 = xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(al_car(Cr), al_car(Brl), [al_car(Sr)], al_car(Brn), nil, Src),
+            _Th1
+        ),
+        xa_air_h2l_open_blk(al_car(Brn), nil, ["cold"], _Th2)
+    end,
+    Ar = xa_air_h2l_emit_fresh("i64", "l.add", [[var, al_car(Sr)], [var, al_car(Lr)]], St1),
+    C2r = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Ar)], [var, al_car(Lr)]], al_cdr(Ar)),
+    St2 = xa_air_h2l_close_blk(
+        xa_air_h2l_br_term(al_car(C2r), al_car(Brl), [al_car(Ar)], Tblk, nil, Src),
+        al_cdr(C2r)
+    ),
+    Pr = xa_air_h2l_fresh_val(St2),
+    [al_car(Brl) | al_cons(al_car(Pr), al_cdr(Pr))].
+
+%% Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
+%% returns `(load-blk nil . st)`.
+% local
+xa_air_h2l_tvec_cidx_chk(ConstK, XOp, Tblk, Src, St) ->
+    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], XOp, ['imm-i', 3]], St),
+    Cr = xa_air_h2l_emit_fresh("b1", "l.ult", [['imm-i', ConstK], [var, al_car(Lr)]], al_cdr(Lr)),
+    Brl = xa_air_h2l_fresh_blk(al_cdr(Cr)),
+    [al_car(Brl) | al_cons(nil, xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Cr), al_car(Brl), nil, Tblk, nil, Src), al_cdr(Brl)))].
+
+%% Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error.
+% local
+xa_air_h2l_tvec_emit_trap_blk(Tblk, Rtn, XOp, IOp, Src, St) ->
+    xa_air_h2l_close_trap_call(Rtn, XOp, IOp, Src, xa_air_h2l_open_blk(Tblk, nil, ["cold"], St)).
+
+%% Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
+%% returns), then `unreachable`. Shared by the typed-vector and string reads.
+xa_air_h2l_close_trap_call(Rtn, XOp, IOp, Src, St) ->
+    Cr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], XOp, IOp], St),
+    xa_air_h2l_close_blk(xa_air_mk_term("unreachable", nil, Src, nil), al_cdr(Cr)).
+
+%% Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
+%% fixnums directly in `dst`.
+% local
+xa_air_h2l_tvec_ref_finish_tr(Ek, Er, Dst, Facts, Attrs, St) ->
+    case (Ek =:= f64) of
+        true -> al_cdr(xa_air_h2l_box_f64_to(al_car(Er), Dst, Facts, Attrs, St));
+        false -> case (Ek =:= f32) of
+            true -> Wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[var, al_car(Er)]], St),
+            al_cdr(xa_air_h2l_box_f64_to(al_car(Wr), Dst, Facts, Attrs, al_cdr(Wr)));
+            false -> Xr = xa_air_h2l_emit_fresh(
+                "i64",
+                case (Ek =:= u8) of
+                    true -> "l.zext";
+                    false -> "l.sext"
+                end,
+                [['imm-type', "i64"], [var, al_car(Er)]],
+                St
+            ),
+            Sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Xr)], ['imm-i', 3]], al_cdr(Xr)),
+            xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Sr)]], [["tag0", true]], al_cdr(Sr))
+        end
+    end.
+
+%% Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
+%% failing check calls `rtn` in one cold block that rejoins the fast path's result.
+xa_air_h2l_emit_tvec_ref_join(Ek, Rtn, XOp, IOp, Known, ConstK, KnownFix, Inb, Dst, Facts, Attrs, St) ->
     Src = xa_air_h2l_st_src(St),
     Brs = xa_air_h2l_fresh_blk(St),
     Sblk = al_car(Brs),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -669,7 +669,8 @@ pub fn xa_air_l_nth_or_nil(xs: Val, i: Val) -> Val {
     }
 }
 
-/// The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+/// The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+/// replaced.
 pub fn xa_air_l_st_set_fbip_at(st: Val, i: Val, v: Val) -> Val {
     let fb = xa_air_l_st_fbip(st);
     xa_air_l_st_set_fbip(
@@ -679,7 +680,8 @@ pub fn xa_air_l_st_set_fbip_at(st: Val, i: Val, v: Val) -> Val {
             (if (i == 1) { v } else { xa_air_l_nth_or_nil(fb, 1) }),
             (if (i == 2) { v } else { xa_air_l_nth_or_nil(fb, 2) }),
             (if (i == 3) { v } else { xa_air_l_nth_or_nil(fb, 3) }),
-            (if (i == 4) { v } else { xa_air_l_nth_or_nil(fb, 4) })
+            (if (i == 4) { v } else { xa_air_l_nth_or_nil(fb, 4) }),
+            (if (i == 5) { v } else { xa_air_l_nth_or_nil(fb, 5) })
         ]
     )
 }
@@ -792,8 +794,8 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
     }
 }
 
-/// Container kind of a uniquely owned value an expression yields: an owning variable,
-/// a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+/// Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+/// fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
 pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
     if symbolp(e) {
         xa_air_l_uniq_sym_base(e, env, st)
@@ -809,9 +811,10 @@ pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
             } else {
                 None
             }
-        } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) &&
-            (al_truthy(&(xa_sb_has_p(hn, env))) || al_truthy(&(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st)))))) {
+        } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) && al_truthy(&(xa_sb_has_p(hn, env)))) {
             None
+        } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) && al_truthy(&(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st))))) {
+            xa_air_l_uniq_call_base(hn, st)
         } else {
             let bn = xa_bi_name(hn);
             let fp = xa_air_l_uniq_fresh_base(bn, argc);
@@ -824,6 +827,34 @@ pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
                 None
             }
         }
+    }
+}
+
+/// Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+/// uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+pub fn xa_air_l_uniq_call_base(hn: Val, st: Val) -> Val {
+    let ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5);
+    if ut.is_none() {
+        None
+    } else {
+        let uhit = xa_uq_utbl_get(hn, ut);
+        let ru = (if (pairp(uhit) && pairp(tail(uhit))) { tail(tail(uhit)) } else { None });
+        if (stringp(ru) && al_truthy(&(xa_type_fbip_base_p(ru)))) {
+            ru
+        } else {
+            None
+        }
+    }
+}
+
+/// Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+/// inside the closure body also updates in place (the closure's own ownership maps start empty).
+pub fn xa_air_l_st_inherit_uret(st: Val, st_lam: Val) -> Val {
+    let ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5);
+    if ut.is_none() {
+        st_lam
+    } else {
+        xa_air_l_st_set_fbip(st_lam, vec![None, None, None, None, None, ut])
     }
 }
 
@@ -3097,7 +3128,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                 };
                 let km = (if kst.is_none() { None } else { xa_air_l_known_struct_map(kst, env0, HashMap::new()) });
                 let um = (if kst.is_none() { None } else { xa_air_l_uniq_param_map(kst, env0, HashMap::new()) });
-                xa_air_l_st_set_fbip(tail(prep), vec![rm, mm, km, um, None])
+                xa_air_l_st_set_fbip(tail(prep), vec![rm, mm, km, um, None, xa_air_l_nth_or_nil(fbip_pnames, 2)])
             }
         };
         let res = xa_air_l_eval_seq(body, head(prep), true, xa_air_l_retcnt_capacity(retcnt), None, st_body);

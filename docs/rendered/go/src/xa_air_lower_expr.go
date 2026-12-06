@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -887,7 +887,8 @@ func xaAirLNthOrNil(xs any, i any) any {
 	}
 }
 
-// The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+// The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+// replaced.
 func xaAirLStSetFbipAt(st any, i any, v any) any {
 	fb := xaAirLStFbip(st)
 	return xaAirLStSetFbip(
@@ -898,6 +899,7 @@ func xaAirLStSetFbipAt(st any, i any, v any) any {
 			func() any { if (i == 2) { return v }; return xaAirLNthOrNil(fb, 2) }(),
 			func() any { if (i == 3) { return v }; return xaAirLNthOrNil(fb, 3) }(),
 			func() any { if (i == 4) { return v }; return xaAirLNthOrNil(fb, 4) }(),
+			func() any { if (i == 5) { return v }; return xaAirLNthOrNil(fb, 5) }(),
 		},
 	)
 }
@@ -1025,8 +1027,8 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 	}
 }
 
-// Container kind of a uniquely owned value an expression yields: an owning variable,
-// a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+// Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+// fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
 func xaAirLUniqExprBase(e any, env any, st any) any {
 	if symbolp(e) {
 		return xaAirLUniqSymBase(e, env, st)
@@ -1042,9 +1044,10 @@ func xaAirLUniqExprBase(e any, env any, st any) any {
 			} else {
 				return nil
 			}
-		} else if ((!alTruthy(xaBiAliasP(hn))) &&
-			(alTruthy(xaSbHasP(hn, env)) || alTruthy(xaSbHasP(hn, xaAirLStFnsigs(st))))) {
+		} else if ((!alTruthy(xaBiAliasP(hn))) && alTruthy(xaSbHasP(hn, env))) {
 			return nil
+		} else if ((!alTruthy(xaBiAliasP(hn))) && alTruthy(xaSbHasP(hn, xaAirLStFnsigs(st)))) {
+			return xaAirLUniqCallBase(hn, st)
 		} else {
 			bn := xaBiName(hn)
 			fp := xaAirLUniqFreshBase(bn, argc)
@@ -1057,6 +1060,34 @@ func xaAirLUniqExprBase(e any, env any, st any) any {
 				return nil
 			}
 		}
+	}
+}
+
+// Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+// uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+func xaAirLUniqCallBase(hn any, st any) any {
+	ut := xaAirLNthOrNil(xaAirLStFbip(st), 5)
+	if (ut == nil) {
+		return nil
+	} else {
+		uhit := xaUqUtblGet(hn, ut)
+		ru := func() any { if (pairp(uhit) && pairp(alTail(uhit))) { return alTail(alTail(uhit)) }; return nil }()
+		if (stringp(ru) && alTruthy(xaTypeFbipBaseP(ru))) {
+			return ru
+		} else {
+			return nil
+		}
+	}
+}
+
+// Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+// inside the closure body also updates in place (the closure's own ownership maps start empty).
+func xaAirLStInheritUret(st any, stLam any) any {
+	ut := xaAirLNthOrNil(xaAirLStFbip(st), 5)
+	if (ut == nil) {
+		return stLam
+	} else {
+		return xaAirLStSetFbip(stLam, []any{nil, nil, nil, nil, nil, ut})
 	}
 }
 
@@ -3423,7 +3454,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 				mm := func() any { if (nth(1, fbipPnames) == nil) { return nil }; return xaAirLFbipBindMap(nth(1, fbipPnames), env0, map[any]any{}) }()
 				km := func() any { if (kst == nil) { return nil }; return xaAirLKnownStructMap(kst, env0, map[any]any{}) }()
 				um := func() any { if (kst == nil) { return nil }; return xaAirLUniqParamMap(kst, env0, map[any]any{}) }()
-				return xaAirLStSetFbip(alTail(prep), []any{rm, mm, km, um, nil})
+				return xaAirLStSetFbip(alTail(prep), []any{rm, mm, km, um, nil, xaAirLNthOrNil(fbipPnames, 2)})
 			}
 		}()
 		res := xaAirLEvalSeq(body, alHead(prep), true, xaAirLRetcntCapacity(retcnt), nil, stBody)

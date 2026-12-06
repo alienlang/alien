@@ -2481,19 +2481,22 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                     let sq = xa_air_l_scan_setq_names(body);
                     let eu = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
                     let used0 = tail(eu);
-                    let st_lam1 = xa_air_l_st_mk_lam(
+                    let st_lam1 = xa_air_l_st_inherit_uret(
                         st,
-                        lam_name,
-                        xa_list_len(params),
-                        retcnt,
-                        fn_sigs0,
-                        rguards,
-                        self_tgt,
-                        (if al_truthy(&(has_pguards)) { pguards } else { None }),
-                        nlam_id,
-                        sq,
-                        root0,
-                        used0
+                        xa_air_l_st_mk_lam(
+                            st,
+                            lam_name,
+                            xa_list_len(params),
+                            retcnt,
+                            fn_sigs0,
+                            rguards,
+                            self_tgt,
+                            (if al_truthy(&(has_pguards)) { pguards } else { None }),
+                            nlam_id,
+                            sq,
+                            root0,
+                            used0
+                        )
                     );
                     let st_ent0 = xa_air_l_open_blk("entry", params, None, st_lam1);
                     let cap_res = if caps.is_none() {

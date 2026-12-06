@@ -581,9 +581,7 @@
                             (has-ret (xa-air-l-cmod-guard-kind-str rsym-str))
                             (t nil)))
                      (rguards (if (null rgk) nil (list rgk)))
-                     (fbip-pn (if (xa-cmod-o2-p cmod)
-                                (xa-air-l-cmod-fbip-pnames-loop fname (nth 2 pinfo) cmod nil nil)
-                                nil))
+                     (fbip-pn (xa-air-l-cmod-fbip-slot fname (nth 2 pinfo) cmod))
                      (kst (xa-append-fast (if guard-p (xa-air-l-cmod-raw-struct-params use-params ptypes cmod nil) nil)
                             (xa-air-l-cmod-uniq-params fname use-params cmod)))
                      (sgi (if (and guard-p (not traced-p))
@@ -594,6 +592,17 @@
                     (list fname (nth 0 pinfo) 1 (cdr cr) body nil
                       (nth 1 pinfo) rguards has-ret (nth 2 pinfo) fbip-pn kst sgi)
                     fname cmod)))))))))))
+
+;; FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
+;; uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+(def xa-air-l-cmod-fbip-slot (fname pnames cmod)
+  (let* ((pn (if (xa-cmod-o2-p cmod) (xa-air-l-cmod-fbip-pnames-loop fname pnames cmod nil nil) nil))
+         (ut (xa-cmod-utbl cmod))
+         (uret (if (and (not (null ut)) (xa-sb-has-p " ?has_uniq" ut)) ut nil)))
+    (cond
+      ((null uret) pn)
+      ((null pn) (list nil nil uret))
+      (t (list (nth 0 pn) (nth 1 pn) uret)))))
 
 ;; Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 ;; affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).

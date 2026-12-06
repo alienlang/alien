@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -611,7 +611,8 @@ def xa_air_l_nth_or_nil(xs, i):
     else:
         return xa_air_l_nth_or_nil(tail(xs), al_wrap((i - 1)))
 
-# The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+# The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+# replaced.
 def xa_air_l_st_set_fbip_at(st, i, v):
     fb = xa_air_l_st_fbip(st)
     return xa_air_l_st_set_fbip(
@@ -621,7 +622,8 @@ def xa_air_l_st_set_fbip_at(st, i, v):
             (v if al_num_eq(i, 1) else xa_air_l_nth_or_nil(fb, 1)),
             (v if al_num_eq(i, 2) else xa_air_l_nth_or_nil(fb, 2)),
             (v if al_num_eq(i, 3) else xa_air_l_nth_or_nil(fb, 3)),
-            (v if al_num_eq(i, 4) else xa_air_l_nth_or_nil(fb, 4))
+            (v if al_num_eq(i, 4) else xa_air_l_nth_or_nil(fb, 4)),
+            (v if al_num_eq(i, 5) else xa_air_l_nth_or_nil(fb, 5))
         ]
     )
 
@@ -722,8 +724,8 @@ def xa_air_l_uniq_upd_idx(bn, argc):
     else:
         return -1
 
-# Container kind of a uniquely owned value an expression yields: an owning variable,
-# a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+# Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+# fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
 def xa_air_l_uniq_expr_base(e, env, st):
     if symbolp(e):
         return xa_air_l_uniq_sym_base(e, env, st)
@@ -738,9 +740,10 @@ def xa_air_l_uniq_expr_base(e, env, st):
                 return xa_air_l_uniq_expr_base(nth(1, args), env, st)
             else:
                 return None
-        elif ((not al_truthy(xa_bi_alias_p(hn))) and
-            (al_truthy(xa_sb_has_p(hn, env)) or al_truthy(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st))))):
+        elif ((not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, env))):
             return None
+        elif ((not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st)))):
+            return xa_air_l_uniq_call_base(hn, st)
         else:
             bn = xa_bi_name(hn)
             fp = xa_air_l_uniq_fresh_base(bn, argc)
@@ -751,6 +754,29 @@ def xa_air_l_uniq_expr_base(e, env, st):
                 return xa_air_l_uniq_expr_base(nth(ui, args), env, st)
             else:
                 return None
+
+# Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+# uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+def xa_air_l_uniq_call_base(hn, st):
+    ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5)
+    if (ut is None):
+        return None
+    else:
+        uhit = xa_uq_utbl_get(hn, ut)
+        ru = (tail(tail(uhit)) if (pairp(uhit) and pairp(tail(uhit))) else None)
+        if (stringp(ru) and al_truthy(xa_type_fbip_base_p(ru))):
+            return ru
+        else:
+            return None
+
+# Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+# inside the closure body also updates in place (the closure's own ownership maps start empty).
+def xa_air_l_st_inherit_uret(st, st_lam):
+    ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5)
+    if (ut is None):
+        return st_lam
+    else:
+        return xa_air_l_st_set_fbip(st_lam, [None, None, None, None, None, ut])
 
 # In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 def xa_air_l_fbip_upd_lbl(hn, args, env, st):
@@ -2798,7 +2824,7 @@ def xa_air_l_lower_def(def_item, st):
                                         lambda km:
                                             (
                                                 lambda um:
-                                                    xa_air_l_st_set_fbip(tail(prep), [rm, mm, km, um, None])
+                                                    xa_air_l_st_set_fbip(tail(prep), [rm, mm, km, um, None, xa_air_l_nth_or_nil(fbip_pnames, 2)])
                                             )((None if (kst is None) else xa_air_l_uniq_param_map(kst, env0, {})))
                                     )((None if (kst is None) else xa_air_l_known_struct_map(kst, env0, {})))
                             )((

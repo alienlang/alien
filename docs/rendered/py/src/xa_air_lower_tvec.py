@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 14 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 22 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -258,9 +258,160 @@ def xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, fa
         st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
         return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st7)
 
-# Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
-# bounds comparison when `inb` proves the constant index is inside the vector's length.
+# Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
+# `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
+    if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known)):
+        return xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
+    else:
+        return xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
+
+# True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
+# receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+# local
+def xa_air_h2l_tvec_trap_p(ek, rtn, known):
+    return (
+        (known if al_truthy(known) else al_bool((not al_equal(rtn, "rt_b_at"))))
+        if (not al_eq(ek, sym("i64")))
+        else None
+    )
+
+# Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
+# error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
+    src = xa_air_h2l_st_src(st)
+    brg = xa_air_h2l_fresh_blk(st)
+    gblk = head(brg)
+    bce = (al_bool((not (const_k is None))) if al_truthy(inb) else None)
+    brt = (
+        cons(None, tail(brg))
+        if al_truthy(bce)
+        else xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg))
+    )
+    tblk = head(brt)
+    st1 = (
+        tail(brt)
+        if al_truthy(known)
+        else xa_air_h2l_emit_subtag_guard(x_op, xa_air_h2l_tvec_subtag(ek), gblk, src, tail(brt))
+    )
+    st2 = (
+        st1
+        if ((not (const_k is None)) or al_truthy(known_fix))
+        else xa_air_h2l_emit_fix_guard(i_op, tblk, src, st1)
+    )
+    cr = (xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) if (const_k is None) else (xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) if (not al_truthy(inb)) else (None if al_truthy(known) else (
+        lambda brl:
+            cons(
+                head(brl),
+                cons(None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), None, src), tail(brl)))
+            )
+    )(xa_air_h2l_fresh_blk(st2)))))
+    st3 = (
+        st2
+        if (cr is None)
+        else (
+            lambda s0:
+                (
+                    lambda s1:
+                        xa_air_h2l_open_blk(
+                            head(cr),
+                            (None if (nth(1, cr) is None) else [[nth(1, cr), "i64", None]]),
+                            None,
+                            s1
+                        )
+                )((s0 if al_truthy(known) else xa_air_h2l_tvec_emit_trap_blk(gblk, rtn, x_op, i_op, src, s0)))
+        )((
+                tail(tail(cr))
+                if al_truthy(bce)
+                else xa_air_h2l_finish_local_trap_blk("bounds", tblk, src, tail(tail(cr)))
+            ))
+    )
+    ui_op = ([sym("var"), nth(1, cr)] if ((not (cr is None)) and (not (nth(1, cr) is None))) else None)
+    er = xa_air_h2l_tvec_load_raw(ek, x_op, ui_op, const_k, st3)
+    return xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, tail(er))
+
+# Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
+# enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+# local
+def xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st):
+    wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st)
+    sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    lr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 3]],
+        tail(sr)
+    )
+    cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(lr)]], tail(lr))
+    brl = xa_air_h2l_fresh_blk(tail(cr))
+    brn = xa_air_h2l_fresh_blk(tail(brl))
+    st1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(brn), None, ["cold"], __th_2)
+            )(xa_air_h2l_close_blk(
+                    xa_air_h2l_br_term(head(cr), head(brl), [head(sr)], head(brn), None, src),
+                    __th_1
+                ))
+    )(tail(brn))
+    ar = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(sr)], [sym("var"), head(lr)]], st1)
+    c2r = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), head(lr)]], tail(ar))
+    st2 = xa_air_h2l_close_blk(
+        xa_air_h2l_br_term(head(c2r), head(brl), [head(ar)], tblk, None, src),
+        tail(c2r)
+    )
+    pr = xa_air_h2l_fresh_val(st2)
+    return cons(head(brl), cons(head(pr), tail(pr)))
+
+# Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
+# returns `(load-blk nil . st)`.
+# local
+def xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st):
+    lr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 3]], st)
+    cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("imm-i"), const_k], [sym("var"), head(lr)]], tail(lr))
+    brl = xa_air_h2l_fresh_blk(tail(cr))
+    return cons(
+        head(brl),
+        cons(
+            None,
+            xa_air_h2l_close_blk(xa_air_h2l_br_term(head(cr), head(brl), None, tblk, None, src), tail(brl))
+        )
+    )
+
+# Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error.
+# local
+def xa_air_h2l_tvec_emit_trap_blk(tblk, rtn, x_op, i_op, src, st):
+    return xa_air_h2l_close_trap_call(rtn, x_op, i_op, src, xa_air_h2l_open_blk(tblk, None, ["cold"], st))
+
+# Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
+# returns), then `unreachable`. Shared by the typed-vector and string reads.
+def xa_air_h2l_close_trap_call(rtn, x_op, i_op, src, st):
+    cr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rtn], x_op, i_op], st)
+    return xa_air_h2l_close_blk(xa_air_mk_term("unreachable", None, src, None), tail(cr))
+
+# Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
+# fixnums directly in `dst`.
+# local
+def xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, st):
+    if al_eq(ek, sym("f64")):
+        return tail(xa_air_h2l_box_f64_to(head(er), dst, facts, attrs, st))
+    elif al_eq(ek, sym("f32")):
+        wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st)
+        return tail(xa_air_h2l_box_f64_to(head(wr), dst, facts, attrs, tail(wr)))
+    else:
+        xr = xa_air_h2l_emit_fresh(
+            "i64",
+            ("l.zext" if al_eq(ek, sym("u8")) else "l.sext"),
+            [[sym("imm-type"), "i64"], [sym("var"), head(er)]],
+            st
+        )
+        sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(xr)], [sym("imm-i"), 3]], tail(xr))
+        return xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(sr)]], [["tag0", True]], tail(sr))
+
+# Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
+# failing check calls `rtn` in one cold block that rejoins the fast path's result.
+def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
     src = xa_air_h2l_st_src(st)
     brs = xa_air_h2l_fresh_blk(st)
     sblk = head(brs)

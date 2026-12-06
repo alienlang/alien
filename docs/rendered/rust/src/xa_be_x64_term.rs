@@ -2208,11 +2208,13 @@ pub fn xa_be_x64_emit_handler_entry(blk: Val, ctx: Val, st: Val) -> Val {
     }
 }
 
-/// Check if ins0 (l.load*/l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly
-pub fn xa_be_x64_fusible_load_zext_p(ins0: Val, ins1: Val, use_cnt_m: Val) -> Val {
+/// Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+/// the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+pub fn xa_be_x64_fusible_load_ext_kind(ins0: Val, ins1: Val, use_cnt_m: Val) -> Val {
     let op1_raw = xa_air_inst_op(ins1);
     let op1 = (if stringp(op1_raw) { op1_raw } else { op1_raw.to_string() });
-    if (!(op1 == "l.zext")) {
+    let ek = (if (op1 == "l.zext") { sym("zext") } else { (if (op1 == "l.sext") { sym("sext") } else { None }) });
+    if ek.is_none() {
         None
     } else {
         let op0_raw = xa_air_inst_op(ins0);
@@ -2240,19 +2242,24 @@ pub fn xa_be_x64_fusible_load_zext_p(ins0: Val, ins1: Val, use_cnt_m: Val) -> Va
                 let has_ty1 = (pairp(args1) && al_eq(xa_air_v_op_tag(head(args1)), sym("imm-type")));
                 let src1 = (if al_truthy(&(has_ty1)) { nth(1, args1) } else { head(args1) });
                 let dty1 = xa_air_v_dst_type(head(d1s)).to_string();
-                (
-                    (xa_be_x64_use_cnt(use_cnt_m, vname) == 1) &&
-                    (
-                        al_eq(xa_air_v_op_tag(src1), sym("var")) &&
+                if ((xa_be_x64_use_cnt(use_cnt_m, vname) == 1) &&
+                    al_eq(xa_air_v_op_tag(src1), sym("var")) &&
+                    (xa_air_v_op_arg1(src1) == vname) &&
+                    al_truthy(&(if al_eq(ek, sym("zext")) {
                         (
-                            (xa_air_v_op_arg1(src1) == vname) &&
-                            (
-                                ((mty0 == "i8") && ((dty0 == "i8") && ((dty1 == "i64") || (dty1 == "i32")))) ||
-                                ((mty0 == "i32") && ((dty0 == "i32") && (dty1 == "i64")))
-                            )
+                            ((mty0 == "i8") && ((dty0 == "i8") && ((dty1 == "i64") || (dty1 == "i32")))) ||
+                            ((mty0 == "i32") && ((dty0 == "i32") && (dty1 == "i64")))
                         )
-                    )
-                )
+                    } else {
+                        (
+                            (mty0 == dty0) &&
+                            ((dty1 == "i64") && ((mty0 == "i8") || ((mty0 == "i16") || (mty0 == "i32"))))
+                        )
+                    }))) {
+                    ek
+                } else {
+                    None
+                }
             }
         }
     }
@@ -2518,74 +2525,46 @@ pub fn xa_be_x64_try_sib_mem_tail(insts: Val, m_idx: Val, n: Val, pname: Val, bg
                 }
             )
         } else if ((k == 2) && (mty == "i32") && (dty == "i32")) {
-            if ((al_wrap((m_idx + 1)) < n) &&
-                al_truthy(&(xa_be_x64_fusible_load_zext_p(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))))) {
-                let zd0 = head(xa_air_inst_dsts(xa_air_v_inst_at(insts, al_wrap((m_idx + 1)))));
-                let zdx = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr);
-                let zdg = xa_be_x64_op_gpr_id(zdx);
-                let rd = (if (zdg >= 0) { zdg } else { 11 });
-                cons(
-                    2,
-                    {
-                        let __th_1 = st;
-                        let __th_2 = xa_be_x64_emit(
-                            (if (disp == 0) { vec![42, rd, bg, ig] } else { vec![42, rd, bg, ig, disp] }),
-                            __th_1
-                        );
-                        xa_be_x64_store_gpr(zdx, rd, __th_2)
-                    }
-                )
+            let ek = if (al_wrap((m_idx + 1)) < n) {
+                xa_be_x64_fusible_load_ext_kind(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))
             } else {
-                let dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr);
-                let dg = xa_be_x64_op_gpr_id(dx);
-                let rd = (if (dg >= 0) { dg } else { 11 });
-                cons(
-                    1,
-                    {
-                        let __th_1 = st;
-                        let __th_2 = xa_be_x64_emit(
-                            (if (disp == 0) { vec![120, rd, bg, ig] } else { vec![120, rd, bg, ig, disp] }),
-                            __th_1
-                        );
-                        xa_be_x64_store_gpr(dx, rd, __th_2)
-                    }
-                )
-            }
+                None
+            };
+            let d_ins = (if ek.is_none() { ins } else { xa_air_v_inst_at(insts, al_wrap((m_idx + 1))) });
+            let dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(xa_air_inst_dsts(d_ins))), loc_map, vmap, fr);
+            let dg = xa_be_x64_op_gpr_id(dx);
+            let rd = (if (dg >= 0) { dg } else { 11 });
+            let opc = (if al_eq(ek, sym("zext")) { 42 } else { 120 });
+            cons(
+                (if ek.is_none() { 1 } else { 2 }),
+                {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_x64_emit(
+                        (if (disp == 0) { vec![opc, rd, bg, ig] } else { vec![opc, rd, bg, ig, disp] }),
+                        __th_1
+                    );
+                    xa_be_x64_store_gpr(dx, rd, __th_2)
+                }
+            )
         } else if ((k == 0) && (mty == "i8") && (dty == "i8")) {
-            if ((al_wrap((m_idx + 1)) < n) &&
-                al_truthy(&(xa_be_x64_fusible_load_zext_p(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))))) {
-                let zd0 = head(xa_air_inst_dsts(xa_air_v_inst_at(insts, al_wrap((m_idx + 1)))));
-                let zdx = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr);
-                let zdg = xa_be_x64_op_gpr_id(zdx);
-                let rd = (if (zdg >= 0) { zdg } else { 11 });
-                cons(
-                    2,
-                    {
-                        let __th_1 = st;
-                        let __th_2 = xa_be_x64_emit(
-                            (if (disp == 0) { vec![40, rd, bg, ig] } else { vec![40, rd, bg, ig, disp] }),
-                            __th_1
-                        );
-                        xa_be_x64_store_gpr(zdx, rd, __th_2)
-                    }
-                )
+            let ek = if (al_wrap((m_idx + 1)) < n) {
+                xa_be_x64_fusible_load_ext_kind(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))
             } else {
-                let dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr);
-                let dg = xa_be_x64_op_gpr_id(dx);
-                let rd = (if (dg >= 0) { dg } else { 11 });
-                cons(
-                    1,
-                    {
-                        let __th_1 = st;
-                        let __th_2 = xa_be_x64_emit(
-                            (if (disp == 0) { vec![40, rd, bg, ig] } else { vec![40, rd, bg, ig, disp] }),
-                            __th_1
-                        );
-                        let __th_3 = xa_be_x64_wrap_reg_width(rd, "i8", true, __th_2);
-                        xa_be_x64_store_gpr(dx, rd, __th_3)
-                    }
+                None
+            };
+            let d_ins = (if ek.is_none() { ins } else { xa_air_v_inst_at(insts, al_wrap((m_idx + 1))) });
+            let dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(xa_air_inst_dsts(d_ins))), loc_map, vmap, fr);
+            let dg = xa_be_x64_op_gpr_id(dx);
+            let rd = (if (dg >= 0) { dg } else { 11 });
+            let st1 = xa_be_x64_emit((if (disp == 0) { vec![40, rd, bg, ig] } else { vec![40, rd, bg, ig, disp] }), st);
+            cons(
+                (if ek.is_none() { 1 } else { 2 }),
+                xa_be_x64_store_gpr(
+                    dx,
+                    rd,
+                    (if al_eq(ek, sym("zext")) { st1 } else { xa_be_x64_wrap_reg_width(rd, "i8", true, st1) })
                 )
-            }
+            )
         } else {
             None
         }
@@ -2734,13 +2713,16 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         } else {
             None
         };
+        let lek = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 108)) {
+            xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
+        } else {
+            None
+        };
         if (!vfused.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
-        } else if (al_truthy(&(has_next)) &&
-            (c0 == 108) &&
-            (c2 == 108) &&
-            al_truthy(&(xa_be_x64_fusible_load_zext_p(ins, ins1, al_at(ctx, 8))))) {
+        } else if (!lek.is_none()) {
             let zd0 = head(xa_air_inst_dsts(ins1));
+            let zext_p = al_eq(lek, sym("zext"));
             let zd0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4));
             let dty0 = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)));
             let st1 = if (opstr == "l.loadx") {
@@ -2748,7 +2730,7 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
                     zd0_xloc,
                     xa_air_inst_args(ins),
                     dty0,
-                    true,
+                    zext_p,
                     al_at(ctx, 2),
                     al_at(ctx, 3),
                     al_at(ctx, 4),
@@ -2761,7 +2743,7 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
                     xa_air_inst_args(ins),
                     dty0,
                     ((opstr == "l.load.acq") || (opstr == "l.load.sc")),
-                    true,
+                    zext_p,
                     al_at(ctx, 2),
                     al_at(ctx, 3),
                     al_at(ctx, 4),

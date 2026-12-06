@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -965,11 +965,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         const hasRet = (al_bool((!(sguard === null))) || al_bool((!(rsymStr === null))));
         const rgk = ((!(sguard === null)) ? sguard : (al_truthy(hasRet) ? xaAirLCmodGuardKindStr(rsymStr) : null));
         const rguards = ((rgk === null) ? null : [rgk]);
-        const fbipPn = (
-          al_truthy(xaCmodO2P(cmod))
-            ? xaAirLCmodFbipPnamesLoop(fname, nth(2n, pinfo), cmod, null, null)
-            : null
-        );
+        const fbipPn = xaAirLCmodFbipSlot(fname, nth(2n, pinfo), cmod);
         const kst = xaAppendFast(
           (al_truthy(guardP) ? xaAirLCmodRawStructParams(useParams, ptypes, cmod, null) : null),
           xaAirLCmodUniqParams(fname, useParams, cmod)
@@ -1002,6 +998,23 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         );
       }
     }
+  }
+}
+
+/**
+ * FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
+ * uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+ */
+export function xaAirLCmodFbipSlot(fname: unknown, pnames: unknown, cmod: unknown): unknown {
+  const pn = (al_truthy(xaCmodO2P(cmod)) ? xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, null, null) : null);
+  const ut = xaCmodUtbl(cmod);
+  const uret = (((!(ut === null)) && al_truthy(xaSbHasP(" ?has_uniq", ut))) ? ut : null);
+  if ((uret === null)) {
+    return pn;
+  } else if ((pn === null)) {
+    return [null, null, uret];
+  } else {
+    return [nth(0n, pn), nth(1n, pn), uret];
   }
 }
 

@@ -2209,19 +2209,22 @@ function xaAirLLowerLambda(pforms, body0, env, st) {
           const sq = xaAirLScanSetqNames(body);
           const eu = xaAirLSeedParamEnv(params, new Map(), new Map());
           const used0 = tail(eu);
-          const stLam1 = xaAirLStMkLam(
+          const stLam1 = xaAirLStInheritUret(
             st,
-            lamName,
-            xaListLen(params),
-            retcnt,
-            fnSigs0,
-            rguards,
-            selfTgt,
-            (al_truthy(hasPguards) ? pguards : null),
-            nlamId,
-            sq,
-            root0,
-            used0
+            xaAirLStMkLam(
+              st,
+              lamName,
+              xaListLen(params),
+              retcnt,
+              fnSigs0,
+              rguards,
+              selfTgt,
+              (al_truthy(hasPguards) ? pguards : null),
+              nlamId,
+              sq,
+              root0,
+              used0
+            )
           );
           const stEnt0 = xaAirLOpenBlk("entry", params, null, stLam1);
           const capRes = (

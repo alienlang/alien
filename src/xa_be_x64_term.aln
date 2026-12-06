@@ -1635,11 +1635,13 @@
        (let ((hp (xa-be-x64-collect-handler-params params loc-map vmap fr nil nil nil)))
          (xa-be-x64-emit-mv-gpr-recv-core (nth 0 hp) (nth 1 hp) (nth 2 hp) fr nil st1))))))
 
-;; Check if ins0 (l.load*/l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly
-(def xa-be-x64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
+;; Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+;; the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+(def xa-be-x64-fusible-load-ext-kind (ins0 ins1 use-cnt-m)
   (let* ((op1-raw (xa-air-inst-op ins1))
-         (op1 (if (stringp op1-raw) op1-raw (str op1-raw))))
-    (if (not (equal op1 "l.zext"))
+         (op1 (if (stringp op1-raw) op1-raw (str op1-raw)))
+         (ek (cond ((equal op1 "l.zext") 'zext) ((equal op1 "l.sext") 'sext) (t nil))))
+    (if (null ek)
       nil
       (let* ((op0-raw (xa-air-inst-op ins0))
              (op0 (if (stringp op0-raw) op0-raw (str op0-raw))))
@@ -1660,11 +1662,16 @@
                      (has-ty1 (and (pairp args1) (eq (xa-air-v-op-tag (car args1)) 'imm-type)))
                      (src1 (if has-ty1 (nth 1 args1) (car args1)))
                      (dty1 (str (xa-air-v-dst-type (car d1s)))))
-                (and (equal (xa-be-x64-use-cnt use-cnt-m vname) 1)
-                     (eq (xa-air-v-op-tag src1) 'var)
-                     (equal (xa-air-v-op-arg1 src1) vname)
-                     (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32")))
-                         (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64"))))))))))))
+                (if (and (equal (xa-be-x64-use-cnt use-cnt-m vname) 1)
+                         (eq (xa-air-v-op-tag src1) 'var)
+                         (equal (xa-air-v-op-arg1 src1) vname)
+                         (if (eq ek 'zext)
+                           (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32")))
+                               (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64")))
+                           (and (equal mty0 dty0) (equal dty1 "i64")
+                                (or (equal mty0 "i8") (equal mty0 "i16") (equal mty0 "i32")))))
+                  ek
+                  nil)))))))))
 
 ;; Fuse a single-use integer comparison immediately feeding `l.select` into direct `cmp` + `cmovcc`,
 ;; avoiding `setcc` + `movzx` + `test` materialization while respecting operand aliasing and flag safety.
@@ -1854,38 +1861,31 @@
                         (xa-be-x64-emit (if (fx= disp 0) (list 44 rd bg ig) (list 44 rd bg ig disp)))
                         (xa-be-x64-store-gpr dx rd)))))
            ((and (fx= k 2) (equal mty "i32") (equal dty "i32"))
-            (if (and (fx< (fx+ m-idx 1) n)
-                     (xa-be-x64-fusible-load-zext-p ins (xa-air-v-inst-at insts (fx+ m-idx 1)) (at ctx 8)))
-              (let* ((zd0 (car (xa-air-inst-dsts (xa-air-v-inst-at insts (fx+ m-idx 1)))))
-                     (zdx (xa-be-x64-vreg-loc (xa-air-v-dst-name zd0) loc-map vmap fr))
-                     (zdg (xa-be-x64-op-gpr-id zdx))
-                     (rd (if (fx>= zdg 0) zdg 11)))
-                (cons 2 (->> st
-                          (xa-be-x64-emit (if (fx= disp 0) (list 42 rd bg ig) (list 42 rd bg ig disp)))
-                          (xa-be-x64-store-gpr zdx rd))))
-              (let* ((dx (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr))
-                     (dg (xa-be-x64-op-gpr-id dx))
-                     (rd (if (fx>= dg 0) dg 11)))
-                (cons 1 (->> st
-                          (xa-be-x64-emit (if (fx= disp 0) (list 120 rd bg ig) (list 120 rd bg ig disp)))
-                          (xa-be-x64-store-gpr dx rd))))))
+            ;; movsxd (120) unless a single-use l.zext follows (zero-extending mov, 42); a fused l.sext (or zext)
+            ;; takes the load's place, so the extended value lands in the extension's destination directly.
+            (let* ((ek (if (fx< (fx+ m-idx 1) n)
+                         (xa-be-x64-fusible-load-ext-kind ins (xa-air-v-inst-at insts (fx+ m-idx 1)) (at ctx 8))
+                         nil))
+                   (d-ins (if (null ek) ins (xa-air-v-inst-at insts (fx+ m-idx 1))))
+                   (dx (xa-be-x64-vreg-loc (xa-air-v-dst-name (car (xa-air-inst-dsts d-ins))) loc-map vmap fr))
+                   (dg (xa-be-x64-op-gpr-id dx))
+                   (rd (if (fx>= dg 0) dg 11))
+                   (opc (if (eq ek 'zext) 42 120)))
+              (cons (if (null ek) 1 2)
+                (->> st
+                  (xa-be-x64-emit (if (fx= disp 0) (list opc rd bg ig) (list opc rd bg ig disp)))
+                  (xa-be-x64-store-gpr dx rd)))))
            ((and (fx= k 0) (equal mty "i8") (equal dty "i8"))
-            (if (and (fx< (fx+ m-idx 1) n)
-                     (xa-be-x64-fusible-load-zext-p ins (xa-air-v-inst-at insts (fx+ m-idx 1)) (at ctx 8)))
-              (let* ((zd0 (car (xa-air-inst-dsts (xa-air-v-inst-at insts (fx+ m-idx 1)))))
-                     (zdx (xa-be-x64-vreg-loc (xa-air-v-dst-name zd0) loc-map vmap fr))
-                     (zdg (xa-be-x64-op-gpr-id zdx))
-                     (rd (if (fx>= zdg 0) zdg 11)))
-                (cons 2 (->> st
-                          (xa-be-x64-emit (if (fx= disp 0) (list 40 rd bg ig) (list 40 rd bg ig disp)))
-                          (xa-be-x64-store-gpr zdx rd))))
-              (let* ((dx (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr))
-                     (dg (xa-be-x64-op-gpr-id dx))
-                     (rd (if (fx>= dg 0) dg 11)))
-                (cons 1 (->> st
-                          (xa-be-x64-emit (if (fx= disp 0) (list 40 rd bg ig) (list 40 rd bg ig disp)))
-                          (xa-be-x64-wrap-reg-width rd "i8" t)
-                          (xa-be-x64-store-gpr dx rd))))))
+            (let* ((ek (if (fx< (fx+ m-idx 1) n)
+                         (xa-be-x64-fusible-load-ext-kind ins (xa-air-v-inst-at insts (fx+ m-idx 1)) (at ctx 8))
+                         nil))
+                   (d-ins (if (null ek) ins (xa-air-v-inst-at insts (fx+ m-idx 1))))
+                   (dx (xa-be-x64-vreg-loc (xa-air-v-dst-name (car (xa-air-inst-dsts d-ins))) loc-map vmap fr))
+                   (dg (xa-be-x64-op-gpr-id dx))
+                   (rd (if (fx>= dg 0) dg 11))
+                   (st1 (xa-be-x64-emit (if (fx= disp 0) (list 40 rd bg ig) (list 40 rd bg ig disp)) st)))
+              (cons (if (null ek) 1 2)
+                (xa-be-x64-store-gpr dx rd (if (eq ek 'zext) st1 (xa-be-x64-wrap-reg-width rd "i8" t st1))))))
            (t nil))))
       ((equal op "l.store")
        (let* ((op-val (nth 2 rem))
@@ -2003,18 +2003,20 @@
            (c2 (if (fx> oplen 2) (char-code-at opstr 2) 0))
            (has-next (fx< (fx+ i 1) n))
            (ins1 (if has-next (xa-air-v-inst-at insts (fx+ i 1)) nil))
-           (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil)))
+           (vfused (if (and has-next (fx= c0 118)) (xa-be-x64-try-vload-widen ins ins1 ctx st) nil))
+           (lek (if (and has-next (fx= c0 108) (fx= c2 108)) (xa-be-x64-fusible-load-ext-kind ins ins1 (at ctx 8)) nil)))
       (cond
         ((not (null vfused)) (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx vfused))
-        ((and has-next (fx= c0 108) (fx= c2 108) (xa-be-x64-fusible-load-zext-p ins ins1 (at ctx 8)))
+        ((not (null lek))
          (let* ((zd0 (car (xa-air-inst-dsts ins1)))
+                (zext-p (eq lek 'zext))
                 (zd0-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name zd0) (at ctx 2) (at ctx 3) (at ctx 4)))
                 (dty0 (xa-air-v-dst-type (car (xa-air-inst-dsts ins))))
                 (st1 (if (equal opstr "l.loadx")
-                       (xa-be-x64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 t
+                       (xa-be-x64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 zext-p
                          (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st)
                        (xa-be-x64-emit-load-ex zd0-xloc (xa-air-inst-args ins) dty0
-                         (or (equal opstr "l.load.acq") (equal opstr "l.load.sc")) t
+                         (or (equal opstr "l.load.acq") (equal opstr "l.load.sc")) zext-p
                          (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) st))))
            (xa-be-x64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx st1)))
         (t

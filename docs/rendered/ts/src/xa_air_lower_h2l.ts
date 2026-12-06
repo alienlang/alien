@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 95 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -571,6 +571,32 @@ export function xaAirH2lOpMayBeKindP(op: unknown, kindMap: unknown, valtbl: unkn
 }
 
 /**
+ * True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+ * fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+ */
+export function xaAirH2lAtFixP(rtn: unknown, args: unknown, kindMap: unknown): unknown {
+  return (
+    al_equal(rtn, "rt_b_at")
+      ? (
+        (xaListLen(args) === 3n)
+          ? (
+            al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))
+              ? (() => {
+                const k = xaSbGetVal(xaAirVOpArg1(nth(1n, args)), kindMap);
+                return (
+                  al_equal(k, "i32-vec") ||
+                  (al_equal(k, "u8-vec") || (al_equal(k, "string") || al_equal(k, "str")))
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
  * payload, or runtime callee.
  */
@@ -744,7 +770,8 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_bytes_find_byte_in") ||
       al_equal(rtn, "rt_b_bytes_find_json_special") ||
       al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
-      al_equal(rtn, "rt_b_strbuf_len"))) {
+      al_equal(rtn, "rt_b_strbuf_len") ||
+      al_truthy(xaAirH2lAtFixP(rtn, args, kindMap)))) {
       return "fix";
     } else {
       return xaWordRtKind(rtn);

@@ -1839,7 +1839,12 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
         let areg = (if al_truthy(&(use_t0)) { xa_be_x64_pick_gpr_temp(None) } else { 11 });
         let tmp0 = xa_be_x64_fr_tmp0(fr);
         let st0 = (if al_truthy(&(use_t0)) { xa_be_x64_emit(vec![3, 5, tmp0, areg], st) } else { st });
-        let st1 = xa_be_x64_emit_idx_addr_clean(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, st0);
+        let lsh = (if (sc_val == 1) { 0 } else { (if (sc_val == 2) { 1 } else { (if (sc_val == 4) { 2 } else { (if (sc_val == 8) { 3 } else { -1 }) }) }) });
+        let st1 = if ((!al_truthy(&(use_t0))) && al_truthy(&(sib_both)) && (!disp_val.is_none()) && (lsh >= 0)) {
+            xa_be_x64_emit(vec![148, 11, bg, ig, lsh, disp_val], st0)
+        } else {
+            xa_be_x64_emit_idx_addr_clean(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, st0)
+        };
         let st2 = (if (al_truthy(&(zext_p)) && (mty == "i8")) { {
             let rd = (if (dg >= 0) { dg } else { 11 });
             let __th_1 = st1;

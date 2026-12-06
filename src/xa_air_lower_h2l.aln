@@ -320,6 +320,13 @@
 (def xa-air-h2l-op-may-be-kind-p (op kind-map valtbl blocks target)
   (xa-air-h2l-kind-may-be-p (xa-air-h2l-op-known-kind op kind-map valtbl blocks) target))
 
+;; True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+;; fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+(def xa-air-h2l-at-fix-p (rtn args kind-map)
+  (and (equal rtn "rt_b_at") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+       (let ((k (xa-sb-get-val (xa-air-v-op-arg1 (nth 1 args)) kind-map)))
+         (or (equal k "i32-vec") (equal k "u8-vec") (equal k "string") (equal k "str")))))
+
 ;; Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 ;; payload, or runtime callee.
 (def xa-air-h2l-inst-kind (op args facts kind-map data-map)
@@ -425,7 +432,8 @@
                 (equal rtn "rt_b_bytes_find_byte") (xa-word-rt-fix-p rtn)
                 (equal rtn "rt_b_bytes_crc32c") (equal rtn "rt_b_i64_vec_count_distinct_sel")
                 (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
-                (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len"))
+                (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len")
+                (xa-air-h2l-at-fix-p rtn args kind-map))
             "fix")
            (t (xa-word-rt-kind rtn)))))
       (t nil))))
