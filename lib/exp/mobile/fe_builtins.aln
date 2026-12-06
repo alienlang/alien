@@ -97,7 +97,15 @@
       (make-ctorinfo "EvScroll" 32000 6 8)
       (make-ctorinfo "EvNavPop" 32000 7 8)
       (make-ctorinfo "EvTimer" 32000 8 8)
-      (make-ctorinfo "EvEffectResult" 32000 9 8)))
+      (make-ctorinfo "EvEffectResult" 32000 9 8)
+      (make-ctorinfo "EvSwipe" 32000 11 8)
+      (make-ctorinfo "EvRefresh" 32000 12 8)
+      (make-ctorinfo "EvInsets" 32000 13 8)
+      (make-ctorinfo "EvDeepLink" 32000 14 8)
+      (make-ctorinfo "EvPinch" 32000 15 8)
+      (make-ctorinfo "EvPan" 32000 16 8)
+      (make-ctorinfo "EvDoubleTap" 32000 17 8)
+      (make-ctorinfo "EvNativeEvent" 32000 18 8)))
 
   ;; Seed built-in Event accessor info (fields 0..7 of AM_EVENT_TYPE_ID).
   (def builtin-accessors () -> (list AccessorInfo)
