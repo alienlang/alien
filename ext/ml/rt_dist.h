@@ -114,6 +114,8 @@ static bool rt_dtype_to_nccl(RtDtype dt, ncclDataType_t *out) {
  * Process Group State
  * ------------------------------------------------------------------------- */
 
+#define RT_P2P_AR_MAX_WORLD 8
+
 typedef struct {
     bool active;
     bool aborted;
@@ -126,6 +128,19 @@ typedef struct {
     int send_fd;
     int recv_fd;
     ncclComm_t nccl_comm;
+    /* Direct NVLink/PCIe P2P / Zero-Copy SHM one-shot small-message AllReduce arena */
+    bool p2p_ar_ready;
+    bool p2p_is_shm;
+    uint32_t p2p_gen;
+    size_t p2p_max_bytes;
+    size_t p2p_slot_stride;
+    size_t p2p_cta_stride;
+    CUdeviceptr p2p_self_ptr;
+    CUdeviceptr p2p_peer_ptrs[RT_P2P_AR_MAX_WORLD];
+    void *p2p_shm_host;
+    size_t p2p_shm_bytes;
+    CUstream p2p_last_stream;
+    CUevent p2p_order_ev;
 } RtDistGroup;
 
 /* Owned by the daemon's serial request loop. Worker threads never access group state. */
@@ -140,6 +155,15 @@ static bool rt_nccl_reducescatter_uneven(RtState *st, RtDistGroup *pg, RtSlot *i
                                          ncclRedOp_t nop, char *errcode, char *errbuf, size_t errsz);
 static void rt_nccl_abort_comm(RtDistGroup *pg);
 static bool rt_nccl_preconnect(RtState *st, RtDistGroup *pg, char *errcode, char *errbuf, size_t errsz);
+static void rt_p2p_ar_teardown(RtState *st, RtDistGroup *pg);
+static bool rt_p2p_ar_free_group(RtState *st, RtDistGroup *pg, bool do_barrier, int64_t barrier_cap_ms,
+                                 char *errcode, char *errbuf, size_t errsz);
+static bool rt_p2p_ar_check_poison(RtState *st, char *errcode, char *errbuf, size_t errsz);
+static void rt_p2p_ar_clear_ctrl(int pg_id);
+static void rt_p2p_ar_on_stream_free(CUstream stream);
+static void rt_p2p_ar_on_stream_sync(CUstream stream);
+static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *errcode, char *errbuf, size_t errsz);
+static void rt_p2p_ar_unload_mod(RtState *st);
 
 typedef struct {
     char magic[8];
@@ -811,10 +835,14 @@ static void rt_dist_close_group(RtDistGroup *pg) {
 }
 
 static void rt_dist_cleanup_all(RtState *st) {
-    (void)st;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].active) rt_dist_close_group(&g_dist_groups[i]);
+        if (g_dist_groups[i].active) {
+            char ec[64] = {0}, eb[256] = {0};
+            (void)rt_p2p_ar_free_group(st, &g_dist_groups[i], true, 2000, ec, eb, sizeof(eb));
+            rt_dist_close_group(&g_dist_groups[i]);
+        }
     }
+    rt_p2p_ar_unload_mod(st);
 }
 
 static RtDistGroup *rt_dist_get_group(int pg_id, char *errcode, char *errbuf, size_t errsz) {
@@ -1358,7 +1386,10 @@ static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf,
         snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
         return false;
     }
+    char ec[64] = {0}, eb[256] = {0};
+    (void)rt_p2p_ar_free_group(st, &g_dist_groups[pg_id], true, 0, ec, eb, sizeof(eb));
     rt_dist_close_group(&g_dist_groups[pg_id]);
+    rt_p2p_ar_clear_ctrl(pg_id);
     return true;
 }
 
