@@ -2759,14 +2759,14 @@ static void rt_gemm_f64_kernel_avx512(const double * __restrict__ Ablk, int64_t 
             __m512d r6 = _mm512_maskz_loadu_pd(m, c6 + j), r7 = _mm512_maskz_loadu_pd(m, c7 + j);
             for (int64_t k = 0; k < kc; ++k) {
                 __m512d vb = _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j);
-                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_set1_pd(a0[k]), vb));
-                r1 = _mm512_add_pd(r1, _mm512_mul_pd(_mm512_set1_pd(a1[k]), vb));
-                r2 = _mm512_add_pd(r2, _mm512_mul_pd(_mm512_set1_pd(a2[k]), vb));
-                r3 = _mm512_add_pd(r3, _mm512_mul_pd(_mm512_set1_pd(a3[k]), vb));
-                r4 = _mm512_add_pd(r4, _mm512_mul_pd(_mm512_set1_pd(a4[k]), vb));
-                r5 = _mm512_add_pd(r5, _mm512_mul_pd(_mm512_set1_pd(a5[k]), vb));
-                r6 = _mm512_add_pd(r6, _mm512_mul_pd(_mm512_set1_pd(a6[k]), vb));
-                r7 = _mm512_add_pd(r7, _mm512_mul_pd(_mm512_set1_pd(a7[k]), vb));
+                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a0[k])), vb));
+                r1 = _mm512_add_pd(r1, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a1[k])), vb));
+                r2 = _mm512_add_pd(r2, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a2[k])), vb));
+                r3 = _mm512_add_pd(r3, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a3[k])), vb));
+                r4 = _mm512_add_pd(r4, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a4[k])), vb));
+                r5 = _mm512_add_pd(r5, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a5[k])), vb));
+                r6 = _mm512_add_pd(r6, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a6[k])), vb));
+                r7 = _mm512_add_pd(r7, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(a7[k])), vb));
             }
             _mm512_mask_storeu_pd(c0 + j, m, r0); _mm512_mask_storeu_pd(c1 + j, m, r1);
             _mm512_mask_storeu_pd(c2 + j, m, r2); _mm512_mask_storeu_pd(c3 + j, m, r3);
@@ -2800,7 +2800,7 @@ static void rt_gemm_f64_kernel_avx512(const double * __restrict__ Ablk, int64_t 
             __mmask8 m = (__mmask8)((1u << (unsigned)(nc - j)) - 1u);
             __m512d r0 = _mm512_maskz_loadu_pd(m, ci + j);
             for (int64_t k = 0; k < kc; ++k) {
-                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_set1_pd(ai[k]), _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j)));
+                r0 = _mm512_add_pd(r0, _mm512_mul_pd(_mm512_maskz_mov_pd(m, _mm512_set1_pd(ai[k])), _mm512_maskz_loadu_pd(m, Bblk + k * ldb + j)));
             }
             _mm512_mask_storeu_pd(ci + j, m, r0);
         }
