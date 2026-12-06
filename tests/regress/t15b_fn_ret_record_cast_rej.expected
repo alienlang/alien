@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to f expected (fn (i64) (record (:a i64))), got any
