@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/1, xa_macho_sec_base/3, xa_macho_push_u8/2, xa_macho_push_u16/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_zeros/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_close_blk/2, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_treloc_pos_set/2, xa_macho_make_int_set/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_decode_pcrel/2, xa_macho_scan_text/11, xa_macho_adv_spans/3, xa_macho_sweep_roots/7, xa_macho_adv_roots/2, xa_macho_resolve_b26/6, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/5, xa_macho_atom_root_p/4, xa_macho_add_anchors/10, xa_macho_sec_size/2, xa_macho_build_locals/11, xa_macho_build_globals/10, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/4, xa_macho_encode_trelocs/5, xa_macho_encode_drelocs/6, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/23, xa_obj_macho_emit/1]).
+-export([xa_macho_pack_ver/3, xa_macho_align_up/2, xa_macho_platform_id/1, xa_macho_default_minos/1, xa_macho_sec_ord/1, xa_macho_sec_base/3, xa_macho_push_u8/2, xa_macho_push_u16/2, xa_macho_push_u32/2, xa_macho_push_u64/2, xa_macho_push_zeros/2, xa_macho_push_str_loop/4, xa_macho_push_fixed_str/3, xa_macho_vec_to_list_loop/4, xa_macho_close_blk/2, xa_macho_join_done/1, xa_macho_blist_str_loop/4, xa_macho_bytes_str/1, xa_macho_zeros_str/1, xa_macho_u64_str/1, xa_macho_dedup_strs_loop/3, xa_macho_merge_strs/3, xa_macho_merge_str_runs/2, xa_macho_wrap_runs/2, xa_macho_sort_str_runs/1, xa_macho_sort_dedup_strs/1, xa_macho_merge_relocs/3, xa_macho_merge_reloc_runs/2, xa_macho_sort_reloc_runs/1, xa_macho_sort_relocs_desc/1, xa_macho_merge_ints_asc/3, xa_macho_merge_int_runs/2, xa_macho_sort_int_runs/1, xa_macho_sort_ints_asc/1, xa_macho_merge_spans_asc/3, xa_macho_merge_span_runs/2, xa_macho_sort_span_runs/1, xa_macho_sort_spans_asc/1, xa_macho_u32_at/2, xa_macho_sext/3, xa_macho_a64_term_p/1, xa_macho_i64v_has_loop/4, xa_macho_i64v_has_p/2, xa_macho_i64v_floor_loop/5, xa_macho_i64v_floor/2, xa_macho_collect_trel_offs/2, xa_macho_adv_ints/2, xa_macho_collect_text_cands/3, xa_macho_add_span/5, xa_macho_scan_word_span/7, xa_macho_scan_spans/10, xa_macho_adv_spans/3, xa_macho_sweep_roots/4, xa_macho_dec_root_idx/3, xa_macho_drain_trels_ge/7, xa_macho_stream_b26_back/16, xa_macho_has_unaligned_text_p/1, xa_macho_analyze_text/5, xa_macho_pos_key/2, xa_macho_scan_sym_defs/5, xa_macho_atom_root_p/4, xa_macho_add_anchors/11, xa_macho_sec_size/2, xa_macho_build_locals/12, xa_macho_build_globals/11, xa_macho_build_exts/5, xa_macho_reloc_word1/5, xa_macho_chk_addend24/2, xa_macho_resolve_target/4, xa_macho_encode_trelocs/5, xa_macho_encode_drelocs/6, xa_macho_build_strtab/4, xa_macho_push_sect64/10, xa_macho_relocs_str_loop/4, xa_macho_nlists_str_loop/4, xa_macho_build_header/23, xa_obj_macho_emit/1]).
 
 %% Pack a major.minor.patch Apple version tuple into LC_BUILD_VERSION u32 format.
 xa_macho_pack_ver(Major, Minor, Patch) ->
@@ -411,38 +411,63 @@ xa_macho_a64_term_p(W) ->
         ((W band 4294966303) =:= 3592355840) orelse
         ((W band 4292870175) =:= 3558866944)).
 
-%% Apply ascending 4-byte instruction word patches (off . u32) to a flat .text payload.
-% local
-xa_macho_patch_text_str(S, Pos, Pats, Acc) ->
-    case (Pats =:= nil orelse Pats =:= []) of
-        true ->
-            case (Acc =:= nil orelse Acc =:= []) of
-                true -> S;
-                false -> bytes_concat(lists:reverse(al_cons(al_sub(S, Pos, al_len(S)), Acc)))
-            end;
+%% Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi].
+xa_macho_i64v_has_loop(V, X, Lo, Hi) ->
+    case (Lo > Hi) of
+        true -> nil;
         false ->
-            P = al_car(Pats),
-            Off = al_car(P),
-            xa_macho_patch_text_str(
-                S,
-                al_wrap((Off + 4)),
-                al_cdr(Pats),
-                [bytes_u32(al_cdr(P)) | al_cons(al_sub(S, Pos, Off), Acc)]
-            )
+            Mid = (al_wrap((Lo + Hi)) bsr 1),
+            Mv = al_at(V, Mid),
+            case (Mv =:= X) of
+                true -> true;
+                false -> case (Mv < X) of
+                    true -> xa_macho_i64v_has_loop(V, X, al_wrap((Mid + 1)), Hi);
+                    false -> xa_macho_i64v_has_loop(V, X, Lo, al_wrap((Mid - 1)))
+                end
+            end
     end.
 
-%% Build an off -> t lookup map for all explicit .text relocation offsets.
-xa_macho_treloc_pos_set(Trelocs, M) ->
+%% Return true if strictly ascending i64-vec v contains integer x.
+xa_macho_i64v_has_p(V, X) ->
+    N = al_len(V),
+    case (N =< 0) of
+        true -> nil;
+        false -> xa_macho_i64v_has_loop(V, X, 0, al_wrap((N - 1)))
+    end.
+
+%% Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none.
+xa_macho_i64v_floor_loop(V, X, Lo, Hi, Best) ->
+    case (Lo > Hi) of
+        true -> Best;
+        false ->
+            Mid = (al_wrap((Lo + Hi)) bsr 1),
+            Mv = al_at(V, Mid),
+            case (Mv =< X) of
+                true -> xa_macho_i64v_floor_loop(V, X, al_wrap((Mid + 1)), Hi, Mv);
+                false -> xa_macho_i64v_floor_loop(V, X, Lo, al_wrap((Mid - 1)), Best)
+            end
+    end.
+
+%% Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
+xa_macho_i64v_floor(V, X) ->
+    N = al_len(V),
+    case (N =< 0) of
+        true -> -1;
+        false -> xa_macho_i64v_floor_loop(V, X, 0, al_wrap((N - 1)), -1)
+    end.
+
+%% Collect all explicit .text relocation byte offsets into a list.
+xa_macho_collect_trel_offs(Trelocs, Acc) ->
     case (Trelocs =:= nil orelse Trelocs =:= []) of
-        true -> M;
-        false -> xa_macho_treloc_pos_set(al_cdr(Trelocs), al_put(M, xa_obj_tr_off(al_car(Trelocs)), true))
+        true -> Acc;
+        false -> xa_macho_collect_trel_offs(al_cdr(Trelocs), al_cons(xa_obj_tr_off(al_car(Trelocs)), Acc))
     end.
 
-%% Build an x -> t membership map from a list of integers.
-xa_macho_make_int_set(Xs, M) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> M;
-        false -> xa_macho_make_int_set(al_cdr(Xs), al_put(M, al_car(Xs), true))
+%% Advance sorted ascending integer list xs past any elements strictly less than pos.
+xa_macho_adv_ints(Xs, Pos) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso (al_car(Xs) < Pos)) of
+        true -> xa_macho_adv_ints(al_cdr(Xs), Pos);
+        false -> Xs
     end.
 
 %% Collect offsets in [0, text-sz) for all text-section symbols in defs.
@@ -470,35 +495,56 @@ xa_macho_add_span(Pos, Tgt, CurStart, CurNext, Spans) ->
         false -> Tgt
     end,
     case ((Lo < Hi) andalso ((Lo < CurStart) orelse (Hi >= CurNext))) of
-        true -> al_cons(al_cons(Lo, Hi), Spans);
+        true ->
+            case ((is_list(Spans) andalso Spans =/= []) andalso
+                (al_car(al_car(Spans)) =< Lo) andalso
+                (Hi =< al_cdr(al_car(Spans)))) of
+                true -> Spans;
+                false -> al_cons(al_cons(Lo, Hi), Spans)
+            end;
         false -> Spans
     end.
 
-%% Decode an AArch64 PC-relative instruction at pos and classify it as B/BL (pair of tgt . is-bl) or non-B26 tgt.
-xa_macho_decode_pcrel(W, Pos) ->
+%% Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
+xa_macho_scan_word_span(W, Pos, End, CurStart, CurNext, CandsVec, Spans) ->
     Op6 = (W band 4227858432),
     case ((Op6 =:= 335544320) orelse (Op6 =:= 2483027968)) of
         true -> Tgt = al_wrap((Pos + al_wrap((xa_macho_sext((W band 67108863), 33554432, 67108864) * 4)))),
-        [b26 | al_cons(Tgt, (Op6 =:= 2483027968))];
+        case ((Tgt >= 0) andalso (Tgt < End) andalso (not al_truthy(xa_macho_i64v_has_p(CandsVec, Tgt)))) of
+            true -> xa_macho_add_span(Pos, Tgt, CurStart, CurNext, Spans);
+            false -> Spans
+        end;
         false -> case (((W band 4278190080) =:= 1409286144) orelse
             ((W band 2113929216) =:= 872415232) orelse
             ((W band 989855744) =:= 402653184)) of
-            true -> al_cons(fix, al_wrap((Pos + al_wrap((xa_macho_sext(((W bsr 5) band 524287), 262144, 524288) * 4)))));
+            true -> Tgt_1 = al_wrap((Pos + al_wrap((xa_macho_sext(((W bsr 5) band 524287), 262144, 524288) * 4)))),
+            case ((Tgt_1 >= 0) andalso (Tgt_1 < End)) of
+                true -> xa_macho_add_span(Pos, Tgt_1, CurStart, CurNext, Spans);
+                false -> Spans
+            end;
             false -> case ((W band 2113929216) =:= 905969664) of
-                true -> al_cons(fix, al_wrap((Pos + al_wrap((xa_macho_sext(((W bsr 5) band 16383), 8192, 16384) * 4)))));
+                true -> Tgt_2 = al_wrap((Pos + al_wrap((xa_macho_sext(((W bsr 5) band 16383), 8192, 16384) * 4)))),
+                case ((Tgt_2 >= 0) andalso (Tgt_2 < End)) of
+                    true -> xa_macho_add_span(Pos, Tgt_2, CurStart, CurNext, Spans);
+                    false -> Spans
+                end;
                 false -> case ((W band 2667577344) =:= 268435456) of
                     true -> Imm21 = (al_wrap((((W bsr 5) band 524287) bsl 2)) bor ((W bsr 29) band 3)),
-                    al_cons(fix, al_wrap((Pos + xa_macho_sext(Imm21, 1048576, 2097152))));
-                    false -> nil
+                    Tgt_3 = al_wrap((Pos + xa_macho_sext(Imm21, 1048576, 2097152))),
+                    case ((Tgt_3 >= 0) andalso (Tgt_3 < End)) of
+                        true -> xa_macho_add_span(Pos, Tgt_3, CurStart, CurNext, Spans);
+                        false -> Spans
+                    end;
+                    false -> Spans
                 end
             end
         end
     end.
 
-%% Scan __TEXT,__text once to collect fall-through/non-relocatable spans and B/BL candidates to known symbols.
-xa_macho_scan_text(S, Pos, End, RemCands, CurStart, CurNext, TrelSet, CandSet, PrevW, Spans, B26s) ->
+%% Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
+xa_macho_scan_spans(S, Pos, End, RemCands, CurStart, CurNext, RemTrels, CandsVec, PrevW, Spans) ->
     case (al_wrap((Pos + 4)) > End) of
-        true -> al_cons(Spans, lists:reverse(B26s));
+        true -> Spans;
         false ->
             HitCand = ((is_list(RemCands) andalso RemCands =/= []) andalso (Pos =:= al_car(RemCands))),
             Spans0 = case (al_truthy(HitCand) andalso (Pos > 0) andalso (not al_truthy(xa_macho_a64_term_p(PrevW)))) of
@@ -521,119 +567,29 @@ xa_macho_scan_text(S, Pos, End, RemCands, CurStart, CurNext, TrelSet, CandSet, P
                     end;
                 false -> CurNext
             end,
+            RemTr1 = xa_macho_adv_ints(RemTrels, Pos),
+            HasTrel = ((is_list(RemTr1) andalso RemTr1 =/= []) andalso (al_car(RemTr1) =:= Pos)),
+            RemTr2 = case al_truthy(HasTrel) of
+                true -> al_cdr(RemTr1);
+                false -> RemTr1
+            end,
             W = xa_macho_u32_at(S, Pos),
-            case maps:is_key(Pos, TrelSet) of
-                true ->
-                    xa_macho_scan_text(
-                        S,
-                        al_wrap((Pos + 4)),
-                        End,
-                        Rem1,
-                        CurStart1,
-                        CurNext1,
-                        TrelSet,
-                        CandSet,
-                        W,
-                        Spans0,
-                        B26s
-                    );
-                false ->
-                    Dec = xa_macho_decode_pcrel(W, Pos),
-                    case (Dec =:= nil orelse Dec =:= []) of
-                        true -> xa_macho_scan_text(
-                            S,
-                            al_wrap((Pos + 4)),
-                            End,
-                            Rem1,
-                            CurStart1,
-                            CurNext1,
-                            TrelSet,
-                            CandSet,
-                            W,
-                            Spans0,
-                            B26s
-                        );
-                        false -> case (al_car(Dec) =:= b26) of
-                            true -> Info = al_cdr(Dec),
-                            Tgt = al_car(Info),
-                            IsBl = al_cdr(Info),
-                            case ((Tgt < 0) orelse (Tgt >= End)) of
-                                true -> xa_macho_scan_text(
-                                    S,
-                                    al_wrap((Pos + 4)),
-                                    End,
-                                    Rem1,
-                                    CurStart1,
-                                    CurNext1,
-                                    TrelSet,
-                                    CandSet,
-                                    W,
-                                    Spans0,
-                                    B26s
-                                );
-                                false -> case maps:is_key(Tgt, CandSet) of
-                                    true -> xa_macho_scan_text(
-                                        S,
-                                        al_wrap((Pos + 4)),
-                                        End,
-                                        Rem1,
-                                        CurStart1,
-                                        CurNext1,
-                                        TrelSet,
-                                        CandSet,
-                                        W,
-                                        Spans0,
-                                        al_cons([Pos, Tgt, IsBl], B26s)
-                                    );
-                                    false -> xa_macho_scan_text(
-                                        S,
-                                        al_wrap((Pos + 4)),
-                                        End,
-                                        Rem1,
-                                        CurStart1,
-                                        CurNext1,
-                                        TrelSet,
-                                        CandSet,
-                                        W,
-                                        xa_macho_add_span(Pos, Tgt, CurStart1, CurNext1, Spans0),
-                                        B26s
-                                    )
-                                end
-                            end;
-                            false -> Tgt_1 = al_cdr(Dec),
-                            case ((Tgt_1 >= 0) andalso (Tgt_1 < End)) of
-                                true ->
-                                    xa_macho_scan_text(
-                                        S,
-                                        al_wrap((Pos + 4)),
-                                        End,
-                                        Rem1,
-                                        CurStart1,
-                                        CurNext1,
-                                        TrelSet,
-                                        CandSet,
-                                        W,
-                                        xa_macho_add_span(Pos, Tgt_1, CurStart1, CurNext1, Spans0),
-                                        B26s
-                                    );
-                                false ->
-                                    xa_macho_scan_text(
-                                        S,
-                                        al_wrap((Pos + 4)),
-                                        End,
-                                        Rem1,
-                                        CurStart1,
-                                        CurNext1,
-                                        TrelSet,
-                                        CandSet,
-                                        W,
-                                        Spans0,
-                                        B26s
-                                    )
-                            end
-                        end
-                    end
-            end
+            Spans1 = case al_truthy(HasTrel) of
+                true -> Spans0;
+                false -> xa_macho_scan_word_span(W, Pos, End, CurStart1, CurNext1, CandsVec, Spans0)
+            end,
+            xa_macho_scan_spans(
+                S,
+                al_wrap((Pos + 4)),
+                End,
+                Rem1,
+                CurStart1,
+                CurNext1,
+                RemTr2,
+                CandsVec,
+                W,
+                Spans1
+            )
     end.
 
 %% Advance sorted spans whose lo < c and return (remaining-spans . updated-max-hi).
@@ -652,67 +608,221 @@ xa_macho_adv_spans(Spans, C, MaxHi) ->
         false -> al_cons(Spans, MaxHi)
     end.
 
-%% Sweep sorted candidate offsets against sorted merge spans to produce (roots root-set cand-to-root).
-xa_macho_sweep_roots(Cands, Spans, MaxHi, CurRoot, RootsAcc, RootSet, C2r) ->
+%% Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets.
+xa_macho_sweep_roots(Cands, Spans, MaxHi, RootsAcc) ->
     case (Cands =:= nil orelse Cands =:= []) of
-        true -> [lists:reverse(RootsAcc), RootSet, C2r];
+        true -> lists:reverse(RootsAcc);
         false ->
             C = al_car(Cands),
             Adv = xa_macho_adv_spans(Spans, C, MaxHi),
             Sp1 = al_car(Adv),
             Mh1 = al_cdr(Adv),
             case ((C =:= 0) orelse (C > Mh1)) of
-                true ->
-                    xa_macho_sweep_roots(
-                        al_cdr(Cands),
-                        Sp1,
-                        Mh1,
-                        C,
-                        al_cons(C, RootsAcc),
-                        al_put(RootSet, C, true),
-                        al_put(C2r, C, C)
-                    );
-                false -> xa_macho_sweep_roots(al_cdr(Cands), Sp1, Mh1, CurRoot, RootsAcc, RootSet, al_put(C2r, C, CurRoot))
+                true -> xa_macho_sweep_roots(al_cdr(Cands), Sp1, Mh1, al_cons(C, RootsAcc));
+                false -> xa_macho_sweep_roots(al_cdr(Cands), Sp1, Mh1, RootsAcc)
             end
     end.
 
-%% Advance ascending atom roots so (car roots) is the owning root for pos.
-xa_macho_adv_roots(Roots, Pos) ->
-    case ((is_list(Roots) andalso Roots =/= []) andalso
-        al_pairp(al_cdr(Roots)) andalso
-        (al_car(al_cdr(Roots)) =< Pos)) of
-        true -> xa_macho_adv_roots(al_cdr(Roots), Pos);
-        false -> Roots
+%% Decrement root index idx in strictly ascending roots-vec so roots-vec[idx] is the owning root for pos.
+xa_macho_dec_root_idx(RootsVec, Idx, Pos) ->
+    case ((Idx > 0) andalso (al_at(RootsVec, Idx) > Pos)) of
+        true -> xa_macho_dec_root_idx(RootsVec, al_wrap((Idx - 1)), Pos);
+        false -> Idx
     end.
 
-%% Convert cross-atom B/BL candidates into (ascending-text-patches . extra-BRANCH26-relocs).
-xa_macho_resolve_b26(B26s, Roots, C2r, OffSym, PatchesAcc, RelsAcc) ->
-    case (B26s =:= nil orelse B26s =:= []) of
-        true -> al_cons(lists:reverse(PatchesAcc), lists:reverse(RelsAcc));
+%% Emit all descending relocations in rem-tr with r_address >= pos into bounded 512-entry string blocks.
+xa_macho_drain_trels_ge(RemTr, Pos, HasEq, NTrel, Rblk, Rnblk, Rdone) ->
+    case ((RemTr =:= nil orelse RemTr =:= []) orelse (al_car(al_car(RemTr)) < Pos)) of
+        true -> [RemTr, HasEq, NTrel, Rblk, Rnblk, Rdone];
+        false -> case (Rnblk >= 512) of
+            true -> xa_macho_drain_trels_ge(RemTr, Pos, HasEq, NTrel, nil, 0, xa_macho_close_blk(Rblk, Rdone));
+            false -> R = al_car(RemTr),
+            Ra = al_car(R),
+            Rblk1 = [bytes_u32((al_cdr(R) band 4294967295)) | al_cons(bytes_u32((Ra band 4294967295)), Rblk)],
+            xa_macho_drain_trels_ge(
+                al_cdr(RemTr),
+                Pos,
+                case HasEq of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (Ra =:= Pos) end,
+                al_wrap((NTrel + 1)),
+                Rblk1,
+                al_wrap((Rnblk + 1)),
+                Rdone
+            )
+        end
+    end.
+
+%% Flush an ascending-order text patch block onto the ascending-order done list when non-empty.
+% local
+xa_macho_close_tblk(Tblk, Tdone) ->
+    case (Tblk =:= nil orelse Tblk =:= []) of
+        true -> Tdone;
+        false -> al_cons(bytes_concat(Tblk), Tdone)
+    end.
+
+%% Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
+%% BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
+xa_macho_stream_b26_back(S, Pos, End, RemTr, RootsVec, Ridx, CandsVec, OffSym, NextEnd, Tblk, Tnblk, Tdone, NTrel, Rblk, Rnblk, Rdone) ->
+    case (Pos < 0) of
+        true ->
+            Dr = xa_macho_drain_trels_ge(RemTr, -1, nil, NTrel, Rblk, Rnblk, Rdone),
+            Nt1 = al_nth(2, Dr),
+            TrelStr = xa_macho_join_done(xa_macho_close_blk(al_nth(3, Dr), al_nth(5, Dr))),
+            TextStr2 = case (NextEnd =:= End) of
+                true -> S;
+                false -> bytes_concat(xa_macho_close_tblk(al_cons(al_sub(S, 0, NextEnd), Tblk), Tdone))
+            end,
+            [TextStr2, Nt1, TrelStr];
         false ->
-            E = al_car(B26s),
-            Pos = al_nth(0, E),
-            Tgt = al_nth(1, E),
-            IsBl = al_nth(2, E),
-            R1 = xa_macho_adv_roots(Roots, Pos),
-            SrcRoot = al_car(R1),
-            DstRoot = maps:get(Tgt, C2r, nil),
-            case ((DstRoot =:= nil orelse DstRoot =:= []) orelse (SrcRoot =:= DstRoot)) of
-                true -> xa_macho_resolve_b26(al_cdr(B26s), R1, C2r, OffSym, PatchesAcc, RelsAcc);
-                false ->
-                    Sidx = maps:get(Tgt, OffSym, nil),
-                    W0 = case al_truthy(IsBl) of
-                        true -> 2483027968;
-                        false -> 335544320
-                    end,
-                    xa_macho_resolve_b26(
-                        al_cdr(B26s),
-                        R1,
-                        C2r,
+            Dr_1 = xa_macho_drain_trels_ge(RemTr, Pos, nil, NTrel, Rblk, Rnblk, Rdone),
+            RemTr1 = al_nth(0, Dr_1),
+            HasTrel = al_nth(1, Dr_1),
+            Nt1_1 = al_nth(2, Dr_1),
+            Rblk1 = al_nth(3, Dr_1),
+            Rnblk1 = al_nth(4, Dr_1),
+            Rdone1 = al_nth(5, Dr_1),
+            Ridx1 = xa_macho_dec_root_idx(RootsVec, Ridx, Pos),
+            case al_truthy(HasTrel) of
+                true ->
+                    xa_macho_stream_b26_back(
+                        S,
+                        al_wrap((Pos - 4)),
+                        End,
+                        RemTr1,
+                        RootsVec,
+                        Ridx1,
+                        CandsVec,
                         OffSym,
-                        al_cons(al_cons(Pos, W0), PatchesAcc),
-                        al_cons(al_cons(Pos, xa_macho_reloc_word1(Sidx, 1, 2, 1, 2)), RelsAcc)
-                    )
+                        NextEnd,
+                        Tblk,
+                        Tnblk,
+                        Tdone,
+                        Nt1_1,
+                        Rblk1,
+                        Rnblk1,
+                        Rdone1
+                    );
+                false ->
+                    W = xa_macho_u32_at(S, Pos),
+                    Op6 = (W band 4227858432),
+                    case ((Op6 =:= 335544320) orelse (Op6 =:= 2483027968)) of
+                        true ->
+                            Tgt = al_wrap((Pos + al_wrap((xa_macho_sext((W band 67108863), 33554432, 67108864) * 4)))),
+                            case ((Tgt >= 0) andalso (Tgt < End) andalso al_truthy(xa_macho_i64v_has_p(CandsVec, Tgt))) of
+                                true ->
+                                    SrcRoot = al_at(RootsVec, Ridx1),
+                                    DstRoot = xa_macho_i64v_floor(RootsVec, Tgt),
+                                    case ((DstRoot < 0) orelse (SrcRoot =:= DstRoot)) of
+                                        true ->
+                                            xa_macho_stream_b26_back(
+                                                S,
+                                                al_wrap((Pos - 4)),
+                                                End,
+                                                RemTr1,
+                                                RootsVec,
+                                                Ridx1,
+                                                CandsVec,
+                                                OffSym,
+                                                NextEnd,
+                                                Tblk,
+                                                Tnblk,
+                                                Tdone,
+                                                Nt1_1,
+                                                Rblk1,
+                                                Rnblk1,
+                                                Rdone1
+                                            );
+                                        false ->
+                                            Sidx = maps:get(Tgt, OffSym, nil),
+                                            W0 = case (Op6 =:= 2483027968) of
+                                                true -> 2483027968;
+                                                false -> 335544320
+                                            end,
+                                            W1 = xa_macho_reloc_word1(Sidx, 1, 2, 1, 2),
+                                            Tdone1 = case (Tnblk >= 1024) of
+                                                true -> xa_macho_close_tblk(Tblk, Tdone);
+                                                false -> Tdone
+                                            end,
+                                            Tblk0 = case (Tnblk >= 1024) of
+                                                true -> nil;
+                                                false -> Tblk
+                                            end,
+                                            Tnblk0 = case (Tnblk >= 1024) of
+                                                true -> 0;
+                                                false -> Tnblk
+                                            end,
+                                            Tblk1 = [bytes_u32(W0) | al_cons(al_sub(S, al_wrap((Pos + 4)), NextEnd), Tblk0)],
+                                            Rdone2 = case (Rnblk1 >= 512) of
+                                                true -> xa_macho_close_blk(Rblk1, Rdone1);
+                                                false -> Rdone1
+                                            end,
+                                            Rblk0 = case (Rnblk1 >= 512) of
+                                                true -> nil;
+                                                false -> Rblk1
+                                            end,
+                                            Rnblk0 = case (Rnblk1 >= 512) of
+                                                true -> 0;
+                                                false -> Rnblk1
+                                            end,
+                                            Rblk2 = [bytes_u32((W1 band 4294967295)) | al_cons(bytes_u32((Pos band 4294967295)), Rblk0)],
+                                            xa_macho_stream_b26_back(
+                                                S,
+                                                al_wrap((Pos - 4)),
+                                                End,
+                                                RemTr1,
+                                                RootsVec,
+                                                Ridx1,
+                                                CandsVec,
+                                                OffSym,
+                                                Pos,
+                                                Tblk1,
+                                                al_wrap((Tnblk0 + 1)),
+                                                Tdone1,
+                                                al_wrap((Nt1_1 + 1)),
+                                                Rblk2,
+                                                al_wrap((Rnblk0 + 1)),
+                                                Rdone2
+                                            )
+                                    end;
+                                false ->
+                                    xa_macho_stream_b26_back(
+                                        S,
+                                        al_wrap((Pos - 4)),
+                                        End,
+                                        RemTr1,
+                                        RootsVec,
+                                        Ridx1,
+                                        CandsVec,
+                                        OffSym,
+                                        NextEnd,
+                                        Tblk,
+                                        Tnblk,
+                                        Tdone,
+                                        Nt1_1,
+                                        Rblk1,
+                                        Rnblk1,
+                                        Rdone1
+                                    )
+                            end;
+                        false ->
+                            xa_macho_stream_b26_back(
+                                S,
+                                al_wrap((Pos - 4)),
+                                End,
+                                RemTr1,
+                                RootsVec,
+                                Ridx1,
+                                CandsVec,
+                                OffSym,
+                                NextEnd,
+                                Tblk,
+                                Tnblk,
+                                Tdone,
+                                Nt1_1,
+                                Rblk1,
+                                Rnblk1,
+                                Rdone1
+                            )
+                    end
             end
     end.
 
@@ -727,28 +837,27 @@ xa_macho_has_unaligned_text_p(Defs) ->
         end
     end.
 
-%% Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+%% Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
 %% Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 xa_macho_analyze_text(TextStr, TextSz, Locals, Globals, Trelocs) ->
     case (TextSz =< 0) of
-        true -> [nil, #{}, #{}, nil];
+        true -> al_cons(al_vec(nil), al_vec(nil));
         false -> case ((not ((TextSz band 3) =:= 0)) orelse
             al_truthy(xa_macho_has_unaligned_text_p(Locals)) orelse
             al_truthy(xa_macho_has_unaligned_text_p(Globals))) of
-            true -> [[0], al_put(#{}, 0, true), #{}, nil];
+            true -> al_cons(al_vec([0]), al_vec(nil));
             false -> C0 = xa_macho_collect_text_cands(Locals, TextSz, xa_macho_collect_text_cands(Globals, TextSz, [0])),
             Cands = xa_macho_sort_ints_asc(C0),
-            CandSet = xa_macho_make_int_set(Cands, #{}),
-            TrelSet = xa_macho_treloc_pos_set(Trelocs, #{}),
+            CandsVec = al_vec(Cands),
+            TrelOffs = xa_macho_sort_ints_asc(xa_macho_collect_trel_offs(Trelocs, nil)),
             CNext = case al_pairp(al_cdr(Cands)) of
                 true -> al_car(al_cdr(Cands));
                 false -> TextSz
             end,
-            Scan = xa_macho_scan_text(TextStr, 0, TextSz, al_cdr(Cands), 0, CNext, TrelSet, CandSet, 0, nil, nil),
-            Spans = xa_macho_sort_spans_asc(al_car(Scan)),
-            B26s = al_cdr(Scan),
-            Sw = xa_macho_sweep_roots(Cands, Spans, -1, 0, nil, #{}, #{}),
-            [al_nth(0, Sw), al_nth(1, Sw), al_nth(2, Sw), B26s]
+            Spans0 = xa_macho_scan_spans(TextStr, 0, TextSz, al_cdr(Cands), 0, CNext, TrelOffs, CandsVec, 0, nil),
+            Spans = xa_macho_sort_spans_asc(Spans0),
+            Roots = xa_macho_sweep_roots(Cands, Spans, -1, nil),
+            al_cons(al_vec(Roots), CandsVec)
         end
     end.
 
@@ -777,18 +886,18 @@ xa_macho_scan_sym_defs(Defs, IsGlob, Gpos, HasSym, HasZero) ->
     end.
 
 %% Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS.
-xa_macho_atom_root_p(Ord, Off, RootSet, TextSz) ->
+xa_macho_atom_root_p(Ord, Off, RootsVec, TextSz) ->
     case (Ord =:= 1) of
         true ->
             case (TextSz =:= 0) of
                 true -> (Off =:= 0);
-                false -> maps:is_key(Off, RootSet)
+                false -> xa_macho_i64v_has_p(RootsVec, Off)
             end;
         false -> (Off =:= 0)
     end.
 
 %% Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, PrimUsed, OffSym, SymsAcc) ->
+xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, NeedB26, PrimUsed, OffSym, SymsAcc) ->
     case (Ord > 3) of
         true -> [Idx, PrimUsed, OffSym, SymsAcc];
         false ->
@@ -798,7 +907,7 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, PrimU
                     Val = xa_macho_sec_base(Ord, DataAddr, BssAddr),
                     Mname = ("l_xa_" ++ al_str(Idx)),
                     Pk = xa_macho_pos_key(Ord, 0),
-                    Os1 = case (Ord =:= 1) of
+                    Os1 = case (al_truthy(NeedB26) andalso (Ord =:= 1)) of
                         true -> al_put(OffSym, 0, Idx);
                         false -> OffSym
                     end,
@@ -810,6 +919,7 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, PrimU
                         SecSzs,
                         HasSym,
                         HasZero,
+                        NeedB26,
                         al_put(PrimUsed, Pk, true),
                         Os1,
                         al_cons([Mname, 14, Ord, 0, Val], SymsAcc)
@@ -823,6 +933,7 @@ xa_macho_add_anchors(Ord, Idx, DataAddr, BssAddr, SecSzs, HasSym, HasZero, PrimU
                         SecSzs,
                         HasSym,
                         HasZero,
+                        NeedB26,
                         PrimUsed,
                         OffSym,
                         SymsAcc
@@ -842,7 +953,7 @@ xa_macho_sec_size(Ord, SecSzs) ->
 
 %% Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 %% marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootSet, Gpos, PrimUsed, OffSym, LocMap, SymsAcc) ->
+xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26, Gpos, PrimUsed, OffSym, LocMap, SymsAcc) ->
     case (Locals =:= nil orelse Locals =:= []) of
         true -> [Idx, LocMap, PrimUsed, OffSym, lists:reverse(SymsAcc)];
         false ->
@@ -855,7 +966,7 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootSet, Gpos, Pri
             Val = al_wrap((xa_macho_sec_base(Ord, DataAddr, BssAddr) + Off)),
             Mname = ("l_xa_" ++ al_str(Idx)),
             Pk = xa_macho_pos_key(Ord, Off),
-            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootSet, al_nth(0, SecSzs))) of
+            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_nth(0, SecSzs))) of
                 true ->
                     ((not maps:is_key(Pk, Gpos)) andalso (not maps:is_key(Pk, PrimUsed)));
                 false -> nil
@@ -868,7 +979,7 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootSet, Gpos, Pri
                 true -> al_put(PrimUsed, Pk, true);
                 false -> PrimUsed
             end,
-            Os1 = case ((Ord =:= 1) andalso (not maps:is_key(Off, OffSym))) of
+            Os1 = case (al_truthy(NeedB26) andalso (Ord =:= 1) andalso (not maps:is_key(Off, OffSym))) of
                 true -> al_put(OffSym, Off, Idx);
                 false -> OffSym
             end,
@@ -882,7 +993,8 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootSet, Gpos, Pri
                         DataAddr,
                         BssAddr,
                         SecSzs,
-                        RootSet,
+                        RootsVec,
+                        NeedB26,
                         Gpos,
                         Pu1,
                         Os1,
@@ -895,7 +1007,7 @@ xa_macho_build_locals(Locals, Idx, DataAddr, BssAddr, SecSzs, RootSet, Gpos, Pri
 
 %% Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 %% marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootSet, PrimUsed, OffSym, GlobSeen, SymsAcc) ->
+xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootsVec, NeedB26, PrimUsed, OffSym, GlobSeen, SymsAcc) ->
     case (Globals =:= nil orelse Globals =:= []) of
         true -> [Idx, GlobSeen, OffSym, lists:reverse(SymsAcc)];
         false ->
@@ -908,7 +1020,7 @@ xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootSet, PrimUse
             Val = al_wrap((xa_macho_sec_base(Ord, DataAddr, BssAddr) + Off)),
             Mname = ("_" ++ Nm),
             Pk = xa_macho_pos_key(Ord, Off),
-            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootSet, al_nth(0, SecSzs))) of
+            IsPrim = case al_truthy(xa_macho_atom_root_p(Ord, Off, RootsVec, al_nth(0, SecSzs))) of
                 true ->
                     (not maps:is_key(Pk, PrimUsed));
                 false -> nil
@@ -921,7 +1033,9 @@ xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootSet, PrimUse
                 true -> al_put(PrimUsed, Pk, true);
                 false -> PrimUsed
             end,
-            Os1 = case ((Ord =:= 1) andalso (al_truthy(IsPrim) orelse (not maps:is_key(Off, OffSym)))) of
+            Os1 = case (al_truthy(NeedB26) andalso
+                (Ord =:= 1) andalso
+                (al_truthy(IsPrim) orelse (not maps:is_key(Off, OffSym)))) of
                 true -> al_put(OffSym, Off, Idx);
                 false -> OffSym
             end,
@@ -935,7 +1049,8 @@ xa_macho_build_globals(Globals, Idx, DataAddr, BssAddr, SecSzs, RootSet, PrimUse
                         DataAddr,
                         BssAddr,
                         SecSzs,
-                        RootSet,
+                        RootsVec,
+                        NeedB26,
                         Pu1,
                         Os1,
                         al_put(GlobSeen, Nm, Idx),
@@ -1283,21 +1398,34 @@ xa_obj_macho_emit(Bundle) ->
     TrelocsIn = xa_obj_b_trelocs(Bundle),
     SecSzs = [TextSz, DataSz, BssSz],
     TAna = xa_macho_analyze_text(TextStr, TextSz, LocalsIn, GlobalsIn, TrelocsIn),
-    TRoots = al_nth(0, TAna),
-    RootSet = al_nth(1, TAna),
-    C2r = al_nth(2, TAna),
-    B26s = al_nth(3, TAna),
+    RootsVec = al_car(TAna),
+    CandsVec = al_cdr(TAna),
+    Rlen = al_len(RootsVec),
+    NeedB26 = (Rlen > 1),
     Si0 = xa_macho_scan_sym_defs(GlobalsIn, true, #{}, #{}, #{}),
     Si1 = xa_macho_scan_sym_defs(LocalsIn, nil, al_nth(0, Si0), al_nth(1, Si0), al_nth(2, Si0)),
     Gpos = al_nth(0, Si1),
-    AncRes = xa_macho_add_anchors(1, 0, DataAddr, BssAddr, SecSzs, al_nth(1, Si1), al_nth(2, Si1), #{}, #{}, nil),
+    AncRes = xa_macho_add_anchors(
+        1,
+        0,
+        DataAddr,
+        BssAddr,
+        SecSzs,
+        al_nth(1, Si1),
+        al_nth(2, Si1),
+        NeedB26,
+        #{},
+        #{},
+        nil
+    ),
     LocRes = xa_macho_build_locals(
         LocalsIn,
         al_nth(0, AncRes),
         DataAddr,
         BssAddr,
         SecSzs,
-        RootSet,
+        RootsVec,
+        NeedB26,
         Gpos,
         al_nth(1, AncRes),
         al_nth(2, AncRes),
@@ -1313,7 +1441,8 @@ xa_obj_macho_emit(Bundle) ->
         DataAddr,
         BssAddr,
         SecSzs,
-        RootSet,
+        RootsVec,
+        NeedB26,
         al_nth(2, LocRes),
         al_nth(3, LocRes),
         #{},
@@ -1331,17 +1460,35 @@ xa_obj_macho_emit(Bundle) ->
     ExtSyms = al_nth(2, ExtRes),
     NUndef = al_wrap((Nsyms - AfterGlob)),
     AllSyms = xa_append_fast(LocSyms, xa_append_fast(GlobSyms, ExtSyms)),
-    B26Res = xa_macho_resolve_b26(B26s, TRoots, C2r, OffSym, nil, nil),
-    TextStr2 = xa_macho_patch_text_str(TextStr, 0, al_car(B26Res), nil),
     TrelBase = xa_macho_encode_trelocs(TrelocsIn, TextSz, LocMap, ExtMap, nil),
-    TrelEnc = case al_null(al_cdr(B26Res)) of
-        true -> TrelBase;
-        false -> xa_macho_sort_relocs_desc(xa_append_fast(TrelBase, al_cdr(B26Res)))
+    TrelRes = case al_truthy(NeedB26) of
+        true ->
+            xa_macho_stream_b26_back(
+                TextStr,
+                al_wrap((TextSz - 4)),
+                TextSz,
+                TrelBase,
+                RootsVec,
+                al_wrap((Rlen - 1)),
+                CandsVec,
+                OffSym,
+                TextSz,
+                nil,
+                0,
+                nil,
+                0,
+                nil,
+                0,
+                nil
+            );
+        false -> [TextStr, xa_list_len(TrelBase), xa_macho_relocs_str_loop(TrelBase, nil, 0, nil)]
     end,
+    TextStr2 = al_nth(0, TrelRes),
+    NTrel = al_nth(1, TrelRes),
+    TrelStr = al_nth(2, TrelRes),
     DrelRes = xa_macho_encode_drelocs(xa_obj_b_drelocs(Bundle), DataSz, LocMap, ExtMap, nil, nil),
     DataPats = al_car(DrelRes),
     DrelEnc = al_cdr(DrelRes),
-    NTrel = xa_list_len(TrelEnc),
     NDrel = xa_list_len(DrelEnc),
     AfterData = al_wrap((DataOff + DataSz)),
     RelBase = xa_macho_align_up(AfterData, 8),
@@ -1393,7 +1540,7 @@ xa_obj_macho_emit(Bundle) ->
             xa_macho_zeros_str(TextPad),
             xa_macho_patch_data_str(DataStr, 0, DataPats, nil),
             xa_macho_zeros_str(RelPad),
-            xa_macho_relocs_str_loop(TrelEnc, nil, 0, nil),
+            TrelStr,
             xa_macho_relocs_str_loop(DrelEnc, nil, 0, nil),
             xa_macho_nlists_str_loop(Nlists, nil, 0, nil),
             StrBytes
@@ -1424,6 +1571,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
