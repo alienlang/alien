@@ -795,7 +795,7 @@ pub fn xav_vk_join(v1: i64, v2: i64) -> i64 {
 pub fn xav_inst_rw_masks(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 5 | 6 | 7 | 8 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 75 | 105 => {
+        0 | 5 | 6 | 7 | 8 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 75 | 105 | 186 => {
             (0, 0, 0, 0)
         }
         1 => {
@@ -1023,20 +1023,29 @@ pub fn xav_taint_gc_loop(slot: i64, end_slot: i64, rslots: XaiRslotsMap) -> XaiR
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, xav_rs_put(rslots, slot, true))
+        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, if al_eq(xav_rs_get(rslots, slot), sym("clob")) {
+            rslots
+        } else {
+            xav_rs_put(rslots, slot, true)
+        })
     }
 }
 
 /// Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-/// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+/// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+/// call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 pub fn xav_taint_store_loop(slot: i64, end_slot: i64, lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, if (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(xav_rs_get(rslots, slot), sym("uninit"))) {
-            rslots
-        } else {
-            xav_rs_put(rslots, slot, true)
+        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, {
+            let tag = xav_rs_get(rslots, slot);
+            if (al_eq(tag, sym("clob")) ||
+                (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(tag, sym("uninit")))) {
+                rslots
+            } else {
+                xav_rs_put(rslots, slot, true)
+            }
         })
     }
 }
@@ -1053,15 +1062,18 @@ pub fn xav_taint_store_range(lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslot
 }
 
 /// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-/// slots already known to hold raw values stay raw.
+/// slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 pub fn xav_uninit_range_loop(off: Val, end: Val, rslots: Val, keep_raw: Val) -> Val {
     if (off < end) {
         rslots
     } else {
-        xav_uninit_range_loop(al_wrap((off - 8)), end, if (al_truthy(&(keep_raw)) && al_eq(xav_rs_get(rslots, off), true)) {
-            rslots
-        } else {
-            xav_rs_put(rslots, off, sym("uninit"))
+        xav_uninit_range_loop(al_wrap((off - 8)), end, {
+            let tag = xav_rs_get(rslots, off);
+            if (al_eq(tag, sym("clob")) || (al_truthy(&(keep_raw)) && al_eq(tag, true))) {
+                rslots
+            } else {
+                xav_rs_put(rslots, off, sym("uninit"))
+            }
         }, keep_raw)
     }
 }
@@ -1773,7 +1785,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
         19 => {
             (xav_bitm(xav_i1(ins)) | 16)
         }
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 186 => {
             0
         }
         _ => {

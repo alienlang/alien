@@ -150,6 +150,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 0n:
     case 51n:
     case 75n:
+    case 186n:
     {
       return live;
     }
@@ -507,6 +508,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 0n:
       case 51n:
       case 75n:
+      case 186n:
       case 150n:
       case 82n:
       case 83n:
@@ -3000,7 +3002,8 @@ function xaBeX64StubBody(xs, k, acc) {
       (op === 51n) ||
       (op === 59n) ||
       (op === 60n) ||
-      (op === 75n))) {
+      (op === 75n) ||
+      (op === 186n))) {
       return null;
     } else {
       return xaBeX64StubBody(tail(xs), al_wrap((k + 1n)), cons(ins, acc));
@@ -4024,6 +4027,7 @@ function xaBeX64RotPlainOpP(op) {
     case 59n:
     case 60n:
     case 75n:
+    case 186n:
     {
       return null;
     }

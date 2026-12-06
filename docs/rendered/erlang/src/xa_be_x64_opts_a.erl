@@ -81,7 +81,7 @@ xa_be_x64_lv_get(LiveIn, Bid) ->
 xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 51; AlCase_1 =:= 75 -> Live;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 51; AlCase_1 =:= 75; AlCase_1 =:= 186 -> Live;
         AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6 -> Tgt = al_nth(2, Ins),
         Tbid = maps:get(Tgt, LblToBid, nil),
         TRaw = case (Tbid =:= nil orelse Tbid =:= []) of
@@ -178,7 +178,7 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM) ->
             Rem = al_cdr(RevBody),
             case Op of
                 AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6 -> al_cons((U bor al_wrap((K bsl 17))), RevBody);
-                AlCase_2 when AlCase_2 =:= 0; AlCase_2 =:= 51; AlCase_2 =:= 75; AlCase_2 =:= 150; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 105; AlCase_2 =:= 108; AlCase_2 =:= 109; AlCase_2 =:= 110; AlCase_2 =:= 112; AlCase_2 =:= 113; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 123; AlCase_2 =:= 124; AlCase_2 =:= 125; AlCase_2 =:= 129; AlCase_2 =:= 130; AlCase_2 =:= 131; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 155; AlCase_2 =:= 156; AlCase_2 =:= 157; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 161; AlCase_2 =:= 162; AlCase_2 =:= 164; AlCase_2 =:= 165; AlCase_2 =:= 166; AlCase_2 =:= 167; AlCase_2 =:= 168; AlCase_2 =:= 169; AlCase_2 =:= 170; AlCase_2 =:= 172; AlCase_2 =:= 173; AlCase_2 =:= 174; AlCase_2 =:= 175; AlCase_2 =:= 176; AlCase_2 =:= 179; AlCase_2 =:= 180; AlCase_2 =:= 181 -> xa_be_x64_lv_body_ud(Rem, U, K, CallArityM);
+                AlCase_2 when AlCase_2 =:= 0; AlCase_2 =:= 51; AlCase_2 =:= 75; AlCase_2 =:= 186; AlCase_2 =:= 150; AlCase_2 =:= 82; AlCase_2 =:= 83; AlCase_2 =:= 85; AlCase_2 =:= 86; AlCase_2 =:= 87; AlCase_2 =:= 88; AlCase_2 =:= 89; AlCase_2 =:= 90; AlCase_2 =:= 94; AlCase_2 =:= 99; AlCase_2 =:= 100; AlCase_2 =:= 101; AlCase_2 =:= 102; AlCase_2 =:= 105; AlCase_2 =:= 108; AlCase_2 =:= 109; AlCase_2 =:= 110; AlCase_2 =:= 112; AlCase_2 =:= 113; AlCase_2 =:= 116; AlCase_2 =:= 117; AlCase_2 =:= 118; AlCase_2 =:= 119; AlCase_2 =:= 123; AlCase_2 =:= 124; AlCase_2 =:= 125; AlCase_2 =:= 129; AlCase_2 =:= 130; AlCase_2 =:= 131; AlCase_2 =:= 133; AlCase_2 =:= 152; AlCase_2 =:= 153; AlCase_2 =:= 154; AlCase_2 =:= 155; AlCase_2 =:= 156; AlCase_2 =:= 157; AlCase_2 =:= 158; AlCase_2 =:= 159; AlCase_2 =:= 160; AlCase_2 =:= 161; AlCase_2 =:= 162; AlCase_2 =:= 164; AlCase_2 =:= 165; AlCase_2 =:= 166; AlCase_2 =:= 167; AlCase_2 =:= 168; AlCase_2 =:= 169; AlCase_2 =:= 170; AlCase_2 =:= 172; AlCase_2 =:= 173; AlCase_2 =:= 174; AlCase_2 =:= 175; AlCase_2 =:= 176; AlCase_2 =:= 179; AlCase_2 =:= 180; AlCase_2 =:= 181 -> xa_be_x64_lv_body_ud(Rem, U, K, CallArityM);
                 9 -> Tgt = al_car(al_cdr(Ins)),
                 case (Tgt =:= "rt_tail_guard_chk") of
                     true -> xa_be_x64_lv_body_ud(Rem, 65535, (K bor 65536), CallArityM);
@@ -2303,7 +2303,8 @@ xa_be_x64_stub_body(Xs, K, Acc) ->
                     (Op =:= 51) orelse
                     (Op =:= 59) orelse
                     (Op =:= 60) orelse
-                    (Op =:= 75)) of
+                    (Op =:= 75) orelse
+                    (Op =:= 186)) of
                     true -> nil;
                     false -> xa_be_x64_stub_body(al_cdr(Xs), al_wrap((K + 1)), al_cons(Ins, Acc))
                 end
@@ -3252,7 +3253,7 @@ xa_be_x64_invertible_cc_p(Cc) ->
 %% branch, call, return, pause, syscall, data or alignment directive.
 xa_be_x64_rot_plain_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 53; AlCase_1 =:= 59; AlCase_1 =:= 60; AlCase_1 =:= 75 -> nil;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 53; AlCase_1 =:= 59; AlCase_1 =:= 60; AlCase_1 =:= 75; AlCase_1 =:= 186 -> nil;
         _ -> true
     end.
 

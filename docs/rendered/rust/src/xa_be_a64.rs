@@ -1206,10 +1206,18 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word(140508160, a1, a2, 0)
     } else if __xar_case_k == sym("stlxr-b") {
         xa_be_a64_dproc2_word(134282240, a2, a3, a1)
+    } else if __xar_case_k == sym("dmb-oshld") {
+        3573756351
+    } else if __xar_case_k == sym("dmb-osh") {
+        3573756863
+    } else if __xar_case_k == sym("dmb-ishld") {
+        3573758399
     } else if __xar_case_k == sym("dmb-ish") {
         3573758911
     } else if __xar_case_k == sym("dsb-ish") {
         3573758879
+    } else if __xar_case_k == sym("dsb-sy") {
+        3573759903
     } else if __xar_case_k == sym("isb") {
         3573759967
     } else if __xar_case_k == sym("yield") {

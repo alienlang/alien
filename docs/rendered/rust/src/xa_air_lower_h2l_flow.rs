@@ -2665,8 +2665,7 @@ pub fn xa_air_h2l_vs_vload_slot(ins: Val, subst: Val) -> Val {
     }
 }
 
-/// True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
-/// `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
+/// True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
 pub fn xa_air_h2l_vs_call_clobbers_p(ins: Val) -> Val {
     let op0 = xa_air_inst_op(ins);
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
@@ -2678,7 +2677,10 @@ pub fn xa_air_h2l_vs_call_clobbers_p(ins: Val) -> Val {
         (op == "l.storex") ||
         (op == "l.store.rel") ||
         (op == "l.store.sc") ||
-        (op == "l.store.wb")) {
+        (op == "l.store.wb") ||
+        (op == "l.store.vol") ||
+        (op == "l.load.vol") ||
+        (op == "l.fence")) {
         true
     } else if (op == "call.rt") {
         let args = xa_air_inst_args(ins);

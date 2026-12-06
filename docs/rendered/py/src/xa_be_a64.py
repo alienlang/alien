@@ -1060,10 +1060,18 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(140508160, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("stlxr-b")):
         return xa_be_a64_dproc2_word(134282240, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("dmb-oshld")):
+        return 3573756351
+    elif al_equal(__xar_case_k, sym("dmb-osh")):
+        return 3573756863
+    elif al_equal(__xar_case_k, sym("dmb-ishld")):
+        return 3573758399
     elif al_equal(__xar_case_k, sym("dmb-ish")):
         return 3573758911
     elif al_equal(__xar_case_k, sym("dsb-ish")):
         return 3573758879
+    elif al_equal(__xar_case_k, sym("dsb-sy")):
+        return 3573759903
     elif al_equal(__xar_case_k, sym("isb")):
         return 3573759967
     elif al_equal(__xar_case_k, sym("yield")):

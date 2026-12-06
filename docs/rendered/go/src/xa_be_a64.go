@@ -1310,10 +1310,18 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc2Word(140508160, a1, a2, 0)
 	case alSym("stlxr-b"):
 		return xaBeA64Dproc2Word(134282240, a2, a3, a1)
+	case alSym("dmb-oshld"):
+		return 3573756351
+	case alSym("dmb-osh"):
+		return 3573756863
+	case alSym("dmb-ishld"):
+		return 3573758399
 	case alSym("dmb-ish"):
 		return 3573758911
 	case alSym("dsb-ish"):
 		return 3573758879
+	case alSym("dsb-sy"):
+		return 3573759903
 	case alSym("isb"):
 		return 3573759967
 	case alSym("yield"):

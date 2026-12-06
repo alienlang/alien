@@ -2308,6 +2308,7 @@ function xaireEvalLMem(inst, st) {
         }
       }
       case "l.store":
+      case "l.store.vol":
       case "l.store.rel":
       case "l.store.sc":
       case "l.store.wb":

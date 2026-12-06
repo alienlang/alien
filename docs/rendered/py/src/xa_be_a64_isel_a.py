@@ -1424,7 +1424,7 @@ def xa_be_a64_store_to_mem(ty, base_reg, disp, op_val, atom_p, loc_map, vmap, fr
             __th_4 = xa_be_a64_emit_store_off(wk, t0, base_reg, disp, th, __th_3)
             return xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, __th_4)
 
-# Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+# Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 def xa_be_a64_emit_store(args, atom_p, loc_map, vmap, fr, data_map, st):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
     rem = (tail(args) if al_truthy(has_ty) else args)

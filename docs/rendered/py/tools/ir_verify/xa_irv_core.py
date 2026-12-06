@@ -593,8 +593,9 @@ def xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet:
 def xav_set_eq_p[K](a: dict[K, bool], b: dict[K, bool]) -> bool:
     return al_equal(a, b)
 
-# Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
-# or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+# Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+# or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+# spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
 # local
 def xav_rs_enc(v) -> int:
     if (v is None):
@@ -609,10 +610,12 @@ def xav_rs_enc(v) -> int:
         return 4
     elif al_eq(v, sym("alloc")):
         return 5
+    elif al_eq(v, sym("clob")):
+        return 6
     else:
         return -1
 
-# Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+# Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
 # local
 def xav_rs_dec(c: int):
     __xar_case_k = c
@@ -626,10 +629,12 @@ def xav_rs_dec(c: int):
         return sym("uninit")
     elif al_equal(__xar_case_k, 5):
         return sym("alloc")
+    elif al_equal(__xar_case_k, 6):
+        return sym("clob")
     else:
         return True
 
-# Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+# Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
 # local
 def xav_rs_set_lane(w: int, slot: int, c: int) -> int:
     sh = al_wrap((slot * 3))
@@ -752,7 +757,9 @@ def xav_rs_del(rs: XaiRslotsMap, off: int) -> XaiRslotsMap:
 # Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
 # local
 def xav_rs_merge_code(ca: int, cb: int) -> int:
-    if (al_num_eq(ca, 4) or al_num_eq(cb, 4)):
+    if (al_num_eq(ca, 6) or al_num_eq(cb, 6)):
+        return 6
+    elif (al_num_eq(ca, 4) or al_num_eq(cb, 4)):
         return 4
     elif (al_num_eq(ca, 5) and al_num_eq(cb, 5)):
         return 5
@@ -785,9 +792,12 @@ def xav_rs_merge_word(wa: int, wb: int, diff: int, sh: int) -> int:
         )
         return xav_rs_merge_word(wa1, wb, (diff >> 3), al_wrap((sh + 3)))
 
-# Join stack-slot taints. An allocation pointer survives only when both paths agree.
+# Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+# both paths agree.
 def xav_rslots_merge_val(va, vb):
-    if (al_eq(va, True) or al_eq(vb, True)):
+    if (al_eq(va, sym("clob")) or al_eq(vb, sym("clob"))):
+        return sym("clob")
+    elif (al_eq(va, True) or al_eq(vb, True)):
         return True
     elif (al_eq(va, sym("alloc")) and al_eq(vb, sym("alloc"))):
         return sym("alloc")
@@ -895,13 +905,13 @@ def xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
         else:
             return cons(nw0, cons(nw1, nov))
 
-# True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+# True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
 def xav_rs_word_bad_p(w: int, slot: int, rem: int, lo: int, hi: int) -> bool:
     if (al_num_eq(w, 0) or (rem <= 0) or (slot >= hi)):
         return None
     else:
         c = (w & 7)
-        if (al_num_eq(c, 4) or al_num_eq(c, 5) or (al_num_eq(c, 3) and (slot < lo))):
+        if ((c >= 4) or (al_num_eq(c, 3) and (slot < lo))):
             return True
         else:
             return xav_rs_word_bad_p((w >> 3), al_wrap((slot + 1)), al_wrap((rem - 1)), lo, hi)
@@ -1682,17 +1692,27 @@ def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap) -> 
     else:
         return (4038, 1, 65535, 0)
 
-# Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+# Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 def xav_reg_ok_p(x) -> bool:
-    return (numberp(x) and (al_bool((x >= 0)) and al_bool((x <= 15))))
+    return ((al_bool((x >= 0)) and al_bool((x <= 15))) if al_truthy(fixnump(x)) else None)
 
-# Check that a displacement or immediate fits in a signed 32-bit integer.
+# Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer.
 def xav_i32_ok_p(x) -> bool:
-    return (numberp(x) and (al_bool((x >= -2147483648)) and al_bool((x <= 2147483647))))
+    return (
+        (al_bool((x >= -2147483648)) and al_bool((x <= 2147483647)))
+        if al_truthy(fixnump(x))
+        else None
+    )
 
-# Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+# Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 def xav_i64_ok_p(x) -> bool:
-    return (numberp(x) and (al_bool((x >= -9223372036854775808)) and al_bool((x <= 18446744073709551615))))
+    return (
+        numberp(x) and
+        (
+            al_bool((not f64p(x))) and
+            (al_bool((x >= -9223372036854775808)) and al_bool((x <= 18446744073709551615)))
+        )
+    )
 
 # Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 def xav_lbl_operand_ok_p(x) -> bool:
@@ -2007,11 +2027,17 @@ def xav_is_term_inst_p(ins: list[Any]) -> bool:
         )
     )
 
-# True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+# True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+# address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
 # local
 def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
     if al_num_eq(op, 60):
         return True
+    elif al_num_eq(op, 15):
+        l = xav_i2(ins)
+        return (xav_str_contains_p(l, "xjtbl_") if stringp(l) else None)
+    elif al_num_eq(op, 71):
+        return al_equal(xav_i1(ins), 216)
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and pairp(tail(ins)) and pairp(tail(tail(ins)))):
         tgt = xav_i2(ins)
         return (

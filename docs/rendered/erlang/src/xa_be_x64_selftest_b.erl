@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -1971,6 +1971,110 @@ xa_be_x64_nhr_harden_selftest() ->
         (not maps:is_key("nhr_badcall", M))) of
         true -> true;
         false -> error("x64 selftest: no-heap-regs hardening regression")
+    end.
+
+%% Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
+xa_be_x64_mmio_selftest_src() ->
+    "(air-module mmio_be_st\n     (func mmio_rw32 ((p ptr) (v i32)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v i32))\n         (l.store.vol (type i32) p (i 4) v)\n         (l.fence io-rel)\n         (= (r32 i32) (l.load.vol (type i32) p (i 0)))\n         (= (r64 i64) (l.zext (type i64) r32))\n         (l.fence (ord io-acq))\n         (ret r64)))\n     (func mmio_rw64 ((p ptr) (v0 i64) (v1 i64)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v0 i64) (v1 i64))\n         (l.store.vol (type i64) p (i 0) v0)\n         (l.store.vol (type i64) p (i 8) v1)\n         (l.fence (attr ordering \"io-seq\"))\n         (= (d0 i64) (l.load.vol (type i64) p (i 0)))\n         (= (d1 i64) (l.load.vol (type i64) p (i 0)))\n         (ret d1)))\n     (func mmio_pair64 ((p ptr)) -> (i64)\n       (attrs (effects read sync) (caps))\n       (block entry ((p ptr))\n         (= (a i64) (l.load.vol (type i64) p (i 0)))\n         (= (b i64) (l.load.vol (type i64) p (i 8)))\n         (= (s i64) (l.add a b))\n         (ret s)))\n     (func fence_legacy ((p ptr)) -> (i64)\n       (attrs (effects write sync) (caps))\n       (block entry ((p ptr))\n         (l.fence (ord sc))\n         (l.fence (ord acq))\n         (l.fence (ord rel))\n         (ret (i 0)))))".
+
+%% Count non-rbp x86-64 loads (`op 2`) or stores (`op 3`/`142`) in an IR list for MMIO preservation checks.
+% local
+xa_be_x64_st_nonfp_mem_cnt(Ir, StoreP, N) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> N;
+        false ->
+            Ins = al_car(Ir),
+            Op = al_car(Ins),
+            Hit = case al_truthy(StoreP) of
+                true -> (((Op =:= 3) orelse (Op =:= 142)) andalso (not (al_nth(1, Ins) =:= 5)));
+                false -> ((Op =:= 2) andalso (not (al_nth(2, Ins) =:= 5)))
+            end,
+            xa_be_x64_st_nonfp_mem_cnt(
+                al_cdr(Ir),
+                StoreP,
+                case al_truthy(Hit) of
+                    true -> al_wrap((N + 1));
+                    false -> N
+                end
+            )
+    end.
+
+%% Collect opcode-186 fence kinds in order from an x86-64 IR list.
+% local
+xa_be_x64_st_fence_kinds(Ir, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Ir)) andalso (al_car(al_car(Ir)) =:= 186)) of
+            true -> xa_be_x64_st_fence_kinds(al_cdr(Ir), al_cons(al_nth(1, al_car(Ir)), Acc));
+            false -> xa_be_x64_st_fence_kinds(al_cdr(Ir), Acc)
+        end
+    end.
+
+%% Verify x86-64 lowering, peephole preservation, encoding, and sanity checks for volatile MMIO ops and op 186 fences.
+xa_be_x64_mmio_selftest() ->
+    Pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src()),
+    Full = case al_truthy(al_car(Pr)) of
+        true -> xa_be_x64_compile_mod(al_cdr(Pr), #{}, xa_cmod_new(), nil);
+        false -> xa_air_err("mmio parse")
+    end,
+    Fast = case al_truthy(al_car(Pr)) of
+        true -> xa_be_x64_compile_mod(al_cdr(Pr), #{}, xa_cmod_new(), true);
+        false -> xa_air_err("mmio parse")
+    end,
+    Fi = case al_truthy(xa_air_err_p(Full)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Full))
+    end,
+    Ai = case al_truthy(xa_air_err_p(Fast)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Fast))
+    end,
+    Rw32 = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(0, Fi)
+    end,
+    Rw64 = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(1, Fi)
+    end,
+    Rw64P = case (Rw64 =:= nil orelse Rw64 =:= []) of
+        true -> nil;
+        false -> xa_peephole_o2(Rw64)
+    end,
+    Leg = case (Fi =:= nil orelse Fi =:= []) of
+        true -> nil;
+        false -> al_nth(3, Fi)
+    end,
+    case ((not al_truthy(xa_air_err_p(Full))) andalso
+        (not al_truthy(xa_air_err_p(Fast))) andalso
+        al_truthy(xa_be_x64_st_has_op_p(Rw32, 136)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(Rw32, 135)) andalso
+        (not al_truthy(xa_be_x64_st_has_op_p(Rw32, 73))) andalso
+        (xa_be_x64_st_fence_kinds(Rw32, nil) =:= [1, 0]) andalso
+        (xa_be_x64_st_fence_kinds(al_nth(0, Ai), nil) =:= [1, 0]) andalso
+        (xa_be_x64_st_fence_kinds(Rw64, nil) =:= [2]) andalso
+        (xa_be_x64_st_nonfp_mem_cnt(Rw64, true, 0) =:= 2) andalso
+        (xa_be_x64_st_nonfp_mem_cnt(Rw64, nil, 0) =:= 2) andalso
+        (xa_be_x64_st_nonfp_mem_cnt(Rw64P, nil, 0) =:= 2) andalso
+        al_truthy(xa_be_x64_st_has_op_p(Leg, 73)) andalso
+        al_null(xa_be_x64_st_fence_kinds(Leg, nil)) andalso
+        (xa_op_id("fence") =:= 186) andalso
+        (xa_inst_size([186, 0], 0) =:= 3) andalso
+        (xa_inst_size_opts([186, 2], 0, true) =:= 3) andalso
+        (xa_enc_inst_raw([186, 0], 0, #{}, nil) =:= [xa_pk3(15, 174, 232)]) andalso
+        (xa_enc_inst_raw([186, 1], 0, #{}, nil) =:= [xa_pk3(15, 174, 248)]) andalso
+        (xa_enc_inst_raw([186, 2], 0, #{}, nil) =:= [xa_pk3(15, 174, 240)]) andalso
+        (xa_gas_inst([186, 0]) =:= "  lfence\n") andalso
+        (xa_gas_inst([186, 1]) =:= "  sfence\n") andalso
+        (xa_gas_inst([186, 2]) =:= "  mfence\n") andalso
+        al_null(xa_be_x64_chk_one_inst([186, 0], 0, nil)) andalso
+        al_null(xa_be_x64_chk_one_inst([186, 1], 0, nil)) andalso
+        al_null(xa_be_x64_chk_one_inst([186, 2], 0, nil)) andalso
+        (not al_null(xa_be_x64_chk_one_inst([186, 3], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([184, 0, 1], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([185, 0, 1], 0, nil)))) of
+        true -> true;
+        false -> error("x64 selftest: MMIO volatile load/store and op 186 fence regression")
     end.
 
 %% Alien semantics helpers

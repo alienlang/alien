@@ -349,7 +349,7 @@
 ;; Verify `op` is handled by `xa-be-a64-rcs-subst-ins` so remapping never misses a GPR operand.
 (def xa-be-a64-rcs-known-op-p (op)
   (case op
-    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-ish dsb-ish isb yield clrex
+    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
       movz movk movn mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
       add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
       add-r sub-r adds-r subs-r add-ext sub-ext
@@ -665,7 +665,7 @@
 (def xa-be-a64-rcs-subst-ins (ins remap-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-ish dsb-ish isb yield clrex
+      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
@@ -759,7 +759,7 @@
 (def xa-be-a64-rcs-uses-fp-sp-lr-p (ins)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-ish dsb-ish isb yield clrex
+      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0

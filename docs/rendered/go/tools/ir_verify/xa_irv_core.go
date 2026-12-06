@@ -791,8 +791,9 @@ func xavSetEqP[K any](a map[K]bool, b map[K]bool) bool {
 	return alEqual(a, b)
 }
 
-// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
-// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+// spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
 // local
 func xavRsEnc(v any) int64 {
 	if (v == nil) {
@@ -807,12 +808,14 @@ func xavRsEnc(v any) int64 {
 		return 4
 	} else if alEq(v, alSym("alloc")) {
 		return 5
+	} else if alEq(v, alSym("clob")) {
+		return 6
 	} else {
 		return -1
 	}
 }
 
-// Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+// Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
 // local
 func xavRsDec(c int64) any {
 	__xar_case_k := c
@@ -827,12 +830,14 @@ func xavRsDec(c int64) any {
 		return alSym("uninit")
 	case 5:
 		return alSym("alloc")
+	case 6:
+		return alSym("clob")
 	default:
 		return true
 	}
 }
 
-// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
 // local
 func xavRsSetLane(w int64, slot int64, c int64) int64 {
 	sh := alWrap((slot * 3))
@@ -967,7 +972,9 @@ func xavRsDel(rs XaiRslotsMap, off int64) XaiRslotsMap {
 // Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
 // local
 func xavRsMergeCode(ca int64, cb int64) int64 {
-	if ((ca == 4) || (cb == 4)) {
+	if ((ca == 6) || (cb == 6)) {
+		return 6
+	} else if ((ca == 4) || (cb == 4)) {
 		return 4
 	} else if ((ca == 5) && (cb == 5)) {
 		return 5
@@ -1000,9 +1007,12 @@ func xavRsMergeWord(wa int64, wb int64, diff int64, sh int64) int64 {
 	}
 }
 
-// Join stack-slot taints. An allocation pointer survives only when both paths agree.
+// Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+// both paths agree.
 func xavRslotsMergeVal(va any, vb any) any {
-	if (alEq(va, true) || alEq(vb, true)) {
+	if (alEq(va, alSym("clob")) || alEq(vb, alSym("clob"))) {
+		return alSym("clob")
+	} else if (alEq(va, true) || alEq(vb, true)) {
 		return true
 	} else if (alEq(va, alSym("alloc")) && alEq(vb, alSym("alloc"))) {
 		return alSym("alloc")
@@ -1141,13 +1151,13 @@ func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 	}
 }
 
-// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
 func xavRsWordBadP(w int64, slot int64, rem int64, lo int64, hi int64) bool {
 	if ((w == 0) || (rem <= 0) || (slot >= hi)) {
 		return nil
 	} else {
 		c := (w & 7)
-		if ((c == 4) || (c == 5) || ((c == 3) && (slot < lo))) {
+		if ((c >= 4) || ((c == 3) && (slot < lo))) {
 			return true
 		} else {
 			return xavRsWordBadP(alShr(w, 3), alWrap((slot + 1)), alWrap((rem - 1)), lo, hi)
@@ -1953,19 +1963,22 @@ func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, in
 	}
 }
 
-// Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+// Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 func xavRegOkP(x any) bool {
-	return (numberp(x) && (x >= 0) && (x <= 15))
+	return (alTruthy(fixnump(x)) && (x >= 0) && (x <= 15))
 }
 
-// Check that a displacement or immediate fits in a signed 32-bit integer.
+// Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer.
 func xavI32OkP(x any) bool {
-	return (numberp(x) && (x >= -2147483648) && (x <= 2147483647))
+	return (alTruthy(fixnump(x)) && (x >= -2147483648) && (x <= 2147483647))
 }
 
-// Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+// Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 func xavI64OkP(x any) bool {
-	return (numberp(x) && (x >= -9223372036854775808) && (x <= alBigInt("18446744073709551615")))
+	return (numberp(x) &&
+		(!f64p(x)) &&
+		(x >= -9223372036854775808) &&
+		(x <= alBigInt("18446744073709551615")))
 }
 
 // Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
@@ -2299,11 +2312,17 @@ func xavIsTermInstP(ins []any) bool {
 		((op == 9) && pairp(alTail(ins)) && alTruthy(xavTrapLabelP(xavI1(ins)))))
 }
 
-// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+// address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
 // local
 func xavInstNeedsUbndP(ins []any, op int64) bool {
 	if (op == 60) {
 		return true
+	} else if (op == 15) {
+		l := xavI2(ins)
+		return (stringp(l) && alTruthy(xavStrContainsP(l, "xjtbl_")))
+	} else if (op == 71) {
+		return alEqual(xavI1(ins), 216)
 	} else if (((op == 5) || (op == 6)) && pairp(alTail(ins)) && pairp(alTail(alTail(ins)))) {
 		tgt := xavI2(ins)
 		return (stringp(tgt) && (alEqual(tgt, "rt_call_clo") || alTruthy(xavRtVariadicNameP(tgt))))

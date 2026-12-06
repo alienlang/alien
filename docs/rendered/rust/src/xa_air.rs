@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1117,12 +1117,30 @@ pub fn xa_air_trap_valid_p(name: String) -> bool {
     )
 }
 
-/// Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
+/// Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
+pub fn xa_air_io_ord_p(name: Val) -> bool {
+    ((name == "io-acq") || ((name == "io-rel") || (name == "io-seq")))
+}
+
+/// Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 pub fn xa_air_ord_valid_p(name: Val) -> bool {
-    (
-        (name == "rlx") ||
-        ((name == "acq") || ((name == "rel") || ((name == "acqrel") || (name == "sc"))))
-    )
+    if (name == "rlx") {
+        true
+    } else {
+        if (name == "acq") {
+            true
+        } else {
+            if (name == "rel") {
+                true
+            } else {
+                if (name == "acqrel") {
+                    true
+                } else {
+                    (if (name == "sc") { true } else { xa_air_io_ord_p(name) })
+                }
+            }
+        }
+    }
 }
 
 /// Returns (list kind-num tag min-off max-off var-size-p) or nil
@@ -1752,6 +1770,8 @@ pub fn xa_air_op_info_l_rs(op: Val) -> Val {
         vec!["l", "op", 2, 2, 32, 0]
     } else if (op == "l.store") {
         vec!["l", "op", 4, 4, 2, 16]
+    } else if (op == "l.store.vol") {
+        vec!["l", "op", 4, 4, 130, 528]
     } else if (op == "l.storex") {
         vec!["l", "op", 5, 6, 2, 16]
     } else if (op == "l.store.wb") {

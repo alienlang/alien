@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -1231,6 +1232,9 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
             let mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs);
             cons(sym("i64"), vec![sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx])
+        } else if ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
+            al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
+            cons(sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, None))
         } else if (al_eq(op, sym("sizeof")) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
             cons(sym("i64"), nth(0, xa_air_rt_s_lookup_struct(nth(1, x), env)))
         } else if (al_eq(op, sym("offsetof")) && al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
@@ -1531,6 +1535,24 @@ pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val) 
     }
 }
 
+/// Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
+    let op = head(x);
+    let w = (if (al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) { 4 } else { 8 });
+    let sl = if al_truthy(&(write_p)) {
+        xa_air_rt_s_mut_slice(nth(1, x), env)
+    } else {
+        xa_air_rt_s_slice(nth(1, x), env)
+    };
+    let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+    let args = vec![w, head(sl), nth(1, sl), nth(3, sl), idx];
+    if al_truthy(&(write_p)) {
+        cons(sym("xa-s-mmio-put"), append(args, vec![xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)]))
+    } else {
+        cons(sym("xa-s-mmio-load"), args)
+    }
+}
+
 /// Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 /// of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
 pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
@@ -1574,6 +1596,19 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             vec![
                 vec![sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val],
                 xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                None,
+                brk
+            ]
+        } else if ((al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!"))) && (n == 4)) {
+            vec![xa_air_rt_s_mmio_form(x, env, fs, true), fs, None, brk]
+        } else if ((n == 1) &&
+            al_truthy(&(xa_air_rt_in_list_p(op, vec![sym("fence-acq"), sym("fence-rel"), sym("fence-seq")])))) {
+            vec![
+                vec![
+                    sym("fence"),
+                    (if al_eq(op, sym("fence-acq")) { sym("io-acq") } else { (if al_eq(op, sym("fence-rel")) { sym("io-rel") } else { sym("io-seq") }) })
+                ],
+                fs,
                 None,
                 brk
             ]
@@ -1827,7 +1862,7 @@ pub fn xa_air_rt_s_call_args(args: Val, kinds: Val, env: Val, fs: Val, seen_sl: 
     }
 }
 
-/// Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+/// Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -> Val {
     let cnm = xa_air_rt_s_name(callee);
     let ftbl = xa_sb_get_val("xa-s-fns", env);
@@ -1835,32 +1870,89 @@ pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -
     if e.is_none() {
         panic!("{}", concat("Alien-S: unknown call-leaf callee ", cnm));
     } else {
-        cons(
-            sym("xa-s-call-leaf"),
-            cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, HashMap::new(), None))
+        let syncs = xa_sb_get_val("xa-s-syncs", env);
+        let op = if al_eq(xa_sb_get_val(cnm, syncs), sym("sync")) {
+            sym("xa-s-call-leaf-sync")
+        } else {
+            sym("xa-s-call-leaf")
+        };
+        cons(op, cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, HashMap::new(), None)))
+    }
+}
+
+/// Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+pub fn xa_air_rt_s_io_op_p(op: Val) -> Val {
+    (
+        al_eq(op, sym("fence-acq")) ||
+        (
+            al_eq(op, sym("fence-rel")) ||
+            (
+                al_eq(op, sym("fence-seq")) ||
+                (
+                    al_eq(op, sym("mmio-load-u32")) ||
+                    (
+                        al_eq(op, sym("mmio-load-u64")) ||
+                        (al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!")))
+                    )
+                )
+            )
         )
-    }
+    )
 }
 
-/// Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
-pub fn xa_air_rt_s_collect_calls(stk: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        acc
-    } else if (!pairp(head(stk))) {
-        xa_air_rt_s_collect_calls(tail(stk), acc)
-    } else if (al_truthy(&(xa_air_proper_list_p(head(stk)))) &&
-        (xa_list_len(head(stk)) >= 2) &&
-        al_eq(head(head(stk)), sym("call-leaf")) &&
-        symbolp(nth(1, head(stk)))) {
-        let cnm = symbol_to_string(nth(1, head(stk)));
-        let acc1 = (if al_truthy(&(xa_air_rt_in_list_p(cnm, acc))) { acc } else { cons(cnm, acc) });
-        xa_air_rt_s_collect_calls(xa_append_fast(tail(tail(head(stk))), tail(stk)), acc1)
+/// Pushes let initializers, not bindings themselves: a variable name is not an operator.
+pub fn xa_air_rt_s_push_inits(bindings: Val, stk: Val) -> Val {
+    if (!pairp(bindings)) {
+        stk
     } else {
-        xa_air_rt_s_collect_calls(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+        let b = head(bindings);
+        xa_air_rt_s_push_inits(tail(bindings), if (pairp(b) && al_truthy(&(xa_air_proper_list_p(b))) && (xa_list_len(b) == 3)) {
+            cons(nth(2, b), stk)
+        } else {
+            stk
+        })
     }
 }
 
-/// Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+/// Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
+pub fn xa_air_rt_s_collect_deps(stk: Val, callees: Val, sync: Val) -> Val {
+    if stk.is_none() {
+        cons(callees, sync)
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if (!(pairp(x) && al_truthy(&(xa_air_proper_list_p(x))))) {
+            xa_air_rt_s_collect_deps(rest, callees, sync)
+        } else {
+            let op = head(x);
+            let args = tail(x);
+            if ((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && pairp(args)) {
+                xa_air_rt_s_collect_deps(xa_air_rt_s_push_inits(head(args), xa_append_fast(tail(args), rest)), callees, sync)
+            } else if (al_eq(op, sym("call-leaf")) && pairp(args) && symbolp(head(args))) {
+                let nm = symbol_to_string(head(args));
+                let cs = (if al_truthy(&(xa_air_rt_in_list_p(nm, callees))) { callees } else { cons(nm, callees) });
+                xa_air_rt_s_collect_deps(xa_append_fast(tail(args), rest), cs, sync)
+            } else {
+                let tail_2 = xa_append_fast(args, rest);
+                let todo = (if pairp(op) { cons(op, tail_2) } else { tail_2 });
+                xa_air_rt_s_collect_deps(todo, callees, (if al_truthy(&(sync)) { sync } else { xa_air_rt_s_io_op_p(op) }))
+            }
+        }
+    }
+}
+
+/// Queries already-completed callees in dependency order to propagate synchronization transitively.
+pub fn xa_air_rt_s_sync_callee_p(callees: Val, state: Val) -> Val {
+    if callees.is_none() {
+        None
+    } else if al_eq(xa_sb_get_val(head(callees), state), sym("sync")) {
+        true
+    } else {
+        xa_air_rt_s_sync_callee_p(tail(callees), state)
+    }
+}
+
+/// Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
 pub fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
     if stk.is_none() {
         state
@@ -1868,15 +1960,22 @@ pub fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
         let top = head(stk);
         let kind = head(top);
         let nm = tail(top);
+        let mark = xa_sb_get_val(nm, state);
         if al_eq(kind, sym("done")) {
-            xa_air_rt_s_dag_dfs(tail(stk), edges, xa_sb_put(nm, sym("black"), state))
-        } else if al_eq(xa_sb_get_val(nm, state), sym("gray")) {
+            let dep = xa_sb_get_val(nm, edges);
+            let sync = if pairp(dep) {
+                al_or(tail(dep), || xa_air_rt_s_sync_callee_p(head(dep), state))
+            } else {
+                None
+            };
+            xa_air_rt_s_dag_dfs(tail(stk), edges, xa_sb_put(nm, (if al_truthy(&(sync)) { sym("sync") } else { sym("nosync") }), state))
+        } else if al_eq(mark, sym("gray")) {
             panic!("{}", concat("Alien-S: recursive call-leaf cycle involving ", nm));
-        } else if al_eq(xa_sb_get_val(nm, state), sym("black")) {
+        } else if (!mark.is_none()) {
             xa_air_rt_s_dag_dfs(tail(stk), edges, state)
         } else {
-            let callees = xa_sb_get_val(nm, edges);
-            xa_air_rt_s_dag_dfs(xa_air_rt_s_push_visits(callees, cons(cons(sym("done"), nm), tail(stk))), edges, xa_sb_put(nm, sym("gray"), state))
+            let dep = xa_sb_get_val(nm, edges);
+            xa_air_rt_s_dag_dfs(xa_air_rt_s_push_visits((if pairp(dep) { head(dep) } else { None }), cons(cons(sym("done"), nm), tail(stk))), edges, xa_sb_put(nm, sym("gray"), state))
         }
     }
 }
@@ -1890,10 +1989,10 @@ pub fn xa_air_rt_s_push_visits(cs: Val, stk: Val) -> Val {
     }
 }
 
-/// Checks every leaf in `names` for acyclicity in `edges`.
+/// Checks every leaf and returns the finalized name-to-sync-mark map.
 pub fn xa_air_rt_s_check_dag(names: Val, edges: Val, state: Val) -> Val {
     if names.is_none() {
-        true
+        state
     } else {
         xa_air_rt_s_check_dag(tail(names), edges, xa_air_rt_s_dag_dfs(vec![cons(sym("visit"), head(names))], edges, state))
     }
@@ -1922,8 +2021,8 @@ pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: 
             };
             let kinds = xa_air_rt_s_param_kinds(nth(2, f), None, 0);
             let src = tail(tail(tail(tail(tail(f)))));
-            let cs = xa_air_rt_s_collect_calls(src, None);
-            xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, cs, edges), cons(f, defs), cons(nm, names))
+            let dep = xa_air_rt_s_collect_deps(src, None, None);
+            xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, dep, edges), cons(f, defs), cons(nm, names))
         } else {
             panic!("{}", "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
         }
@@ -1931,7 +2030,7 @@ pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: 
 }
 
 /// Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val) -> Val {
+pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val, syncs: Val) -> Val {
     if (!(pairp(form) &&
         al_truthy(&(xa_air_proper_list_p(form))) &&
         (xa_list_len(form) >= 6) &&
@@ -1950,7 +2049,11 @@ pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val) -> Val {
             nth(0, p)
         );
         let env1 = (if stbl.is_none() { env0 } else { xa_sb_put("xa-s-structs", stbl, env0) });
-        let env = (if ftbl.is_none() { env1 } else { xa_sb_put("xa-s-fns", ftbl, env1) });
+        let env = if ftbl.is_none() {
+            env1
+        } else {
+            xa_sb_put("xa-s-syncs", syncs, xa_sb_put("xa-s-fns", ftbl, env1))
+        };
         let body = nth(0, xa_air_rt_s_stmts(src, env, None, sym("none"), None, None));
         let ptrs = nth(2, p);
         let stmts = (if ptrs.is_none() { body } else { vec![cons(sym("let"), cons(ptrs, body))] });
@@ -1974,15 +2077,15 @@ pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val) -> Val {
 
 /// Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 pub fn xa_air_rt_s_expand(form: Val) -> Val {
-    xa_air_rt_s_expand_in(form, None, None)
+    xa_air_rt_s_expand_in(form, None, None, None)
 }
 
 /// Expands all def forms in a scanned module into routine ASTs in declaration order.
-pub fn xa_air_rt_s_expand_defs(defs: Val, stbl: Val, ftbl: Val, acc: Val) -> Val {
+pub fn xa_air_rt_s_expand_defs(defs: Val, stbl: Val, ftbl: Val, syncs: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
-        xa_air_rt_s_expand_defs(tail(defs), stbl, ftbl, cons(xa_air_rt_s_expand_in(head(defs), stbl, ftbl), acc))
+        xa_air_rt_s_expand_defs(tail(defs), stbl, ftbl, syncs, cons(xa_air_rt_s_expand_in(head(defs), stbl, ftbl, syncs), acc))
     }
 }
 
@@ -1994,7 +2097,7 @@ pub fn xa_air_rt_s_expand_mod(forms: Val) -> Val {
     let edges = nth(2, sc);
     let defs = nth(3, sc);
     let names = nth(4, sc);
-    let dag_ok = xa_air_rt_s_check_dag(names, edges, HashMap::new());
-    xa_air_rt_s_expand_defs(defs, stbl, ftbl, None)
+    let syncs = xa_air_rt_s_check_dag(names, edges, HashMap::new());
+    xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, None)
 }
 

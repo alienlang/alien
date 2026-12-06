@@ -963,8 +963,12 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'stlr-b' -> xa_be_a64_dproc2_word(144702464, A1, A2, 0);
         'ldaxr-b' -> xa_be_a64_dproc2_word(140508160, A1, A2, 0);
         'stlxr-b' -> xa_be_a64_dproc2_word(134282240, A2, A3, A1);
+        'dmb-oshld' -> 3573756351;
+        'dmb-osh' -> 3573756863;
+        'dmb-ishld' -> 3573758399;
         'dmb-ish' -> 3573758911;
         'dsb-ish' -> 3573758879;
+        'dsb-sy' -> 3573759903;
         isb -> 3573759967;
         yield -> 3573751871;
         clrex -> 3573759839;
