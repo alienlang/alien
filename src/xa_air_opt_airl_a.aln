@@ -2029,12 +2029,12 @@
       (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_write_u8")
       (equal rtn "rt_ffi_read_i64") (equal rtn "rt_ffi_write_i64")
       (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64")
-      (equal rtn "rt_ffi_parse_f64_to")))
+      (equal rtn "rt_ffi_parse_f64_to")
+      (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")))
 
 ;; True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 (def xa-air-opt-l-sbpos-rt-pure-p (rtn)
   (or (xa-air-opt-l-sbpos-rt-gated-p rtn)
-      (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
       (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
       (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_find_byte_in")
       (equal rtn "rt_b_bytes_u32_at") (equal rtn "rt_b_string_eq_at")
@@ -2076,7 +2076,8 @@
         ((fx= c2 112) (equal op "l.ptr.to.i64"))
         ((fx= c2 115)
          (or (equal op "l.sub") (equal op "l.sub.ovf") (equal op "l.shl")
-             (equal op "l.shr") (equal op "l.sar") (equal op "l.select") (equal op "l.sext")))
+             (equal op "l.shr") (equal op "l.sar") (equal op "l.select") (equal op "l.sext")
+             (equal op "l.store") (equal op "l.storex")))
         ((fx= c2 116) (or (equal op "l.tag") (equal op "l.tc.load") (equal op "l.trunc")))
         ((fx= c2 117)
          (or (equal op "l.untag") (equal op "l.ult") (equal op "l.ule")
@@ -2167,20 +2168,27 @@
          (xa-air-opt-l-sbpos-maybe-put m1 (xa-air-opt-l-sbpos-nth-var-name args 4))))
       ((or (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_write_u8")
            (equal rtn "rt_ffi_read_i64") (equal rtn "rt_ffi_write_i64")
-           (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64"))
-       (let ((a2 (if (pairp (cdr (cdr args))) (nth 2 args) nil)))
-         (if (and (not (null a2)) (eq (xa-air-v-op-tag a2) 'var)
-                  (has zero-m (xa-air-v-op-arg1 a2)))
-           (put nz-m p1 t)
-           nz-m)))
+           (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64")
+           (equal rtn "rt_ffi_ptr_add"))
+       (put nz-m p1 t))
       (t nz-m))))
 
-;; True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word` and any
-;; instruction whose refinement facts already carry the "fix" bit (e.g. `call.rt` with a proven fix return
-;; or a prior `h.check fix` forwarded from AIR-H).
+;; True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
+(def xa-air-opt-l-sbpos-rt-fix-ret-p (rtn)
+  (or (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_scan_copy_json_str")
+      (equal rtn "rt_ffi_parse_i64_to") (equal rtn "rt_ffi_parse_f64_to")
+      (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")))
+
+;; True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
+;; instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
+;; runtime routine proven to always return a tagged fixnum on normal return.
 (def xa-air-opt-l-sbpos-def-adds-fix-p (op ins)
   (or (equal op "l.fix.word")
-      (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")))
+      (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")
+      (and (equal op "call.rt")
+           (let ((a0 (car (xa-air-inst-args ins))))
+             (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-sym)
+                  (xa-air-opt-l-sbpos-rt-fix-ret-p (str (xa-air-v-op-arg1 a0))))))))
 
 ;; Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
 ;; so closed-world guard-elided `i64`/fixnum params participate in the `(l.gt (l.val.bits p) 0)` fold.
@@ -2194,9 +2202,9 @@
           acc)))))
 
 ;; Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
-(def xa-air-opt-l-sbpos-prescan-insts (insts i n has-cand zero-m vb-m a7-m fix-m gt0-m)
+(def xa-air-opt-l-sbpos-prescan-insts (insts i n has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
   (if (fx>= i n)
-    (list has-cand zero-m vb-m a7-m fix-m gt0-m)
+    (list has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
     (let* ((ins (vec-ref insts i))
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0)))
@@ -2204,9 +2212,6 @@
            (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
            (args (xa-air-inst-args ins))
            (attrs (xa-air-inst-attrs ins))
-           (cand1 (or has-cand
-                      (xa-air-opt-l-sbpos-tc-sb-p op args attrs)
-                      (not (null (xa-air-opt-l-sbpos-gt0-var op args)))))
            (z1 (if (and (not (null d0)) (equal op "h.const")
                         (pairp args) (null (cdr args))
                         (eq (xa-air-v-op-tag (car args)) 'imm-i)
@@ -2226,19 +2231,28 @@
                    (xa-air-opt-l-sbpos-var-imm args 0)
                    nil))
            (fix1 (if (and (not (null eq0v)) (has a71 eq0v)) (put fix-m d0 (get a71 eq0v)) fix-m))
+           (ne0v (if (and (not (null d0)) (equal op "l.ne"))
+                   (xa-air-opt-l-sbpos-var-imm args 0)
+                   nil))
+           (nfix1 (if (and (not (null ne0v)) (has a71 ne0v)) (put nfix-m d0 (get a71 ne0v)) nfix-m))
            (gtv (if (not (null d0)) (xa-air-opt-l-sbpos-gt0-var op args) nil))
-           (gt1 (if (not (null gtv)) (put gt0-m d0 gtv) gt0-m)))
-      (xa-air-opt-l-sbpos-prescan-insts insts (fx+ i 1) n cand1 z1 vb1 a71 fix1 gt1))))
+           (gt1 (if (not (null gtv)) (put gt0-m d0 gtv) gt0-m))
+           (cand1 (or has-cand
+                      (xa-air-opt-l-sbpos-tc-sb-p op args attrs)
+                      (not (null (xa-air-opt-l-sbpos-gt0-var op args)))
+                      (and (not (null eq0v)) (has a71 eq0v))
+                      (and (not (null ne0v)) (has a71 ne0v)))))
+      (xa-air-opt-l-sbpos-prescan-insts insts (fx+ i 1) n cand1 z1 vb1 a71 fix1 nfix1 gt1))))
 
 ;; Prescans all reachable blocks in RPO order so every SSA def is seen before its uses.
-(def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m gt0-m)
+(def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
   (if (null rpo)
-    (list has-cand zero-m vb-m fix-m gt0-m)
+    (list has-cand zero-m vb-m fix-m nfix-m gt0-m)
     (let* ((insts (xa-air-blk-insts (vec-ref blocks (car rpo))))
            (r (xa-air-opt-l-sbpos-prescan-insts insts 0 (vec-len insts)
-                has-cand zero-m vb-m a7-m fix-m gt0-m)))
+                has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)))
       (xa-air-opt-l-sbpos-prescan-rpo (cdr rpo) blocks
-        (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)))))
+        (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r)))))
 
 ;; Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
 (def xa-air-opt-l-sbpos-map-inter-loop (ks other acc)
@@ -2354,7 +2368,7 @@
                 (fix-v (nth 4 st))
                 (vb-m (nth 2 info))
                 (fix-m (nth 3 info))
-                (gt0-m (nth 4 info)))
+                (gt0-m (nth 5 info)))
             (cond
               ((fx= dst-b bf)
                (if (has sb-eq2s cn) (list t pos-m pos-v nz-v fix-v) st))
@@ -2392,11 +2406,16 @@
     (list in-m out-m chg)
     (let* ((b (car rpo))
            (ps (get preds b))
-           (st-in (cond
-                    ((or (fx= b 0) (eq ps 'handler) (null ps)) init-bot)
-                    (t
-                     (let ((m (xa-air-opt-l-sbpos-meet-preds ps b blocks out-m blkidx info 'top)))
-                       (if (eq m 'top) init-bot m)))))
+           (st-in0 (cond
+                     ((or (fx= b 0) (eq ps 'handler) (null ps)) init-bot)
+                     (t
+                      (let ((m (xa-air-opt-l-sbpos-meet-preds ps b blocks out-m blkidx info 'top)))
+                        (if (eq m 'top) init-bot m)))))
+           (bparams (if (fx= b 0) nil (xa-air-blk-params (vec-ref blocks b))))
+           (st-in (if (null bparams)
+                    st-in0
+                    (list (nth 0 st-in0) (nth 1 st-in0) (nth 2 st-in0) (nth 3 st-in0)
+                          (xa-air-opt-l-sbpos-init-fix-v-params bparams (nth 4 st-in0)))))
            (prev-in (get in-m b))
            (bchg (or (null prev-in) (not (xa-air-opt-l-sbpos-state-eq-p prev-in st-in))))
            (insts (xa-air-blk-insts (vec-ref blocks b)))
@@ -2459,6 +2478,24 @@
                (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs t)))
            (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
              (put folded-b1 d0 'true) (cons nins acc0) t)))
+        ;; Fold proven fixnum tag tests: `(l.eq (l.and (l.val.bits v) 7) 0)` -> true when v is known fix.
+        ((and (not (null d0))
+              (let* ((fix-m (nth 3 info))
+                     (fv (get fix-m d0)))
+                (and (not (null fv)) (has fix-v fv))))
+         (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+               (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs t)))
+           (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
+             (put folded-b1 d0 'true) (cons nins acc0) t)))
+        ;; Fold proven non-fixnum tag tests: `(l.ne (l.and (l.val.bits v) 7) 0)` -> false when v is known fix.
+        ((and (not (null d0))
+              (let* ((nfix-m (nth 4 info))
+                     (nfv (get nfix-m d0)))
+                (and (not (null nfv)) (has fix-v nfv))))
+         (let ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
+               (nins (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) attrs nil)))
+           (xa-air-opt-l-sbpos-rw-insts insts (fx+ i 1) n sb pos-m pos-v nz-v fix-v sb-loads info
+             (put folded-b1 d0 'false) (cons nins acc0) t)))
         ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
          (let* ((rtn (str (xa-air-v-op-arg1 (car args))))
                 (nz1 (xa-air-opt-l-sbpos-rt-nz-args rtn args zero-m nz-v))
@@ -2509,7 +2546,7 @@
       (cons blocks nil)
       (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
              (rpo (car rr))
-             (info (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil (map) (map) (map) (map) (map))))
+             (info (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil (map) (map) (map) (map) (map) (map))))
         (if (not (nth 0 info))
           (cons blocks nil)
           (let ((preds (xa-air-opt-gvn-preds rpo blocks blkidx (map))))

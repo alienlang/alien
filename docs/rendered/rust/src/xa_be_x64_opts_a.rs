@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1235,13 +1235,219 @@ pub fn xa_be_x64_lv_try_mov_next2(ins: Val, op: Val, o0: Val, o1: Val, l1: Val, 
     }
 }
 
+/// Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
+// local
+fn xa_be_x64_lv_straight_rw_mask(ins: Val) -> Val {
+    match head(ins) {
+        1 | 2 | 14 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 37 | 38 | 56 | 69 | 77 | 78 | 135 | 139 | 143 | 163 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+        }
+        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 138 | 141 | 142 | 151 => {
+            al_wrap((1 << (nth(1, ins) & 63)))
+        }
+        71 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 140 | 171 => {
+            al_wrap((1 << (nth(2, ins) & 63)))
+        }
+        3 | 39 | 136 | 144 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+        }
+        40 | 41 | 42 | 43 | 44 | 45 | 120 | 148 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+        }
+        76 | 145 => {
+            (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+        }
+        150 => {
+            0
+        }
+        _ => {
+            -1
+        }
+    }
+}
+
+/// True when `(145 w r r)` is followed within `steps` straight-line instructions not touching `r` by an equal-or-narrower
+/// store of `r` (not using `r` as base or index) after which `r` is dead in `ls`.
+// local
+fn xa_be_x64_lv_dead_sext_p(w: Val, r: Val, xs: Val, ls: Val, steps: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let x = head(xs);
+        let lx = head(ls);
+        let xop = head(x);
+        let rbit = al_wrap((1 << (r & 63)));
+        if (((xop == 39) || ((xop == 144) && (w >= 16)) || ((xop == 136) && (w >= 32))) &&
+            (nth(3, x) == r) &&
+            (!(nth(1, x) == r))) {
+            ((lx & rbit) == 0)
+        } else if (((xop == 41) || ((xop == 43) && (w >= 32))) &&
+            (nth(3, x) == r) &&
+            (!(nth(1, x) == r)) &&
+            (!(nth(2, x) == r))) {
+            ((lx & rbit) == 0)
+        } else if (steps <= 0) {
+            None
+        } else {
+            let rw = xa_be_x64_lv_straight_rw_mask(x);
+            if ((rw >= 0) && ((rw & rbit) == 0)) {
+                xa_be_x64_lv_dead_sext_p(w, r, tail(xs), tail(ls), al_wrap((steps - 1)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Return the GPR tested against zero by `(28 r r)` or `(10 r 0)`, or -1 otherwise.
+// local
+fn xa_be_x64_lv_nz_test_reg(ins: Val) -> Val {
+    let op = head(ins);
+    if ((op == 28) && (nth(1, ins) == nth(2, ins))) {
+        nth(1, ins)
+    } else if ((op == 10) && numberp(nth(2, ins)) && (nth(2, ins) == 0)) {
+        nth(1, ins)
+    } else {
+        -1
+    }
+}
+
+/// True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
+// local
+fn xa_be_x64_lv_ctz_guard_match_p(src: Val, xs: Val, ls: Val) -> Val {
+    if ((src >= 0) && (!(src == 11)) && pairp(xs) && pairp(tail(xs)) && pairp(tail(tail(xs)))) {
+        let x0 = nth(0, xs);
+        let x1 = nth(1, xs);
+        let x2 = nth(2, xs);
+        let l2 = nth(2, ls);
+        if (head(x0) == 4) {
+            if (nth(1, x0) == 11) {
+                if ((head(x1) == 78) || (head(x1) == 139)) {
+                    if (nth(2, x1) == src) {
+                        {
+                            let dst = nth(1, x1);
+                            (
+                                (!(dst == 11)) &&
+                                (
+                                    (head(x2) == 76) &&
+                                    ((nth(1, x2) == "e") && ((nth(2, x2) == dst) && ((nth(3, x2) == 11) && ((l2 & 2048) == 0))))
+                                )
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` immediately after `test/cmp src, 0; je lbl`.
+// local
+fn xa_be_x64_lv_rw_nz_ctz(ins: Val, rem: Val, o0: Val, o0_op: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    let src = xa_be_x64_lv_nz_test_reg(ins);
+    if ((src >= 0) &&
+        ((o0_op == 5) || (o0_op == 6)) &&
+        (nth(1, o0) == "e") &&
+        al_truthy(&(xa_be_x64_lv_ctz_guard_match_p(src, tail(out), tail(out_lives))))) {
+        let o2 = nth(2, out);
+        let l3 = nth(3, out_lives);
+        let tail_o = tail(tail(tail(tail(out))));
+        let tail_l = tail(tail(tail(tail(out_lives))));
+        let l0_new = xa_be_x64_lv_step(o2, l3, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+        let l_ins = xa_be_x64_lv_step(o0, l0_new, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+        let nlive = xa_be_x64_lv_step(ins, l_ins, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+        vec![rem, nlive, cons(ins, cons(o0, cons(o2, tail_o))), cons(l_ins, cons(l0_new, cons(l3, tail_l)))]
+    } else {
+        None
+    }
+}
+
+/// Finalize a rewritten block, stripping a leading `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is proven non-zero on entry.
+// local
+fn xa_be_x64_lv_finish_blk(nz_r: Val, out: Val, out_lives: Val) -> Val {
+    if al_truthy(&(xa_be_x64_lv_ctz_guard_match_p(nz_r, out, out_lives))) {
+        cons(nth(1, out), tail(tail(tail(out))))
+    } else {
+        out
+    }
+}
+
+/// Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
+// local
+fn xa_be_x64_lv_nz_lbl_merge(m: Val, lbl: Val, r: Val) -> Val {
+    let cur = m.get(lbl);
+    if cur.is_none() {
+        map_put(m, lbl, r)
+    } else if (cur == r) {
+        m
+    } else {
+        map_put(m, lbl, -1)
+    }
+}
+
+/// Scan one block's reversed instructions for `test/cmp r, 0; jne lbl` provenance, poisoning all other label uses;
+/// returns `nil` if an indirect `jmp-r` (op 60) is present.
+// local
+fn xa_be_x64_lv_nz_scan_rev(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let rest = tail(xs);
+        match op {
+            60 => {
+                None
+            }
+            5 | 6 => {
+                let r = (if ((nth(1, ins) == "ne") && pairp(rest)) { xa_be_x64_lv_nz_test_reg(head(rest)) } else { -1 });
+                xa_be_x64_lv_nz_scan_rev(rest, xa_be_x64_lv_nz_lbl_merge(m, nth(2, ins), r))
+            }
+            7 | 8 | 9 | 17 | 47 => {
+                xa_be_x64_lv_nz_scan_rev(rest, map_put(m, nth(1, ins), -1))
+            }
+            15 | 16 | 180 => {
+                xa_be_x64_lv_nz_scan_rev(rest, map_put(m, nth(2, ins), -1))
+            }
+            _ => {
+                xa_be_x64_lv_nz_scan_rev(rest, m)
+            }
+        }
+    }
+}
+
+/// Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.
+// local
+fn xa_be_x64_lv_nz_lbls(blks: Val, i: Val, nb: Val, m: Val) -> Val {
+    if (i >= nb) {
+        m
+    } else {
+        let m1 = xa_be_x64_lv_nz_scan_rev((al_vec_ref(blks, i))[2], m);
+        if m1.is_none() {
+            None
+        } else {
+            xa_be_x64_lv_nz_lbls(blks, al_wrap((i + 1)), nb, m1)
+        }
+    }
+}
+
 /// Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 /// live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
 /// `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
 /// promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
-pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, safe_slot_min: Val) -> Val {
+pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, safe_slot_min: Val, nz_r: Val) -> Val {
     if rev_insts.is_none() {
-        out
+        xa_be_x64_lv_finish_blk(nz_r, out, out_lives)
     } else {
         let ins0 = head(rev_insts);
         let rem = tail(rev_insts);
@@ -1275,17 +1481,19 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
         let op = head(ins);
         if (al_truthy(&(xa_be_x64_lv_dead_def_p(ins, live))) ||
             ((op == 145) &&
-                (nth(1, ins) == 8) &&
                 (nth(2, ins) == nth(3, ins)) &&
-                pairp(out) &&
-                (head(head(out)) == 39) &&
-                (nth(3, head(out)) == nth(2, ins)) &&
-                (!(nth(1, head(out)) == nth(2, ins))) &&
-                ((head(out_lives) & al_wrap((1 << (nth(2, ins) & 63)))) == 0))) {
-            xa_be_x64_lv_rewrite_blk(rem, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                al_truthy(&({
+                    let w = nth(1, ins);
+                    if ((w == 8) || (w == 16) || (w == 32)) {
+                        xa_be_x64_lv_dead_sext_p(w, nth(2, ins), out, out_lives, 8)
+                    } else {
+                        None
+                    }
+                })))) {
+            xa_be_x64_lv_rewrite_blk(rem, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
         } else if out.is_none() {
             let nlive = xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
-            xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+            xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
         } else {
             let o0 = head(out);
             let o0_op = head(o0);
@@ -1322,10 +1530,13 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                     }
                 };
                 let res = xa_be_x64_lv_prepend_rewritten(all_rev, l_ld, tail_o, tail_l, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
-                xa_be_x64_lv_rewrite_blk(rem, nth(0, res), nth(1, res), nth(2, res), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                xa_be_x64_lv_rewrite_blk(rem, nth(0, res), nth(1, res), nth(2, res), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
             } else {
                 let op_hit = {
                     match op {
+                        10 | 28 => {
+                            xa_be_x64_lv_rw_nz_ctz(ins, rem, o0, o0_op, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+                        }
                         140 => {
                             xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                         }
@@ -1442,7 +1653,7 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                     }
                 };
                 if (!op_hit.is_none()) {
-                    xa_be_x64_lv_rewrite_blk(nth(0, op_hit), nth(1, op_hit), nth(2, op_hit), nth(3, op_hit), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                    xa_be_x64_lv_rewrite_blk(nth(0, op_hit), nth(1, op_hit), nth(2, op_hit), nth(3, op_hit), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                 } else {
                     let mv1 = if (o0_op == 1) {
                         xa_be_x64_lv_try_mov_next(ins, op, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
@@ -1450,7 +1661,7 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                         None
                     };
                     if (!mv1.is_none()) {
-                        xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                        xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                     } else {
                         let mv2 = if (pairp(tail(out)) && (head(nth(1, out)) == 1)) {
                             xa_be_x64_lv_try_mov_next2(ins, op, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
@@ -1458,14 +1669,14 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                             None
                         };
                         if (!mv2.is_none()) {
-                            xa_be_x64_lv_rewrite_blk(rem, nth(0, mv2), nth(1, mv2), nth(2, mv2), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                            xa_be_x64_lv_rewrite_blk(rem, nth(0, mv2), nth(1, mv2), nth(2, mv2), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                         } else {
                             let nlive = if ((op == 140) && (o0_op == 141) && (nth(1, o0) == nth(2, ins))) {
                                 ((l0 & (131071 ^ al_wrap((1 << (nth(2, ins) & 63))))) | 65536)
                             } else {
                                 xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                             };
-                            xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                            xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                         }
                     }
                 }
@@ -1775,7 +1986,7 @@ pub fn xa_be_x64_lv_rw_mov_subst(o0: Val, o0_op: Val, r: Val, s: Val) -> Val {
 /// Rewrite from the last block to the first, prepending each rewritten body once.
 /// Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
 // local
-fn xa_be_x64_lv_emit_blks(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, safe_slot_min: Val, acc: Val) -> Val {
+fn xa_be_x64_lv_emit_blks(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, safe_slot_min: Val, nz_m: Val, acc: Val) -> Val {
     if (i < 0) {
         acc
     } else {
@@ -1783,8 +1994,26 @@ fn xa_be_x64_lv_emit_blks(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live_in_m
         let next = al_wrap((i + 1));
         let ft_raw = (if (al_truthy(&(blk[3])) && (next < nb)) { xa_be_x64_lv_get(live_in_m, next) } else { None });
         let live_out = (if ft_raw.is_none() { 0 } else { ft_raw });
-        let rw_insts = xa_be_x64_lv_rewrite_blk(blk[2], live_out, None, None, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min);
-        xa_be_x64_lv_emit_blks(blks, al_wrap((i - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, xa_append_fast(blk[1], xa_append_fast(rw_insts, acc)))
+        let lbls = blk[1];
+        let nz_r = if ((!nz_m.is_none()) &&
+                (i > 0) &&
+                (!(al_truthy(&((al_vec_ref(blks, al_wrap((i - 1))))[3])))) &&
+                pairp(lbls) &&
+                tail(lbls).is_none() &&
+                al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(lbls)))))) {
+            {
+                let v = nz_m.get(nth(1, head(lbls)));
+                if v.is_none() {
+                    -1
+                } else {
+                    v
+                }
+            }
+        } else {
+            -1
+        };
+        let rw_insts = xa_be_x64_lv_rewrite_blk(blk[2], live_out, None, None, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r);
+        xa_be_x64_lv_emit_blks(blks, al_wrap((i - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, xa_append_fast(lbls, xa_append_fast(rw_insts, acc)))
     }
 }
 
@@ -1807,7 +2036,7 @@ pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call
             let lop = (if pairp(rev0) { head(head(rev0)) } else { -1 });
             let self_jmp = (((lop == 7) || (lop == 8)) && lbl_to_bid.contains_key(nth(1, head(rev0))));
             if (!al_truthy(&(self_jmp))) {
-                let rw0 = xa_be_x64_lv_rewrite_blk(rev0, 0, None, None, lbl_to_bid, None, call_arity_m, ret_mask, safe_slot_min);
+                let rw0 = xa_be_x64_lv_rewrite_blk(rev0, 0, None, None, lbl_to_bid, None, call_arity_m, ret_mask, safe_slot_min, -1);
                 xa_append_fast(b0[1], rw0)
             } else {
                 let blks = xa_be_x64_lv_prep_blks(blks_raw, lbl_to_bid, call_arity_m, ret_mask, None);
@@ -1815,7 +2044,7 @@ pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call
                 if live_in_m.is_none() {
                     ir_list
                 } else {
-                    xa_be_x64_lv_emit_blks(blks, 0, 1, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None)
+                    xa_be_x64_lv_emit_blks(blks, 0, 1, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None, None)
                 }
             }
         } else {
@@ -1825,7 +2054,8 @@ pub fn xa_be_x64_liveness_opt_r2(ir_list: Val, ref_m: Val, cold_first: Val, call
             if live_in_m.is_none() {
                 ir_list
             } else {
-                xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None)
+                let nz_m = (if (nb > 1) { xa_be_x64_lv_nz_lbls(blks, 0, nb, HashMap::new()) } else { None });
+                xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, None)
             }
         }
     }

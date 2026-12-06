@@ -4654,12 +4654,18 @@ def xa_air_rt_pal_ffi_json_entry():
                             ],
                             0
                         ],
-                        [sym("<="), sym("wd"), 0],
-                        [sym("<="), sym("ws"), 0],
+                        [
+                            sym("<"),
+                            [
+                                sym("or"),
+                                [sym("or"), [sym("-"), sym("wd"), 8], sym("wd")],
+                                [sym("or"), [sym("-"), sym("ws"), 8], sym("ws")]
+                            ],
+                            0
+                        ],
                         [sym("u>"), sym("wo"), sym("wc")],
-                        [sym("u>"), sym("wc"), 2147483648],
-                        [sym("u>"), sym("wl"), sym("we")],
-                        [sym("u>"), sym("we"), 2147483648]
+                        [sym("u>="), [sym("or"), sym("wc"), sym("we")], 2147483648],
+                        [sym("u>"), sym("wl"), sym("we")]
                     ],
                     [
                         sym("tailcall"),
@@ -5022,8 +5028,15 @@ def xa_air_rt_pal_ffi_parse_i64_routines():
                                     ],
                                     0
                                 ],
-                                [sym("<="), sym("ws"), 0],
-                                [sym("<="), sym("wo"), 0],
+                                [
+                                    sym("<"),
+                                    [
+                                        sym("or"),
+                                        [sym("or"), [sym("-"), sym("ws"), 8], sym("ws")],
+                                        [sym("or"), [sym("-"), sym("wo"), 8], sym("wo")]
+                                    ],
+                                    0
+                                ],
                                 [sym("u>"), sym("wp"), sym("we")],
                                 [sym("u>"), sym("we"), 2147483648],
                                 [sym("<="), sym("wf"), [sym("-"), 0, sym("wo")]]
@@ -5524,8 +5537,15 @@ def xa_air_rt_pal_ffi_parse_f64_routines():
                             ],
                             0
                         ],
-                        [sym("<="), sym("ws"), 0],
-                        [sym("<="), sym("wo"), 0],
+                        [
+                            sym("<"),
+                            [
+                                sym("or"),
+                                [sym("or"), [sym("-"), sym("ws"), 8], sym("ws")],
+                                [sym("or"), [sym("-"), sym("wo"), 8], sym("wo")]
+                            ],
+                            0
+                        ],
                         [sym("u>"), sym("wp"), sym("we")],
                         [sym("u>"), sym("we"), 2147483648],
                         [sym("<="), sym("wf"), [sym("-"), 0, sym("wo")]]

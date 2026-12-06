@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2931,7 +2931,16 @@ pub fn xa_air_opt_l_sbpos_rt_gated_p(rtn: Val) -> Val {
                                         (rtn == "rt_ffi_read_i64") ||
                                         (
                                             (rtn == "rt_ffi_write_i64") ||
-                                            ((rtn == "rt_ffi_read_f64") || ((rtn == "rt_ffi_write_f64") || (rtn == "rt_ffi_parse_f64_to")))
+                                            (
+                                                (rtn == "rt_ffi_read_f64") ||
+                                                (
+                                                    (rtn == "rt_ffi_write_f64") ||
+                                                    (
+                                                        (rtn == "rt_ffi_parse_f64_to") ||
+                                                        ((rtn == "rt_ffi_scan_copy_json_str") || (rtn == "rt_ffi_parse_i64_to"))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -2949,40 +2958,34 @@ pub fn xa_air_opt_l_sbpos_rt_pure_p(rtn: Val) -> Val {
     al_or(
         xa_air_opt_l_sbpos_rt_gated_p(rtn),
         || (
-            (rtn == "rt_ffi_scan_copy_json_str") ||
+            (rtn == "rt_b_bytes_find_json_special") ||
             (
-                (rtn == "rt_ffi_parse_i64_to") ||
+                (rtn == "rt_b_bytes_skip_json_ws") ||
                 (
-                    (rtn == "rt_b_bytes_find_json_special") ||
+                    (rtn == "rt_b_bytes_find_byte") ||
                     (
-                        (rtn == "rt_b_bytes_skip_json_ws") ||
+                        (rtn == "rt_b_bytes_find_byte_in") ||
                         (
-                            (rtn == "rt_b_bytes_find_byte") ||
+                            (rtn == "rt_b_bytes_u32_at") ||
                             (
-                                (rtn == "rt_b_bytes_find_byte_in") ||
+                                (rtn == "rt_b_string_eq_at") ||
                                 (
-                                    (rtn == "rt_b_bytes_u32_at") ||
+                                    (rtn == "rt_b_char_code_at") ||
                                     (
-                                        (rtn == "rt_b_string_eq_at") ||
+                                        (rtn == "rt_add2") ||
                                         (
-                                            (rtn == "rt_b_char_code_at") ||
+                                            (rtn == "rt_sub2") ||
                                             (
-                                                (rtn == "rt_add2") ||
+                                                (rtn == "rt_mul2") ||
                                                 (
-                                                    (rtn == "rt_sub2") ||
+                                                    (rtn == "rt_add2_fold") ||
                                                     (
-                                                        (rtn == "rt_mul2") ||
+                                                        (rtn == "rt_sub2_fold") ||
                                                         (
-                                                            (rtn == "rt_add2_fold") ||
+                                                            (rtn == "rt_mul2_fold") ||
                                                             (
-                                                                (rtn == "rt_sub2_fold") ||
-                                                                (
-                                                                    (rtn == "rt_mul2_fold") ||
-                                                                    (
-                                                                        (rtn == "rt_b_lt") ||
-                                                                        ((rtn == "rt_b_le") || ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || (rtn == "rt_b_eq"))))
-                                                                    )
-                                                                )
+                                                                (rtn == "rt_b_lt") ||
+                                                                ((rtn == "rt_b_le") || ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || (rtn == "rt_b_eq"))))
                                                             )
                                                         )
                                                     )
@@ -3075,7 +3078,13 @@ pub fn xa_air_opt_l_sbpos_safe_op_p(op: Val) -> Val {
                     (op == "l.sub.ovf") ||
                     (
                         (op == "l.shl") ||
-                        ((op == "l.shr") || ((op == "l.sar") || ((op == "l.select") || (op == "l.sext"))))
+                        (
+                            (op == "l.shr") ||
+                            (
+                                (op == "l.sar") ||
+                                ((op == "l.select") || ((op == "l.sext") || ((op == "l.store") || (op == "l.storex"))))
+                            )
+                        )
                     )
                 )
             )
@@ -3237,25 +3246,58 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         (rtn == "rt_ffi_read_i64") ||
         (rtn == "rt_ffi_write_i64") ||
         (rtn == "rt_ffi_read_f64") ||
-        (rtn == "rt_ffi_write_f64")) {
-        let a2 = (if pairp(tail(tail(args))) { nth(2, args) } else { None });
-        if ((!a2.is_none()) &&
-            al_eq(xa_air_v_op_tag(a2), sym("var")) &&
-            zero_m.contains_key(xa_air_v_op_arg1(a2))) {
-            map_put(nz_m, p1, true)
-        } else {
-            nz_m
-        }
+        (rtn == "rt_ffi_write_f64") ||
+        (rtn == "rt_ffi_ptr_add")) {
+        map_put(nz_m, p1, true)
     } else {
         nz_m
     }
 }
 
-/// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word` and any
-/// instruction whose refinement facts already carry the "fix" bit (e.g. `call.rt` with a proven fix return
-/// or a prior `h.check fix` forwarded from AIR-H).
+/// True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
+pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
+    (
+        (rtn == "rt_ffi_read_u8") ||
+        (
+            (rtn == "rt_ffi_scan_copy_json_str") ||
+            (
+                (rtn == "rt_ffi_parse_i64_to") ||
+                (
+                    (rtn == "rt_ffi_parse_f64_to") ||
+                    ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
+                )
+            )
+        )
+    )
+}
+
+/// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
+/// instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
+/// runtime routine proven to always return a tagged fixnum on normal return.
 pub fn xa_air_opt_l_sbpos_def_adds_fix_p(op: Val, ins: Val) -> Val {
-    (if (op == "l.fix.word") { true } else { xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix") })
+    if (op == "l.fix.word") {
+        true
+    } else {
+        al_or(
+            xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix"),
+            || if (op == "call.rt") {
+                {
+                    let a0 = head(xa_air_inst_args(ins));
+                    if (!a0.is_none()) {
+                        if al_eq(xa_air_v_op_tag(a0), sym("imm-sym")) {
+                            xa_air_opt_l_sbpos_rt_fix_ret_p(xa_air_v_op_arg1(a0).to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        )
+    }
 }
 
 /// Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
@@ -3274,9 +3316,9 @@ pub fn xa_air_opt_l_sbpos_init_fix_v_params(params: Val, acc: Val) -> Val {
 }
 
 /// Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
-pub fn xa_air_opt_l_sbpos_prescan_insts(insts: Val, i: Val, n: Val, has_cand: Val, zero_m: Val, vb_m: Val, a7_m: Val, fix_m: Val, gt0_m: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_prescan_insts(insts: Val, i: Val, n: Val, has_cand: Val, zero_m: Val, vb_m: Val, a7_m: Val, fix_m: Val, nfix_m: Val, gt0_m: Val) -> Val {
     if (i >= n) {
-        vec![has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m]
+        vec![has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m]
     } else {
         let ins = al_vec_ref(insts, i);
         let op0 = xa_air_inst_op(ins);
@@ -3285,14 +3327,6 @@ pub fn xa_air_opt_l_sbpos_prescan_insts(insts: Val, i: Val, n: Val, has_cand: Va
         let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
         let args = xa_air_inst_args(ins);
         let attrs = xa_air_inst_attrs(ins);
-        let cand1 = if al_truthy(&(has_cand)) {
-            has_cand
-        } else {
-            al_or(
-                xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs),
-                || (!(xa_air_opt_l_sbpos_gt0_var(op, args)).is_none())
-            )
-        };
         let z1 = if ((!d0.is_none()) &&
                 (op == "h.const") &&
                 pairp(args) &&
@@ -3324,20 +3358,37 @@ pub fn xa_air_opt_l_sbpos_prescan_insts(insts: Val, i: Val, n: Val, has_cand: Va
         } else {
             fix_m
         };
+        let ne0v = (if ((!d0.is_none()) && (op == "l.ne")) { xa_air_opt_l_sbpos_var_imm(args, 0) } else { None });
+        let nfix1 = if ((!ne0v.is_none()) && a71.contains_key(ne0v)) {
+            map_put(nfix_m, d0, a71.get(ne0v))
+        } else {
+            nfix_m
+        };
         let gtv = (if (!d0.is_none()) { xa_air_opt_l_sbpos_gt0_var(op, args) } else { None });
         let gt1 = (if (!gtv.is_none()) { map_put(gt0_m, d0, gtv) } else { gt0_m });
-        xa_air_opt_l_sbpos_prescan_insts(insts, al_wrap((i + 1)), n, cand1, z1, vb1, a71, fix1, gt1)
+        let cand1 = if al_truthy(&(has_cand)) {
+            has_cand
+        } else {
+            al_or(
+                xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs),
+                || (
+                    (!(xa_air_opt_l_sbpos_gt0_var(op, args)).is_none()) ||
+                    (((!eq0v.is_none()) && a71.contains_key(eq0v)) || ((!ne0v.is_none()) && a71.contains_key(ne0v)))
+                )
+            )
+        };
+        xa_air_opt_l_sbpos_prescan_insts(insts, al_wrap((i + 1)), n, cand1, z1, vb1, a71, fix1, nfix1, gt1)
     }
 }
 
 /// Prescans all reachable blocks in RPO order so every SSA def is seen before its uses.
-pub fn xa_air_opt_l_sbpos_prescan_rpo(rpo: Val, blocks: Val, has_cand: Val, zero_m: Val, vb_m: Val, a7_m: Val, fix_m: Val, gt0_m: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_prescan_rpo(rpo: Val, blocks: Val, has_cand: Val, zero_m: Val, vb_m: Val, a7_m: Val, fix_m: Val, nfix_m: Val, gt0_m: Val) -> Val {
     if rpo.is_none() {
-        vec![has_cand, zero_m, vb_m, fix_m, gt0_m]
+        vec![has_cand, zero_m, vb_m, fix_m, nfix_m, gt0_m]
     } else {
         let insts = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)));
-        let r = xa_air_opt_l_sbpos_prescan_insts(insts, 0, insts.len(), has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m);
-        xa_air_opt_l_sbpos_prescan_rpo(tail(rpo), blocks, nth(0, r), nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(5, r))
+        let r = xa_air_opt_l_sbpos_prescan_insts(insts, 0, insts.len(), has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m);
+        xa_air_opt_l_sbpos_prescan_rpo(tail(rpo), blocks, nth(0, r), nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(5, r), nth(6, r))
     }
 }
 
@@ -3513,7 +3564,7 @@ pub fn xa_air_opt_l_sbpos_edge_state(out_pair: Val, term: Val, blkidx: Val, info
             let fix_v = nth(4, st);
             let vb_m = nth(2, info);
             let fix_m = nth(3, info);
-            let gt0_m = nth(4, info);
+            let gt0_m = nth(5, info);
             if (dst_b == bf) {
                 if sb_eq2s.contains_key(cn) {
                     vec![true, pos_m, pos_v, nz_v, fix_v]
@@ -3565,7 +3616,7 @@ pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: V
     } else {
         let b = head(rpo);
         let ps = preds.get(b);
-        let st_in = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { init_bot } else { {
+        let st_in0 = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { init_bot } else { {
             let m = xa_air_opt_l_sbpos_meet_preds(ps, b, blocks, out_m, blkidx, info, sym("top"));
             if al_eq(m, sym("top")) {
                 init_bot
@@ -3573,6 +3624,18 @@ pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: V
                 m
             }
         } });
+        let bparams = (if (b == 0) { None } else { xa_air_blk_params(al_vec_ref(blocks, b)) });
+        let st_in = if bparams.is_none() {
+            st_in0
+        } else {
+            vec![
+                nth(0, st_in0),
+                nth(1, st_in0),
+                nth(2, st_in0),
+                nth(3, st_in0),
+                xa_air_opt_l_sbpos_init_fix_v_params(bparams, nth(4, st_in0))
+            ]
+        };
         let prev_in = in_m.get(b);
         let bchg = (prev_in.is_none() || (!(al_truthy(&(xa_air_opt_l_sbpos_state_eq_p(prev_in, st_in))))));
         let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
@@ -3655,6 +3718,24 @@ pub fn xa_air_opt_l_sbpos_rw_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m: V
             let nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, true);
             xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, map_put(folded_b1, d0, sym("true")), cons(nins, acc0), true)
         } else if ((!d0.is_none()) &&
+            al_truthy(&({
+                let fix_m = nth(3, info);
+                let fv = fix_m.get(d0);
+                ((!fv.is_none()) && fix_v_2.contains_key(fv))
+            }))) {
+            let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
+            let nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, true);
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, map_put(folded_b1, d0, sym("true")), cons(nins, acc0), true)
+        } else if ((!d0.is_none()) &&
+            al_truthy(&({
+                let nfix_m = nth(4, info);
+                let nfv = nfix_m.get(d0);
+                ((!nfv.is_none()) && fix_v_2.contains_key(nfv))
+            }))) {
+            let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
+            let nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, None);
+            xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, sb_loads, info, map_put(folded_b1, d0, sym("false")), cons(nins, acc0), true)
+        } else if ((!d0.is_none()) &&
             (op == "call.rt") &&
             pairp(args) &&
             al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
@@ -3713,7 +3794,7 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
     } else {
         let rr = (if rr_opt.is_none() { xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd) } else { rr_opt });
         let rpo = head(rr);
-        let info = xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let info = xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         if (!(al_truthy(&(nth(0, info))))) {
             cons(blocks, None)
         } else {
