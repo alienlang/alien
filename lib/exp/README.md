@@ -1,6 +1,6 @@
-# Alien Experimental Library Tier (`lib/exp/`)
+# Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (101 documented package entries: 94 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, database, PDF, signal-processing, dense linear-algebra, sparse linear-algebra, ODE, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, Excel OOXML, 2D vector rasterizer/SVG/TrueType, and distributed consensus packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+To keep the embedded standard library small and focused, `lib/exp/` provides an **opt-in package tier** (101 documented package entries: 94 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, database, PDF, signal-processing, dense linear-algebra, sparse linear-algebra, ODE, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, Excel OOXML, 2D vector rasterizer/SVG/TrueType, and distributed consensus packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -1081,7 +1081,7 @@ These modules compile with `--strict-types --caps none`, have no C dependencies,
 
 Run `PATH="$PWD/build:$PATH" ./tests/run_exp_pkg_test.aln stats trees` for strict native and AArch64 checks. Set `ALIEN_PYTHON_BIN` to an interpreter with NumPy and SciPy for the optional live oracle. See [classical ML benchmarks](../../bench/stats_ml/README.md) for the pinned cross-language runner and workload definitions.
 
-## Experimental ML Extension (`exp.ml.*`, [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md), [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
+## Opt-In ML Extension (`exp.ml.*`, [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md), [`docs/EXP-ML.md`](../../docs/EXP-ML.md))
 
 Opt-in full-stack machine learning extension under `lib/exp/ml/` (with optional native host-device runtime daemon under `ext/ml/`, standalone test runner `tests/ml/run_ml_tests.aln`, and step-by-step walkthrough examples under `examples/ml/guide/`):
 
