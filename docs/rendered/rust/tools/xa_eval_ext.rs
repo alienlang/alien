@@ -3163,7 +3163,7 @@ fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -> Va
         (xae_b_put(arg_vals, genv), genv)
     } else if __xar_case_k == sym("map-put") {
         (xae_b_map_put(arg_vals, genv), genv)
-    } else if __xar_case_k == sym("numberp") {
+    } else if __xar_case_k == sym("numberp") || __xar_case_k == sym("integerp") {
         (xae_b_numberp(arg_vals, genv), genv)
     } else if __xar_case_k == sym("symbolp") {
         (xae_b_symbolp(arg_vals, genv), genv)
@@ -26191,7 +26191,7 @@ pub fn xae_dispatch_pure_1(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_symbolp(arg_vals, genv)
     } else if __xar_case_k == sym("stringp") {
         xae_b_stringp(arg_vals, genv)
-    } else if __xar_case_k == sym("numberp") {
+    } else if __xar_case_k == sym("numberp") || __xar_case_k == sym("integerp") {
         xae_b_numberp(arg_vals, genv)
     } else if __xar_case_k == sym("fixnump") {
         xae_b_fixnump(arg_vals, genv)
@@ -26534,6 +26534,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("symbolp"),
         sym("stringp"),
         sym("numberp"),
+        sym("integerp"),
         sym("fixnump"),
         sym("functionp"),
         sym("eq"),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 9 structs | 106 effectful]
+// [Alien pure view (js) | 189 fns, 9 structs | 102 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -76,6 +76,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // import acr_supervisor as sup
 
 // import acr_tls as tls
+
+// import acr_http_tls_buf
 
 /**
  * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -1638,68 +1640,17 @@ function acr_http__readUntilEofLoop(fd, maxBody, timeoutMs, total, chunks) {
   }
 }
 
-/** Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely). */
+/** Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes. */
 // local
-/** @param {bigint} timeoutMs @caps !io @returns {bigint} */
-function acr_http__tlsChunkDeadline(timeoutMs) {
-  if ((timeoutMs < 0n)) {
-    return -1n;
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} idx @param {bigint} maxBytes @returns {AcrHttp__TlsHdrRes} */
+function acr_http__tlsHeaderSplit(conn, buf, idx, maxBytes) {
+  if ((idx > maxBytes)) {
+    return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large");
   } else {
-    return al_wrap((sysTimeNs() + al_wrap((((timeoutMs > 86400000n) ? 86400000n : timeoutMs) * 1000000n))));
+    const after = al_wrap((idx + 4n));
+    const blen = al_len(buf);
+    return AcrHttp__TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
   }
-}
-
-/** Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired. */
-// local
-/** @param {bigint} deadlineNs @caps !io @returns {bigint} */
-function acr_http__tlsChunkMsLeft(deadlineNs) {
-  if ((deadlineNs < 0n)) {
-    return -1n;
-  } else {
-    const left = al_wrap((deadlineNs - sysTimeNs()));
-    if ((left <= 0n)) {
-      return 0n;
-    } else {
-      return al_wrap((al_wrap(al_div(left, 1000000n)) + 1n));
-    }
-  }
-}
-
-/**
- * Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
- * inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
- * stream, so it must keep the reader going rather than close the request like an authenticated
- * close_notify would.
- */
-// local
-/** @param {tls.Tlsconnection} conn @param {bigint} deadlineNs @param {bigint} remEmpty @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) @returns {P} */
-function acr_http__tlsReadChunkLoop(conn, deadlineNs, remEmpty) {
-  const rd = tls.acrTlsRead(conn, acr_http__tlsChunkMsLeft(deadlineNs));
-  if ((rd === null)) {
-    return null;
-  } else if (al_eq(tail(rd), sym("eof"))) {
-    return cons(head(rd), "");
-  } else if ((!stringp(tail(rd)))) {
-    return null;
-  } else if ((al_len(tail(rd)) === 0n)) {
-    if ((remEmpty <= 0n)) {
-      return null;
-    } else {
-      return acr_http__tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)));
-    }
-  } else {
-    return cons(head(rd), tail(rd));
-  }
-}
-
-/**
- * Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
- * means authenticated close_notify EOF (never an empty record).
- */
-// local
-/** @param {tls.Tlsconnection} conn @param {bigint} timeoutMs @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) @returns {P} */
-function acr_http__tlsReadChunk(conn, timeoutMs) {
-  return acr_http__tlsReadChunkLoop(conn, acr_http__tlsChunkDeadline(timeoutMs), 16n);
 }
 
 /** Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes. */
@@ -1707,37 +1658,33 @@ function acr_http__tlsReadChunk(conn, timeoutMs) {
 /** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxBytes @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrHttp__TlsHdrRes} */
 function acr_http__tlsReadHeaderBlock(conn, buf, maxBytes, timeoutMs, scanFrom) {
   const blen = al_len(buf);
-  if ((blen === 0n)) {
-    const rd = acr_http__tlsReadChunk(conn, timeoutMs);
-    if ((rd === null)) {
-      return AcrHttp__TlsHdrErr(conn, sym("timeout"), "header read timeout");
-    } else if ((al_len(tail(rd)) === 0n)) {
-      return AcrHttp__TlsHdrErr(head(rd), sym("eof"), "clean eof");
-    } else {
-      return acr_http__tlsReadHeaderBlock(head(rd), tail(rd), maxBytes, timeoutMs, 0n);
-    }
+  const idx = ((blen === 0n) ? -1n : stringFind(buf, "\r\n\r\n", scanFrom));
+  if ((idx >= 0n)) {
+    return acr_http__tlsHeaderSplit(conn, buf, idx, maxBytes);
+  } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+    return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large");
   } else {
-    const idx = stringFind(buf, "\r\n\r\n", scanFrom);
-    if ((idx >= 0n)) {
-      if ((idx > maxBytes)) {
-        return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large");
-      } else {
-        const after = al_wrap((idx + 4n));
-        return AcrHttp__TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
-      }
-    } else if ((blen >= al_wrap((maxBytes + 4n)))) {
-      return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large");
+    const g = tlsGatherDelim(
+      conn,
+      ((blen === 0n) ? null : [buf]),
+      blen,
+      tlsTail(buf, 3n),
+      "\r\n\r\n",
+      al_wrap((maxBytes + 4n)),
+      timeoutMs
+    );
+    const tag = al_at(g, 0n);
+    const c1 = al_at(g, 1n);
+    if (al_eq(tag, sym("ok"))) {
+      return acr_http__tlsHeaderSplit(c1, al_at(g, 2n), al_at(g, 3n), maxBytes);
+    } else if (al_eq(tag, sym("cap"))) {
+      return AcrHttp__TlsHdrErr(c1, sym("too-large"), "header too large");
+    } else if (al_eq(tag, sym("timeout"))) {
+      return AcrHttp__TlsHdrErr(c1, sym("timeout"), "header read timeout");
+    } else if ((al_at(g, 3n) === 0n)) {
+      return AcrHttp__TlsHdrErr(c1, sym("eof"), "clean eof");
     } else {
-      const rd = acr_http__tlsReadChunk(conn, timeoutMs);
-      if ((rd === null)) {
-        return AcrHttp__TlsHdrErr(conn, sym("timeout"), "header read timeout");
-      } else if ((al_len(tail(rd)) === 0n)) {
-        return AcrHttp__TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers");
-      } else {
-        const nextBuf = (buf + tail(rd));
-        const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
-        return acr_http__tlsReadHeaderBlock(head(rd), nextBuf, maxBytes, timeoutMs, nextScan);
-      }
+      return AcrHttp__TlsHdrErr(c1, sym("eof-partial"), "unexpected eof in headers");
     }
   }
 }
@@ -1755,7 +1702,7 @@ function acr_http__tlsReadExactLoop(conn, want, got, timeoutMs, chunks) {
       ((jlen === want) ? "" : al_sub(joined, want, jlen))
     );
   } else {
-    const rd = acr_http__tlsReadChunk(conn, timeoutMs);
+    const rd = tlsReadChunk(conn, timeoutMs);
     if ((rd === null)) {
       return AcrHttp__TlsBufErr(conn, "unexpected eof or timeout reading body");
     } else if ((al_len(tail(rd)) === 0n)) {
@@ -1782,32 +1729,47 @@ function acr_http__tlsReadExactBody(conn, buf, want, timeoutMs) {
   }
 }
 
+/** Splits buf at the CRLF offset idx, refusing a line longer than max-line. */
+// local
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} idx @param {bigint} maxLine @returns {AcrHttp__TlsBufRes} */
+function acr_http__tlsLineSplit(conn, buf, idx, maxLine) {
+  if ((idx > maxLine)) {
+    return AcrHttp__TlsBufErr(conn, "line too long");
+  } else {
+    return AcrHttp__TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
+  }
+}
+
 /** Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes. */
 // local
 /** @param {tls.Tlsconnection} conn @param {string} buf @param {bigint} maxLine @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrHttp__TlsBufRes} */
 function acr_http__tlsReadLineCrlf(conn, buf, maxLine, timeoutMs, scanFrom) {
   const idx = stringFind(buf, "\r\n", scanFrom);
+  const blen = al_len(buf);
   if ((idx >= 0n)) {
-    if ((idx > maxLine)) {
-      return AcrHttp__TlsBufErr(conn, "line too long");
-    } else {
-      return AcrHttp__TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
-    }
+    return acr_http__tlsLineSplit(conn, buf, idx, maxLine);
+  } else if ((blen >= al_wrap((maxLine + 2n)))) {
+    return AcrHttp__TlsBufErr(conn, "line too long");
   } else {
-    const blen = al_len(buf);
-    if ((blen >= al_wrap((maxLine + 2n)))) {
-      return AcrHttp__TlsBufErr(conn, "line too long");
+    const g = tlsGatherDelim(
+      conn,
+      ((blen === 0n) ? null : [buf]),
+      blen,
+      tlsTail(buf, 1n),
+      "\r\n",
+      al_wrap((maxLine + 2n)),
+      timeoutMs
+    );
+    const tag = al_at(g, 0n);
+    const c1 = al_at(g, 1n);
+    if (al_eq(tag, sym("ok"))) {
+      return acr_http__tlsLineSplit(c1, al_at(g, 2n), al_at(g, 3n), maxLine);
+    } else if (al_eq(tag, sym("cap"))) {
+      return AcrHttp__TlsBufErr(c1, "line too long");
+    } else if (al_eq(tag, sym("timeout"))) {
+      return AcrHttp__TlsBufErr(c1, "unexpected eof or timeout reading line");
     } else {
-      const rd = acr_http__tlsReadChunk(conn, timeoutMs);
-      if ((rd === null)) {
-        return AcrHttp__TlsBufErr(conn, "unexpected eof or timeout reading line");
-      } else if ((al_len(tail(rd)) === 0n)) {
-        return AcrHttp__TlsBufErr(head(rd), "unexpected eof reading line");
-      } else {
-        const nextBuf = ((blen === 0n) ? tail(rd) : (buf + tail(rd)));
-        const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
-        return acr_http__tlsReadLineCrlf(head(rd), nextBuf, maxLine, timeoutMs, nextScan);
-      }
+      return AcrHttp__TlsBufErr(c1, "unexpected eof reading line");
     }
   }
 }
@@ -1945,7 +1907,7 @@ function acr_http__tlsReadUntilEofLoop(conn, maxBody, timeoutMs, total, chunks) 
   if ((total >= maxBody)) {
     return AcrHttp__TlsBufTooLarge(conn, "body too large");
   } else {
-    const rd = acr_http__tlsReadChunk(conn, timeoutMs);
+    const rd = tlsReadChunk(conn, timeoutMs);
     if ((rd === null)) {
       return AcrHttp__TlsBufErr(conn, "timeout reading body");
     } else if ((al_len(tail(rd)) === 0n)) {

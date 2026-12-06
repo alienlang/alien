@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
 
@@ -1644,6 +1644,36 @@ xa_air_opt_st_mv_inline_p(Rets, Dests, Guard, Calls) ->
         false -> nil
     end.
 
+%% Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+%% into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+% local
+xa_air_opt_st_ffi_cap_isolated_p() ->
+    Src = ("(air-module t (attrs)\n" ++ "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n" ++ "    (block entry ((p val) (lo val) (hi val))\n" ++ "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))\n" ++ "      (ret r)))\n" ++ "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((p val) (lo val) (hi val))\n" ++ "      (= (r val) (call (sym f_leaf) p lo hi))\n" ++ "      (ret r)))\n" ++ "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n" ++ "    (block entry ((p val) (lo val) (hi val))\n" ++ "      (= (r val) (call (sym f_leaf) p lo hi))\n" ++ "      (ret r))))\n"),
+    P = xa_air_parse_str(Src),
+    M = case al_truthy(xa_air_err_p(P)) of
+        true -> nil;
+        false -> xa_air_opt_h_inline_mod(al_cdr(P))
+    end,
+    Fp = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M, "pure_caller")
+    end,
+    Ff = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(M, "ffi_caller")
+    end,
+    case al_truthy(Fp) of
+        true ->
+            case al_truthy(Ff) of
+                true ->
+                    ((xa_air_opt_st_count_op(Fp, "call") =:= 1) andalso
+                        (xa_air_opt_st_count_op(Ff, "call") =:= 0) andalso
+                        (xa_air_opt_st_count_op(Ff, "call.rt") =:= 1));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 % local
 xa_air_opt_st_ffi_mv_checks() ->
@@ -1655,6 +1685,32 @@ xa_air_opt_st_ffi_mv_checks() ->
         xa_air_opt_st_check(
             xa_air_opt_st_ffi_sandbox_p("l.gt", "(call.rt (sym rt_sandbox_tick))", 2),
             "ffi-guard-call-diamond"
+        ),
+        xa_air_opt_st_check(
+            xa_air_opt_st_ffi_sandbox_p("l.gt", "(call.rt (sym rt_ffi_find_json_special) x x x)", 2),
+            "ffi-guard-leaf-rt-call-diamond"
+        ),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.load:var:0:i64:p"), "gvn-mem-l-load"),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.loadx:var:0:i64:p"), "gvn-mem-l-loadx"),
+        xa_air_opt_st_check(xa_air_opt_gvn_key_mem_p("l.tc.load:sandbox"), "gvn-mem-tc-load"),
+        xa_air_opt_st_check((not al_truthy(xa_air_opt_gvn_key_mem_p("l.gt:i0:wp"))), "gvn-pure-l-gt"),
+        xa_air_opt_st_check((not al_truthy(xa_air_opt_gvn_key_mem_p("l.and:7:wp"))), "gvn-pure-l-and"),
+        xa_air_opt_st_check(
+            (not al_truthy(xa_air_opt_gvn_key_mem_p("l.load.imm:data:0:val:cst"))),
+            "gvn-pure-l-load-imm"
+        ),
+        xa_air_opt_st_check(xa_air_opt_st_ffi_cap_isolated_p(), "ffi-inline-cap-isolated"),
+        xa_air_opt_st_check(
+            xa_air_opt_h_inline_leaf_rt_p("rt_ffi_find_json_special"),
+            "h-inline-leaf-rt-ffi"
+        ),
+        xa_air_opt_st_check(
+            (not al_truthy(xa_air_opt_h_inline_leaf_rt_p("rt_sandbox_tick"))),
+            "h-inline-leaf-rt-not-tick"
+        ),
+        xa_air_opt_st_check(
+            (not al_truthy(xa_air_opt_h_inline_leaf_rt_p("rt_b_char_code_at"))),
+            "h-inline-leaf-rt-not-non-ffi"
         ),
         xa_air_opt_st_check(
             xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),

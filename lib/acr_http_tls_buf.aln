@@ -1,0 +1,78 @@
+;;; lib/acr_http_tls_buf.aln -- Buffered TLS 1.3 record readers for lib/acr_http.aln
+;;; Deadline-bounded reads of decrypted application data, and a delimiter gatherer whose cost stays O(n log n)
+;;; however a peer splits its records, so 1-byte TLS records cannot make header or line reads quadratic.
+;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
+
+(module acr_http_tls_buf
+  (export tls-read-chunk tls-tail tls-gather-delim)
+  (import acr_tls :as tls)
+
+  ;; Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
+  (def- tls-chunk-deadline ((timeout-ms i64)) -> i64 !io
+    (if (fx< timeout-ms 0)
+      -1
+      (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 86400000) 86400000 timeout-ms) 1000000))))
+
+  ;; Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
+  (def- tls-chunk-ms-left ((deadline-ns i64)) -> i64 !io
+    (if (fx< deadline-ns 0)
+      -1
+      (let ((left (fx- deadline-ns (sys-time-ns))))
+        (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1)))))
+
+  ;; Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
+  ;; inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
+  ;; stream, so it must keep the reader going rather than close the request like an authenticated
+  ;; close_notify would.
+  (def- tls-read-chunk-loop ((conn tls/TLSConnection) (deadline-ns i64) (rem-empty i64))
+                            -> (? (pair tls/TLSConnection str)) !io
+    (let ((rd (tls/acr-tls-read conn (tls-chunk-ms-left deadline-ns))))
+      (cond
+        ((null rd) nil)
+        ((eq (cdr rd) 'eof) (cons (car rd) ""))
+        ((not (stringp (cdr rd))) nil)
+        ((fx= (len (cdr rd)) 0)
+         (if (fx<= rem-empty 0)
+           nil
+           (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1))))
+        (t (cons (car rd) (cdr rd))))))
+
+  ;; Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
+  ;; means authenticated close_notify EOF (never an empty record).
+  (def tls-read-chunk ((conn tls/TLSConnection) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
+    (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16))
+
+  ;; The last n bytes of s (all of s when shorter): the only bytes where a delimiter split across records can start.
+  (def tls-tail ((s str) (n i64)) -> str
+    (let ((m (len s)))
+      (if (fx<= m n) s (sub s (fx- m n) m))))
+
+  ;; Pushes s on a stack of pieces (newest on top, each at least twice as long as the one above), merging while the
+  ;; top is shorter than twice the merged piece: at most log2(n) + 1 pieces and O(n log n) copying for any record sizes.
+  (def- tls-piece-push ((pieces (list str)) (s str)) -> (list str)
+    (if (and (not (null pieces)) (fx< (len (car pieces)) (fx* 2 (len s))))
+      (tls-piece-push (cdr pieces) (cat (car pieces) s))
+      (cons s pieces)))
+
+  ;; Gathers decrypted records after the total bytes held in pieces until delim appears, searching only each new record
+  ;; and the tail before it, so a peer sending 1-byte records costs neither quadratic copying nor a heap object per
+  ;; byte. Returns #(tag conn joined idx): 'ok with the delimiter offset, 'cap once cap bytes hold no delimiter,
+  ;; 'timeout or 'eof (idx is then the byte count held, 0 for a clean EOF).
+  (def tls-gather-delim ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
+                         (cap i64) (timeout-ms i64)) -> (tuple sym tls/TLSConnection str i64) !io
+    (let ((rd (tls-read-chunk conn timeout-ms)))
+      (cond
+        ((null rd) (vec 'timeout conn "" total))
+        ((fx= (len (cdr rd)) 0) (vec 'eof (car rd) "" total))
+        (t
+         (let* ((data (cdr rd))
+                (probe (if (fx= (len tail) 0) data (cat tail data)))
+                (k (string-find probe delim 0))
+                (n (fx+ total (len data))))
+           (cond
+             ((fx>= k 0)
+              (vec 'ok (car rd) (if (null pieces) data (bytes-concat (reverse (cons data pieces))))
+                   (fx+ (fx- total (len tail)) k)))
+             ((fx>= n cap) (vec 'cap (car rd) "" n))
+             (t (tls-gather-delim (car rd) (tls-piece-push pieces data) n (tls-tail probe (fx- (len delim) 1))
+                                  delim cap timeout-ms)))))))))

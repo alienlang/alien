@@ -149,6 +149,14 @@
                           ("height" (fmt1 th)) ("rx" rx) ("fill" color))
                acc1)))))
 
+  ;; Clamps a finite positive bar width to max-w (returning 0.0 for non-finite or non-positive inputs) and floors positive sub-0.05 widths to 0.1 px.
+  (def- exact-bar-width (raw max-w)
+    (if (or (not (f64-finite-p raw)) (not (f64> raw 0.0))
+            (not (f64-finite-p max-w)) (not (f64> max-w 0.0)))
+      0.0
+      (let ((clamped (f64-min max-w raw)))
+        (if (equal (fmt1 clamped) "0.0") (f64-min max-w 0.1) clamped))))
+
   ;; Computes (log-lo . log-span) for a log10-scaled panel given positive values and a minimum floor.
   (def- log-scale-pair (vals log-floor)
     (if (null vals)
@@ -246,7 +254,7 @@
                                       ("font-size" "10") ("font-style" "italic") ("fill" (text-muted)))
                       (xesc na-txt))
                     acc1)))
-          (let* ((bw (f64-max 2.0 (f64* (f64/ val axis-max) plot-w)))
+          (let* ((bw (exact-bar-width (f64* (f64/ val axis-max) plot-w) plot-w))
                  (vtxt (cat (fmt1c val) " ms"))
                  (vx (f64+ (f64+ left-x bw) 7.0))
                  (acc2 (push-lines
@@ -390,7 +398,9 @@
                                     ("font-size" "9.8") ("font-style" "italic") ("fill" (text-muted)))
                     "n/a")
                   acc))
-          (let* ((bw (f64-max 2.0 (f64* (f64/ val axis-max) plot-w)))
+          (let* ((bw (if (f64> val 0.0)
+                       (exact-bar-width (f64* (f64/ val axis-max) plot-w) plot-w)
+                       0.0))
                  (vtxt (cat (fmt1c val) " ms"))
                  (vx (f64+ (f64+ left-x bw) 6.0))
                  (acc1 (push-lines
@@ -544,7 +554,7 @@
            (fill-w (if (and (not (null val)) (f64> vmax 0.0))
                      (cond
                        ((f64= val 0.0) 0.0)
-                       ((f64> val 0.0) (f64-max 3.5 (f64* (f64/ val vmax) bw-max)))
+                       ((f64> val 0.0) (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max))
                        (t nil))
                      nil))
            (acc2 (emit-track-bar px panel-w y label val-str fill-w color fs
@@ -755,16 +765,20 @@
   ;; Chart 5: Agent Token Efficiency & Code Compactness
   ;; ===========================================================================
 
-  ;; Emits a 2-panel horizontal track bar row shared by Chart 5 and Chart 6.
+  ;; Emits a 2-panel horizontal track bar row using a precomputed optional fill width.
+  (def- emit-two-panel-bar-fill (px panel-w y label val-str fill-w color bold font-sz acc)
+    (emit-track-bar px panel-w y label val-str fill-w color font-sz
+      (if bold "700" "600") (if bold (text-primary) (text-secondary))
+      font-sz "700" (if bold (arm-color "alien_pure") (text-primary))
+      5.5 9.5 "3" acc))
+
+  ;; Emits a 2-panel horizontal linear track bar row shared by Chart 5 and Chart 6.
   (def- emit-two-panel-bar (px panel-w y label val-str val vmax color bold font-sz acc)
     (let* ((bw-max (f64- panel-w 28.0))
            (fill-w (if (and (not (null val)) (f64> vmax 0.0) (f64> val 0.0))
-                     (f64-max 4.0 (f64* (f64/ val vmax) bw-max))
+                     (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max)
                      nil)))
-      (emit-track-bar px panel-w y label val-str fill-w color font-sz
-        (if bold "700" "600") (if bold (text-primary) (text-secondary))
-        font-sz "700" (if bold (arm-color "alien_pure") (text-primary))
-        5.5 9.5 "3" acc)))
+      (emit-two-panel-bar-fill px panel-w y label val-str fill-w color bold font-sz acc)))
 
   ;; Emits a 2-panel bottom highlight badge shared by Chart 5 and Chart 6.
   (def- emit-two-panel-badge (px panel-y panel-w panel-h font-sz text acc)
@@ -923,8 +937,8 @@
                      loc-max (at r 2) (at r 3) "10.5" acc)))
         (emit-code-size-rows (cdr rows) (fx+ idx 1) p1 panel-y panel-w loc-max acc1))))
 
-  ;; Emits all binary/bytecode size rows (including Node.js/Python interpreted status) into Panel 2 of Chart 5.
-  (def- emit-bin-size-rows (rows idx p2 panel-y panel-w bin-max acc)
+  ;; Emits all binary/bytecode size rows (including Node.js/Python interpreted status) on a log10 scale into Panel 2 of Chart 5.
+  (def- emit-bin-size-rows (rows idx p2 panel-y panel-w log-lo log-span acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
@@ -934,9 +948,13 @@
              (vstr (if (and (null bsz) (or (s/starts-with lbl "Python") (s/starts-with lbl "Node.js")))
                      "interpreted (n/a)"
                      (fmt-bytes-si bsz nil)))
-             (acc1 (emit-two-panel-bar p2 panel-w ry lbl vstr (if (null bsz) nil (f64 bsz))
-                     bin-max (at r 2) (at r 3) "10.3" acc)))
-        (emit-bin-size-rows (cdr rows) (fx+ idx 1) p2 panel-y panel-w bin-max acc1))))
+             (bw-max (f64- panel-w 28.0))
+             (fill-w (if (and (pos-int-p bsz) (f64> log-span 0.0))
+                       (exact-bar-width (f64* (conc-bar-frac (f64 bsz) t log-lo log-span) bw-max) bw-max)
+                       nil))
+             (acc1 (emit-two-panel-bar-fill p2 panel-w ry lbl vstr fill-w
+                     (at r 2) (at r 3) "10.3" acc)))
+        (emit-bin-size-rows (cdr rows) (fx+ idx 1) p2 panel-y panel-w log-lo log-span acc1))))
 
   ;; Builds Chart 5: 2-panel comparison of Source Size (LOC) and Compiled Binary / Bytecode Size across all 7 languages.
   (def build-svg-code-and-binary (results)
@@ -996,10 +1014,11 @@
                    (emit-two-panel-badge p1 panel-y panel-w panel-h "9.6" (cat "Alien source: " p1-badge) acc3)))
            (acc5 (emit-panel-frame p2 panel-y panel-w panel-h
                    "Compiled Binary / Bytecode (KB / MB)"
-                   "Alien emits fully static 0-libc ELF64 binaries" acc4))
+                   (cat "Alien emits fully static 0-libc ELF64 binaries " (u-mdot) " Log scale") acc4))
            (bvals (lfilter-map (lambda (r) (let ((b (at r 1))) (if (pos-int-p b) (f64 b) nil))) bin-rows))
+           (bin-scale (log-scale-pair bvals 10000.0))
            (acc6 (emit-bin-size-rows bin-rows 0 p2 panel-y panel-w
-                   (if (null bvals) 1.0 (list-max-f64 bvals)) acc5))
+                   (car bin-scale) (cdr bin-scale) acc5))
            (alien-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
                                       (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
            (p2-badge (if (null alien-bs) nil
@@ -1062,7 +1081,7 @@
              (ry (f64+ (f64+ panel-y 56.0) (f64* (f64 idx) 28.0)))
              (bw-max (f64- panel-w 28.0))
              (fill-w (if (and (pos-f64-p v) (f64> scale-span 0.0))
-                       (f64-max 4.0 (f64-min bw-max (f64* (conc-bar-frac v is-log scale-lo scale-span) bw-max)))
+                       (exact-bar-width (f64* (conc-bar-frac v is-log scale-lo scale-span) bw-max) bw-max)
                        nil))
              (acc2 (emit-track-bar px panel-w ry (at r 1) (funcall fmt-fn v) fill-w (at r 3)
                      "10.8" (if bold "700" "600") (if bold (text-primary) (text-secondary))
@@ -1287,13 +1306,13 @@
                                   ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (grid-color))))
                      acc))
              (acc2 (if (and (pos-f64-p av) (f64> log-span 0.0))
-                     (let ((fw (f64-max 4.0 (f64-min bw-max (f64* (conc-bar-frac av t log-lo log-span) bw-max)))))
+                     (let ((fw (exact-bar-width (f64* (conc-bar-frac av t log-lo log-span) bw-max) bw-max)))
                        (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 fw))
                                         ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (arm-color "alien_pure")))
                              acc1))
                      acc1))
              (acc3 (if (and (pos-f64-p pv) (f64> log-span 0.0))
-                     (let ((fw (f64-max 4.0 (f64-min bw-max (f64* (conc-bar-frac pv t log-lo log-span) bw-max)))))
+                     (let ((fw (exact-bar-width (f64* (conc-bar-frac pv t log-lo log-span) bw-max) bw-max)))
                        (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 fw))
                                         ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (arm-color "ml_pytorch")))
                              acc2))
@@ -1321,7 +1340,7 @@
              (ry (f64+ (f64+ py 60.0) (f64* (f64 idx) 38.0)))
              (bw-max (f64- panel-w 28.0))
              (fill-w (if (and (pos-f64-p val) (pos-f64-p vmax))
-                       (f64-max 4.0 (f64-min bw-max (f64* (f64-max 0.0 (f64-min 1.0 (f64/ val vmax))) bw-max)))
+                       (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max)
                        nil))
              (col-t (if bold (text-primary) (text-secondary)))
              (fw (if bold "700" "600"))
@@ -1339,7 +1358,7 @@
              (ry (f64+ (f64+ py 56.0) (f64* (f64 idx) 26.0)))
              (bw-max (f64- panel-w 28.0))
              (fill-w (if (and (not (null frac)) (f64-finite-p frac) (f64> frac 0.0))
-                       (f64-max 4.0 (f64-min bw-max (f64* (f64-max 0.0 (f64-min 1.0 frac)) bw-max)))
+                       (exact-bar-width (f64* frac bw-max) bw-max)
                        nil))
              (fw (if bold "700" "600"))
              (acc2 (emit-track-bar px panel-w ry (at r 0) (at r 1) fill-w (at r 3)

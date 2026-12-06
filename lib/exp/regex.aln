@@ -1,14 +1,20 @@
-;;; lib/exp/regex.aln -- Pure linear-time regular expressions: parser, Thompson NFA compiler and Pike VM
+;;; lib/exp/regex.aln -- Pure linear-time regular expressions: lazy DFAs for match bounds, Pike VM for captures
 ;;;
-;;; 100% pure (`--caps none --strict-types`). A pattern compiles to an NFA program that a Pike VM runs with at most
-;;; one thread per NFA state and input offset, so every search costs O(N * M) for N input bytes and M NFA states:
-;;; no backtracking and no ReDoS. Yes/no searches of long subjects run on a lazily built, size-capped DFA over the
-;;; same program. Matching is byte-oriented and follows Python `re` on bytes patterns (leftmost-first alternation,
-;;; greedy and lazy repeats, ASCII classes, `$` also before a final newline); lib/exp/README.md lists the syntax, the
-;;; semantics and the compile-time limits.
+;;; 100% pure (`--caps none --strict-types`). A pattern compiles (lib/exp/regex_syntax.aln) to a Thompson NFA
+;;; program and its reversal. Searches of subjects of at least dfa-min-input bytes run on lazily built, size-capped
+;;; DFAs (lib/exp/regex_dfa.aln): the forward one finds where the leftmost-first match ends (jumping between
+;;; literal-prefix or first-byte candidates with the SIMD string-find and bytes-find-byte scanners while idle), the
+;;; reversed one where it starts, and the Pike VM below runs only on that span, anchored, when capture groups are
+;;; wanted. Shorter subjects use the Pike VM directly. Every engine keeps at most one thread per NFA state and
+;;; offset, so a search costs O(N * M) for N input bytes and M NFA states: no backtracking and no ReDoS. Matching is
+;;; byte-oriented and follows Python `re` on bytes patterns (leftmost-first alternation, greedy and lazy repeats,
+;;; ASCII classes, `$` also before a final newline); lib/exp/README.md lists the syntax, the semantics and the
+;;; compile-time limits.
 
 (module exp.regex
   (import result :as r)
+  (import exp.regex_syntax :as sx)
+  (import exp.regex_dfa :as dfa)
   (export Regex RegexMatch regex-compile regex-pattern regex-group-count
           regex-match-p regex-full-match-p regex-find regex-find-at regex-find-all
           regex-replace regex-replace-all regex-split regex-split-n regex-escape
@@ -21,731 +27,60 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Compiled pattern: source, (op, a, b) NFA program, 256-byte class tables, state and group counts, first-byte
-  ;; prefilter (table or "", single byte or -1), whether matches start only at offset 0 and whether the DFA applies.
+  ;; prefilter (table or "", single byte or -1), whether matches start only at offset 0, the literal prefix of
+  ;; every match and the DFA context of the forward and reversed programs.
   (struct Regex (pattern str) (prog i64-vec) (ctab str) (nstates i64) (group-count i64) (pf str) (pf1 i64)
-    (anch bool) (dfa bool))
+    (anch bool) (lit str) (dfa dfa/Dfa))
 
   ;; One match: span [start, end) and text of the whole match, the (start, end) offsets of capture groups 1..n
   ;; (-1 for a group that did not participate) and the searched subject.
   (struct RegexMatch (start i64) (end i64) (text str) (groups i64-vec) (subject str))
 
-  ;; Syntax tree: empty, literal byte, byte set (8 words of 32 bits), assertion, concatenation, alternation, capture
-  ;; group (1-based) and repetition (hi is -1 when unbounded).
-  (data Node (NEmpty) (NLit (b i64)) (NSet (bits i64-vec)) (NAssert (kind i64)) (NCat (xs (list Node)))
-    (NAlt (xs (list Node))) (NGroup (idx i64) (x Node)) (NRep (x Node) (lo i64) (hi i64) (greedy bool)))
-
-  ;; Parser state: offset, capture groups opened so far, active flags (1 i, 2 m, 4 s) and group nesting depth.
-  (struct Ps (pos i64) (ng i64) (fl i64) (depth i64))
-
-  ;; Parser step: a node, the state after it and whether a quantifier may follow it, or an error.
-  (data Pr (POk (node Node) (st Ps) (rep bool)) (PErr (msg str)))
-
-  ;; Decoded escape: one byte or a byte set (\d \w \s and their negations) with the offset after it, or an error.
-  (data Esc (EByte (b i64) (next i64)) (ESet (bits i64-vec) (next i64)) (EErr (msg str)))
-
-  ;; Emitter state: reversed instruction words, next pc, class tables (reversed), table offsets by content.
-  (struct Asm (code (list i64)) (pc i64) (tabs (list str)) (tix (map str i64)) (tlen i64))
-
   ;; Replacement template part: literal text or a group reference.
   (data Tp (TLit (s str)) (TRef (g i64)))
 
   ;; Pike VM search context: program, class tables, subject, its length, NFA size, slots per thread, memory region
-  ;; bases (stamps, scratch, best match, stack, lists A and B), prefilter, start anchoring and full-match mode.
+  ;; bases (stamps, scratch, best match, stack, lists A and B), prefilter (table, single byte, literal prefix),
+  ;; start anchoring and full-match mode.
   (struct Vm (prog i64-vec) (ctab str) (s str) (n i64) (m i64) (k i64) (vis i64) (scr i64) (best i64) (stk i64)
-    (la i64) (lb i64) (pf str) (pf1 i64) (anch bool) (full bool))
+    (la i64) (lb i64) (pf str) (pf1 i64) (lit str) (anch bool) (full bool))
+
+  ;; Search context of one call: the Pike VM context and, for subjects of at least dfa-min-input bytes, the DFA
+  ;; that bounds each match (with the prefilter on idle start states when the pattern has one).
+  (struct Srch (x Vm) (d dfa/Dfa) (use-dfa bool) (pf bool))
 
   ;; Longest accepted pattern in bytes.
-  (def max-pattern-len () -> i64 8192)
+  (def max-pattern-len () -> i64 (sx/max-pattern-len))
 
   ;; Most NFA instructions a compiled pattern may hold (bounds every search at O(N * 1000)).
-  (def max-states () -> i64 1000)
+  (def max-states () -> i64 (sx/max-states))
 
   ;; Largest count accepted in {m}, {m,} and {m,n}.
-  (def max-repeat () -> i64 1000)
+  (def max-repeat () -> i64 (sx/max-repeat))
 
   ;; Deepest accepted group nesting.
-  (def max-depth () -> i64 64)
+  (def max-depth () -> i64 (sx/max-depth))
 
   ;; Most capture groups a pattern may define.
-  (def max-groups () -> i64 32)
-
-  ;; Opcodes of the (op, a, b) program triples: consuming BYTE (a byte, b next) and CLASS (a table offset, b next),
-  ;; then MATCH, JMP (a target), SPLIT (a preferred, b other), SAVE (a slot) and ASSERT (a kind).
-  (def- op-byte () -> i64 0)
-
-  ;; Consuming opcode testing the class table at offset a.
-  (def- op-class () -> i64 1)
-
-  ;; Accepting opcode.
-  (def- op-match () -> i64 2)
-
-  ;; Unconditional jump opcode.
-  (def- op-jmp () -> i64 3)
-
-  ;; Prioritized fork opcode.
-  (def- op-split () -> i64 4)
-
-  ;; Capture slot store opcode.
-  (def- op-save () -> i64 5)
-
-  ;; Zero-width assertion opcode; kinds: 1 \A, 2 $, 3 ^ (?m), 4 $ (?m), 5 \b, 6 \B, 7 \z.
-  (def- op-assert () -> i64 6)
-
-  ;; ---------------------------------------------------------------------------
-  ;; Byte sets (8 words of 32 bits)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Set with no members.
-  (def- set-empty () -> i64-vec
-    (i64-vec-make 8 0))
-
-  ;; True when byte b belongs to the set.
-  (def- set-has ((st i64-vec) (b i64)) -> bool
-    (fx> (fxand (at st (fxshr b 5)) (fxshl 1 (fxand b 31))) 0))
-
-  ;; Set with byte b added.
-  (def- set-add ((st i64-vec) (b i64)) -> i64-vec
-    (let ((w (fxshr b 5)))
-      (put st w (fxor (at st w) (fxshl 1 (fxand b 31))))))
-
-  ;; Set with every byte of lo..hi added.
-  (def- set-add-range ((st i64-vec) (lo i64) (hi i64)) -> i64-vec
-    (if (fx> lo hi) st (set-add-range (set-add st lo) (fx+ lo 1) hi)))
-
-  ;; Union of two sets, word by word from w.
-  (def- set-union ((a i64-vec) (b i64-vec) (w i64)) -> i64-vec
-    (if (fx>= w 8) a (set-union (put a w (fxor (at a w) (at b w))) b (fx+ w 1))))
-
-  ;; Complement of a set, word by word from w.
-  (def- set-negate ((a i64-vec) (w i64)) -> i64-vec
-    (if (fx>= w 8) a (set-negate (put a w (fxxor (at a w) 4294967295)) (fx+ w 1))))
-
-  ;; Set with the other ASCII case of each letter from byte b on added.
-  (def- set-fold ((a i64-vec) (b i64)) -> i64-vec
-    (cond
-      ((fx> b 122) a)
-      ((and (fx>= b 65) (fx<= b 90) (set-has a b)) (set-fold (set-add a (fx+ b 32)) (fx+ b 1)))
-      ((and (fx>= b 97) (set-has a b)) (set-fold (set-add a (fx- b 32)) (fx+ b 1)))
-      (t (set-fold a (fx+ b 1)))))
-
-  ;; Number of members from byte b on.
-  (def- set-count ((a i64-vec) (b i64) (acc i64)) -> i64
-    (if (fx> b 255) acc (set-count a (fx+ b 1) (if (set-has a b) (fx+ acc 1) acc))))
-
-  ;; Smallest member at or above b, or -1.
-  (def- set-first ((a i64-vec) (b i64)) -> i64
-    (cond
-      ((fx> b 255) -1)
-      ((set-has a b) b)
-      (t (set-first a (fx+ b 1)))))
-
-  ;; Set of the ASCII decimal digits.
-  (def- set-digit () -> i64-vec
-    (set-add-range (set-empty) 48 57))
-
-  ;; Set of the ASCII word bytes [A-Za-z0-9_].
-  (def- set-word () -> i64-vec
-    (set-add (set-add-range (set-add-range (set-digit) 65 90) 97 122) 95))
-
-  ;; Set of the ASCII whitespace bytes space, \t, \n, \v, \f and \r.
-  (def- set-space () -> i64-vec
-    (set-add (set-add-range (set-empty) 9 13) 32))
-
-  ;; Set of every byte except \n.
-  (def- set-dot () -> i64-vec
-    (set-negate (set-add (set-empty) 10) 0))
-
-  ;; Set of every byte.
-  (def- set-all () -> i64-vec
-    (set-negate (set-empty) 0))
-
-  ;; 256-byte membership table (byte 1 for members, 0 otherwise) of a set.
-  (def- set-table ((a i64-vec)) -> str
-    (string-join (set-table-loop a 255 nil) ""))
-
-  ;; Table bytes for members b down to 0, prepended to acc.
-  (def- set-table-loop ((a i64-vec) (b i64) (acc (list str))) -> (list str)
-    (if (fx< b 0) acc (set-table-loop a (fx- b 1) (cons (if (set-has a b) (bytes-byte 1) (bytes-byte 0)) acc))))
+  (def max-groups () -> i64 (sx/max-groups))
 
   ;; True for an ASCII word byte.
   (def- word-byte-p ((c i64)) -> bool
     (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
-
-  ;; True for an ASCII letter or digit.
-  (def- alnum-p ((c i64)) -> bool
-    (and (word-byte-p c) (not (fx= c 95))))
-
-  ;; True for an ASCII decimal digit.
-  (def- digit-p ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 57)))
-
-  ;; Value 0..15 of an ASCII hex digit, or -1.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((digit-p c) (fx- c 48))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      (t -1)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Parser
-  ;; ---------------------------------------------------------------------------
-
-  ;; Parser step binder: binds the POk fields of expr to vars (node, state, quantifiable) for body, and returns a
-  ;; PErr as is; expands to the match form it replaces.
-  (defmacro p-let (vars expr body)
-    (list 'match expr (list (list 'PErr 'p-let-err) (list 'PErr 'p-let-err)) (list (cons 'POk vars) body)))
-
-  ;; Error result naming the offending pattern offset.
-  (def- perr-at ((msg str) (pos i64)) -> Pr
-    (PErr (cat "regex: " msg " at offset " (str pos))))
-
-  ;; True when the case-insensitive flag is active.
-  (def- fl-i ((fl i64)) -> bool
-    (fx> (fxand fl 1) 0))
-
-  ;; True when the multiline flag is active.
-  (def- fl-m ((fl i64)) -> bool
-    (fx> (fxand fl 2) 0))
-
-  ;; True when the dot-all flag is active.
-  (def- fl-s ((fl i64)) -> bool
-    (fx> (fxand fl 4) 0))
-
-  ;; Flag bit of an inline flag letter i, m or s, or 0.
-  (def- flag-bit ((c i64)) -> i64
-    (cond
-      ((fx= c 105) 1)
-      ((fx= c 109) 2)
-      ((fx= c 115) 4)
-      (t 0)))
-
-  ;; Node for literal byte c: a two-member set for a letter under (?i), else the byte itself.
-  (def- lit-node ((c i64) (fl i64)) -> Node
-    (if (and (fl-i fl) (alnum-p c) (not (digit-p c)))
-      (NSet (set-fold (set-add (set-empty) c) 65))
-      (NLit c)))
-
-  ;; Node for a byte set, folding letter case under (?i).
-  (def- set-node ((st i64-vec) (fl i64)) -> Node
-    (NSet (if (fl-i fl) (set-fold st 65) st)))
-
-  ;; One alternative as itself, several as an alternation.
-  (def- mk-alt ((xs (list Node))) -> Node
-    (if (and (pairp xs) (null (cdr xs))) (car xs) (NAlt xs)))
-
-  ;; Empty, single or multi-item concatenation.
-  (def- mk-cat ((xs (list Node))) -> Node
-    (cond
-      ((null xs) (NEmpty))
-      ((null (cdr xs)) (car xs))
-      (t (NCat xs))))
-
-  ;; True for the empty node, which a concatenation drops.
-  (def- empty-node-p ((nd Node)) -> bool
-    (match nd
-      ((NEmpty) t)
-      (_ nil)))
-
-  ;; Parses alternatives separated by '|' up to ')' or the end; inline flags carry into later alternatives.
-  (def- p-alt ((s str) (st Ps) (acc (list Node))) -> Pr
-    (p-let (nd st1 _r) (p-cat s st nil)
-      (let ((i (ps-pos st1)))
-        (if (and (fx< i (len s)) (fx= (byte s i) 124))
-          (p-alt s (ps-with-pos st1 (fx+ i 1)) (cons nd acc))
-          (POk (mk-alt (reverse (cons nd acc))) st1 t)))))
-
-  ;; Parses repeated atoms up to '|', ')' or the end.
-  (def- p-cat ((s str) (st Ps) (acc (list Node))) -> Pr
-    (let ((i (ps-pos st)))
-      (if (or (fx>= i (len s)) (fx= (byte s i) 124) (fx= (byte s i) 41))
-        (POk (mk-cat (reverse acc)) st t)
-        (p-let (nd st1 _r) (p-rep s st) (p-cat s st1 (if (empty-node-p nd) acc (cons nd acc)))))))
-
-  ;; Parses one atom and its quantifier, if any.
-  (def- p-rep ((s str) (st Ps)) -> Pr
-    (p-let (nd st1 rep-ok) (p-atom s st) (p-quant s nd st1 rep-ok)))
-
-  ;; True when byte c starts a quantifier.
-  (def- quant-byte-p ((c i64)) -> bool
-    (or (fx= c 42) (fx= c 43) (fx= c 63) (fx= c 123)))
-
-  ;; Applies a quantifier starting at the state's offset to nd, if one follows.
-  (def- p-quant ((s str) (nd Node) (st Ps) (rep-ok bool)) -> Pr
-    (let ((i (ps-pos st)))
-      (if (fx>= i (len s))
-        (POk nd st t)
-        (let ((c (byte s i)))
-          (cond
-            ((fx= c 42) (q-apply s nd st rep-ok 0 -1 (fx+ i 1) i))
-            ((fx= c 43) (q-apply s nd st rep-ok 1 -1 (fx+ i 1) i))
-            ((fx= c 63) (q-apply s nd st rep-ok 0 1 (fx+ i 1) i))
-            ((fx= c 123) (q-brace s nd st rep-ok i))
-            (t (POk nd st t)))))))
-
-  ;; Builds the repetition of nd for a quantifier at qpos ending before offset j, honoring a lazy '?' suffix. A {0}
-  ;; repeat or a repeat of an empty body matches only empty, so it collapses to NEmpty (groups under {0} stay unset).
-  (def- q-apply ((s str) (nd Node) (st Ps) (rep-ok bool) (lo i64) (hi i64) (j i64) (qpos i64)) -> Pr
-    (if (not rep-ok)
-      (perr-at "nothing to repeat" qpos)
-      (let* ((n (len s))
-             (lazy (and (fx< j n) (fx= (byte s j) 63)))
-             (k (if lazy (fx+ j 1) j)))
-        (cond
-          ((and (fx< k n) (quant-byte-p (byte s k))) (perr-at "multiple repeat" k))
-          ((or (fx= hi 0) (empty-node-p nd)) (POk (NEmpty) (ps-with-pos st k) t))
-          (t (POk (NRep nd lo hi (not lazy)) (ps-with-pos st k) t))))))
-
-  ;; Offset of the first non-digit byte at or after i.
-  (def- digits-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (digit-p (byte s i))) (digits-end s (fx+ i 1) n) i))
-
-  ;; Decimal value of s[i..e), saturating above 100000 so huge counts never become BigInts.
-  (def- digits-val ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (if (or (fx>= i e) (fx> acc 100000)) acc (digits-val s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
-
-  ;; Parses a counted repetition {m}, {m,}, {m,n} or {,n} whose '{' is at offset i ({,} with no count is an error).
-  (def- q-brace ((s str) (nd Node) (st Ps) (rep-ok bool) (i i64)) -> Pr
-    (let* ((n (len s))
-           (a-end (digits-end s (fx+ i 1) n))
-           (has-lo (fx> a-end (fx+ i 1)))
-           (lo (if has-lo (digits-val s (fx+ i 1) a-end 0) 0)))
-      (cond
-        ((fx>= a-end n) (perr-at "invalid repetition (escape a literal { as \\{)" i))
-        ((and (fx= (byte s a-end) 125) has-lo) (q-check s nd st rep-ok lo lo (fx+ a-end 1) i))
-        ((fx= (byte s a-end) 44)
-         (let* ((b-end (digits-end s (fx+ a-end 1) n))
-                (has-hi (fx> b-end (fx+ a-end 1)))
-                (hi (if has-hi (digits-val s (fx+ a-end 1) b-end 0) -1)))
-           (if (and (or has-lo has-hi) (fx< b-end n) (fx= (byte s b-end) 125))
-             (q-check s nd st rep-ok lo hi (fx+ b-end 1) i)
-             (perr-at "invalid repetition (escape a literal { as \\{)" i))))
-        (t (perr-at "invalid repetition (escape a literal { as \\{)" i)))))
-
-  ;; Validates counted repetition bounds before applying them.
-  (def- q-check ((s str) (nd Node) (st Ps) (rep-ok bool) (lo i64) (hi i64) (j i64) (qpos i64)) -> Pr
-    (cond
-      ((or (fx> lo (max-repeat)) (fx> hi (max-repeat)))
-       (perr-at (cat "repetition count above " (str (max-repeat))) qpos))
-      ((and (fx>= hi 0) (fx> lo hi)) (perr-at "min repeat greater than max repeat" qpos))
-      (t (q-apply s nd st rep-ok lo hi j qpos))))
-
-  ;; Parses one atom at the state's offset (never at '|' or ')').
-  (def- p-atom ((s str) (st Ps)) -> Pr
-    (let* ((i (ps-pos st))
-           (c (byte s i))
-           (fl (ps-fl st))
-           (st1 (ps-with-pos st (fx+ i 1))))
-      (cond
-        ((fx= c 40) (p-group s st i))
-        ((fx= c 91) (p-class s st1 i))
-        ((fx= c 46) (POk (NSet (if (fl-s fl) (set-all) (set-dot))) st1 t))
-        ((fx= c 94) (POk (NAssert (if (fl-m fl) 3 1)) st1 nil))
-        ((fx= c 36) (POk (NAssert (if (fl-m fl) 4 2)) st1 nil))
-        ((fx= c 92) (p-escape s st i))
-        ((or (fx= c 42) (fx= c 43) (fx= c 63)) (perr-at "nothing to repeat" i))
-        ((fx= c 123) (perr-at "nothing to repeat or unescaped { (escape a literal { as \\{)" i))
-        (t (POk (lit-node c fl) st1 t)))))
-
-  ;; Parses a group whose '(' is at offset open.
-  (def- p-group ((s str) (st Ps) (open i64)) -> Pr
-    (let ((j (fx+ open 1)))
-      (cond
-        ((fx>= (ps-depth st) (max-depth)) (perr-at (cat "groups nested deeper than " (str (max-depth))) open))
-        ((and (fx< j (len s)) (fx= (byte s j) 63)) (p-ext s st open))
-        ((fx>= (ps-ng st) (max-groups)) (perr-at (cat "more than " (str (max-groups)) " capture groups") open))
-        (t
-         (let ((g (fx+ (ps-ng st) 1)))
-           (p-body s (make-ps j g (ps-fl st) (fx+ (ps-depth st) 1)) open (ps-fl st) (ps-depth st) g))))))
-
-  ;; Parses a group body up to its ')', restoring the outer flags and depth; g > 0 wraps a capture group.
-  (def- p-body ((s str) (st Ps) (open i64) (fl i64) (depth i64) (g i64)) -> Pr
-    (p-let (nd st1 _r) (p-alt s st nil)
-      (let ((i (ps-pos st1)))
-        (if (and (fx< i (len s)) (fx= (byte s i) 41))
-          (POk (if (fx> g 0) (NGroup g nd) nd) (make-ps (fx+ i 1) (ps-ng st1) fl depth) t)
-          (perr-at "missing ), unterminated group" open)))))
-
-  ;; Parses a '(?' extension group: non-capturing, scoped or inline flags; rejects lookaround and named groups.
-  (def- p-ext ((s str) (st Ps) (open i64)) -> Pr
-    (let* ((n (len s))
-           (j (fx+ open 2)))
-      (if (fx>= j n)
-        (perr-at "unexpected end of pattern" j)
-        (let ((c (byte s j))
-              (c2 (if (fx< (fx+ j 1) n) (byte s (fx+ j 1)) -1)))
-          (cond
-            ((fx= c 58)
-             (p-body s (make-ps (fx+ j 1) (ps-ng st) (ps-fl st) (fx+ (ps-depth st) 1)) open (ps-fl st) (ps-depth st) 0))
-            ((or (fx= c 61) (fx= c 33) (and (fx= c 60) (or (fx= c2 61) (fx= c2 33))))
-             (perr-at "lookaround assertions are not supported" open))
-            ((or (fx= c 60) (fx= c 80) (fx= c 39)) (perr-at "named groups are not supported" open))
-            (t (p-flags s st open j 0 0 nil)))))))
-
-  ;; Flags fl with the on bits set and the off bits cleared.
-  (def- apply-flags ((fl i64) (on i64) (off i64)) -> i64
-    (fxand (fxor fl on) (fxxor 7 off)))
-
-  ;; Parses inline flags from offset j: ')' sets them for the rest of the group, ':' scopes them to a new group.
-  (def- p-flags ((s str) (st Ps) (open i64) (j i64) (on i64) (off i64) (neg bool)) -> Pr
-    (if (fx>= j (len s))
-      (perr-at "missing ), unterminated group" open)
-      (let* ((c (byte s j))
-             (bit (flag-bit c)))
-        (cond
-          ((and (fx> bit 0) neg) (p-flags s st open (fx+ j 1) on (fxor off bit) neg))
-          ((fx> bit 0) (p-flags s st open (fx+ j 1) (fxor on bit) off neg))
-          ((and (fx= c 45) (not neg)) (p-flags s st open (fx+ j 1) on off t))
-          ((and (or (fx= c 41) (fx= c 58)) (or (and (fx= on 0) (fx= off 0)) (and neg (fx= off 0))))
-           (perr-at "missing flag" j))
-          ((fx> (fxand on off) 0) (perr-at "flag turned on and off" j))
-          ((fx= c 41) (POk (NEmpty) (make-ps (fx+ j 1) (ps-ng st) (apply-flags (ps-fl st) on off) (ps-depth st)) nil))
-          ((fx= c 58)
-           (p-body s (make-ps (fx+ j 1) (ps-ng st) (apply-flags (ps-fl st) on off) (fx+ (ps-depth st) 1)) open
-                   (ps-fl st) (ps-depth st) 0))
-          (t (perr-at "unknown flag or group syntax" j))))))
-
-  ;; Parses an escape outside a class whose backslash is at offset i.
-  (def- p-escape ((s str) (st Ps) (i i64)) -> Pr
-    (let ((j (fx+ i 1)))
-      (if (fx>= j (len s))
-        (perr-at "trailing backslash" i)
-        (let ((c (byte s j))
-              (st2 (ps-with-pos st (fx+ j 1))))
-          (cond
-            ((fx= c 98) (POk (NAssert 5) st2 nil))
-            ((fx= c 66) (POk (NAssert 6) st2 nil))
-            ((fx= c 65) (POk (NAssert 1) st2 nil))
-            ((fx= c 122) (POk (NAssert 7) st2 nil))
-            ((fx= c 90) (perr-at "\\Z is not supported (use \\z for the end of text)" i))
-            (t
-             (match (esc-common s i)
-               ((EErr e) (PErr e))
-               ((EByte b nx) (POk (lit-node b (ps-fl st)) (ps-with-pos st nx) t))
-               ((ESet bits nx) (POk (set-node bits (ps-fl st)) (ps-with-pos st nx) t)))))))))
-
-  ;; Error escape result naming offset i.
-  (def- esc-err ((msg str) (i i64)) -> Esc
-    (EErr (cat "regex: " msg " at offset " (str i))))
-
-  ;; Decodes the escape whose backslash is at offset i (the caller checked a byte follows it).
-  (def- esc-common ((s str) (i i64)) -> Esc
-    (let* ((n (len s))
-           (j (fx+ i 1))
-           (c (byte s j))
-           (nx (fx+ j 1)))
-      (cond
-        ((fx= c 100) (ESet (set-digit) nx))
-        ((fx= c 68) (ESet (set-negate (set-digit) 0) nx))
-        ((fx= c 119) (ESet (set-word) nx))
-        ((fx= c 87) (ESet (set-negate (set-word) 0) nx))
-        ((fx= c 115) (ESet (set-space) nx))
-        ((fx= c 83) (ESet (set-negate (set-space) 0) nx))
-        ((fx= c 110) (EByte 10 nx))
-        ((fx= c 114) (EByte 13 nx))
-        ((fx= c 116) (EByte 9 nx))
-        ((fx= c 102) (EByte 12 nx))
-        ((fx= c 118) (EByte 11 nx))
-        ((fx= c 97) (EByte 7 nx))
-        ((fx= c 48)
-         (if (and (fx< nx n) (digit-p (byte s nx)))
-           (esc-err "octal escapes are not supported (use \\xHH)" i)
-           (EByte 0 nx)))
-        ((digit-p c) (esc-err "backreferences are not supported" i))
-        ((fx= c 120)
-         (let ((h1 (if (fx< nx n) (hex-val (byte s nx)) -1))
-               (h2 (if (fx< (fx+ nx 1) n) (hex-val (byte s (fx+ nx 1))) -1)))
-           (if (or (fx< h1 0) (fx< h2 0))
-             (esc-err "incomplete escape \\x (expected two hex digits)" i)
-             (EByte (fx+ (fx* h1 16) h2) (fx+ nx 2)))))
-        ((alnum-p c) (esc-err (cat "bad escape \\" (bytes-byte c)) i))
-        (t (EByte c nx)))))
-
-  ;; Parses a bracket expression whose '[' is at offset open; st is positioned just after it.
-  (def- p-class ((s str) (st Ps) (open i64)) -> Pr
-    (let* ((i (ps-pos st))
-           (neg (and (fx< i (len s)) (fx= (byte s i) 94))))
-      (p-class-loop s st open neg (if neg (fx+ i 1) i) (set-empty) t)))
-
-  ;; Finishes a class: folds case under (?i), then complements a negated class.
-  (def- class-done ((st Ps) (neg bool) (acc i64-vec) (i i64)) -> Pr
-    (let ((folded (if (fl-i (ps-fl st)) (set-fold acc 65) acc)))
-      (POk (NSet (if neg (set-negate folded 0) folded)) (ps-with-pos st i) t)))
-
-  ;; Adds class items from offset i up to the closing ']' (a ']' first in the class is literal).
-  (def- p-class-loop ((s str) (st Ps) (open i64) (neg bool) (i i64) (acc i64-vec) (first bool)) -> Pr
-    (let ((n (len s)))
-      (cond
-        ((fx>= i n) (perr-at "unterminated character set" open))
-        ((and (fx= (byte s i) 93) (not first)) (class-done st neg acc (fx+ i 1)))
-        (t
-         (match (class-item s i)
-           ((EErr e) (PErr e))
-           ((ESet bits nx)
-            (if (and (fx< (fx+ nx 1) n) (fx= (byte s nx) 45) (not (fx= (byte s (fx+ nx 1)) 93)))
-              (perr-at "bad character range" i)
-              (p-class-loop s st open neg nx (set-union acc bits 0) nil)))
-           ((EByte lo nx)
-            (if (and (fx< (fx+ nx 1) n) (fx= (byte s nx) 45) (not (fx= (byte s (fx+ nx 1)) 93)))
-              (match (class-item s (fx+ nx 1))
-                ((EErr e) (PErr e))
-                ((ESet _b _nx2) (perr-at "bad character range" i))
-                ((EByte hi nx2)
-                 (if (fx> lo hi)
-                   (perr-at "bad character range" i)
-                   (p-class-loop s st open neg nx2 (set-add-range acc lo hi) nil))))
-              (p-class-loop s st open neg nx (set-add acc lo) nil))))))))
-
-  ;; Decodes one class member at offset i: a byte, an escape (\b is backspace) or a class escape.
-  (def- class-item ((s str) (i i64)) -> Esc
-    (let ((c (byte s i)))
-      (cond
-        ((not (fx= c 92)) (EByte c (fx+ i 1)))
-        ((fx>= (fx+ i 1) (len s)) (esc-err "unterminated character set" i))
-        ((fx= (byte s (fx+ i 1)) 98) (EByte 8 (fx+ i 2)))
-        (t (esc-common s i)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; NFA compiler
-  ;; ---------------------------------------------------------------------------
-
-  ;; True when nd can match without consuming input (assertions count as passable).
-  (def- nullable ((nd Node)) -> bool
-    (match nd
-      ((NEmpty) t)
-      ((NLit _b) nil)
-      ((NSet _bits) nil)
-      ((NAssert _k) t)
-      ((NCat xs) (all-nullable xs))
-      ((NAlt xs) (any-nullable xs))
-      ((NGroup _g x) (nullable x))
-      ((NRep x lo _hi _greedy) (or (fx= lo 0) (nullable x)))))
-
-  ;; True when every node of xs is nullable (a loop, so long concatenations use constant stack).
-  (def- all-nullable ((xs (list Node))) -> bool
-    (cond
-      ((null xs) t)
-      ((nullable (car xs)) (all-nullable (cdr xs)))
-      (t nil)))
-
-  ;; True when some node of xs is nullable.
-  (def- any-nullable ((xs (list Node))) -> bool
-    (cond
-      ((null xs) nil)
-      ((nullable (car xs)) t)
-      (t (any-nullable (cdr xs)))))
-
-  ;; Instruction count clamped just above the state limit, so nested repeats never overflow.
-  (def- sat ((x i64)) -> i64
-    (if (fx> x (max-states)) (fx+ (max-states) 1) x))
-
-  ;; Number of instructions emit-node produces for nd (saturated).
-  (def- node-size ((nd Node)) -> i64
-    (match nd
-      ((NEmpty) 0)
-      ((NLit _b) 1)
-      ((NSet _bits) 1)
-      ((NAssert _k) 1)
-      ((NCat xs) (sum-sizes xs 0))
-      ((NAlt xs) (sat (fx+ (sum-sizes xs 0) (fx* 2 (fx- (length xs) 1)))))
-      ((NGroup _g x) (sat (fx+ (node-size x) 2)))
-      ((NRep x lo hi _greedy) (rep-size (node-size x) (nullable x) lo hi))))
-
-  ;; Saturated sum of the sizes of xs.
-  (def- sum-sizes ((xs (list Node)) (acc i64)) -> i64
-    (if (null xs) acc (sum-sizes (cdr xs) (sat (fx+ acc (node-size (car xs)))))))
-
-  ;; Size of a repetition of a body of size sz (nullable bodies get a second copy per optional iteration).
-  (def- rep-size ((sz i64) (nb bool) (lo i64) (hi i64)) -> i64
-    (sat (cond
-           ((and (fx< hi 0) (fx= lo 0)) (if nb (fx+ (fx* 2 sz) 3) (fx+ sz 2)))
-           ((fx< hi 0) (if nb (fx+ (fx* lo sz) (fx+ (fx* 2 sz) 3)) (fx+ (fx* lo sz) 1)))
-           ((fx= hi lo) (fx* lo sz))
-           (nb (fx+ (fx* lo sz) (fx+ (fx* (fx- (fx- hi lo) 1) (fx+ (fx* 2 sz) 2)) (fx+ sz 1))))
-           (t (fx+ (fx* lo sz) (fx* (fx- hi lo) (fx+ sz 1)))))))
-
-  ;; Emitter with instruction (op, a, b) appended.
-  (def- emit ((em Asm) (op i64) (a i64) (b i64)) -> Asm
-    (make-asm (cons b (cons a (cons op (asm-code em)))) (fx+ (asm-pc em) 1) (asm-tabs em) (asm-tix em) (asm-tlen em)))
-
-  ;; Emitter with a 256-byte class table interned (identical tables are shared).
-  (def- intern-table ((em Asm) (tab str)) -> Asm
-    (if (has (asm-tix em) tab)
-      em
-      (make-asm (asm-code em) (asm-pc em) (cons tab (asm-tabs em)) (put (asm-tix em) tab (asm-tlen em))
-               (fx+ (asm-tlen em) 256))))
-
-  ;; Emits a consuming test of set bits: BYTE for one member, else CLASS over its table.
-  (def- emit-set ((em Asm) (bits i64-vec) (dl i64)) -> Asm
-    (let ((next (fx+ (fx+ (asm-pc em) 1) dl)))
-      (if (fx= (set-count bits 0 0) 1)
-        (emit em (op-byte) (set-first bits 0) next)
-        (let* ((tab (set-table bits))
-               (em1 (intern-table em tab)))
-          (emit em1 (op-class) (get-or (asm-tix em1) tab 0) next)))))
-
-  ;; Emits nd; consuming instructions continue at their pc + 1 + dl (dl moves them into a non-empty iteration copy).
-  (def- emit-node ((em Asm) (nd Node) (dl i64)) -> Asm
-    (match nd
-      ((NEmpty) em)
-      ((NLit b) (emit em (op-byte) b (fx+ (fx+ (asm-pc em) 1) dl)))
-      ((NSet bits) (emit-set em bits dl))
-      ((NAssert k) (emit em (op-assert) k 0))
-      ((NCat xs) (emit-list em xs dl))
-      ((NAlt xs) (emit-alt em xs dl (fx+ (asm-pc em) (node-size nd))))
-      ((NGroup g x) (emit (emit-node (emit em (op-save) (fx* 2 g) 0) x dl) (op-save) (fx+ (fx* 2 g) 1) 0))
-      ((NRep x lo hi greedy) (emit-rep em x lo hi greedy dl))))
-
-  ;; Emits each node of xs in order.
-  (def- emit-list ((em Asm) (xs (list Node)) (dl i64)) -> Asm
-    (if (null xs) em (emit-list (emit-node em (car xs) dl) (cdr xs) dl)))
-
-  ;; Emits alternatives that all continue at pc end: a SPLIT before each but the last, a JMP end after each.
-  (def- emit-alt ((em Asm) (xs (list Node)) (dl i64) (end i64)) -> Asm
-    (if (null (cdr xs))
-      (emit-node em (car xs) dl)
-      (let* ((pc (asm-pc em))
-             (next (fx+ pc (fx+ (node-size (car xs)) 2)))
-             (em1 (emit-node (emit em (op-split) (fx+ pc 1) next) (car xs) dl)))
-        (emit-alt (emit em1 (op-jmp) end 0) (cdr xs) dl end))))
-
-  ;; Emits a SPLIT preferring pc pref when greedy, else pc other.
-  (def- emit-split ((em Asm) (pref i64) (other i64) (greedy bool)) -> Asm
-    (if greedy (emit em (op-split) pref other) (emit em (op-split) other pref)))
-
-  ;; Emits repeat body x of size sz; a zero-size body emits no instructions, so it is skipped without walking it.
-  (def- emit-body ((em Asm) (x Node) (sz i64) (dl i64)) -> Asm
-    (if (fx= sz 0) em (emit-node em x dl)))
-
-  ;; Emits count copies of body x of size sz (none for a zero-size body, so nested zero-size repeats cost O(1)).
-  (def- emit-copies ((em Asm) (x Node) (sz i64) (count i64) (dl i64)) -> Asm
-    (if (or (fx<= count 0) (fx= sz 0)) em (emit-copies (emit-node em x dl) x sz (fx- count 1) dl)))
-
-  ;; Emits x{lo,hi} (hi -1 when unbounded); a zero-size repetition emits nothing.
-  (def- emit-rep ((em Asm) (x Node) (lo i64) (hi i64) (greedy bool) (dl i64)) -> Asm
-    (let ((sz (node-size x))
-          (nb (nullable x)))
-      (cond
-        ((fx= (rep-size sz nb lo hi) 0) em)
-        ((and (fx< hi 0) (fx>= lo 1) (not nb))
-         (let* ((em1 (emit-copies em x sz (fx- lo 1) dl))
-                (b (asm-pc em1))
-                (em2 (emit-body em1 x sz dl)))
-           (emit-split em2 b (fx+ (asm-pc em2) 1) greedy)))
-        ((fx< hi 0) (emit-star (emit-copies em x sz lo dl) x sz nb greedy dl))
-        (t (emit-opt (emit-copies em x sz lo dl) x sz nb greedy dl (fx- hi lo))))))
-
-  ;; Emits an unbounded loop of x; a nullable body gets two copies (A until a byte is consumed, then R) so an empty
-  ;; iteration leaves the loop, as in Python and Perl: Q: SPLIT A,T; A: x; JMP T; R: x; P: SPLIT A,T; T.
-  (def- emit-star ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64)) -> Asm
-    (let* ((q (asm-pc em))
-           (a (fx+ q 1)))
-      (if nb
-        (let* ((t-pc (fx+ q (fx+ (fx* 2 sz) 3)))
-               (em1 (emit-body (emit-split em a t-pc greedy) x sz (fx+ dl (fx+ sz 1))))
-               (em2 (emit-body (emit em1 (op-jmp) t-pc 0) x sz dl)))
-          (emit-split em2 a t-pc greedy))
-        (let* ((t-pc (fx+ q (fx+ sz 2)))
-               (em1 (emit-body (emit-split em a t-pc greedy) x sz dl)))
-          (emit-split em1 a t-pc greedy)))))
-
-  ;; Emits k optional copies of x that all exit to one end; with a nullable body each copy but the last has an A
-  ;; copy whose empty completion exits and an R copy that falls into the next optional copy.
-  (def- emit-opt ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64)) -> Asm
-    (if (fx<= k 0)
-      em
-      (let ((end (if nb
-                   (fx+ (asm-pc em) (fx+ (fx* (fx- k 1) (fx+ (fx* 2 sz) 2)) (fx+ sz 1)))
-                   (fx+ (asm-pc em) (fx* k (fx+ sz 1))))))
-        (emit-opt-loop em x sz nb greedy dl k end))))
-
-  ;; Emits the remaining k optional copies continuing at end.
-  (def- emit-opt-loop ((em Asm) (x Node) (sz i64) (nb bool) (greedy bool) (dl i64) (k i64) (end i64)) -> Asm
-    (if (fx<= k 0)
-      em
-      (let* ((c (asm-pc em))
-             (em1 (emit-split em (fx+ c 1) end greedy)))
-        (if (and nb (fx> k 1))
-          (let* ((em2 (emit-body em1 x sz (fx+ dl (fx+ sz 1))))
-                 (em3 (emit-body (emit em2 (op-jmp) end 0) x sz dl)))
-            (emit-opt-loop em3 x sz nb greedy dl (fx- k 1) end))
-          (emit-opt-loop (emit-body em1 x sz dl) x sz nb greedy dl (fx- k 1) end)))))
-
-  ;; Bytes a match can start with, gathered over epsilon edges from the pcs on stack (assertions are passable);
-  ;; nil when MATCH is reachable without consuming.
-  (def- first-scan ((prog i64-vec) (ctab str) (stack (list i64)) (seen (map i64 bool)) (bits i64-vec)) -> (? i64-vec)
-    (if (null stack)
-      bits
-      (let* ((pc (car stack))
-             (rest (cdr stack))
-             (o (fx* 3 pc))
-             (op (at prog o))
-             (a (at prog (fx+ o 1))))
-        (cond
-          ((has seen pc) (first-scan prog ctab rest seen bits))
-          ((fx= op (op-match)) nil)
-          ((fx= op (op-byte)) (first-scan prog ctab rest (put seen pc t) (set-add bits a)))
-          ((fx= op (op-class)) (first-scan prog ctab rest (put seen pc t) (table-union bits ctab a 0)))
-          ((fx= op (op-jmp)) (first-scan prog ctab (cons a rest) (put seen pc t) bits))
-          ((fx= op (op-split)) (first-scan prog ctab (cons a (cons (at prog (fx+ o 2)) rest)) (put seen pc t) bits))
-          (t (first-scan prog ctab (cons (fx+ pc 1) rest) (put seen pc t) bits))))))
-
-  ;; Set bits with the members of the class table at offset off added, from byte b on.
-  (def- table-union ((bits i64-vec) (ctab str) (off i64) (b i64)) -> i64-vec
-    (cond
-      ((fx> b 255) bits)
-      ((fx= (byte ctab (fx+ off b)) 1) (table-union (set-add bits b) ctab off (fx+ b 1)))
-      (t (table-union bits ctab off (fx+ b 1)))))
-
-  ;; True when some consuming or MATCH instruction is reachable from stack without passing \A.
-  (def- anchor-scan ((prog i64-vec) (stack (list i64)) (seen (map i64 bool))) -> bool
-    (if (null stack)
-      nil
-      (let* ((pc (car stack))
-             (rest (cdr stack))
-             (o (fx* 3 pc))
-             (op (at prog o)))
-        (cond
-          ((has seen pc) (anchor-scan prog rest seen))
-          ((fx<= op (op-match)) t)
-          ((fx= op (op-jmp)) (anchor-scan prog (cons (at prog (fx+ o 1)) rest) (put seen pc t)))
-          ((fx= op (op-split)) (anchor-scan prog (cons (at prog (fx+ o 1)) (cons (at prog (fx+ o 2)) rest)) (put seen pc t)))
-          ((and (fx= op (op-assert)) (fx= (at prog (fx+ o 1)) 1)) (anchor-scan prog rest (put seen pc t)))
-          (t (anchor-scan prog (cons (fx+ pc 1) rest) (put seen pc t)))))))
-
-  ;; Builds the Regex for a parsed tree: SAVE 0, the tree, SAVE 1, MATCH, plus the prefilter and anchoring.
-  (def- compile-tree ((pattern str) (nd Node) (ng i64)) -> (r/Result Regex str)
-    (let ((total (fx+ (node-size nd) 3)))
-      (if (fx> total (max-states))
-        (r/Err (cat "regex: pattern needs more than " (str (max-states)) " NFA states"))
-        (let* (((tix0 (map str i64)) (map))
-               (em1 (emit (make-asm nil 0 nil tix0 0) (op-save) 0 0))
-               (em2 (emit-node em1 nd 0))
-               (em3 (emit (emit em2 (op-save) 1 0) (op-match) 0 0))
-               (prog (i64-vec-from-list (reverse (asm-code em3))))
-               (ctab (string-join (reverse (asm-tabs em3)) ""))
-               ((seen0 (map i64 bool)) (map))
-               (fs (first-scan prog ctab (list 0) seen0 (set-empty)))
-               (anch (not (anchor-scan prog (list 0) seen0)))
-               (cnt (if (null fs) 0 (set-count fs 0 0)))
-               (pf (if (or (null fs) (fx= cnt 256) (fx= cnt 1)) "" (set-table fs)))
-               (pf1 (if (and fs (fx= cnt 1)) (set-first fs 0) -1)))
-          (if (fx= (asm-pc em3) total)
-            (r/Ok (make-regex pattern prog ctab total ng pf pf1 anch (dfa-able prog 0 total)))
-            (r/Err "regex: internal error (NFA size mismatch)"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pike VM
   ;; ---------------------------------------------------------------------------
   ;; Memory is one unique i64-vec. Header: [0] [1] thread counts of lists A and B, [2] matched flag, [3] last visit
   ;; stamp, [4] k slots per thread, [5] m states, [6] scratch base, [7] best-match base, [8] subject length,
-  ;; [9] full-match flag. Then one visit stamp per state (from offset 16), lists A and B (thread pcs, then k slots
-  ;; per thread), k scratch slots, k best-match slots and the closure stack above a sentinel. Each list fill gets a
-  ;; fresh stamp and a state joins a list at most once per offset, so a search costs O(N * M) state visits. The hot
-  ;; loops read constants from the header rather than through struct accessors, which are calls.
+  ;; [9] full-match flag, [10..13] the backtracker region; words 16..95 are the DFA header (lib/exp/regex_dfa.aln). Then one visit stamp per state
+  ;; (from offset 96), lists A and B (thread pcs, then k slots per thread), k scratch slots, k best-match slots and
+  ;; the closure stack above a sentinel, followed by the DFA regions in DFA mode. Each list fill gets a fresh stamp
+  ;; and a state joins a list at most once per offset, so a search costs O(N * M) state visits. The hot loops read
+  ;; constants from the header rather than through struct accessors, which are calls.
 
   ;; Offset of the first visit stamp.
-  (def- vis0 () -> i64 16)
+  (def- vis0 () -> i64 96)
 
   ;; Closure stack sentinel below the first frame.
   (def- stack-base-mark () -> i64 -1000000)
@@ -759,15 +94,22 @@
            (scr (fx+ lb lsz))
            (best (fx+ scr k)))
       (make-vm (regex-prog re) (regex-ctab re) s (len s) m k (vis0) scr best (fx+ best k) la lb (regex-pf re)
-               (regex-pf1 re) (regex-anch re) full)))
+               (regex-pf1 re) (regex-lit re) (regex-anch re) full)))
 
-  ;; Fresh search memory for x: zeroed stamps, the header constants and the stack sentinel (the stack holds at
-  ;; most 2 entries per state plus one above it).
-  (def- vm-mem ((x Vm)) -> !i64-vec
-    (let (((mem !i64-vec) (i64-vec-make (fx+ (vm-stk x) (fx+ (fx* 3 (vm-m x)) 8)) 0)))
+  ;; Words the Pike VM memory of x takes (the stack holds at most 2 entries per state plus one above it).
+  (def- vm-words ((x Vm)) -> i64
+    (fx+ (vm-stk x) (fx+ (fx* 3 (vm-m x)) 8)))
+
+  ;; Fresh search memory of size words for x: zeroed stamps, the header constants and the stack sentinel.
+  (def- vm-init ((x Vm) (size i64)) -> !i64-vec
+    (let (((mem !i64-vec) (i64-vec-make size 0)))
       (put (put (put (put (put (put (put mem 4 (vm-k x)) 5 (vm-m x)) 6 (vm-scr x)) 7 (vm-best x)) 8 (vm-n x)) 9
                 (if (vm-full x) 1 0))
            (vm-stk x) (stack-base-mark))))
+
+  ;; Fresh Pike VM search memory for x.
+  (def- vm-mem ((x Vm)) -> !i64-vec
+    (vm-init x (vm-words x)))
 
   ;; Copies k slots from offset from to offset to.
   (def- copy-slots ((mem !i64-vec) (from i64) (to i64) (k i64)) -> !i64-vec
@@ -854,8 +196,9 @@
   (def- take-match ((mem !i64-vec) (l i64) (i i64)) -> !i64-vec
     (let* ((k (at mem 4))
            (from (fx+ (fx+ l (at mem 5)) (fx* i k)))
-           (to (at mem 7)))
-      (put (copy-slots mem from to k) 2 1)))
+           (to (at mem 7))
+           ((m1 !i64-vec) (copy-slots mem from to k)))
+      (put m1 2 1)))
 
   ;; Advances list l from thread i over byte c (-1 at the end) into list nl in priority order; an accepting MATCH
   ;; (at the end in full mode, never empty at noempty) ends the step and cuts lower-priority threads.
@@ -882,10 +225,12 @@
            (take-match mem l i))
           (t (step prog ctab s mem pos c l cl nl ncl (fx+ i 1) noempty sp gen))))))
 
-  ;; Next offset at or after pos where the first-byte prefilter allows a match to start, or -1.
+  ;; Next offset at or after pos where the prefilter allows a match to start (the literal prefix, the single first
+  ;; byte or the first-byte table), or -1.
   (def- skip-to ((x Vm) (pos i64)) -> i64
     (cond
       ((fx>= pos (vm-n x)) (if (or (fx>= (vm-pf1 x) 0) (fx> (len (vm-pf x)) 0)) -1 pos))
+      ((fx>= (len (vm-lit x)) 2) (string-find (vm-s x) (vm-lit x) pos))
       ((fx>= (vm-pf1 x) 0) (bytes-find-byte (vm-s x) pos (vm-pf1 x)))
       ((fx> (len (vm-pf x)) 0) (scan-first (vm-pf x) (vm-s x) pos (vm-n x)))
       (t pos)))
@@ -938,173 +283,193 @@
       (run x (vm-prog x) (vm-ctab x) (vm-s x) (vm-n x) (fx+ (vm-stk x) 1) (put (put (put (put mem 0 0) 1 0) 2 0) 3 gen) start
            (vm-la x) 0 (vm-lb x) 1 noempty seed-at gen)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Lazy DFA for yes/no searches
-  ;; ---------------------------------------------------------------------------
-  ;; Yes/no searches of at least dfa-min-input bytes run on a DFA built on demand when the program has no assertion
-  ;; other than \A. A DFA state is the set of consuming and MATCH states live at an offset, keyed by an accept byte
-  ;; and the sorted pcs (two bytes each); each transition is computed once in O(M) and cached in a map, and a cache
-  ;; that grows past dfa-max-states states or dfa-max-key-bytes key bytes is cleared, so a search stays O(N * M) and
-  ;; drops to one map lookup per byte once its states are cached. The unique i64-vec holds [1] the stamp
-  ;; generation, [3] the stack top after dfa-push, then one stamp per NFA state (from offset 8) and the stack.
+  ;; Search anchored at offset start (no empty match at noempty): the leftmost-first match beginning exactly there.
+  (def- search-at ((x Vm) (mem !i64-vec) (start i64) (noempty i64)) -> !i64-vec
+    (let ((gen (fx+ (at mem 3) 1)))
+      (run x (vm-prog x) (vm-ctab x) (vm-s x) (vm-n x) (fx+ (vm-stk x) 1) (put (put (put (put mem 0 0) 1 0) 2 0) 3 gen) start
+           (vm-la x) 0 (vm-lb x) 1 noempty start gen)))
 
-  ;; Shortest subject a yes/no search runs on the DFA (shorter ones use the Pike VM directly).
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded backtracker
+  ;; ---------------------------------------------------------------------------
+  ;; Fills the captures of a match whose start the DFAs found: a depth-first search from that start in the Pike VM's
+  ;; priority order (SPLIT tries its preferred branch first) that marks each (pc, offset) cell of the scanned span
+  ;; once in a bitset, so its first accepting path is the Pike VM's match and it costs O(M * span) without copying
+  ;; slots per thread. Header words 10..13 hold the bases of its bitset, its k current slots and its stack of 2-word
+  ;; frames ((pc, offset) for a pending branch, (-1 - slot, old value) for a slot to restore) and the stack end.
+
+  ;; Most (pc, offset) cells the backtracker marks; larger spans use the anchored Pike VM.
+  (def- bt-max-cells () -> i64 65536)
+
+  ;; Most stack frames the backtracker holds; a deeper search falls back to the anchored Pike VM.
+  (def- bt-max-frames () -> i64 4096)
+
+  ;; Bitset cells for m states over a subject of n bytes (a multiple of 32).
+  (def- bt-cells ((m i64) (n i64)) -> i64
+    (let ((c (fx* m (fx+ n 1))))
+      (fxand (fx+ (if (fx> c (bt-max-cells)) (bt-max-cells) c) 31) -32)))
+
+  ;; Stack frames for a bitset of cells cells.
+  (def- bt-frames ((cells i64)) -> i64
+    (let ((f (fx+ (fx* 2 cells) 8)))
+      (if (fx> f (bt-max-frames)) (bt-max-frames) f)))
+
+  ;; Words of the backtracker region of x.
+  (def- bt-words ((x Vm)) -> i64
+    (let ((cells (bt-cells (vm-m x) (vm-n x))))
+      (fx+ (fxshr cells 5) (fx+ (vm-k x) (fx* 2 (bt-frames cells))))))
+
+  ;; Records the backtracker region of x at offset p in the header.
+  (def- bt-init ((x Vm) (mem !i64-vec) (p i64)) -> !i64-vec
+    (let* ((cells (bt-cells (vm-m x) (vm-n x)))
+           (sl (fx+ p (fxshr cells 5)))
+           (sk (fx+ sl (vm-k x))))
+      (put (put (put (put mem 10 p) 11 sl) 12 sk) 13 (fx+ sk (fx* 2 (bt-frames cells))))))
+
+  ;; Backtracking search anchored at s0 over offsets up to lim (no empty match at noempty): mem[2] becomes 1 with the
+  ;; match's slots at vm-best, 0 without a match, or -1 when the span or the stack exceeds the region.
+  (def- bt-run ((x Vm) (mem !i64-vec) (s0 i64) (lim i64) (noempty i64)) -> !i64-vec
+    (let* ((cells (fx* (vm-m x) (fx+ (fx- lim s0) 1)))
+           (bs (at mem 10))
+           (sl (at mem 11))
+           (sk (at mem 12)))
+      (if (or (fx= bs 0) (fx> cells (fx* 32 (fx- sl bs))))
+        (put mem 2 -1)
+        (let* (((m1 !i64-vec) (fill-slots mem bs (fx+ (fxshr cells 5) 1) 0))
+               ((m2 !i64-vec) (fill-slots m1 sl (vm-k x) -1)))
+          (bt-step (vm-prog x) (vm-ctab x) (vm-s x) (vm-n x) m2 s0 lim noempty sk 0 s0)))))
+
+  ;; Takes the next pending frame: restores a slot, resumes a branch, or ends without a match.
+  (def- bt-pop ((prog i64-vec) (ctab str) (s str) (n i64) (mem !i64-vec) (s0 i64) (lim i64) (noempty i64) (sp i64))
+    -> !i64-vec
+    (if (fx<= sp (at mem 12))
+      (put mem 2 0)
+      (let ((w1 (at mem (fx- sp 2)))
+            (w2 (at mem (fx- sp 1)))
+            (sl (at mem 11)))
+        (if (fx< w1 0)
+          (bt-pop prog ctab s n (put mem (fx+ sl (fx- -1 w1)) w2) s0 lim noempty (fx- sp 2))
+          (bt-step prog ctab s n mem s0 lim noempty (fx- sp 2) w1 w2)))))
+
+  ;; Copies the current slots to the best-match slots and reports the match.
+  (def- bt-done ((mem !i64-vec)) -> !i64-vec
+    (let* ((sl (at mem 11))
+           (best (at mem 7))
+           (k (at mem 4))
+           ((m1 !i64-vec) (copy-slots mem sl best k)))
+      (put m1 2 1)))
+
+  ;; Runs instruction pc at offset pos unless its cell was marked: consumes, branches (pushing the other target),
+  ;; saves (pushing the old slot), tests assertions or accepts.
+  (def- bt-step ((prog i64-vec) (ctab str) (s str) (n i64) (mem !i64-vec) (s0 i64) (lim i64) (noempty i64) (sp i64)
+                 (pc i64) (pos i64)) -> !i64-vec
+    (if (fx> pos lim)
+      (put mem 2 -1)
+      (let* ((cell (fx+ (fx* (fx- pos s0) (at mem 5)) pc))
+             (wi (fx+ (at mem 10) (fxshr cell 5)))
+             (bit (fxshl 1 (fxand cell 31)))
+             (w (at mem wi)))
+        (if (fx> (fxand w bit) 0)
+          (bt-pop prog ctab s n mem s0 lim noempty sp)
+          (let* (((m0 !i64-vec) (put mem wi (fxor w bit)))
+                 (o (fx* 3 pc))
+                 (a (at prog (fx+ o 1)))
+                 (full (fx>= (fx+ sp 2) (at m0 13))))
+            (case (at prog o)
+              (0 (if (and (fx< pos n) (fx= (byte s pos) a))
+                   (bt-step prog ctab s n m0 s0 lim noempty sp (at prog (fx+ o 2)) (fx+ pos 1))
+                   (bt-pop prog ctab s n m0 s0 lim noempty sp)))
+              (1 (if (and (fx< pos n) (fx= (byte ctab (fx+ a (byte s pos))) 1))
+                   (bt-step prog ctab s n m0 s0 lim noempty sp (at prog (fx+ o 2)) (fx+ pos 1))
+                   (bt-pop prog ctab s n m0 s0 lim noempty sp)))
+              (2 (if (and (fx= pos noempty) (fx= s0 pos)) (bt-pop prog ctab s n m0 s0 lim noempty sp) (bt-done m0)))
+              (3 (bt-step prog ctab s n m0 s0 lim noempty sp a pos))
+              (4 (if full
+                   (put m0 2 -1)
+                   (bt-step prog ctab s n (put (put m0 sp (at prog (fx+ o 2))) (fx+ sp 1) pos) s0 lim noempty (fx+ sp 2) a
+                            pos)))
+              (5 (cond
+                   ((fx>= a (at m0 4)) (bt-step prog ctab s n m0 s0 lim noempty sp (fx+ pc 1) pos))
+                   (full (put m0 2 -1))
+                   (t (let* ((si (fx+ (at m0 11) a))
+                             (old (at m0 si)))
+                        (bt-step prog ctab s n (put (put (put m0 sp (fx- -1 a)) (fx+ sp 1) old) si pos) s0 lim noempty
+                                 (fx+ sp 2) (fx+ pc 1) pos)))))
+              (else (if (assert-ok a s n pos)
+                      (bt-step prog ctab s n m0 s0 lim noempty sp (fx+ pc 1) pos)
+                      (bt-pop prog ctab s n m0 s0 lim noempty sp)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Search strategy
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shortest subject searched on the DFAs (shorter ones use the Pike VM directly).
   (def- dfa-min-input () -> i64 256)
 
-  ;; Most DFA states cached before the cache is cleared.
-  (def- dfa-max-states () -> i64 2048)
+  ;; Search context over s keeping k slots per match (2 for spans only).
+  (def- srch-for ((re Regex) (s str) (k i64)) -> Srch
+    (make-srch (vm-for re s k nil) (regex-dfa re) (fx>= (len s) (dfa-min-input))
+               (and (not (regex-anch re)) (or (fx> (len (regex-lit re)) 0) (fx>= (regex-pf1 re) 0)))))
 
-  ;; Most state key bytes cached before the cache is cleared.
-  (def- dfa-max-key-bytes () -> i64 1048576)
+  ;; Fresh search memory for sr: the Pike VM memory, followed in DFA mode by the backtracker region (when captures
+  ;; are wanted) and the DFA regions.
+  (def- srch-mem ((sr Srch)) -> !i64-vec
+    (let* ((x (srch-x sr))
+           (p (vm-words x)))
+      (if (srch-use-dfa sr)
+        (let* ((bw (if (fx> (vm-k x) 2) (bt-words x) 0))
+               (q (fx+ p bw))
+               ((m0 !i64-vec) (vm-init x (fx+ q (dfa/dfa-words (srch-d sr)))))
+               ((m1 !i64-vec) (if (fx> bw 0) (bt-init x m0 p) m0)))
+          (dfa/dfa-setup (srch-d sr) m1 q (srch-pf sr)))
+        (vm-init x p))))
 
-  ;; DFA search context: program, class tables, subject and its length, NFA size, stack base, whether a start
-  ;; thread is seeded at every offset, full-match mode and the first-byte prefilter (table and single byte).
-  (struct Dfa (prog i64-vec) (ctab str) (s str) (n i64) (m i64) (stk i64) (seed-all bool) (full bool) (pf str)
-    (pf1 i64))
+  ;; DFA search from pos: the forward DFA finds the end of the leftmost-first match, the reversed one its start, and
+  ;; when more than the span is wanted the backtracker (or, for a span too long for it, the anchored Pike VM) fills
+  ;; the capture slots from there; afterwards mem[2] is 1 on a match and the match's slots start at vm-best, as
+  ;; after search.
+  (def- dfa-search ((sr Srch) (mem !i64-vec) (pos i64) (noempty i64)) -> !i64-vec
+    (let* ((x (srch-x sr))
+           (d (srch-d sr))
+           (s (vm-s x))
+           ((m1 !i64-vec) (dfa/dfa-find d s mem pos (fx= noempty pos)))
+           (e (at m1 (dfa/dfa-last))))
+      (if (fx< e 0)
+        (put m1 2 0)
+        (let* (((m2 !i64-vec) (dfa/dfa-match-start d s m1 e pos))
+               (st (at m2 (dfa/dfa-last)))
+               (best (vm-best x)))
+          (cond
+            ((fx< st 0) (search x m2 pos noempty))
+            ((fx> (vm-k x) 2)
+             (let* ((stop (at m2 (dfa/dfa-stop)))
+                    ((m3 !i64-vec) (bt-run x m2 st (if (fx> stop (vm-n x)) (vm-n x) stop) noempty)))
+               (if (fx< (at m3 2) 1) (search-at x m3 st noempty) m3)))
+            (t (put (put (put m2 2 1) best st) (fx+ best 1) e)))))))
 
-  ;; Cached DFA: state ids by key, keys by id, total key bytes and transitions (st * 256 + byte to id * 8 + flags:
-  ;; 1 accepting, 2 dead end, 4 idle, the start-thread-only state the prefilter may skip over).
-  (struct Dc (ids (map str i64)) (keys (pvec str)) (kbytes i64) (trans (map i64 i64)))
+  ;; One search from pos (no empty match at offset noempty, -1 for none) on the strategy of sr.
+  (def- srch-search ((sr Srch) (mem !i64-vec) (pos i64) (noempty i64)) -> !i64-vec
+    (if (srch-use-dfa sr) (dfa-search sr mem pos noempty) (search (srch-x sr) mem pos noempty)))
 
-  ;; True when a program may run on the DFA: its only assertions are \A.
-  (def- dfa-able ((prog i64-vec) (pc i64) (m i64)) -> bool
-    (cond
-      ((fx>= pc m) t)
-      ((and (fx= (at prog (fx* 3 pc)) (op-assert)) (not (fx= (at prog (fx+ (fx* 3 pc) 1)) 1))) nil)
-      (t (dfa-able prog (fx+ pc 1) m))))
-
-  ;; Empty DFA cache.
-  (def- dc-empty () -> Dc
-    (let (((ids (map str i64)) (map))
-          ((trans (map i64 i64)) (map))
-          ((keys (pvec str)) (pvec-empty)))
-      (make-dc ids keys 0 trans)))
-
-  ;; Explores epsilon edges from the pcs on the stack (top below sp) under stamp gen; \A passes only at-start.
-  (def- dfa-clo ((prog i64-vec) (mem !i64-vec) (stk i64) (sp i64) (gen i64) (at-start bool)) -> !i64-vec
-    (if (fx<= sp stk)
-      mem
-      (let* ((pc (at mem (fx- sp 1)))
-             (vi (fx+ 8 pc)))
-        (if (fx= (at mem vi) gen)
-          (dfa-clo prog mem stk (fx- sp 1) gen at-start)
-          (let* ((o (fx* 3 pc))
-                 (op (at prog o))
-                 (a (at prog (fx+ o 1)))
-                 ((mem1 !i64-vec) (put mem vi gen))
-                 (sp1 (fx- sp 1)))
-            (cond
-              ((fx= op (op-jmp)) (dfa-clo prog (put mem1 sp1 a) stk sp gen at-start))
-              ((fx= op (op-split)) (dfa-clo prog (put (put mem1 sp1 a) sp (at prog (fx+ o 2))) stk (fx+ sp 1) gen at-start))
-              ((fx= op (op-save)) (dfa-clo prog (put mem1 sp1 (fx+ pc 1)) stk sp gen at-start))
-              ((and (fx= op (op-assert)) at-start) (dfa-clo prog (put mem1 sp1 (fx+ pc 1)) stk sp gen at-start))
-              (t (dfa-clo prog mem1 stk sp1 gen at-start))))))))
-
-  ;; Collects the consuming and MATCH states stamped gen in pc order from pc, then interns them as a state whose
-  ;; key starts with a flag byte (1 accepting, 4 idle when only the start thread was seeded).
-  (def- dfa-key ((d Dfa) (mem !i64-vec) (dc Dc) (pos i64) (prev i64) (c i64) (gen i64) (pc i64) (acc (list str))
-                 (fl i64)) -> bool
-    (if (fx>= pc (dfa-m d))
-      (dfa-intern d mem dc pos prev c (string-join (cons (bytes-byte fl) (reverse acc)) ""))
-      (let ((op (at (dfa-prog d) (fx* 3 pc))))
-        (if (and (fx<= op (op-match)) (fx= (at mem (fx+ 8 pc)) gen))
-          (dfa-key d mem dc pos prev c gen (fx+ pc 1) (cons (cat (bytes-byte (fxand pc 255)) (bytes-byte (fxshr pc 8))) acc)
-                   (if (fx= op (op-match)) (fxor fl 1) fl))
-          (dfa-key d mem dc pos prev c gen (fx+ pc 1) acc fl)))))
-
-  ;; Transition value of the state with id and key: id * 8 plus its flags (2 when it has no thread).
-  (def- dfa-code ((id i64) (key str)) -> i64
-    (fx+ (fx* id 8) (fxor (byte key 0) (if (fx= (len key) 1) 2 0))))
-
-  ;; Interns state key (clearing a full cache first), records the transition from prev over c (prev -1 for none)
-  ;; and continues the search at pos from the state.
-  (def- dfa-intern ((d Dfa) (mem !i64-vec) (dc Dc) (pos i64) (prev i64) (c i64) (key str)) -> bool
-    (let ((known (get-or (dc-ids dc) key -1)))
-      (if (fx>= known 0)
-        (let ((code (dfa-code known key)))
-          (dfa-step d mem (if (fx>= prev 0) (dc-with-trans dc (put (dc-trans dc) (fx+ (fx* prev 256) c) code)) dc) pos code))
-        (let* ((full-p (or (fx>= (pvec-len (dc-keys dc)) (dfa-max-states)) (fx> (dc-kbytes dc) (dfa-max-key-bytes))))
-               (dc0 (if full-p (dc-empty) dc))
-               (id (pvec-len (dc-keys dc0)))
-               (code (dfa-code id key))
-               (trans (if (and (fx>= prev 0) (not full-p)) (put (dc-trans dc0) (fx+ (fx* prev 256) c) code) (dc-trans dc0))))
-          (dfa-step d mem (make-dc (put (dc-ids dc0) key id) (pvec-push (dc-keys dc0) key) (fx+ (dc-kbytes dc0) (len key)) trans)
-                    pos code)))))
-
-  ;; Pushes the successors over byte c of the leaves listed in key from byte offset i, then records the stack top.
-  (def- dfa-push ((d Dfa) (mem !i64-vec) (key str) (i i64) (c i64) (sp i64)) -> !i64-vec
-    (if (fx>= i (len key))
-      (put mem 3 sp)
-      (let* ((prog (dfa-prog d))
-             (pc (fx+ (byte key i) (fxshl (byte key (fx+ i 1)) 8)))
-             (o (fx* 3 pc))
-             (op (at prog o))
-             (hit (or (and (fx= op (op-byte)) (fx= c (at prog (fx+ o 1))))
-                      (and (fx= op (op-class)) (fx= (byte (dfa-ctab d) (fx+ (at prog (fx+ o 1)) c)) 1)))))
-        (if hit
-          (dfa-push d (put mem sp (at prog (fx+ o 2))) key (fx+ i 2) c (fx+ sp 1))
-          (dfa-push d mem key (fx+ i 2) c sp)))))
-
-  ;; True when a match may start at offset pos (< n) according to the first-byte prefilter (always without one).
-  (def- dfa-cand-p ((d Dfa) (pos i64)) -> bool
-    (cond
-      ((fx>= (dfa-pf1 d) 0) (fx= (byte (dfa-s d) pos) (dfa-pf1 d)))
-      ((fx> (len (dfa-pf d)) 0) (fx= (byte (dfa-pf d) (byte (dfa-s d) pos)) 1))
-      (t t)))
-
-  ;; DFA loop at pos in the state with transition value code: accepts (at the end in full mode), stops at a dead
-  ;; end, skips non-candidate offsets while idle, follows cached transitions and computes missing ones.
-  (def- dfa-step ((d Dfa) (mem !i64-vec) (dc Dc) (pos i64) (code i64)) -> bool
-    (let ((n (dfa-n d)))
-      (cond
-        ((and (fx= (fxand code 1) 1) (or (not (dfa-full d)) (fx= pos n))) t)
-        ((fx>= pos n) nil)
-        ((and (fx= (fxand code 2) 2) (not (dfa-seed-all d))) nil)
-        ((and (fx= (fxand code 4) 4) (not (dfa-cand-p d pos)))
-         (let ((p (if (fx>= (dfa-pf1 d) 0) (bytes-find-byte (dfa-s d) pos (dfa-pf1 d)) (scan-first (dfa-pf d) (dfa-s d) pos n))))
-           (if (fx< p 0) nil (dfa-step d mem dc p code))))
-        (t
-         (let* ((st (fxshr code 3))
-                (c (byte (dfa-s d) pos))
-                (nx (get-or (dc-trans dc) (fx+ (fx* st 256) c) -1)))
-           (if (fx>= nx 0)
-             (dfa-step d mem dc (fx+ pos 1) nx)
-             (let* ((gen (fx+ (at mem 1) 1))
-                    (stk (dfa-stk d))
-                    ((mem1 !i64-vec) (dfa-push d (put mem 1 gen) (pvec-ref (dc-keys dc) st) 1 c stk))
-                    (sp (at mem1 3))
-                    ((mem2 !i64-vec) (if (dfa-seed-all d) (put mem1 sp 0) mem1))
-                    (sp2 (if (dfa-seed-all d) (fx+ sp 1) sp)))
-               (dfa-key d (dfa-clo (dfa-prog d) mem2 stk sp2 gen nil) dc (fx+ pos 1) st c gen 0 nil
-                        (if (and (fx= sp stk) (dfa-seed-all d)) 4 0)))))))))
-
-  ;; Yes/no search of re over s on the DFA (full-match mode when full).
-  (def- dfa-search ((re Regex) (s str) (full bool)) -> bool
-    (let* ((m (regex-nstates re))
-           (stk (fx+ 8 m))
-           (d (make-dfa (regex-prog re) (regex-ctab re) s (len s) m stk (and (not full) (not (regex-anch re))) full
-                        (regex-pf re) (regex-pf1 re)))
-           ((mem !i64-vec) (put (i64-vec-make (fx+ stk (fx+ (fx* 3 m) 8)) 0) 1 1)))
-      (dfa-key d (dfa-clo (regex-prog re) (put mem stk 0) stk (fx+ stk 1) 1 t) (dc-empty) 0 -1 0 1 0 nil 0)))
   ;; Slot vectors of up to limit successive non-overlapping matches from pos (limit < 0: all); after an empty match
   ;; at offset e the next match may not be empty at e (Python 3.7+ iteration), so the scan always progresses.
-  (def- all-slots ((x Vm) (mem !i64-vec) (pos i64) (noempty i64) (limit i64) (acc (list i64-vec))) -> (list i64-vec)
-    (if (or (fx= limit 0) (fx> pos (vm-n x)))
+  (def- all-slots ((sr Srch) (mem !i64-vec) (pos i64) (noempty i64) (limit i64) (acc (list i64-vec))) -> (list i64-vec)
+    (if (or (fx= limit 0) (fx> pos (vm-n (srch-x sr))))
       (reverse acc)
-      (let (((mem1 !i64-vec) (search x mem pos noempty)))
+      (let (((mem1 !i64-vec) (srch-search sr mem pos noempty)))
         (if (fx= (at mem1 2) 0)
           (reverse acc)
-          (slots-read x mem1 0 nil limit acc)))))
+          (slots-read sr mem1 0 (i64-vec-make (vm-k (srch-x sr)) 0) limit acc)))))
 
-  ;; Reads the best-match slots from j on, then continues the iteration after that match.
-  (def- slots-read ((x Vm) (mem !i64-vec) (j i64) (vals (list i64)) (limit i64) (acc (list i64-vec))) -> (list i64-vec)
-    (if (fx< j (vm-k x))
-      (let ((v (at mem (fx+ (vm-best x) j))))
-        (slots-read x mem (fx+ j 1) (cons v vals) limit acc))
-      (let* ((sl (i64-vec-from-list (reverse vals)))
+  ;; Copies the best-match slots from j on into sv, then continues the iteration after that match.
+  (def- slots-read ((sr Srch) (mem !i64-vec) (j i64) (sv !i64-vec) (limit i64) (acc (list i64-vec))) -> (list i64-vec)
+    (if (fx< j (len sv))
+      (let ((v (at mem (fx+ (at mem 7) j))))
+        (slots-read sr mem (fx+ j 1) (put sv j v) limit acc))
+      (let* ((sl sv)
              (st (at sl 0))
              (e (at sl 1)))
-        (all-slots x mem e (if (fx= st e) e -1) (fx- limit 1) (cons sl acc)))))
+        (all-slots sr mem e (if (fx= st e) e -1) (fx- limit 1) (cons sl acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API
@@ -1112,19 +477,17 @@
 
   ;; Compiles pattern, or returns an error message for malformed, unsupported or oversized patterns.
   (def regex-compile ((pattern str)) -> (r/Result Regex str)
-    (if (fx> (len pattern) (max-pattern-len))
-      (r/Err (cat "regex: pattern longer than " (str (max-pattern-len)) " bytes"))
-      (match (p-alt pattern (make-ps 0 0 0 0) nil)
-        ((PErr e) (r/Err e))
-        ((POk nd st _r)
-         (if (fx< (ps-pos st) (len pattern))
-           (r/Err (cat "regex: unbalanced parenthesis at offset " (str (ps-pos st))))
-           (compile-tree pattern nd (ps-ng st)))))))
+    (match (sx/compile-pattern pattern)
+      ((r/Err e) (r/Err e))
+      ((r/Ok c)
+       (let ((fw (sx/compiled-fwd c)))
+         (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) (sx/compiled-ngroups c)
+                           (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw) (dfa/dfa-of c)))))))
 
-  ;; Yes/no search of re over s: the lazy DFA for long subjects when the program allows it, else the Pike VM.
+  ;; Yes/no search of re over s: the lazy DFA for long subjects, else the Pike VM.
   (def- yes-no ((re Regex) (s str) (full bool)) -> bool
-    (if (and (regex-dfa re) (fx>= (len s) (dfa-min-input)))
-      (dfa-search re s full)
+    (if (fx>= (len s) (dfa-min-input))
+      (dfa/dfa-yes-no (regex-dfa re) s full)
       (let ((x (vm-for re s 0 full)))
         (fx= (at (search x (vm-mem x) 0 -1) 2) 1))))
 
@@ -1144,18 +507,20 @@
   (def- mk-match ((sl i64-vec) (s str)) -> RegexMatch
     (let ((st (at sl 0))
           (e (at sl 1)))
-      (make-regexmatch st e (sub s st e) (i64-vec-from-list (slot-tail sl 2 nil)) s)))
+      (make-regexmatch st e (sub s st e) (slot-tail sl 2 (i64-vec-make (fx- (len sl) 2) 0)) s)))
 
-  ;; Slots of sl from index i on, as a list.
-  (def- slot-tail ((sl i64-vec) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i (len sl)) (reverse acc) (slot-tail sl (fx+ i 1) (cons (at sl i) acc))))
+  ;; Group slots of sl (from index i on) copied into gv.
+  (def- slot-tail ((sl i64-vec) (i i64) (gv !i64-vec)) -> i64-vec
+    (if (fx>= i (len sl))
+      (let ((done gv)) done)
+      (slot-tail sl (fx+ i 1) (put gv (fx- i 2) (at sl i)))))
 
   ;; First match of re in s at or after offset start (lookbehind context such as ^ and \b still sees s[0..start)).
   (def regex-find-at ((re Regex) (s str) (start i64)) -> (? RegexMatch)
     (if (or (fx< start 0) (fx> start (len s)))
       nil
-      (let* ((x (vm-for re s (slot-count re) nil))
-             (ms (all-slots x (vm-mem x) start -1 1 nil)))
+      (let* ((sr (srch-for re s (slot-count re)))
+             (ms (all-slots sr (srch-mem sr) start -1 1 nil)))
         (if (null ms) nil (mk-match (car ms) s)))))
 
   ;; First (leftmost-first) match of re in s, or nil.
@@ -1164,8 +529,8 @@
 
   ;; Every non-overlapping match of re in s, left to right (Python 3.7+ re.finditer rules for empty matches).
   (def regex-find-all ((re Regex) (s str)) -> (list RegexMatch)
-    (let ((x (vm-for re s (slot-count re) nil)))
-      (mk-matches (all-slots x (vm-mem x) 0 -1 -1 nil) s nil)))
+    (let ((sr (srch-for re s (slot-count re))))
+      (mk-matches (all-slots sr (srch-mem sr) 0 -1 -1 nil) s nil)))
 
   ;; Match values for slot vectors sls.
   (def- mk-matches ((sls (list i64-vec)) (s str) (acc (list RegexMatch))) -> (list RegexMatch)
@@ -1211,11 +576,11 @@
                 (acc1 (if (fx> i lit) (cons (TLit (sub tpl lit i)) acc) acc)))
            (cond
              ((fx= c 36) (tmpl-parse tpl (fx+ i 2) (fx+ i 2) (cons (TLit "$") acc1)))
-             ((digit-p c) (tmpl-parse tpl (fx+ i 2) (fx+ i 2) (cons (TRef (fx- c 48)) acc1)))
+             ((sx/digit-p c) (tmpl-parse tpl (fx+ i 2) (fx+ i 2) (cons (TRef (fx- c 48)) acc1)))
              ((fx= c 123)
-              (let ((e (digits-end tpl (fx+ i 2) n)))
+              (let ((e (sx/digits-end tpl (fx+ i 2) n)))
                 (if (and (fx> e (fx+ i 2)) (fx< e n) (fx= (byte tpl e) 125))
-                  (tmpl-parse tpl (fx+ e 1) (fx+ e 1) (cons (TRef (digits-val tpl (fx+ i 2) e 0)) acc1))
+                  (tmpl-parse tpl (fx+ e 1) (fx+ e 1) (cons (TRef (sx/digits-val tpl (fx+ i 2) e 0)) acc1))
                   (tmpl-parse tpl (fx+ i 1) lit acc))))
              (t (tmpl-parse tpl (fx+ i 1) lit acc))))))))
 
@@ -1231,9 +596,10 @@
   (def- max-str-bytes () -> i64
     67108864)
 
-  ;; Raises the error string-join raised for an oversized result before these builders wrote into one buffer.
+  ;; Raises the error string-join raised for an oversized result before these builders wrote into one buffer: the
+  ;; runtime's exact text, trailing newline included, so xa-try callers see an identical message.
   (def- str-limit-error () -> str
-    (error "String length limit exceeded (limit 67108864 bytes)"))
+    (error "String length limit exceeded (limit 67108864 bytes)\n"))
 
   ;; Slot k (0 start, 1 end) of group g in slot vector sl, or -1 when sl holds no such group.
   (def- group-slot ((sl i64-vec) (g i64) (k i64)) -> i64
@@ -1264,35 +630,39 @@
   ;; Replaces up to limit matches (limit < 0: all) of re in s by the expanded template; s itself when nothing matches.
   (def- replace-n ((re Regex) (s str) (template str) (limit i64)) -> str
     (let* ((parts (tmpl-parse template 0 0 nil))
-           (x (vm-for re s (if (tmpl-refs-p parts) (slot-count re) 2) nil)))
+           (sr (srch-for re s (if (tmpl-refs-p parts) (slot-count re) 2))))
       (if (fx= limit 0)
         s
-        (let (((mem !i64-vec) (search x (vm-mem x) 0 -1)))
-          (if (fx= (at mem 2) 0) s (replace-read x mem s parts 0 nil limit 0 (strbuf-new (len s))))))))
+        (let (((mem !i64-vec) (srch-search sr (srch-mem sr) 0 -1)))
+          (if (fx= (at mem 2) 0)
+            s
+            (replace-read sr mem s parts 0 (i64-vec-make (vm-k (srch-x sr)) 0) limit 0 (strbuf-new (len s))))))))
 
   ;; Searches from pos for the next of up to limit matches (noempty bars an empty match there, as in all-slots), with
   ;; s[last, pos) not yet copied. Streaming each match into one buffer replaces the list of every match's slot vector
   ;; and two list cells per match (773 MB live to replace 8M one-byte matches).
-  (def- replace-loop ((x Vm) (mem !i64-vec) (s str) (parts (list Tp)) (pos i64) (noempty i64) (limit i64) (last i64)
+  (def- replace-loop ((sr Srch) (mem !i64-vec) (s str) (parts (list Tp)) (pos i64) (noempty i64) (limit i64) (last i64)
                       (out !strbuf)) -> str
-    (if (or (fx= limit 0) (fx> pos (vm-n x)))
+    (if (or (fx= limit 0) (fx> pos (vm-n (srch-x sr))))
       (replace-tail s last out)
-      (let (((mem1 !i64-vec) (search x mem pos noempty)))
-        (if (fx= (at mem1 2) 0) (replace-tail s last out) (replace-read x mem1 s parts 0 nil limit last out)))))
+      (let (((mem1 !i64-vec) (srch-search sr mem pos noempty)))
+        (if (fx= (at mem1 2) 0)
+          (replace-tail s last out)
+          (replace-read sr mem1 s parts 0 (i64-vec-make (vm-k (srch-x sr)) 0) limit last out)))))
 
-  ;; Reads the best match's slots from j on, writes the unmatched piece before it and its expansion (failing like
-  ;; string-join once the result would pass 64 MiB), then continues after the match.
-  (def- replace-read ((x Vm) (mem !i64-vec) (s str) (parts (list Tp)) (j i64) (vals (list i64)) (limit i64) (last i64)
+  ;; Copies the best match's slots from j on into sv, writes the unmatched piece before it and its expansion (failing
+  ;; like string-join once the result would pass 64 MiB), then continues after the match.
+  (def- replace-read ((sr Srch) (mem !i64-vec) (s str) (parts (list Tp)) (j i64) (sv !i64-vec) (limit i64) (last i64)
                       (out !strbuf)) -> str
-    (if (fx< j (vm-k x))
-      (let ((v (at mem (fx+ (vm-best x) j))))
-        (replace-read x mem s parts (fx+ j 1) (cons v vals) limit last out))
-      (let* ((sl (i64-vec-from-list (reverse vals)))
+    (if (fx< j (len sv))
+      (let ((v (at mem (fx+ (at mem 7) j))))
+        (replace-read sr mem s parts (fx+ j 1) (put sv j v) limit last out))
+      (let* ((sl sv)
              (st (at sl 0))
              (e (at sl 1)))
         (if (fx> (fx+ (strbuf-len out) (fx+ (fx- st last) (tmpl-size parts sl 0))) (max-str-bytes))
           (str-limit-error)
-          (replace-loop x mem s parts e (if (fx= st e) e -1) (fx- limit 1) e
+          (replace-loop sr mem s parts e (if (fx= st e) e -1) (fx- limit 1) e
                         (tmpl-write parts sl s (strbuf-push-slice! out s last st)))))))
 
   ;; Copies the unmatched tail s[last, len) and returns the result, under the same 64 MiB limit.
@@ -1311,21 +681,21 @@
 
   ;; Pieces of s between up to limit successive matches searched from pos (noempty as in all-slots), prepended to acc
   ;; after offset last. Each piece is taken as its match is found, so no list of slot vectors is kept.
-  (def- split-loop ((x Vm) (mem !i64-vec) (s str) (pos i64) (noempty i64) (limit i64) (last i64) (acc (list str)))
+  (def- split-loop ((sr Srch) (mem !i64-vec) (s str) (pos i64) (noempty i64) (limit i64) (last i64) (acc (list str)))
     -> (list str)
-    (if (or (fx= limit 0) (fx> pos (vm-n x)))
+    (if (or (fx= limit 0) (fx> pos (vm-n (srch-x sr))))
       (reverse (cons (sub s last (len s)) acc))
-      (let (((mem1 !i64-vec) (search x mem pos noempty)))
+      (let (((mem1 !i64-vec) (srch-search sr mem pos noempty)))
         (if (fx= (at mem1 2) 0)
           (reverse (cons (sub s last (len s)) acc))
-          (let ((st (at mem1 (vm-best x)))
-                (e (at mem1 (fx+ (vm-best x) 1))))
-            (split-loop x mem1 s e (if (fx= st e) e -1) (fx- limit 1) e (cons (sub s last st) acc)))))))
+          (let ((st (at mem1 (vm-best (srch-x sr))))
+                (e (at mem1 (fx+ (vm-best (srch-x sr)) 1))))
+            (split-loop sr mem1 s e (if (fx= st e) e -1) (fx- limit 1) e (cons (sub s last st) acc)))))))
 
   ;; s split around at most n matches of re (n <= 0: every match), like Python re.split without group capture.
   (def regex-split-n ((re Regex) (s str) (n i64)) -> (list str)
-    (let ((x (vm-for re s 2 nil)))
-      (split-loop x (vm-mem x) s 0 -1 (if (fx> n 0) n -1) 0 nil)))
+    (let ((sr (srch-for re s 2)))
+      (split-loop sr (srch-mem sr) s 0 -1 (if (fx> n 0) n -1) 0 nil)))
 
   ;; s split around every match of re.
   (def regex-split ((re Regex) (s str)) -> (list str)

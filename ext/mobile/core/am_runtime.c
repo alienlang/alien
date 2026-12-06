@@ -27,7 +27,7 @@
 #include "am_runtime.h"
 #include <stdatomic.h>
 
-#if !defined(AM_HOST_ALLOC) && !defined(AM_NO_HOST_ALLOC) && defined(__STDC_HOSTED__)
+#if !defined(AM_HOST_ALLOC) && !defined(AM_NO_HOST_ALLOC) && defined(__STDC_HOSTED__) && (!defined(__wasm__) || defined(__EMSCRIPTEN__))
 #if __STDC_HOSTED__
 #define AM_HOST_ALLOC 1
 #endif
@@ -73,7 +73,8 @@ void am_set_allocator(AmAllocFn alloc_fn, AmFreeFn free_fn) {
 /* ========================================================================= */
 /* Slab tier presets and validation (feat-compact-slab)                      */
 /*                                                                           */
-/* Three self-contained freestanding presets:                                */
+/* Four self-contained freestanding presets:                                 */
+/*   AM_SLAB_WIDGET  <=512 KiB widgets, App Clips, and wasm32 embeds         */
 /*   AM_SLAB_COMPACT  <4 MiB   simple control-surface apps (counter, forms)  */
 /*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 2^24 logical rows     */
 /*   AM_SLAB_MAX     ~114 MiB  historical worst-case (matches am_app_required_bytes) */
@@ -104,6 +105,29 @@ const AmSlabConfig AM_SLAB_MAX = {
     .bc_max_strs             = AM_BC_MAX_STRS,
     .code_str_arena_bytes    = AM_CODE_STR_ARENA_BYTES,
     .bc_verify_scratch_bytes = AM_BC_VERIFY_SCRATCH,
+};
+
+/* WIDGET tier: ultra-compact <=512 KiB preset sized for iOS WidgetKit, App
+ * Clips, and wasm32 embeds (single linear-memory page budgets). Passes the
+ * full counter.ambc Wave 1B suite with byte-identical AMBP output. */
+const AmSlabConfig AM_SLAB_WIDGET = {
+    .frame_arena_bytes       = 12U   * 1024U,
+    .state_nursery_bytes     = 8U    * 1024U,
+    .old_gen_bytes           = 10U   * 1024U,
+    .layout_scratch_bytes    = 12U   * 1024U,
+    .patch_buf_bytes         = 8U    * 1024U,
+    .effect_buf_bytes        = 2U    * 1024U,
+    .tree_snapshot_bytes     = 12U   * 1024U,
+    .mmq_buf_bytes           = 4U    * 1024U,
+    .mcache_slots            = 64U,
+    .mcache_max_entries      = 32U,
+    .mcache_pool_bytes       = 4U    * 1024U,
+    .reload_amst_bytes       = 8U    * 1024U,
+    .bc_max_bytes            = 12U   * 1024U,
+    .bc_max_consts           = 256U,
+    .bc_max_strs             = 256U,
+    .code_str_arena_bytes    = 4U    * 1024U,
+    .bc_verify_scratch_bytes = 4U    * 1024U,
 };
 
 /* COMPACT tier: targeted at zero-list / low-widget control surfaces. Sized to

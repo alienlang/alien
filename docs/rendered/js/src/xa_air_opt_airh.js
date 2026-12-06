@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2210,10 +2210,104 @@ function xaAirOptHInlineDataOkP(args, dataKinds) {
 }
 
 /**
- * Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
- * consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
- * multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
- * always preserves `'var` invariants after parameter substitution).
+ * Whitelist of non-reentrant, non-allocating leaf runtime routines that only read or write foreign/ffi
+ * memory and never capture continuations, inspect caller frames, mutate the sandbox TLS slot or invoke
+ * closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
+ * leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
+ */
+function xaAirOptHInlineLeafRtP(rtName) {
+  if ((!stringp(rtName))) {
+    return null;
+  } else {
+    return (
+      al_equal(rtName, "rt_ffi_find_json_special") ||
+      (
+        al_equal(rtName, "rt_ffi_skip_json_ws") ||
+        (
+          al_equal(rtName, "rt_ffi_span_eq") ||
+          (
+            al_equal(rtName, "rt_ffi_copy_at") ||
+            (
+              al_equal(rtName, "rt_ffi_memcpy") ||
+              (
+                al_equal(rtName, "rt_ffi_memset") ||
+                (
+                  al_equal(rtName, "rt_ffi_read_u8") ||
+                  (
+                    al_equal(rtName, "rt_ffi_write_u8") ||
+                    (al_equal(rtName, "rt_ffi_write_i64") || al_equal(rtName, "rt_ffi_write_f64"))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+}
+
+/**
+ * True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+ * `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+ */
+function xaAirOptHInlineCallRtOkP(ins, valtbl, dataKinds, args, attrs, facts, dsts) {
+  return (
+    pairp(args)
+      ? (
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+          ? (
+            al_truthy(xaAirOptHInlineLeafRtP(al_str(xaAirVOpArg1(head(args)))))
+              ? (
+                (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard"))))
+                  ? (
+                    (!(al_truthy(xaAirVHasAttrP(attrs, "handler"))))
+                      ? (
+                        (!(al_truthy(xaAirVHasAttrP(attrs, "noinline"))))
+                          ? (
+                            al_truthy((() => {
+                              const ca = xaAirVGetAttr(attrs, "cap");
+                              return (al_bool((ca === null)) || al_equal(al_str(tail(ca)), "ffi"));
+                            })())
+                              ? (
+                                (!(al_truthy(xaAirVHasAttrP(attrs, "caps"))))
+                                  ? (
+                                    (!(al_truthy(xaAirVHasAttrP(attrs, "safepoint"))))
+                                      ? (
+                                        (!(al_truthy(xaAirVHasFactP(facts, "unique"))))
+                                          ? (
+                                            (!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl))))
+                                              ? xaAirOptHInlineDataOkP(args, dataKinds)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
+ * only in multi-block DAG callees), `call.rt` to a whitelisted leaf runtime and the canonical
+ * `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
+ * small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
+ * existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
  */
 function xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, allowRefineP) {
   const op = xaAirInstOp(ins);
@@ -2223,10 +2317,15 @@ function xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, allowRefineP) {
     return null;
   } else {
     const flags = xaAirVOpFlags(info);
-    if (al_truthy(xaAirVAnyCallOpP(opstr))) {
+    const attrs = xaAirInstAttrs(ins);
+    const facts = xaAirInstFacts(ins);
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    if (al_equal(opstr, "call.rt")) {
+      return xaAirOptHInlineCallRtOkP(ins, valtbl, dataKinds, args, attrs, facts, dsts);
+    } else if (al_truthy(xaAirVAnyCallOpP(opstr))) {
       return null;
     } else if (al_equal(opstr, "h.refine")) {
-      const args = xaAirInstArgs(ins);
       const a0 = (pairp(args) ? head(args) : null);
       const ty0 = (((!(a0 === null)) && al_eq(xaAirVOpTag(a0), sym("var"))) ? xaAirVOpType(a0, valtbl) : null);
       return (
@@ -2236,8 +2335,8 @@ function xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, allowRefineP) {
             (
               al_equal(al_str(ty0), "val") &&
               (
-                al_bool((!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))))) &&
-                al_bool((!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl)))))
+                al_bool((!(al_truthy(xaAirVHasFactP(facts, "unique"))))) &&
+                al_bool((!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
               )
             )
           )
@@ -2252,18 +2351,55 @@ function xaAirOptHInlineInstOkP(ins, valtbl, dataKinds, allowRefineP) {
       al_equal(opstr, "l.alloca") ||
       al_equal(opstr, "l.clo.self") ||
       al_equal(opstr, "l.sys") ||
-      al_equal(opstr, "l.tc.load") ||
       al_equal(opstr, "l.tc.store"))) {
       return null;
+    } else if (al_equal(opstr, "l.tc.load")) {
+      return (
+        pairp(args) &&
+        (
+          pairp(tail(args)) &&
+          (
+            al_bool((tail(tail(args)) === null)) &&
+            (
+              al_eq(xaAirVOpTag(head(args)), sym("imm-type")) &&
+              (
+                al_equal(xaAirVOpArg1(head(args)), "i64") &&
+                (
+                  al_eq(xaAirVOpTag(head(tail(args))), sym("imm-sym")) &&
+                  (
+                    al_equal(xaAirVOpArg1(head(tail(args))), "sandbox") &&
+                    (
+                      al_bool((!(al_truthy(xaAirVHasFactP(facts, "unique"))))) &&
+                      al_bool((!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    } else if (al_equal(opstr, "l.i64.to.ptr")) {
+      const ca = xaAirVGetAttr(attrs, "cap");
+      return (
+        al_bool((!(ca === null))) &&
+        (
+          al_equal(al_str(tail(ca)), "ffi") &&
+          (
+            al_bool((!(al_truthy(xaAirVHasFactP(facts, "unique"))))) &&
+            al_bool((!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))))
+          )
+        )
+      );
     } else if ((!((flags & 1510n) === 0n))) {
       return null;
     } else if (al_truthy(xaAirVIsConsumingP(ins))) {
       return null;
-    } else if (al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))) {
+    } else if (al_truthy(xaAirVHasFactP(facts, "unique"))) {
       return null;
-    } else if (al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), valtbl))) {
+    } else if (al_truthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl))) {
       return null;
-    } else if ((!(al_truthy(xaAirOptHInlineDataOkP(xaAirInstArgs(ins), dataKinds))))) {
+    } else if ((!(al_truthy(xaAirOptHInlineDataOkP(args, dataKinds))))) {
       return null;
     } else {
       return true;
@@ -2422,8 +2558,11 @@ function xaAirOptHInlineMultiBlksOkP(blocks, b, nb, nrets, valtbl, blkidx, dataK
 /**
  * Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
  * `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
- * with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
- * per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
+ * with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
+ * and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
+ * `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
+ * cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
+ * ceiling (pure) or 28-block, 160-instruction ceiling (impure).
  */
 function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
   if (al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) {
@@ -2434,7 +2573,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 320n) : 35n);
+    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 320n) : ((nrets > 1n) ? 160n : 180n));
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2442,7 +2581,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
       return (
         (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
           ? (
-            (al_len(insts) <= 20n)
+            (al_len(insts) <= (al_truthy(pureP) ? 20n : 40n))
               ? (
                 al_truthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, null))
                   ? (
@@ -2462,7 +2601,11 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
       );
     } else if (((nb >= 2n) &&
       (nrets <= 4n) &&
-      ((al_truthy(pureP) && (nb <= ((nrets > 1n) ? 12n : 48n))) || (nb <= 6n)))) {
+      al_truthy((
+        al_truthy(pureP)
+          ? al_bool((nb <= ((nrets > 1n) ? 12n : 48n)))
+          : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
+      )))) {
       const blk0 = al_vec_ref(blocks, 0n);
       const blkidx = xaAirFnBlkidx(fn);
       return (

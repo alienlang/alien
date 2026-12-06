@@ -874,6 +874,9 @@ def xat_compiler_modules():
         "xa_air_rt_w1_data_bytes",
         "xa_air_rt_w1_data_poly",
         "xa_air_rt_w1_sys",
+        "xa_air_rt_w1_sys_gc",
+        "xa_air_rt_w1_sys_gc_b",
+        "xa_air_rt_w1_sys_io",
         "xa_air_rt_w1_fd",
         "xa_air_rt_w2_sb",
         "xa_air_rt_w2_sb_iso",
@@ -8232,7 +8235,7 @@ def xat_private_group_p(linker, td):
                 [
                     "set -eu; export PATH=/usr/bin:/bin",
                     "lkb=$1; d=$(mktemp -d -- \"$2/o.XXXXXX\") || { echo unknown; exit 0; }",
-                    "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln",
+                    "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln",
                     "[ -f \"$lk\" ] || { echo unknown; exit 0; }",
                     "ext() { sed -n \"s/^ *\\\"\\($2() .*\\)\\\"\\$/\\1/p\" \"$1\" | sed 's/\\\\\\([\"\\\\]\\)/\\1/g'; }",
                     "ext \"$lk\" pgdecide > \"$d/odec\"; ext \"$lk\" pgsafe > \"$d/osafe\"",
@@ -8268,7 +8271,7 @@ def xat_check_xao_ancestors_shared(linker, comp, td, key, manifest, cache, root,
     if (not al_num_eq(head(setup), 0)):
         return "XAO test could not create shared primary-group directory"
     elif al_equal(private, "unknown"):
-        xat_skip("tools/xa_xao_linker.aln source", "XAO group-writable ancestor accept/reject expectation", td)
+        xat_skip("tools/xao_linker/xa_xao_objects.aln source", "XAO group-writable ancestor accept/reject expectation", td)
         return None
     elif al_equal(private, "yes"):
         if (not al_num_eq(head(bad_cache), 0)):
@@ -11335,7 +11338,7 @@ def xat_pg_fixtures_script():
     return string_join(
         [
             "lkb=$1; clb=$2; d=$3",
-            "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/xa_cli.aln",
+            "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
             "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
             "set -eu",
             "export PATH=/usr/bin:/bin",
@@ -11398,7 +11401,7 @@ def xat_sec_pg_fixtures(linker, cli, td):
     if (not al_num_eq(head(mk), 0)):
         return "pgsafe fixtures: cannot create temp dir"
     elif al_num_eq(head(res), 77):
-        xat_skip("tools/xa_xao_linker.aln and tools/xa_cli.aln sources", "XAO private-group pgsafe fixture tests", td)
+        xat_skip("tools/xao_linker/xa_xao_objects.aln and tools/alien_cli/xa_cli_compile.aln sources", "XAO private-group pgsafe fixture tests", td)
         return None
     elif al_num_eq(head(res), 0):
         return None
@@ -11435,7 +11438,7 @@ def xat_sec_toolchain_a15(cli, comp, td, linker):
     priv = xat_private_group_p(linker, td)
     res = sys_exec(["/bin/sh", "-c", script, "_", cli, comp, td, priv], "")
     if al_equal(priv, "unknown"):
-        xat_skip("tools/xa_xao_linker.aln source (private-group oracle returned unknown)", "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)", td)
+        xat_skip("tools/xao_linker/xa_xao_objects.aln source (private-group oracle returned unknown)", "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)", td)
     if al_num_eq(head(res), 0):
         return None
     else:
@@ -16870,7 +16873,7 @@ def xat_p19_src():
             "        (xa-try (lambda () (+ (p19-id 2) (p19-id (f64 \"1.5\")))))",
             "        (xa-try (lambda () (< (p19-id (f64 \"1.5\")) (p19-id 2))))",
             "        (xa-try (lambda () (/ (p19-id 3) (p19-id (f64 \"1.5\")))))",
-            "        (xa-try (lambda () (* (f64 \"1.5\") 2)))))",
+            "        (xa-try (lambda () (* (f64 \"1.5\") (p19-id 2))))))",
             "(def p19-f64-unsup () !try (let ((a (f64 \"1.5\")) (b (f64 \"2.5\")) (da (p19-id (f64 \"1.5\"))) (db (p19-id (f64 \"2.5\")))) (list (xa-try (lambda () (<= a b))) (xa-try (lambda () (>= a b))) (xa-try (lambda () (- a))) (xa-try (lambda () (<= da db))) (xa-try (lambda () (>= da db))) (xa-try (lambda () (- da))) (xa-try (lambda () (if (<= da db) 1 2))) (xa-try (lambda () (if (>= da db) 1 2))))))",
             "(def p19-ap1 (n) (if (= n 0) 0 (apply p19-ap1 (list (- n 1)))))",
             "(def p19-ap2 (n acc) (if (= n 0) acc (apply p19-ap2 (- n 1) (list (+ acc 1)))))",

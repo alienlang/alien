@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 191 fns, 9 structs | 106 effectful]
+// [Alien pure view (ts) | 189 fns, 9 structs | 102 effectful]
 // effects: spawn=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -72,6 +72,8 @@ import * as net from "./acr_net";
 import * as sup from "./acr_supervisor";
 
 import * as tls from "./acr_tls";
+
+import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http {
   // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
@@ -1550,68 +1552,16 @@ export namespace acr_http {
     }
   }
 
-  /** Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely). */
+  /** Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes. */
   // local
-  /** @caps !io */
-  function tlsChunkDeadline(timeoutMs: bigint): bigint {
-    if ((timeoutMs < 0n)) {
-      return -1n;
+  function tlsHeaderSplit(conn: tls.Tlsconnection, buf: string, idx: bigint, maxBytes: bigint): TlsHdrRes {
+    if ((idx > maxBytes)) {
+      return TlsHdrErr(conn, sym("too-large"), "header too large");
     } else {
-      return al_wrap((sysTimeNs() + al_wrap((((timeoutMs > 86400000n) ? 86400000n : timeoutMs) * 1000000n))));
+      const after = al_wrap((idx + 4n));
+      const blen = al_len(buf);
+      return TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
     }
-  }
-
-  /** Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired. */
-  // local
-  /** @caps !io */
-  function tlsChunkMsLeft(deadlineNs: bigint): bigint {
-    if ((deadlineNs < 0n)) {
-      return -1n;
-    } else {
-      const left = al_wrap((deadlineNs - sysTimeNs()));
-      if ((left <= 0n)) {
-        return 0n;
-      } else {
-        return al_wrap((al_wrap(al_div(left, 1000000n)) + 1n));
-      }
-    }
-  }
-
-  /**
-   * Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-   * inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-   * stream, so it must keep the reader going rather than close the request like an authenticated
-   * close_notify would.
-   */
-  // local
-  /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
-  function tlsReadChunkLoop(conn: tls.Tlsconnection, deadlineNs: bigint, remEmpty: bigint): P {
-    const rd = tls.acrTlsRead(conn, tlsChunkMsLeft(deadlineNs));
-    if ((rd === null)) {
-      return null;
-    } else if (al_eq(tail(rd), sym("eof"))) {
-      return cons(head(rd), "");
-    } else if ((!stringp(tail(rd)))) {
-      return null;
-    } else if ((al_len(tail(rd)) === 0n)) {
-      if ((remEmpty <= 0n)) {
-        return null;
-      } else {
-        return tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)));
-      }
-    } else {
-      return cons(head(rd), tail(rd));
-    }
-  }
-
-  /**
-   * Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-   * means authenticated close_notify EOF (never an empty record).
-   */
-  // local
-  /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
-  function tlsReadChunk(conn: tls.Tlsconnection, timeoutMs: bigint): P {
-    return tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16n);
   }
 
   /** Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes. */
@@ -1619,37 +1569,33 @@ export namespace acr_http {
   /** @caps !io */
   function tlsReadHeaderBlock(conn: tls.Tlsconnection, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): TlsHdrRes {
     const blen = al_len(buf);
-    if ((blen === 0n)) {
-      const rd = tlsReadChunk(conn, timeoutMs);
-      if ((rd === null)) {
-        return TlsHdrErr(conn, sym("timeout"), "header read timeout");
-      } else if ((al_len(tail(rd)) === 0n)) {
-        return TlsHdrErr(head(rd), sym("eof"), "clean eof");
-      } else {
-        return tlsReadHeaderBlock(head(rd), tail(rd), maxBytes, timeoutMs, 0n);
-      }
+    const idx = ((blen === 0n) ? -1n : stringFind(buf, "\r\n\r\n", scanFrom));
+    if ((idx >= 0n)) {
+      return tlsHeaderSplit(conn, buf, idx, maxBytes);
+    } else if ((blen >= al_wrap((maxBytes + 4n)))) {
+      return TlsHdrErr(conn, sym("too-large"), "header too large");
     } else {
-      const idx = stringFind(buf, "\r\n\r\n", scanFrom);
-      if ((idx >= 0n)) {
-        if ((idx > maxBytes)) {
-          return TlsHdrErr(conn, sym("too-large"), "header too large");
-        } else {
-          const after = al_wrap((idx + 4n));
-          return TlsHdrOk(conn, al_sub(buf, 0n, idx), ((after === blen) ? "" : al_sub(buf, after, blen)));
-        }
-      } else if ((blen >= al_wrap((maxBytes + 4n)))) {
-        return TlsHdrErr(conn, sym("too-large"), "header too large");
+      const g = tlsGatherDelim(
+        conn,
+        ((blen === 0n) ? null : [buf]),
+        blen,
+        tlsTail(buf, 3n),
+        "\r\n\r\n",
+        al_wrap((maxBytes + 4n)),
+        timeoutMs
+      );
+      const tag = al_at(g, 0n);
+      const c1 = al_at(g, 1n);
+      if (al_eq(tag, sym("ok"))) {
+        return tlsHeaderSplit(c1, al_at(g, 2n), al_at(g, 3n), maxBytes);
+      } else if (al_eq(tag, sym("cap"))) {
+        return TlsHdrErr(c1, sym("too-large"), "header too large");
+      } else if (al_eq(tag, sym("timeout"))) {
+        return TlsHdrErr(c1, sym("timeout"), "header read timeout");
+      } else if ((al_at(g, 3n) === 0n)) {
+        return TlsHdrErr(c1, sym("eof"), "clean eof");
       } else {
-        const rd = tlsReadChunk(conn, timeoutMs);
-        if ((rd === null)) {
-          return TlsHdrErr(conn, sym("timeout"), "header read timeout");
-        } else if ((al_len(tail(rd)) === 0n)) {
-          return TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers");
-        } else {
-          const nextBuf = (buf + tail(rd));
-          const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
-          return tlsReadHeaderBlock(head(rd), nextBuf, maxBytes, timeoutMs, nextScan);
-        }
+        return TlsHdrErr(c1, sym("eof-partial"), "unexpected eof in headers");
       }
     }
   }
@@ -1690,32 +1636,46 @@ export namespace acr_http {
     }
   }
 
+  /** Splits buf at the CRLF offset idx, refusing a line longer than max-line. */
+  // local
+  function tlsLineSplit(conn: tls.Tlsconnection, buf: string, idx: bigint, maxLine: bigint): TlsBufRes {
+    if ((idx > maxLine)) {
+      return TlsBufErr(conn, "line too long");
+    } else {
+      return TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
+    }
+  }
+
   /** Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes. */
   // local
   /** @caps !io */
   function tlsReadLineCrlf(conn: tls.Tlsconnection, buf: string, maxLine: bigint, timeoutMs: bigint, scanFrom: bigint): TlsBufRes {
     const idx = stringFind(buf, "\r\n", scanFrom);
+    const blen = al_len(buf);
     if ((idx >= 0n)) {
-      if ((idx > maxLine)) {
-        return TlsBufErr(conn, "line too long");
-      } else {
-        return TlsBufOk(conn, al_sub(buf, 0n, idx), al_sub(buf, al_wrap((idx + 2n)), al_len(buf)));
-      }
+      return tlsLineSplit(conn, buf, idx, maxLine);
+    } else if ((blen >= al_wrap((maxLine + 2n)))) {
+      return TlsBufErr(conn, "line too long");
     } else {
-      const blen = al_len(buf);
-      if ((blen >= al_wrap((maxLine + 2n)))) {
-        return TlsBufErr(conn, "line too long");
+      const g = tlsGatherDelim(
+        conn,
+        ((blen === 0n) ? null : [buf]),
+        blen,
+        tlsTail(buf, 1n),
+        "\r\n",
+        al_wrap((maxLine + 2n)),
+        timeoutMs
+      );
+      const tag = al_at(g, 0n);
+      const c1 = al_at(g, 1n);
+      if (al_eq(tag, sym("ok"))) {
+        return tlsLineSplit(c1, al_at(g, 2n), al_at(g, 3n), maxLine);
+      } else if (al_eq(tag, sym("cap"))) {
+        return TlsBufErr(c1, "line too long");
+      } else if (al_eq(tag, sym("timeout"))) {
+        return TlsBufErr(c1, "unexpected eof or timeout reading line");
       } else {
-        const rd = tlsReadChunk(conn, timeoutMs);
-        if ((rd === null)) {
-          return TlsBufErr(conn, "unexpected eof or timeout reading line");
-        } else if ((al_len(tail(rd)) === 0n)) {
-          return TlsBufErr(head(rd), "unexpected eof reading line");
-        } else {
-          const nextBuf = ((blen === 0n) ? tail(rd) : (buf + tail(rd)));
-          const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
-          return tlsReadLineCrlf(head(rd), nextBuf, maxLine, timeoutMs, nextScan);
-        }
+        return TlsBufErr(c1, "unexpected eof reading line");
       }
     }
   }

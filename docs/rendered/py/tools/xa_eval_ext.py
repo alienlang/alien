@@ -2703,7 +2703,7 @@ def xae_dispatch_builtin_d(bname: str, arg_vals, genv, d: int):
         return (xae_b_put(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("map-put")):
         return (xae_b_map_put(arg_vals, genv), genv)
-    elif al_equal(__xar_case_k, sym("numberp")):
+    elif al_equal(__xar_case_k, sym("numberp")) or al_equal(__xar_case_k, sym("integerp")):
         return (xae_b_numberp(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("symbolp")):
         return (xae_b_symbolp(arg_vals, genv), genv)
@@ -22845,7 +22845,7 @@ def xae_dispatch_pure_1(bname, arg_vals, genv):
         return xae_b_symbolp(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("stringp")):
         return xae_b_stringp(arg_vals, genv)
-    elif al_equal(__xar_case_k, sym("numberp")):
+    elif al_equal(__xar_case_k, sym("numberp")) or al_equal(__xar_case_k, sym("integerp")):
         return xae_b_numberp(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("fixnump")):
         return xae_b_fixnump(arg_vals, genv)
@@ -23161,6 +23161,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("symbolp"),
         sym("stringp"),
         sym("numberp"),
+        sym("integerp"),
         sym("fixnump"),
         sym("functionp"),
         sym("eq"),

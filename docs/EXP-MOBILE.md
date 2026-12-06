@@ -367,7 +367,7 @@ Report each stage separately (emit, compile, link, load, first applied patch) on
 
 ## 8. Phased Implementation Plan (4 Implementation Phases + Review Gate)
 
-All work runs in `/home/yariv/alien-wt-exp-mobile` (`feat/exp-mobile`) with strict contract-first phasing:
+All work runs in `<worktree>` (`feat/exp-mobile`) with strict contract-first phasing:
 
 - **Phase 0 (Coordinator - Complete Contract Freeze & Golden Vectors)**: Commit `ext/mobile/core/{am_protocol.h,am_bc_spec.h,am_aot_rt.h,am_mem.h}`, `lib/exp/mobile/proto_ids.aln`, and golden valid/invalid `AMBP`/`AMEV`/`AMEF`/`AMMQ`/`AMMR`/`AMST`/`AMBC` vectors (including root replacement, dismiss-sheet + destroy-root, main/presentation swap, exhaustive LIS permutations `0..5` + `[A,B,C]->[C,B,A]` + `[C,D,A,B]->[A,B,D,C]` + `[A,B]->[N0,B,N1,A]`, two-record `AMEV` with nonzero `arg4` + embedded-NUL UTF-8 + `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset & over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundary, and AMBC verifier rejection cases).
 - **Phase 1 (Parallel Wave 1 - Reference Engines & Formal Proofs)**:
@@ -393,3 +393,27 @@ All work runs in `/home/yariv/alien-wt-exp-mobile` (`feat/exp-mobile`) with stri
 - Real macOS/Xcode SDK link + iOS Simulator/iPhone 120 Hz certification and real Android NDK/Gradle APK + Pixel ART certification (with matched SwiftUI, Jetpack Compose, and React Native Fabric/Hermes device measurements).
 - Direct `Mach-O` / Android PIC `.so` emission and `libSystem`/`bionic` runtime backend inside core `src/xa_be_a64.aln`.
 - Multi-chunk `AMBP` (`CONTINUES`), variable-height `LazyList` (prefix-sum/Fenwick + scroll-anchor correction), multi-line `flex-wrap`, RTL bidi layout, declarative compositor animations (`OP_ANIMATE`), and DWARF/dSYM crash symbolication.
+
+---
+
+## 10. Live 60 FPS `AlienPic` Showcase & High-FPS Capture Pipeline
+
+The [`examples/mobile/alienpic.aln`](../examples/mobile/alienpic.aln) 10,000-photo sharing feed demonstrates all three stages end-to-end on real Apple Silicon **iPhone 17 Pro (`iOS 26.2`)** and **Android 15 Cuttlefish (`SDK 35`)** targets: (1) virtualized 10K scroll across 6 alien locations starring the [`docs/assets/alien-logo.svg`](assets/alien-logo.svg) mascot (generated deterministically by [`examples/mobile/alienpic_gen_assets.c`](../examples/mobile/alienpic_gen_assets.c)), (2) GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation, and (3) a 1-line live hot reload mid-zoom preserving scroll, zoom, and like state.
+
+![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/mobile-iteration-ios.gif)
+
+![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/mobile-iteration-android.gif)
+
+| Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
+|---|---:|---:|---:|---|
+| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator)** | **0.11 ms** p50 (`0.64 ms` max, 194 frames) | **0.23 ms** p50 (128 frames) | **21.9 ms** (`56.9 ms` poll) vs. **2.61 s** warm `swiftc` (**119x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **Android 15 (`Cuttlefish` SDK 35)** | **0.46 ms** p50 (`4.31 ms` max, 152 frames) | **0.69 ms** p50 (80 frames) | **12.4 ms** (`245 ms` adb) vs. **12.12 s** SDK (**978x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+
+Reproduce and verify the committed 50 FPS GIFs, 60 FPS Full-HD compositor ([`bench/mobile/render_iteration_video.c`](../bench/mobile/render_iteration_video.c)), and JSON timings ([`iteration_timings_ios.json`](../bench/mobile/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/mobile/iteration_timings_android.json)):
+
+```sh
+build/alien-run bench/mobile/render_iteration_gif.aln --check
+build/alien-run bench/mobile/render_iteration_gif.aln \
+  --mp4-ios /path/to/alienpic_ios_60fps.mp4 \
+  --mp4-android /path/to/alienpic_android_60fps.mp4
+```

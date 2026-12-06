@@ -63,6 +63,8 @@ int main(int argc, char **argv) {
 #include <thread>
 #include <vector>
 
+#include "../../../ext/ml/rt_metal_ops.h"
+
 #ifndef MSL_FILE
 #error "define MSL_FILE as the quoted path of the dumped rt_metal_msl_source() text"
 #endif
@@ -156,17 +158,47 @@ struct Group {
 static thread_local Group *t_group = nullptr;
 static thread_local unsigned t_tid = 0;
 
-/* simd_sum over the caller's simdgroup (lane order; every lane gets the same total). */
-static float simd_sum(float x) {
+/* Publishes x to the caller's simdgroup, applies op to the lane values (lane order) once every
+ * lane has arrived, and waits again so the slots can be reused; each lane gets the same result. */
+template <class Op> static float simd_collective(float x, Op op) {
     Group *g = t_group;
     unsigned base = (t_tid / 32u) * 32u;
     unsigned lanes = std::min(32u, g->n_threads - base);
     g->lane_vals[t_tid] = x;
     g->sg[t_tid / 32u]->wait();
-    float s = 0.0f;
-    for (unsigned l = 0; l < lanes; ++l) s += g->lane_vals[base + l];
+    float r = op(&g->lane_vals[base], lanes);
     g->sg[t_tid / 32u]->wait();
-    return s;
+    return r;
+}
+
+/* simd_sum over the caller's simdgroup (lane order; every lane gets the same total). */
+static float simd_sum(float x) {
+    return simd_collective(x, [](const float *v, unsigned n) {
+        float s = 0.0f;
+        for (unsigned l = 0; l < n; ++l) s += v[l];
+        return s;
+    });
+}
+
+/* simd_max: the largest lane value (NaN lanes are ignored unless every lane is NaN, as fmax). */
+static float simd_max(float x) {
+    return simd_collective(x, [](const float *v, unsigned n) {
+        float m = v[0];
+        for (unsigned l = 1; l < n; ++l) m = std::fmax(m, v[l]);
+        return m;
+    });
+}
+
+/* simd_broadcast: the value of lane `src` (which must be dynamically uniform and in range). */
+static float simd_broadcast(float x, unsigned src) {
+    return simd_collective(x, [src](const float *v, unsigned n) {
+        if (src >= n) {
+            std::fprintf(stderr, "[FAIL] emulator: simd_broadcast lane %u of %u\n", src, n);
+            std::fflush(stderr);
+            std::_Exit(3);
+        }
+        return v[src];
+    });
 }
 
 static void tg_barrier() { t_group->tg.wait(); }
@@ -271,6 +303,7 @@ namespace mslk {
 typedef uint32_t uint;
 typedef uint64_t ulong;
 typedef uint8_t uchar;
+typedef uint16_t ushort;
 
 struct uint2 {
     uint x;
@@ -281,6 +314,18 @@ struct uint3 {
     uint x;
     uint y;
     uint z;
+};
+
+/* MSL char4 / float4 subset: lane members plus the explicit element-wise conversion constructor.
+ * Kernels cast suitably aligned device pointers to these, as MSL allows. */
+struct alignas(4) char4 {
+    signed char x, y, z, w;
+};
+
+struct alignas(16) float4 {
+    float x, y, z, w;
+    float4() = default;
+    explicit float4(const char4 &v) : x((float)v.x), y((float)v.y), z((float)v.z), w((float)v.w) {}
 };
 
 /* MSL bit reinterpretation, not numeric conversion. */
@@ -350,6 +395,8 @@ template <class T> inline T min(T a, T b) { return b < a ? b : a; }
 template <class T> inline T max(T a, T b) { return a < b ? b : a; }
 template <class T> inline T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
 inline float simd_sum(float x) { return emu::simd_sum(x); }
+inline float simd_max(float x) { return emu::simd_max(x); }
+inline float simd_broadcast(float x, ushort lane) { return emu::simd_broadcast(x, lane); }
 inline void threadgroup_barrier(int) { emu::tg_barrier(); }
 inline void simdgroup_barrier(int) { emu::sg_barrier(); }
 
@@ -444,11 +491,13 @@ static void run_gemm(bool f16, const void *A, const void *B, void *C, uint32_t M
     });
 }
 
-/* kind: 0 gemv_f32, 1 gemv_f16, 2 q8_0, 3 q4_g32 (4 simdgroups of 32 lanes per 128-thread group). */
+/* kind: 0 gemv_f32, 1 gemv_f16, 2 q8_0, 3 q4_g32 (4 simdgroups of 32 lanes per 128-thread group;
+ * one row per simdgroup for gemv, ALIEN_QV_ROWS = 2 rows per simdgroup for the quantized kernels). */
 static void run_gemv(int kind, const void *A, const void *W, const float *S, void *Y, uint32_t N, uint32_t K,
                      bool tb, uint32_t gs) {
     mslk::GemvParams p = {N, K, (kind >= 2 || tb) ? 1u : 0u, kind == 3 ? gs : 0u};
-    emu::dispatch((N - 1u) / 4u + 1u, 1, 128, 1, g_mode, [&](unsigned gx, unsigned, unsigned lx, unsigned) {
+    unsigned rows_per_tg = kind >= 2 ? 8u : 4u;
+    emu::dispatch((N - 1u) / rows_per_tg + 1u, 1, 128, 1, g_mode, [&](unsigned gx, unsigned, unsigned lx, unsigned) {
         unsigned sid = lx / 32u, lane = lx % 32u;
         switch (kind) {
         case 0: mslk::alien_gemv_f32((const float *)A, (const float *)W, (float *)Y, p, gx, sid, lane, 4u); break;
@@ -488,11 +537,17 @@ static void run_softmax(const float *X, float *Y, uint32_t rows, uint32_t D) {
     });
 }
 
+/* split 0 takes the host's rt_metal_sdpa_auto_split choice; grid (rows / (4 / split), B * Hkv). */
 static void run_sdpa(const float *Q, const float *K, const float *V, float *O, uint32_t B, uint32_t H,
-                     uint32_t Hkv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal) {
-    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk};
-    emu::dispatch(Sq, B * H, 32, 1, g_mode, [&](unsigned gx, unsigned gy, unsigned lx, unsigned) {
-        mslk::alien_causal_sdpa_f32(Q, K, V, O, p, uint2{gx, gy}, lx);
+                     uint32_t Hkv, uint32_t Sq, uint32_t Sk, uint32_t Skcap, uint32_t D, float scale, bool causal,
+                     uint32_t split) {
+    uint64_t nrows = (uint64_t)(H / Hkv) * Sq, bh_kv = (uint64_t)B * Hkv;
+    if (split == 0u) split = rt_metal_sdpa_auto_split(nrows, bh_kv);
+    unsigned rows_per_tg = 4u / split;
+    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u, Skcap, split};
+    emu::dispatch((unsigned)((nrows - 1u) / rows_per_tg + 1u), (unsigned)bh_kv, 128, 1, g_mode,
+                  [&](unsigned gx, unsigned gy, unsigned lx, unsigned) {
+        mslk::alien_causal_sdpa_f32(Q, K, V, O, p, uint2{gx, gy}, lx / 32u, lx % 32u);
     });
 }
 
@@ -768,55 +823,80 @@ static size_t sdpa_k_limit(const SdpaCase &c, size_t qi) {
     return lim <= c.Sq ? 0u : std::min(lim - c.Sq, c.Sk);
 }
 
-/* Exact FP64 row softmax attention (bottom-right causal mask, GQA head h -> h / (H / Hkv)). */
-static void ref_sdpa(const SdpaCase &c, const std::vector<float> &Q, const std::vector<float> &K,
-                     const std::vector<float> &V, std::vector<double> &O) {
+/* Exact FP64 row softmax attention (bottom-right causal mask, GQA head h -> h / (H / Hkv)); the K/V
+ * rows of kv head j start at j * cap (cap >= Sk, the [Hkv, Skcap, D] KV-cache layout). bnd gets the
+ * FP32 rounding allowance gam(kl + 8) * sum_j p_j |V[j, d]| / l of the weighted V sum, which matters
+ * when +/-FLT_MAX rows cancel to a result far below the magnitude of the terms. */
+static void ref_sdpa(const SdpaCase &c, size_t cap, const std::vector<float> &Q, const std::vector<float> &K,
+                     const std::vector<float> &V, std::vector<double> &O, std::vector<double> &bnd) {
     size_t D = c.D, gqa = c.H / c.Hkv;
     std::vector<double> sc(c.Sk + 1u);
     for (size_t bh = 0; bh < c.B * c.H; ++bh) {
         size_t bkv = (bh / c.H) * c.Hkv + (bh % c.H) / gqa;
         for (size_t qi = 0; qi < c.Sq; ++qi) {
             double *o = &O[(bh * c.Sq + qi) * D];
+            double *ob = &bnd[(bh * c.Sq + qi) * D];
             size_t kl = sdpa_k_limit(c, qi);
             double m = -INFINITY, l = 0.0;
             bool bad = false;
             for (size_t j = 0; j < kl; ++j) {
                 double dot = 0.0;
-                for (size_t d = 0; d < D; ++d) dot += (double)Q[(bh * c.Sq + qi) * D + d] * K[(bkv * c.Sk + j) * D + d];
+                for (size_t d = 0; d < D; ++d) dot += (double)Q[(bh * c.Sq + qi) * D + d] * K[(bkv * cap + j) * D + d];
                 sc[j] = dot * (double)c.scale;
                 if (std::isnan(sc[j])) bad = true;
                 else m = std::max(m, sc[j]);
             }
             for (size_t d = 0; d < D; ++d) o[d] = (kl == 0) ? 0.0 : (bad || !std::isfinite(m)) ? NAN : 0.0;
+            for (size_t d = 0; d < D; ++d) ob[d] = 0.0;
             if (kl == 0 || bad || !std::isfinite(m)) continue;
             for (size_t j = 0; j < kl; ++j) {
                 double p = std::exp(sc[j] - m);
                 l += p;
-                for (size_t d = 0; d < D; ++d) o[d] += p * (double)V[(bkv * c.Sk + j) * D + d];
+                for (size_t d = 0; d < D; ++d) {
+                    o[d] += p * (double)V[(bkv * cap + j) * D + d];
+                    ob[d] += p * std::fabs((double)V[(bkv * cap + j) * D + d]);
+                }
             }
-            for (size_t d = 0; d < D; ++d) o[d] /= l;
+            for (size_t d = 0; d < D; ++d) {
+                o[d] /= l;
+                ob[d] = gam(kl + 8u) * ob[d] / l;
+            }
         }
     }
 }
 
-/* vmode: 0 random V, 1 V = vmag everywhere, 2 V rows alternating +vmag / -vmag, 3 random V with key 0 = vmag. */
-static void test_sdpa(const SdpaCase &c, int vmode, float vmag, bool nan_q, const char *what) {
-    char tag[128];
-    size_t nq = c.B * c.H * c.Sq * c.D, nkv = c.B * c.Hkv * c.Sk * c.D;
-    std::vector<float> Q(nq), K(nkv), V(nkv), O(nq, -7.0f);
-    std::vector<double> ref(nq);
+/* vmode: 0 random V, 1 V = vmag everywhere, 2 V rows alternating +vmag / -vmag, 3 random V with key 0 = vmag.
+ * pad > 0 lays K/V out as a [Hkv, Sk + pad, D] cache whose unused rows hold NaN (they must never be
+ * read). Every case runs with the automatic split and with each forced split 1 / 2 / 4. */
+static void test_sdpa(const SdpaCase &c, int vmode, float vmag, bool nan_q, const char *what, size_t pad = 0) {
+    char tag[160];
+    size_t cap = c.Sk + pad;
+    size_t nq = c.B * c.H * c.Sq * c.D, nkv = c.B * c.Hkv * cap * c.D;
+    std::vector<float> Q(nq), K(nkv), V(nkv);
+    std::vector<double> ref(nq), bnd(nq);
     fill(Q, 1.0f);
     fill(K, 1.0f);
     fill(V, 1.0f);
-    for (size_t i = 0; vmode != 0 && i < nkv; ++i) {
-        if (vmode != 3 || (i / c.D) % c.Sk == 0) V[i] = (vmode == 2 && (i / c.D) % 2u) ? -vmag : vmag;
+    for (size_t i = 0; i < nkv; ++i) {
+        size_t key = (i / c.D) % cap;
+        if (key >= c.Sk) {
+            K[i] = NAN;
+            V[i] = NAN;
+        } else if (vmode != 0 && (vmode != 3 || key == 0)) {
+            V[i] = (vmode == 2 && key % 2u) ? -vmag : vmag;
+        }
     }
     if (nan_q) Q[3] = NAN;
-    ref_sdpa(c, Q, K, V, ref);
-    run_sdpa(Q.data(), K.data(), V.data(), O.data(), (uint32_t)c.B, (uint32_t)c.H, (uint32_t)c.Hkv,
-             (uint32_t)c.Sq, (uint32_t)c.Sk, (uint32_t)c.D, c.scale, c.causal);
-    std::snprintf(tag, sizeof(tag), "sdpa %s %s", what, c.causal ? "causal" : "full");
-    check(tag, O.data(), ref.data(), nullptr, nq, 2e-5, 1e-4);
+    ref_sdpa(c, cap, Q, K, V, ref, bnd);
+    static const uint32_t splits[4] = {0u, 1u, 2u, 4u};
+    for (uint32_t split : splits) {
+        std::vector<float> O(nq, -7.0f);
+        run_sdpa(Q.data(), K.data(), V.data(), O.data(), (uint32_t)c.B, (uint32_t)c.H, (uint32_t)c.Hkv,
+                 (uint32_t)c.Sq, (uint32_t)c.Sk, (uint32_t)cap, (uint32_t)c.D, c.scale, c.causal, split);
+        std::snprintf(tag, sizeof(tag), "sdpa %s %s split=%u%s", what, c.causal ? "causal" : "full", split,
+                      split == 0u ? "(auto)" : "");
+        check(tag, O.data(), ref.data(), bnd.data(), nq, 2e-5, 1e-4);
+    }
 }
 
 static void test_swiglu(size_t n) {
@@ -865,6 +945,16 @@ static void run_matmul_suite() {
     test_quant(33, 160, 32);
     test_quant(17, 192, 64);
     test_quant(3, 64, 2);
+    /* Cooperative 2-rows-per-simdgroup edges: K % 4 != 0 scalar rows, 16-element chunks + tails,
+     * odd N (duplicate second row), and Q4 chunk / per-word scales / word tails / per-byte groups.
+     * Preserve the input sequence of the pre-existing numerical suites. */
+    uint64_t saved_quant_rng = g_rng;
+    static const size_t q8[][2] = {{1, 1}, {1, 4}, {2, 4}, {7, 20}, {9, 4096}, {3, 515}, {8, 48}, {17, 1028}};
+    for (const auto &q : q8) test_quant(q[0], q[1], 0);
+    static const size_t q4[][3] = {{9, 4096, 32}, {5, 40, 8},  {7, 104, 8}, {3, 48, 16}, {11, 96, 24},
+                                   {4, 6, 6},     {6, 36, 6},  {1, 2, 2},   {2, 64, 64}, {3, 1056, 32}};
+    for (const auto &q : q4) test_quant(q[0], q[1], q[2]);
+    g_rng = saved_quant_rng;
     /* All four SIMD quadrants, a second output tile and a partial K tile.
      * Preserve the input sequence of the pre-existing numerical suites. */
     uint64_t saved_rng = g_rng;
@@ -907,6 +997,11 @@ static void run_sdpa_suite() {
         test_sdpa({1, 2, 1, 6, 33, 40, 2.0f, cz}, 1, FLT_MAX, false, "V=FLT_MAX");
         test_sdpa({1, 2, 1, 6, 33, 40, 2.0f, cz}, 2, FLT_MAX, false, "V=+/-FLT_MAX rows");
         test_sdpa({1, 2, 1, 6, 33, 40, 0.5f, cz}, 3, INFINITY, false, "V key 0 = +Inf");
+        test_sdpa({1, 4, 2, 3, 6, 8, 0.3f, cz}, 0, 0.0f, false, "strided KV cache Skcap=11 Sk=6", 5);
+        test_sdpa({1, 8, 2, 1, 133, 128, 0.0883883f, cz}, 0, 0.0f, false, "decode Sq=1 Sk=133 D=128 (5 tiles)", 3);
+        test_sdpa({2, 8, 2, 40, 70, 32, 0.17f, cz}, 0, 0.0f, false, "prefill Sq=40 Sk=70 D=32 (auto split=1)");
+        test_sdpa({1, 3, 3, 9, 65, 7, 0.4f, cz}, 0, 0.0f, false, "MHA D=7 (scalar dot) Sk=65");
+        test_sdpa({1, 1, 1, 1, 1, 1, 1.0f, cz}, 0, 0.0f, false, "H=1 Sq=Sk=D=1");
     }
 }
 

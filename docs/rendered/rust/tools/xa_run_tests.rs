@@ -1587,6 +1587,9 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w1_data_bytes.aln",
         "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_sys.aln",
+        "src/xa_air_rt_w1_sys_gc.aln",
+        "src/xa_air_rt_w1_sys_gc_b.aln",
+        "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
@@ -2599,6 +2602,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_prop_cli_test.aln",
         "tests/exp_regex_test.aln",
         "tests/exp_regex_redos_test.aln",
+        "tests/exp_regex_diff_test.aln",
+        "tests/exp_regex_perf_time.aln",
         "tests/exp_deflate_test.aln",
         "tests/exp_deflate_bomb_time.aln",
         "tests/exp_crypto_test.aln",
@@ -2654,7 +2659,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_sketch_test.aln",
         "tests/exp_sketch_scale_test.aln",
         "tests/exp_mime_test.aln",
-        "tests/exp_mime_scale_test.aln"
+        "tests/exp_mime_scale_test.aln",
+        "tests/exp_cron_test.aln",
+        "tests/exp_cron_scale_test.aln"
     ];
     append(
         src_fs,
@@ -2766,7 +2773,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-graphql-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["graphql"]), env_s, wd, None),
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sketch"]), env_s, wd, None),
-        xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["mime"]), env_s, wd, None)
+        xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["mime"]), env_s, wd, None),
+        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cron"]), env_s, wd, None)
     ]
 }
 

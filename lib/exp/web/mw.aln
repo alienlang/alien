@@ -1,0 +1,465 @@
+;;; lib/exp/web/mw.aln -- Pure effect-polymorphic AlienWeb middleware (CSP, CORS, JWT, AEAD cookies, CSRF, gzip)
+;;; 100% pure (--caps none --strict-types). Uses Wave-T11 single-variable !e effect polymorphism and
+;;; explicit ReqEnv time/entropy injection so middleware adds zero capabilities to wrapped handlers.
+
+(module exp.web.mw
+  (export
+    WebHandler PureMiddleware
+    CorsCfg corscfg-origins corscfg-methods corscfg-headers corscfg-credentials corscfg-max-age
+    cors-cfg-build mw-cors
+    mw-security-headers
+    JwtAlgPin PinHs256 PinHs512 PinEd25519
+    JwtProfile make-jwtprofile jwtprofile-alg jwtprofile-key jwtprofile-iss jwtprofile-aud jwtprofile-max-age
+    jwt-profile-verify mw-jwt-auth
+    CookieCfg make-cookiecfg cookiecfg-name cookiecfg-key-id cookiecfg-keys cookiecfg-host cookiecfg-tls
+    cookiecfg-max-age cookiecfg-same-site
+    cookie-seal cookie-open req-cookie-get
+    csrf-make-token csrf-verify-token csrf-safe-method-p mw-csrf
+    response-sensitive-p mw-gzip)
+
+  (import result :as res)
+  (import exp.crypto :as crypto)
+  (import exp.json :as json)
+  (import exp.webauth :as webauth)
+  (import exp.deflate :as deflate)
+  (import exp.web.types :as wt)
+  (import exp.web.html :as html)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Effect-Polymorphic Handler & Pure Middleware Types (Wave-T11 !e)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unified handler signature parameterized over a single effect variable !e.
+  (type (WebHandler !e) (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+
+  ;; Pure middleware transforming a handler without widening its capability set !e.
+  (type (PureMiddleware !e) (fn ((WebHandler !e)) (WebHandler !e) !e))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Security Headers & Nonce CSP (Includes form-action 'self')
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build default Content-Security-Policy with optional validated per-request script nonce.
+  (def- build-csp ((nonce str)) -> str
+    (if (html/html-nonce-valid-p nonce)
+      (cat "default-src 'self'; script-src 'nonce-" nonce
+           "' 'strict-dynamic'; object-src 'none'; base-uri 'none'; form-action 'self'")
+      "default-src 'self'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"))
+
+  ;; Attach hardened security headers and per-request CSP (plus HSTS when tls-p is truthy).
+  (def (mw-security-headers !e) ((tls-p bool)) -> (PureMiddleware !e) !e
+    (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (let* ((r0 (funcall next req env))
+               (r1 (wt/resp-with-header r0 "x-content-type-options" "nosniff"))
+               (r2 (wt/resp-with-header r1 "x-frame-options" "DENY"))
+               (r3 (wt/resp-with-header r2 "referrer-policy" "strict-origin-when-cross-origin"))
+               (r4 (wt/resp-with-header r3 "content-security-policy" (build-csp (wt/reqenv-nonce env)))))
+          (if tls-p
+            (wt/resp-with-header r4 "strict-transport-security" "max-age=63072000; includeSubDomains")
+            r4)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Fail-Closed CORS Middleware
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validated CORS policy with explicit origin allowlist.
+  (struct CorsCfg
+    (origins (list str))
+    (methods str)
+    (headers str)
+    (credentials bool)
+    (max-age i64))
+
+  ;; True iff s appears in list xs.
+  (def- str-member-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) s) t)
+      (t (str-member-p s (cdr xs)))))
+
+  ;; Construct a checked CorsCfg, failing closed if credentials=t is paired with wildcard "*".
+  (def cors-cfg-build ((origins (list str)) (methods str) (headers str) (credentials bool) (max-age i64))
+    -> (res/Result CorsCfg str)
+    (cond
+      ((and credentials (str-member-p "*" origins))
+       (res/Err "cors: allow-credentials cannot be combined with wildcard '*' origin"))
+      ((fx< max-age 0) (res/Err "cors: negative max-age"))
+      (t (res/Ok (make-corscfg origins methods headers credentials max-age)))))
+
+  ;; Strip any downstream Access-Control-Allow-* headers so denied origins never inherit CORS permissions.
+  (def- strip-cors-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((lk (wt/ascii-lower (car (car hs)))))
+        (if (and (fx>= (len lk) 21) (string-eq-at lk 0 "access-control-allow-"))
+          (strip-cors-hdrs (cdr hs) acc)
+          (strip-cors-hdrs (cdr hs) (cons (car hs) acc))))))
+
+  ;; Strip downstream CORS headers from resp cleanly.
+  (def- resp-strip-cors ((resp wt/WebResp)) -> wt/WebResp
+    (wt/make-webresp (wt/webresp-status resp)
+      (strip-cors-hdrs (wt/webresp-headers resp) nil)
+      (wt/webresp-trailers resp) (wt/webresp-body resp) (wt/webresp-raw-html-unsafe resp)))
+
+  ;; Enforce CORS policy; denied origins receive zero Access-Control-Allow-* headers (stripping any downstream ones).
+  (def- cors-apply-non-preflight ((r0 wt/WebResp) (allowed bool) (wild bool) (cred bool) (origin-s str)) -> wt/WebResp
+    (let ((r1 (resp-strip-cors r0)))
+      (if (not allowed)
+        (wt/resp-add-header r1 "vary" "Origin")
+        (let* ((ao (if (and wild (not cred)) "*" origin-s))
+               (r2 (wt/resp-with-header r1 "access-control-allow-origin" ao))
+               (r3 (wt/resp-add-header r2 "vary" "Origin")))
+          (if cred (wt/resp-with-header r3 "access-control-allow-credentials" "true") r3)))))
+
+  ;; Apply validated CORS policy with Vary merging, fail-closed wildcard+credentials recheck, and OPTIONS preflight.
+  (def (mw-cors !e) ((cfg CorsCfg)) -> (PureMiddleware !e) !e
+    (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (let* ((origin0 (wt/req-header-get req "origin"))
+               (has-orig (not (null origin0)))
+               (origin-s (if (null origin0) "" origin0))
+               (origins (corscfg-origins cfg))
+               (wild (str-member-p "*" origins))
+               (cred (corscfg-credentials cfg))
+               (unsafe-cfg (and wild cred))
+               (allowed (and (not unsafe-cfg) has-orig (or wild (str-member-p origin-s origins)))))
+          (if (and (equal (wt/webreq-method req) "OPTIONS")
+                   (not (null (wt/req-header-get req "access-control-request-method"))))
+            (if (not allowed)
+              (wt/resp-empty 403)
+              (let* ((r0 (wt/resp-empty 204))
+                     (ao (if (and wild (not cred)) "*" origin-s))
+                     (r1 (wt/resp-with-header r0 "access-control-allow-origin" ao))
+                     (r2 (wt/resp-with-header r1 "access-control-allow-methods" (corscfg-methods cfg)))
+                     (r3 (wt/resp-with-header r2 "access-control-allow-headers" (corscfg-headers cfg)))
+                     (r4 (wt/resp-with-header r3 "access-control-max-age" (str (corscfg-max-age cfg))))
+                     (r5 (wt/resp-with-header r4 "vary" "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")))
+                (if cred (wt/resp-with-header r5 "access-control-allow-credentials" "true") r5)))
+            (cors-apply-non-preflight (funcall next req env) allowed wild cred origin-s))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Pinned-Algorithm JWT Authentication Middleware
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pinned signature algorithm (untrusted JWT header alg is ignored against confusion attacks).
+  (data JwtAlgPin
+    (PinHs256)
+    (PinHs512)
+    (PinEd25519))
+
+  ;; Route-level JWT verification profile requiring exp, iss, and aud checks.
+  (struct JwtProfile
+    (alg JwtAlgPin)
+    (key str)
+    (iss str)
+    (aud str)
+    (max-age i64))
+
+  ;; Verify a compact JWT strictly against a pinned JwtProfile, failing closed when now-unix <= 0!
+  (def jwt-profile-verify ((prof JwtProfile) (token str) (now-unix i64)) -> (res/Result str str)
+    (if (fx<= now-unix 0)
+      (res/Err "jwt: trusted wall-clock time unavailable (fail-closed)")
+      (let* ((alg-s (match (jwtprofile-alg prof)
+                      ((PinHs256) "HS256")
+                      ((PinHs512) "HS512")
+                      ((PinEd25519) "EdDSA")))
+             (opts (webauth/make-jwtverifyopts now-unix 30 (jwtprofile-iss prof) nil
+                     (jwtprofile-aud prof) (jwtprofile-max-age prof) 8192)))
+        (match (webauth/jwt-verify-opts alg-s (jwtprofile-key prof) token opts)
+          ((res/Err e) (res/Err e))
+          ((res/Ok payload-json)
+           (let ((pr (json/parse-unique payload-json)))
+             (if (not (car pr))
+               (res/Err "jwt: invalid payload JSON")
+               (let* ((claims (cdr pr))
+                      (exp-v (json/json-get-int claims "exp" -1))
+                      (sub-v (json/json-get-str claims "sub" "")))
+                 (cond
+                   ((fx< exp-v 0) (res/Err "jwt: exp claim is mandatory"))
+                   ((fx= (len sub-v) 0) (res/Err "jwt: sub claim is mandatory"))
+                   (t (res/Ok sub-v)))))))))))
+
+  ;; Extract Bearer token from Authorization header, or nil if absent/malformed.
+  (def- extract-bearer ((req wt/WebReq)) -> (? str)
+    (let ((auth (wt/req-header-get req "authorization")))
+      (if (and (not (null auth)) (fx> (len auth) 7) (equal (wt/ascii-lower (sub auth 0 7)) "bearer "))
+        (sub auth 7 (len auth))
+        nil)))
+
+  ;; Authenticate Bearer JWT via pinned JwtProfile, run authz predicate, and stamp ReqEnv.principal.
+  (def (mw-jwt-auth !e) ((prof JwtProfile) (authz (fn (str wt/WebReq) bool !pure))) -> (PureMiddleware !e) !e
+    (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (let ((tok (extract-bearer req)))
+          (if (null tok)
+            (wt/resp-text 401 "Unauthorized")
+            (match (jwt-profile-verify prof tok (wt/reqenv-now-unix env))
+              ((res/Err _) (wt/resp-text 401 "Unauthorized"))
+              ((res/Ok sub-id)
+               (if (not (funcall authz sub-id req))
+                 (wt/resp-text 403 "Forbidden")
+                 (let ((env1 (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env)
+                               (wt/reqenv-nonce env) t sub-id (wt/reqenv-tenant env))))
+                   (funcall next req env1))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Sealed __Host- AEAD Cookies (ChaCha20-Poly1305 + AAD + Key Rotation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for AEAD-sealed session cookies bound to name, key-id, and host via AAD.
+  (struct CookieCfg
+    (name str)
+    (key-id str)
+    (keys (map str str))
+    (host str)
+    (tls bool)
+    (max-age i64)
+    (same-site str))
+
+  ;; Construct canonical AAD binding cookie name, key-id, and expected host against cookie swapping.
+  (def- cookie-aad ((name str) (kid str) (host str)) -> str
+    (cat "aw-cookie-v1|" name "|" kid "|" host))
+
+  ;; Validate SameSite attribute strictly against Strict, Lax, or None.
+  (def- valid-same-site-p ((s str)) -> bool
+    (or (equal s "Strict") (equal s "Lax") (equal s "None")))
+
+  ;; Seal a cookie payload with authenticated server-side expiry (now-unix + max-age) inside AEAD plaintext.
+  (def cookie-seal ((cfg CookieCfg) (nonce12 str) (payload str) (now-unix i64)) -> (res/Result str str)
+    (let* ((kid (cookiecfg-key-id cfg))
+           (key (get (cookiecfg-keys cfg) kid))
+           (ss (cookiecfg-same-site cfg))
+           (ma (cookiecfg-max-age cfg)))
+      (cond
+        ((null key) (res/Err "cookie: active key-id missing from keyring"))
+        ((not (fx= (len nonce12) 12)) (res/Err "cookie: nonce must be 12 bytes"))
+        ((not (valid-same-site-p ss)) (res/Err "cookie: invalid SameSite value"))
+        ((fx<= ma 0) (res/Err "cookie: max-age must be positive"))
+        ((fx> (len payload) 2000) (res/Err "cookie: payload exceeds 2000 B cap"))
+        (t
+         (let* ((exp-u (fx+ now-unix ma))
+                (framed (cat (str exp-u) "|" payload))
+                (cname (if (cookiecfg-tls cfg) (cat "__Host-" (cookiecfg-name cfg)) (cookiecfg-name cfg)))
+                (aad (cookie-aad cname kid (cookiecfg-host cfg))))
+           (match (crypto/chacha20-poly1305-seal key nonce12 aad framed)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ct)
+              (let ((val (cat kid "." (crypto/base64url-nopad-encode (cat nonce12 ct)))))
+                (if (fx> (len val) 3800)
+                  (res/Err "cookie: encoded value exceeds 4096 B browser cap")
+                  (res/Ok (cat cname "=" val "; Path=/; HttpOnly"
+                               (if (cookiecfg-tls cfg) "; Secure" "")
+                               "; SameSite=" ss
+                               "; Max-Age=" (str ma))))))))))))
+
+  ;; Open and authenticate a sealed cookie value, failing closed when now-unix <= 0 and verifying exp in AEAD plaintext.
+  (def cookie-open ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result str str)
+    (if (fx<= now-unix 0)
+      (res/Err "cookie: trusted wall-clock time unavailable (fail-closed)")
+      (let ((dot (bytes-find-byte val 0 46)))
+        (if (or (fx<= dot 0) (fx>= (fx+ dot 1) (len val)) (fx> (len val) 4096))
+          (res/Err "cookie: malformed sealed token")
+          (let* ((kid (sub val 0 dot))
+                 (b64 (sub val (fx+ dot 1) (len val)))
+                 (key (get (cookiecfg-keys cfg) kid))
+                 (cname (if (cookiecfg-tls cfg) (cat "__Host-" (cookiecfg-name cfg)) (cookiecfg-name cfg))))
+            (if (null key)
+              (res/Err "cookie: unknown key-id")
+              (match (crypto/base64url-nopad-decode b64)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw)
+                 (if (fx< (len raw) 28)
+                   (res/Err "cookie: truncated AEAD frame")
+                   (let ((nonce12 (sub raw 0 12))
+                         (ct (sub raw 12 (len raw)))
+                         (aad (cookie-aad cname kid (cookiecfg-host cfg))))
+                     (match (crypto/chacha20-poly1305-open key nonce12 aad ct)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok framed)
+                        (let ((bar (bytes-find-byte framed 0 124)))
+                          (if (fx<= bar 0)
+                            (res/Err "cookie: missing expiry field")
+                            (let ((exp-u (wt/parse-nonneg-i64-strict (sub framed 0 bar))))
+                              (cond
+                                ((null exp-u) (res/Err "cookie: malformed expiry"))
+                                ((fx> now-unix exp-u) (res/Err "cookie: expired"))
+                                (t (res/Ok (sub framed (fx+ bar 1) (len framed))))))))))))))))))))
+
+  ;; Scan Cookie header string for name=value pairs separated by ';'.
+  (def- cookie-scan ((s str) (pos i64) (n i64) (want str)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((semi0 (bytes-find-byte s pos 59))
+             (end (if (fx< semi0 0) n semi0))
+             (eq0 (bytes-find-byte s pos 61)))
+        (if (and (fx>= eq0 pos) (fx< eq0 end))
+          (let* ((k (trim-ows (sub s pos eq0)))
+                 (v (trim-ows (sub s (fx+ eq0 1) end))))
+            (if (equal k want) v (cookie-scan s (fx+ end 1) n want)))
+          (cookie-scan s (fx+ end 1) n want)))))
+
+  ;; Trim leading and trailing spaces/tabs from a cookie component.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (a (trim-l s 0 n))
+           (b (trim-r s n)))
+      (if (fx>= a b) "" (sub s a b))))
+
+  ;; Advance past leading spaces and tabs.
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Retreat past trailing spaces and tabs.
+  (def- trim-r ((s str) (j i64)) -> i64
+    (if (and (fx> j 0) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (trim-r s (fx- j 1)) j))
+
+  ;; Scan across all repeated Cookie headers (handles HTTP/2 split cookie header frames).
+  (def- cookie-hdrs-scan ((hs (list str)) (want str)) -> (? str)
+    (if (null hs)
+      nil
+      (let* ((h (car hs))
+             (hit (cookie-scan h 0 (len h) want)))
+        (if (not (null hit)) hit (cookie-hdrs-scan (cdr hs) want)))))
+
+  ;; Lookup cookie value by exact name across all Cookie headers on req.
+  (def req-cookie-get ((req wt/WebReq) (name str)) -> (? str)
+    (cookie-hdrs-scan (wt/req-headers-all req "cookie") name))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Safe-Method Allowlist CSRF (3-Check Rule + Per-Response Masked HMAC)
+  ;; ---------------------------------------------------------------------------
+
+  ;; XOR two equal-length byte strings into !strbuf for BREACH-resistant per-response token masking.
+  (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (xor-bytes-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+  ;; Generate a BREACH-masked CSRF token: base64url(mask32 || (mask32 XOR HMAC-SHA256(secret, session-id))).
+  (def csrf-make-token ((secret str) (session-id str) (mask32 str)) -> (res/Result str str)
+    (if (not (fx= (len mask32) 32))
+      (res/Err "csrf: mask must be 32 bytes")
+      (let* ((mac (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id)))
+             (masked (xor-bytes-loop mask32 mac 0 32 (strbuf-new 32))))
+        (res/Ok (crypto/base64url-nopad-encode (cat mask32 masked))))))
+
+  ;; Constant-time verify a masked CSRF token against (secret, session-id).
+  (def csrf-verify-token ((secret str) (session-id str) (token str)) -> bool
+    (match (crypto/base64url-nopad-decode token)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (if (not (fx= (len raw) 64))
+         nil
+         (let* ((mask32 (sub raw 0 32))
+                (masked (sub raw 32 64))
+                (unmasked (xor-bytes-loop mask32 masked 0 32 (strbuf-new 32)))
+                (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
+           (crypto/ct-eq unmasked expected))))))
+
+  ;; True iff method is in the strict CSRF safe-method allowlist (TRACE is rejected 405 at front door).
+  (def csrf-safe-method-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
+
+  ;; Enforce all 3 CSRF checks on every non-safe request: Sec-Fetch-Site same-origin, exact Origin, & masked token.
+  (def (mw-csrf !e) ((secret str) (expected-origin str) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (PureMiddleware !e) !e
+    (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (if (csrf-safe-method-p (wt/webreq-method req))
+          (funcall next req env)
+          (let* ((sfs (wt/req-header-get req "sec-fetch-site"))
+                 (orig (wt/req-header-get req "origin"))
+                 (hdr-ok (cond
+                           ((and (null sfs) (null orig)) nil)
+                           ((and (not (null sfs)) (not (equal sfs "same-origin"))) nil)
+                           ((and (not (null orig)) (not (equal orig expected-origin))) nil)
+                           (t t))))
+            (if (not hdr-ok)
+              (wt/resp-text 403 "Forbidden: CSRF origin check failed")
+              (let ((sid (funcall session-fn req))
+                    (tok (wt/req-header-get req "x-csrf-token")))
+                (if (and (not (null sid)) (not (null tok)) (csrf-verify-token secret sid tok))
+                  (funcall next req env)
+                  (wt/resp-text 403 "Forbidden: CSRF token verification failed")))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Non-Overridable BREACH Guard & Opt-In Gzip Middleware
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff response headers contain Set-Cookie, WWW-Authenticate, or CSRF/attach-grant markers.
+  (def- resp-has-sensitive-hdr-p ((hs (list (pair str str)))) -> bool
+    (if (null hs)
+      nil
+      (let ((lk (wt/ascii-lower (car (car hs)))))
+        (if (or (equal lk "set-cookie") (equal lk "www-authenticate")
+                (equal lk "x-csrf-token") (equal lk "x-aw-grant"))
+          t
+          (resp-has-sensitive-hdr-p (cdr hs))))))
+
+  ;; True iff response already sets a Content-Encoding header (prevents double-compression).
+  (def- resp-has-ce-p ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) "content-encoding") t)
+      (t (resp-has-ce-p (cdr hs)))))
+
+  ;; Derive BREACH compression ineligibility from trusted auth state, peer cert, request auth/cookies, and sensitive response headers.
+  (def response-sensitive-p ((req wt/WebReq) (env wt/ReqEnv) (resp wt/WebResp)) -> bool
+    (or (wt/reqenv-authenticated env)
+        (fx> (len (wt/reqenv-principal env)) 0)
+        (fx> (len (wt/webreq-tls-peer-cert req)) 0)
+        (not (null (wt/req-header-get req "authorization")))
+        (not (null (wt/req-header-get req "proxy-authorization")))
+        (not (null (wt/req-header-get req "cookie")))
+        (resp-has-sensitive-hdr-p (wt/webresp-headers resp))))
+
+  ;; Parse comma-separated Accept-Encoding tokens, accepting exact "gzip" only when q-value is not 0.
+  (def- ae-token-allows-gzip-p ((tok str)) -> bool
+    (let* ((semi (bytes-find-byte tok 0 59))
+           (name (wt/ascii-lower (trim-ows (if (fx< semi 0) tok (sub tok 0 semi))))))
+      (cond
+        ((not (equal name "gzip")) nil)
+        ((fx< semi 0) t)
+        (t
+         (let* ((qpart (wt/ascii-lower (trim-ows (sub tok (fx+ semi 1) (len tok))))))
+           (not (or (equal qpart "q=0") (equal qpart "q=0.0") (equal qpart "q=0.00") (equal qpart "q=0.000"))))))))
+
+  ;; Scan comma-separated Accept-Encoding list for an enabled gzip token.
+  (def- ae-scan-gzip ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((c0 (bytes-find-byte s pos 44))
+             (end (if (fx< c0 0) n c0)))
+        (if (ae-token-allows-gzip-p (sub s pos end))
+          t
+          (ae-scan-gzip s (fx+ end 1) n)))))
+
+  ;; True iff Accept-Encoding advertises gzip with q > 0.
+  (def- accepts-gzip-p ((req wt/WebReq)) -> bool
+    (let ((ae (wt/req-header-get req "accept-encoding")))
+      (and (not (null ae)) (ae-scan-gzip ae 0 (len ae)))))
+
+  ;; Compress eligible non-sensitive responses >= min-bytes via pure exp.deflate; skips bodyless & pre-encoded responses,
+  ;; and adds Vary: Accept-Encoding on both compressed and identity variants of eligible responses.
+  (def (mw-gzip !e) ((min-bytes i64)) -> (PureMiddleware !e) !e
+    (lambda ((next (WebHandler !e))) -> (WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (let ((r0 (funcall next req env)))
+          (if (or (response-sensitive-p req env r0)
+                  (wt/resp-status-bodyless-p (wt/webresp-status r0))
+                  (resp-has-ce-p (wt/webresp-headers r0)))
+            r0
+            (match (wt/webresp-body r0)
+              ((wt/RespBytes body)
+               (if (fx< (len body) min-bytes)
+                 r0
+                 (let ((r-vary (wt/resp-add-header r0 "vary" "Accept-Encoding")))
+                   (if (not (accepts-gzip-p req))
+                     r-vary
+                     (let ((gz (deflate/gzip-compress body)))
+                       (if (fx>= (len gz) (len body))
+                         r-vary
+                         (let ((r1 (wt/make-webresp (wt/webresp-status r-vary) (wt/webresp-headers r-vary)
+                                     (wt/webresp-trailers r-vary) (wt/RespBytes gz) (wt/webresp-raw-html-unsafe r-vary))))
+                           (wt/resp-with-header r1 "content-encoding" "gzip"))))))))
+              (_ r0))))))))

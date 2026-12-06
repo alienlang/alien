@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 37 fns, 1 structs | 25 effectful]
+% [Alien pure view (erlang) | 37 fns, 1 structs | 24 effectful]
 % effects: spawn=2
 -module(acr_supervisor).
 -export([link_2/1, unlink_2/1, trap_exit/1, exit_actor/2, acr_child_spec/2, start_supervisor_typed_opts/4, start_supervisor_typed/3, start_supervisor_opts/4, start_supervisor/3]).
@@ -155,7 +155,6 @@ sup_id_mem_p(Cid, Seen) ->
 %% Validate every legacy child spec synchronously before spawning: proper spec list, exact
 %% (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 % local
-% !caps: !dyn
 % -spec sup_validate_specs(list(E), list(E)) -> boolean().
 sup_validate_specs(Specs, Seen) ->
     case (Specs =:= nil orelse Specs =:= []) of
