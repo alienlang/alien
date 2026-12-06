@@ -1,7 +1,7 @@
 ;;; tools/scripts/bench_docs_md.aln -- Markdown table and summary builders for update-bench-docs
 
 (module bench_docs_md
-  (export build-highlights-speed build-highlights-tokens build-headline-table
+  (export build-highlights-speed build-highlights-tokens build-highlights-conc build-headline-table
           build-steady-summary build-steady-table build-verif-table build-token-table
           build-code-table build-concurrency-table build-concurrency-summary build-ml-table
           build-ml-summary)
@@ -117,7 +117,7 @@
            (rt-str (join-comma-and rt-wins)))
       (cat "- **Fast Compilation & Native Speed**: " comp-part
            "; in steady-state runtime, `-O2` beats " rt-str
-           " ([benchmarks](#benchmarks-at-a-glance)).")))
+           " ([compile & runtime benchmarks](#compile-time--runtime)).")))
 
   ;; Collects non-nil integer metric values for all non-Alien languages in a list.
   (def- collect-other-code-ints (results langs primary fallback acc)
@@ -137,7 +137,7 @@
             (cons (f64/ (f64 tv) (f64 a-tok)) acc)
             acc)))))
 
-  ;; Builds the auto-generated concise HIGHLIGHTS_TOKENS bullet for README.md.
+  ;; Builds the auto-generated HIGHLIGHTS_TOKENS bullet tying zero syntax overhead to token cost and compile speed.
   (def build-highlights-tokens (results)
     (let* ((a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
            (py-tok (get-code-int results "python" "code_est_llm_tokens" "est_llm_tokens"))
@@ -145,27 +145,33 @@
            (others (list "python" "erlang" "node" "go" "rust" "c"))
            (other-toks (collect-other-code-ints results others "code_est_llm_tokens" "est_llm_tokens" nil))
            (sys-langs (if has-node (list "node" "go" "rust" "c") (list "go" "rust" "c")))
-           (sys-ratios (collect-sys-tok-ratios results sys-langs a-tok nil)))
+           (sys-ratios (collect-sys-tok-ratios results sys-langs a-tok nil))
+           (c-a1 (get-compile-ms results "alien_pure"))
+           (comp-note (if (pos-f64-p c-a1)
+                        (cat " and keeping cold compiles around **~"
+                             (s/fmt-commas (round-even-int c-a1)) " ms**")
+                        " and keeping compiles fast")))
       (cond
         ((and (pos-int-p a-tok)
               (not (null other-toks))
               (<= a-tok (s/min-i64 other-toks))
               (not (null sys-ratios)))
          (let ((py-note (if (and (pos-int-p py-tok) (> py-tok a-tok))
-                          " (and fewer than Python)"
+                          ", including Python"
                           ""))
                (lang-cnt (if has-node "7" "6"))
                (cmp-names (if has-node "Node.js, Go, Rust, and C11" "Go, Rust, and C11")))
-           (cat "- **Lowest Agent Token Cost**: Most compact of all " lang-cnt
-                " benchmarked languages, using **"
+           (cat "- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **"
                 (fmt1 (list-min-f64 sys-ratios)) "x" (u-ndash) (fmt1 (list-max-f64 sys-ratios))
-                "x fewer LLM tokens** than " cmp-names py-note
-                " with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).")))
+                "x fewer LLM tokens** than " cmp-names
+                " (fewest of all " lang-cnt " benchmarked languages" py-note ")" comp-note
+                " ([token charts](#verifiability--token-efficiency), [compile benchmarks](#compile-time--runtime)).")))
         ((not (null a-tok))
-         (cat "- **Compact Agent Footprint**: Pure S-expressions and GC keep `mini_alien` to **`"
-              (s/fmt-commas a-tok) "` est. LLM tokens** with zero ownership boilerplate ([charts](#verifiability--token-efficiency))."))
+         (cat "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs keep `mini_alien` to **`"
+              (s/fmt-commas a-tok) "` est. LLM tokens** with zero ownership boilerplate" comp-note
+              " ([token charts](#verifiability--token-efficiency))."))
         (t
-         "- **Compact Agent Footprint**: Pure S-expressions, polymorphic defaults, and GC minimize agent token cost ([charts](#verifiability--token-efficiency))."))))
+         "- **Zero Syntax Overhead & Compact Footprint**: Pure S-expression ASTs, polymorphic defaults, and GC cut LLM token cost and compile overhead ([token charts](#verifiability--token-efficiency))."))))
 
   ;; Formats one millisecond cell with 1 decimal and "ms", or "n/a".
   (def- single-ms-1 (v)
@@ -1334,6 +1340,122 @@
              " runs, zero external packages"
              (if chk-ok ", verified identical checksums" "")
              "), Alien ACR (`--acr -O2`) " (join-oxford clauses) "."))))
+
+  ;; Counts how many languages in langs appear with non-empty results in any concurrency workload.
+  (def- conc-count-langs (conc wkeys langs acc)
+    (if (null langs)
+      acc
+      (let* ((lk (car langs))
+             (hit (not (null (lfilter-map
+                               (lambda (wk)
+                                 (if (> (map-len (get-conc-result conc wk lk)) 0) t nil))
+                               wkeys)))))
+        (conc-count-langs conc wkeys (cdr langs) (if hit (fx+ acc 1) acc)))))
+
+  ;; Evaluates Alien vs competitors on one concurrency workload via conc-beats-p, returning 'win, 'loss, 'tie, or 'none.
+  (def- conc-wl-outcome (conc wkey fkey higher-better skip-os-lim)
+    (let* ((al-res (get-conc-result conc wkey "alien"))
+           (al-os (and skip-os-lim (eq (jget-bool-tri al-res "os_thread_limit") 'true)))
+           (av (if al-os nil (get-conc-float conc wkey "alien" fkey))))
+      (if (not (pos-f64-p av))
+        'none
+        (let* ((others (list "go" "erl" "node" "c" "rust"))
+               (cvals (lfilter-map
+                        (lambda (lk)
+                          (let ((r (get-conc-result conc wkey lk)))
+                            (if (and skip-os-lim (eq (jget-bool-tri r "os_thread_limit") 'true))
+                              nil
+                              (get-conc-float conc wkey lk fkey))))
+                        others))
+               (has-os-lim (and skip-os-lim
+                                (not (null (lfilter-map
+                                             (lambda (lk)
+                                               (if (eq (jget-bool-tri (get-conc-result conc wkey lk) "os_thread_limit") 'true)
+                                                 t nil))
+                                             others))))))
+          (cond
+            ((and (null cvals) has-os-lim) 'win)
+            ((null cvals) 'none)
+            (t
+             (let* ((beat-all (null (lfilter-map
+                                      (lambda (ov)
+                                        (let ((ok (if higher-better (conc-beats-p av ov) (conc-beats-p ov av))))
+                                          (if ok nil t)))
+                                      cvals)))
+                    (lost-any (not (null (lfilter-map
+                                           (lambda (ov)
+                                             (let ((lost (if higher-better (conc-beats-p ov av) (conc-beats-p av ov))))
+                                               (if lost t nil)))
+                                           cvals)))))
+               (cond
+                 (beat-all 'win)
+                 (lost-any 'loss)
+                 (t 'tie)))))))))
+
+  ;; Tallies comparative concurrency workloads into #(total wins trailed-names-list).
+  (def- conc-tally-outcomes (conc specs tot wins trailed)
+    (if (null specs)
+      (vec tot wins (reverse trailed))
+      (let* ((sp (car specs))
+             (out (conc-wl-outcome conc (at sp 0) (at sp 1) (at sp 2) (at sp 3))))
+        (cond
+          ((eq out 'win)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) (fx+ wins 1) trailed))
+          ((eq out 'loss)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) wins (cons (at sp 4) trailed)))
+          ((eq out 'tie)
+           (conc-tally-outcomes conc (cdr specs) (fx+ tot 1) wins trailed))
+          (t
+           (conc-tally-outcomes conc (cdr specs) tot wins trailed))))))
+
+  ;; Builds the auto-generated HIGHLIGHTS_CONC bullet for README.md from bench/acr/conc_bench/results.json.
+  (def build-highlights-conc (conc)
+    (let* ((specs (list (vec "pingpong" "ns_per_hop" nil nil "`pingpong`")
+                        (vec "ring" "ns_per_hop" nil nil "`ring`")
+                        (vec "fanout" "elapsed_ms" nil t "`fanout`")
+                        (vec "churn" "us_per_actor" nil nil "`churn`")
+                        (vec "http_ka" "req_per_sec" t nil "`http_ka`")))
+           (tally (conc-tally-outcomes conc specs 0 0 nil))
+           (tot (at tally 0))
+           (wins (at tally 1))
+           (trailed (at tally 2))
+           (wkeys (list "pingpong" "ring" "fanout" "churn" "http_ka"))
+           (lcnt (conc-count-langs conc wkeys (list "alien" "go" "erl" "node" "c" "rust") 0))
+           (lang-s (if (> lcnt 1) (cat " across " (str lcnt) " languages") ""))
+           (pp-a (get-conc-float conc "pingpong" "alien" "ns_per_hop"))
+           (ht-a (get-conc-float conc "http_ka" "alien" "req_per_sec"))
+           (fn-n (get-conc-nonneg-int conc "fanout" "alien" "n"))
+           (fn-kpa (get-conc-float conc "fanout" "alien" "kb_per_actor"))
+           (m-parts (keep-some
+                      (list
+                        (if (pos-f64-p pp-a) (cat "**" (conc-fmt-ns pp-a) "/hop** ping-pong") nil)
+                        (if (pos-f64-p ht-a) (cat "**" (conc-fmt-rps ht-a) "** HTTP/1.1 keep-alive") nil)
+                        (if (pos-int-p fn-n)
+                          (cat "**" (s/fmt-commas fn-n) "** live actors"
+                               (if (pos-f64-p fn-kpa) (cat " at **" (fmt2 fn-kpa) " KB/actor**") ""))
+                          nil))))
+           (m-paren (if (null m-parts) "" (cat " (" (string-join m-parts ", ") ")")))
+           (tail "unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).")
+           (lead
+             (cond
+               ((and (> tot 0) (= wins tot))
+                (cat "Wins **" (str wins) "/" (str tot) "** concurrency benchmarks" lang-s m-paren ", "))
+               ((and (> tot 0) (> wins 0))
+                (cat "Wins **" (str wins) "/" (str tot) "** concurrency benchmarks" lang-s
+                     (if (null trailed) "" (cat " (trailing on " (join-oxford trailed) ")"))
+                     m-paren ", "))
+               ((and (> tot 0) (not (null trailed)))
+                (cat "Trails on " (join-oxford trailed) " across " (str tot) " concurrency benchmarks"
+                     lang-s m-paren ", "))
+               ((> tot 0)
+                (cat "Matches baselines across **" (str tot) "** concurrency benchmarks" lang-s m-paren ", "))
+               ((not (null m-parts))
+                (cat "Runs ACR green actors" m-paren ", "))
+               (t "Unifies "))))
+      (if (equal lead "Unifies ")
+        (cat "- **Lock-Free Parallelism & Green Actors (`--acr`)**: " lead
+             (sub tail 9 (len tail)))
+        (cat "- **Lock-Free Parallelism & Green Actors (`--acr`)**: " lead tail))))
 
   ;; ===========================================================================
   ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
