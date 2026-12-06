@@ -1139,7 +1139,10 @@ to its base type, and every binder annotated with it gains the predicate as a co
 - **Stacking**: an inline refinement written on a refined alias conjoins both predicates, so
   `(def f ((x Port (> x 1023))) ...)` requires the port range **and** the extra bound. A two-element return over a
   refined type checks both as well: `-> (Port (< result 100))`, `-> ((i64 q (> q 0)) (< result 10))` and a nullable
-  `-> ((? Port) pred)` head conjoin the head's predicate ahead of `pred`, on trait methods too.
+  `-> ((? Port) pred)` head conjoin the head's predicate ahead of `pred`, on trait methods too. Its predicate slot
+  holds a call form or the bare `result`: any other atom leaves the annotation the type application it spells, so
+  `-> (Port i64)`, `-> (Port "hello")`, `-> (Port x)` and `-> ((i64 q (> q 0)) b)` are rejected in every build and
+  tool, on a `lambda` and a trait method too.
 - **Grammar**: `(Base binder pred ...)`, at least one predicate, each predicate a call form. `Base` is a symbol
   naming an atomic type, a 0-arity declared type or another alias, never a type that takes arguments, so
   `(map k (vec k))` and `(fn (a) bool)` stay ordinary type applications. The binder is a plain variable symbol
@@ -1195,8 +1198,11 @@ to its base type, and every binder annotated with it gains the predicate as a co
 - **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
   separately compiled units. Inside a module, a private helper a predicate calls names the module's helper wherever
   the spec is written, behind `(? ...)`, in a `(values ...)` slot and in the head of a two-element `(T pred)` return
-  included (a required trait method's return too, and every spec a module macro's template emits), and a parameter,
-  local or typed `let` binder of the same name stays that local; a typed binder is in scope for its own spec.
+  included (a required trait method's return too, and every spec a module macro's template emits, beside an unquoted
+  predicate as in `-> ((i64 p (pos-p p)) ,pred)` and under an unquoted parameter or binder name `(,v T)`), and a
+  parameter, local or typed `let` binder of the same name stays that local; a typed binder is in scope for its own
+  spec. A call form behind an unquoted return head, `-> (,ty (pos-p x))`, is a refinement predicate unless its head
+  names a type (`-> (,ty (Box i64))` stays a type application).
 
 ### Struct and ADT Field Invariants
 
