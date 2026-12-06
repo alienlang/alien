@@ -386,8 +386,16 @@ def run_aiohttp(port: int, workers: int):
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    for _ in range(workers):
-        ready_q.get(timeout=15.0)
+    try:
+        for _ in range(workers):
+            ready_q.get(timeout=15.0)
+    except BaseException:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=2.0)
+        raise
     print(f"READY {port}", flush=True)
     for p in procs:
         p.join()
