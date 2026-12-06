@@ -1,7 +1,7 @@
 /- AlienWeb Formal Safety Models (`bench/verify/web/AlienWebSafety.lean`)
    Dependency-free Lean 4 (Init core only, no Lake, no Mathlib, 0 sorry, 0 admit, 0 custom axioms).
 
-   Proves six abstract safety models corresponding to `docs/ALIEN-WEB-DESIGN.md` Section 9:
+   Proves eight abstract safety models corresponding to `docs/ALIEN-WEB-DESIGN.md` Section 9:
    1. `HtmlEscapeSafety`: Byte-level HTML text escaping (`escapeText`), JSON-script escaping (`escapeJsonScript`),
       real byte-prefix URL scheme allowlist (`safeUrlBytes` checking `http://`, `https://`, `mailto:`, single-slash
       `/`, `./`, `../`, `#`, `?` while rejecting C0/DEL controls, backslash `\`, and `//`), and `u-` user ID prefixing.
@@ -16,6 +16,10 @@
       `watermarkSweep`/`resyncSnap` invariants, and conditional convergence reaching `shardHead` once a sweep
       and fresh snapshot (`snapTx >= max lastApplied targetTx`) complete.
    6. `ReaderFenceLease`: Multi-reader count fencing ensuring `pinReleased = true -> revoked = true /\ activeReaders = 0`.
+   7. `Http1FramingSafety`: HTTP/1.1 request smuggling state machine (`Transfer-Encoding` -> 501, duplicate
+      `Content-Length` -> 400, obs-fold/CTL/DEL header values -> 400, non-canonical paths `//`/`.`/`..` -> 400).
+   8. `SafeHtmlBuilderSoundness`: Streaming `SafeHtmlBuilder` state machine equivalence to `HtmlEscapeSafety.escapeText`,
+      zero raw unescaped HTML bytes on `pushText`, and `safeUrlBytes` allowlist + control/protocol-relative safety.
 
    Model assumptions (honest scope): these are abstract transition-system and byte-automaton models of the pure
    Alien modules under `lib/exp/web/`, paired with differential conformance and live integration tests in
@@ -647,6 +651,326 @@ theorem lease_multi_reader_fence_witness :
 
 end ReaderFenceLease
 
+-- ============================================================================
+-- 7. Http1FramingSafety (HTTP/1.1 Request Smuggling & Path Canonicalization)
+-- ============================================================================
+namespace Http1FramingSafety
+
+def isCtlOrDel (b : UInt8) : Bool :=
+  b ≤ 31 || b == 127
+
+def hasCtlOrDel : List UInt8 -> Bool
+  | [] => false
+  | b :: rest => isCtlOrDel b || hasCtlOrDel rest
+
+def isObsFoldName : List UInt8 -> Bool
+  | [] => true
+  | b :: _ => b == 32 || b == 9
+
+def hasDoubleSlash : List UInt8 -> Bool
+  | 47 :: 47 :: _ => true
+  | _ :: rest => hasDoubleSlash rest
+  | [] => false
+
+def hasDotSegment : List UInt8 -> Bool
+  | 47 :: 46 :: [] => true
+  | 47 :: 46 :: 47 :: _ => true
+  | 47 :: 46 :: 46 :: [] => true
+  | 47 :: 46 :: 46 :: 47 :: _ => true
+  | _ :: rest => hasDotSegment rest
+  | [] => false
+
+def startsWithSlash : List UInt8 -> Bool
+  | 47 :: _ => true
+  | _ => false
+
+def isCanonicalPath (p : List UInt8) : Bool :=
+  startsWithSlash p && !(hasDoubleSlash p) && !(hasDotSegment p) && !(hasCtlOrDel p)
+
+inductive H1Status where
+  | parsing | accepted | rejected400 | rejected501
+  deriving DecidableEq
+
+structure H1State where
+  status      : H1Status
+  hasTE       : Bool
+  clCount     : Nat
+  bodyLen     : Nat
+  headers     : List (List UInt8 × List UInt8)
+  path        : List UInt8
+  pathChecked : Bool
+  deriving DecidableEq
+
+def H1State.init : H1State :=
+  { status := .parsing, hasTE := false, clCount := 0, bodyLen := 0,
+    headers := [], path := [], pathChecked := false }
+
+inductive H1Step : H1State -> H1State -> Prop where
+  | acceptPath {s : H1State} (p : List UInt8) (hp : s.status = .parsing) (hnc : s.pathChecked = false)
+      (hcan : isCanonicalPath p = true) :
+      H1Step s { s with path := p, pathChecked := true }
+  | rejectPath {s : H1State} (p : List UInt8) (hp : s.status = .parsing) (hnc : s.pathChecked = false)
+      (hbad : isCanonicalPath p = false) :
+      H1Step s { s with status := .rejected400 }
+  | rejectTE {s : H1State} (hp : s.status = .parsing) :
+      H1Step s { s with status := .rejected501, hasTE := true }
+  | acceptCL {s : H1State} (n : Nat) (val : List UInt8) (hp : s.status = .parsing)
+      (hfirst : s.clCount = 0) (hclean : hasCtlOrDel val = false) :
+      H1Step s { s with clCount := 1, bodyLen := n,
+                        headers := ([99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104], val) :: s.headers }
+  | rejectDupCL {s : H1State} (hp : s.status = .parsing) (hdup : s.clCount > 0) :
+      H1Step s { s with status := .rejected400, clCount := s.clCount + 1 }
+  | acceptHeader {s : H1State} (k v : List UInt8) (hp : s.status = .parsing)
+      (hnf : isObsFoldName k = false) (hclean : hasCtlOrDel v = false) :
+      H1Step s { s with headers := (k, v) :: s.headers }
+  | rejectBadHeader {s : H1State} (k v : List UInt8) (hp : s.status = .parsing)
+      (hbad : isObsFoldName k = true ∨ hasCtlOrDel v = true) :
+      H1Step s { s with status := .rejected400 }
+  | finalizeAccept {s : H1State} (hp : s.status = .parsing) (hpath : s.pathChecked = true) :
+      H1Step s { s with status := .accepted }
+
+inductive Reachable : H1State -> Prop where
+  | base : Reachable H1State.init
+  | step {s s'} : Reachable s -> H1Step s s' -> Reachable s'
+
+theorem hasCtlOrDel_false_forall (xs : List UInt8) (h : hasCtlOrDel xs = false) :
+    ∀ b ∈ xs, b > 31 ∧ b ≠ 127 := by
+  induction xs with
+  | nil => intro b hb; simp at hb
+  | cons x rest ih =>
+    simp [hasCtlOrDel, isCtlOrDel] at h
+    rcases h with ⟨⟨h1, h2⟩, hrest⟩
+    intro b hb
+    simp at hb
+    rcases hb with rfl | hmem
+    · exact ⟨by omega, h2⟩
+    · exact ih hrest b hmem
+
+def Inv (s : H1State) : Prop :=
+  ((s.status = .parsing ∨ s.status = .accepted) ->
+    s.hasTE = false ∧
+    s.clCount ≤ 1 ∧
+    (s.clCount = 0 -> s.bodyLen = 0) ∧
+    (s.pathChecked = true -> isCanonicalPath s.path = true) ∧
+    (∀ kv ∈ s.headers, ∀ b ∈ kv.2, b > 31 ∧ b ≠ 127)) ∧
+  (s.status = .accepted -> s.pathChecked = true)
+
+theorem init_inv : Inv H1State.init := by
+  refine ⟨?_, ?_⟩
+  · intro _
+    refine ⟨rfl, by decide, fun _ => rfl, ?_, ?_⟩
+    · intro h; simp [H1State.init] at h
+    · intro kv hkv; simp [H1State.init] at hkv
+  · intro h; simp [H1State.init] at h
+
+theorem step_inv {s s'} (hi : Inv s) (hs : H1Step s s') : Inv s' := by
+  rcases hi with ⟨hpa, hacc⟩
+  cases hs with
+  | acceptPath p hp hnc hcan =>
+    have h0 := hpa (Or.inl hp)
+    rcases h0 with ⟨hte, hcl, hbl, _, hhdrs⟩
+    refine ⟨?_, ?_⟩
+    · intro _; exact ⟨hte, hcl, hbl, fun _ => hcan, hhdrs⟩
+    · intro _; rfl
+  | rejectPath p hp hnc hbad =>
+    refine ⟨?_, ?_⟩
+    · intro h; rcases h with h | h <;> cases h
+    · intro h; cases h
+  | rejectTE hp =>
+    refine ⟨?_, ?_⟩
+    · intro h; rcases h with h | h <;> cases h
+    · intro h; cases h
+  | acceptCL n val hp hfirst hclean =>
+    have h0 := hpa (Or.inl hp)
+    rcases h0 with ⟨hte, _, _, hpc, hhdrs⟩
+    refine ⟨?_, ?_⟩
+    · intro _
+      refine ⟨hte, Nat.le_refl 1, ?_, hpc, ?_⟩
+      · intro h; cases h
+      · intro kv hkv
+        simp at hkv
+        rcases hkv with rfl | hmem
+        · exact hasCtlOrDel_false_forall val hclean
+        · exact hhdrs kv hmem
+    · intro h; simp at h; rw [hp] at h; cases h
+  | rejectDupCL hp hdup =>
+    refine ⟨?_, ?_⟩
+    · intro h; rcases h with h | h <;> cases h
+    · intro h; cases h
+  | acceptHeader k v hp hnf hclean =>
+    have h0 := hpa (Or.inl hp)
+    rcases h0 with ⟨hte, hcl, hbl, hpc, hhdrs⟩
+    refine ⟨?_, ?_⟩
+    · intro _
+      refine ⟨hte, hcl, hbl, hpc, ?_⟩
+      intro kv hkv
+      simp at hkv
+      rcases hkv with rfl | hmem
+      · exact hasCtlOrDel_false_forall v hclean
+      · exact hhdrs kv hmem
+    · intro h; simp at h; rw [hp] at h; cases h
+  | rejectBadHeader k v hp hbad =>
+    refine ⟨?_, ?_⟩
+    · intro h; rcases h with h | h <;> cases h
+    · intro h; cases h
+  | finalizeAccept hp hpath =>
+    have h0 := hpa (Or.inl hp)
+    refine ⟨fun _ => h0, fun _ => hpath⟩
+
+theorem reachable_inv {s} (hr : Reachable s) : Inv s := by
+  induction hr with
+  | base => exact init_inv
+  | step _ hs ih => exact step_inv ih hs
+
+theorem accepted_request_has_unique_body_length {s} (hr : Reachable s) (ha : s.status = .accepted) :
+    s.hasTE = false ∧ s.clCount ≤ 1 ∧ (s.clCount = 0 -> s.bodyLen = 0) := by
+  have h0 := (reachable_inv hr).1 (Or.inr ha)
+  exact ⟨h0.1, h0.2.1, h0.2.2.1⟩
+
+theorem accepted_header_val_no_ctl_or_del {s} (hr : Reachable s) (ha : s.status = .accepted) :
+    ∀ kv ∈ s.headers, ∀ b ∈ kv.2, b > 31 ∧ b ≠ 127 := by
+  have h0 := (reachable_inv hr).1 (Or.inr ha)
+  exact h0.2.2.2.2
+
+theorem accepted_route_path_canonical {s} (hr : Reachable s) (ha : s.status = .accepted) :
+    isCanonicalPath s.path = true := by
+  have hi := reachable_inv hr
+  exact (hi.1 (Or.inr ha)).2.2.2.1 (hi.2 ha)
+
+theorem h1_framing_witness :
+    (∃ s, Reachable s ∧ s.status = .accepted ∧ s.clCount = 1 ∧ s.bodyLen = 42 ∧
+          isCanonicalPath s.path = true) ∧
+    (∃ s, Reachable s ∧ s.status = .rejected501) ∧
+    (∃ s, Reachable s ∧ s.status = .rejected400) := by
+  let p : List UInt8 := [47, 117, 115, 101, 114, 115, 47, 49] -- "/users/1"
+  let clv : List UInt8 := [52, 50] -- "42"
+  let s1 : H1State := { H1State.init with path := p, pathChecked := true }
+  let clHdr : List UInt8 × List UInt8 := ([99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104], clv)
+  let s2 : H1State := { s1 with clCount := 1, bodyLen := 42, headers := [clHdr] }
+  let s3 : H1State := { s2 with status := .accepted }
+  let s501 : H1State := { H1State.init with status := .rejected501, hasTE := true }
+  let s400 : H1State := { H1State.init with status := .rejected400 }
+  refine ⟨⟨s3, ?_, rfl, rfl, rfl, by decide⟩, ⟨s501, ?_, rfl⟩, ⟨s400, ?_, rfl⟩⟩
+  · have r1 : Reachable s1 := Reachable.step Reachable.base (H1Step.acceptPath p rfl rfl (by decide))
+    have r2 : Reachable s2 := Reachable.step r1 (H1Step.acceptCL 42 clv rfl rfl (by decide))
+    exact Reachable.step r2 (H1Step.finalizeAccept rfl rfl)
+  · exact Reachable.step Reachable.base (H1Step.rejectTE rfl)
+  · exact Reachable.step Reachable.base (H1Step.rejectPath [47, 46, 46, 47, 120] rfl rfl (by decide))
+
+end Http1FramingSafety
+
+-- ============================================================================
+-- 8. SafeHtmlBuilderSoundness (Zero-AST Streaming SafeHtmlBuilder Soundness)
+-- ============================================================================
+namespace SafeHtmlBuilderSoundness
+
+open HtmlEscapeSafety
+
+structure BuilderState where
+  buf      : List UInt8
+  urlAttrs : List (List UInt8)
+  deriving DecidableEq
+
+def BuilderState.init : BuilderState :=
+  { buf := [], urlAttrs := [] }
+
+def pushTextLoop : List UInt8 -> List UInt8 -> List UInt8
+  | [], acc => acc
+  | b :: rest, acc => pushTextLoop rest (acc ++ escapeByte b)
+
+def pushTextBytes (xs : List UInt8) : List UInt8 :=
+  pushTextLoop xs []
+
+def pushStaticTag (st : BuilderState) (tagBytes : List UInt8) : BuilderState :=
+  { st with buf := st.buf ++ tagBytes }
+
+def pushText (st : BuilderState) (txt : List UInt8) : BuilderState :=
+  { st with buf := st.buf ++ pushTextBytes txt }
+
+def pushAttr (st : BuilderState) (name val : List UInt8) : BuilderState :=
+  { st with buf := st.buf ++ [32] ++ name ++ [61, 34] ++ pushTextBytes val ++ [34] }
+
+def pushSafeUrlAttr (st : BuilderState) (name url : List UInt8) : BuilderState :=
+  let su := safeUrlBytes url
+  { buf := st.buf ++ [32] ++ name ++ [61, 34] ++ pushTextBytes su ++ [34],
+    urlAttrs := su :: st.urlAttrs }
+
+inductive BuilderStep : BuilderState -> BuilderState -> Prop where
+  | staticTag {st : BuilderState} (tagBytes : List UInt8) :
+      BuilderStep st (pushStaticTag st tagBytes)
+  | text {st : BuilderState} (txt : List UInt8) :
+      BuilderStep st (pushText st txt)
+  | attr {st : BuilderState} (name val : List UInt8) :
+      BuilderStep st (pushAttr st name val)
+  | safeUrlAttr {st : BuilderState} (name url : List UInt8) :
+      BuilderStep st (pushSafeUrlAttr st name url)
+
+inductive Reachable : BuilderState -> Prop where
+  | base : Reachable BuilderState.init
+  | step {st st'} : Reachable st -> BuilderStep st st' -> Reachable st'
+
+theorem pushTextLoop_eq_append (xs acc : List UInt8) :
+    pushTextLoop xs acc = acc ++ escapeText xs := by
+  induction xs generalizing acc with
+  | nil => simp [pushTextLoop, escapeText]
+  | cons b rest ih =>
+    simp [pushTextLoop, escapeText, ih, List.append_assoc]
+
+theorem builder_equiv_to_tree_escape (st : BuilderState) (txt : List UInt8) :
+    pushTextBytes txt = escapeText txt ∧ (pushText st txt).buf = st.buf ++ escapeText txt := by
+  have h : pushTextBytes txt = escapeText txt := by
+    unfold pushTextBytes
+    rw [pushTextLoop_eq_append]
+    simp
+  exact ⟨h, by simp [pushText, h]⟩
+
+theorem builder_text_step_no_raw_unescaped (txt : List UInt8) :
+    noRawTagOrQuote (pushTextBytes txt) := by
+  have h := (builder_equiv_to_tree_escape BuilderState.init txt).1
+  rw [h]
+  exact escapeText_no_raw txt
+
+def UrlSafeInv (u : List UInt8) : Prop :=
+  hasAllowedUrlPrefix u = true ∧
+  isProtocolRelative u = false ∧
+  (∀ b ∈ u, b > 31 ∧ b ≠ 127 ∧ b ≠ 92)
+
+theorem builder_url_attr_safe {st : BuilderState} (hr : Reachable st) :
+    ∀ u ∈ st.urlAttrs, UrlSafeInv u := by
+  induction hr with
+  | base =>
+    intro u hu
+    simp [BuilderState.init] at hu
+  | step _ hs ih =>
+    cases hs with
+    | staticTag _ => exact ih
+    | text _ => exact ih
+    | attr _ _ => exact ih
+    | safeUrlAttr name url =>
+      intro u hu
+      simp [pushSafeUrlAttr] at hu
+      rcases hu with rfl | hmem
+      · exact ⟨safeUrl_enforces_prefix_allowlist url,
+               safeUrl_not_protocol_relative url,
+               safeUrl_no_controls_or_backslash url⟩
+      · exact ih u hmem
+
+theorem builder_soundness_witness :
+    ∃ st, Reachable st ∧
+      st.urlAttrs = [[104, 116, 116, 112, 115, 58, 47, 47, 120], [35, 98, 108, 111, 99, 107, 101, 100]] ∧
+      pushTextBytes [60, 38, 62] = [38, 108, 116, 59, 38, 97, 109, 112, 59, 38, 103, 116, 59] := by
+  let st1 := pushStaticTag BuilderState.init [60, 97] -- "<a"
+  let st2 := pushSafeUrlAttr st1 [104, 114, 101, 102] [106, 97, 118, 97, 115, 99, 114, 105, 112, 116, 58, 49]
+  let st3 := pushSafeUrlAttr st2 [104, 114, 101, 102] [104, 116, 116, 112, 115, 58, 47, 47, 120]
+  let st4 := pushText st3 [60, 38, 62]
+  refine ⟨st4, ?_, by decide, by decide⟩
+  have r1 : Reachable st1 := Reachable.step Reachable.base (BuilderStep.staticTag _)
+  have r2 : Reachable st2 := Reachable.step r1 (BuilderStep.safeUrlAttr _ _)
+  have r3 : Reachable st3 := Reachable.step r2 (BuilderStep.safeUrlAttr _ _)
+  exact Reachable.step r3 (BuilderStep.text _)
+
+end SafeHtmlBuilderSoundness
+
 end AlienWebSafety
 
 -- Axiom audits (every public theorem uses only standard Lean axioms, 0 sorryAx, 0 custom axioms)
@@ -687,3 +1011,16 @@ end AlienWebSafety
 #print axioms AlienWebSafety.ReaderFenceLease.reachable_inv
 #print axioms AlienWebSafety.ReaderFenceLease.lease_no_active_reader_after_pin_release
 #print axioms AlienWebSafety.ReaderFenceLease.lease_multi_reader_fence_witness
+#print axioms AlienWebSafety.Http1FramingSafety.hasCtlOrDel_false_forall
+#print axioms AlienWebSafety.Http1FramingSafety.init_inv
+#print axioms AlienWebSafety.Http1FramingSafety.step_inv
+#print axioms AlienWebSafety.Http1FramingSafety.reachable_inv
+#print axioms AlienWebSafety.Http1FramingSafety.accepted_request_has_unique_body_length
+#print axioms AlienWebSafety.Http1FramingSafety.accepted_header_val_no_ctl_or_del
+#print axioms AlienWebSafety.Http1FramingSafety.accepted_route_path_canonical
+#print axioms AlienWebSafety.Http1FramingSafety.h1_framing_witness
+#print axioms AlienWebSafety.SafeHtmlBuilderSoundness.pushTextLoop_eq_append
+#print axioms AlienWebSafety.SafeHtmlBuilderSoundness.builder_equiv_to_tree_escape
+#print axioms AlienWebSafety.SafeHtmlBuilderSoundness.builder_text_step_no_raw_unescaped
+#print axioms AlienWebSafety.SafeHtmlBuilderSoundness.builder_url_attr_safe
+#print axioms AlienWebSafety.SafeHtmlBuilderSoundness.builder_soundness_witness
