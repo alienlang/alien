@@ -761,7 +761,7 @@
              (media (if (fx< semi 0) low (strx/trim (sub low 0 semi)))))
         (equal media "application/x-alien-recsys"))))
 
-  ;; Appends every item's dense row as binary32 bytes (bc/f32-rounded-to-bits semantics).
+  ;; Appends every item's dense row as little-endian binary32 bytes, rounding to nearest-even.
   (def- sb-push-items-dense ((sb !strbuf) (items (list PredictItem))) -> !strbuf
     (if (null items)
       sb
@@ -964,11 +964,10 @@
            ((s1 !strbuf) (sb-push-f32-vec s0 fv 0 n)))
       (strbuf-to-str s1)))
 
-  ;; Packs f64 values as little-endian binary32 bytes bit-identically to bytes-u32 of bc/f32-rounded-to-bits
-  ;; (the pre-existing HSTU dense and binary-response encoding), through one presized builder.
+  ;; Packs HSTU dense uploads as little-endian binary32, using the binary wire codec's nearest-even rounding.
   (def pack-f64-list-f32-bytes ((xs (list f64))) -> str
     (let* (((s0 !strbuf) (strbuf-new (fx* (len xs) 4)))
-           ((s1 !strbuf) (sb-push-f64-list s0 xs)))
+           ((s1 !strbuf) (sb-push-f64-rne-list s0 xs)))
       (strbuf-to-str s1)))
 
   ;; Packs a list of i64 values into little-endian 64-bit bytes through one presized builder.
