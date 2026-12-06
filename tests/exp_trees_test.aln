@@ -1,6 +1,8 @@
 ;;; Strict zero-caps conformance for k-means++, exact KD tree, and gradient boosting.
 (import result :as res)
 (import exp.trees :as tml)
+(import exp.trees_kmeans :as km)
+(import exp.optim :as o)
 (import exp.stats_num :as n)
 (import exp.ml.math_pure :as m)
 
@@ -145,9 +147,73 @@
          (res/err-p (tml/kmeans-fit v 2 3 1 5 3 nil)) (res/err-p (tml/gbdt-fit-bin v v 4 1 o))
          (res/err-p (tml/gbdt-fit-reg v bad 2 2 o)) (res/err-p (tml/gbdt-fit-reg empty empty 0 1 o)))))
 
+;; Checks exact lane agreement rather than only the final fit score.
+(def- same-floats? ((x f64-vec) (y f64-vec) (i i64)) -> bool
+  (and (fx= (f64-vec-len x) (f64-vec-len y))
+    (or (fx= i (f64-vec-len x))
+      (and (f64= (f64-vec-ref x i) (f64-vec-ref y i)) (same-floats? x y (fx+ i 1))))))
+
+;; Repeating a feature creates exact split ties, even after histogram subtraction is attempted.
+(def- repeated-feature ((v !f64-vec) (i i64) (size i64) (repeat i64)) -> f64-vec
+  (if (fx= i size) v
+    (repeated-feature (f64-vec-set v i (f64 (fx/ i repeat))) (fx+ i 1) size repeat)))
+
+;; Builds multiple useful splits on a dyadic target with distinct steps.
+(def- tie-targets ((v !f64-vec) (i i64) (size i64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((z (fx/ i 64)))
+      (tie-targets (f64-vec-set v i (f64+ (f64 (fx* z z)) (f64/ (f64 (fxmod i 13)) 16.0))) (fx+ i 1) size))))
+
+;; Verifies that gain certification falls back when the winner cannot be separated from a tie.
+(def- tied-histograms? () -> bool
+  (let* ((size 1024) (x (repeated-feature (f64-vec-make size 0.0) 0 size 1))
+         (z (repeated-feature (f64-vec-make (fx* size 2) 0.0) 0 (fx* size 2) 2))
+         (y (tie-targets (f64-vec-make size 0.0) 0 size)) (opts (tml/make-gbdtoptions 3 4 16 4 0.2 1.0 0.0))
+         (small (unwrap (tml/gbdt-fit-reg x y size 1 opts)))
+         (large (unwrap (tml/gbdt-fit-reg z y size 2 opts))))
+    (and (fx= (tml/gbdt-tree-count large) 3)
+      (same-floats? (tml/gbdt-train-loss small) (tml/gbdt-train-loss large) 0)
+      (same-floats? (unwrap (tml/gbdt-predict small x size)) (unwrap (tml/gbdt-predict large z size)) 0))))
+
+;; Checks the converged result and distinguishes a fixed budget from early termination.
+(def- settled-fit? () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 0.0 2.0 2.0 100.0 100.0 102.0 102.0)))
+         (a (unwrap (km/kmeans-fit x 4 2 2 20 42 nil))) (b (unwrap (km/kmeans-fit-fixed x 4 2 2 20 42 nil))))
+    (and (fx= (km/kmeans-iterations a) 1) (fx= (km/kmeans-iterations b) 20)
+      (f64= (km/kmeans-inertia a) (km/kmeans-inertia b))
+      (same-floats? (km/kmeans-centers a) (km/kmeans-centers b) 0))))
+
+;; Retains original IDs on equal distances spanning multiple leaves and inclusive tiny radii.
+(def- bucket-ties? () -> bool
+  (let* (((v !f64-vec) (f64-vec-make 384 1e-163))
+         (x (f64-vec-set (f64-vec-set (f64-vec-set v 0 0.0) 191 1e-165) 383 -1e-165))
+         (tree (unwrap (tml/kdtree-build x 384 1))) (q (f64-vec-make 1 0.0))
+         (near (unwrap (tml/kdtree-knn tree q 3))) (r (unwrap (tml/kdtree-radius tree q 1e-165)))
+         (ids (tml/neighbors-indices near)))
+    (and (fx= (i32-vec-ref ids 0) 0) (fx= (i32-vec-ref ids 1) 1) (fx= (i32-vec-ref ids 2) 2)
+      (fx= (i32-vec-len (tml/neighbors-indices r)) 3))))
+
+;; Ensures a finite gradient whose squares overflow still passes the scalar fallback.
+(def- large-gradient ((x f64-vec)) -> o/Evaluation
+  (o/make-evaluation 0.0 (f64-vec-make (f64-vec-len x) 1e200)))
+
+;; Rejects true nonfinite gradients, even when validation uses a SIMD reduction.
+(def- nonfinite-gradient ((x f64-vec)) -> o/Evaluation
+  (o/make-evaluation 0.0 (f64-vec-make (f64-vec-len x) (f64/ 1.0 0.0))))
+
+;; Keeps overflow in the diagnostic dot product separate from a nonfinite input.
+(def- gradient-overflow? () -> bool
+  (let ((x (f64-vec-make 32 0.0)))
+    (and (fx= (o/solution-iterations (unwrap (o/lbfgs-minimize large-gradient x 8 1e201 1))) 0)
+      (res/err-p (o/lbfgs-minimize nonfinite-gradient x 8 1e201 1)))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 16) (kd-edges))) (error "KD tree"))
     ((not (kmeans)) (error "k-means++")) ((not (gbdt nil)) (error "GBDT regression"))
     ((not (gbdt t)) (error "GBDT classification")) ((not (rejects)) (error "invalid inputs"))
+    ((not (tied-histograms?)) (error "tied histogram gains"))
+    ((not (settled-fit?)) (error "fixed-budget Lloyd fit"))
+    ((not (bucket-ties?)) (error "KD leaf ties and tiny radius"))
+    ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
     (t "ALL_TESTS_PASSED")))

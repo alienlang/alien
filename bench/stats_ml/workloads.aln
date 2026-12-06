@@ -70,7 +70,7 @@
   (if (fx= i 20000) v
     (let* ((p (fx* i 16)) (a (f64-vec-ref x p)) (b (f64-vec-ref x (fx+ p 1)))
            (c (if (f64> (f64-vec-ref x (fx+ p 2)) 0.0) 0.5 0.0))
-           (y (f64+ (f64+ (f64+ (n/square a) (f64* a b)) (n/square b)) c)))
+           (y (f64+ (f64+ (f64+ (f64* a a) (f64* a b)) (f64* b b)) c)))
       (targets x (fx+ i 1) (f64-vec-set v i y)))))
 
 ;; Fits and scores exactly 50 histogram trees; verifies every prediction and loss.
@@ -84,16 +84,16 @@
       (t (list (f64 (fx- mid start)) (f64 (fx- stop mid)))))))
 
 ;; Evaluates the Rosenbrock objective and analytic gradient in the same scan.
-(def- rosen-loop ((x f64-vec) (i i64) (last f64) (sum f64) (g !f64-vec)) -> o/Evaluation
+(def- rosen-loop ((x f64-vec) (i i64) (a f64) (last f64) (sum f64) (g !f64-vec)) -> o/Evaluation
   (if (fx= i 99) (o/make-evaluation sum (f64-vec-set g i last))
-    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref x (fx+ i 1))) (r (f64- b (n/square a)))
-           (u (f64- a 1.0)) (f (f64+ (n/square u) (f64* 100.0 (n/square r))))
+    (let* ((b (f64-vec-ref x (fx+ i 1))) (r (f64- b (f64* a a)))
+           (u (f64- a 1.0)) (f (f64+ (f64* u u) (f64* 100.0 (f64* r r))))
            (d (f64+ last (f64- (f64* 2.0 u) (f64* (f64* 400.0 a) r)))))
-      (rosen-loop x (fx+ i 1) (f64* 200.0 r) (f64+ sum f) (f64-vec-set g i d)))))
+      (rosen-loop x (fx+ i 1) b (f64* 200.0 r) (f64+ sum f) (f64-vec-set g i d)))))
 
 ;; Starts with a fresh packed gradient workspace for each valid line-search evaluation.
 (def- rosen ((x f64-vec)) -> o/Evaluation
-  (let (((v !f64-vec) (f64-vec-scale x 0.0))) (rosen-loop x 0 0.0 0.0 v)))
+  (rosen-loop x 0 (f64-vec-ref x 0) 0.0 0.0 (f64-vec-make 100 0.0)))
 
 ;; Generates all 500 starts before timing; all are in the global minimum's basin.
 (def- starts ((i i64) (xs (list f64-vec))) -> (list f64-vec)
