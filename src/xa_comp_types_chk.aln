@@ -284,7 +284,8 @@
         (10
          (let* ((vnm (vec-ref fr 1))
                 (vexp (vec-ref fr 2))
-                (oenv (vec-ref fr 3)))
+                (oenv (vec-ref fr 3))
+                (_bc (if (equal val "__err__") t (xa-gtrec-chk-binder-cast val vexp (car dyn) "setq"))))
            (if (or (equal val "__err__") (and (null val) (null (xa-gtyp-eff-cast-bad-p vexp (car dyn)))))
              (xa-gtyp-cont val oenv rem state dyn)
              (let ((ur (xa-gtyp-compat-one val vexp dyn)))
@@ -441,7 +442,8 @@
       ((null declt) (xa-gtyp-cont cval oenv rem state dyn))
       ((equal cval "__err__") (xa-gtyp-cont declt oenv rem state dyn))
       (t
-       (let* ((ur0 (xa-gtyp-compat-one cval declt dyn))
+       (let* ((_bc (xa-gtrec-chk-binder-cast cval declt (car dyn) "let binder"))
+              (ur0 (xa-gtyp-compat-one cval declt dyn))
               (ur (if (car ur0) ur0 (xa-gtyp-lit-fit (vec-ref fr 3) cval declt oenv state dyn))))
          (if (car ur)
            (let ((dyn1 (cdr ur)))
@@ -462,12 +464,13 @@
                      (cat ": function effect "
                        (cat (xa-gtyp-fmt-eff (xa-gtyp-fn-eff da))
                          (cat " exceeds expected " (xa-gtyp-fmt-eff (xa-gtyp-fn-eff dk))))))))
-               (error
-                 (cat "Type error in "
-                   (cat (vec-ref state 0)
-                     (cat ": let binding expected "
-                       (cat (xa-gtyp-fmt-eval declt (car dyn) nil)
-                         (cat ", got " (xa-gtyp-fmt-eval cval (car dyn) nil)))))))))))))))
+               (let ((_w (xa-gtrec-raise-why state cval declt (car dyn))))
+                 (error
+                   (cat "Type error in "
+                     (cat (vec-ref state 0)
+                       (cat ": let binding expected "
+                         (cat (xa-gtyp-fmt-eval declt (car dyn) nil)
+                           (cat ", got " (xa-gtyp-fmt-eval cval (car dyn) nil))))))))))))))))
 
 ;; Evaluates a tail expression in the generic typechecker and checks its result against the declared return type `exp`,
 ;; supporting `(values ...)`, `(? T)` subtyping, `(tuple ...)`, and `(fn ... eff)` sub-effecting.
@@ -502,12 +505,13 @@
                    (cat (xa-gtyp-fmt-eff (xa-gtyp-fn-eff dtr))
                      (cat " exceeds expected " (xa-gtyp-fmt-eff (xa-gtyp-fn-eff dexp)))))))))
           (t
-           (error
-             (cat "Type error in "
-               (cat (vec-ref state 0)
-                 (cat ": return expected "
-                   (cat (xa-gtyp-fmt-eval exp (car dyn1) nil)
-                     (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil)))))))))))))
+           (let ((_w (xa-gtrec-raise-why state tr exp (car dyn1))))
+             (error
+               (cat "Type error in "
+                 (cat (vec-ref state 0)
+                   (cat ": return expected "
+                     (cat (xa-gtyp-fmt-eval exp (car dyn1) nil)
+                       (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil))))))))))))))
 
 ;; Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
 ;; variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
@@ -1397,6 +1401,7 @@
     ((equal pt "list") (list 'or (list '__xa_b_null vsym) (list '__xa_b_pairp vsym)))
     ((equal pt "vec") (list '__xa_b_vecp vsym))
     ((equal pt "map") (list '__xa_b_mapp vsym))
+    ((xa-typ-rec-code-p pt) (xa-rec-guard-ast vsym pt 'inline st0))
     ((equal pt "slice") (list '__xa_b_slicep vsym))
     ((equal pt "strbuf") (list '__xa_b_strbufp vsym))
     ((equal pt "pid") (list '__xa_b_pidp vsym))

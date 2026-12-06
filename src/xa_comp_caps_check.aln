@@ -500,13 +500,15 @@
     "eq" "equal" "f64-vec-dot" "f32-vec-dot" "i32-vec-dot"
     "__xa_raw_f64_ref" "__xa_raw_i64_ref"))
 
-;; Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
-;; to their `!T` base type.
+;; Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+;; `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
 (def xa-uq-fresh-prod-type (hn argc)
   (cond
     ((and (equal argc 1) (equal hn "strbuf-new")) "strbuf")
     ((xa-str-in hn "vec" "__xa_par_vec") "vec")
-    ((and (xa-str-in hn "make-map" "map") (equal argc 0)) "map")
+    ((and (equal hn "make-map") (equal argc 0)) "map")
+    ;; A `map` literal allocates a fresh map whatever its entries (Wave-T15 `!record` literals).
+    ((and (equal hn "map") (equal (fxmod argc 2) 0)) "map")
     ((or (and (equal argc 2) (xa-str-in hn "i64-vec-make" "ffi-read-i64-vec"))
          (and (equal argc 1) (equal hn "i64-vec-from-list")))
      "i64-vec")

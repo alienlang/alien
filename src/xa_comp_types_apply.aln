@@ -617,6 +617,13 @@
                   (isinf (vec-ref state 6))
                   (ghit (xa-gtyp-raw-signature hn state)))
              (cond
+               ((xa-gtrec-op-site-p hn argc args_orig arg_vals
+                  (if (xa-gtyp-std-poly-p hn)
+                    (and (not (null (vec-ref state 13))) (not (null (xa-sb-get-val (cat " ?user_std:" hn) st0))))
+                    (or ghit (xa-sb-has-p hn funs)))
+                  (car dyn))
+                (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
+                  (xa-gtrec-op hn args_orig arg_vals state dyn)))
                ((and (xa-gtyp-std-poly-p hn)
                      (or (null (vec-ref state 13)) (null (xa-sb-get-val (cat " ?user_std:" hn) st0)))
                      (xa-gtyp-rawsig-untyped-p ghit))
@@ -1171,6 +1178,7 @@
             (xa-gtyp-cont (xa-gtyp-resolve-eval declt (car dyn1) nil) env kstk state dyn1)))
          ((and (not (null declt))
                (pairp rhs) (symbolp (car rhs))
+               (null (xa-gtrec-top-rec-p declt (car dyn)))
                (or (xa-str-in (str (car rhs)) "if" "cond" "case" "progn" "let" "let*" "mv-let")
                    (and (equal (str (car rhs)) "lambda")
                         (let ((u (xa-gtyp-unwrap-opt declt (car dyn))))

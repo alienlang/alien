@@ -1731,6 +1731,7 @@
             (cond
               ((or (equal (len tname) 0) (equal (at tname 0) 33))
                (error (cat "Type error: invalid type alias name " tname)))
+              ((equal (at tname 0) 32) (xa-rec-chk-decl-name tname))
               ((xa-builtin-type-name-p tname)
                (error (cat "Type error: cannot redefine builtin type " tname)))
               ((not (null (xa-sb-has-p tname tamap)))
