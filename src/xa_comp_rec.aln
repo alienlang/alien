@@ -710,11 +710,6 @@
      (xa-rec-sort-raw-params (cdr ps) (cons (cons (car (car ps)) (cons (xa-rec-sort-raw (nth 1 (car ps))) (cdr (cdr (car ps))))) acc)))
     (t (xa-rec-sort-raw-params (cdr ps) (cons (car ps) acc)))))
 
-;; Feature marker metadata `(__xa_xif_feat "t15")` a unit whose interface uses records publishes (nil otherwise),
-;; so a linker that predates records rejects the unit instead of misreading its signatures.
-(def xa-rec-xif-feat-metas (xs)
-  (if (xa-rec-forms-use-p xs) (list (list '__xa_xif_feat "t15")) nil))
-
 ;;; ---------------------------------------------------------------------------
 ;;; Section 6: refinement lowering of refined record fields
 ;;; ---------------------------------------------------------------------------

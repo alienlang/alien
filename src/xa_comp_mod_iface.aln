@@ -1021,7 +1021,8 @@
          (trmetas (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil))
          (metas0 (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast trmetas tgen))))
          ;; Wave-T15: an interface with meta2 trait records or record-typed signatures carries ONE
-         ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records.
+         ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records,
+         ;; so a linker that predates Wave-T15 rejects the interface as unknown metadata instead of misreading it.
          (feat (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)))
                  (list (list '__xa_xif_feat "t15"))
                  nil))
