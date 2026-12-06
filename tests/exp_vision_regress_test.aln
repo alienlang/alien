@@ -231,10 +231,37 @@
     (assert! (fx= (u8-vec-sum (vis/grayimg-data flat-canny)) 0) "LOW Canny low=high=0 on flat image emits 0 edges")
     t))
 
+;; Runs homography row-scaling and bilateral tiny-sigma LUT regressions (no false singularity, no 0*-Inf NaN).
+(def- test-persp-and-bilateral () -> bool
+  (let* ((g8 (vis/make-grayimg 8 8 (fill-lcg (u8-vec-make 64 0) 0 64 777)))
+         (h-tr (f64-vec-from-list (list 1.0 0.0 10000.0 0.0 1.0 10000.0 0.0 0.0 1.0)))
+         (h-dg (f64-vec-from-list (list 1.0e7 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))
+         (h-dn (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0e7)))
+         (h-hi (f64-vec-from-list (list 1.0e160 0.0 0.0 0.0 1.0e160 0.0 0.0 0.0 1.0e160)))
+         (h-lo (f64-vec-from-list (list 1.0e-160 0.0 0.0 0.0 1.0e-160 0.0 0.0 0.0 1.0e-160)))
+         (h-sg (f64-vec-from-list (list 1.0 2.0 3.0 2.0 4.0 6.0 0.0 0.0 1.0)))
+         (w-hi (ok-g (vis/vision-warp-perspective g8 h-hi 8 8 'clamp) "persp-1e160"))
+         (w-lo (ok-g (vis/vision-warp-perspective g8 h-lo 8 8 'clamp) "persp-1e-160"))
+         (b-s (ok-g (vis/vision-bilateral g8 1 1.0e-200 100.0) "bilat-tiny-s"))
+         (b-r (ok-g (vis/vision-bilateral g8 1 1.0 1.0e-200) "bilat-tiny-r")))
+    (assert! (match (vis/vision-warp-perspective g8 h-tr 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp pure translate 10000 accepted")
+    (assert! (match (vis/vision-warp-perspective g8 h-dg 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp diagonal 1e7 accepted")
+    (assert! (match (vis/vision-warp-perspective g8 h-dn 8 8 'zero) ((res/Ok _) t) ((res/Err _) nil))
+             "persp projective downscale 1e7 accepted")
+    (assert! (vis/vision-gray-equal? g8 w-hi) "persp 1e160*I identity exact")
+    (assert! (vis/vision-gray-equal? g8 w-lo) "persp 1e-160*I identity exact")
+    (assert! (is-err? (vis/vision-warp-perspective g8 h-sg 8 8 'zero)) "persp singular rejected")
+    (assert! (vis/vision-gray-equal? g8 b-s) "bilat tiny sigma-s preserves image without NaN")
+    (assert! (vis/vision-gray-equal? g8 b-r) "bilat tiny sigma-r preserves image without NaN")
+    t))
+
 ;; Pure entry point running all adversarial-review regressions.
 (def main () -> str
   (test-h1)
   (test-m2)
   (test-m3)
   (test-lows)
+  (test-persp-and-bilateral)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")
