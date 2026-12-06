@@ -1,0 +1,27 @@
+;;; Shared safe Euclidean kernels for row-major tree and clustering inputs.
+(module exp.trees_num
+  (import exp.stats_num :as n)
+  (export valid-coordinates? distance2 row-vector)
+
+  ;; Keeps squared distances and all practical reductions well within binary64 range.
+  (def- bounded ((x f64-vec) (i i64) (size i64)) -> bool
+    (or (fx= i size)
+      (and (f64< (n/abs (f64-vec-ref x i)) 1e140) (bounded x (fx+ i 1) size))))
+
+  ;; Rejects NaN/Inf and magnitudes outside the documented numeric workspace.
+  (def valid-coordinates? ((x f64-vec)) -> bool
+    (bounded x 0 (f64-vec-len x)))
+
+  ;; Computes squared L2 in fixed lane order, avoiding cancellation from the dot identity.
+  (def distance2 ((x f64-vec) (a i64) (y f64-vec) (b i64) (j i64) (dim i64) (sum f64)) -> f64
+    (if (fx= j dim) sum
+      (distance2 x a y b (fx+ j 1) dim
+        (f64+ sum (n/square (f64- (f64-vec-ref x (fx+ a j)) (f64-vec-ref y (fx+ b j))))))))
+
+  ;; Gathers one flat matrix row from the last lane to the first.
+  (def- row-lanes ((x f64-vec) (off i64) (j i64) (xs (list f64))) -> (list f64)
+    (if (fx< j 0) xs (row-lanes x off (fx- j 1) (cons (f64-vec-ref x (fx+ off j)) xs))))
+
+  ;; Packs a row for native SIMD dot kernels without exposing a mutable buffer.
+  (def row-vector ((x f64-vec) (row i64) (dim i64)) -> f64-vec
+    (f64-vec-from-list (row-lanes x (fx* row dim) (fx- dim 1) nil))))

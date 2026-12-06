@@ -1,0 +1,193 @@
+;;; Exact Euclidean KD tree with an implicit balanced layout and deterministic ties.
+(module exp.trees_kdtree
+  (import result :as res)
+  (import exp.stats_num :as n)
+  (import exp.trees_num :as tnum)
+  (export KDTree Neighbors neighbors-indices neighbors-distance2 kdtree-build kdtree-knn kdtree-radius)
+
+  ;; Stores flat coordinates and a permutation arranged as median-split subranges.
+  (struct KDTree (points f64-vec) (order i32-vec) (dimensions i64))
+
+  ;; Stores result IDs and matching squared distances in ascending (distance, ID) order for k-NN.
+  (struct Neighbors (indices i32-vec) (distance2 f64-vec))
+
+  ;; Compares row indices by one coordinate and then by row ID.
+  (def- before? ((x f64-vec) (dim i64) (axis i64) (a i64) (b i64)) -> bool
+    (let ((u (f64-vec-ref x (fx+ (fx* a dim) axis))) (v (f64-vec-ref x (fx+ (fx* b dim) axis))))
+      (or (f64< u v) (and (f64= u v) (fx< a b)))))
+
+  ;; Swaps two row IDs in the private partition order.
+  (def- swap ((v !i32-vec) (a i64) (b i64)) -> !i32-vec
+    (if (fx= a b) v
+      (let* ((u (i32-vec-ref v a)) (w (i32-vec-ref v b)) ((z !i32-vec) (i32-vec-set v a w)))
+        (i32-vec-set z b u))))
+
+  ;; Moves the next row ID into a sorted group of at most five.
+  (def- insert ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (lo i64) (i i64)) -> !i32-vec
+    (let ((j (fx- i 1)))
+      (if (and (fx> i lo) (before? x dim axis (i32-vec-ref v i) (i32-vec-ref v j)))
+        (insert x dim axis (swap v i j) lo j) v)))
+
+  ;; Sorts a short group for the linear-time median fallback.
+  (def- sort-five ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (lo i64) (hi i64) (i i64)) -> !i32-vec
+    (if (fx>= i hi) v (sort-five x dim axis (insert x dim axis v lo i) lo hi (fx+ i 1))))
+
+  ;; Compacts group medians into a prefix to select a pivot with bounded rank.
+  (def- group-medians ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (i i64) (hi i64) (out i64)) -> !i32-vec
+    (if (fx>= i hi) v
+      (let* ((end (if (fx< (fx+ i 5) hi) (fx+ i 5) hi)) (m (fx+ i (fx/ (fx- end i) 2)))
+             ((w !i32-vec) (sort-five x dim axis v i end (fx+ i 1))))
+        (group-medians x dim axis (swap w out m) end hi (fx+ out 1)))))
+
+  ;; Moves rows smaller than the pivot into [lo,j), then finds the requested median.
+  (def- partition ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (lo i64) (hi i64)
+                    (k i64) (p i64) (i i64) (j i64) (budget i64)) -> !i32-vec
+    (cond
+      ((fx= i (fx- hi 1))
+       (let (((w !i32-vec) (swap v i j)))
+         (cond ((fx< k j) (select-index x dim axis w lo j k budget))
+           ((fx> k j) (select-index x dim axis w (fx+ j 1) hi k budget))
+           (t w))))
+      ((before? x dim axis (i32-vec-ref v i) p)
+       (partition x dim axis (swap v i j) lo hi k p (fx+ i 1) (fx+ j 1) budget))
+      (t (partition x dim axis v lo hi k p (fx+ i 1) j budget))))
+
+  ;; Uses a cheap middle pivot until an imbalance budget calls for median of medians.
+  (def- select-index ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> !i32-vec
+    (let ((size (fx- hi lo)))
+      (cond
+        ((fx<= size 5) (sort-five x dim axis v lo hi (fx+ lo 1)))
+        ((fx> budget size)
+         (let* ((m (fx+ lo (fx/ size 2))) (p (i32-vec-ref v m)))
+           (partition x dim axis (swap v m (fx- hi 1)) lo hi k p lo lo (fx- budget size))))
+        (t (let* ((groups (fx/ (fx+ size 4) 5)) (m (fx+ lo (fx/ groups 2)))
+                  ((w !i32-vec) (group-medians x dim axis v lo hi lo))
+                  ((s !i32-vec) (select-index x dim axis w lo (fx+ lo groups) m 0)) (p (i32-vec-ref s m)))
+             (partition x dim axis (swap s m (fx- hi 1)) lo hi k p lo lo 0))))))
+
+  ;; Recursively lays both halves out in one permutation with logarithmic stack depth.
+  (def- lay-out ((x f64-vec) (dim i64) (axis i64) (v !i32-vec) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx<= (fx- hi lo) 1) v
+      (let* ((middle (fx+ lo (fx/ (fx- hi lo) 2))) (next (fxmod (fx+ axis 1) dim))
+             ((w !i32-vec) (select-index x dim axis v lo hi middle (fx* 4 (fx- hi lo))))
+             ((s !i32-vec) (lay-out x dim next w lo middle)))
+        (lay-out x dim next s (fx+ middle 1) hi))))
+
+  ;; Initializes the order to original row IDs before any partitioning.
+  (def- identity ((v !i32-vec) (i i64) (rows i64)) -> !i32-vec
+    (if (fx= i rows) v (identity (i32-vec-set v i i) (fx+ i 1) rows)))
+
+  ;; Builds a balanced cycle-axis KD tree for a finite, row-major point matrix.
+  (def kdtree-build ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str)
+    (if (not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+      (res/Err "kdtree-build: invalid shape or coordinates")
+      (let* (((v !i32-vec) (i32-vec-make rows 0)) (order (lay-out x dim 0 (identity v 0 rows) 0 rows)))
+        (res/Ok (make-kdtree x order dim)))))
+
+  ;; Returns true when the first candidate belongs later in the order than the second.
+  (def- worse? ((a f64) (id f64) (b f64) (other f64)) -> bool
+    (or (f64> a b) (and (f64= a b) (f64> id other))))
+
+  ;; Fills heap distances with infinity, so unfilled slots sort before any removal.
+  (def- empty-heap ((v !f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx= i k) v
+      (empty-heap (f64-vec-set v (fx* i 2) (f64/ 1.0 0.0)) (fx+ i 1) k)))
+
+  ;; Puts a candidate into the heap after first moving the larger child up the hole.
+  (def- sift ((v !f64-vec) (i i64) (size i64) (dist f64) (id f64)) -> !f64-vec
+    (let* ((j (fx* i 2)) (a (fx+ j 1)) (b (fx+ a 1)))
+      (if (fx>= a size) (f64-vec-set (f64-vec-set v j dist) (fx+ j 1) id)
+        (let* ((ao (fx* a 2)) (bo (fx* b 2))
+               (ad (f64-vec-ref v ao)) (ai (f64-vec-ref v (fx+ ao 1)))
+               (bd (if (fx< b size) (f64-vec-ref v bo) ad)) (bi (if (fx< b size) (f64-vec-ref v (fx+ bo 1)) ai))
+               (right (worse? bd bi ad ai)) (child (if right b a)) (d (if right bd ad)) (ix (if right bi ai)))
+          (if (worse? d ix dist id)
+            (sift (f64-vec-set (f64-vec-set v j d) (fx+ j 1) ix) child size dist id)
+            (f64-vec-set (f64-vec-set v j dist) (fx+ j 1) id))))))
+
+  ;; Rejects a row as soon as its partial squared distance exceeds the current kth distance.
+  ;; Accepted rows use exactly the same lane order as the unbounded distance computation.
+  (def- bounded-distance ((x f64-vec) (off i64) (q f64-vec) (j i64) (dim i64) (sum f64) (bound f64)) -> f64
+    (if (or (fx= j dim) (f64> sum bound)) sum
+      (let ((d (f64- (f64-vec-ref x (fx+ off j)) (f64-vec-ref q j))))
+        (bounded-distance x off q (fx+ j 1) dim (f64+ sum (f64* d d)) bound))))
+
+  ;; Visits the near half first, and the far half only if its plane can beat the kth candidate.
+  (def- knn-visit ((t0 KDTree) (q f64-vec) (lo i64) (hi i64) (axis i64) (k i64) (heap !f64-vec)) -> !f64-vec
+    (if (fx>= lo hi)
+      heap
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (id (i32-vec-ref (kdtree-order t0) mid))
+             (x (kdtree-points t0))
+             (dim (kdtree-dimensions t0))
+             (off (fx* id dim))
+             (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+             (right (not (f64< gap 0.0)))
+             (next (fxmod (fx+ axis 1) dim))
+             (cutoff (f64-vec-ref heap 0))
+             (ds (bounded-distance x off q 0 dim 0.0 cutoff))
+             (id64 (f64 id))
+             ((h !f64-vec) (if (worse? cutoff (f64-vec-ref heap 1) ds id64) (sift heap 0 k ds id64) heap))
+             ((w !f64-vec) (if right (knn-visit t0 q (fx+ mid 1) hi next k h) (knn-visit t0 q lo mid next k h))))
+        (cond
+          ((f64> (n/square gap) (f64-vec-ref w 0)) w)
+          (right (knn-visit t0 q lo mid next k w))
+          (t (knn-visit t0 q (fx+ mid 1) hi next k w))))))
+
+  ;; Pops the heap in reverse order directly into ascending output lanes.
+  (def- unpack ((heap !f64-vec) (k i64) (ids !i32-vec) (ds !f64-vec)) -> Neighbors
+    (let* ((j (fx- k 1)) (off (fx* j 2)) (id (f64->int (f64-vec-ref heap 1))) (dist (f64-vec-ref heap 0)))
+      (if (fx= j 0) (make-neighbors (i32-vec-set ids 0 id) (f64-vec-set ds 0 dist))
+        (let* ((last (f64-vec-ref heap off)) (idx (f64-vec-ref heap (fx+ off 1))))
+          (unpack (sift heap 0 j last idx) j (i32-vec-set ids j id) (f64-vec-set ds j dist))))))
+
+  ;; Returns exactly k neighbors ordered by squared Euclidean distance, then original row ID.
+  (def kdtree-knn ((tree KDTree) (q f64-vec) (k i64)) -> (res/Result Neighbors str)
+    (let ((size (i32-vec-len (kdtree-order tree))))
+      (if (not (and (fx> k 0) (fx<= k size) (fx= (f64-vec-len q) (kdtree-dimensions tree)) (tnum/valid-coordinates? q)))
+        (res/Err "kdtree-knn: invalid query shape, coordinates or k")
+        (let* (((buf !f64-vec) (n/fresh-f64 (fx* k 2)))
+               ((heap !f64-vec) (knn-visit tree q 0 size 0 k (empty-heap buf 0 k)))
+               ((ids !i32-vec) (i32-vec-make k 0)) ((dist !f64-vec) (n/fresh-f64 k)))
+          (res/Ok (unpack heap k ids dist))))))
+
+  (type Hits (pair (list i64) (list f64)))
+
+  ;; Tests membership at tiny radii in dimensionless units, where squaring cannot erase the bound.
+  ;; Radius zero is the exact duplicate-point query.
+  (def- within-tiny? ((x f64-vec) (off i64) (q f64-vec) (r f64) (j i64) (dim i64) (sum f64)) -> bool
+    (if (fx= j dim) t
+      (let ((d (n/abs (f64- (f64-vec-ref x (fx+ off j)) (f64-vec-ref q j)))))
+        (cond ((f64> d r) nil)
+          ((f64= r 0.0) (within-tiny? x off q r (fx+ j 1) dim sum))
+          (t (let ((next (f64+ sum (n/square (f64/ d r)))))
+               (and (not (f64> next 1.0)) (within-tiny? x off q r (fx+ j 1) dim next))))))))
+
+  ;; Collects every point in a closed radius, pruning only a provably disjoint far half.
+  (def- radius-visit ((tree KDTree) (q f64-vec) (lo i64) (hi i64) (axis i64) (r f64) (r2 f64) (acc Hits)) -> Hits
+    (if (fx>= lo hi)
+      acc
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (id (i32-vec-ref (kdtree-order tree) mid))
+             (x (kdtree-points tree))
+             (dim (kdtree-dimensions tree))
+             (off (fx* id dim))
+             (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+             (right (not (f64< gap 0.0)))
+             (ds (tnum/distance2 x off q 0 0 dim 0.0))
+             (next (fxmod (fx+ axis 1) dim))
+             (inside (if (f64< r 1e-150) (within-tiny? x off q r 0 dim 0.0) (not (f64> ds r2))))
+             (a (if inside (cons (cons id (car acc)) (cons ds (cdr acc))) acc))
+             (near (if right (radius-visit tree q (fx+ mid 1) hi next r r2 a) (radius-visit tree q lo mid next r r2 a))))
+        (cond
+          ((f64> (n/abs gap) r) near)
+          (right (radius-visit tree q lo mid next r r2 near))
+          (t (radius-visit tree q (fx+ mid 1) hi next r r2 near))))))
+
+  ;; Returns neighbors in deterministic traversal order, including points on the radius.
+  (def kdtree-radius ((tree KDTree) (q f64-vec) (radius f64)) -> (res/Result Neighbors str)
+    (if (not (and (n/finite? radius) (not (f64< radius 0.0)) (fx= (f64-vec-len q) (kdtree-dimensions tree))
+                  (tnum/valid-coordinates? q)))
+      (res/Err "kdtree-radius: invalid query shape, coordinates or radius")
+      (let ((hits (radius-visit tree q 0 (i32-vec-len (kdtree-order tree)) 0 radius (n/square radius) (cons nil nil))))
+        (res/Ok (make-neighbors (i32-vec-from-list (car hits)) (f64-vec-from-list (cdr hits))))))))
