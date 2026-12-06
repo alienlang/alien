@@ -55,7 +55,7 @@
     (re f64-vec)
     (im f64-vec))
 
-  ;; Precomputed FFT plan for power-of-two ('pow2) or arbitrary-length ('bluestein) transforms.
+  ;; Reusable FFT tables. The last pair stores the Bluestein filter or, for 'pow2, optional packed four-step twiddles.
   (struct FftPlan
     (n i64)
     (kind sym)

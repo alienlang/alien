@@ -8,6 +8,7 @@
 
 (import exp.linalg :as la)
 (import exp.linalg_core :as lc)
+(import exp.ml.bin_codec :as bc)
 (import result :as r)
 
 ;; Fails the suite with msg when cond-v is nil.
@@ -165,6 +166,16 @@
     (assert-true (f64< (rel-fro-err c1 r1 r1) 1.0e-13) "gemm axpy path")
     (assert-true (f64< (rel-fro-err c2 r2 r2) 1.0e-13) "gemm tiled dot path")
     (assert-true (f64< (rel-fro-err c3 c3p c3) 1.0e-12) "gemm 1c vs par")))
+
+;; Catches uneven column-band boundaries above the parallel cutoff by comparing raw IEEE-754 bits.
+(def- test-gemm-column-bands () -> bool
+  (let* ((a (gen-mat 385 387 33))
+         (b (gen-mat 387 389 34))
+         (seq (la/matrix-data (ok-m (la/mat-mul a b) "mul 385x387x389")))
+         (par (la/matrix-data (ok-m (la/mat-mul-par a b) "mul-par 385x387x389"))))
+    (assert-true (equal (bc/u8-vec-to-bytes (bc/pack-f64-vec-le seq))
+                        (bc/u8-vec-to-bytes (bc/pack-f64-vec-le par)))
+      "gemm 385x387x389 column bands must match bit-for-bit")))
 
 ;; Verifies LU factorization, solve, multi-RHS solve, det, and inverse across random, Hilbert, and singular inputs.
 (def- test-lu () -> bool
@@ -490,6 +501,7 @@
   (progn
     (test-utils)
     (test-gemm)
+    (test-gemm-column-bands)
     (test-lu)
     (test-chol)
     (test-qr)

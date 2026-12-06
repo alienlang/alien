@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; bench/linalg_fft/run_bench.aln -- Interleaved 6-language benchmark runner for exp.fft and exp.linalg
-;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] ./bench/linalg_fft/run_bench.aln [--rounds N] [--out-json PATH]
+;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] [ALIEN_BEFORE_BIN=...] ./bench/linalg_fft/run_bench.aln [--rounds N] [--out-json PATH]
 ;;;
 ;;; Compares Alien -O2 against C -O3, Rust -O, Go, Node.js, and NumPy across 1D FFT (64K, 1M), RFFT (1M),
 ;;; 2D FFT (512x512, 1c & 8c), GEMM (256 & 512, 1c & 8c), LU Solve (256), Cholesky (256), and QR (256).
 ;;; Runs interleaved rounds pinned via taskset, records host uptime, checks output checksums and residuals
 ;;; across all arms, and emits a Markdown summary table (plus optional JSON).
+;;; ALIEN_BEFORE_BIN adds a prebuilt Alien arm from the comparison revision to every round.
 
 (import exp.bench :as bench)
 (import exp.sh :as sh)
@@ -23,6 +24,12 @@
   (name str)
   (argv (list str))
   (skip str))
+
+;; Identical CPU placement for every arm of a workload.
+(struct BenchPins
+  (command str)
+  (single str)
+  (multi str))
 
 ;; Parsed single-invocation measurement from an arm stdout line.
 (struct ArmSample
@@ -49,7 +56,7 @@
 ;; Returns t iff the arm supports workload wl.
 (def- arm-supports-p ((arm-name str) (wl str)) -> bool
   (cond
-    ((equal wl "fft2_512_8c") (equal arm-name "alien"))
+    ((equal wl "fft2_512_8c") (or (equal arm-name "alien") (equal arm-name "alien_before")))
     ((and (equal arm-name "node") (or (equal wl "gemm_256_8c") (equal wl "gemm_512_8c"))) nil)
     (t t)))
 
@@ -63,6 +70,14 @@
   (if (and (fx> (len name) 0) (fx= (byte name 0) 47))
     (if (sh/exec-p name) name "")
     (let ((p (sh/which name))) (if (stringp p) p ""))))
+
+;; Defaults to CPU 0, with an offset for isolating a run on another set of eight distinct cores.
+(def- bench-pins () -> BenchPins (!fs-ro !exec)
+  (let* ((arg (getenv-str "ALIEN_BENCH_CPU_BASE"))
+         (n (if (equal arg "") 0 (s/parse-uint arg))))
+    (if (and (numberp n) (>= n 0) (<= n 1048568))
+      (make-benchpins (locate-tool "taskset") (str n) (cat (str n) "-" (str (fx+ n 7))))
+      (error "ALIEN_BENCH_CPU_BASE must be a nonnegative CPU index"))))
 
 ;; Probes candidate Python binaries for a working NumPy installation.
 (def- find-numpy-py ((cands (list str))) -> str (!fs-ro !exec)
@@ -118,8 +133,14 @@
          (arm-np (if (equal py-bin "")
                    (progn (print "[SKIP] linalg_fft NumPy arm: python3 with numpy not found")
                           (make-armspec "numpy" nil "numpy not found"))
-                   (make-armspec "numpy" (list py-bin "bench/linalg_fft/baseline_numpy.py") ""))))
-    (list arm-a arm-c arm-rs arm-go arm-js arm-np)))
+                   (make-armspec "numpy" (list py-bin "bench/linalg_fft/baseline_numpy.py") "")))
+         (old (getenv-str "ALIEN_BEFORE_BIN")))
+    (if (equal old "")
+      (list arm-a arm-c arm-rs arm-go arm-js arm-np)
+      (let ((bin (locate-tool old)))
+        (if (equal bin "")
+          (error "ALIEN_BEFORE_BIN must name an executable benchmark arm")
+          (list arm-a (make-armspec "alien_before" (list bin "--call" "main" "--") "") arm-c arm-rs arm-go arm-js arm-np))))))
 
 ;; Parses the "WORKLOAD <w> MS <ms> CHECKSUM <ck> RESIDUAL <res>" line from stdout.
 (def- parse-sample-lines ((lines (list str))) -> (? ArmSample)
@@ -134,8 +155,9 @@
         (parse-sample-lines (cdr lines))))))
 
 ;; Executes one pinned arm invocation for workload wl and parses its sample.
-(def- run-one-sample ((repo str) (taskset str) (arm ArmSpec) (wl WlSpec)) -> ArmSample !exec
-  (let* ((pin (if (wlspec-is-8c wl) "0-7" "0"))
+(def- run-one-sample ((repo str) (pins BenchPins) (arm ArmSpec) (wl WlSpec)) -> ArmSample !exec
+  (let* ((pin (if (wlspec-is-8c wl) (benchpins-multi pins) (benchpins-single pins)))
+         (taskset (benchpins-command pins))
          (base-argv (append (armspec-argv arm) (list (wlspec-name wl) (str (wlspec-reps wl)))))
          (argv (if (equal taskset "") base-argv (append (list taskset "-c" pin) base-argv)))
          (env-p (if (equal (armspec-name arm) "numpy")
@@ -156,25 +178,25 @@
 (def- fabs ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) a))
 
 ;; Runs one interleaved round across all active arms for workload wl, recording samples in map arm->(list ArmSample).
-(def- run-round-arms ((repo str) (taskset str) (arms (list ArmSpec)) (wl WlSpec) (acc (map str (list ArmSample))))
+(def- run-round-arms ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wl WlSpec) (acc (map str (list ArmSample))))
   -> (map str (list ArmSample)) !exec
   (if (null arms)
     acc
     (let* ((a (car arms))
            (nm (armspec-name a)))
       (if (or (fx> (len (armspec-skip a)) 0) (not (arm-supports-p nm (wlspec-name wl))))
-        (run-round-arms repo taskset (cdr arms) wl acc)
-        (let* ((smp (run-one-sample repo taskset a wl))
+        (run-round-arms repo pins (cdr arms) wl acc)
+        (let* ((smp (run-one-sample repo pins a wl))
                (prev (get-or acc nm nil)))
-          (run-round-arms repo taskset (cdr arms) wl (put acc nm (cons smp prev))))))))
+          (run-round-arms repo pins (cdr arms) wl (put acc nm (cons smp prev))))))))
 
 ;; Runs n-rounds interleaved rounds for workload wl (reversing arm order on odd rounds to eliminate order bias).
-(def- run-wl-rounds ((repo str) (taskset str) (arms (list ArmSpec)) (wl WlSpec)
+(def- run-wl-rounds ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wl WlSpec)
                      (rd i64) (n-rounds i64) (acc (map str (list ArmSample)))) -> (map str (list ArmSample)) !exec
   (if (fx>= rd n-rounds)
     acc
     (let ((ordered (if (fx= (fxand rd 1) 0) arms (reverse arms))))
-      (run-wl-rounds repo taskset arms wl (fx+ rd 1) n-rounds (run-round-arms repo taskset ordered wl acc)))))
+      (run-wl-rounds repo pins arms wl (fx+ rd 1) n-rounds (run-round-arms repo pins ordered wl acc)))))
 
 ;; Extracts ms values from a list of ArmSamples.
 (def- sample-ms-list ((xs (list ArmSample)) (acc (list f64))) -> (list f64)
@@ -197,26 +219,32 @@
          (n (length sr)))
     (nth (fxshr n 1) sr)))
 
-;; Verifies every arm's checksum matches Alien's checksum and residual < 1e-10.
+;; Rejects non-finite checksums/residuals and checks every sample, not just the last round.
+(def- verify-samples ((wl str) (nm str) (smps (list ArmSample)) (ref f64)) -> bool
+  (if (null smps)
+    t
+    (let* ((smp (car smps))
+           (ck (armsample-cksum smp))
+           (rs (armsample-resid smp))
+           (ms (armsample-ms smp))
+           (sc (if (f64> (fabs ref) 1.0) (fabs ref) 1.0))
+           (err (f64/ (fabs (f64- ck ref)) sc)))
+      (cond
+        ((or (not (f64= (f64- ms ms) 0.0)) (not (f64> ms 0.0)))
+         (error (cat "INVALID TIME on " wl " arm=" nm)))
+        ((or (not (f64= (f64- err err) 0.0)) (f64> err 1.0e-5))
+         (error (cat "CHECKSUM MISMATCH on " wl " arm=" nm " got=" (f64->str ck) " expected=" (f64->str ref))))
+        ((or (not (f64= (f64- rs rs) 0.0)) (f64< rs 0.0) (f64> rs 1.0e-9))
+         (error (cat "INVALID RESIDUAL on " wl " arm=" nm " resid=" (f64->str rs))))
+        (t (verify-samples wl nm (cdr smps) ref))))))
+
+;; Verifies the cross-arm checksum and residual limits in every pinned round.
 (def- verify-wl-arms ((wl str) (arms (list ArmSpec)) (m (map str (list ArmSample))) (ref-ck f64)) -> bool
   (if (null arms)
     t
-    (let* ((a (car arms))
-           (nm (armspec-name a))
-           (smps (get-or m nm nil)))
-      (if (null smps)
-        (verify-wl-arms wl (cdr arms) m ref-ck)
-        (let* ((s0 (car smps))
-               (ck (armsample-cksum s0))
-               (rs (armsample-resid s0))
-               (sc (let ((m1 (fabs ref-ck))) (if (f64> m1 1.0) m1 1.0)))
-               (ck-err (f64/ (fabs (f64- ck ref-ck)) sc)))
-          (cond
-            ((f64> ck-err 1.0e-5)
-             (error (cat "CHECKSUM MISMATCH on " wl " arm=" nm " got=" (f64->str ck) " expected=" (f64->str ref-ck))))
-            ((f64> rs 1.0e-9)
-             (error (cat "RESIDUAL TOO LARGE on " wl " arm=" nm " resid=" (f64->str rs))))
-            (t (verify-wl-arms wl (cdr arms) m ref-ck))))))))
+    (let ((nm (armspec-name (car arms))))
+      (and (verify-samples wl nm (get-or m nm nil) ref-ck)
+           (verify-wl-arms wl (cdr arms) m ref-ck)))))
 
 ;; Formats f64 to fixed 2 decimal places (e.g. 12.34).
 (def- fmt-ms ((x f64)) -> str
@@ -231,18 +259,19 @@
     (if (null smps) "--" (fmt-ms (median-f64 (sample-ms-list smps nil))))))
 
 ;; Runs all workloads, verifies checksums/residuals, prints Markdown table rows, and collects JSON entries.
-(def- run-all-wls ((repo str) (taskset str) (arms (list ArmSpec)) (wls (list WlSpec)) (n-rounds i64)
+(def- run-all-wls ((repo str) (pins BenchPins) (arms (list ArmSpec)) (wls (list WlSpec)) (n-rounds i64)
                    (json-acc (list (pair str any)))) -> (list (pair str any)) (!io !exec)
   (if (null wls)
     (reverse json-acc)
     (let* ((wl (car wls))
            (wnm (wlspec-name wl))
-           (res-map (run-wl-rounds repo taskset arms wl 0 n-rounds (map)))
+           (res-map (run-wl-rounds repo pins arms wl 0 n-rounds (map)))
            (alien-smps (get-or res-map "alien" nil))
            (ref-ck (armsample-cksum (car alien-smps)))
            (_chk (verify-wl-arms wnm arms res-map ref-ck))
            (row (cat "| `" wnm "` | "
                      (fmt-cell res-map "alien") " | "
+                     (fmt-cell res-map "alien_before") " | "
                      (fmt-cell res-map "c") " | "
                      (fmt-cell res-map "rust") " | "
                      (fmt-cell res-map "go") " | "
@@ -251,7 +280,7 @@
            (jrow (map-from-pairs
                    (collect-json-arms arms res-map nil))))
       (print row)
-      (run-all-wls repo taskset arms (cdr wls) n-rounds (cons (cons wnm jrow) json-acc)))))
+      (run-all-wls repo pins arms (cdr wls) n-rounds (cons (cons wnm jrow) json-acc)))))
 
 ;; Builds per-arm median ms map entries for JSON output.
 (def- collect-json-arms ((arms (list ArmSpec)) (m (map str (list ArmSample)))
@@ -292,25 +321,27 @@
 
 ;; Entrypoint: preflights tools, builds arms, records uptime, runs interleaved rounds, and prints verified table.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((opts (parse-cli (cdr (sys-argv)) 5 ""))
+  (let* ((opts (parse-cli (cdr (sys-argv)) 7 ""))
          (n-rounds (car opts))
          (out-json (cdr opts))
          (repo (resolve-repo))
          (alien-env (getenv-str "ALIEN_BIN"))
          (alien-bin (if (fx> (len alien-env) 0) alien-env (sh/path-join repo "build/alien")))
-         (taskset (locate-tool "taskset"))
+         (pins (bench-pins))
          (up-before (read-uptime))
          (tmp-dir (sh/mktemp-dir "bench_linalg_fft")))
     (if (null tmp-dir)
       (error "failed to create temp dir")
       (let* ((_h1 (print (cat "=== Alien FFT & Dense Linear Algebra 6-Language Benchmark (rounds=" (str n-rounds) ") ===")))
              (_h2 (print (cat "uptime (start): " up-before)))
-             (_h3 (if (equal taskset "") (print "[SKIP] CPU pinning: taskset not found") (print "CPU pinning: taskset -c 0 (1c), taskset -c 0-7 (8c)")))
+             (_h3 (if (equal (benchpins-command pins) "")
+                    (print "[SKIP] CPU pinning: taskset not found")
+                    (print (cat "CPU pinning: taskset -c " (benchpins-single pins) " (1c), taskset -c " (benchpins-multi pins) " (8c)"))))
              (arms (build-arms repo alien-bin tmp-dir))
              (_t1 (print ""))
-             (_t2 (print "| Workload | Alien -O2 (ms) | C -O3 AVX2 (ms) | Rust -O AVX2 (ms) | Go (ms) | Node (ms) | NumPy (ms) |"))
-             (_t3 (print "|---|---:|---:|---:|---:|---:|---:|"))
-             (jrows (run-all-wls repo taskset arms (all-workloads) n-rounds nil))
+             (_t2 (print "| Workload | Alien -O2 (ms) | Alien before (ms) | C -O3 AVX2 (ms) | Rust -O AVX2 (ms) | Go (ms) | Node (ms) | NumPy (ms) |"))
+             (_t3 (print "|---|---:|---:|---:|---:|---:|---:|---:|"))
+             (jrows (run-all-wls repo pins arms (all-workloads) n-rounds nil))
              (up-after (read-uptime))
              (_h4 (print ""))
              (_h5 (print (cat "uptime (end):   " up-after)))
@@ -322,6 +353,8 @@
                           (list (cons "rounds" n-rounds)
                                 (cons "uptime_start" up-before)
                                 (cons "uptime_end" up-after)
+                                (cons "cpu_1c" (benchpins-single pins))
+                                (cons "cpu_8c" (benchpins-multi pins))
                                 (cons "workloads" (map-from-pairs jrows))))))
                     t))
              (_rm (sh/rm-rf tmp-dir)))
