@@ -953,6 +953,52 @@ int am_viewport_admit(AmApp *app, const AmEvRec *r) {
     return AM_OK;
 }
 
+/* Wave 3 §A.5.3 paired VIEWPORT(1)+INSETS(13) geometry admission and freshness
+ * fence: validates bounds, generation >= 1 && < AM_ROLLOVER_LIMIT, monotonic
+ * non-regression, and rejects reusing the same committed generation with any
+ * changed viewport/inset/scale field. */
+int am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec) {
+    AmTurn *t = &app->turn;
+    if (vp_rec == NULL || in_rec == NULL ||
+        vp_rec->kind != AM_EV_VIEWPORT || in_rec->kind != AM_EV_INSETS) {
+        return AM_ERR_INVALID;
+    }
+    if (vp_rec->arg0 < AM_SCALE_Q4_MIN || vp_rec->arg0 > AM_SCALE_Q4_MAX ||
+        vp_rec->arg1 < 0 || vp_rec->arg1 > AM_Q4_COORD_MAX ||
+        vp_rec->arg2 < 0 || vp_rec->arg2 > AM_Q4_COORD_MAX ||
+        vp_rec->arg3 < 0 || vp_rec->arg3 > AM_Q4_COORD_MAX ||
+        vp_rec->arg4 < 0 || vp_rec->arg4 > AM_Q4_COORD_MAX ||
+        in_rec->arg1 < 0 || in_rec->arg1 > AM_Q4_COORD_MAX ||
+        in_rec->arg2 < 0 || in_rec->arg2 > AM_Q4_COORD_MAX ||
+        in_rec->arg3 < 0 || in_rec->arg3 > AM_Q4_COORD_MAX) {
+        return AM_ERR_INVALID;
+    }
+    uint32_t gen = vp_rec->aux_seq;
+    if (gen == 0U || gen >= AM_ROLLOVER_LIMIT || in_rec->aux_seq != gen ||
+        in_rec->timestamp_ms != vp_rec->timestamp_ms) {
+        return (gen == 0U || gen >= AM_ROLLOVER_LIMIT) ? AM_ERR_MEASURE_ENV : AM_ERR_INVALID;
+    }
+    int32_t scale = (int32_t)vp_rec->arg0;
+    if (gen < t->measure_env_gen) return AM_ERR_MEASURE_ENV;
+    if (app->has_tree && gen == t->measure_env_gen) {
+        bool same = scale == t->vp.scale && vp_rec->arg1 == t->vp.w && vp_rec->arg2 == t->vp.h &&
+                    vp_rec->arg3 == t->vp.safe_top && vp_rec->arg4 == t->vp.safe_bot &&
+                    in_rec->arg1 == t->vp.safe_left && in_rec->arg2 == t->vp.safe_right &&
+                    in_rec->arg3 == t->vp.keyboard_bot;
+        if (!same) return AM_ERR_MEASURE_ENV;
+    }
+    t->vp.scale = scale;
+    t->vp.w = vp_rec->arg1;
+    t->vp.h = vp_rec->arg2;
+    t->vp.safe_top = vp_rec->arg3;
+    t->vp.safe_bot = vp_rec->arg4;
+    t->vp.safe_left = in_rec->arg1;
+    t->vp.safe_right = in_rec->arg2;
+    t->vp.keyboard_bot = in_rec->arg3;
+    t->measure_env_gen = gen;
+    return AM_OK;
+}
+
 static uint32_t effect_cap_bit(uint32_t kind) {
     switch (kind) {
         case AM_EFF_TIMER:   return AM_CAP_TIMER;
@@ -1151,9 +1197,28 @@ static uint32_t staged_host_rev(const AmApp *app, const AmTNode *n) {
 
 static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_ui, AmVal *state) {
     AmTurn *t = &app->turn;
+    /* Defense in depth against internal C callers that bypass
+     * am_amev_decode_profile: reject kinds outside the committed profile
+     * (notably reserved hole 10) with AM_ERR_INVALID before touching
+     * state or allocating event structs (§A.6). */
+    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) {
+        return AM_ERR_INVALID;
+    }
     switch (r->kind) {
         case AM_EV_VIEWPORT:
             return am_viewport_admit(app, r);
+        case AM_EV_INSETS:
+            /* Wave 3 §A.5.3: INSETS is only admitted as part of a validated
+             * [VIEWPORT, INSETS] pair in step_inner -> am_insets_admit. Direct
+             * standalone invocation fails closed. */
+            return AM_ERR_INVALID;
+        case AM_EV_DEEP_LINK:
+            /* §A.5.4 defense in depth: step_inner already verified singleton,
+             * flags==0, has_tree, in_sync, and committed_code_epoch. */
+            if (!app->has_tree || !allow_ui || r->arg3_u != app->committed_code_epoch) {
+                return AM_ERR_INVALID;
+            }
+            return run_update(app, r, state);
         case AM_EV_TIMER:
         case AM_EV_EFFECT_RESULT: {
             if (r->arg3_u != app->committed_code_epoch) return AM_OK;
@@ -1238,6 +1303,11 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
             }
             return AM_OK;
         }
+        case AM_EV_REFRESH:
+            if ((n->kind != AM_VIEW_SCROLL_VIEW && n->kind != AM_VIEW_LAZY_LIST) || !fire) {
+                return AM_OK;
+            }
+            return run_update(app, r, state);
         case AM_EV_NATIVE_EVENT:
             if (n->kind != AM_VIEW_NATIVE || !fire) return AM_OK;
             return run_update(app, r, state);
@@ -1344,6 +1414,17 @@ static int recovery_inner(AmApp *app, AmPatchEnvelope *op, bool record, uint32_t
     t->vp.safe_top = h->vp_safe_top;
     t->vp.safe_bot = h->vp_safe_bot;
     t->vp.scale = h->display_scale;
+    if (h->env_off != 0U && h->env_off + (uint32_t)sizeof(AmWave3EnvBlock) <= h->cap) {
+        const AmWave3EnvBlock *eb =
+            (const AmWave3EnvBlock *)(const void *)(app->tree_buf[app->tree_active] + h->env_off);
+        t->vp.safe_left = eb->safe_left;
+        t->vp.safe_right = eb->safe_right;
+        t->vp.keyboard_bot = eb->keyboard_bot;
+    } else {
+        t->vp.safe_left = 0;
+        t->vp.safe_right = 0;
+        t->vp.keyboard_bot = 0;
+    }
     int len = am_reconcile_recovery(app);
     if (len < 0) {
         am_turn_rollback(app);
@@ -1396,9 +1477,42 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
     bool has_committed = app->has_tree;
     bool in_sync = hdr.view_epoch == app->committed_view_epoch &&
                    hdr.last_applied_frame_seq == app->committed_frame_seq;
-    bool has_vp = false;
+    bool has_vp = false, has_insets = false, has_dl = false;
     for (uint32_t i = 0; i < hdr.event_count; ++i) {
-        if (app->ev_recs[i].kind == AM_EV_VIEWPORT) has_vp = true;
+        uint8_t k = app->ev_recs[i].kind;
+        if (k == AM_EV_VIEWPORT) has_vp = true;
+        else if (k == AM_EV_INSETS) has_insets = true;
+        else if (k == AM_EV_DEEP_LINK) has_dl = true;
+    }
+    /* §A.5.4 DEEP_LINK admission (checked before quarantine/recovery/damping):
+     * must be a singleton flags-0 batch after first mount, in sync with the
+     * committed view_epoch/frame_seq, and stamped with committed_code_epoch. */
+    if (has_dl) {
+        if (hdr.event_count != 1U || hdr.flags != 0U || !has_committed || !in_sync ||
+            app->ev_recs[0].arg3_u != app->committed_code_epoch) {
+            return AM_ERR_INVALID;
+        }
+    }
+    /* §A.5.3 Wave 3 VIEWPORT(1)+INSETS(13) pair admission:
+     * - Under AM_PROFILE_WAVE3_V1, pre-first-mount and every batch carrying
+     *   VIEWPORT or INSETS must be a flags 0/REQUEST_RESET 2-record pair
+     *   [VIEWPORT, INSETS] with matching aux_seq and timestamp_ms.
+     * - Under AM_PROFILE_UI_V1, any batch carrying INSETS must likewise be
+     *   a valid [VIEWPORT, INSETS] pair (standalone VIEWPORT stays allowed
+     *   for UI_V1 compatibility). */
+    bool pair_required = (app->profile == AM_PROFILE_WAVE3_V1 &&
+                          (!has_committed || has_vp || has_insets)) ||
+                         (app->profile == AM_PROFILE_UI_V1 && has_insets);
+    bool is_insets_pair = false;
+    if (pair_required) {
+        if (quar || hdr.event_count != 2U ||
+            app->ev_recs[0].kind != AM_EV_VIEWPORT ||
+            app->ev_recs[1].kind != AM_EV_INSETS ||
+            app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+            app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
+            return AM_ERR_INVALID;
+        }
+        is_insets_pair = true;
     }
     /* QUARANTINE_ASYNC admission (Opus M-6): hoist the mandatory single-event
      * check from step_quarantine() up here as defense-in-depth before dispatch.
@@ -1430,13 +1544,22 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
     AmTurn *t = &app->turn;
     if (req_reset) t->want_full_reset = true;
     AmVal state = app->committed_state;
-    NodeIdx ix;
-    am_memset(&ix, 0, sizeof(ix));
-    for (uint32_t i = 0; i < hdr.event_count; ++i) {
-        rc = process_event(app, &ix, &app->ev_recs[i], allow_ui, &state);
+    if (is_insets_pair) {
+        rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
+        if (rc == AM_OK) rc = run_update(app, &app->ev_recs[1], &state);
         if (rc != AM_OK) {
             am_turn_rollback(app);
             return rc;
+        }
+    } else {
+        NodeIdx ix;
+        am_memset(&ix, 0, sizeof(ix));
+        for (uint32_t i = 0; i < hdr.event_count; ++i) {
+            rc = process_event(app, &ix, &app->ev_recs[i], allow_ui, &state);
+            if (rc != AM_OK) {
+                am_turn_rollback(app);
+                return rc;
+            }
         }
     }
     am_arena_reset(&app->scratch);
