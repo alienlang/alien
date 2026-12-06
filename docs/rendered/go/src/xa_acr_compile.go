@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -219,13 +219,13 @@ func xaAcrCPeephole(irList any, cmod any, o2P any) any {
 	}
 }
 
-// Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
+// Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
 // local
-func xaAcrCVerifyUserIr(fname any, irList any, jtblMap any, preemptP any) any {
+func xaAcrCVerifyUserIr(fname any, irList any, jtblMap any, preemptP any, r15P any) any {
 	if (preemptP == nil) {
 		return true
 	} else {
-		vr := xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap)
+		vr := xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap, r15P)
 		if (pairp(vr) && alTruthy(alHead(vr))) {
 			return true
 		} else {
@@ -313,13 +313,15 @@ func xaAcrCCompileOne(afn any, fnLblMap any, dataMap any, cmod any, o2P any, pre
 	} else {
 		payload := alTail(res)
 		newCmod := nth(1, payload)
-		opt := xaAcrCPeephole(alHead(payload), newCmod, o2P)
+		opt0 := xaAcrCPeephole(alHead(payload), newCmod, o2P)
+		opt := func() any { if alTruthy(preemptP) { return xaAcrInlinePollX64(opt0, xaAirFnName(afn), nil) }; return opt0 }()
 		jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
 		xaAcrCVerifyUserIr(
 			xaAirFnName(afn),
 			func() any { if (xaCmodXcmdbg(newCmod) == nil) { return opt }; return xaAcrCDropDbgLbls(opt, nil) }(),
 			jtblMap,
 			preemptP,
+			nil,
 		)
 		return alCons(opt, xaParResetCode(newCmod))
 	}
@@ -396,6 +398,32 @@ func xaAcrCParCompileUserLoop(funcs any, fnLblMap any, dataMap any, mod any, o2P
 	}
 }
 
+// Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+// local
+func xaAcrCPushStrPkRev(s any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		return xaAcrCPushStrPkRev(s, alWrap((i - 1)), alCons(xaPk1(alAt(s, i)), acc))
+	}
+}
+
+// Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+// for xa-par-pack-cacc without modifying stock xa_comp_mod.
+// local
+func xaAcrCNormCaccStrs(cacc any, acc any) any {
+	if (cacc == nil) {
+		return reverse(acc)
+	} else {
+		el := alHead(cacc)
+		if stringp(el) {
+			return xaAcrCNormCaccStrs(alTail(cacc), xaAcrCPushStrPkRev(el, alWrap((alLen(el) - 1)), acc))
+		} else {
+			return xaAcrCNormCaccStrs(alTail(cacc), alCons(el, acc))
+		}
+	}
+}
+
 // Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
 func xaAcrCParCompileUserChunk(task any) any {
 	baseId := nth(0, task)
@@ -446,7 +474,7 @@ func xaAcrCParCompileUserChunk(task any) any {
 	cpos0 := alHead(csst)
 	cpad := xaAlign16Pad(cpos0)
 	cpos := alWrap((cpos0 + cpad))
-	cacc := xaPushNops(cpad, nth(2, csst))
+	cacc := xaAcrCNormCaccStrs(xaPushNops(cpad, nth(2, csst)), nil)
 	packed := xaParPackCacc(cacc, 0, nil, nil)
 	return []any{
 		cpos,
@@ -804,6 +832,52 @@ func xaAcrCFrontLower(cmod0 any, topFn any, fnLblMap0 any, parP any) any {
 	}
 }
 
+// Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+// local
+func xaAcrCGcRunGateX64(ir any, seen any, acc any) any {
+	if (ir == nil) {
+		if alTruthy(seen) {
+			return reverse(acc)
+		} else {
+			panic("acr-compile: rt_gc_entry call to rt_gc_run missing")
+		}
+	} else if (alEqual(alHead(ir), []any{9, "rt_gc_run"}) || alEqual(alHead(ir), []any{"call", "rt_gc_run"})) {
+		return xaAcrCGcRunGateX64(alTail(ir), true, alCons([]any{alHead(alHead(ir)), "rt_acr_gc_run"}, acc))
+	} else {
+		return xaAcrCGcRunGateX64(alTail(ir), seen, alCons(alHead(ir), acc))
+	}
+}
+
+// Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+// local
+func xaAcrCStage2Rt(uRefs any, cmod0b any, bcloRefs0 any) any {
+	bcloTbl := xaAirRtBcloTable()
+	index := xaCompTmplIndex(xaAirM4bTmplTexts())
+	raw := xaAirM4bSelectRtRawPrep(uRefs, cmod0b, nil, bcloRefs0, nil, bcloTbl, index, nil, nil)
+	rtData := nth(0, raw)
+	rtRforms := nth(1, raw)
+	rtFnLblMap := nth(3, raw)
+	cliMainP := xaAirM4bMainExportP(cmod0b)
+	tramp := xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), nil, nil)
+	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(176, nil))
+	stubs := xaAirM4bNonjitStubsIr(nth(4, raw))
+	sst1 := func() any { if (stubs == nil) { return sst1a }; return xaStreamAddIr(stubs, 4194304, sst1a) }()
+	rpr := xaAirParLowerCompileRt(
+		rtRforms,
+		"x86-64",
+		nth(2, raw),
+		bcloTbl,
+		rtData,
+		rtFnLblMap,
+		nil,
+		cmod0b,
+		sst1,
+		index,
+	)
+	bcloRefs := xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2, rpr), rtData, nil, bcloTbl))
+	return []any{nth(0, rpr), nth(1, rpr), bcloRefs}
+}
+
 // Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 // Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 // live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
@@ -846,7 +920,9 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any, capsStr any, contra
 		dataNorm0 := nth(5, vv)
 		userLfuncs := xaAirModFuncs(lmod1)
 		uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-		optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+		optUserRefs0 := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+		optUserRefs1 := alCons("rt_acr_gc_run", optUserRefs0)
+		optUserRefs := func() any { if alTruthy(preemptP) { return alCons("rt_acr_poll_slow", optUserRefs1) }; return optUserRefs1 }()
 		asmOptRefs := xaAcrScanX64AsmRefs(asmNorm, nil)
 		shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "x86-64")
 		optRforms := nth(0, shaken)
@@ -864,7 +940,7 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any, capsStr any, contra
 			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
 			asmRefs := xaAcrRtStockAsmRefs()
 			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
-			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmod0b, nil, bcloRefs1, nil, nil, nil)
+			s2 := xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs1)
 			cmod0d := nth(0, s2)
 			sst2 := nth(1, s2)
 			bcloRefs := nth(2, s2)
@@ -1671,6 +1747,7 @@ func xaAcrLibStopRoutines() any {
 										8,
 										0,
 									},
+									[]any{alSym("call-void"), "rt_acr_lib_drain_old_mags", alSym("tc")},
 									[]any{alSym("call-void"), "rt_lib_tc_free", alSym("tc")},
 									[]any{
 										alSym("if"),
@@ -2106,6 +2183,58 @@ func xaAcrLibFreeRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_acr_lib_drain_old_mags",
+			[]any{[]any{alSym("tc"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("b"), alSym("i64"), 0}},
+				[]any{
+					alSym("while"),
+					[]any{alSym("<"), alSym("b"), 4},
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("mslot"),
+								alSym("i64"),
+								[]any{alSym("+"), alSym("tc"), []any{alSym("+"), 127536, []any{alSym("shl"), alSym("b"), 4}}},
+							},
+							[]any{
+								alSym("hd"),
+								alSym("i64"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0},
+							},
+							[]any{alSym("sz"), alSym("i64"), []any{alSym("shl"), 65536, alSym("b")}},
+						},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 0, 0},
+						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("mslot")}, 8, 0},
+						[]any{
+							alSym("while"),
+							[]any{alSym("!="), alSym("hd"), 0},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("nx"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
+									},
+								},
+								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("hd"), alSym("sz")},
+								[]any{alSym("set!"), alSym("hd"), alSym("nx")},
+							},
+						},
+					},
+					[]any{alSym("set!"), alSym("b"), []any{alSym("+"), alSym("b"), 1}},
+				},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_acr_lib_free_sched",
 			nil,
 			alSym("->"),
@@ -2340,6 +2469,7 @@ func xaAcrLibFreeRoutines() any {
 					},
 				},
 				[]any{alSym("call-void"), "rt_acr_msg_pool_drain"},
+				[]any{alSym("call-void"), "rt_acr_old_pool_drain"},
 				[]any{alSym("tailcall"), "rt_acr_lib_reset_sched"},
 			},
 		},
@@ -3073,6 +3203,7 @@ func xaAcrLibExpectedSigs() any {
 		[]any{"rt_acr_lib_free_reactor", nil, nil},
 		[]any{"rt_acr_lib_zero_words", []any{"i64", "i64"}, nil},
 		[]any{"rt_acr_lib_drain_cap_list", []any{"i64"}, nil},
+		[]any{"rt_acr_lib_drain_old_mags", []any{"i64"}, nil},
 		[]any{"rt_acr_lib_free_sched", nil, nil},
 		[]any{"rt_acr_lib_reset_sched", nil, nil},
 		[]any{"rt_acr_lib_precheck", nil, []any{"i64"}},
@@ -3133,6 +3264,11 @@ func xaAcrLibRtLbls(libP any, lbls any, rtLbls any) any {
 	}
 }
 
+// Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+func xaAcrAddCoreOptRoots(preemptP any, refs any) any {
+	return alCons("rt_acr_gc_run", func() any { if alTruthy(preemptP) { return alCons("rt_acr_poll_slow", refs) }; return refs }())
+}
+
 // Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 func xaAcrLibLbls(libP any, lbls any) any {
 	if alTruthy(libP) {
@@ -3162,9 +3298,10 @@ func xaAcrX64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, pree
 		} else {
 			payload := alTail(res)
 			newCmod := nth(1, payload)
-			ir := xaPeepholeForMod(nth(0, payload), newCmod)
+			ir0 := xaPeepholeForMod(nth(0, payload), newCmod)
+			ir := func() any { if alTruthy(preemptP) { return xaAcrInlinePollX64(ir0, xaAirFnName(afn), true) }; return ir0 }()
 			jtblMap := func() any { if alTruthy(preemptP) { return xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
-			xaAcrCVerifyUserIr(xaAirFnName(afn), ir, jtblMap, preemptP)
+			xaAcrCVerifyUserIr(xaAirFnName(afn), ir, jtblMap, preemptP, true)
 			return xaAcrX64ObjCompileUser(
 				alTail(funcs),
 				fnLblMap,
@@ -3237,8 +3374,13 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			dataNorm0 := nth(5, vv)
 			userLfuncs := xaAirModFuncs(lmod1)
 			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-			optUserRefs0 := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
-			optUserRefs := xaAcrLibUserRefs(libP, optUserRefs0)
+			optUserRefs := xaAcrLibUserRefs(
+				libP,
+				xaAcrAddCoreOptRoots(
+					preemptP,
+					func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }(),
+				),
+			)
 			asmOptRefs := xaAcrScanX64AsmRefs(asmNorm, nil)
 			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1)
 			optRforms := nth(0, shaken)
@@ -3292,7 +3434,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			t0 := xaAirM4bTrampCloIrOpts(nil, true)
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
-			trampIr := xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), alTail(pswap))
+			trampIr := xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap))
 			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
 			cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
 			saP := xaObjSaAnchorP(libP, exps, cbs)
