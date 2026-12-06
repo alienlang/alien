@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 NH1: an associated-type binding must reject a record alias whose field carries a refined alias.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Endpoint (record (:host str) (:port Port)))
+(struct Box (ep Endpoint))
+(trait (Seq c)
+  (:type Elem)
+  (seq-get ((x c)) -> Elem))
+(impl (Seq Box)
+  (:type Elem Endpoint)
+  (def seq-get ((x Box)) -> Endpoint (Box-ep x)))
+
+;; Constrained generic taking a value of the associated type.
+(def (peek c :where (Seq c)) ((x c) (d (Elem c))) -> (Elem c) d)
+
+;; Entry point that would bypass Port's refinement if the binding were accepted.
+(def main () -> i64
+  (let* (((b Box) (make-Box (map ':host "ok" ':port 80)))
+         (bad (map ':host "bad" ':port 999999))
+         (r (peek b bad)))
+    (get r ':port)))
