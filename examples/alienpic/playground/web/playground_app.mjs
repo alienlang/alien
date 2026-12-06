@@ -12,6 +12,8 @@ import { createPlaygroundEngine, validateAgentToolCall } from "./playground_engi
 import { buildPresets, createCodeEditor, DB_PRESETS, WAREHOUSE_PRESETS } from "./playground_editor.mjs";
 import { bytesToBase64, base64ToBytes, createPackManager, isFramedReadOnly } from "./playground_packs.mjs";
 import { createWarehouseClient } from "./playground_wh_client.mjs";
+import { createAlienOsHost } from "./playground_os_host.mjs";
+import { createAlienOsUi } from "./playground_os_ui.mjs";
 
 const meta = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -686,11 +688,12 @@ function makeWorkerRpc(worker) {
     inflight.clear();
   };
   return {
-    call(payload) {
+    call(payload, transfer = []) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         inflight.set(id, { resolve, reject });
-        worker.postMessage({ ...payload, id });
+        if (transfer && transfer.length > 0) worker.postMessage({ ...payload, id }, transfer);
+        else worker.postMessage({ ...payload, id });
       });
     },
     terminate() {
@@ -812,8 +815,10 @@ export async function bootPlayground() {
     if (entry.stats) renderDbCards(entry.stats);
   }
 
-  // 1. Boot core Web/DB Wasm modules + source templates in parallel
-  const [vmBytes, compBytes, backBytes, initAmbc, defaultUiSrc, defaultBackendSrc, defaultModelSrc] = await Promise.all([
+  // 1. Boot AlienOS microkernel + core Web/DB Wasm modules + source templates in parallel
+  const packsBase = meta("ap-packs-base") || "./packs/";
+  const [osWasmBytes, vmBytes, compBytes, backBytes, initAmbc, defaultUiSrc, defaultBackendSrc, defaultModelSrc, packsManifestText] = await Promise.all([
+    fetchBytes(meta("ap-os-wasm") || "./alien_os.wasm"),
     fetchBytes(meta("ap-vm-wasm")),
     fetchBytes(meta("ap-compiler-wasm")),
     fetchBytes(meta("ap-backend-wasm")),
@@ -821,15 +826,17 @@ export async function bootPlayground() {
     fetchText(meta("ap-ui-src")),
     fetchText(meta("ap-backend-src")),
     fetchText(meta("ap-model-src")).catch(() => ""),
+    fetchText(`${packsBase}manifest.json`).catch(() => "{\"version\":2,\"packs\":{}}"),
   ]);
 
-  const packs = createPackManager({ packsBase: meta("ap-packs-base") || "./packs/", framedReadOnly: framed });
+  const packs = createPackManager({ packsBase, framedReadOnly: framed });
 
   // 2. Initialize Warehouse client & ML worker lazily in parallel
   let whReady = false;
   let whSummary = null;
   let mlRpc = null;
   let mlReady = false;
+  let mlLastPackB64 = "";
   let mlRankMode = "off";
   let mlLastEval = null;
   let mlTrainHistory = [];
@@ -839,11 +846,53 @@ export async function bootPlayground() {
   let llmGenerating = false;
   let llmGenSeq = 0;
   let uploadComposer = null;
+  let osUi = null;
 
+  const presets = buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc);
+
+  // Boot the stateful AlienOS microkernel FIRST so every Playground domain is governed from tick 1!
+  const osHost = await createAlienOsHost({
+    osWasmBytes,
+    framedReadOnly: framed,
+    initialFiles: {
+      "/apps/alienpic/ui.aln": presets.default.ui,
+      "/apps/alienpic/backend.aln": presets.default.backend,
+      "/apps/alienpic/model.aln": presets.default.ml,
+      "/apps/alienpic/sql/warehouse.sql": presets.default.wh,
+      "/data/packs/manifest.json": packsManifestText,
+    },
+    onStateChange: (snap) => osUi?.refresh(snap),
+    onDomainCrashRequest: (dom) => handleCrashDomain(dom),
+    isDomainLazyIdle: (dom) => {
+      if (dom === "alienai") return !llmLoaded;
+      if (dom === "aliendw") return !whReady;
+      if (dom === "alienml") return !mlReady;
+      return false;
+    },
+  });
+
+  const WH_WRITE_OPS = new Set(["wh_load_packs", "wh_import", "wh_delta_write", "wh_reset"]);
   const whClient = createWarehouseClient({
     wasmUrl: meta("ap-warehouse-wasm") || "./alienpic_warehouse.wasm",
     framedReadOnly: framed,
     onStatus: (m) => setStatus("busy", m),
+    osCheckOp: (op) => (WH_WRITE_OPS.has(op) ? osHost.checkDwWrite(op) : osHost.checkDwRead(op)),
+    osTransfer: async ({ src, dst, label, bytes, stagePost, releasePost, discardPost }) => {
+      const txBuf = bytes.slice().buffer;
+      const xfer = await osHost.transferLinearBuffer({
+        src,
+        dst,
+        label,
+        byteLen: txBuf.byteLength,
+        onDetachPost: async (xid) => {
+          const r = await stagePost(xid, txBuf);
+          if (!r?.ok) throw new Error(r?.error || "Warehouse STAGE_TRANSFER failed");
+        },
+        onRelease: (xid) => releasePost(xid),
+        onDiscard: (xid) => discardPost(xid),
+      });
+      return xfer.result;
+    },
   });
 
   const engine = await createPlaygroundEngine({
@@ -858,6 +907,12 @@ export async function bootPlayground() {
         whSummary = await whClient.summaryFast();
         renderWhSummary(whSummary);
       }).catch(() => {});
+    },
+    osGate: {
+      checkDbRead: (label) => osHost.checkDbRead(label),
+      checkDbWrite: (label) => osHost.checkDbWrite(label),
+      authorizeConfirmedLike: (rec) => osHost.authorizeConfirmedLike(rec),
+      authorizeConfirmedDraft: (rec) => osHost.authorizeConfirmedDraft(rec),
     },
   });
   await engine.init(defaultBackendSrc);
@@ -877,6 +932,8 @@ export async function bootPlayground() {
 
   async function rankFeedCandidates(posts, feedData) {
     if (mlRankMode === "off" || !mlReady || !mlRpc || posts.length === 0) return null;
+    const mlGate = osHost.checkMlRead("score_online");
+    if (!mlGate.ok) return null;
     const cands = await engine.getFeedCandidates({});
     if (!cands.ok || !cands.posts?.length) return null;
     const byId = new Map(posts.map((p) => [p.id, p]));
@@ -896,7 +953,6 @@ export async function bootPlayground() {
     return { posts: ordered, scoreMap };
   }
 
-  const presets = buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc);
   const files = {
     ui: presets.default.ui,
     backend: presets.default.backend,
@@ -960,10 +1016,12 @@ export async function bootPlayground() {
 
       const mlW = new Worker(new URL("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
       mlRpc = makeWorkerRpc(mlW);
+      mlLastPackB64 = bytesToBase64(recPack.bytes);
       const initMl = await mlRpc.call({
         type: "INIT",
         wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
-        packB64: bytesToBase64(recPack.bytes),
+        packB64: mlLastPackB64,
+        workerGen: osHost.getDomainGen("alienml"),
       });
       if (initMl.ok) {
         mlReady = true;
@@ -974,6 +1032,7 @@ export async function bootPlayground() {
           mlTrainHistory = [{ step: 0, loss: ev.data.eng_logloss || 0.55, auc: ev.data.eng_auc || 0.72 }];
           renderMlEval(ev.data);
         }
+        osUi?.refresh();
       }
     } catch (e) {
       whStats.textContent = `Warehouse/ML init note: ${e?.message || e}`;
@@ -1019,9 +1078,23 @@ export async function bootPlayground() {
     const next = applyChain.then(async () => {
       files[tab] = source;
       if (tab === "ui") {
+        if (!framed) {
+          const w = osHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", source);
+          if (!w.ok) {
+            setStatus("err", `AlienOS VFS denied ui.aln write: ${w.error}`);
+            return;
+          }
+        }
         await applyUiSource(source);
       } else if (tab === "backend") {
         setStatus("busy", "Validating backend.aln via exp.web.router...");
+        if (!framed) {
+          const w = osHost.vfsWrite("workbench", "/apps/alienpic/backend.aln", source);
+          if (!w.ok) {
+            setStatus("err", `AlienOS VFS denied backend.aln write: ${w.error}`);
+            return;
+          }
+        }
         const chk = engine.setBackendSrc(source);
         if (!chk.ok) {
           setStatus("err", `backend.aln error: ${chk.error}`, `${chk.ms.toFixed(1)} ms`);
@@ -1052,6 +1125,8 @@ export async function bootPlayground() {
         setStatus("busy", "Running SQL-99 on AlienDW Worker (5 s watchdog)...");
         switchInsp("wh");
         try {
+          // Running read-only Warehouse SQL succeeds even if o_vfs W is revoked; VFS save is best-effort for query buffer
+          if (!framed) osHost.vfsWrite("workbench", "/apps/alienpic/sql/warehouse.sql", source);
           const res = await whClient.querySql(source.trim());
           renderTableInto(whOut, res);
           if (!res.ok) {
@@ -1064,8 +1139,17 @@ export async function bootPlayground() {
         }
       } else if (tab === "ml") {
         if (!mlReady || !mlRpc) { setStatus("busy", "Alien-ML Worker still booting..."); return; }
+        const mlGate = osHost.checkMlRead("check_config");
+        if (!mlGate.ok) { setStatus("err", `AlienOS denied ML check: ${mlGate.error}`); return; }
         setStatus("busy", "Checking model.aln configuration...");
         switchInsp("ml");
+        if (!framed) {
+          const w = osHost.vfsWrite("workbench", "/apps/alienpic/model.aln", source);
+          if (!w.ok) {
+            setStatus("err", `AlienOS VFS denied model.aln write: ${w.error}`);
+            return;
+          }
+        }
         const chk = await mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source });
         if (!chk.ok) {
           setStatus("err", `model.aln error: ${chk.error}`, `${(chk.ms || 0).toFixed(1)} ms`);
@@ -1244,6 +1328,8 @@ export async function bootPlayground() {
   doc.getElementById("pg-ml-train-btn").addEventListener("click", async (ev) => {
     if (framed) { setStatus("err", "Training writes disabled in framed read-only preview."); return; }
     if (!mlReady || !mlRpc || !whReady) { setStatus("busy", "ML/Warehouse Workers still initializing..."); return; }
+    const mlGate = osHost.checkMlWrite("train_browser");
+    if (!mlGate.ok) { setStatus("err", `AlienOS denied ML training: ${mlGate.error}`); return; }
     const btn = ev.currentTarget;
     btn.disabled = true;
     switchInsp("ml");
@@ -1304,6 +1390,8 @@ export async function bootPlayground() {
 
   doc.getElementById("pg-ml-eval-btn").addEventListener("click", async () => {
     if (!mlReady || !mlRpc || !whReady) return;
+    const mlGate = osHost.checkMlRead("eval_split");
+    if (!mlGate.ok) { setStatus("err", `AlienOS denied ML eval: ${mlGate.error}`); return; }
     switchInsp("ml");
     if (!cachedMlSplit) cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
     const ev = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
@@ -1317,6 +1405,8 @@ export async function bootPlayground() {
 
   doc.getElementById("pg-ml-export-btn").addEventListener("click", async () => {
     if (!mlReady || !mlRpc) return;
+    const mlGate = osHost.checkMlRead("export_alnm");
+    if (!mlGate.ok) { setStatus("err", `AlienOS denied ML export: ${mlGate.error}`); return; }
     const r = await mlRpc.call({ type: "GET_PACK" });
     if (!r.ok || !r.pack_b64) return;
     const bytes = base64ToBytes(r.pack_b64);
@@ -1334,15 +1424,32 @@ export async function bootPlayground() {
     ev.target.value = "";
     if (!f || !mlReady || !mlRpc) return;
     try {
+      const mlGate = osHost.checkMlWrite("import_alnm");
+      if (!mlGate.ok) throw new Error(mlGate.error || "ERR_CAP_DENIED");
       const rec = await packs.readLocalImportFile(f, "alnm");
-      const r = await mlRpc.call({ type: "SET_PACK", bytes: rec.bytes, packB64: bytesToBase64(rec.bytes) });
-      if (!r.ok) throw new Error(r.error || "Invalid ALNM1 pack");
+      const packB64 = bytesToBase64(rec.bytes);
+      const txBuf = rec.bytes.slice().buffer;
+      const xfer = await osHost.transferLinearBuffer({
+        src: "workbench",
+        dst: "alienml",
+        label: f.name,
+        byteLen: txBuf.byteLength,
+        onDetachPost: async (xid) => {
+          const sr = await mlRpc.call({ type: "STAGE_TRANSFER", xid, op: "SET_PACK", transferBuf: txBuf }, [txBuf]);
+          if (!sr?.ok) throw new Error(sr?.error || "ML STAGE_TRANSFER failed");
+        },
+        onDiscard: (xid) => mlRpc.call({ type: "IPC_DISCARD", xid }),
+        onRelease: (xid) => mlRpc.call({ type: "IPC_RELEASE", xid }),
+      });
+      const r = xfer.result;
+      if (!r?.ok) throw new Error(r?.error || "Invalid ALNM1 pack");
+      mlLastPackB64 = packB64;
       if (cachedMlSplit) {
         const evR = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
         if (evR.ok && evR.data) renderMlEval(evR.data);
       }
       if (mlRankMode !== "off") await host?.pushFeedToVm?.();
-      setStatus("ok", `Imported ALNM1 weights ${f.name} (${rec.bytes.length} B, CRC32C verified)`);
+      setStatus("ok", `Imported ALNM1 weights ${f.name} via AlienOS Linear IPC (${rec.bytes.length} B, CRC32C verified)`);
     } catch (e) {
       setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
     }
@@ -1393,7 +1500,8 @@ export async function bootPlayground() {
       aiLoadBtn.classList.add("pg-hidden");
       aiUnloadBtn.classList.remove("pg-hidden");
       aiSendBtn.disabled = false;
-      appendAiMsg("AlienAI Mini-GPT loaded inside dedicated unloadable Web Worker.");
+      osUi?.refresh();
+      appendAiMsg("AlienAI Mini-GPT loaded inside dedicated unloadable Web Worker (dom:alienai, strictly read-only).");
     } catch (e) {
       aiStatus.textContent = `Failed to load AlienAI: ${e?.message || e}`;
       unloadLlm();
@@ -1456,6 +1564,8 @@ export async function bootPlayground() {
       action: validated.action,
       normalizedArgs: validated.normalizedArgs,
       llmGenId: genId,
+      aiGen: osHost.getDomainGen("alienai"),
+      uiGen: osHost.getDomainGen("alienpic-ui"),
     });
     const card = mkEl(doc, "div", "pg-ai-confirm");
     const info = mkEl(doc, "span", "", `Confirm mutating tool: ${validated.summary} (${JSON.stringify(validated.normalizedArgs)})`);
@@ -1477,34 +1587,40 @@ export async function bootPlayground() {
         return;
       }
       if (validated.action === "like_post") {
-        // Atomically verify & consume Confirm token + commit DB like inside engine's withDbLock!
+        // Atomically verify & consume Confirm token + kernel one-shot o_db W cap + commit DB like inside engine's withDbLock!
         const res = await engine.executeConfirmedLike(tok.nonce, {
           postId: validated.normalizedArgs.post_id,
           llmGenId: llmGenSeq,
+          liveAiGen: osHost.getDomainGen("alienai"),
+          liveLlmGenId: llmGenSeq,
         });
         if (!res.ok) {
           appendAiMsg(`Confirmation rejected: ${res.error}`);
         } else {
           await host?.pushFeedToVm?.();
-          appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} (HTTP ${res.response.status}, tx=#${res.response.txId})`);
+          appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} via AlienOS one-shot cap (HTTP ${res.response.status}, tx=#${res.response.txId})`);
         }
       } else if (validated.action === "draft_caption") {
-        const check = engine.consumeConfirmToken(tok.nonce, {
-          action: validated.action,
-          normalizedArgs: validated.normalizedArgs,
+        // UI-only draft_caption consumes one-shot o_ui W cap on /dev/ui/composer — NEVER mints o_db W!
+        const check = engine.executeConfirmedDraft(tok.nonce, {
+          world: validated.normalizedArgs.world,
+          caption: validated.normalizedArgs.caption,
           llmGenId: llmGenSeq,
+          liveAiGen: osHost.getDomainGen("alienai"),
+          liveUiGen: osHost.getDomainGen("alienpic-ui"),
         });
         if (!check.ok) {
           appendAiMsg(`Confirmation rejected: ${check.error}`);
         } else {
           uploadComposer?.prefill?.(validated.normalizedArgs.world, validated.normalizedArgs.caption);
-          appendAiMsg(`Confirmed draft_caption for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`);
+          appendAiMsg(`Confirmed draft_caption via one-shot o_ui cap for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`);
         }
       }
       card.remove();
     });
 
     cancelBtn.addEventListener("click", () => {
+      engine.cancelConfirmToken(tok.nonce);
       card.remove();
       appendAiMsg(`Cancelled mutating tool: ${validated.action}`);
     });
@@ -1630,10 +1746,111 @@ export async function bootPlayground() {
     }
   });
 
+  // --- AlienOS Multi-Domain Crash & Supervisor Respawn Orchestration ---
+  async function handleCrashDomain(dom) {
+    if (dom === "aliendb") {
+      const r = await osHost.crashDomain("aliendb", async ({ phase }) => {
+        if (phase === "crash") {
+          engine.invalidateConfirmTokens();
+        } else if (phase === "recover") {
+          await engine.crashAndRespawnBackend({
+            onReloadBackendSrc: () => {
+              const vr = osHost.vfsRead("workbench", "/apps/alienpic/backend.aln");
+              return vr.ok ? vr.content : files.backend;
+            },
+          });
+        }
+      });
+      if (r.ok) {
+        await host?.pushFeedToVm?.();
+        await refreshSsr(lastSsrPostId);
+      }
+      return r;
+    }
+    if (dom === "aliendw") {
+      const r = await osHost.crashDomain("aliendw", async ({ phase }) => {
+        if (phase === "crash" && whReady) {
+          await whClient.forceCrashAndRespawn();
+        }
+      });
+      if (r.ok && whReady) {
+        whSummary = await whClient.summaryFast();
+        renderWhSummary(whSummary);
+      }
+      return r;
+    }
+    if (dom === "alienml") {
+      return osHost.crashDomain("alienml", async ({ phase, newGen }) => {
+        if (phase === "crash") {
+          mlReady = false;
+          if (mlRpc) { mlRpc.terminate(); mlRpc = null; }
+        } else if (phase === "recover") {
+          const mlW = new Worker(new URL("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
+          mlRpc = makeWorkerRpc(mlW);
+          if (mlLastPackB64) {
+            const initR = await mlRpc.call({
+              type: "INIT",
+              wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
+              packB64: mlLastPackB64,
+              workerGen: newGen,
+            });
+            if (initR.ok) mlReady = true;
+          }
+        }
+      });
+    }
+    if (dom === "alienai") {
+      return osHost.crashDomain("alienai", async ({ phase }) => {
+        if (phase === "crash") {
+          unloadLlm();
+        }
+      });
+    }
+    if (dom === "alienpic-ui") {
+      return osHost.crashDomain("alienpic-ui", async ({ phase }) => {
+        if (phase === "crash") {
+          if (host) { host.destroy(); host = null; }
+          mount.replaceChildren();
+        } else if (phase === "recover") {
+          await mountVm(currentAmbc);
+        }
+      });
+    }
+    return osHost.crashDomain(dom);
+  }
+
+  // Mount the zero-innerHTML AlienOS Top Bar, Domain Health Strip, Terminal & 5-tab Kernel Inspector!
+  osUi = createAlienOsUi({
+    doc,
+    osHost,
+    framedReadOnly: framed,
+    onWorkspaceMode: () => host?.viewport(),
+    onOpenVfsFile: (vfsPath) => {
+      const r = osHost.vfsRead("workbench", vfsPath);
+      if (!r.ok) { setStatus("err", `VFS read failed: ${r.error}`); return; }
+      if (vfsPath === "/apps/alienpic/ui.aln") { files.ui = r.content; switchTab("ui"); }
+      else if (vfsPath === "/apps/alienpic/backend.aln") { files.backend = r.content; switchTab("backend"); }
+      else if (vfsPath === "/apps/alienpic/model.aln") { files.ml = r.content; switchTab("ml"); }
+      else if (vfsPath === "/apps/alienpic/sql/warehouse.sql") { files.wh = r.content; switchTab("wh"); }
+      setStatus("ok", `Opened ${vfsPath} from AlienOS canonical VFS`);
+    },
+    onCrashDomain: (dom) => handleCrashDomain(dom),
+    onRevokeObj: (oid) => osHost.revokeObj(oid),
+    onRevokeSlot: (cid) => osHost.revokeSlot(cid),
+    onRestoreDefaults: () => osHost.restoreDefaults(),
+    onRebootOs: () => osHost.rebootOs(),
+    onShellCommand: (cmd) => osHost.execShellCommand(cmd),
+  });
+  osUi.appendTerminalLine("", "AlienOS microkernel booted in WebAssembly (10 isolated domains, capability-gated). Type 'help' or click a proof scenario.");
+  osUi.refresh();
+
   win.__alienPicPlayground = {
     engine,
     whClient,
     packs,
+    osHost,
+    osUi,
+    crashDomain: handleCrashDomain,
     getHost: () => host,
     applyActiveTab,
     switchTab,

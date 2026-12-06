@@ -11,6 +11,7 @@
 <meta name="ap-warehouse-wasm" content="./alienpic_warehouse.wasm">
 <meta name="ap-ml-wasm" content="./alienpic_ml.wasm">
 <meta name="ap-llm-wasm" content="./alienpic_llm.wasm">
+<meta name="ap-os-wasm" content="./alien_os.wasm">
 <meta name="ap-initial-ambc" content="./alienpic_live.ambc">
 <meta name="ap-ui-src" content="./alienpic_live.aln">
 <meta name="ap-backend-src" content="./backend_default.aln">
@@ -33,7 +34,18 @@
     <img class="pg-lockup pg-img-light" src="./assets/brand/alien-lockup-light.svg" alt="Alien" height="24">
     <span class="pg-brand-sep" aria-hidden="true">/</span>
     <span class="pg-title">AlienPic Full-Stack Playground</span>
-    <span class="pg-badge" id="pg-badge-stack">Zero-Server Wasm: UI · Web · DB · Warehouse · ML</span>
+    <span class="pg-badge" id="pg-badge-stack">AlienOS · UI · Web · DB · Warehouse · ML</span>
+  </div>
+  <div class="pg-os-strip" aria-label="AlienOS Microkernel Status">
+    <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-os-icon-dark.svg" alt="" width="15" height="15">
+    <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-os-icon.svg" alt="" width="15" height="15">
+    <span class="pg-os-tick" id="pg-os-tick-badge">AlienOS booting...</span>
+    <div class="pg-os-health" id="pg-os-health-strip"></div>
+    <div class="pg-ws-toggle" role="group" aria-label="Workspace layout">
+      <button type="button" class="pg-ws-mode-btn pg-ws-active" data-ws-mode="playground" aria-pressed="true">Playground</button>
+      <button type="button" class="pg-ws-mode-btn" data-ws-mode="split" aria-pressed="false">Split</button>
+      <button type="button" class="pg-ws-mode-btn" data-ws-mode="os" aria-pressed="false">AlienOS</button>
+    </div>
   </div>
   <div class="pg-controls">
     <label class="pg-select-wrap" for="pg-preset">
@@ -64,6 +76,7 @@
   </div>
 </header>
 
+<div id="pg-root" class="pg-root" data-os-mode="playground">
 <main class="pg-workspace">
   <section class="pg-editor-pane">
     <div class="pg-tabs pg-stack-tabs" role="tablist" aria-label="Alien Stack Workbench">
@@ -255,5 +268,46 @@
     </div>
   </section>
 </main>
+
+<section class="pg-os-pane" id="pg-os-pane" aria-label="AlienOS Microkernel Console and Inspector">
+  <div class="pg-os-pane-hdr">
+    <div class="pg-os-pane-title">
+      <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-os-icon-dark.svg" alt="" width="16" height="16">
+      <img class="pg-pillar-icon pg-img-light" src="./assets/brand/alien-os-icon.svg" alt="" width="16" height="16">
+      <span>AlienOS Microkernel (10 Isolated Domains · Capability-Gated Wasm)</span>
+    </div>
+    <div class="pg-os-scenarios">
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="ps">ps</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="caps">caps</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="test-uam" data-mutating="true">Test ERR_MOVED</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="test-ai-security" data-mutating="true">Test AI One-Shot</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="revoke-obj o_db" data-mutating="true">Revoke o_db</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="crash aliendw" data-mutating="true">Crash AlienDW</button>
+      <button type="button" class="pg-btn pg-btn-sm pg-os-scenario-btn" data-os-cmd="restore-defaults" data-mutating="true">Restore Defaults</button>
+      <button type="button" id="pg-os-reboot-btn" class="pg-btn pg-btn-sm pg-btn-danger">Reboot OS</button>
+    </div>
+  </div>
+  <div class="pg-os-grid">
+    <div class="pg-os-term-col">
+      <div class="pg-os-term-out" id="pg-os-term-out"></div>
+      <div class="pg-os-term-row">
+        <span class="pg-os-prompt">alien-os&gt;</span>
+        <input type="text" id="pg-os-term-input" class="pg-os-term-input" placeholder="Type 'help', 'ps', 'ls /apps/alienpic', 'test-uam', 'crash aliendb'..." aria-label="AlienOS shell command">
+        <button type="button" id="pg-os-term-run" class="pg-btn pg-btn-sm pg-btn-primary">Run</button>
+      </div>
+    </div>
+    <div class="pg-os-insp-col">
+      <div class="pg-tabs pg-os-insp-tabs" role="tablist" aria-label="AlienOS Kernel Inspector">
+        <button type="button" class="pg-tab pg-os-insp-tab pg-tab-active" data-os-tab="domains" role="tab" aria-selected="true">Domains</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="caps" role="tab" aria-selected="false">Caps &amp; Objects</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="frames" role="tab" aria-selected="false">Linear Frames</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="vfs" role="tab" aria-selected="false">VFS</button>
+        <button type="button" class="pg-tab pg-os-insp-tab" data-os-tab="audit" role="tab" aria-selected="false">Audit</button>
+      </div>
+      <div class="pg-os-insp-body" id="pg-os-insp-body"></div>
+    </div>
+  </div>
+</section>
+</div>
 </body>
 </html>
