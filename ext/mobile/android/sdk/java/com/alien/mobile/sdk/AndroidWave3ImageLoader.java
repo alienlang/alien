@@ -14,8 +14,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,9 +48,30 @@ final class AndroidWave3ImageLoader {
                            Bitmap bitmap);
     }
 
+    private static final class PendingRequest {
+        final long codeEpoch;
+        final long viewEpoch;
+        final long nodeId;
+        final long requestGen;
+        final AlienImageLruCache.Key key;
+        final PublishCallback callback;
+
+        PendingRequest(long codeEpoch, long viewEpoch, long nodeId, long requestGen,
+                       AlienImageLruCache.Key key, PublishCallback callback) {
+            this.codeEpoch = codeEpoch;
+            this.viewEpoch = viewEpoch;
+            this.nodeId = nodeId;
+            this.requestGen = requestGen;
+            this.key = key;
+            this.callback = callback;
+        }
+    }
+
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AlienImageLruCache cache = new AlienImageLruCache();
+    private final Map<AlienImageLruCache.Key, List<PendingRequest>> waiters =
+        new HashMap<AlienImageLruCache.Key, List<PendingRequest>>();
     private final ExecutorService executor;
     private final long instanceGen;
     private long policyGen = 1L;
@@ -125,7 +150,25 @@ final class AndroidWave3ImageLoader {
         if (key == null) return;
         synchronized (cache) {
             cache.cancelInFlight(key);
+            cache.removeWaiting(key);
+            waiters.remove(key);
             cache.unpin(key);
+        }
+    }
+
+    void unpinOnly(AlienImageLruCache.Key key) {
+        if (key == null) return;
+        synchronized (cache) {
+            cache.unpin(key);
+        }
+    }
+
+    void cancelInFlightOnly(AlienImageLruCache.Key key) {
+        if (key == null) return;
+        synchronized (cache) {
+            cache.cancelInFlight(key);
+            cache.removeWaiting(key);
+            waiters.remove(key);
         }
     }
 
@@ -142,6 +185,24 @@ final class AndroidWave3ImageLoader {
         }
     }
 
+    private void addWaiterLocked(AlienImageLruCache.Key key, PendingRequest req) {
+        List<PendingRequest> list = waiters.get(key);
+        if (list == null) {
+            list = new ArrayList<PendingRequest>(1);
+            waiters.put(key, list);
+        }
+        list.add(req);
+    }
+
+    private static long estimatePixelBytes(AlienImageLruCache.Key key) {
+        return AlienImageLruCache.rgba8Bytes(key.targetLongSide, key.targetLongSide);
+    }
+
+    private static int estimateEncodedBytes(AlienImageLruCache.Key key) {
+        return key.canonicalSource.startsWith(AlienImageUriValidator.HTTPS_SCHEME)
+            ? AlienImageLruCache.MAX_ENCODED_PER_REQUEST : 0;
+    }
+
     /** Admit a post-commit off-Looper decode job if capacity and policy allow. */
     boolean enqueuePostCommit(final long codeEpoch, final long viewEpoch,
                               final long nodeId, final long requestGen,
@@ -151,19 +212,52 @@ final class AndroidWave3ImageLoader {
                 || !isSourceAllowed(key.canonicalSource)) {
             return false;
         }
-        final long estPixelBytes = AlienImageLruCache.rgba8Bytes(
-            key.targetLongSide, key.targetLongSide);
-        final int estEncoded = key.canonicalSource.startsWith(AlienImageUriValidator.HTTPS_SCHEME)
-            ? AlienImageLruCache.MAX_ENCODED_PER_REQUEST : 0;
+        final PendingRequest req = new PendingRequest(
+            codeEpoch, viewEpoch, nodeId, requestGen, key, callback);
+        final long estPixelBytes = estimatePixelBytes(key);
+        final int estEncoded = estimateEncodedBytes(key);
         synchronized (cache) {
-            if (cache.isTornDown() || cache.isInFlight(key)) {
+            if (cache.isTornDown()) {
                 return false;
+            }
+            if (cache.isInFlight(key)) {
+                addWaiterLocked(key, req);
+                return true;
             }
             if (!cache.reserveInFlight(key, estPixelBytes, estEncoded, requestGen)) {
-                cache.enqueueWaiting(key, requestGen);
+                if (cache.enqueueWaiting(key, requestGen)) {
+                    addWaiterLocked(key, req);
+                }
                 return false;
             }
+            addWaiterLocked(key, req);
         }
+        return startWorker(key);
+    }
+
+    private AlienImageLruCache.Key reserveNextWaitingLocked() {
+        while (!shutDown && !cache.isTornDown()) {
+            AlienImageLruCache.Key next = cache.peekWaiting();
+            if (next == null) {
+                return null;
+            }
+            List<PendingRequest> pending = waiters.get(next);
+            if (pending == null || pending.isEmpty() || !isSourceAllowed(next.canonicalSource)) {
+                cache.dequeueWaiting();
+                waiters.remove(next);
+                continue;
+            }
+            long reqGen = pending.get(0).requestGen;
+            if (!cache.reserveInFlight(next, estimatePixelBytes(next), estimateEncodedBytes(next), reqGen)) {
+                return null;
+            }
+            cache.dequeueWaiting();
+            return next;
+        }
+        return null;
+    }
+
+    private boolean startWorker(final AlienImageLruCache.Key key) {
         try {
             executor.execute(new Runnable() {
                 @Override
@@ -174,21 +268,32 @@ final class AndroidWave3ImageLoader {
                     }
                     final boolean ok = (decoded != null && !decoded.isRecycled());
                     final boolean committed;
+                    final List<PendingRequest> doneWaiters;
+                    final AlienImageLruCache.Key nextKey;
                     synchronized (cache) {
                         committed = cache.releaseInFlight(key, ok, decoded);
+                        doneWaiters = waiters.remove(key);
+                        nextKey = reserveNextWaitingLocked();
+                    }
+                    if (nextKey != null) {
+                        startWorker(nextKey);
                     }
                     if (!committed && decoded != null && !decoded.isRecycled()) {
                         decoded.recycle();
                         return;
                     }
-                    if (committed && !shutDown && callback != null) {
+                    if (committed && !shutDown && doneWaiters != null && !doneWaiters.isEmpty()) {
                         final Bitmap ready = decoded;
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (!shutDown) {
-                                    callback.onBitmapReady(instanceGen, codeEpoch, viewEpoch,
-                                        nodeId, requestGen, key, ready);
+                                if (shutDown) return;
+                                for (int i = 0; i < doneWaiters.size(); i++) {
+                                    PendingRequest pr = doneWaiters.get(i);
+                                    if (pr.callback != null) {
+                                        pr.callback.onBitmapReady(instanceGen, pr.codeEpoch,
+                                            pr.viewEpoch, pr.nodeId, pr.requestGen, pr.key, ready);
+                                    }
                                 }
                             }
                         });
@@ -199,6 +304,7 @@ final class AndroidWave3ImageLoader {
         } catch (RuntimeException rejected) {
             synchronized (cache) {
                 cache.releaseInFlight(key, false, null);
+                waiters.remove(key);
             }
             return false;
         }
@@ -208,6 +314,7 @@ final class AndroidWave3ImageLoader {
         shutDown = true;
         synchronized (cache) {
             cache.tearDown();
+            waiters.clear();
         }
         executor.shutdownNow();
     }

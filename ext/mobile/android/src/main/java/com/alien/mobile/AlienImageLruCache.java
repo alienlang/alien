@@ -116,14 +116,14 @@ public final class AlienImageLruCache {
         }
     }
 
-    /** Host draw geometry inside frame (W, H) in q4 coordinates. */
+    /** Host draw geometry inside frame (W, H) in exact i64 q4 coordinates. */
     public static final class DrawRect {
-        public final int dxQ4;
-        public final int dyQ4;
-        public final int dwQ4;
-        public final int dhQ4;
+        public final long dxQ4;
+        public final long dyQ4;
+        public final long dwQ4;
+        public final long dhQ4;
 
-        public DrawRect(int dxQ4, int dyQ4, int dwQ4, int dhQ4) {
+        public DrawRect(long dxQ4, long dyQ4, long dwQ4, long dhQ4) {
             this.dxQ4 = dxQ4;
             this.dyQ4 = dyQ4;
             this.dwQ4 = dwQ4;
@@ -131,7 +131,7 @@ public final class AlienImageLruCache {
         }
 
         public boolean isEmpty() {
-            return dwQ4 <= 0 || dhQ4 <= 0;
+            return dwQ4 <= 0L || dhQ4 <= 0L;
         }
     }
 
@@ -242,7 +242,7 @@ public final class AlienImageLruCache {
         }
         long dx = Math.floorDiv(w - dw, 2L);
         long dy = Math.floorDiv(h - dh, 2L);
-        return new DrawRect((int) dx, (int) dy, (int) dw, (int) dh);
+        return new DrawRect(dx, dy, dw, dh);
     }
 
     /** Validate static PNG/JPEG source dimensions before decode output allocation. */
@@ -294,8 +294,7 @@ public final class AlienImageLruCache {
         if (inFlight.containsKey(key)) return false;
         if (activeJobs >= MAX_WORKER_JOBS) return false;
         if (encodedBytesReserved + (long) encodedBytes > MAX_ENCODED_INPUT_BYTES) return false;
-        boolean needSlot = !cache.containsKey(key);
-        if (!evictToFit(pixelBytes, needSlot)) return false;
+        if (!evictToFit(pixelBytes, true)) return false;
         inFlight.put(key, new InFlightJob(key, pixelBytes, encodedBytes, requestGen));
         decodedBytesUsed += pixelBytes;
         encodedBytesReserved += encodedBytes;
@@ -338,11 +337,11 @@ public final class AlienImageLruCache {
             if (existing == null) {
                 cache.put(key, new Entry(key, job.pixelBytes, nextAccessOrder++, decodedPayload));
             } else {
-                existing.accessOrder = nextAccessOrder++;
-                if (decodedPayload != null) {
-                    existing.payload = decodedPayload;
-                }
-                decodedBytesUsed -= job.pixelBytes;
+                Entry replacement = new Entry(key, job.pixelBytes, nextAccessOrder++,
+                    decodedPayload != null ? decodedPayload : existing.payload);
+                replacement.pinCount = existing.pinCount;
+                cache.put(key, replacement);
+                decodedBytesUsed -= existing.pixelBytes;
                 if (decodedBytesUsed < 0L) decodedBytesUsed = 0L;
                 totalReleases++;
             }

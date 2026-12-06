@@ -316,8 +316,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         AlienImageLruCache.Key committedImageKey;
         AlienImageLruCache.Key pendingImageKey;
         boolean imageDirty;
+        boolean imagePinned;
         long longPressHandlerId;
         long longPressViewEpoch = 1L;
+        Runnable pendingLongPressRunnable;
         long swipeHandlerId;
         long swipeViewEpoch = 1L;
         long refreshHandlerId;
@@ -868,15 +870,25 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.VIEW_SCROLL_VIEW: {
+                FrameLayout host = new FrameLayout(context);
+                host.setClipChildren(true);
+                host.setClipToPadding(true);
                 AlienScrollView sv = new AlienScrollView(context, id, false, ++nextScrollBindIncarnation);
+                host.addView(sv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 svRef = sv;
-                v = sv;
+                v = host;
                 break;
             }
             case AmProtocol.VIEW_LAZY_LIST: {
+                FrameLayout host = new FrameLayout(context);
+                host.setClipChildren(true);
+                host.setClipToPadding(true);
                 AlienScrollView lv = new AlienScrollView(context, id, true, ++nextScrollBindIncarnation);
+                host.addView(lv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 svRef = lv;
-                v = lv;
+                v = host;
                 break;
             }
             case AmProtocol.VIEW_SPACER: {
@@ -917,10 +929,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
             destroyNativeHostedView(rec);
         }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
-            cancelAndUnpinNodeImage(rec);
+            cancelAndUnpinNodeImage(id, rec);
             if (rec.view instanceof ImageView) {
                 ((ImageView) rec.view).setImageDrawable(null);
             }
+        }
+        if (rec.pendingLongPressRunnable != null) {
+            uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+            rec.pendingLongPressRunnable = null;
         }
         if (rec.refreshSpinner != null) {
             if (rec.refreshSpinner.getParent() instanceof ViewGroup) {
@@ -931,6 +947,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         rec.view.setOnTouchListener(null);
         rec.view.setAccessibilityDelegate(null);
         if (rec.scrollView != null) {
+            rec.scrollView.setOnTouchListener(null);
             rec.scrollView.cancelFlingForDestroy();
         }
         if (rec.textField != null) {
@@ -1081,10 +1098,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
             AlienImageLruCache.Key oldKey = rec.committedImageKey;
             AlienImageLruCache.Key newKey = rec.pendingImageKey;
             rec.pendingImageKey = null;
-            if (oldKey != null) {
-                imageLoader.cancelAndUnpin(oldKey);
-            }
             rec.committedImageKey = newKey;
+            if (oldKey != null) {
+                if (rec.imagePinned) {
+                    imageLoader.unpinOnly(oldKey);
+                    rec.imagePinned = false;
+                }
+                if (!hasOtherCommittedImageRef(nodeId, oldKey)) {
+                    imageLoader.cancelInFlightOnly(oldKey);
+                }
+            }
             if (newKey == null) {
                 applyImagePlaceholderIfReady(rec);
                 continue;
@@ -1092,6 +1115,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             rec.imageRequestGen = imageLoader.nextRequestGen();
             Bitmap cached = imageLoader.lookupPinned(newKey);
             if (cached != null && rec.view instanceof ImageView) {
+                rec.imagePinned = true;
                 ((ImageView) rec.view).setImageBitmap(cached);
                 continue;
             }
@@ -1113,7 +1137,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                             return;
                         }
                         if (bitmap != null && !bitmap.isRecycled() && cur.view instanceof ImageView) {
-                            imageLoader.pinIfResident(k);
+                            cur.imagePinned = imageLoader.pinIfResident(k);
                             ((ImageView) cur.view).setImageBitmap(bitmap);
                         }
                     }
@@ -1175,11 +1199,34 @@ public final class AndroidViewBackend implements AlienViewBackend {
         va.start();
     }
 
-    private void cancelAndUnpinNodeImage(NodeRecord rec) {
+    private boolean hasOtherCommittedImageRef(long skipNodeId, AlienImageLruCache.Key key) {
+        if (key == null) return false;
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            long otherId = nodes.keyAt(i);
+            if (otherId == skipNodeId) continue;
+            NodeRecord other = nodes.valueAt(i);
+            if (other != null && other.kind == AmProtocol.VIEW_IMAGE
+                    && key.equals(other.committedImageKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void cancelAndUnpinNodeImage(long nodeId, NodeRecord rec) {
         if (rec == null) return;
-        if (rec.committedImageKey != null) {
-            imageLoader.cancelAndUnpin(rec.committedImageKey);
-            rec.committedImageKey = null;
+        AlienImageLruCache.Key oldKey = rec.committedImageKey;
+        rec.committedImageKey = null;
+        if (oldKey != null) {
+            if (rec.imagePinned) {
+                imageLoader.unpinOnly(oldKey);
+                rec.imagePinned = false;
+            }
+            if (!hasOtherCommittedImageRef(nodeId, oldKey)) {
+                imageLoader.cancelInFlightOnly(oldKey);
+            }
         }
         rec.pendingImageKey = null;
         rec.imageDirty = false;
@@ -1262,11 +1309,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private void updateWave3GestureTouchListener(final long id, final NodeRecord rec) {
         if (rec == null) return;
+        if (rec.pendingLongPressRunnable != null) {
+            uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+            rec.pendingLongPressRunnable = null;
+        }
+        View touchTarget = (rec.scrollView != null) ? rec.scrollView : rec.view;
         boolean needTouch = (rec.longPressHandlerId != 0L
             || rec.swipeHandlerId != 0L
             || rec.refreshHandlerId != 0L);
         if (!needTouch) {
-            rec.view.setOnTouchListener(null);
+            touchTarget.setOnTouchListener(null);
             return;
         }
         final int[] activePointer = new int[]{-1};
@@ -1276,9 +1328,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         final boolean[] movedBeyondLp = new boolean[]{false};
         final boolean[] lpFired = new boolean[]{false};
         final boolean[] multiPointer = new boolean[]{false};
-        final Runnable[] lpRunnable = new Runnable[1];
 
-        rec.view.setOnTouchListener(new View.OnTouchListener() {
+        touchTarget.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
                 int action = ev.getActionMasked();
@@ -1290,11 +1341,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     movedBeyondLp[0] = false;
                     lpFired[0] = false;
                     multiPointer[0] = false;
-                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    if (rec.pendingLongPressRunnable != null) {
+                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+                        rec.pendingLongPressRunnable = null;
+                    }
                     if (rec.longPressHandlerId != 0L && rec.enabled) {
-                        lpRunnable[0] = new Runnable() {
+                        final Runnable lpTask = new Runnable() {
                             @Override
                             public void run() {
+                                if (rec.pendingLongPressRunnable == this) {
+                                    rec.pendingLongPressRunnable = null;
+                                }
                                 if (!movedBeyondLp[0] && !multiPointer[0] && !lpFired[0]
                                         && activePointer[0] != -1
                                         && nodes.get(id) == rec
@@ -1306,14 +1363,18 @@ public final class AndroidViewBackend implements AlienViewBackend {
                                 }
                             }
                         };
-                        uiHandler.postDelayed(lpRunnable[0], AlienGestureClassifier.LONG_PRESS_MIN_MS);
+                        rec.pendingLongPressRunnable = lpTask;
+                        uiHandler.postDelayed(lpTask, AlienGestureClassifier.LONG_PRESS_MIN_MS);
                     }
                     return false;
                 }
                 if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
                     multiPointer[0] = true;
                     activePointer[0] = -1;
-                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    if (rec.pendingLongPressRunnable != null) {
+                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+                        rec.pendingLongPressRunnable = null;
+                    }
                     return false;
                 }
                 int pidx = ev.findPointerIndex(activePointer[0]);
@@ -1323,10 +1384,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (Math.max(Math.abs(curXQ4 - downXQ4[0]), Math.abs(curYQ4 - downYQ4[0]))
                         > AlienGestureClassifier.LONG_PRESS_MAX_MOVE_Q4) {
                     movedBeyondLp[0] = true;
-                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    if (rec.pendingLongPressRunnable != null) {
+                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+                        rec.pendingLongPressRunnable = null;
+                    }
                 }
                 if (action == MotionEvent.ACTION_UP) {
-                    if (lpRunnable[0] != null) uiHandler.removeCallbacks(lpRunnable[0]);
+                    if (rec.pendingLongPressRunnable != null) {
+                        uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+                        rec.pendingLongPressRunnable = null;
+                    }
                     activePointer[0] = -1;
                     if (lpFired[0] || multiPointer[0]) {
                         return lpFired[0];
@@ -1345,7 +1412,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         ? new AlienGestureClassifier.Binding(id, rec.refreshHandlerId,
                             rec.refreshViewEpoch, 0L, rec.enabled, true) : null;
                     long logicalY = (rec.scrollView != null) ? rec.scrollView.committedLogicalScrollYQ4 : 0L;
-                    AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null && rfB == null)
+                    AlienGestureClassifier.NativeScrollAxis axis = (rec.scrollView != null)
                         ? AlienGestureClassifier.NativeScrollAxis.VERTICAL
                         : AlienGestureClassifier.NativeScrollAxis.NONE;
                     AlienGestureClassifier.Result res = AlienGestureClassifier.classify(
@@ -1372,7 +1439,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private void updateRefreshSpinner(NodeRecord rec) {
-        if (rec == null || rec.scrollView == null) return;
+        if (rec == null || rec.scrollView == null || !(rec.view instanceof FrameLayout)) return;
+        FrameLayout host = (FrameLayout) rec.view;
         if (rec.refreshing) {
             if (rec.refreshSpinner == null) {
                 ProgressBar pb = new ProgressBar(context);
@@ -1380,7 +1448,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 int sz = q4ToPx(24 * 16);
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sz, sz,
                     Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-                rec.scrollView.addView(pb, lp);
+                host.addView(pb, lp);
                 rec.refreshSpinner = pb;
             }
             rec.refreshSpinner.setVisibility(View.VISIBLE);
@@ -2374,11 +2442,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int cap = nodes.capacity();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
+            long nid = nodes.keyAt(i);
             NodeRecord rec = nodes.valueAt(i);
             if (rec.kind == AmProtocol.VIEW_IMAGE) {
-                cancelAndUnpinNodeImage(rec);
+                cancelAndUnpinNodeImage(nid, rec);
+            }
+            if (rec.pendingLongPressRunnable != null) {
+                uiHandler.removeCallbacks(rec.pendingLongPressRunnable);
+                rec.pendingLongPressRunnable = null;
             }
             if (rec.scrollView != null) {
+                rec.scrollView.setOnTouchListener(null);
                 rec.scrollView.cancelFlingForDestroy();
             }
             if (rec.textField != null) {

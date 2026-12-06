@@ -402,7 +402,7 @@ static inline void free_copied_bytes(uint8_t *buf, uint8_t *stack_buf) {
     }
 }
 
-#if defined(AM_JNI_ALLOW_BYTECODE_LOAD) || !defined(ALIEN_MOBILE_RELEASE)
+#ifdef AM_JNI_ALLOW_BYTECODE_LOAD
 static int copy_in_bytecode(JNIEnv *env, const AmApp *app, jbyteArray arr,
                             uint8_t **out_buf, size_t *out_len) {
     if (arr == NULL) return AM_ERR_INVALID;
@@ -887,8 +887,8 @@ Java_com_alien_mobile_AlienJniBridge_nativeBindEmbeddedAot(JNIEnv *env, jclass c
     return (jint)rc;
 }
 
-/* 4. nativeHotReload -- legacy-only; omitted in -DALIEN_MOBILE_RELEASE builds! */
-#ifndef ALIEN_MOBILE_RELEASE
+/* 4. nativeHotReload -- legacy-only; omitted in -DALIEN_MOBILE_RELEASE and -DALIEN_MOBILE_AOT_ONLY builds! */
+#if !defined(ALIEN_MOBILE_RELEASE) && defined(AM_JNI_ALLOW_BYTECODE_LOAD)
 JNIEXPORT jbyteArray JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
                                                      jlong handle, jbyteArray ambc,
@@ -933,7 +933,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
     slot_release(idx);
     return result;
 }
-#endif /* !ALIEN_MOBILE_RELEASE */
+#endif /* !ALIEN_MOBILE_RELEASE && AM_JNI_ALLOW_BYTECODE_LOAD */
 
 /* 5. nativeStep */
 JNIEXPORT jbyteArray JNICALL

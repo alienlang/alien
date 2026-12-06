@@ -86,6 +86,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         public AlienImageLruCache.Key committedImageKey;
         public AlienImageLruCache.Key pendingImageKey;
         public boolean imageDirty;
+        public boolean imagePinned;
         public String displayedImageSource = "";
         public int imageFit;
         public int imageAspectQ4;
@@ -527,13 +528,31 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         pendingFocusRootId = 0L;
     }
 
+    private boolean hasOtherCommittedImageRef(long skipNodeId, AlienImageLruCache.Key key) {
+        if (key == null) return false;
+        for (HeadlessNode other : nodes.values()) {
+            if (other.id != skipNodeId && other.kind == AmProtocol.VIEW_IMAGE
+                    && key.equals(other.committedImageKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void cancelAndUnpinNodeImage(HeadlessNode n) {
         if (n == null || n.kind != AmProtocol.VIEW_IMAGE) return;
-        if (n.committedImageKey != null) {
-            imageCache.cancelInFlight(n.committedImageKey);
-            imageCache.releaseInFlight(n.committedImageKey, false, null);
-            imageCache.unpin(n.committedImageKey);
-            n.committedImageKey = null;
+        AlienImageLruCache.Key oldKey = n.committedImageKey;
+        n.committedImageKey = null;
+        if (oldKey != null) {
+            if (n.imagePinned) {
+                imageCache.unpin(oldKey);
+                n.imagePinned = false;
+            }
+            if (!hasOtherCommittedImageRef(n.id, oldKey)) {
+                imageCache.cancelInFlight(oldKey);
+                imageCache.releaseInFlight(oldKey, false, null);
+                imageCache.removeWaiting(oldKey);
+            }
         }
         n.pendingImageKey = null;
         n.imageDirty = false;
@@ -590,12 +609,18 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             AlienImageLruCache.Key oldKey = n.committedImageKey;
             AlienImageLruCache.Key newKey = n.pendingImageKey;
             n.pendingImageKey = null;
-            if (oldKey != null) {
-                imageCache.cancelInFlight(oldKey);
-                imageCache.releaseInFlight(oldKey, false, null);
-                imageCache.unpin(oldKey);
-            }
             n.committedImageKey = newKey;
+            if (oldKey != null) {
+                if (n.imagePinned) {
+                    imageCache.unpin(oldKey);
+                    n.imagePinned = false;
+                }
+                if (!hasOtherCommittedImageRef(n.id, oldKey)) {
+                    imageCache.cancelInFlight(oldKey);
+                    imageCache.releaseInFlight(oldKey, false, null);
+                    imageCache.removeWaiting(oldKey);
+                }
+            }
             if (newKey == null || !isImageSourceAllowed(newKey.canonicalSource)) {
                 n.displayedImageSource = "";
                 continue;
@@ -603,9 +628,9 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             n.imageRequestGen = imageCache.nextRequestGeneration();
             AlienImageLruCache.Entry cached = imageCache.getCached(newKey);
             if (cached != null) {
-                imageCache.pin(newKey);
+                n.imagePinned = imageCache.pin(newKey);
                 n.displayedImageSource = newKey.canonicalSource;
-            } else {
+            } else if (!imageCache.isInFlight(newKey)) {
                 long estBytes = AlienImageLruCache.rgba8Bytes(newKey.targetLongSide, newKey.targetLongSide);
                 if (estBytes > 0L && estBytes <= AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES) {
                     if (imageCache.reserveInFlight(newKey, estBytes, 0, n.imageRequestGen)) {
@@ -625,7 +650,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         boolean committed = imageCache.releaseInFlight(key, success, success ? key.canonicalSource : null);
         if (committed && n != null && key.equals(n.committedImageKey)
                 && n.imageRequestGen == expectedRequestGen) {
-            imageCache.pin(key);
+            n.imagePinned = imageCache.pin(key);
             n.displayedImageSource = key.canonicalSource;
             return true;
         }
