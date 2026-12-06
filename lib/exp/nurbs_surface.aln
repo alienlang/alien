@@ -1,0 +1,401 @@
+;;; Pure tensor-product NURBS surfaces, differential geometry, projection and tessellation.
+(module exp.nurbs_surface
+  (export NurbsSurface nurbssurface-u nurbssurface-v nurbssurface-controls nurbs-surface
+          nurbs-surface-eval nurbs-surface-ders nurbs-surface-diffgeom
+          nurbs-bilinear-patch nurbs-bicubic-patch nurbs-sphere nurbs-cylinder nurbs-torus
+          nurbs-surface-insert-knot-u nurbs-surface-insert-knot-v
+          NurbsSurfaceFoot nurbssurfacefoot-u nurbssurfacefoot-v nurbssurfacefoot-point nurbssurfacefoot-distance
+          nurbs-surface-closest-point nurbs-surface-tessellate)
+  (import result :as res)
+  (import exp.nurbs_basis :as b)
+  (import exp.nurbs_curve :as c)
+  (import exp.mesh_core :as m)
+
+  (struct NurbsSurface (u b/NurbsAxis) (v b/NurbsAxis) (controls f64-vec))
+  (struct NurbsSurfaceFoot (u f64) (v f64) (point f64-vec) (distance f64))
+
+  ;; A surface shares a single packing and degree policy across both axes.
+  (def nurbs-surface ((u b/NurbsAxis) (v b/NurbsAxis) (controls f64-vec)) -> (res/Result NurbsSurface str)
+    (let* ((nu (b/nurbsaxis-count u)) (nv (b/nurbsaxis-count v)) (cu (b/nurbsaxis-limits u)) (cv (b/nurbsaxis-limits v))
+           (cap (b/nurbslimits-lanes cu)) (size (f64-vec-len controls)))
+      (if (and (fixnump nu) (fixnump nv) (fixnump cap) (equal cap (b/nurbslimits-lanes cv))
+               (equal (b/nurbslimits-degree cu) (b/nurbslimits-degree cv)) (fx<= size cap)
+               (fx= (fxmod size 4) 0) (fx= (fx/ size 4) (fx* nu nv)) (b/nurbs-controls-valid? controls))
+        (res/Ok (make-nurbssurface u v controls)) (res/Err "nurbs: invalid surface control lattice or axis limits"))))
+
+  ;; Contract every independently computed basis coefficient against its own control.
+  (def- tensor-dot ((b0 f64-vec) (h f64-vec) (i i64) (stop i64) (j i64) (step i64) (sum f64)) -> f64
+    (if (fx= i stop) sum
+      (let ((a (f64-vec-ref b0 i)))
+        (tensor-dot b0 h (fx+ i 1) stop (fx+ j step) step
+          (if (f64= a 0.0) sum (f64+ sum (f64* a (f64-vec-ref h j))))))))
+
+  ;; An exactly constant lane has identically zero derivatives, including on ill-scaled knots.
+  (def- constant-row? ((h f64-vec) (j i64) (step i64) (n i64) (x f64)) -> bool
+    (or (fx= n 0) (and (f64= (f64-vec-ref h j) x) (constant-row? h (fx+ j step) step (fx- n 1) x))))
+
+  ;; Zero-pad unavailable polynomial rows without indexing past their packed buffer.
+  (def- tensor-component ((b0 f64-vec) (h f64-vec) (row i64) (width i64) (offset i64)) -> f64
+    (let ((start (fx* row width)))
+      (if (or (fx>= start (f64-vec-len b0))
+              (and (fx> row 0) (constant-row? h (fx+ offset 4) 4 (fx- width 1) (f64-vec-ref h offset)))) 0.0
+        (tensor-dot b0 h start (fx+ start width) offset 4 0.0))))
+
+  ;; Contract the v dimension first, reusing each partial row for all u derivatives.
+  (def- v-rows ((bv f64-vec) (h f64-vec) (base i64) (stride i64) (wu i64) (wv i64) (i i64) (lanes i64)
+                (out !f64-vec)) -> f64-vec
+    (if (fx= i lanes) out
+      (let* ((block (fx* 4 wu)) (d (fx/ i block)) (j (fxmod i block)) (k (fx+ base (fx+ (fx* (fx/ j 4) stride) (fxmod j 4))))
+             (x (tensor-component bv h d wv k)))
+        (v-rows bv h base stride wu wv (fx+ i 1) lanes (f64-vec-set out i x)))))
+
+  ;; Jet block order is value, u, v, uu, uv, vv, matching the Cartesian output.
+  (def- u-order ((d i64)) -> i64 (case d (1 1) (3 2) (4 1) (else 0)))
+
+  ;; Select the v-derivative row used by each total-order block.
+  (def- v-order ((d i64)) -> i64 (case d (2 1) (4 1) (5 2) (else 0)))
+
+  ;; Contract the u dimension of each total-order block.
+  (def- u-rows ((bu f64-vec) (h f64-vec) (wu i64) (i i64) (lanes i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i lanes) out
+      (let* ((d (fx/ i 4)) (du (u-order d)) (base (fx+ (fx* (fx* 4 wu) (v-order d)) (fxmod i 4)))
+             (x (tensor-component bu h du wu base)))
+        (u-rows bu h wu (fx+ i 1) lanes (f64-vec-set out i x)))))
+
+  ;; Lift the two local basis jets into one homogeneous tensor jet.
+  (def- tensor-jet ((s NurbsSurface) (x b/NurbsBasis) (y b/NurbsBasis) (pu i64) (pv i64) (order i64)) -> (res/Result f64-vec str)
+    (let* ((i (b/nurbsbasis-first x)) (j (b/nurbsbasis-first y)) (nv (b/nurbsaxis-count (nurbssurface-v s)))
+           (wu (fx+ pu 1)) (wv (fx+ pv 1)) (lanes (if (fx= order 0) 4 24)) (tmp (fx* (fx* 4 (fx+ order 1)) wu)))
+      (if (and (fixnump i) (fixnump j) (fixnump nv))
+        (let* ((mid (v-rows (b/nurbsbasis-values y) (nurbssurface-controls s) (fx* 4 (fx+ (fx* i nv) j))
+                      (fx* 4 nv) wu wv 0 tmp (f64-vec-make tmp 0.0)))
+               (jet (u-rows (b/nurbsbasis-values x) mid wu 0 lanes (f64-vec-make lanes 0.0))))
+          (res/Ok jet))
+        (res/Err "nurbs: wide tensor offset"))))
+
+  ;; Form the homogeneous jet only after all packed temporaries fit the policy.
+  (def- hjet ((s NurbsSurface) (u f64) (v f64) (order i64)) -> (res/Result f64-vec str)
+    (let* ((a (nurbssurface-u s)) (b0 (nurbssurface-v s)) (p (b/nurbsaxis-degree a)) (q (b/nurbsaxis-degree b0))
+           (cap (b/nurbslimits-lanes (b/nurbsaxis-limits a))))
+      (if (and (fixnump p) (fixnump q) (fixnump cap) (fx<= (fx* (fx* 4 (fx+ order 1)) (fx+ p 1)) cap)
+               (or (fx= order 0) (fx>= cap 24)))
+        (match (b/nurbs-ders-basis-funs a u (if (fx< p order) p order))
+          ((res/Err e) (res/Err e))
+          ((res/Ok x)
+           (match (b/nurbs-ders-basis-funs b0 v (if (fx< q order) q order))
+             ((res/Err e) (res/Err e)) ((res/Ok y) (tensor-jet s x y p q order)))))
+        (res/Err "nurbs: tensor jet exceeds limits"))))
+
+  ;; Subtract the first-derivative quotient terms for the second-order jet blocks.
+  (def- second-num ((d i64) (x f64) (wu f64) (wv f64) (xu f64) (xv f64)) -> f64
+    (case d (3 (f64- x (f64* (f64* 2.0 wu) xu)))
+            (4 (f64- (f64- x (f64* wu xv)) (f64* wv xu)))
+            (else (f64- x (f64* (f64* 2.0 wv) xv)))))
+
+  ;; Apply the 2D quotient rule in increasing total derivative order.
+  (def- quotient ((h f64-vec) (w f64) (i i64) (lanes i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i lanes) out
+      (let* ((d (fx/ i 3)) (c0 (fxmod i 3)) (j (fx* 4 d)) (x (f64-vec-ref h (fx+ j c0)))
+             (num (if (fx= d 0) x
+                    (let ((base (f64- x (f64* (f64-vec-ref h (fx+ j 3)) (f64-vec-ref out c0)))))
+                      (if (fx< d 3) base
+                        (second-num d base (f64-vec-ref h 7) (f64-vec-ref h 11)
+                          (f64-vec-ref out (fx+ c0 3)) (f64-vec-ref out (fx+ c0 6))))))))
+        (quotient h w (fx+ i 1) lanes (f64-vec-set out i (f64/ num w))))))
+
+  ;; Reject poles of the rational denominator and nonfinite arithmetic anywhere in the jet.
+  (def- cartesian ((s NurbsSurface) (u f64) (v f64) (order i64)) -> (res/Result f64-vec str)
+    (match (hjet s u v order)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((w (f64-vec-ref h 3)) (lanes (if (fx= order 0) 3 18)))
+         (if (not (and (f64> w 0.0) (m/f64-vec-all-finite? h))) (res/Err "nurbs: unrepresentable tensor jet")
+           (let ((out (quotient h w 0 lanes (f64-vec-make lanes 0.0))))
+             (if (m/f64-vec-all-finite? out) (res/Ok out) (res/Err "nurbs: unrepresentable surface jet"))))))))
+
+  ;; Evaluate just the Cartesian point, with no derivative work.
+  (def nurbs-surface-eval ((s NurbsSurface) (u f64) (v f64)) -> (res/Result f64-vec str) (cartesian s u v 0))
+
+  ;; Packed Cartesian triples S, Su, Sv, Suu, Suv, Svv.
+  (def nurbs-surface-ders ((s NurbsSurface) (u f64) (v f64)) -> (res/Result f64-vec str) (cartesian s u v 2))
+
+  ;; Dot a Cartesian triple with a jet block without allocating an intermediate.
+  (def- dot3 ((x f64) (y f64) (z f64) (d f64-vec) (i i64)) -> f64
+    (f64+ (f64+ (f64* x (f64-vec-ref d i)) (f64* y (f64-vec-ref d (fx+ i 1)))) (f64* z (f64-vec-ref d (fx+ i 2)))))
+
+  ;; Form a dot product of two derivative triples.
+  (def- jet-dot ((d f64-vec) (i i64) (j i64)) -> f64
+    (dot3 (f64-vec-ref d i) (f64-vec-ref d (fx+ i 1)) (f64-vec-ref d (fx+ i 2)) d j))
+
+  ;; Compute K and signed H in normalized tangent coordinates to avoid subtractive metric cancellation.
+  (def- forms ((d f64-vec) (x f64) (y f64) (z f64) (lu f64) (lv f64) (sine f64)) -> (res/Result f64-vec str)
+    (let* ((e (jet-dot d 3 3)) (f (jet-dot d 3 6)) (g (jet-dot d 6 6))
+           (l (f64- 0.0 (dot3 x y z d 9))) (mm (f64- 0.0 (dot3 x y z d 12))) (n (f64- 0.0 (dot3 x y z d 15)))
+           (aa (f64/ (f64/ l lu) lu)) (bb (f64/ (f64/ mm lu) lv)) (cc (f64/ (f64/ n lv) lv))
+           (cosine (f64/ (f64/ f lu) lv)) (den (f64* sine sine))
+           (k (f64/ (f64- (f64* aa cc) (f64* bb bb)) den))
+           (h (f64/ (f64* 0.5 (f64- (f64+ aa cc) (f64* 2.0 (f64* bb cosine)))) den))
+           (out (f64-vec-from-list (list x y z e f g l mm n k h))))
+      (if (m/f64-vec-all-finite? out) (res/Ok out) (res/Err "nurbs: unrepresentable surface forms"))))
+
+  ;; Normalize the tangents before crossing; a parallel or vanishing pair has no unit normal.
+  (def- normal-forms ((d f64-vec)) -> (res/Result f64-vec str)
+    (let* ((x (f64-vec-ref d 3)) (y (f64-vec-ref d 4)) (z (f64-vec-ref d 5))
+           (a (f64-vec-ref d 6)) (b0 (f64-vec-ref d 7)) (c0 (f64-vec-ref d 8))
+           (lu (m/norm3 x y z)) (lv (m/norm3 a b0 c0)))
+      (if (not (and (f64> lu 0.0) (f64> lv 0.0) (m/f64-finite? lu) (m/f64-finite? lv)))
+        (res/Err "nurbs: singular surface tangent")
+        (let* ((ux (f64/ x lu)) (uy (f64/ y lu)) (uz (f64/ z lu))
+               (vx (f64/ a lv)) (vy (f64/ b0 lv)) (vz (f64/ c0 lv))
+               (nx (f64- (f64* uy vz) (f64* uz vy))) (ny (f64- (f64* uz vx) (f64* ux vz)))
+               (nz (f64- (f64* ux vy) (f64* uy vx))) (nn (m/norm3 nx ny nz)))
+          (if (f64> nn 1.0e-14) (forms d (f64/ nx nn) (f64/ ny nn) (f64/ nz nn) lu lv nn)
+            (res/Err "nurbs: singular surface normal"))))))
+
+  ;; Output (nx, ny, nz, E, F, G, L, M, N, K, H); the second form uses -n dot Sij.
+  (def nurbs-surface-diffgeom ((s NurbsSurface) (u f64) (v f64)) -> (res/Result f64-vec str)
+    (match (nurbs-surface-ders s u v) ((res/Err e) (res/Err e)) ((res/Ok d) (normal-forms d))))
+
+  ;; A rational Bernstein tensor patch uses the same axis in both directions.
+  (def- patch ((degree i64) (h f64-vec) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str)
+    (match (b/nurbs-clamped-knots degree lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok knots)
+       (match (b/nurbs-axis degree (fx+ degree 1) knots lim)
+         ((res/Err e) (res/Err e)) ((res/Ok a) (nurbs-surface a a h))))))
+
+  ;; Four homogeneous controls, with v varying fastest.
+  (def nurbs-bilinear-patch ((controls f64-vec) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str) (patch 1 controls lim))
+
+  ;; Sixteen homogeneous controls, with v varying fastest.
+  (def nurbs-bicubic-patch ((controls f64-vec) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str) (patch 3 controls lim))
+
+  ;; Combine two projective conics without division, producing a tensor surface of revolution.
+  (def- revolve-fill ((az f64-vec) (mer f64-vec) (nv i64) (major f64) (minor f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((u (fx* 4 (fx/ i nv))) (v (fx* 4 (fxmod i nv))) (o (fx* 4 i))
+             (azw (f64-vec-ref az (fx+ u 3))) (vw (f64-vec-ref mer (fx+ v 3)))
+             (rho (f64+ (f64* major vw) (f64* minor (f64-vec-ref mer v))))
+             (z (f64* azw (f64* minor (f64-vec-ref mer (fx+ v 1))))))
+        (revolve-fill az mer nv major minor (fx+ i 1) n
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* rho (f64-vec-ref az u)))
+            (fx+ o 1) (f64* rho (f64-vec-ref az (fx+ u 1)))) (fx+ o 2) z) (fx+ o 3) (f64* azw vw))))))
+
+  ;; Lift a meridian around the z axis using the exact cardinal azimuth circle.
+  (def- revolve ((circle c/NurbsCurve) (v b/NurbsAxis) (meridian f64-vec) (major f64) (minor f64) (nv i64)) -> (res/Result NurbsSurface str)
+    (let* ((u (c/nurbscurve-axis circle)) (cap (b/nurbslimits-lanes (b/nurbsaxis-limits u))) (n (fx* 9 nv)) (size (fx* n 4)))
+      (if (and (fixnump cap) (fx<= size cap))
+        (nurbs-surface u v (revolve-fill (c/nurbscurve-controls circle) meridian nv major minor 0 n (f64-vec-make size 0.0)))
+        (res/Err "nurbs: revolution exceeds limits"))))
+
+  ;; Unit semicircle in (radius, height), with exact zero radius at both poles.
+  (def- sphere-meridian () -> f64-vec
+    (let ((w 0.7071067811865475244))
+      (f64-vec-from-list (list 0.0 -1.0 0.0 1.0 w (f64- 0.0 w) 0.0 w 1.0 0.0 0.0 1.0 w w 0.0 w 0.0 1.0 0.0 1.0))))
+
+  ;; Exact sphere centered at the origin; v increases from south pole to north pole.
+  (def nurbs-sphere ((radius f64) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str)
+    (let ((cap (b/nurbslimits-lanes lim)))
+      (if (not (and (m/f64-finite? radius) (f64> radius 0.0) (fixnump cap) (fx>= cap 180)))
+        (res/Err "nurbs: invalid sphere radius or limits")
+        (match (c/nurbs-circle 1.0 lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok circle)
+           (match (b/nurbs-axis 2 5 (f64-vec-from-list (list 0.0 0.0 0.0 0.5 0.5 1.0 1.0 1.0)) lim)
+             ((res/Err e) (res/Err e)) ((res/Ok v) (revolve circle v (sphere-meridian) 0.0 radius 5))))))))
+
+  ;; Exact uncapped cylinder from z=0 to z=height with positive radius and height.
+  (def nurbs-cylinder ((radius f64) (height f64) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str)
+    (let ((cap (b/nurbslimits-lanes lim)))
+      (if (not (and (m/f64-finite? radius) (m/f64-finite? height) (f64> radius 0.0) (f64> height 0.0)
+                    (fixnump cap) (fx>= cap 72))) (res/Err "nurbs: invalid cylinder dimensions or limits")
+        (match (c/nurbs-circle 1.0 lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok circle)
+           (match (b/nurbs-axis 1 2 (f64-vec-from-list (list 0.0 0.0 1.0 1.0)) lim)
+             ((res/Err e) (res/Err e))
+             ((res/Ok v) (revolve circle v (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 height 0.0 1.0)) radius 1.0 2))))))))
+
+  ;; Ring torus with major radius > minor radius > 0; both seam coordinates are exact.
+  (def nurbs-torus ((major f64) (minor f64) (lim b/NurbsLimits)) -> (res/Result NurbsSurface str)
+    (let ((cap (b/nurbslimits-lanes lim)))
+      (if (not (and (m/f64-finite? major) (m/f64-finite? minor) (f64> major minor) (f64> minor 0.0)
+                    (fixnump cap) (fx>= cap 324))) (res/Err "nurbs: invalid ring torus dimensions or limits")
+        (match (c/nurbs-circle 1.0 lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok circle) (revolve circle (c/nurbscurve-axis circle) (c/nurbscurve-controls circle) major minor 9))))))
+
+  ;; Insert knots in u directly over the v-fastest lattice.
+  (def nurbs-surface-insert-knot-u ((s NurbsSurface) (u f64) (times int)) -> (res/Result NurbsSurface str)
+    (match (b/nurbs-insert-axis (nurbssurface-u s) (nurbssurface-controls s) u times 1 (b/nurbsaxis-count (nurbssurface-v s)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ref) (res/Ok (make-nurbssurface (b/nurbsrefinement-axis ref) (nurbssurface-v s) (b/nurbsrefinement-controls ref))))))
+
+  ;; Insert knots in v independently for every u control row.
+  (def nurbs-surface-insert-knot-v ((s NurbsSurface) (v f64) (times int)) -> (res/Result NurbsSurface str)
+    (match (b/nurbs-insert-axis (nurbssurface-v s) (nurbssurface-controls s) v times (b/nurbsaxis-count (nurbssurface-u s)) 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ref) (res/Ok (make-nurbssurface (nurbssurface-u s) (b/nurbsrefinement-axis ref) (b/nurbsrefinement-controls ref))))))
+
+  ;; Interpolate within an active domain without losing the exact final parameter.
+  (def- sample-axis ((a b/NurbsAxis) (i i64) (last i64)) -> f64
+    (let ((lo (b/nurbs-axis-min a)) (hi (b/nurbs-axis-max a)))
+      (if (fx= i last) hi (f64+ lo (f64* (f64- hi lo) (f64/ (f64 i) (f64 last)))))))
+
+  ;; Copy a Cartesian triple into its grid slot.
+  (def- grid-put ((p f64-vec) (slot i64) (out !f64-vec)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set out slot (f64-vec-ref p 0)) (fx+ slot 1) (f64-vec-ref p 1))
+      (fx+ slot 2) (f64-vec-ref p 2)))
+
+  ;; Sample positions row-major, keeping rational parameter seams as distinct vertices.
+  (def- grid-points ((s NurbsSurface) (nu i64) (nv i64) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((u (sample-axis (nurbssurface-u s) (fx/ i nv) (fx- nu 1)))
+            (v (sample-axis (nurbssurface-v s) (fxmod i nv) (fx- nv 1))))
+        (match (nurbs-surface-eval s u v)
+          ((res/Err e) (res/Err e))
+          ((res/Ok p) (grid-points s nu nv (fx+ i 1) n (grid-put p (fx* 3 i) out)))))))
+
+  ;; Emit two triangles per cell, consistently oriented with Su x Sv.
+  (def- grid-tris ((nv i64) (cols i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out
+      (let* ((a (fx+ (fx* (fx/ i cols) nv) (fxmod i cols))) (b0 (fx+ a nv)) (c0 (fx+ b0 1)) (d (fx+ a 1)) (slot (fx* 6 i)))
+        (grid-tris nv cols (fx+ i 1) n
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out slot a)
+            (fx+ slot 1) b0) (fx+ slot 2) c0) (fx+ slot 3) a) (fx+ slot 4) c0) (fx+ slot 5) d)))))
+
+  ;; Check both grid-buffer sizes and Mesh's own limits before allocating either array.
+  (def nurbs-surface-tessellate ((s NurbsSurface) (nu int) (nv int)) -> (res/Result m/Mesh str)
+    (let ((cap (b/nurbslimits-lanes (b/nurbsaxis-limits (nurbssurface-u s)))))
+      (cond
+        ((not (and (fixnump nu) (fixnump nv) (fixnump cap))) (res/Err "nurbs: wide tessellation dimensions"))
+        ((or (fx< nu 2) (fx< nv 2) (fx> nu cap) (fx> nv cap)) (res/Err "nurbs: invalid tessellation dimensions"))
+        (t (let* ((n (fx* nu nv)) (cells (fx* (fx- nu 1) (fx- nv 1))) (mlim (m/mesh-default-limits)))
+             (if (or (fx> n (fx/ cap 3)) (fx> cells (fx/ cap 6))
+                     (fx> n (m/meshlimits-max-vertices mlim)) (fx> (fx* 2 cells) (m/meshlimits-max-triangles mlim)))
+               (res/Err "nurbs: tessellation exceeds limits")
+               (match (grid-points s nu nv 0 n (f64-vec-make (fx* n 3) 0.0))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok p) (m/mesh-make p (grid-tris nv (fx- nv 1) 0 cells (i32-vec-make (fx* 6 cells) 0)))))))))))
+
+  ;; Limit projected Newton steps to the closed parameter rectangle.
+  (def- clamp-axis ((a b/NurbsAxis) (x f64)) -> f64
+    (let ((lo (b/nurbs-axis-min a)) (hi (b/nurbs-axis-max a)))
+      (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x))))
+
+  ;; A gradient pointing out of the feasible domain locks that active coordinate.
+  (def- locked-axis? ((a b/NurbsAxis) (x f64) (g f64)) -> bool
+    (or (and (f64= x (b/nurbs-axis-min a)) (f64> g 0.0)) (and (f64= x (b/nurbs-axis-max a)) (f64< g 0.0))))
+
+  ;; Distance from a Cartesian jet or point to the target.
+  (def- distance ((p f64-vec) (q f64-vec)) -> f64
+    (m/norm3 (f64- (f64-vec-ref p 0) (f64-vec-ref q 0)) (f64- (f64-vec-ref p 1) (f64-vec-ref q 1))
+      (f64- (f64-vec-ref p 2) (f64-vec-ref q 2))))
+
+  (struct GridSeed (index i64) (foot NurbsSurfaceFoot))
+
+  ;; Keep every finite coarse sample: seams and poles can share a point without sharing feasible tangent steps.
+  (def- seeds ((s NurbsSurface) (q f64-vec) (i i64) (out (list GridSeed))) -> (list GridSeed)
+    (if (fx< i 0) out
+      (let ((u (sample-axis (nurbssurface-u s) (fx/ i 5) 4)) (v (sample-axis (nurbssurface-v s) (fxmod i 5) 4)))
+        (match (nurbs-surface-eval s u v)
+          ((res/Err _) (seeds s q (fx- i 1) out))
+          ((res/Ok p) (let ((d (distance p q)))
+                        (seeds s q (fx- i 1)
+                          (if (m/f64-finite? d) (cons (make-gridseed i (make-nurbssurfacefoot u v p d)) out) out))))))))
+
+  ;; Find a champion in the interior and on each edge; group zero is the whole rectangle.
+  (def- seed-region? ((i i64) (group i64)) -> bool
+    (let ((u (fx/ i 5)) (v (fxmod i 5)))
+      (case group
+        (1 (and (fx< 0 u) (fx< u 4) (fx< 0 v) (fx< v 4)))
+        (2 (fx= u 0)) (3 (fx= u 4)) (4 (fx= v 0)) (5 (fx= v 4)) (else t))))
+
+  ;; Compare coarse distances without discarding equal alternatives needed by the tie pass.
+  (def- region-best ((xs (list GridSeed)) (group i64) (best NurbsSurfaceFoot)) -> NurbsSurfaceFoot
+    (if (null xs) best
+      (let* ((x (car xs)) (p (gridseed-foot x)))
+        (region-best (cdr xs) group
+          (if (and (seed-region? (gridseed-index x) group) (f64< (nurbssurfacefoot-distance p) (nurbssurfacefoot-distance best))) p best)))))
+
+  ;; Allow a few ulps of distance rounding near a stationary point instead of rejecting a good Newton step.
+  (def- backtrack ((s NurbsSurface) (q f64-vec) (old NurbsSurfaceFoot) (du f64) (dv f64) (tries i64)) -> NurbsSurfaceFoot
+    (let* ((u0 (nurbssurfacefoot-u old)) (v0 (nurbssurfacefoot-v old)) (best (nurbssurfacefoot-distance old))
+           (u (clamp-axis (nurbssurface-u s) (f64- u0 du))) (v (clamp-axis (nurbssurface-v s) (f64- v0 dv))))
+      (if (or (fx= tries 0) (and (f64= u u0) (f64= v v0))) old
+        (match (nurbs-surface-eval s u v)
+          ((res/Err _) (backtrack s q old (f64* 0.5 du) (f64* 0.5 dv) (fx- tries 1)))
+          ((res/Ok p) (let ((d (distance p q)))
+                        (if (and (m/f64-finite? d) (not (f64> (f64- d best) (f64* 8.881784197001252e-16 best))))
+                          (make-nurbssurfacefoot u v p d)
+                          (backtrack s q old (f64* 0.5 du) (f64* 0.5 dv) (fx- tries 1)))))))))
+
+  ;; Stop iterating when the step is insignificant relative to the active interval.
+  (def- step-resolved? ((a b/NurbsAxis) (d f64)) -> bool
+    (let ((tol (f64* 8.881784197001252e-16 (f64- (b/nurbs-axis-max a) (b/nurbs-axis-min a)))))
+      (and (not (f64> d tol)) (not (f64< d (f64- 0.0 tol))))))
+
+  ;; Use the full Newton Hessian when positive definite; otherwise use a diagonally damped J^T J.
+  (def- project-step ((s NurbsSurface) (q f64-vec) (d f64-vec) (old NurbsSurfaceFoot)) -> NurbsSurfaceFoot
+    (let* ((x (f64- (f64-vec-ref d 0) (f64-vec-ref q 0))) (y (f64- (f64-vec-ref d 1) (f64-vec-ref q 1)))
+           (z (f64- (f64-vec-ref d 2) (f64-vec-ref q 2))) (gu (dot3 x y z d 3)) (gv (dot3 x y z d 6))
+           (e (jet-dot d 3 3)) (f (jet-dot d 3 6)) (g (jet-dot d 6 6))
+           (h0 (f64+ e (dot3 x y z d 9))) (h1 (f64+ f (dot3 x y z d 12))) (h2 (f64+ g (dot3 x y z d 15)))
+           (locku (locked-axis? (nurbssurface-u s) (nurbssurfacefoot-u old) gu))
+           (lockv (locked-axis? (nurbssurface-v s) (nurbssurfacefoot-v old) gv))
+           (positive (and (f64> h0 0.0) (f64> h2 0.0) (f64> (f64- (f64* h0 h2) (f64* h1 h1)) 0.0)))
+           (damp (f64* 1.0e-8 (f64+ e g)))
+           (aa (if positive h0 (f64+ e damp))) (bb (if positive h1 f)) (cc (if positive h2 (f64+ g damp)))
+           (det (f64- (f64* aa cc) (f64* bb bb)))
+           (du (cond (locku 0.0) (lockv (f64/ gu aa)) (t (f64/ (f64- (f64* cc gu) (f64* bb gv)) det))))
+           (dv (cond (lockv 0.0) (locku (f64/ gv cc)) (t (f64/ (f64- (f64* aa gv) (f64* bb gu)) det)))))
+      (if (and (m/f64-finite? du) (m/f64-finite? dv)
+               (not (and (step-resolved? (nurbssurface-u s) du) (step-resolved? (nurbssurface-v s) dv))))
+        (backtrack s q old du dv 16) old)))
+
+  ;; Refine a bounded number of times, stopping when neither parameter moves.
+  (def- project-local ((s NurbsSurface) (q f64-vec) (old NurbsSurfaceFoot) (left i64)) -> NurbsSurfaceFoot
+    (let ((u (nurbssurfacefoot-u old)) (v (nurbssurfacefoot-v old)))
+      (if (fx= left 0) old
+        (match (nurbs-surface-ders s u v)
+          ((res/Err _) old)
+          ((res/Ok d) (let ((next (project-step s q d old)))
+                        (if (and (f64= u (nurbssurfacefoot-u next)) (f64= v (nurbssurfacefoot-v next))) old
+                          (project-local s q next (fx- left 1)))))))))
+
+  ;; A grid corner can win more than one group; refine its parameter pair only once.
+  (def- seen-seed? ((p NurbsSurfaceFoot) (xs (list NurbsSurfaceFoot))) -> bool
+    (if (null xs) nil
+      (let ((old (car xs)))
+        (or (and (f64= (nurbssurfacefoot-u p) (nurbssurfacefoot-u old)) (f64= (nurbssurfacefoot-v p) (nurbssurfacefoot-v old)))
+            (seen-seed? p (cdr xs))))))
+
+  ;; Do not let unstable Newton steps replace the best finite result from another basin.
+  (def- nearer ((a NurbsSurfaceFoot) (b0 NurbsSurfaceFoot)) -> NurbsSurfaceFoot
+    (if (f64< (nurbssurfacefoot-distance a) (nurbssurfacefoot-distance b0)) a b0))
+
+  ;; Refine all seeds tied to the global grid minimum, including opposite seam corners and pole copies.
+  (def- project-ties ((s NurbsSurface) (q f64-vec) (xs (list GridSeed)) (scale f64)
+                       (seen (list NurbsSurfaceFoot)) (best NurbsSurfaceFoot)) -> NurbsSurfaceFoot
+    (if (null xs) best
+      (let ((p (gridseed-foot (car xs))))
+        (if (or (f64> (f64- (nurbssurfacefoot-distance p) scale) (f64* 8.881784197001252e-16 scale)) (seen-seed? p seen))
+          (project-ties s q (cdr xs) scale seen best)
+          (project-ties s q (cdr xs) scale (cons p seen) (nearer (project-local s q p 32) best))))))
+
+  ;; Independently refine the five interior/edge champions before comparing tied seam seeds.
+  (def- project-regions ((s NurbsSurface) (q f64-vec) (xs (list GridSeed)) (group i64) (scale f64)
+                          (empty NurbsSurfaceFoot) (seen (list NurbsSurfaceFoot)) (best NurbsSurfaceFoot)) -> NurbsSurfaceFoot
+    (if (fx> group 5) (project-ties s q xs scale seen best)
+      (let ((p (region-best xs group empty)))
+        (if (or (not (m/f64-finite? (nurbssurfacefoot-distance p))) (seen-seed? p seen))
+          (project-regions s q xs (fx+ group 1) scale empty seen best)
+          (project-regions s q xs (fx+ group 1) scale empty (cons p seen) (nearer (project-local s q p 32) best))))))
+
+  ;; Search distinct interior, edge, and tied coarse seeds with bounded projected Newton/LM.
+  (def nurbs-surface-closest-point ((s NurbsSurface) (q f64-vec)) -> (res/Result NurbsSurfaceFoot str)
+    (if (not (and (fx= (f64-vec-len q) 3) (m/f64-vec-all-finite? q))) (res/Err "nurbs: invalid surface target")
+      (let* ((grid (seeds s q 24 nil)) (empty (make-nurbssurfacefoot 0.0 0.0 q (f64/ 1.0 0.0)))
+             (scale (nurbssurfacefoot-distance (region-best grid 0 empty))))
+        (if (m/f64-finite? scale) (res/Ok (project-regions s q grid 1 scale empty nil empty))
+          (res/Err "nurbs: unrepresentable surface distance"))))))

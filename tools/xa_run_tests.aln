@@ -1783,7 +1783,8 @@
                          "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
                          "bench/slam/alien_arm.aln" "bench/slam/run.aln"
                          "bench/control/alien_arm.aln" "bench/control/run.aln"
-                         "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"))
+                         "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"
+                         "bench/nurbs/alien_arm.aln" "bench/nurbs/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1892,7 +1893,8 @@
                         "tests/exp_jsonschema_regress_test.aln"
                         "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"
                         "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"
-                        "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"))
+                        "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"
+                        "tests/exp_nurbs_test.aln" "tests/exp_nurbs_edge_test.aln" "tests/exp_nurbs_review_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
