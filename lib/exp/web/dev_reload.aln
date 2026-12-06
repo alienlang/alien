@@ -183,11 +183,15 @@
     (DevRelInfo (ref i64) (reply (pid DevRelReply)))
     (DevRelStop (ref i64) (reply (pid DevRelReply))))
 
+  ;; Control message for the dev-reload TCP acceptor actor.
+  (data DevRelAccMsg
+    (DevRelAccStop (ref i64) (reply (pid DevRelReply))))
+
   ;; Handle to a running loopback dev hot-reload WebSocket server.
   (struct DevReloadServer
     (port i64)
     (session-id str)
-    (acceptor (pid sym))
+    (acceptor (pid DevRelAccMsg))
     (hub (pid DevRelHubCmd)))
 
   ;; Remove client PID p from xs.
@@ -323,32 +327,39 @@
        (drain-client-pushes fd))
       ((:after 0) t)))
 
-  ;; Decode all complete client frames in buf, enforcing the <= 1,024-byte cumulative payload cap.
+  ;; Decode all complete client frames in buf, enforcing the <= 1,024-byte raw frame byte cap and rejecting client data frames.
   (def- process-ws-buf ((fd i64) (buf str) (rx-bytes i64)) -> (tuple bool str i64) !io
     (match (ws/ws-decode-frame buf t (DEV-RELOAD-MAX-RX-BYTES))
-      ((ws/WsNeedMore _) (vec t buf rx-bytes))
+      ((ws/WsNeedMore _)
+       (if (fx> (fx+ rx-bytes (len buf)) (DEV-RELOAD-MAX-RX-BYTES))
+         (progn
+           (send-ws-close fd 1009 "client rx cap exceeded")
+           (vec nil "" (fx+ rx-bytes (len buf))))
+         (vec t buf rx-bytes)))
       ((ws/WsErr code msg)
        (send-ws-close fd code msg)
        (vec nil "" rx-bytes))
       ((ws/WsFrame f consumed)
        (let ((op (ws/wsframedata-opcode f))
              (pl (ws/wsframedata-payload f))
-             (rest (sub buf consumed (len buf))))
-         (if (fx= op (ws/WS-OP-CLOSE))
-           (progn
-             (send-ws-close fd 1000 "bye")
-             (vec nil "" rx-bytes))
-           (let ((new-rx (fx+ rx-bytes (len pl))))
-             (cond
-               ((fx> new-rx (DEV-RELOAD-MAX-RX-BYTES))
-                (send-ws-close fd 1009 "client payload cap exceeded")
-                (vec nil "" new-rx))
-               ((fx= op (ws/WS-OP-PING))
-                (let ((pf (ws/ws-encode-frame t (ws/WS-OP-PONG) pl)))
-                  (if (write-all-tcp fd pf 0 (len pf) 2000)
-                    (process-ws-buf fd rest new-rx)
-                    (vec nil "" new-rx))))
-               (t (process-ws-buf fd rest new-rx)))))))))
+             (rest (sub buf consumed (len buf)))
+             (new-rx (fx+ rx-bytes consumed)))
+         (cond
+           ((fx= op (ws/WS-OP-CLOSE))
+            (send-ws-close fd 1000 "bye")
+            (vec nil "" new-rx))
+           ((fx> new-rx (DEV-RELOAD-MAX-RX-BYTES))
+            (send-ws-close fd 1009 "client rx cap exceeded")
+            (vec nil "" new-rx))
+           ((or (fx= op (ws/WS-OP-TEXT)) (fx= op (ws/WS-OP-BIN)) (fx= op (ws/WS-OP-CONT)))
+            (send-ws-close fd 1008 "client data frames not permitted")
+            (vec nil "" new-rx))
+           ((fx= op (ws/WS-OP-PING))
+            (let ((pf (ws/ws-encode-frame t (ws/WS-OP-PONG) pl)))
+              (if (write-all-tcp fd pf 0 (len pf) 2000)
+                (process-ws-buf fd rest new-rx)
+                (vec nil "" new-rx))))
+           (t (process-ws-buf fd rest new-rx)))))))
 
   ;; Run one live WebSocket connection alternating hub pushes and inbound frame processing.
   (def- ws-conn-loop ((fd i64) (buf str) (rx-bytes i64)) -> bool (!io !actors)
@@ -428,39 +439,43 @@
                        (subscribe-and-serve fd extra hub)
                        nil))))))))))))
 
-  ;; Non-blocking check for acceptor stop signal.
-  (def- acceptor-stop-p () -> bool !actors
+  ;; Non-blocking check for an acceptor stop command, returning the stop message or nil.
+  (def- poll-acceptor-stop () -> (? DevRelAccMsg) !actors
     (recv-match
-      ('stop t)
+      ((DevRelAccStop ref reply) (DevRelAccStop ref reply))
       ((:after 0) nil)))
 
-  ;; Accept loopback connections and spawn one isolated actor per client, always closing cfd on exit.
+  ;; Accept loopback connections and spawn one isolated actor per client, closing lfd before acking stop.
   (def- acceptor-loop ((lfd i64) (port i64) (hub (pid DevRelHubCmd))) -> bool (!io !actors)
-    (if (acceptor-stop-p)
-      (progn (net/acr-tcp-close lfd) t)
-      (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
-        (if (null cfd)
-          (acceptor-loop lfd port hub)
-          (progn
-            (spawn (lambda ()
-                     (handle-reload-conn cfd port hub)
-                     (net/acr-tcp-close cfd))
-                   nil)
-            (acceptor-loop lfd port hub))))))
+    (let ((st (poll-acceptor-stop)))
+      (if (not (null st))
+        (match st
+          ((DevRelAccStop ref reply)
+           (net/acr-tcp-close lfd)
+           (send reply (DevRelAck ref 0 0))
+           t))
+        (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
+          (if (null cfd)
+            (acceptor-loop lfd port hub)
+            (progn
+              (spawn (lambda ()
+                       (handle-reload-conn cfd port hub)
+                       (net/acr-tcp-close cfd))
+                     nil)
+              (acceptor-loop lfd port hub)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Public Server Lifecycle & Publish API
   ;; ---------------------------------------------------------------------------
 
-  ;; Derive a 16-character lowercase hex sessionId from bound port and monotonic timestamp.
-  (def- make-session-id ((port i64) (now-ns i64)) -> str
-    (let ((h (crypto/hex-encode (crypto/sha256 (cat "alien-dev-v1|" (str port) "|" (str now-ns))))))
-      (sub h 0 16)))
+  ;; Generate a 128-bit (32-char lowercase hex) CSPRNG sessionId from OS randomness.
+  (def- make-session-id () -> str !fs-ro
+    (crypto/hex-encode (sys-random-bytes 16)))
 
   ;; Start a loopback-only (127.0.0.1) dev hot-reload WebSocket server seeded with init-rev and init-ambc.
   ;; Rejects negative ports so the underlying ACR listener never binds 0.0.0.0.
   (def dev-reload-start-with ((port i64) (app-name str) (init-rev i64) (init-ambc str))
-    -> (res/Result DevReloadServer str) (!io !actors)
+    -> (res/Result DevReloadServer str) (!io !fs-ro !actors)
     (cond
       ((or (fx< port 0) (fx> port 65535))
        (res/Err "dev-reload: port must be in 0..65535 (loopback 127.0.0.1 only)"))
@@ -472,15 +487,15 @@
            (res/Err "dev-reload: loopback listen failed")
            (let* ((lfd (car lp))
                   (bp (cdr lp))
-                  (sid (make-session-id bp (net/acr-monotonic-ns)))
+                  (sid (make-session-id))
                   ((hub (pid DevRelHubCmd))
                    (spawn (lambda () (hub-loop nil sid app-name init-rev init-ambc "")) nil))
-                  ((ap (pid sym))
+                  ((ap (pid DevRelAccMsg))
                    (spawn (lambda () (acceptor-loop lfd bp hub)) nil)))
              (res/Ok (make-devreloadserver bp sid ap hub))))))))
 
   ;; Start a loopback-only (127.0.0.1) dev hot-reload WebSocket server at rev 0.
-  (def dev-reload-start ((port i64) (app-name str)) -> (res/Result DevReloadServer str) (!io !actors)
+  (def dev-reload-start ((port i64) (app-name str)) -> (res/Result DevReloadServer str) (!io !fs-ro !actors)
     (dev-reload-start-with port app-name 0 ""))
 
   ;; Return the bound loopback TCP port of srv.
@@ -519,11 +534,14 @@
       (send (devreloadserver-hub srv) (DevRelInfo ref me))
       (car (wait-hub-ack ref (fx+ ref 2000000000)))))
 
-  ;; Gracefully stop srv: stop acceptor (closing listener FD), send Close 1000 to active clients, and wait for hub shutdown.
+  ;; Gracefully stop srv: wait for acceptor listener close ack, send Close 1000 to clients, and wait for hub shutdown.
   (def dev-reload-stop ((srv DevReloadServer)) -> bool (!io !actors)
-    (let* ((ref (net/acr-monotonic-ns))
+    (let* ((ref-acc (net/acr-monotonic-ns))
+           (dl-ns (fx+ ref-acc 2000000000))
            ((me (pid DevRelReply)) (self)))
-      (send (devreloadserver-acceptor srv) 'stop)
-      (send (devreloadserver-hub srv) (DevRelStop ref me))
-      (wait-hub-ack ref (fx+ ref 2000000000))
-      t)))
+      (send (devreloadserver-acceptor srv) (DevRelAccStop ref-acc me))
+      (wait-hub-ack ref-acc dl-ns)
+      (let ((ref-hub (fx+ ref-acc 1)))
+        (send (devreloadserver-hub srv) (DevRelStop ref-hub me))
+        (wait-hub-ack ref-hub dl-ns)
+        t))))
