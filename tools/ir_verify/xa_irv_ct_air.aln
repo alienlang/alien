@@ -878,7 +878,7 @@
               (c1 (if (null orig) c (xct-loc-alias c dst orig))))
          (xct-def c1 dst (xct-shr-k a k (equal op "l.sar"))))))))
 
-;; Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets).
+;; Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 (def xct-eval-binop ((c xai-cfg-map) (op str) (dst str) (args list))
   (let ((a (xct-opnd c (nth 0 args)))
         (b (xct-opnd c (nth 1 args))))
@@ -890,6 +890,8 @@
       ((equal op "l.and") (xct-def c dst (xct-and a b)))
       ((equal op "l.or") (xct-def c dst (xct-or a b)))
       ((equal op "l.xor") (xct-def c dst (xct-xor a b)))
+      ((and (equal op "l.rotr32") (null (xct-imm (nth 1 args))) (xct-s b))
+       (xct-def (xct-viol c (cat (xct-where c) ": secret variable shift count in " op)) dst (xct-data (list a b))))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (xct-def (if (or (xct-s a) (xct-s b)) (xct-viol c (cat (xct-where c) ": secret operand to variable-latency " op)) c)
                 dst (xct-data (list a b))))

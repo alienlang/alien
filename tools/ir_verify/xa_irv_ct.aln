@@ -957,6 +957,8 @@
       (cond
         ((null oks) (values nil (list serr)))
         ((null okd) (values nil (list derr)))
+        ((xcb-level-missing level lmod mir)
+         (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
         (t
          (bind (oka msga va namea)
            (if (and (not (equal level "b")) (not (null lmod))) (xct-check-air lmod fname idxs ovr declass) (values t "skipped" nil fname))
@@ -969,6 +971,14 @@
                (values ok (cons head (xav-append-fast
                                       (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
                                       (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))))))))))))
+
+;; Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
+(def xcb-level-missing ((level str) lmod mir)
+  (cond
+    ((and (equal level "a") (null lmod)) "error: --ct-level a requested but the dump has no AIR-L module")
+    ((and (equal level "b") (null mir)) "error: --ct-level b requested but the dump has no MIR")
+    ((and (null lmod) (null mir)) "error: the dump has neither AIR-L nor MIR, so no CT level can run")
+    (t nil)))
 
 ;; Indent violation strings for the report.
 (def xcb-viol-lines ((vs list)) -> xai-str-list
