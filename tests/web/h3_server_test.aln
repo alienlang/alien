@@ -1,0 +1,389 @@
+;;; tests/web/h3_server_test.aln -- AlienWeb HTTP/3 server (lib/exp/web/h3_server.aln) regressions
+;;; Compile with: build/alien --acr --strict-types -O1|-O2 --lib-dir lib --file tests/web/h3_server_test.aln ...
+;;; Pure units: Alt-Svc formatting and bounds, RFC 8470 early-data gate (425), RFC 9114 field validation,
+;;; final-status fail-closed mapping, host allowlist, admission order and response finalization.
+;;; Live QUIC + HTTP/3 over UDP loopback: routed JSON, SafeHtml SSR with security headers and Alt-Svc,
+;;; 24 concurrent multiplexed streams on one connection with a crashing sibling, 413/404/405/421/425/500,
+;;; stats accounting, clean h3-server-stop and released UDP sockets, plus the in-flight admission bound (503).
+
+(import result :as res)
+(import acr_h3 :as h3)
+(import exp.web.html :as html)
+(import exp.web.types :as wt)
+(import exp.web.router :as wr)
+(import exp.web.mw :as mw)
+(import exp.web.h3_server :as h3s)
+
+;; Abort on the first failing check so a broken path can never print PASS.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "h3_server_test FAIL: " label))))
+
+;; Require a live resource before the next protocol step.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "h3_server_test FAIL: " label)) val))
+
+;; Unwrap an Ok string, or "ERR".
+(def- ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err _) "ERR")))
+
+;; True when r is Err.
+(def- is-err ((r (res/Result bool str))) -> bool (res/err-p r))
+
+;; ---------------------------------------------------------------------------
+;; Pure units
+;; ---------------------------------------------------------------------------
+
+;; Alt-Svc value formatting plus strict port and ma bounds.
+(def- test-alt-svc () -> i64
+  (progn
+    (check "alt-svc 443" (equal (ok-str (h3s/h3-alt-svc-header 443 86400)) "h3=\":443\"; ma=86400"))
+    (check "alt-svc ma 0" (equal (ok-str (h3s/h3-alt-svc-header 65535 0)) "h3=\":65535\"; ma=0"))
+    (check "alt-svc port 1" (equal (ok-str (h3s/h3-alt-svc-header 1 60)) "h3=\":1\"; ma=60"))
+    (check "alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+    (check "alt-svc port 65536 rejected" (equal (ok-str (h3s/h3-alt-svc-header 65536 60)) "ERR"))
+    (check "alt-svc negative port rejected" (equal (ok-str (h3s/h3-alt-svc-header -443 60)) "ERR"))
+    (check "alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+    (check "alt-svc huge ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 2147483648)) "ERR"))
+    8))
+
+;; RFC 8470: only GET/HEAD/OPTIONS may be served from early data; Early-Data fields count as early data.
+(def- test-early-data () -> i64
+  (let ((ed (list (cons "early-data" "1")))
+        (ed-up (list (cons "Early-Data" "1")))
+        (ed-odd (list (cons "early-data" "0"))))
+    (check "0rtt GET safe" (h3s/h3-0rtt-safe-p "GET"))
+    (check "0rtt HEAD safe" (h3s/h3-0rtt-safe-p "HEAD"))
+    (check "0rtt OPTIONS safe" (h3s/h3-0rtt-safe-p "OPTIONS"))
+    (check "0rtt POST unsafe" (not (h3s/h3-0rtt-safe-p "POST")))
+    (check "0rtt PUT unsafe" (not (h3s/h3-0rtt-safe-p "PUT")))
+    (check "0rtt PATCH unsafe" (not (h3s/h3-0rtt-safe-p "PATCH")))
+    (check "0rtt DELETE unsafe" (not (h3s/h3-0rtt-safe-p "DELETE")))
+    (check "0rtt lowercase get unsafe" (not (h3s/h3-0rtt-safe-p "get")))
+    (check "early GET served" (fx= (h3s/h3-check-early-data t "GET" nil t) 0))
+    (check "early POST 425" (fx= (h3s/h3-check-early-data t "POST" nil t) 425))
+    (check "early PUT 425" (fx= (h3s/h3-check-early-data t "PUT" nil t) 425))
+    (check "early DELETE 425" (fx= (h3s/h3-check-early-data t "DELETE" nil t) 425))
+    (check "early PATCH 425" (fx= (h3s/h3-check-early-data t "PATCH" nil t) 425))
+    (check "Early-Data header POST 425" (fx= (h3s/h3-check-early-data t "POST" ed nil) 425))
+    (check "Early-Data mixed case POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-up nil) 425))
+    (check "Early-Data odd value POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-odd nil) 425))
+    (check "Early-Data header GET served" (fx= (h3s/h3-check-early-data t "GET" ed nil) 0))
+    (check "early data disabled GET 425" (fx= (h3s/h3-check-early-data nil "GET" ed nil) 425))
+    (check "1-RTT POST served" (fx= (h3s/h3-check-early-data nil "POST" nil nil) 0))
+    19))
+
+;; RFC 9114 Section 4.2 connection-specific fields and full field-section validation.
+(def- test-fields () -> i64
+  (let ((req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "a.test") (cons ":path" "/")
+                      (cons "accept" "*/*") (cons "te" "trailers"))))
+    (check "forbid connection" (h3s/h3-forbidden-header-p "Connection" "close"))
+    (check "forbid keep-alive" (h3s/h3-forbidden-header-p "keep-alive" "5"))
+    (check "forbid proxy-connection" (h3s/h3-forbidden-header-p "proxy-connection" "x"))
+    (check "forbid transfer-encoding" (h3s/h3-forbidden-header-p "Transfer-Encoding" "chunked"))
+    (check "forbid upgrade" (h3s/h3-forbidden-header-p "Upgrade" "websocket"))
+    (check "forbid TE chunked" (h3s/h3-forbidden-header-p "TE" "chunked"))
+    (check "allow TE trailers" (not (h3s/h3-forbidden-header-p "te" "trailers")))
+    (check "allow content-type" (not (h3s/h3-forbidden-header-p "content-type" "text/plain")))
+    (check "valid request section" (not (is-err (h3s/h3-validate-fields req-ok t))))
+    (check "valid response section" (not (is-err (h3s/h3-validate-fields (list (cons ":status" "200") (cons "x" "1")) nil))))
+    (check "uppercase name rejected" (is-err (h3s/h3-validate-fields (list (cons "X-Bad" "1")) t)))
+    (check "empty name rejected" (is-err (h3s/h3-validate-fields (list (cons "" "1")) t)))
+    (check "space in name rejected" (is-err (h3s/h3-validate-fields (list (cons "x bad" "1")) t)))
+    (check "connection rejected" (is-err (h3s/h3-validate-fields (list (cons "connection" "close")) t)))
+    (check "transfer-encoding rejected" (is-err (h3s/h3-validate-fields (list (cons "transfer-encoding" "chunked")) t)))
+    (check "upgrade rejected" (is-err (h3s/h3-validate-fields (list (cons "upgrade" "h2c")) t)))
+    (check "te chunked rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "chunked")) t)))
+    (check "CRLF injection rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\r\nset-cookie: a=1")) t)))
+    (check "bare LF rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\nx")) t)))
+    (check "NUL rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" (cat "ok" (bytes-byte 0)))) t)))
+    (check "leading space rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" " ok")) t)))
+    (check "duplicate :path rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":path" "/") (cons ":path" "/x")) t)))
+    (check "pseudo after regular rejected" (is-err (h3s/h3-validate-fields (list (cons "x" "1") (cons ":path" "/")) t)))
+    (check "unknown pseudo rejected" (is-err (h3s/h3-validate-fields (list (cons ":protocol" "x")) t)))
+    (check ":status in request rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "200")) t)))
+    (check ":path in response rejected" (is-err (h3s/h3-validate-fields (list (cons ":path" "/")) nil)))
+    26))
+
+;; Final status mapping, host allowlist and configuration bounds.
+(def- test-status-host-cfg () -> i64
+  (let ((d (h3s/h3-default-cfg)))
+    (check "status 101 -> 500" (fx= (h3s/h3-final-status 101) 500))
+    (check "status 0 -> 500" (fx= (h3s/h3-final-status 0) 500))
+    (check "status 1000 -> 500" (fx= (h3s/h3-final-status 1000) 500))
+    (check "status 199 -> 500" (fx= (h3s/h3-final-status 199) 500))
+    (check "status 600 -> 500" (fx= (h3s/h3-final-status 600) 500))
+    (check "status 200 kept" (fx= (h3s/h3-final-status 200) 200))
+    (check "status 599 kept" (fx= (h3s/h3-final-status 599) 599))
+    (check "empty allowlist allows" (h3s/h3-host-allowed-p nil "any.test"))
+    (check "allowlist exact" (h3s/h3-host-allowed-p (list "a.test") "a.test"))
+    (check "allowlist host with port" (h3s/h3-host-allowed-p (list "A.test") "a.TEST:8443"))
+    (check "allowlist ipv6" (h3s/h3-host-allowed-p (list "::1") "[::1]:443"))
+    (check "allowlist rejects other" (not (h3s/h3-host-allowed-p (list "a.test") "evil.test")))
+    (check "allowlist rejects suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test.evil")))
+    (check "default cfg valid" (not (is-err (h3s/h3-validate-cfg d))))
+    (check "cfg bad port" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-port d 70000))))
+    (check "cfg zero conns" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-conns d 0))))
+    (check "cfg zero streams" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-streams-per-conn d 0))))
+    (check "cfg negative body" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-body-bytes d -1))))
+    (check "cfg short seed" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-key-seed d "short"))))
+    19))
+
+;; Request with method, headers and body for admission checks.
+(def- mk-req ((m str) (auth str) (hs (list (pair str str))) (body str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH3) m "/" "" auth hs #() (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+;; Header value of an acr_h3 response, or "" (also when there is no response).
+(def- rh ((r (? h3/H3Response)) (n str)) -> str (if (null r) "" (h3/h3-header-get (h3/h3response-headers r) n)))
+
+;; Body of an acr_h3 response, or "<none>" when there is no response.
+(def- body-of ((r (? h3/H3Response))) -> str (if (null r) "<none>" (h3/h3response-body r)))
+
+;; Admission order and response finalization (status, CRLF, asset, hop-by-hop stripping, Alt-Svc).
+(def- test-admit-finalize () -> i64
+  (let* ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 8)
+              (list "a.test")))
+         (ok-r (h3s/h3-finalize-resp
+                 (wt/make-webresp 200 (list (cons "Content-Type" "text/plain") (cons "Connection" "close")
+                                            (cons "Transfer-Encoding" "chunked") (cons "X-Content-Type-Options" "x"))
+                   nil (wt/RespBytes "hi") nil)
+                 "h3=\":443\"; ma=5")))
+    (check "admit GET" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" nil "") nil) 0))
+    (check "admit TRACE 405" (fx= (h3s/h3-admit-request c (mk-req "TRACE" "a.test" nil "") nil) 405))
+    (check "admit CONNECT 501" (fx= (h3s/h3-admit-request c (mk-req "CONNECT" "a.test" nil "") nil) 501))
+    (check "admit bad field 400" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "Upgrade" "x")) "") nil) 400))
+    (check "admit early POST 425" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "") t) 425))
+    (check "admit Early-Data POST 425"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "early-data" "1")) "") nil) 425))
+    (check "admit misdirected 421" (fx= (h3s/h3-admit-request c (mk-req "GET" "evil.test" nil "") nil) 421))
+    (check "admit body 8 ok" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "12345678") nil) 0))
+    (check "admit body 9 413" (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" nil "123456789") nil) 413))
+    (check "finalize keeps 200" (fx= (h3/h3response-status ok-r) 200))
+    (check "finalize strips connection" (equal (rh ok-r "connection") ""))
+    (check "finalize strips transfer-encoding" (equal (rh ok-r "transfer-encoding") ""))
+    (check "finalize canonical nosniff" (equal (rh ok-r "x-content-type-options") "nosniff"))
+    (check "finalize lowercases names" (equal (rh ok-r "content-type") "text/plain"))
+    (check "finalize alt-svc" (equal (rh ok-r "alt-svc") "h3=\":443\"; ma=5"))
+    (check "finalize 101 -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 101 "x") "")) 500))
+    (check "finalize 1000 -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-text 1000 "x") "")) 500))
+    (check "finalize CRLF header -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-with-header (wt/resp-text 200 "x") "x-a" "1\r\nx-b: 2") "")) 500))
+    (check "finalize asset -> 501" (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-asset-id 200 "a") "")) 501))
+    (check "finalize raw html bytes -> 500"
+      (fx= (h3/h3response-status (h3s/h3-finalize-resp (wt/resp-bytes 200 "text/html" "<b>") "")) 500))
+    20))
+
+;; ---------------------------------------------------------------------------
+;; Live HTTP/3 over UDP loopback
+;; ---------------------------------------------------------------------------
+
+;; Routes of the live server.
+(def- test-router () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1) (wr/make-routespec "GET" "/page/:name" 2)
+                 (wr/make-routespec "GET" "/boom" 3) (wr/make-routespec "POST" "/upload" 4)
+                 (wr/make-routespec "GET" "/status101" 5) (wr/make-routespec "GET" "/badhdr" 6)))
+    ((res/Ok r) r)
+    ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Captured route parameter k, or "".
+(def- param ((req wt/WebReq) (k str)) -> str
+  (let ((v (wt/req-param-get req k))) (if (null v) "" v)))
+
+;; Route bodies: JSON item, escaped SSR page, crash, upload echo, invalid status, CRLF header.
+(def- dispatch ((id i64) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (cond
+    ((fx= id 1)
+     (let ((n (wt/parse-nonneg-i64-strict (param req "id"))))
+       (if (null n) (wt/resp-text 404 "Not Found") (wt/resp-json 200 (cat "{\"id\":" (str n) ",\"ok\":true}")))))
+    ((fx= id 2)
+     (wt/resp-html-safe 200 nil
+       (html/html-render-safe (html/h-el 'p nil (list (html/h-text (cat "hi " (param req "name"))))))))
+    ((fx= id 3) (error "handler crash on purpose"))
+    ((fx= id 4) (wt/resp-text 200 (str (match (wt/webreq-body req) ((wt/ReqEmpty) 0) ((wt/ReqBytes b) (len b))))))
+    ((fx= id 5) (wt/resp-text 101 "switching"))
+    (t (wt/resp-with-header (wt/resp-text 200 "x") "x-inject" "a\r\nset-cookie: evil=1"))))
+
+;; Result of one concurrent stream: index and whether its exact expectation held.
+(data TMsg (TRes (idx i64) (ok bool)))
+
+;; One concurrent stream: idx 7 hits the crashing route (expects 500), every other idx its own JSON item.
+(def- lane ((cl h3/H3Client) (idx i64) (me (pid TMsg))) -> bool (!io !actors)
+  (let* ((boom (fx= idx 7))
+         (r (h3s/h3-client-get cl (if boom "/boom" (cat "/api/items/" (str (fx+ 1000 idx)))) 20000))
+         (ok (and (not (null r))
+                  (if boom
+                    (fx= (h3/h3response-status r) 500)
+                    (and (fx= (h3/h3response-status r) 200)
+                         (equal (h3/h3response-body r) (cat "{\"id\":" (str (fx+ 1000 idx)) ",\"ok\":true}")))))))
+    (send me (TRes idx ok))))
+
+;; Collect n lane results, counting successes.
+(def- await-lanes ((n i64) (oks i64)) -> i64 !actors
+  (if (fx<= n 0) oks
+    (recv-match
+      ((TRes _ ok) (await-lanes (fx- n 1) (if ok (fx+ oks 1) oks)))
+      ((:after 60000) oks))))
+
+;; Spawn lanes i..n on cl.
+(def- spawn-lanes ((cl h3/H3Client) (i i64) (n i64) (me (pid TMsg))) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (spawn (lambda () (lane cl i me)) nil) (spawn-lanes cl (fx+ i 1) n me))))
+
+;; Status of a request, or -1 when no response arrived.
+(def- status-of ((r (? h3/H3Response))) -> i64 (if (null r) -1 (h3/h3response-status r)))
+
+;; Count socket descriptors among fd names (scheduler eventfd/epoll descriptors are created lazily and ignored).
+(def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null names) acc
+    (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+      (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
+
+;; Number of open socket descriptors of this process.
+(def- sock-count () -> i64 !fs-ro (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+;; Wait (up to tries x 100 ms) until the socket count drops to at most want; returns the last count.
+(def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
+  (let ((n (sock-count)))
+    (if (or (fx<= n want) (fx<= tries 0)) n
+      (progn (recv-match ((:after 100) t)) (await-socks want (fx- tries 1))))))
+
+;; Routed JSON and SafeHtml SSR checks (security headers, Alt-Svc, escaping).
+(def- live-basic ((cl h3/H3Client) (port i64)) -> bool (!io !actors)
+  (let ((j (h3s/h3-client-get cl "/api/items/42" 20000))
+        (p (h3s/h3-client-get cl "/page/a<b>&c" 20000)))
+    (check "live JSON 200" (fx= (status-of j) 200))
+    (check "live JSON body" (equal (body-of j) "{\"id\":42,\"ok\":true}"))
+    (check "live JSON content-type" (equal (rh j "content-type") "application/json; charset=utf-8"))
+    (check "live JSON nosniff" (equal (rh j "x-content-type-options") "nosniff"))
+    (check "live SSR 200" (fx= (status-of p) 200))
+    (check "live SSR escaped" (equal (body-of p) "<p>hi a&lt;b&gt;&amp;c</p>"))
+    (check "live SSR html type" (equal (rh p "content-type") "text/html; charset=utf-8"))
+    (check "live SSR CSP" (fx>= (string-find (rh p "content-security-policy") "default-src 'self'" 0) 0))
+    (check "live SSR frame deny" (equal (rh p "x-frame-options") "DENY"))
+    (check "live SSR HSTS" (fx>= (string-find (rh p "strict-transport-security") "max-age=" 0) 0))
+    (check "live SSR Alt-Svc" (equal (rh p "alt-svc") (cat "h3=\":" (str port) "\"; ma=3600")))))
+
+;; Error-path checks: 404, 405, 413, upload, 425 early data, 500 status/header, 421 misdirected.
+(def- live-errors ((cl h3/H3Client) (port i64) (pub str)) -> bool (!io !actors !fs-ro)
+  (progn
+    (check "live 404" (fx= (status-of (h3s/h3-client-get cl "/nope" 20000)) 404))
+    (check "live 405 method" (fx= (status-of (h3s/h3-client-req cl "DELETE" "/boom" nil "" 20000)) 405))
+    (check "live 405 TRACE" (fx= (status-of (h3s/h3-client-req cl "TRACE" "/boom" nil "" 20000)) 405))
+    (check "live upload 200" (equal (body-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4096) 20000)) "4096"))
+    (check "live 413" (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4097) 20000)) 413))
+    (check "live Early-Data POST 425"
+      (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" (list (cons "Early-Data" "1")) "x" 20000)) 425))
+    (check "live Early-Data GET 200"
+      (fx= (status-of (h3s/h3-client-req cl "GET" "/api/items/1" (list (cons "early-data" "1")) "" 20000)) 200))
+    (check "live 101 -> 500" (fx= (status-of (h3s/h3-client-get cl "/status101" 20000)) 500))
+    (check "live CRLF header -> 500" (fx= (status-of (h3s/h3-client-get cl "/badhdr" 20000)) 500))
+    (check "live crash -> 500" (fx= (status-of (h3s/h3-client-get cl "/boom" 20000)) 500))
+    (check "live same conn alive" (fx= (status-of (h3s/h3-client-get cl "/api/items/2" 20000)) 200))
+    (let ((cl2 (need "live localhost connect" (h3s/h3-client-connect "localhost" port pub 10000))))
+      (check "live 421 misdirected" (fx= (status-of (h3s/h3-client-get cl2 "/api/items/3" 20000)) 421))
+      (h3s/h3-client-close cl2))))
+
+;; n bytes of 'a'.
+(def- pad ((n i64)) -> str (bytes-concat (pad-loop n nil)))
+
+;; Chunk list for pad, 64 bytes at a time.
+(def- pad-loop ((n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx<= n 0) acc)
+    ((fx>= n 64) (pad-loop (fx- n 64) (cons "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" acc)))
+    (t (pad-loop (fx- n 1) (cons "a" acc)))))
+
+;; Server configuration of the live phase.
+(def- live-cfg () -> h3s/H3ServerCfg
+  (h3s/h3servercfg-with-strict-host-allowlist
+    (h3s/h3servercfg-with-alt-svc-max-age (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 4096) 3600)
+    (list "127.0.0.1")))
+
+;; Live phase: start, exercise every path, stop, then verify stats, shutdown and descriptor hygiene.
+(def- run-live () -> i64 (!io !actors !fs-ro !try)
+  (let* ((fd0 (sock-count))
+         (r (test-router))
+         (started (h3s/h3-server-start (live-cfg)
+                    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (h3s/h3-routed r dispatch req env)))))
+    (match started
+      ((res/Err e) (error (cat "h3_server_test FAIL: start: " e)))
+      ((res/Ok s)
+       (let* ((port (h3s/h3-server-port s))
+              (pub (h3s/h3-server-pub s))
+              (cl (need "live connect" (h3s/h3-client-connect "127.0.0.1" port pub 10000)))
+              (_b (live-basic cl port))
+              ((me (pid TMsg)) (self))
+              (_s (spawn-lanes cl 0 24 me))
+              (oks (await-lanes 24 0))
+              (_l (check "live 24 multiplexed streams with crash isolation" (fx= oks 24)))
+              (_e (live-errors cl port pub))
+              (st (need "stats present" (h3s/h3-server-stats s))))
+         (check "stats requests" (fx= (h3s/h3stats-requests st) 38))
+         (check "stats 2xx" (fx= (h3s/h3stats-s2xx st) 28))
+         (check "stats 4xx" (fx= (h3s/h3stats-s4xx st) 6))
+         (check "stats 5xx" (fx= (h3s/h3stats-s5xx st) 4))
+         (check "stats panics" (fx= (h3s/h3stats-panics st) 2))
+         (check "stats 413" (fx= (h3s/h3stats-too-large st) 1))
+         (check "stats 425" (fx= (h3s/h3stats-too-early st) 1))
+         (check "stats 421" (fx= (h3s/h3stats-misdirected st) 1))
+         (check "stats inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+         (check "stats peak bounded" (and (fx>= (h3s/h3stats-peak-inflight st) 1) (fx<= (h3s/h3stats-peak-inflight st) 24)))
+         (h3s/h3-client-close cl)
+         (check "server stop" (h3s/h3-server-stop s))
+         (check "stats gone after stop" (null (h3s/h3-server-stats s)))
+         (let ((n1 (await-socks fd0 50)))
+           (check (cat "sockets released after stop " (str fd0) " vs " (str n1)) (fx<= n1 fd0)))
+         (check "no connect after stop" (null (h3s/h3-client-connect "127.0.0.1" port pub 1500)))
+         (let ((n2 (await-socks fd0 100)))
+           (check (cat "failed connect socket released " (str fd0) " vs " (str n2)) (fx<= n2 fd0)))
+         (h3s/h3stats-requests st))))))
+
+;; Slow handler for the admission-bound phase: hold the slot for 600 ms, then answer 200.
+(def- slow-reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (progn (recv-match ((:after 600) t)) (wt/resp-text 200 "slow")))
+
+;; One slow request reporting its status (as idx) to me.
+(def- slow-lane ((cl h3/H3Client) (me (pid TMsg))) -> bool (!io !actors)
+  (send me (TRes (status-of (h3s/h3-client-get cl "/slow" 20000)) t)))
+
+;; Collect n statuses into (count-200 . count-503).
+(def- await-statuses ((n i64) (ok i64) (busy i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0) (cons ok busy)
+    (recv-match
+      ((TRes st _) (await-statuses (fx- n 1) (if (fx= st 200) (fx+ ok 1) ok) (if (fx= st 503) (fx+ busy 1) busy)))
+      ((:after 30000) (cons ok busy)))))
+
+;; Admission bound: max-conns 1 x 2 streams gives 2 in-flight slots; 4 overlapping slow requests on two
+;; connections must yield exactly two 200s and two 503s, with the gate drained afterwards.
+(def- run-bound () -> i64 (!io !actors !fs-ro !try)
+  (let ((cfg (h3s/h3servercfg-with-max-streams-per-conn (h3s/h3servercfg-with-max-conns (h3s/h3-default-cfg) 1) 2)))
+    (match (h3s/h3-server-start cfg (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (slow-reply req env)))
+      ((res/Err e) (error (cat "h3_server_test FAIL: bound start: " e)))
+      ((res/Ok s)
+       (let* ((port (h3s/h3-server-port s))
+              (a (need "bound connect a" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+              (b (need "bound connect b" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+              ((me (pid TMsg)) (self)))
+         (spawn (lambda () (slow-lane a me)) nil)
+         (spawn (lambda () (slow-lane a me)) nil)
+         (spawn (lambda () (slow-lane b me)) nil)
+         (spawn (lambda () (slow-lane b me)) nil)
+         (let* ((r (await-statuses 4 0 0))
+                (st (need "bound stats" (h3s/h3-server-stats s))))
+           (check (cat "bound 2x200 got " (str (car r))) (fx= (car r) 2))
+           (check (cat "bound 2x503 got " (str (cdr r))) (fx= (cdr r) 2))
+           (check "bound stats busy" (fx= (h3s/h3stats-busy st) 2))
+           (check "bound peak = cap" (fx= (h3s/h3stats-peak-inflight st) 2))
+           (check "bound inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+           (h3s/h3-client-close a)
+           (h3s/h3-client-close b)
+           (check "bound stop" (h3s/h3-server-stop s))
+           4))))))
+
+;; Run every phase and print the PASS summary.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (test-admit-finalize))))))
+         (reqs (fx+ (run-live) (run-bound))))
+    (print (cat "PASS h3_server_test: units=" (str units) " live-requests=" (str reqs)))
+    0))
