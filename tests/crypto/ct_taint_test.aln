@@ -256,6 +256,8 @@
     (list "a64-cset-cbnz" "(cmp-i 0 0) (cset 1 \"eq\") (cbnz 1 1) (lbl 1) (ret)" "cbnz on secret register x1")
     (list "a64-secret-table-load" "(adr-lbl 1 \"xraw_tbl\") (ldr-rb 2 1 0 0) (ret)" "secret index register in memory operand")
     (list "a64-secret-base-load" "(ldur-x 1 0 0) (ret)" "secret base address register in memory operand")
+    (list "a64-secret-tcb-idx-store" "(movz 1 40 0) (str-rx 0 1 28 0) (ldr-x 2 28 40) (cbz 2 1) (lbl 1) (ret)"
+          "secret store into the thread control block")
     (list "a64-secret-sdiv" "(movz 1 7 0) (sdiv 2 1 0) (ret)" "secret operand to variable-latency sdiv")
     (list "a64-secret-udiv" "(movz 1 7 0) (udiv 2 0 1) (ret)" "secret operand to variable-latency udiv")
     (list "a64-secret-lslv" "(movz 1 1 0) (lslv 2 1 0) (ret)" "secret variable shift count in lslv")

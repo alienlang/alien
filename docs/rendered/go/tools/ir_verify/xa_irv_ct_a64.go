@@ -917,14 +917,15 @@ func xcaLd(c XaiCfgMap, st any, idx int64, dst int64, b int64, ix int64, disp in
 	}
 }
 
-// An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
-// TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+// An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+// stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 func xcaTcRegionJoin(c XaiCfgMap, v any) any {
 	r := alGet(alGet(c, "store"), "tcb")
-	if ((r == nil) || (alOr(alAt(r, 0), func() any { return alAt(r, 1) }) == nil)) {
-		return v
-	} else {
+	if (alTruthy(alGet(c, "unkst")) ||
+		((!(r == nil)) && (!(alOr(alAt(r, 0), func() any { return alAt(r, 1) }) == nil)))) {
 		return xctJoin(v, xctMk(true, 0, 0, nil, nil, nil, nil))
+	} else {
+		return v
 	}
 }
 
@@ -935,11 +936,17 @@ func xcaTcP(b any) bool {
 }
 
 // Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-// block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+// block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
 func xcaSt(c XaiCfgMap, st any, idx int64, b int64, ix int64, disp int64, w int64, v any) any {
 	base := xcbReg(st, b)
 	tco := func() any { if (ix < 0) { return xcaTcOff(base, disp) }; return nil }()
-	c1 := func() any { if (alTruthy(xcaTcP(base)) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v)))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
+	tcP := alOr(
+		xcaTcP(base),
+		func() any {
+			return alAnd((ix >= 0), func() any { return xcaTcP(xcbReg(st, ix)) })
+		},
+	)
+	c1 := func() any { if (alTruthy(tcP) && (alTruthy(xctS(v)) || alTruthy(xctStoreTaint(c, v)))) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret store into the thread control block")) }; return c }()
 	if (!(tco == nil)) {
 		c2 := xcbAddrCheck(c1, st, b, ix, idx)
 		return alValues(alPut(c2, "gs", alPut(alGet(c2, "gs"), tco, xctJoin(alGet(alGet(c2, "gs"), tco), v))), st, 0, nil)

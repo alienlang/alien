@@ -681,14 +681,15 @@ pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: 
     }
 }
 
-/// An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
-/// TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+/// An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+/// stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 pub fn xca_tc_region_join(c: XaiCfgMap, v: Val) -> Val {
     let r = c.get("store").get("tcb");
-    if (r.is_none() || (al_or(al_at(r, 0), || al_at(r, 1))).is_none()) {
-        v
-    } else {
+    if (al_truthy(&(c.get("unkst"))) ||
+        ((!r.is_none()) && (!(al_or(al_at(r, 0), || al_at(r, 1))).is_none()))) {
         xct_join(v, xct_mk(true, 0, 0, None, None, None, None))
+    } else {
+        v
     }
 }
 
@@ -699,12 +700,12 @@ pub fn xca_tc_p(b: Val) -> bool {
 }
 
 /// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-/// block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+/// block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
 pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i64, v: Val) -> Val {
     let base = xcb_reg(st, b);
     let tco = (if (ix < 0) { xca_tc_off(base, disp) } else { None });
-    let c1 = if (al_truthy(&(xca_tc_p(base))) &&
-            (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v))))) {
+    let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
+    let c1 = if (al_truthy(&(tc_p)) && (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v))))) {
         xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
     } else {
         c

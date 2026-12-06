@@ -744,16 +744,17 @@ function xcaLd(c, st, idx, dst, b, ix, disp, w, signedP, vn) {
 }
 
 /**
- * An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
- * TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+ * An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
+ * stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
  */
 /** @param {XaiCfgMap} c */
 function xcaTcRegionJoin(c, v) {
   const r = ((c.get("store") ?? null).get("tcb") ?? null);
-  if (((r === null) || (al_or(al_at(r, 0n), () => al_at(r, 1n)) === null))) {
-    return v;
-  } else {
+  if ((al_truthy((c.get("unkst") ?? null)) ||
+    ((!(r === null)) && (!(al_or(al_at(r, 0n), () => al_at(r, 1n)) === null))))) {
     return xctJoin(v, xctMk(true, 0n, 0n, null, null, null, null));
+  } else {
+    return v;
   }
 }
 
@@ -766,14 +767,15 @@ function xcaTcP(b) {
 
 /**
  * Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
- * block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+ * block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
  */
 /** @param {XaiCfgMap} c @param {bigint} idx @param {bigint} b @param {bigint} ix @param {bigint} disp @param {bigint} w */
 function xcaSt(c, st, idx, b, ix, disp, w, v) {
   const base = xcbReg(st, b);
   const tco = ((ix < 0n) ? xcaTcOff(base, disp) : null);
+  const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
   const c1 = (
-    (al_truthy(xcaTcP(base)) && (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))))
+    (al_truthy(tcP) && (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))))
       ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
       : c
   );
