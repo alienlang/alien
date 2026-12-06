@@ -842,7 +842,7 @@
       ((DwValStr _) 7)
       ((DwValBytes _) 8)))
 
-;; Numeric family of a DwVal: 0 not numeric, 1 integer, 2 Dec64, 3 float.
+  ;; Numeric family of a DwVal: 0 not numeric, 1 integer, 2 Dec64, 3 float.
   (def- dw-val-num-kind ((v DwVal)) -> i64
     (match v ((DwValI32 _) 1) ((DwValI64 _) 1) ((DwValDec64 _ _) 2) ((DwValF32 _) 3) ((DwValF64 _) 3) (_ 0)))
 

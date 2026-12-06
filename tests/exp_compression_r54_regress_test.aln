@@ -45,6 +45,19 @@
 ;; Decoded content of lz4-linked.
 (def- lz4-linked-text () -> str "ABCDEFGHIJKLMABCDEFGabcde")
 
+;; Literals of lz4-extended: 300 bytes, so the literal length needs the nibble 15 plus extension bytes 255 and 30.
+(def- lz4-extended-lits () -> str (repeat-to "0123456789abcdefghijklmnopqrstuvwxyz" 300))
+
+;; An independent-block LZ4 frame whose sequence uses extended (nibble 15) literal and match lengths: 300 literals, a
+;; 280-byte match at offset 300 (extension bytes 255 and 6), then 5 final literals (liblz4 decodes it identically).
+(def- lz4-extended () -> str
+  (let ((blk (cat (hex "ffff1e") (lz4-extended-lits) (hex "2c01ff0650") "VWXYZ")))
+    (cat (lz4-header 96) (bytes-u32 (len blk)) blk (bytes-u32 0))))
+
+;; Decoded content of lz4-extended.
+(def- lz4-extended-text () -> str
+  (cat (lz4-extended-lits) (sub (lz4-extended-lits) 0 280) "VWXYZ"))
+
 ;; frame preceded by a skippable frame of n zero bytes, built in one affine buffer (strings may exceed 64 MiB here).
 (def- after-skippable ((frame str) (n i64)) -> str
   (let* (((sb !strbuf) (strbuf-new (fx+ (fx+ n 8) (len frame))))
@@ -53,10 +66,12 @@
          ((c !strbuf) (strbuf-push-backref! b 1 (fx- n 1))))
     (strbuf-to-str (strbuf-push-str! c frame))))
 
-;; LZ4 sequences located past input offset 2^27 decode: the old 27-bit cursor packing misparsed them.
+;; LZ4 sequences located past input offset 2^27 decode: the old 27-bit cursor packing misparsed them, both for short
+;; lengths (exp.lz4 span) and for extended ones (exp.lz4_block extend-length).
 (def lz4-past-128mib () -> str
-  (let ((wire (after-skippable (lz4-linked) 134217728)))
-    (if (expect "LZ4 frame after a 128 MiB skippable frame" (l/frame-decompress wire) (lz4-linked-text))
+  (let ((wire (after-skippable (cat (lz4-linked) (lz4-extended)) 134217728)))
+    (if (expect "LZ4 frames after a 128 MiB skippable frame" (l/frame-decompress wire)
+                (cat (lz4-linked-text) (lz4-extended-text)))
       "COMPRESSION_R54_OK lz4-past-128mib" "FAIL lz4-past-128mib")))
 
 ;; Joins of zero, one, two and three nonempty frames, with empty and skippable frames in between.
@@ -75,7 +90,9 @@
          (expect "lz4 one frame" (l/frame-decompress (cat lz-empty lz)) (lz4-linked-text))
          (expect "lz4 three frames" (l/frame-decompress (cat lz lz-empty lz skip lz))
                  (cat (lz4-linked-text) (lz4-linked-text) (lz4-linked-text)))
-         (expect "lz4 no data" (l/frame-decompress lz-empty) ""))))
+         (expect "lz4 no data" (l/frame-decompress lz-empty) "")
+         (expect "lz4 extended lengths" (l/frame-decompress (cat (lz4-extended) lz))
+                 (cat (lz4-extended-text) (lz4-linked-text))))))
 
 ;; Gzip members join in order around empty members, and the shared CRC table serves short and long members.
 (def- member-joins () -> bool
