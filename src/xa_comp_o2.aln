@@ -2548,3 +2548,59 @@
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr)))
      (xa-tr-impl-meta f (string-downcase (str (car hdr))) (xa-tr-tyname (nth 1 hdr)) nil))
     (t nil)))
+
+;; Pass A fact a 1-argument numeric predicate yields about its argument along one branch: the proved scalar when it
+;; holds (`numberp` proves `int` for a `num` local only), else `"!f64"` / `"!int"` for a failed `f64p` / `integerp`
+;; or `numberp`, which split a `num` local exactly as they split `(or int f64)`; nil for every other builtin.
+(def xa-typ-scalar-pred-fact (name truth)
+  (cond
+    (truth (if (equal name "numberp") "#int" (xa-typ-scalar-pred-target name)))
+    ((equal name "f64p") "!f64")
+    ((or (equal name "integerp") (equal name "numberp")) "!int")
+    (t nil)))
+
+;; Refined Pass A descriptor of a local under one predicate fact. The `num` facts of `xa-typ-scalar-pred-fact` only
+;; ever narrow a `num` / `(? num)` local and leave any other type unchanged (never dead); the rest are proved scalars.
+(def xa-typ-pred-refine-fact (tp tgt)
+  (cond
+    ((equal tgt "!f64") (cond ((equal tp "num") "int") ((equal tp "opt:num") "opt:int") (t tp)))
+    ((equal tgt "!int") (cond ((equal tp "num") "f64") ((equal tp "opt:num") "opt:f64") (t tp)))
+    ((equal tgt "#int") (if (or (equal tp "num") (equal tp "opt:num")) "int" tp))
+    (t (xa-typ-pred-refine-one tp tgt))))
+
+;; Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
+;; denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
+;; exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
+;; their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
+(def xa-gtyp-narrow-pred-num (bn cur0 truth)
+  (let* ((cur (xa-gtyp-narrow-canon cur0 nil))
+         (isopt (and (pairp cur) (equal (car cur) "?")))
+         (inner (if isopt (nth 1 cur) cur)))
+    (cond
+      ((or (not (equal inner "num")) (null (xa-gtyp-narrow-pred-bn-p bn))) (xa-gtyp-narrow-pred-type bn cur truth))
+      ((null truth) (xa-gtyp-narrow-or-pred bn (list "int" "f64") isopt nil))
+      ((equal bn "numberp") (cons t "int"))
+      (t (xa-gtyp-narrow-pred-type bn cur truth)))))
+
+;; Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
+;; nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
+(def xa-gtyp-narrow-canon (cur opt)
+  (cond
+    ((and (pairp cur) (equal (car cur) "?") (pairp (cdr cur))) (xa-gtyp-narrow-canon (nth 1 cur) t))
+    ((or (equal cur 0) (equal cur "any")) nil)
+    (opt (xa-gtyp-mk-opt cur))
+    (t cur)))
+
+;; Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
+;; `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
+;; the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+(def xa-gtyp-f64p-kind (tp0 subst)
+  (let* ((tp (xa-gtyp-deref tp0 subst))
+         (isopt (and (pairp tp) (equal (car tp) "?")))
+         (in (if isopt (xa-gtyp-deref (nth 1 tp) subst) tp)))
+    (cond
+      ((and isopt (pairp in) (equal (car in) "?")) (xa-gtyp-f64p-kind in subst))
+      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "num")) 'f64)
+      ((and (pairp in) (equal (car in) "uv")) (if isopt 'f64 'keep))
+      ((pairp in) (if (xa-str-in (car in) "g" "fn" "h" "values") 'dead 'keep))
+      (t 'dead))))
