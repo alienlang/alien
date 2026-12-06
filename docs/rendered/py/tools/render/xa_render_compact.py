@@ -2003,7 +2003,7 @@ def xar_render_program_with_cases(forms0, lang, annotate, cases, docmap):
     forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(xar_ffi_cb_norm_forms(forms0), lang))
     return xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 
-# Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
+# Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.
 def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
     if al_equal(lang, "compact"):
         return xar_render_compact(forms, "", (map_put({}, "annotate", True) if al_truthy(annotate) else {}))
@@ -2013,6 +2013,10 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
         return xar_render_erl_program_docs(forms, annotate, cases, docmap)
     elif al_equal(lang, "cpp"):
         return xar_render_cpp_program_full(forms, annotate, cases, docmap)
+    elif al_equal(lang, "swift"):
+        return xar_render_swift_program_full(forms, annotate, cases, docmap)
+    elif al_equal(lang, "kotlin"):
+        return xar_render_kotlin_program_full(forms, annotate, cases, docmap)
     else:
         r = (
             lambda forms_2, info:

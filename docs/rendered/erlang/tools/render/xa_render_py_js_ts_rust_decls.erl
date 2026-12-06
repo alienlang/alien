@@ -2630,9 +2630,9 @@ xar_render_docblock_lines(Lines, Lang) ->
                     true -> ("/** " ++ xar_sanitize_comment(al_car(Lines), true) ++ " */\n");
                     false -> ("/**\n" ++ xar_render_doc_jsdoc_body(Lines, nil) ++ " */\n")
                 end;
-                false -> case al_truthy(xar_str_eq2(Lang, "rust", "cpp")) of
+                false -> case ((Lang =:= "rust") orelse (Lang =:= "cpp") orelse (Lang =:= "swift")) of
                     true -> xar_render_doc_prefix_loop(Lines, "/// ", "///\n", nil);
-                    false -> case (Lang =:= "go") of
+                    false -> case al_truthy(xar_str_eq2(Lang, "go", "kotlin")) of
                         true -> xar_render_doc_prefix_loop(Lines, "// ", "//\n", nil);
                         false -> case (Lang =:= "erl") of
                             true -> xar_render_doc_prefix_loop(Lines, "%% ", "%%\n", nil);
