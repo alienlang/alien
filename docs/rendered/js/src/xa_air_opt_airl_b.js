@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4214,9 +4214,14 @@ function xaAirOptLKindGuardFold(fn) {
  * Public AIR-L Entry Points
  * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
  * availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
- * and alloc coalescing.
+ * and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
  */
 function xaAirOptLFn(fn0) {
+  return xaAirOptLicmFn(xaAirOptLFnCore(fn0));
+}
+
+/** The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion. */
+function xaAirOptLFnCore(fn0) {
   const fn = xaAirOptLKindGuardFold(fn0);
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);

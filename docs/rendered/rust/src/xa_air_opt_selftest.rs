@@ -1614,9 +1614,9 @@ pub fn xa_air_opt_selftest() -> Val {
             )
         )
     );
-    let fails = xa_air_opt_st_collect_fails(checks, None);
+    let fails = append(xa_air_opt_st_collect_fails(checks, None), xa_air_opt_licm_selftest());
     if fails.is_none() {
-        vec![true, "xa-air-opt-selftest", xa_list_len(checks)]
+        vec![true, "xa-air-opt-selftest", al_wrap((xa_list_len(checks) + 1))]
     } else {
         vec![None, "xa-air-opt-selftest", fails]
     }

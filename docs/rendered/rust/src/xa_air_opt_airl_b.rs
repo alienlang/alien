@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4140,8 +4140,13 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// Public AIR-L Entry Points
 /// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
 /// availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-/// and alloc coalescing.
+/// and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
+    xa_air_opt_licm_fn(xa_air_opt_l_fn_core(fn0))
+}
+
+/// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion.
+pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     let fn_ = xa_air_opt_l_kind_guard_fold(fn0);
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
