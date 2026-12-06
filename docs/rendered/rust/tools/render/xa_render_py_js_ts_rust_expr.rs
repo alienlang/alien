@@ -1695,24 +1695,24 @@ fn xar_render_primitive_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, 
         } else {
             concat("al_vec_ref(", v0, ", ", i, ")")
         }
-    } else if (al_truthy(&(xar_pjtr_m_str_in(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"))) &&
+    } else if (al_truthy(&(xar_pjtr_m_str_in(hn, "vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"))) &&
         (n == 2)) {
         let cnt = xar_render_expr(head(args), env, stbl, lang);
         let fill = xar_render_expr(head(tail(args)), env, stbl, lang);
-        let js_ctor = xar_pjtr_m_str_case(hn, "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None));
+        let js_ctor = xar_pjtr_m_str_case(hn, "f64-vec-make"("Float64Array"), "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None));
         xar_lang_case(
             lang,
-            concat("([", fill, "] * ", xar_wrap_recv(cnt), ")"),
+            concat("([", (if (hn == "f64-vec-make") { concat("float(", fill, ")") } else { fill }), "] * ", xar_wrap_recv(cnt), ")"),
             if js_ctor.is_none() {
                 concat("new Array(al_idx(", cnt, ")).fill(", fill, ")")
             } else {
-                concat("new ", js_ctor, "(al_idx(", cnt, ")).fill(", if al_truthy(&(xar_str_eq2(hn, "u8-vec-make", "i32-vec-make"))) {
+                concat("new ", js_ctor, "(al_idx(", cnt, ")).fill(", if al_truthy(&(xar_pjtr_m_str_in(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make"))) {
                     concat("Number(", fill, ")")
                 } else {
                     fill
                 }, ")")
             },
-            concat("vec![", fill, "; (", cnt, ") as usize]")
+            concat("vec![", (if (hn == "f64-vec-make") { concat("(", fill, ") as f64") } else { fill }), "; (", cnt, ") as usize]")
         )
     } else if (al_truthy(&(xar_pjtr_m_str_in(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"))) &&
         (n == 1)) {

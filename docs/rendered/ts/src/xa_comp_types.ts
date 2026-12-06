@@ -1830,7 +1830,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
             return 0n;
           }
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       case 97n:

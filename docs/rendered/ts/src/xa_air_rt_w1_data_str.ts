@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 16 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4279,5 +4279,152 @@ export function xaAirRtW1dCryptoRoutines(): unknown {
       ]
     )
   );
+}
+
+/**
+ * Boxed `vec-make` routines: an inline nursery bump fill and a checked slow path that keeps the old-to-young write
+ * barrier for a heap fill stored into a vector the allocator placed outside the nursery (or inside an arena).
+ */
+export function xaAirRtW1dVecMakeRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w1d_vec_make_slow",
+      [[sym("n"), sym("i64")], [sym("init"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6n], 1n]]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("shl"), sym("n"), 3n]]],
+          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
+          [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]],
+          [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+          [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+          [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("p"), 16n]]],
+          [sym("k"), sym("i64"), sym("n")]
+        ],
+        [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 104n]],
+        [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+        [
+          sym("while"),
+          [sym(">"), sym("k"), 0n],
+          [sym("store"), sym("i64"), sym("dp"), 0n, sym("wi")],
+          [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8n]],
+          [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym(">"), sym("n"), 0n],
+            [sym("u<"), [sym("-"), [sym("and"), sym("wi"), 7n], 1n], 6n],
+            [
+              sym("or"),
+              [sym("!="), [sym("tc-load"), sym("arena-depth")], 0n],
+              [sym("u>="), [sym("-"), sym("p"), sym("ns")], [sym("-"), sym("ne"), sym("ns")]]
+            ]
+          ],
+          [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 16n], sym("wi")]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_vec_make",
+      [[sym("n_v"), sym("val")], [sym("init"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("wn"), sym("i64"), [sym("val->i64"), sym("n_v")]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), sym("wn"), 7n], 0n],
+          [sym("tailcall"), "rt_w1d_err_not_num_val"]
+        ],
+        [
+          sym("let"),
+          [[sym("n"), sym("i64"), [sym("sar"), sym("wn"), 3n]]],
+          [sym("if"), [sym("u>"), sym("n"), 33554432n], [sym("tailcall"), "rt_w1d_err_vsz_val", 33554432n]],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+              [sym("!="), [sym("tc-load"), sym("arena-depth")], 0n]
+            ],
+            [sym("tailcall"), "rt_w1d_vec_make_slow", sym("n"), sym("init")]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("shl"), sym("n"), 3n]]],
+              [sym("cur"), sym("i64"), [sym("hp-get")]],
+              [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]],
+              [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("u<"), sym("nxt"), sym("cur")],
+                [sym("u>"), sym("nxt"), [sym("hl-get")]],
+                [
+                  sym("u>="),
+                  [sym("-"), sym("cur"), sym("ns")],
+                  [sym("-"), [sym("tc-load"), sym("nursery-end")], sym("ns")]
+                ]
+              ],
+              [sym("tailcall"), "rt_w1d_vec_make_slow", sym("n"), sym("init")]
+            ],
+            [sym("hp-set"), sym("nxt")],
+            [
+              sym("let"),
+              [
+                [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]],
+                [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]]],
+                [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]],
+                [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3n]]
+              ],
+              [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 104n]],
+              [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+              [
+                sym("while"),
+                [sym(">"), sym("k"), 0n],
+                [sym("store"), sym("i64"), sym("dp"), 0n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 8n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 16n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 24n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 32n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 40n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 48n, sym("wi")],
+                [sym("store"), sym("i64"), sym("dp"), 56n, sym("wi")],
+                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 64n]],
+                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+              ],
+              [sym("set!"), sym("k"), [sym("and"), sym("n"), 7n]],
+              [
+                sym("while"),
+                [sym(">"), sym("k"), 0n],
+                [sym("store"), sym("i64"), sym("dp"), 0n, sym("wi")],
+                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8n]],
+                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+              ],
+              [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
 }
 

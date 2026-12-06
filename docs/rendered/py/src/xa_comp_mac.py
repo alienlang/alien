@@ -1432,7 +1432,7 @@ def xa_builtin_info_v(name):
     elif al_equal(name, "vecp"):
         return [1, "rt_b_vecp", "rt_clo_vecp"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 def xa_builtin_info_i32(name):

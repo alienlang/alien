@@ -6045,13 +6045,14 @@ xa_air_rt_w1d_routines() ->
     _Th1 = xa_air_rt_w1d_helper_routines(),
     _Th2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_w1d_beam(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_w1d_rng(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th8),
-    xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th9).
+    _Th4 = xa_append_fast(xa_air_rt_w1d_vec_make_routines(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_w1d_beam(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_w1d_rng(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th9),
+    xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th10).
 
 %% Alien semantics helpers
 
