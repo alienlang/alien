@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3807,6 +3807,17 @@ func xaAirLBrTerm(cvar any, tBlk any, fBlk any, st any) any {
 	)
 }
 
+// Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
+func xaAirLSaccCopy(v any, nv any, st any) any {
+	km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
+	hit := func() any { if (km == nil) { return nil }; return xaSbGetVal(xaAirLSaccKey(v), km) }()
+	if pairp(hit) {
+		return xaAirLStSetFbipAt(st, 2, xaSbPut(xaAirLSaccKey(nv), hit, km))
+	} else {
+		return st
+	}
+}
+
 // Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
 // (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
 func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
@@ -3827,7 +3838,7 @@ func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 			},
 			st,
 		)
-		return alCons(xaSbPut(sym, alHead(rr), env), alTail(rr))
+		return alCons(xaSbPut(sym, alHead(rr), env), xaAirLSaccCopy(origV, alHead(rr), alTail(rr)))
 	} else {
 		return alCons(env, st)
 	}

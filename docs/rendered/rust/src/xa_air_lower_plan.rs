@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1593,6 +1593,12 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
             __th_2
         );
         xa_air_l_cont(vec![sym("term")], kstk, __th_3)
+    } else if (pairp(xa_air_l_nth_or_nil(data, 8)) &&
+        (retcnt == 1) &&
+        rcc.is_none() &&
+        (xa_list_len(vnames) == 1)) {
+        let r = xa_air_l_emit_sacc_inline(fname, xa_air_l_nth_or_nil(data, 8), head(vnames), st0);
+        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     } else if (al_truthy(&(eff_tail)) &&
         (!al_truthy(&(has_rg))) &&
         al_truthy(&(rty_ok)) &&
@@ -1630,17 +1636,8 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         xa_air_l_return(vec![sym("ok"), head(b)], in_tail, want_mv, kstk, tail(b))
     } else if (retcnt == 1) {
         let rg0 = (if (pairp(callee_rg) && tail(callee_rg).is_none()) { head(callee_rg) } else { None });
-        let rfact = (if stringp(rg0) { (if (rg0 == "fix") { "fix" } else { (if al_truthy(&(xa_air_l_gk_int_p(rg0))) { None } else { (if (!xa_air_kind_info(rg0).is_none()) { vec!["kind", rg0] } else { None }) }) }) } else { (if pairp(rg0) { (if (al_eq(head(rg0), sym("tup")) ||
-            al_eq(head(rg0), sym("struct")) ||
-            al_eq(head(rg0), sym("adt")) ||
-            al_eq(head(rg0), sym("pvec"))) { vec!["kind", "vec"] } else { (if al_eq(head(rg0), sym("tvec")) { vec!["kind", nth(1, rg0)] } else { (if al_eq(head(rg0), sym("raw-f64-struct")) { vec!["kind", "raw-f64-struct"] } else { (if al_eq(head(rg0), sym("raw-i64-struct")) { vec!["kind", "raw-i64-struct"] } else { (if (al_truthy(&(xa_air_l_gk_symlit_p(rg0))) ||
-            (al_truthy(&(xa_air_l_gk_or_p(rg0))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(rg0)))))) { vec!["kind", "symbol"] } else { None }) }) }) }) }) } else { None }) });
-        let r = if rfact.is_none() {
-            xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st0)
-        } else {
-            xa_air_l_emit1_facts("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), vec![rfact], st0)
-        };
-        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+        let r = xa_air_l_emit_call1(fname, vargs, rg0, st0);
+        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
     } else {
         let r = xa_air_l_emit_mv(
             "r",
@@ -1655,6 +1652,188 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
             st0
         );
         xa_air_l_return(vec![sym("mv"), head(r), None, (if (retcnt < 0) { "call" } else { None })], in_tail, want_mv, kstk, tail(r))
+    }
+}
+
+/// Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil.
+pub fn xa_air_l_retguard_fact(rg0: Val) -> Val {
+    if stringp(rg0) {
+        if (rg0 == "fix") {
+            "fix"
+        } else if al_truthy(&(xa_air_l_gk_int_p(rg0))) {
+            None
+        } else if (!xa_air_kind_info(rg0).is_none()) {
+            vec!["kind", rg0]
+        } else {
+            None
+        }
+    } else if pairp(rg0) {
+        if (al_eq(head(rg0), sym("tup")) ||
+            al_eq(head(rg0), sym("struct")) ||
+            al_eq(head(rg0), sym("adt")) ||
+            al_eq(head(rg0), sym("pvec"))) {
+            vec!["kind", "vec"]
+        } else if al_eq(head(rg0), sym("tvec")) {
+            vec!["kind", nth(1, rg0)]
+        } else if al_eq(head(rg0), sym("raw-f64-struct")) {
+            vec!["kind", "raw-f64-struct"]
+        } else if al_eq(head(rg0), sym("raw-i64-struct")) {
+            vec!["kind", "raw-i64-struct"]
+        } else if (al_truthy(&(xa_air_l_gk_symlit_p(rg0))) ||
+            (al_truthy(&(xa_air_l_gk_or_p(rg0))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(rg0)))))) {
+            vec!["kind", "symbol"]
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
+pub fn xa_air_l_emit_call1(fname: Val, vargs: Val, rg0: Val, st: Val) -> Val {
+    let rfact = xa_air_l_retguard_fact(rg0);
+    if rfact.is_none() {
+        xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st)
+    } else {
+        xa_air_l_emit1_facts("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), vec![rfact], st)
+    }
+}
+
+/// Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
+pub fn xa_air_l_sacc_key(v: Val) -> Val {
+    concat(v, " st")
+}
+
+/// Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+/// accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+pub fn xa_air_l_sacc_note(v: Val, rg0: Val, st: Val) -> Val {
+    if (stringp(v) && pairp(rg0) && al_eq(head(rg0), sym("struct"))) {
+        let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
+        xa_air_l_st_set_fbip_at(
+            st,
+            2,
+            xa_sb_put(
+                xa_air_l_sacc_key(v),
+                cons(nth(1, rg0), nth(2, rg0)),
+                (if km.is_none() { HashMap::new() } else { km })
+            )
+        )
+    } else {
+        st
+    }
+}
+
+/// True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function.
+pub fn xa_air_l_sacc_proven_p(v: Val, nf: Val, tag: Val, st: Val) -> Val {
+    let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
+    let hit = (if (km.is_none() || (!stringp(v))) { None } else { xa_sb_get_val(xa_air_l_sacc_key(v), km) });
+    (pairp(hit) && ((head(hit) == nf) && (tail(hit) == tag)))
+}
+
+/// Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+/// proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+pub fn xa_air_l_sacc_refine_field(v: Val, rg0: Val, st: Val) -> Val {
+    let f = xa_air_l_retguard_fact(rg0);
+    if f.is_none() {
+        cons(v, st)
+    } else {
+        xa_air_l_emit1("sarf", "val", "h.refine", vec![vec![sym("var"), v], vec![sym("imm-fact"), f]], st)
+    }
+}
+
+/// Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+/// leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+pub fn xa_air_l_sacc_load(obj: Val, k: Val, st: Val) -> Val {
+    let bf = xa_air_l_fresh_blk("safl_", st);
+    let st1 = {
+        let __th_1 = tail(bf);
+        let __th_2 = xa_air_l_close_blk(
+            xa_air_mk_term("jump", vec![vec![sym("blk-ref"), head(bf), None]], None, None),
+            __th_1
+        );
+        xa_air_l_open_blk(head(bf), None, None, __th_2)
+    };
+    let rr = xa_air_l_emit1(
+        "sar",
+        "val",
+        "h.refine",
+        vec![vec![sym("var"), obj], vec![sym("imm-fact"), vec!["kind", "vec"]]],
+        st1
+    );
+    xa_air_l_emit1(
+        "saf",
+        "val",
+        "l.load",
+        vec![
+            vec![sym("imm-type"), "val"],
+            vec![sym("var"), head(rr)],
+            vec![sym("imm-i"), al_wrap((11 + al_wrap((8 * k))))]
+        ],
+        tail(rr)
+    )
+}
+
+/// Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+/// own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+pub fn xa_air_l_emit_sacc_proven(k: Val, rg0: Val, obj: Val, st: Val) -> Val {
+    let fr = xa_air_l_sacc_load(obj, k, st);
+    let gr = (if rg0.is_none() { fr } else { xa_air_l_emit_one_retguard_nonopt(head(fr), rg0, tail(fr)) });
+    cons(head(gr), xa_air_l_sacc_note(head(gr), rg0, tail(gr)))
+}
+
+/// Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+/// return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+/// Returns `(result . st)`.
+pub fn xa_air_l_emit_sacc_checked(fname: Val, k: Val, nf: Val, tag: Val, rg0: Val, obj: Val, st: Val) -> Val {
+    let bfld = xa_air_l_fresh_blk("sash_", st);
+    let bok = xa_air_l_fresh_blk("saok_", tail(bfld));
+    let bslow = xa_air_l_fresh_blk("sasl_", tail(bok));
+    let bj = xa_air_l_fresh_blk("saj_", tail(bslow));
+    let sr = xa_air_l_emit_struct_retguard(obj, vec![sym("struct"), nf, tag], head(bfld), head(bslow), tail(bj));
+    let fr = xa_air_l_sacc_load(head(sr), k, xa_air_l_open_blk(head(bfld), None, None, tail(sr)));
+    let gr = if rg0.is_none() {
+        xa_air_l_emit_guard_jump(head(fr), head(bok), tail(fr))
+    } else {
+        xa_air_l_emit_guard_test_br(head(fr), rg0, head(bok), head(bslow), tail(fr))
+    };
+    let vr = xa_air_l_sacc_refine_field(head(fr), rg0, xa_air_l_open_blk(head(bok), None, None, tail(gr)));
+    let st1 = xa_air_l_close_blk(
+        xa_air_mk_term(
+            "jump",
+            vec![vec![sym("blk-ref"), head(bj), vec![vec![sym("var"), head(vr)]]]],
+            None,
+            None
+        ),
+        tail(vr)
+    );
+    let cr = xa_air_l_emit_call1(fname, vec![vec![sym("var"), obj]], rg0, xa_air_l_open_blk(head(bslow), None, vec!["cold"], st1));
+    let st2 = xa_air_l_close_blk(
+        xa_air_mk_term(
+            "jump",
+            vec![vec![sym("blk-ref"), head(bj), vec![vec![sym("var"), head(cr)]]]],
+            None,
+            None
+        ),
+        tail(cr)
+    );
+    let resr = xa_air_l_fresh_val("sav_", st2);
+    let st3 = xa_air_l_open_blk(head(bj), vec![vec![head(resr), "val", None]], None, tail(resr));
+    cons(head(resr), xa_air_l_sacc_note(head(resr), rg0, st3))
+}
+
+/// Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+/// skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+pub fn xa_air_l_emit_sacc_inline(fname: Val, sacc: Val, obj: Val, st: Val) -> Val {
+    let k = nth(0, sacc);
+    let nf = nth(1, sacc);
+    let tag = nth(2, sacc);
+    let rgs = nth(3, sacc);
+    let rg0 = (if pairp(rgs) { head(rgs) } else { None });
+    if al_truthy(&(xa_air_l_sacc_proven_p(obj, nf, tag, st))) {
+        xa_air_l_emit_sacc_proven(k, rg0, obj, st)
+    } else {
+        xa_air_l_emit_sacc_checked(fname, k, nf, tag, rg0, obj, st)
     }
 }
 
@@ -1959,7 +2138,8 @@ pub fn xa_air_l_plan_call_opts(fn_name: Val, argc: Val, args: Val, env: Val, fn_
                         want_mv,
                         nth(3, sig),
                         nth(4, sig),
-                        (if (xa_list_len(sig) > 5) { nth(5, sig) } else { None })
+                        (if (xa_list_len(sig) > 5) { nth(5, sig) } else { None }),
+                        (if ((xa_list_len(sig) > 7) && al_eq(nth(6, sig), sym("sacc"))) { nth(7, sig) } else { None })
                     ]
                 ]
             )
@@ -2884,8 +3064,9 @@ pub fn xa_air_l_known_raw_struct_nf(sub: Val, e: Val, env: Val, st: Val) -> Val 
     }
 }
 
-/// Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
-/// environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+/// Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+/// parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+/// `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
 pub fn xa_air_l_known_struct_map(kst: Val, env: Val, acc: Val) -> Val {
     if kst.is_none() {
         acc
@@ -2893,11 +3074,7 @@ pub fn xa_air_l_known_struct_map(kst: Val, env: Val, acc: Val) -> Val {
         let it = head(kst);
         let vh = xa_sb_get_val(nth(0, it), env);
         let tag = nth(1, it);
-        xa_air_l_known_struct_map(tail(kst), env, if (stringp(vh) && (numberp(tag) || al_eq(tag, sym("opt")))) {
-            xa_sb_put(vh, cons(tag, nth(2, it)), acc)
-        } else {
-            acc
-        })
+        xa_air_l_known_struct_map(tail(kst), env, (if (!stringp(vh)) { acc } else { (if al_eq(tag, sym("st")) { xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) } else { (if (numberp(tag) || al_eq(tag, sym("opt"))) { xa_sb_put(vh, cons(tag, nth(2, it)), acc) } else { acc }) }) }))
     }
 }
 
