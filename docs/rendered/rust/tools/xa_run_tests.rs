@@ -2626,7 +2626,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/linalg_fft/alien_arm.aln",
         "bench/linalg_fft/run_bench.aln",
         "bench/audio/run.aln",
-        "bench/audio/bench_audio.aln"
+        "bench/audio/bench_audio.aln",
+        "bench/tsdb/run.aln",
+        "bench/tsdb/driver.aln",
+        "bench/tsdb/fixtures.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2774,7 +2777,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_audio_hostile_test.aln",
         "tests/exp_audio_oracle_test.aln",
         "tests/exp_audio_regress_test.aln",
-        "tests/exp_audio_mem_test.aln"
+        "tests/exp_audio_mem_test.aln",
+        "tests/exp_tsdb_test.aln",
+        "tests/exp_tsdb_hostile_test.aln",
+        "tests/exp_tsdb_regress_test.aln"
     ];
     append(
         src_fs,
@@ -2915,7 +2921,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-linalg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["linalg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["binfmt"]), env_s, wd, None),
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bpe"]), env_s, wd, None),
-        xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None)
+        xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None),
+        xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsdb"]), env_s, wd, None)
     ]
 }
 
