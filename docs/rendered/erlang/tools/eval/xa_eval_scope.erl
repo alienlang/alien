@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_list_tail/2, xae_list_nth/2, xae_bind_names/2, xae_bind_name/1, xae_bind_one/2, xae_prepend_elems/2, xae_uses_push/3, xae_uses_clauses/4, xae_pat_vars/1, xae_uses_loop/2, xae_uses_let/4, xae_uses_let_inits/4, xae_uses_unquotes/3, xae_uses_steps/3, xae_uses_cond_clauses/3, xae_def_body/1, xae_eff_form_p/1, xae_bang_name_p/1, xae_param_names/2, xae_form_uses/2, xae_uses_specs/3, xae_uses_variant_specs/2, xae_trait_uses/2, xae_mod_impl_uses/2, xae_mod_body_uses/2, xae_mod_own_trait_methods/2, xae_mod_spec_head_set/3, xae_trait_elem_name/1, xae_kw_name_p/1, xae_mod_scope_binds/6, xae_mod_import_binds/5, xae_mod_scope_binds_all/3, xae_mod_trait_bind_hit/2, xae_mod_chk_scope_traits/2, xae_mod_chk_scope_binds/2, xae_mod_priv_hit/2, xae_mod_chk_all_privs_pre/2, xae_trait_chk_unqual_names/2, xae_mod_priv_of_fn/1]).
+-export([xae_list_tail/2, xae_list_nth/2, xae_bind_names/2, xae_bind_name/1, xae_bind_one/2, xae_prepend_elems/2, xae_uses_push/3, xae_uses_clauses/4, xae_pat_vars/1, xae_uses_loop/2, xae_uses_let/4, xae_uses_let_inits/4, xae_uses_qq_elems/3, xae_uses_unquotes/3, xae_uses_steps/3, xae_uses_cond_clauses/3, xae_def_body/1, xae_eff_form_p/1, xae_bang_name_p/1, xae_param_names/2, xae_form_uses/2, xae_uses_specs/3, xae_uses_variant_specs/2, xae_trait_uses/2, xae_mod_impl_uses/2, xae_mod_body_uses/2, xae_mod_own_trait_methods/2, xae_mod_spec_head_set/3, xae_trait_elem_name/1, xae_kw_name_p/1, xae_mod_scope_binds/6, xae_mod_import_binds/5, xae_mod_scope_binds_all/3, xae_mod_trait_bind_hit/2, xae_mod_chk_scope_traits/2, xae_mod_chk_scope_binds/2, xae_mod_priv_hit/2, xae_mod_chk_all_privs_pre/2, xae_trait_chk_unqual_names/2, xae_mod_priv_of_fn/1]).
 
 %% Tail of `x` after `n` elements, or nil when the structure runs out (improper lists included).
 % -spec xae_list_tail(any(), integer()) -> any().
@@ -128,7 +128,7 @@ xae_uses_loop(Stk, Acc) ->
                 false -> case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                     true -> xae_uses_loop(Rem, Acc);
                     false -> case (Hn =:= "quasiquote") of
-                        true -> xae_uses_loop(xae_uses_unquotes([X], Bnd, Rem), Acc);
+                        true -> xae_uses_loop(xae_uses_unquotes([al_cons(xae_list_nth(X, 1), 0)], Bnd, Rem), Acc);
                         false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
                             true -> xae_uses_loop(xae_uses_let(X, Hn, Bnd, Rem), Acc);
                             false -> case ((Hn =:= "lambda") orelse (Hn =:= "bind") orelse (Hn =:= "mv-let")) of
@@ -219,25 +219,46 @@ xae_uses_let_inits(Bs, Seq, Bnd, Stk) ->
             )
     end.
 
-%% Pushes the unquoted expressions of a quasiquote template: only they become code.
+%% Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+% -spec xae_uses_qq_elems(any(), integer(), list(any())) -> list(any()).
+xae_uses_qq_elems(Xs, Depth, Stk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Stk;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xae_uses_qq_elems(al_cdr(Xs), Depth, al_cons(al_cons(al_car(Xs), Depth), Stk));
+            false -> al_cons(al_cons(Xs, Depth), Stk)
+        end
+    end.
+
+%% Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 % -spec xae_uses_unquotes(list(any()), xae_str_set(), list(any())) -> list(any()).
 xae_uses_unquotes(Stk, Bnd, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
         false ->
-            X = al_car(Stk),
+            It = al_car(Stk),
+            X = al_car(It),
+            Depth = al_cdr(It),
             Rem = al_cdr(Stk),
-            Hn = case (is_list(X) andalso X =/= []) of
-                true -> xae_top_head(X);
-                false -> ""
-            end,
             case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                true -> xae_uses_unquotes(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Bnd, Acc);
+                true -> xae_uses_unquotes(xae_mfl_push_vec(X, al_wrap((al_len(X) - 1)), Depth, Rem), Bnd, Acc);
                 false -> case (not (is_list(X) andalso X =/= [])) of
                     true -> xae_uses_unquotes(Rem, Bnd, Acc);
-                    false -> case ((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing")) of
-                        true -> xae_uses_unquotes(Rem, Bnd, xae_uses_push(xae_list_tail(X, 1), Bnd, Acc));
-                        false -> xae_uses_unquotes([al_car(X) | al_cons(al_cdr(X), Rem)], Bnd, Acc)
+                    false -> Hn = xae_top_head(X),
+                    Args = al_cdr(X),
+                    Unary = ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))),
+                    case (Hn =:= "__xa_vec_lit") of
+                        true -> xae_uses_unquotes(xae_uses_qq_elems(Args, Depth, Rem), Bnd, Acc);
+                        false -> case (al_truthy(Unary) andalso (Hn =:= "quasiquote")) of
+                            true -> xae_uses_unquotes(al_cons(al_cons(al_car(Args), al_wrap((Depth + 1))), Rem), Bnd, Acc);
+                            false -> case (al_truthy(Unary) andalso ((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing"))) of
+                                true -> case (Depth =:= 0) of
+                                    true -> xae_uses_unquotes(Rem, Bnd, al_cons(al_cons(al_car(Args), Bnd), Acc));
+                                    false -> xae_uses_unquotes(al_cons(al_cons(al_car(Args), al_wrap((Depth - 1))), Rem), Bnd, Acc)
+                                end;
+                                false -> xae_uses_unquotes([al_cons(al_car(X), Depth) | al_cons(al_cons(Args, Depth), Rem)], Bnd, Acc)
+                            end
+                        end
                     end
                 end
             end
