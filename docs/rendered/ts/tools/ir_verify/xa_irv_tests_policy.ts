@@ -1,10 +1,23 @@
-// [Alien pure view (ts) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -27,6 +40,12 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -740,7 +759,8 @@ function xavRunRslotsUbndUnitTests(rtA: readonly unknown[]): unknown {
     0n,
     new Map(),
     mapPut(new Map(), 0n, 2n),
-    1n
+    1n,
+    0n
   );
   const [okc, stPost, _errc] = xavAmirStepInst(
   [9n, "rt_b_car"],
@@ -828,15 +848,1927 @@ function xavRunPolNegLoop(cases: readonly unknown[], rtA: readonly unknown[], rt
   }
 }
 
-/** Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units). */
+/** Build a multi-function MIR dump fixture from an explicit list of function entries. */
+// local
+function xavPolFnsDump(fents: readonly unknown[]): readonly unknown[] {
+  return [sym("xa-air-mir-dump"), "v1pol", null, null, fents];
+}
+
+/** Positive V2 hardening regression fixtures (must pass both Tier A and Tier B --strict-unpriv). */
+// local
+function xavPolPosV2Cases(): readonly unknown[] {
+  return [
+    [
+      "v2-pos-setcc-movzx-clears-llbl",
+      true,
+      xavPolDump("xfn_v2p7", 0n, [
+        [0n, "xfn_v2p7"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [15n, 11n, "xstr_v2p7"],
+        [10n, 7n, 7n],
+        [140n, "e", 11n],
+        [141n, 11n],
+        [3n, 5n, -16n, 11n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "v2-pos-f64-to-str-raw-dead-rdi",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_v2p8a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2p8a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v2p8b"],
+            [9n, "rt_f64_to_str_raw"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v2p8b", 0n, 80n, true, [[0n, "xfn_v2p8b"], [4n, 0n, 7n], [21n]]]
+      ])
+    ],
+    [
+      "v2-pos-multi-jtbl-rebounded",
+      true,
+      xavPolJtblDump("xfn_v2p9", 0n, [
+        [0n, "xfn_v2p9"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [31n, 0n, 3n],
+        [15n, 11n, "xjtbl_v2p9a"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2p9a"],
+        [10n, 0n, 2n],
+        [5n, "ae", "xjtd_v2p9b"],
+        [15n, 11n, "xjtbl_v2p9b"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2p9b"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2p9b"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [
+        ["xjtbl_v2p9a", "xjta_v2p9a", "xjta_v2p9a", "xjtd_v2p9b", "xjtd_v2p9b"],
+        ["xjtbl_v2p9b", "xjta_v2p9b", "xjtd_v2p9b"]
+      ])
+    ],
+    [
+      "v2-pos-mv2-caller-reads-rdx",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_v2p10a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2p10a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v2p10b"],
+            [1n, 0n, 2n],
+            [150n, 224n, 0n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v2p10b",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2p10b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 0n, 8n],
+            [4n, 2n, 16n],
+            [4n, 11n, 2n],
+            [71n, 216n, 11n],
+            [14n, 11n, 5n, 16n],
+            [71n, 224n, 11n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ])
+    ]
+  ];
+}
+
+/** Negative V2 jump-table & bounds hardening regressions. */
+// local
+function xavPolNegV2JtblCases(): readonly unknown[] {
+  return [
+    [
+      "v2-neg-jtbl-clobber-ror64",
+      null,
+      xavPolJtblDump("xfn_v2n1", 0n, [
+        [0n, "xfn_v2n1"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [10n, 0n, 2n],
+        [5n, "ae", "xjtd_v2n1"],
+        [183n, 0n, 1n],
+        [15n, 11n, "xjtbl_v2n1"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n1"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2n1"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v2n1", "xjta_v2n1", "xjtd_v2n1"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v2-neg-jtbl-clobber-movsx",
+      null,
+      xavPolJtblDump("xfn_v2n2", 0n, [
+        [0n, "xfn_v2n2"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [31n, 0n, 1n],
+        [145n, 8n, 0n, 0n],
+        [15n, 11n, "xjtbl_v2n2"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n2"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2n2"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v2n2", "xjta_v2n2", "xjtd_v2n2"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v2-neg-jtbl-cmp-rr",
+      null,
+      xavPolJtblDump("xfn_v2n3", 0n, [
+        [0n, "xfn_v2n3"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 1n, 2n],
+        [22n, 0n, 1n],
+        [5n, "ae", "xjtd_v2n3"],
+        [15n, 11n, "xjtbl_v2n3"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n3"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2n3"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v2n3", "xjta_v2n3", "xjtd_v2n3"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v2-neg-jtbl-neg-cmp-imm",
+      null,
+      xavPolJtblDump("xfn_v2n4", 0n, [
+        [0n, "xfn_v2n4"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [10n, 0n, -1n],
+        [5n, "ae", "xjtd_v2n4"],
+        [15n, 11n, "xjtbl_v2n4"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n4"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2n4"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v2n4", "xjta_v2n4", "xjtd_v2n4"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v2-neg-jtbl-loop-widen",
+      null,
+      xavPolJtblDump("xfn_v2n5", 0n, [
+        [0n, "xfn_v2n5"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 0n],
+        [0n, 10n],
+        [15n, 11n, "xjtbl_v2n5"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n5"],
+        [11n, 0n, 1n],
+        [7n, 10n],
+        [0n, "xjtd_v2n5"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v2n5", "xjta_v2n5", "xjtd_v2n5"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v2-neg-jtbl-multi-stale",
+      null,
+      xavPolJtblDump("xfn_v2n6", 0n, [
+        [0n, "xfn_v2n6"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [31n, 0n, 3n],
+        [15n, 11n, "xjtbl_v2n6a"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n6a"],
+        [15n, 11n, "xjtbl_v2n6b"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v2n6b"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v2n6b"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [
+        ["xjtbl_v2n6a", "xjta_v2n6a", "xjta_v2n6a", "xjtd_v2n6b", "xjtd_v2n6b"],
+        ["xjtbl_v2n6b", "xjta_v2n6b", "xjtd_v2n6b"]
+      ]),
+      "exceeds table span 2"
+    ],
+    [
+      "v2-neg-jtbl-oob-load-no-jmp",
+      null,
+      xavPolDump("xfn_v2n7", 0n, [
+        [0n, "xfn_v2n7"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [15n, 11n, "xjtbl_v2n7"],
+        [44n, 0n, 11n, 7n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "missing jump-table metadata"
+    ],
+    [
+      "v2-neg-jtbl-quad-label",
+      null,
+      xavPolDump("xfn_v2n8", 0n, [
+        [0n, "xfn_v2n8"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [47n, "xjtbl_v2n8"]
+      ]),
+      "quad-label data word names a non-entry code label or forbidden runtime label"
+    ],
+    [
+      "v2-neg-float-imm-mov",
+      null,
+      xavPolDump("xfn_v2n9", 0n, [
+        [0n, "xfn_v2n9"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 1.5],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "invalid mov-ri operand/imm64"
+    ]
+  ];
+}
+
+/** Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions. */
+// local
+function xavPolNegV2PolicyCases(): readonly unknown[] {
+  return [
+    [
+      "v2-neg-strict-syscall",
+      true,
+      xavPolDump("xfn_v2n10", 0n, [
+        [0n, "xfn_v2n10"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 39n],
+        [53n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden raw syscall under --strict-unpriv"
+    ],
+    [
+      "v2-neg-strict-cross-xclo-lrip",
+      true,
+      xavPolDump("xfn_v2n11", 0n, [
+        [0n, "xfn_v2n11"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [15n, 0n, "std_xclo:write_file"],
+        [11n, 0n, 4n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file"
+    ],
+    [
+      "v2-neg-strict-bare-xclo-lrip",
+      true,
+      xavPolDump("xfn_v2n12", 0n, [
+        [0n, "xfn_v2n12"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [15n, 0n, "xclo:write_file"],
+        [11n, 0n, 4n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file"
+    ],
+    [
+      "v2-neg-strict-cross-xclo-quad",
+      true,
+      xavPolDump("xfn_v2n13", 0n, [
+        [0n, "xfn_v2n13"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [47n, "std_xclo:write_file"]
+      ]),
+      "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file"
+    ],
+    [
+      "v2-neg-strict-cross-rrip",
+      true,
+      xavPolDump("xfn_v2n14", 0n, [
+        [0n, "xfn_v2n14"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [16n, 0n, "std_xq_1"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1"
+    ],
+    [
+      "v2-neg-tierA-sha256-shani",
+      null,
+      xavPolDump("xfn_v2n15", 0n, [
+        [0n, "xfn_v2n15"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 4096n],
+        [4n, 6n, 8192n],
+        [4n, 2n, 1n],
+        [9n, "rt_sha256_blocks_shani"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "non-user-callable runtime routine: rt_sha256_blocks_shani"
+    ],
+    [
+      "v2-neg-tierA-acr-tcp-read-core",
+      null,
+      xavPolDump("xfn_v2n16", 0n, [
+        [0n, "xfn_v2n16"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 4096n],
+        [9n, "rt_acr_tcp_read_core"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "non-user-callable runtime routine: rt_acr_tcp_read_core"
+    ],
+    [
+      "v2-neg-tierA-ffi-memcpy-raw",
+      null,
+      xavPolDump("xfn_v2n17", 0n, [
+        [0n, "xfn_v2n17"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 4096n],
+        [4n, 6n, 8192n],
+        [4n, 2n, 8n],
+        [9n, "rt_ffi_memcpy_raw"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "non-user-callable runtime routine: rt_ffi_memcpy_raw"
+    ],
+    [
+      "v2-neg-rt-b-error-staged",
+      null,
+      xavPolDump("xfn_v2n18", 0n, [
+        [0n, "xfn_v2n18"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 999999n],
+        [70n, 6n, 0n],
+        [9n, "rt_b_error"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "is not a counted frame pointer for rt_b_error"
+    ],
+    [
+      "v2-neg-staged-below-rsp",
+      null,
+      xavPolDump("xfn_v2n19", 0n, [
+        [0n, "xfn_v2n19"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1000n],
+        [4n, 7n, 100n],
+        [14n, 6n, 5n, -8000n],
+        [9n, "rt_b_fx_sub_v"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "below allocated stack rsp for rt_b_fx_sub_v"
+    ],
+    [
+      "v2-neg-staged-raw-slot",
+      null,
+      xavPolDump("xfn_v2n20", 1n, [
+        [0n, "xfn_v2n20"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [4n, 0n, 1n],
+        [3n, 5n, -16n, 0n],
+        [4n, 7n, 1n],
+        [14n, 6n, 5n, -16n],
+        [9n, "rt_b_fx_sub_v"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "contains raw/uninit slot for rt_b_fx_sub_v"
+    ],
+    [
+      "v2-neg-staged-zero-cnt-frame",
+      null,
+      xavPolDump("xfn_v2n21", 1n, [
+        [0n, "xfn_v2n21"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [12n, 4n, 8n],
+        [142n, 5n, -16n, 7n],
+        [4n, 7n, 0n],
+        [14n, 6n, 5n, 8n],
+        [9n, "rt_b_vec"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "frame pointer passed in rsi to rt_b_vec"
+    ],
+    [
+      "v2-neg-nhr-catch-ret-r12",
+      null,
+      xavPolDump("xfn_v2n22", 0n, [
+        [0n, "xfn_v2n22"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1515870755n],
+        [12n, 4n, 32n],
+        [3n, 5n, -16n, 12n],
+        [3n, 5n, -24n, 13n],
+        [4n, 12n, 4096n],
+        [4n, 13n, 8192n],
+        [4n, 7n, 7n],
+        [4n, 2n, 7n],
+        [70n, 9n, 208n],
+        [10n, 9n, 0n],
+        [5n, "e", "rt_unwind_return"],
+        [4n, 11n, 2n],
+        [71n, 216n, 11n],
+        [2n, 10n, 9n, 16n],
+        [71n, 224n, 10n],
+        [2n, 10n, 9n, 0n],
+        [71n, 208n, 10n],
+        [2n, 5n, 9n, 8n],
+        [2n, 4n, 9n, 16n],
+        [2n, 11n, 9n, 24n],
+        [1n, 0n, 7n],
+        [60n, 11n]
+      ]),
+      "h.catch-ret unwind tail while r12/r13 borrowed"
+    ],
+    [
+      "v2-neg-user-call-tc-launder",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v2n23a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2n23a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [70n, 7n, 0n],
+            [9n, "xfn_v2n23b"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v2n23b",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_v2n23b"], [4n, 0n, 0n], [3n, 7n, 320n, 0n], [4n, 0n, 7n], [21n]]
+        ]
+      ]),
+      "thread-context pointer passed in rdi to xfn_v2n23b"
+    ],
+    [
+      "v2-neg-user-call-frame-launder",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v2n24a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2n24a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [14n, 7n, 5n, 8n],
+            [9n, "xfn_v2n24b"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v2n24b",
+          0n,
+          80n,
+          true,
+          [[0n, "xfn_v2n24b"], [4n, 0n, 0n], [3n, 7n, 0n, 0n], [4n, 0n, 7n], [21n]]
+        ]
+      ]),
+      "frame pointer passed in rdi to xfn_v2n24b"
+    ],
+    [
+      "v2-neg-ret-tc-launder",
+      null,
+      xavPolFnsDump([
+        ["xfn_v2n25a", 0n, 80n, true, [[0n, "xfn_v2n25a"], [70n, 0n, 0n], [21n]]],
+        [
+          "xfn_v2n25b",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2n25b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v2n25a"],
+            [4n, 6n, 0n],
+            [3n, 0n, 320n, 6n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "thread-context pointer passed in rax to <return>"
+    ],
+    [
+      "v2-neg-ret-mv-tc-launder",
+      null,
+      xavPolDump("xfn_v2n26", 0n, [
+        [0n, "xfn_v2n26"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 7n],
+        [70n, 2n, 0n],
+        [4n, 11n, 2n],
+        [71n, 216n, 11n],
+        [14n, 11n, 5n, 16n],
+        [71n, 224n, 11n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "thread-context pointer passed in rdx to <mv-return>"
+    ],
+    [
+      "v2-neg-clob-dead-rdx-deref",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v2n27a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2n27a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v2n27b"],
+            [4n, 6n, 0n],
+            [3n, 2n, 320n, 6n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v2n27b", 0n, 80n, true, [[0n, "xfn_v2n27b"], [70n, 2n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "memory access through call-clobbered register rdx"
+    ],
+    [
+      "v2-neg-clob-dead-spill-reload",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v2n28a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v2n28a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 16n],
+            [9n, "xfn_v2n28b"],
+            [3n, 5n, -16n, 6n],
+            [2n, 10n, 5n, -16n],
+            [4n, 7n, 0n],
+            [3n, 10n, 320n, 7n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v2n28b", 0n, 80n, true, [[0n, "xfn_v2n28b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "memory access through call-clobbered register r10"
+    ]
+  ];
+}
+
+/**
+ * Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
+ * reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
+ */
+// local
+function xavPolV3Chain(i: bigint, n: bigint, acc: readonly unknown[]): readonly unknown[] {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    const nm = ("xfn_v3c" + al_str(i));
+    return xavPolV3Chain(al_wrap((i - 1n)), n, cons(
+      [
+        nm,
+        0n,
+        80n,
+        true,
+        (
+          (i === al_wrap((n - 1n)))
+            ? [[0n, nm], [1n, 0n, 6n], [21n]]
+            : [
+              [0n, nm],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, ("xfn_v3c" + al_str(al_wrap((i + 1n))))],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+        )
+      ],
+      acc
+    ));
+  }
+}
+
+/** Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded. */
+// local
+function xavPolPosV3Cases(): readonly unknown[] {
+  return [
+    [
+      "v3-pos-tg-dead-unread",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_v3p1a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3p1a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3p1h"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [4n, 7n, 7n],
+            [15n, 11n, "xfn_v3p1g"],
+            [7n, "rt_tail_guard"]
+          ]
+        ],
+        ["xfn_v3p1h", 0n, 80n, true, [[0n, "xfn_v3p1h"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]],
+        ["xfn_v3p1g", 0n, 80n, true, [[0n, "xfn_v3p1g"], [1n, 0n, 7n], [21n]]]
+      ])
+    ],
+    [
+      "v3-pos-tailjmp-dead-unread",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_v3p2a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3p2a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3p2h"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [4n, 7n, 7n],
+            [7n, "xfn_v3p2g"]
+          ]
+        ],
+        ["xfn_v3p2h", 0n, 80n, true, [[0n, "xfn_v3p2h"], [70n, 6n, 0n], [70n, 1n, 0n], [4n, 0n, 7n], [21n]]],
+        ["xfn_v3p2g", 0n, 80n, true, [[0n, "xfn_v3p2g"], [1n, 0n, 7n], [21n]]]
+      ])
+    ],
+    [
+      "v3-pos-clo-arity-guarded",
+      true,
+      xavPolFnsDump([
+        [
+          "xfn_v3p3a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3p3a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3p3h"],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3p3f"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3p3h", 0n, 80n, true, [[0n, "xfn_v3p3h"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]],
+        [
+          "xfn_v3p3f",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3p3f"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [2n, 10n, 7n, 12n],
+            [10n, 10n, 0n],
+            [5n, "ne", "rt_type_err"],
+            [1n, 10n, 7n],
+            [2n, 0n, 10n, 4n],
+            [59n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ])
+    ],
+    [
+      "v3-pos-ffi-allowlisted",
+      null,
+      xavPolDump("xfn_v3p4", 0n, [
+        [0n, "xfn_v3p4"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [9n, "rt_ffi_null_ptr"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ]
+  ];
+}
+
+/** Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port). */
+// local
+function xavPolNegV3Cases(): readonly unknown[] {
+  return [
+    [
+      "v3-neg-arity-xxh64-rcx",
+      null,
+      xavPolDump("xfn_v3n1", 0n, [
+        [0n, "xfn_v3n1"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 7n],
+        [4n, 6n, 7n],
+        [4n, 2n, 7n],
+        [70n, 1n, 0n],
+        [9n, "rt_b_bytes_xxh64"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "thread-context pointer passed in rcx to rt_b_bytes_xxh64"
+    ],
+    [
+      "v3-neg-trap-leaf-rsp-reload",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n2a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n2a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [70n, 7n, 0n],
+            [9n, "xfn_v3n2b"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v3n2b",
+          1n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n2b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1n],
+            [12n, 4n, 8n],
+            [3n, 5n, -16n, 7n],
+            [7n, ".Lv3n2"],
+            [0n, ".Lv3n2"],
+            [2n, 0n, 4n, 0n],
+            [3n, 0n, 0n, 0n],
+            [9n, "rt_type_err"]
+          ]
+        ]
+      ]),
+      "thread-context pointer passed in rdi to xfn_v3n2b"
+    ],
+    [
+      "v3-neg-long-chain-liveness",
+      null,
+      xavPolFnsDump(cons(
+        [
+          "xfn_v3n3",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n3"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [70n, 6n, 0n],
+            [9n, "xfn_v3c0"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        xavPolV3Chain(19n, 20n, null)
+      )),
+      "thread-context pointer passed in rsi to xfn_v3c0"
+    ],
+    [
+      "v3-neg-mvmin-indirect-tail",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n4a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n4a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 0n],
+            [9n, "xfn_v3n4b"],
+            [1n, 0n, 2n],
+            [150n, 224n, 0n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v3n4b",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n4b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [10n, 7n, 0n],
+            [5n, "e", ".Lv3n4"],
+            [4n, 0n, 8n],
+            [4n, 2n, 16n],
+            [4n, 11n, 2n],
+            [71n, 216n, 11n],
+            [14n, 11n, 5n, 16n],
+            [71n, 224n, 11n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n],
+            [0n, ".Lv3n4"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [2n, 11n, 7n, 8n],
+            [60n, 11n]
+          ]
+        ]
+      ]),
+      "call-clobbered register passed in rax to <return>"
+    ],
+    [
+      "v3-neg-mv-publish-then-call",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n5a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n5a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 0n, 8n],
+            [4n, 2n, 16n],
+            [4n, 11n, 2n],
+            [71n, 216n, 11n],
+            [14n, 11n, 5n, 16n],
+            [71n, 224n, 11n],
+            [9n, "xfn_v3n5b"],
+            [4n, 0n, 8n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3n5b", 0n, 80n, true, [[0n, "xfn_v3n5b"], [4n, 0n, 7n], [21n]]]
+      ]),
+      "call-clobbered register returned via published MV return"
+    ],
+    [
+      "v3-neg-unwind-deliver-dead-rdi",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n6a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n6a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v3n6b"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [7n, "rt_unwind_return"]
+          ]
+        ],
+        ["xfn_v3n6b", 0n, 80n, true, [[0n, "xfn_v3n6b"], [70n, 7n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "catch-return value rdi is a call-clobbered dead register"
+    ],
+    [
+      "v3-neg-handler-dead-rsi",
+      null,
+      xavPolDump("xfn_v3n7", 0n, append(
+        [[0n, "xfn_v3n7"], [18n, 5n], [1n, 5n, 4n], [20n, 0n]],
+        append(
+          xavAmirCatchEnterSeq(12n, 9n, 11n),
+          [[4n, 7n, 7n], [4n, 6n, 7n], [9n, "rt_type_err"], [0n, 12n], [2n, 0n, 6n, 0n], [9n, "rt_type_err"]]
+        )
+      )),
+      "memory access through call-clobbered register rsi"
+    ],
+    [
+      "v3-neg-tg-forward-dead",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n8a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n8a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [9n, "xfn_v3n8h"],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [4n, 7n, 7n],
+            [15n, 11n, "xfn_v3n8g"],
+            [7n, "rt_tail_guard"]
+          ]
+        ],
+        ["xfn_v3n8h", 0n, 80n, true, [[0n, "xfn_v3n8h"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]],
+        ["xfn_v3n8g", 0n, 80n, true, [[0n, "xfn_v3n8g"], [1n, 0n, 6n], [21n]]]
+      ]),
+      "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g"
+    ],
+    [
+      "v3-neg-rep-movs-dead-rcx",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n9a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n9a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v3n9b"],
+            [4n, 6n, 4096n],
+            [4n, 7n, 8192n],
+            [54n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3n9b", 0n, 80n, true, [[0n, "xfn_v3n9b"], [4n, 0n, 7n], [21n]]]
+      ]),
+      "rep movs through call-clobbered rcx/rsi/rdi"
+    ],
+    [
+      "v3-neg-clob-partial-reload",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n10a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n10a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 16n],
+            [9n, "xfn_v3n10b"],
+            [3n, 5n, -16n, 6n],
+            [38n, 0n, 5n, -16n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3n10b", 0n, 80n, true, [[0n, "xfn_v3n10b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "partial, vector or atomic access to a call-clobbered spill slot"
+    ],
+    [
+      "v3-neg-clob-xchg-reload",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n11a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n11a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 16n],
+            [9n, "xfn_v3n11b"],
+            [3n, 5n, -16n, 6n],
+            [4n, 0n, 7n],
+            [73n, 5n, -16n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        ["xfn_v3n11b", 0n, 80n, true, [[0n, "xfn_v3n11b"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+      ]),
+      "partial, vector or atomic access to a call-clobbered spill slot"
+    ],
+    [
+      "v3-neg-clo-arity-unguarded",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n12a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n12a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 7n, 7n],
+            [70n, 6n, 0n],
+            [9n, "xfn_v3n12f"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v3n12f",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n12f"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [2n, 10n, 7n, 12n],
+            [10n, 10n, 0n],
+            [2n, 0n, 7n, 4n],
+            [59n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "thread-context pointer passed in rsi to xfn_v3n12f"
+    ],
+    [
+      "v3-neg-mv-count-overwritten",
+      null,
+      xavPolFnsDump([
+        [
+          "xfn_v3n13a",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n13a"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, "xfn_v3n13b"],
+            [4n, 6n, 0n],
+            [3n, 2n, 320n, 6n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [
+          "xfn_v3n13b",
+          0n,
+          80n,
+          true,
+          [
+            [0n, "xfn_v3n13b"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 0n, 8n],
+            [70n, 2n, 0n],
+            [4n, 1n, 16n],
+            [4n, 8n, 16n],
+            [150n, 216n, 4n],
+            [14n, 11n, 5n, 16n],
+            [71n, 224n, 11n],
+            [150n, 216n, 1n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]),
+      "memory access through call-clobbered register rdx"
+    ],
+    [
+      "v3-neg-ffi-not-allowlisted",
+      null,
+      xavPolDump("xfn_v3n14", 0n, [
+        [0n, "xfn_v3n14"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [9n, "rt_ffi_trap_msg"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "non-user-callable runtime routine: rt_ffi_trap_msg"
+    ]
+  ];
+}
+
+/** Advance deterministic 31-bit LCG state for reproducible adversarial MIR fuzz generation. */
+// local
+function xavFuzzNext(s: bigint): bigint {
+  return (al_wrap((al_wrap((s * 1103515245n)) + 12345n)) & 2147483647n);
+}
+
+/** Pick an element from non-empty list `xs` indexed by `s mod (len xs)`. */
+// local
+function xavFuzzPick(xs: readonly unknown[], s: bigint): unknown {
+  return nth(al_mod(s, xavListLen(xs)), xs);
+}
+
+/** Family A generator: craft an unsound jump-table dispatch with randomized index reg, clobber op, or bad guard. */
+// local
+function xavFuzzGenJtblNeg(i: bigint, s: bigint): readonly unknown[] {
+  const s1 = xavFuzzNext(s);
+  const s2 = xavFuzzNext(s1);
+  const ireg = xavFuzzPick([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], s);
+  const mode = al_mod(s1, 5n);
+  const fname = ("xfn_fza_" + al_str(i));
+  const tlbl = ("xjtbl_fza_" + al_str(i));
+  const albl = ("xjta_fza_" + al_str(i));
+  const dlbl = ("xjtd_fza_" + al_str(i));
+  const span = al_wrap((2n + al_mod(s2, 4n)));
+  const clobIns = xavFuzzPick([
+    [183n, ireg, 1n],
+    [145n, 8n, ireg, ireg],
+    [145n, 32n, ireg, ireg],
+    [140n, "e", ireg],
+    [36n, ireg, 1n],
+    [34n, ireg, 1n],
+    [11n, ireg, 1n],
+    [12n, ireg, 1n],
+    [56n, ireg, ireg],
+    [137n, ireg, 3n],
+    [138n, ireg],
+    [61n, ireg],
+    [62n, ireg]
+  ], s2);
+  const badCc = xavFuzzPick(["g", "ge", "l", "le", "ne", "s", "ns", "o", "no"], s2);
+  const guardSeq = (() => {
+    switch (mode) {
+      case 0n:
+      {
+        return [[10n, ireg, span], [5n, "ae", dlbl], clobIns];
+      }
+      case 1n:
+      {
+        return [[10n, ireg, span], [5n, badCc, dlbl]];
+      }
+      case 2n:
+      {
+        return [[10n, ireg, al_wrap((span + 1n))], [5n, "ae", dlbl]];
+      }
+      case 3n:
+      {
+        return [[10n, ireg, -1n], [5n, "ae", dlbl]];
+      }
+      default:
+      {
+        return [[13n, ireg, al_wrap((span - 1n))]];
+      }
+    }
+  })();
+  const slots = xavFuzzMkSlots(span, albl, dlbl, null);
+  return xavPolJtblDump(fname, 0n, append(
+    [[0n, fname], [18n, 5n], [1n, 5n, 4n], [20n, 0n]],
+    guardSeq,
+    [
+      [15n, 11n, tlbl],
+      [44n, 11n, 11n, ireg],
+      [60n, 11n],
+      [0n, albl],
+      [4n, 0n, 7n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n],
+      [0n, dlbl],
+      [4n, 0n, 15n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ]
+  ), [cons(tlbl, slots)]);
+}
+
+/** Build a jump-table target list of length `span` alternating `albl` and `dlbl`. */
+// local
+function xavFuzzMkSlots(span: bigint, albl: string, dlbl: string, acc: readonly unknown[]): readonly unknown[] {
+  if ((span <= 0n)) {
+    return acc;
+  } else {
+    return xavFuzzMkSlots(al_wrap((span - 1n)), albl, dlbl, cons(((span === 1n) ? dlbl : albl), acc));
+  }
+}
+
+/** Family B generator: craft a forbidden Tier A internal or Tier B --strict-unpriv transfer/data-word bypass. */
+// local
+function xavFuzzGenSymNeg(i: bigint, s: bigint): [boolean, readonly unknown[]] {
+  const s1 = xavFuzzNext(s);
+  const strictOnly = al_bool((al_mod(s, 2n) === 1n));
+  const fname = ("xfn_fzb_" + al_str(i));
+  const tierABad = [
+    "rt_pal_mprotect",
+    "rt_gc_run",
+    "rt_sha256_blocks_shani",
+    "rt_crc32c_hw",
+    "rt_cstr_to_num",
+    "rt_acr_tcp_read_core",
+    "rt_acr_node_write_frame",
+    "rt_acr_recv_mbox_impl",
+    "rt_ffi_memcpy_raw",
+    "rt_ffi_cleanup_free_node",
+    "rt_w1s_mmap_anon",
+    "rt_w2s_install_jit"
+  ];
+  const tierBBad = [
+    "rt_ffi_read_u8",
+    "rt_b_write_file",
+    "rt_b_sys_exec",
+    "rt_b_par_run",
+    "rt_acr_spawn",
+    "std_xfn:print_line",
+    "o9a_xfn_evil"
+  ];
+  const tierBLrip = [
+    "rt_clo_write_file",
+    "rt_clo_sys_exec",
+    "std_xclo:write_file",
+    "xclo:ext_io",
+    "std_xfn:print_line",
+    "std_xjtbl_1"
+  ];
+  const opMode = al_mod(s1, 4n);
+  if (al_truthy(strictOnly)) {
+    return cons(
+      true,
+      xavPolDump(fname, 0n, (() => {
+        switch (opMode) {
+          case 0n:
+          {
+            return [
+              [0n, fname],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 0n, 39n],
+              [53n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ];
+          }
+          case 1n:
+          {
+            return [
+              [0n, fname],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, xavFuzzPick(tierBBad, s1)],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ];
+          }
+          case 2n:
+          {
+            return [
+              [0n, fname],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [15n, 0n, xavFuzzPick(tierBLrip, s1)],
+              [11n, 0n, 4n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ];
+          }
+          default:
+          {
+            return [
+              [0n, fname],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n],
+              [47n, xavFuzzPick(tierBLrip, s1)]
+            ];
+          }
+        }
+      })())
+    );
+  } else {
+    return cons(
+      null,
+      xavPolDump(fname, 0n, [
+        [0n, fname],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [9n, xavFuzzPick(tierABad, s1)],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    );
+  }
+}
+
+/** Family C generator: craft an unsound staged-array call violating count, alignment, rsp, header, or raw-slot bounds. */
+// local
+function xavFuzzGenStagedNeg(i: bigint, s: bigint): readonly unknown[] {
+  const s1 = xavFuzzNext(s);
+  const fname = ("xfn_fzc_" + al_str(i));
+  const tgt = xavFuzzPick([
+    "rt_b_vec",
+    "rt_b_list",
+    "rt_b_add",
+    "rt_b_apply",
+    "rt_b_funcall",
+    "rt_b_fx_sub_v",
+    "rt_b_error",
+    "rt_call_clo"
+  ], s);
+  const isClo = al_equal(tgt, "rt_call_clo");
+  const creg = (al_truthy(isClo) ? 6n : 7n);
+  const breg = (al_truthy(isClo) ? 2n : 6n);
+  const mode = al_mod(s1, 6n);
+  const setup = (() => {
+    switch (mode) {
+      case 0n:
+      {
+        return [[20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, creg, 2n], [14n, breg, 5n, -16n]];
+      }
+      case 1n:
+      {
+        return [[20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, creg, -1n], [14n, breg, 5n, -16n]];
+      }
+      case 2n:
+      {
+        return [[20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, creg, 2147483647n], [14n, breg, 5n, -16n]];
+      }
+      case 3n:
+      {
+        return [
+          [20n, 2n],
+          [12n, 4n, 16n],
+          [142n, 5n, -16n, 7n],
+          [142n, 5n, -24n, 7n],
+          [4n, creg, 1n],
+          [14n, breg, 5n, -20n]
+        ];
+      }
+      case 4n:
+      {
+        return [[20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [4n, creg, 1n], [4n, breg, 4096n]];
+      }
+      default:
+      {
+        return [[20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 1n], [4n, creg, 1n], [14n, breg, 5n, -16n]];
+      }
+    }
+  })();
+  return xavPolDump(fname, 1n, append(
+    [[0n, fname], [18n, 5n], [1n, 5n, 4n]],
+    setup,
+    [[9n, tgt], [4n, 0n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]]
+  ));
+}
+
+/** Family D generator: craft a 2-function provenance or call-clobber smuggling attack. */
+// local
+function xavFuzzGenProvNeg(i: bigint, s: bigint): readonly unknown[] {
+  const s1 = xavFuzzNext(s);
+  const fa = ("xfn_fzd_a_" + al_str(i));
+  const fb = ("xfn_fzd_b_" + al_str(i));
+  const areg = xavFuzzPick([7n, 6n, 2n, 1n, 8n, 9n], s);
+  const mode = al_mod(s1, 4n);
+  switch (mode) {
+    case 0n:
+    {
+      return xavPolFnsDump([
+        [
+          fa,
+          0n,
+          80n,
+          true,
+          [
+            [0n, fa],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [70n, areg, 0n],
+            [9n, fb],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [fb, 0n, 80n, true, [[0n, fb], [4n, 0n, 0n], [3n, areg, 320n, 0n], [4n, 0n, 7n], [21n]]]
+      ]);
+    }
+    case 1n:
+    {
+      return xavPolFnsDump([
+        [
+          fa,
+          0n,
+          80n,
+          true,
+          [
+            [0n, fa],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [14n, areg, 5n, 8n],
+            [9n, fb],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [fb, 0n, 80n, true, [[0n, fb], [4n, 0n, 0n], [3n, areg, 0n, 0n], [4n, 0n, 7n], [21n]]]
+      ]);
+    }
+    case 2n:
+    {
+      return xavPolFnsDump([
+        [fa, 0n, 80n, true, [[0n, fa], [70n, 0n, 0n], [21n]]],
+        [
+          fb,
+          0n,
+          80n,
+          true,
+          [
+            [0n, fb],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, fa],
+            [4n, 6n, 0n],
+            [3n, 0n, 320n, 6n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ]
+      ]);
+    }
+    default:
+    {
+      return xavPolFnsDump([
+        [
+          fa,
+          0n,
+          80n,
+          true,
+          [
+            [0n, fa],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [9n, fb],
+            [4n, 11n, 0n],
+            [3n, areg, 320n, 11n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        ],
+        [fb, 0n, 80n, true, [[0n, fb], [70n, areg, 0n], [4n, 0n, 7n], [21n]]]
+      ]);
+    }
+  }
+}
+
+/** Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv). */
+// local
+function xavFuzzGenValidPos(i: bigint, s: bigint): readonly unknown[] {
+  const s1 = xavFuzzNext(s);
+  const fname = ("xfn_fze_" + al_str(i));
+  const tlbl = ("xjtbl_fze_" + al_str(i));
+  const albl = ("xjta_fze_" + al_str(i));
+  const dlbl = ("xjtd_fze_" + al_str(i));
+  const ireg = xavFuzzPick([0n, 1n, 2n, 6n, 7n, 8n, 9n, 10n], s);
+  const mode = al_mod(s1, 4n);
+  switch (mode) {
+    case 0n:
+    {
+      const span = al_wrap((2n + al_mod(s, 5n)));
+      return xavPolJtblDump(fname, 0n, [
+        [0n, fname],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [10n, ireg, span],
+        [5n, "ae", dlbl],
+        [15n, 11n, tlbl],
+        [44n, 11n, 11n, ireg],
+        [60n, 11n],
+        [0n, albl],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, dlbl],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [cons(tlbl, xavFuzzMkSlots(span, albl, dlbl, null))]);
+    }
+    case 1n:
+    {
+      return xavPolJtblDump(fname, 0n, [
+        [0n, fname],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [31n, ireg, 3n],
+        [15n, 11n, tlbl],
+        [44n, 11n, 11n, ireg],
+        [60n, 11n],
+        [0n, albl],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, dlbl],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [cons(tlbl, xavFuzzMkSlots(4n, albl, dlbl, null))]);
+    }
+    case 2n:
+    {
+      return xavPolDump(fname, 2n, [
+        [0n, fname],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [12n, 4n, 16n],
+        [142n, 5n, -16n, 7n],
+        [142n, 5n, -24n, 8n],
+        [4n, 7n, 2n],
+        [14n, 6n, 5n, -24n],
+        [9n, "rt_b_vec"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]);
+    }
+    default:
+    {
+      return xavPolDump(fname, 0n, [
+        [0n, fname],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [12n, 4n, 16n],
+        [15n, 11n, "xstr_fze"],
+        [10n, ireg, 7n],
+        [140n, "e", 11n],
+        [141n, 11n],
+        [3n, 5n, -16n, 11n],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]);
+    }
+  }
+}
+
+/** Execute `n` deterministic fuzz seeds across Families A-E, failing closed on any unsound accept or false reject. */
+// local
+function xavPolFuzzLoop(i: bigint, s: bigint, rtA: readonly unknown[], rtB: readonly unknown[]): [boolean, bigint, string | null] {
+  if ((i >= 160n)) {
+    return [true, i, null];
+  } else {
+    const s1 = xavFuzzNext(s);
+    if ((i < 40n)) {
+      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(xavFuzzGenJtblNeg(i, s), rtA);
+      if (al_truthy(ok)) {
+        return [null, i, ("V2 fuzz Family A unexpectedly passed seed=" + al_str(i))];
+      } else {
+        return xavPolFuzzLoop(al_wrap((i + 1n)), s1, rtA, rtB);
+      }
+    } else if ((i < 80n)) {
+      const c = xavFuzzGenSymNeg(i, s);
+      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(tail(c), (al_truthy(head(c)) ? rtB : rtA));
+      if (al_truthy(ok)) {
+        return [null, i, ("V2 fuzz Family B unexpectedly passed seed=" + al_str(i))];
+      } else {
+        return xavPolFuzzLoop(al_wrap((i + 1n)), s1, rtA, rtB);
+      }
+    } else if ((i < 110n)) {
+      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(xavFuzzGenStagedNeg(i, s), rtA);
+      if (al_truthy(ok)) {
+        return [null, i, ("V2 fuzz Family C unexpectedly passed seed=" + al_str(i))];
+      } else {
+        return xavPolFuzzLoop(al_wrap((i + 1n)), s1, rtA, rtB);
+      }
+    } else if ((i < 140n)) {
+      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(xavFuzzGenProvNeg(i, s), rtA);
+      if (al_truthy(ok)) {
+        return [null, i, ("V2 fuzz Family D unexpectedly passed seed=" + al_str(i))];
+      } else {
+        return xavPolFuzzLoop(al_wrap((i + 1n)), s1, rtA, rtB);
+      }
+    } else {
+      const d = xavFuzzGenValidPos(i, s);
+      const [ok1, m1, _a1, _f1, _i1] = xavVerifyAirFormRt(d, rtA);
+      if ((ok1 === null)) {
+        return [null, i, ("V2 fuzz Family E failed Tier A seed=" + al_str(i) + " -> " + m1)];
+      } else {
+        const [ok2, m2, _a2, _f2, _i2] = xavVerifyAirFormRt(d, rtB);
+        if ((ok2 === null)) {
+          return [null, i, ("V2 fuzz Family E failed Tier B seed=" + al_str(i) + " -> " + m2)];
+        } else {
+          return xavPolFuzzLoop(al_wrap((i + 1n)), s1, rtA, rtB);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
+ * the 160-seed adversarial fuzzer).
+ */
 export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
   const rtB = xavMakeRtTablesOpts(true);
-  const negs = append(xavPolNegJtblCases(), xavPolNegCallCases());
+  const poss = append(xavPolPosCases(), append(xavPolPosV2Cases(), xavPolPosV3Cases()));
+  const negs = append(
+    xavPolNegJtblCases(),
+    append(
+      xavPolNegCallCases(),
+      append(xavPolNegV2JtblCases(), append(xavPolNegV2PolicyCases(), xavPolNegV3Cases()))
+    )
+  );
   const [oku, erru] = xavRunRslotsUbndUnitTests(rtA);
   if ((oku === null)) {
     return [null, 0n, 0n, erru];
   } else {
-    const [okp, np, errp] = xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0n);
+    const [okp, np, errp] = xavRunPolPosLoop(poss, rtA, rtB, 0n);
     if ((okp === null)) {
       return [null, 0n, 0n, errp];
     } else {
@@ -844,7 +2776,12 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
       if ((okn === null)) {
         return [null, np, nn, errn];
       } else {
-        return [true, np, nn, null];
+        const [okf, nf, errf] = xavPolFuzzLoop(0n, 20261206n, rtA, rtB);
+        if ((okf === null)) {
+          return [null, np, al_wrap((nn + nf)), errf];
+        } else {
+          return [true, np, al_wrap((nn + nf)), null];
+        }
       }
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 67 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -465,6 +465,12 @@ func xavAmirStepRegs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	}()
 	if (!(alEqual(rerr, ""))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ", rerr))
+	} else if ((!(xavCdDead(alAt(st, 13)) == 0)) &&
+		(!(alEqual(xavAmirClobDeadErr(ins, mkind, base, rsp, framed, fpm, xavCdDead(alAt(st, 13))), "")))) {
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ", xavAmirClobDeadErr(ins, mkind, base, rsp, framed, fpm, xavCdDead(alAt(st, 13)))))
+	} else if ((!((alAt(st, 13) & 1048576) == 0)) &&
+		(!(alEqual(xavAmirClobSlotErr(ins, mkind, base, disp, width, rsp, framed, fpm, alAt(st, 6)), "")))) {
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": ", xavAmirClobSlotErr(ins, mkind, base, disp, width, rsp, framed, fpm, alAt(st, 6))))
 	} else if ((!((wmask & 8192) == 0)) && (!(alTruthy(xavAmirNhrSavedP(fpm, 13))))) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden write to nursery limit reg r13"))
 	} else if ((!((wmask & 4096) == 0)) &&
@@ -751,13 +757,26 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 			fpm,
 		)
 		fpm1 := xavAmirStepFpmFast(ins, prevIns, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3)
+		cd1 := xavAmirClobDeadStep(
+			ins,
+			prevIns,
+			rsp,
+			framed,
+			rslots,
+			fpm,
+			alAt(st, 13),
+			alAt(st, 11),
+			alAt(st, 12),
+			rmask,
+			wmask,
+		)
 		if ((op == 18) || (op == 20) || (op == 19)) {
-			return xavAmirStepPushPop(ins, st, fnName, idx, metaNgc, f4, soffs1, am1, b1, aux1, fpm1)
+			return xavAmirStepPushPop(ins, st, fnName, idx, metaNgc, f4, soffs1, am1, b1, aux1, fpm1, cd1)
 		} else if (((op == 1) && (xavI1(ins) == 5) && (xavI2(ins) == 4)) ||
 			((op == 1) && (xavI1(ins) == 4) && (xavI2(ins) == 5)) ||
 			((op == 12) && (xavI1(ins) == 4)) ||
 			((op == 11) && (xavI1(ins) == 4))) {
-			return xavAmirStepRsp(ins, st, fnName, idx, f4, soffs1, am1, b1, aux1, fpm1)
+			return xavAmirStepRsp(ins, st, fnName, idx, f4, soffs1, am1, b1, aux1, fpm1, cd1)
 		} else if ((op == 9) || (op == 59)) {
 			return xavAmirStepCall(ins, st, fnName, idx, metaNgc, rtTbls, f4, soffs1, am1, b1, aux1)
 		} else {
@@ -772,6 +791,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				idx,
 				l2b,
 				codeLbls,
+				rtTbls,
 				(wmask | (func() any { if alTruthy(isJtblLast) { return 65536 }; return 0 }() | func() any { if alTruthy(mvCmovP) { return 131072 }; return 0 }())),
 				f4,
 				soffs1,
@@ -779,6 +799,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 				b1,
 				aux1,
 				fpm1,
+				cd1,
 			)
 		}
 	}
@@ -787,7 +808,7 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 // Transfer for push r (18), push-i (20) and pop r (19): frame-slot, saved-register and prologue checks plus the
 // pushed or popped slot's value kind.
 // local
-func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc any, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap) any {
+func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc any, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap, cd1 int64) any {
 	op := alHead(ins)
 	rsp := alAt(st, 0)
 	nslots := alAt(st, 1)
@@ -871,7 +892,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 					return rslots
 				}
 			}()
-			return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1, nfx, fpm1, ubnds, um), nil)
+			return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1, nfx, fpm1, ubnds, um, cd1), nil)
 		}
 	} else if (op == 20) {
 		imm := xavI1(ins)
@@ -895,6 +916,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 					alPut(fpm1, 38, nhrMeta),
 					ubnds,
 					um,
+					cd1,
 				), nil)
 			} else if (imm < 0) {
 				return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": negative prologue nslots ", alStr(imm)))
@@ -914,6 +936,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 					fpm1,
 					ubnds,
 					um,
+					cd1,
 				), nil)
 			}
 		} else if (alTruthy(framed) &&
@@ -935,7 +958,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 					return rslots
 				}
 			}()
-			return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1, nfx, fpm1, ubnds, um), nil)
+			return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), nil)
 		}
 	} else if (op == 19) {
 		r := xavI1(ins)
@@ -1011,6 +1034,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 				func() any { if (r == 5) { return xavAmirNhrTeardownFpm(fpm1) }; return fpm1 }(),
 				ubnds,
 				um,
+				cd1,
 			), nil)
 		}
 	} else {
@@ -1020,7 +1044,7 @@ func xavAmirStepPushPop(ins []any, st XaiAmirSt, fnName string, idx int64, metaN
 
 // Transfer for the rsp/rbp frame moves (mov rbp,rsp / mov rsp,rbp) and rsp arithmetic (sub/add rsp, k).
 // local
-func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap) any {
+func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap, cd1 int64) any {
 	op := alHead(ins)
 	rsp := alAt(st, 0)
 	nslots := alAt(st, 1)
@@ -1050,6 +1074,7 @@ func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64,
 			fpm1,
 			ubnds,
 			um,
+			cd1,
 		), nil)
 	} else if ((op == 1) && (xavI1(ins) == 4) && (xavI2(ins) == 5)) {
 		if (!(alTruthy(framed) && alTruthy(rbpSaved))) {
@@ -1069,6 +1094,7 @@ func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64,
 				xavAmirNhrTeardownFpm(fpm1),
 				ubnds,
 				um,
+				cd1,
 			), nil)
 		}
 	} else if ((op == 12) && (xavI1(ins) == 4)) {
@@ -1095,6 +1121,7 @@ func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64,
 				fpm1,
 				ubnds,
 				um,
+				cd1,
 			), nil)
 		}
 	} else if ((op == 11) && (xavI1(ins) == 4)) {
@@ -1138,6 +1165,7 @@ func xavAmirStepRsp(ins []any, st XaiAmirSt, fnName string, idx int64, f4 int64,
 				fpm1,
 				ubnds,
 				um,
+				cd1,
 			), nil)
 		}
 	} else {
@@ -1170,6 +1198,7 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 		op,
 		func() any { if (op == 59) { return xavI1(ins) }; return tgt }(),
 		st,
+		rtTbls,
 		fnName,
 		idx,
 	)
@@ -1227,7 +1256,11 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 	} else if (!(alEqual(perr, ""))) {
 		return alValues(nil, st, perr)
 	} else {
-		gset, _gclr, _xset, _xclr := xavCallClobberMasks(tgt, rtTbls, map[any]any{})
+		gset, gclr, _xset, _xclr := xavCallClobberMasks(
+	tgt,
+	rtTbls,
+	func() any { if (xavListLen(rtTbls) >= 9) { return nth(8, rtTbls) }; return map[any]any{} }(),
+)
 		isAllocCall := (alEqual(tgt, "rt_alloc") || alEqual(tgt, "rt_alloc_slow"))
 		isF64abiTgt := alAnd(stringp(tgt), func() any { return xavStrEndsWithP(tgt, "$f64") })
 		isUserCall := alAnd((!alTruthy(isF64abiTgt)), func() any { return xavMvUserCallP(tgt) })
@@ -1246,18 +1279,20 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 			}
 		}()
 		naux := xavAmirPackAux(0, nauxFx, 0)
-		nnfx0 := (nfx & ((gset ^ 65535) & 65535))
+		wcall := (gset | gclr)
+		nnfx0 := (nfx & ((wcall ^ 65535) & 65535))
 		nnfx := xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt))
 		nfpm := func() any {
 			if (alLen(fpm) == 0) {
 				return fpm
 			} else {
 				return xavAmirLlblClr(
-					xavFpmCatchChanged(xavFpmDelMask(fpm, (gset | 1))),
-					func() any { if alEqual(tgt, "rt_tail_guard_chk") { return 0 }; return 1 }(),
+					xavFpmCatchChanged(xavFpmDelMask(fpm, wcall)),
+					func() any { if alEqual(tgt, "rt_tail_guard_chk") { return 0 }; return gclr }(),
 				)
 			}
 		}()
+		ncd := xavAmirCallDeadCd(alAt(st, 13), tgt, gset, gclr)
 		nflCall := func() any {
 			fc := xavFlagClr(f4, 31232)
 			if alTruthy(isUserCall) {
@@ -1266,7 +1301,7 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 				return fc
 			}
 		}()
-		nub, num := func() any { if (um == 0) { return alValues(ubnds, 0) }; return xavUbndDelMask(ubnds, um, (gset | 1)) }()
+		nub, num := func() any { if (um == 0) { return alValues(ubnds, 0) }; return xavUbndDelMask(ubnds, um, wcall) }()
 		return alValues(true, xavAmirMkSt(
 			rsp,
 			nslots,
@@ -1281,14 +1316,32 @@ func xavAmirStepCall(ins []any, st XaiAmirSt, fnName string, idx int64, metaNgc 
 			nfpm,
 			nub,
 			num,
+			ncd,
 		), nil)
+	}
+}
+
+// Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
+// call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
+// the call turns bad, since the callee may leave rdx/rcx/r8 garbage under a still-valid marker.
+// local
+func xavAmirCallDeadCd(cd int64, tgt any, gset int64, gclr int64) int64 {
+	c0 := xavCdDead(cd)
+	cprev := (c0 & ((gclr ^ 65535) & 65535))
+	c1 := func() any { if alTruthy(xavMvUserCallP(tgt)) { return (cprev | gset) }; return cprev }()
+	mv0 := xavCdMv(cd)
+	mv1 := func() any { if ((mv0 & 7) >= 2) { return (mv0 | 8) }; return 0 }()
+	if ((c1 == c0) && (mv1 == mv0)) {
+		return cd
+	} else {
+		return xavCdPack(c1, mv1, cd)
 	}
 }
 
 // Transfer for conditional tail jcc, ret (21), jmp (7/8) and jmp-r (60) R3 checks; every other instruction updates
 // the value kinds and raw slots (xav-amir-update-vkind). `wm-fl` packs wmask (0..15), is-jtbl-last (bit 16), mv-cmov-p (bit 17).
 // local
-func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx int64, st XaiAmirSt, fnName string, idx int64, l2b XaiStrIntMap, codeLbls XaiStrSet, wmFl int64, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap) any {
+func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx int64, st XaiAmirSt, fnName string, idx int64, l2b XaiStrIntMap, codeLbls XaiStrSet, rtTbls []any, wmFl int64, f4 int64, soffs1 any, am1 int64, b1 int64, aux1 int64, fpm1 XaiFpMap, cd1 int64) any {
 	op := alHead(ins)
 	rsp := alAt(st, 0)
 	nslots := alAt(st, 1)
@@ -1318,10 +1371,6 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: trap jump ", alStr(xavI2(ins)), " before declared r12/r13 save"))
 	} else if (((op == 5) || (op == 6)) &&
 		(!(alHas(l2b, xavLblKey(xavI2(ins))))) &&
-		(!(alEqual(xavAmirCallProvErr(op, xavI2(ins), st, fnName, idx), "")))) {
-		return alValues(nil, st, xavAmirCallProvErr(op, xavI2(ins), st, fnName, idx))
-	} else if (((op == 5) || (op == 6)) &&
-		(!(alHas(l2b, xavLblKey(xavI2(ins))))) &&
 		(!alTruthy(xavTrapLabelP(xavI2(ins)))) &&
 		((!(rsp == 0)) ||
 			alTruthy(framed) ||
@@ -1340,6 +1389,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				return " with a catch record still installed"
 			}
 		}()))
+	} else if (((op == 5) || (op == 6)) &&
+		(!(alHas(l2b, xavLblKey(xavI2(ins))))) &&
+		(!(alEqual(xavAmirCallProvErr(op, xavI2(ins), st, rtTbls, fnName, idx), "")))) {
+		return alValues(nil, st, xavAmirCallProvErr(op, xavI2(ins), st, rtTbls, fnName, idx))
 	} else if (op == 21) {
 		if (!(rsp == 0)) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: ret with non-zero rsp=", alStr(rsp)))
@@ -1349,8 +1402,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: ret with unrestored callee-saved reg"))
 		} else if ((alLen(fpm) > 0) && pairp(alMapGetOr(fpm, 35, nil))) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: ret with a catch record still installed"))
+		} else if (!(alEqual(xavAmirRetProvErr(st, fnName, idx), ""))) {
+			return alValues(nil, st, xavAmirRetProvErr(st, fnName, idx))
 		} else {
-			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um), nil)
+			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), nil)
 		}
 	} else if ((op == 7) || (op == 8)) {
 		tgt := xavI1(ins)
@@ -1360,9 +1415,7 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R4 violation: trap jump ", alStr(tgt), " before declared r12/r13 save"))
 		} else if ((alLen(fpm) > 0) && alTruthy(xavAmirLlblRegP(fpm, xavAmirTrampTargetReg(tgt)))) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden indirect transfer through ", tgt, " to local code label in ", xavRegName(xavAmirTrampTargetReg(tgt))))
-		} else if (!(alEqual(xavAmirCallProvErr(op, tgt, st, fnName, idx), ""))) {
-			return alValues(nil, st, xavAmirCallProvErr(op, tgt, st, fnName, idx))
-		} else if (alHas(l2b, xavLblKey(tgt)) || alTruthy(xavTrapLabelP(tgt))) {
+		} else if alHas(l2b, xavLblKey(tgt)) {
 			return alValues(true, xavAmirMkSt(
 				rsp,
 				nslots,
@@ -1377,7 +1430,29 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				fpm1,
 				ubnds,
 				um,
+				cd1,
 			), nil)
+		} else if alTruthy(xavTrapLabelP(tgt)) {
+			if (!(alEqual(xavAmirCallProvErr(op, tgt, st, rtTbls, fnName, idx), ""))) {
+				return alValues(nil, st, xavAmirCallProvErr(op, tgt, st, rtTbls, fnName, idx))
+			} else {
+				return alValues(true, xavAmirMkSt(
+					rsp,
+					nslots,
+					xavFlagClr(f4, 512),
+					am1,
+					b1,
+					vk,
+					rslots,
+					soffs1,
+					aux1,
+					nfx,
+					fpm1,
+					ubnds,
+					um,
+					cd1,
+				), nil)
+			}
 		} else if (!(rsp == 0)) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: tail jmp to ", alStr(tgt), " with rsp=", alStr(rsp)))
 		} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
@@ -1386,8 +1461,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: tail jmp to ", alStr(tgt), " with dirty callee-saved reg"))
 		} else if ((alLen(fpm) > 0) && pairp(alMapGetOr(fpm, 35, nil))) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: tail jmp to ", alStr(tgt), " with a catch record still installed"))
+		} else if (!(alEqual(xavAmirCallProvErr(op, tgt, st, rtTbls, fnName, idx), ""))) {
+			return alValues(nil, st, xavAmirCallProvErr(op, tgt, st, rtTbls, fnName, idx))
 		} else {
-			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um), nil)
+			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), nil)
 		}
 	} else if (op == 60) {
 		if alTruthy(isJtblLast) {
@@ -1405,11 +1482,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				fpm1,
 				ubnds,
 				um,
+				cd1,
 			), nil)
 		} else if ((alLen(fpm) > 0) && (!((alMapGetOr(fpm, 36, 0) & xavBitm(xavI1(ins))) == 0))) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": forbidden indirect jmp-r to local code label"))
-		} else if (!(alEqual(xavAmirCallProvErr(op, xavI1(ins), st, fnName, idx), ""))) {
-			return alValues(nil, st, xavAmirCallProvErr(op, xavI1(ins), st, fnName, idx))
 		} else if (!(rsp == 0)) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: indirect tail jmp-r with rsp=", alStr(rsp)))
 		} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
@@ -1418,8 +1494,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: indirect tail jmp-r with dirty callee-saved reg"))
 		} else if ((alLen(fpm) > 0) && pairp(alMapGetOr(fpm, 35, nil))) {
 			return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: indirect tail jmp-r with a catch record still installed"))
+		} else if (!(alEqual(xavAmirCallProvErr(op, xavI1(ins), st, rtTbls, fnName, idx), ""))) {
+			return alValues(nil, st, xavAmirCallProvErr(op, xavI1(ins), st, rtTbls, fnName, idx))
 		} else {
-			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um), nil)
+			return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1, ubnds, um, cd1), nil)
 		}
 	} else {
 		if (!((wmask & 16) == 0)) {
@@ -1432,6 +1510,10 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 			cf0 := xavFpmDelReg(fpm1, d)
 			cf1 := func() any { if ((alLen(fpm) > 0) && alHas(fpm, s)) { return alPut(cf0, d, alSym("raw")) }; return cf0 }()
 			cf2 := func() any { if ((alLen(fpm) > 0) && alHas(fpm, alWrap((s + 16)))) { return alPut(cf1, alWrap((d + 16)), alSym("raw")) }; return cf1 }()
+			cm0 := xavCdDead(cd1)
+			cm1 := (cm0 & ((xavBitm(d) ^ 65535) & 65535))
+			cm2 := func() any { if ((xavCdDead(alAt(st, 13)) & xavBitm(s)) == 0) { return cm1 }; return (cm1 | xavBitm(d)) }()
+			ncd := func() any { if (cm2 == cm0) { return cd1 }; return xavCdPack(cm2, xavCdMv(cd1), cd1) }()
 			return alValues(true, xavAmirMkSt(
 				rsp,
 				nslots,
@@ -1446,6 +1528,7 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				cf2,
 				ubnds,
 				um,
+				ncd,
 			), nil)
 		} else {
 			nvk0, nrslots, nnfx0 := xavAmirUpdateVkind(
@@ -1465,6 +1548,7 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 	nfx,
 	codeLbls,
 	fpm,
+	xavCdDead(alAt(st, 13)),
 )
 			nfl := xavFlagClr(f4, 512)
 			rawLd := xavAmirRawLoadP(ins, rsp, framed, xavFlagPm(f4, 1024), rslots, aux1, fpm)
@@ -1478,10 +1562,11 @@ func xavAmirStepCtl(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx
 				alEq(soffs1, alAt(st, 7)) &&
 				(aux1 == aux) &&
 				(nnfx == nfx) &&
-				alEq(fpm1, fpm)) {
+				alEq(fpm1, fpm) &&
+				(cd1 == alAt(st, 13))) {
 				return alValues(true, st, nil)
 			} else {
-				return alValues(true, xavAmirMkSt(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um), nil)
+				return alValues(true, xavAmirMkSt(rsp, nslots, nfl, am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1, ubnds, um, cd1), nil)
 			}
 		}
 	}
@@ -1785,8 +1870,9 @@ func xavAmirSkipLbls(imap XaiInstVec, idx int64, end int64) int64 {
 // when the successor is not an immediate catch-ret unwind tail, rejecting non-tail `xav-amir-catch-arena-unwind-p`).
 // `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
 // `jinfo` is `nil` or `(list load-idx tlbl span)` for verified jump-table blocks (enforcing `0 <= idx < span` pre-step).
-// `need-ubnd` enables separate `(ubnds, um)` tracking only in functions that contain jump-table or staged-array sites.
-func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName string, metaNgc any, isJtbl bool, jinfo any, nextTailK int64, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64, lrip []any, needUbnd bool) any {
+// `need-ubnd` enables separate `(ubnds, um)` tracking only in functions that contain jump-table, staged-array or
+// multi-value count sites; `jspan-map` bounds every other jump-table load (xav-amir-pre-step-err).
+func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName string, metaNgc any, isJtbl bool, jinfo any, nextTailK int64, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64, lrip []any, needUbnd bool, jspanMap XaiStrIntMap) any {
 	if (idx >= end) {
 		return alValues(true, st, catchEdges, nil)
 	} else if (alTruthy(xavFlagPm(alAt(st, 2), 2048)) &&
@@ -1811,7 +1897,10 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 				},
 			)
 		}())) {
-		if (nextTailK <= 0) {
+		if ((alLen(alAt(st, 10)) > 0) &&
+			(alHas(alAt(st, 10), 38) || alTruthy(xavAmirNhrDirtyP(alAt(st, 10))))) {
+			return alValues(nil, st, catchEdges, alCat(fnName, "@", alStr(idx), ": R4 violation: h.catch-ret arena-unwind while r12/r13 borrowed"))
+		} else if (nextTailK <= 0) {
 			return alValues(nil, st, catchEdges, alCat(fnName, "@", alStr(idx), ": h.catch-ret arena-unwind block must fall through directly to a catch-ret unwind tail"))
 		} else {
 			derr := xavAmirDeliverErr(st, nextTailK)
@@ -1836,6 +1925,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 				xavFpmCatchChanged(f4),
 				nub,
 				num,
+				alAt(st, 13),
 			)
 			if alEqual(derr, "") {
 				return alValues(true, nst, catchEdges, nil)
@@ -1862,7 +1952,10 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 			)
 		}())) {
 		derr := xavAmirDeliverErr(st, xavI2(alAt(imap, idx)))
-		if (!(alEqual(derr, ""))) {
+		if ((alLen(alAt(st, 10)) > 0) &&
+			(alHas(alAt(st, 10), 38) || alTruthy(xavAmirNhrDirtyP(alAt(st, 10))))) {
+			return alValues(nil, st, catchEdges, alCat(fnName, "@", alStr(idx), ": R4 violation: h.catch-ret unwind tail while r12/r13 borrowed"))
+		} else if (!(alEqual(derr, ""))) {
 			return alValues(nil, st, catchEdges, alCat(fnName, "@", alStr(idx), ": ", derr))
 		} else {
 			tok, tedges, terr := xavAmirThrowEdge(alAt(imap, idx), st, st, true, l2b, fnName, idx, catchEdges)
@@ -1907,10 +2000,11 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 				curNfx,
 				lrip,
 				needUbnd,
+				jspanMap,
 			)
 		} else {
 			isLast := (idx == alWrap((end - 1)))
-			jberr := func() any { if (pairp(jinfo) && (idx == alHead(jinfo))) { return xavAmirJtblBoundsErr(ins, st, xavI1(jinfo), xavI2(jinfo), fnName, idx) }; return "" }()
+			jberr := func() any { if (pairp(jinfo) && (idx == alHead(jinfo))) { return xavAmirJtblBoundsErr(ins, st, xavI1(jinfo), xavI2(jinfo), fnName, idx) }; return xavAmirPreStepErr(ins, op, st, imap, lrip, jspanMap, rtTbls, fnName, idx) }()
 			if (!(alEqual(jberr, ""))) {
 				return alValues(nil, st, catchEdges, jberr)
 			} else {
@@ -1957,6 +2051,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 									alAt(nst1, 10),
 									u1,
 									m1,
+									alAt(nst1, 13),
 								)
 							}
 						}
@@ -1982,6 +2077,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 										alAt(nst, 10),
 										alAt(nst, 11),
 										alAt(nst, 12),
+										alAt(nst, 13),
 									),
 									alAt(st, 0),
 									func() any { if (alLen(alAt(st, 10)) == 0) { return nil }; return alMapGetOr(alAt(st, 10), 35, nil) }(),
@@ -2011,11 +2107,38 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 							curNfx,
 							nlrip,
 							needUbnd,
+							jspanMap,
 						)
 					}
 				}
 			}
 		}
+	}
+}
+
+// Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
+// still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
+// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+// local
+func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip []any, jspanMap XaiStrIntMap, rtTbls []any, fnName string, idx int64) string {
+	if ((op == 44) && (!(lrip == nil))) {
+		ent := xavAmirLripEnt(lrip, xavI2(ins))
+		if (pairp(ent) && stringp(nth(1, ent)) && alTruthy(xavAmirUserNsP(nth(1, ent), "xjtbl_"))) {
+			tlbl := nth(1, ent)
+			if alHas(jspanMap, tlbl) {
+				return xavAmirJtblBoundsErr(ins, st, tlbl, alGet(jspanMap, tlbl), fnName, idx)
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": jump-table load ", tlbl, " missing jump-table metadata")
+			}
+		} else {
+			return ""
+		}
+	} else if (((op == 7) || (op == 8) || (op == 9)) &&
+		alEqual(xavI1(ins), "rt_tail_guard") &&
+		(!(xavCdDead(alAt(st, 13)) == 0))) {
+		return xavAmirTgClobErr(st, imap, rtTbls, fnName, idx)
+	} else {
+		return ""
 	}
 }
 
@@ -2291,6 +2414,14 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 					alAt(st, 10),
 					alAt(st, 11),
 					alAt(st, 12),
+					func() any {
+						cd := alAt(st, 13)
+						if (alTruthy(doMv) && (!((cd & 262) == 0))) {
+							return (cd & (262 ^ -1))
+						} else {
+							return cd
+						}
+					}(),
 				)
 			} else {
 				return st
@@ -2438,6 +2569,7 @@ func xavAmirMarkFacts(edges XaiEdgeList, cb int64, facts []any, acc XaiEdgeList)
 					xavFpmPutFacts(alAt(st, 10), facts),
 					alAt(st, 11),
 					alAt(st, 12),
+					alAt(st, 13),
 				))
 			} else {
 				return ed
@@ -2606,6 +2738,7 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 	0,
 	nil,
 	needUbnd,
+	jspanMap,
 )
 			if (okB == nil) {
 				return alValues(nil, errB)
@@ -2769,7 +2902,57 @@ func xavAmirHasGuardP(insts []any, minFrame any) bool {
 	}
 }
 
-// Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])
+// Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
+// label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
+// local
+func xavAmirFnBoundsErr(fent any, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
+	flen := func() any { if pairp(fent) { return xavListLen(fent) }; return -1 }()
+	if (!((flen == 5) || (flen == 6))) {
+		return "malformed AIR MIR function entry"
+	} else {
+		fnName := alStr(nth(0, fent))
+		totBytes := nth(2, fent)
+		insts := nth(4, fent)
+		reqFrame := func() any { if (numberp(totBytes) && (!f64p(totBytes)) && (totBytes > 0)) { return (totBytes + 16) }; return 0 }()
+		if ((!pairp(insts)) ||
+			(!pairp(alHead(insts))) ||
+			(!(alEqual(alHead(alHead(insts)), 0))) ||
+			(!pairp(alTail(alHead(insts)))) ||
+			(!(alEqual(xavLblKey(xavI1(alHead(insts))), xavLblKey(fnName))))) {
+			return alCat(fnName, ": AIR MIR function must start with (0 fn-lbl)")
+		} else if ((nth(3, fent) == nil) && (!(alTruthy(xavAmirHasGuardP(insts, reqFrame))))) {
+			return alCat(fnName, ": missing entry stack guard (gs:[504])")
+		} else {
+			return xavAmirCheckBoundsLoop(
+				insts,
+				0,
+				fnName,
+				xavCollectLabelsLoop(insts, map[any]any{}),
+				fnEntries,
+				codeLbls,
+				strictP,
+			)
+		}
+	}
+}
+
+// Module-wide Analysis 1 pre-pass over every function before any dataflow, so the inter-procedural summaries
+// (xav-amir-compute-interproc) and the per-function verifier only ever read well-formed operands. nil or the error.
+func xavAmirVerifyBoundsLoop(fents []any, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
+	if (fents == nil) {
+		return nil
+	} else {
+		err := xavAmirFnBoundsErr(alHead(fents), fnEntries, codeLbls, strictP)
+		if (err == nil) {
+			return xavAmirVerifyBoundsLoop(alTail(fents), fnEntries, codeLbls, strictP)
+		} else {
+			return err
+		}
+	}
+}
+
+// Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
+// passed the module-wide Analysis 1 pre-pass (xav-amir-verify-bounds-loop).
 func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiStrSet) (any, any, any) {
 	flen := func() any { if pairp(fent) { return xavListLen(fent) }; return -1 }()
 	if (!((flen == 5) || (flen == 6))) {
@@ -2777,46 +2960,27 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	} else {
 		fnName := alStr(nth(0, fent))
 		metaNgc := nth(1, fent)
-		totBytes := nth(2, fent)
-		noguardP := nth(3, fent)
-		insts := nth(4, fent)
-		hasJtblMeta := (flen == 6)
-		reqFrame := func() any { if (numberp(totBytes) && (!f64p(totBytes)) && (totBytes > 0)) { return (totBytes + 16) }; return 0 }()
-		if ((!pairp(insts)) ||
-			(!pairp(alHead(insts))) ||
-			(!(alEqual(alHead(alHead(insts)), 0))) ||
-			(!pairp(alTail(alHead(insts)))) ||
-			(!(alEqual(xavLblKey(xavI1(alHead(insts))), xavLblKey(fnName))))) {
-			return nil, alCat(fnName, ": AIR MIR function must start with (0 fn-lbl)"), 0
-		} else if ((noguardP == nil) && (!(alTruthy(xavAmirHasGuardP(insts, reqFrame))))) {
-			return nil, alCat(fnName, ": missing entry stack guard (gs:[504])"), 0
-		} else {
-			lset := xavCollectLabelsLoop(insts, map[any]any{})
-			strictP := xavRtStrictUnprivP(rtTbls)
-			berr := xavAmirCheckBoundsLoop(insts, 0, fnName, lset, fnEntries, codeLbls, strictP)
-			if (!(berr == nil)) {
-				return nil, berr, 0
+		icache := func() any { if (xavListLen(rtTbls) >= 10) { return nth(9, rtTbls) }; return nil }()
+		idxRes := func() any { if ((!(icache == nil)) && alHas(icache, fnName)) { return alGet(icache, fnName) }; return xavIndexFn(nth(4, fent)) }()
+		n := nth(0, idxRes)
+		imap := nth(1, idxRes)
+		bmap := nth(2, idxRes)
+		nb := nth(3, idxRes)
+		l2b := nth(4, idxRes)
+		llist := nth(5, idxRes)
+		needUbnd := nth(6, idxRes)
+		in0 := alPut(map[any]any{}, 0, xavAmirEntrySt())
+		if (flen == 6) {
+			jok, jerr, jtblMap, claimed := xavAmirBuildJtblMap(nth(5, fent), l2b, fnName, map[any]any{}, map[any]any{})
+			if (jok == nil) {
+				return nil, jerr, n
 			} else {
-				idxRes := xavIndexFn(insts)
-				n := nth(0, idxRes)
-				imap := nth(1, idxRes)
-				bmap := nth(2, idxRes)
-				nb := nth(3, idxRes)
-				l2b := nth(4, idxRes)
-				llist := nth(5, idxRes)
-				needUbnd := nth(6, idxRes)
-				in0 := alPut(map[any]any{}, 0, xavAmirEntrySt())
-				if alTruthy(hasJtblMeta) {
-					jok, jerr, jtblMap, claimed := xavAmirBuildJtblMap(nth(5, fent), l2b, fnName, map[any]any{}, map[any]any{})
-					if (jok == nil) {
-						return nil, jerr, n
-					} else {
-						cerr := xavAmirCheckUnclaimedJtblLbls(llist, claimed, fnName)
-						jspanMap := xavAmirBuildJspanMap(nth(5, fent), map[any]any{})
-						if (!(cerr == nil)) {
-							return nil, cerr, n
-						} else {
-							ok, msg := xavAmirWlLoop(
+				cerr := xavAmirCheckUnclaimedJtblLbls(llist, claimed, fnName)
+				jspanMap := xavAmirBuildJspanMap(nth(5, fent), map[any]any{})
+				if (!(cerr == nil)) {
+					return nil, cerr, n
+				} else {
+					ok, msg := xavAmirWlLoop(
 	[]any{0},
 	nb,
 	bmap,
@@ -2837,15 +3001,15 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	needUbnd,
 	map[any]any{},
 )
-							if alTruthy(ok) {
-								return true, "OK", n
-							} else {
-								return nil, msg, n
-							}
-						}
+					if alTruthy(ok) {
+						return true, "OK", n
+					} else {
+						return nil, msg, n
 					}
-				} else {
-					ok, msg := xavAmirWlLoop(
+				}
+			}
+		} else {
+			ok, msg := xavAmirWlLoop(
 	[]any{0},
 	nb,
 	bmap,
@@ -2866,12 +3030,10 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	needUbnd,
 	map[any]any{},
 )
-					if alTruthy(ok) {
-						return true, "OK", n
-					} else {
-						return nil, msg, n
-					}
-				}
+			if alTruthy(ok) {
+				return true, "OK", n
+			} else {
+				return nil, msg, n
 			}
 		}
 	}
@@ -3142,23 +3304,38 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					codeLbls := xavAmirCollectCodeLbls(mirFns, map[any]any{})
 					dupErr := xavAmirDupLblErr(mirFns)
-					mirNhr := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return map[any]any{} }; return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls)) }()
-					rtTblsNhr := []any{
-						nth(0, rtTbls),
-						nth(1, rtTbls),
-						nth(2, rtTbls),
-						nth(3, rtTbls),
-						nth(4, rtTbls),
-						mirNhr,
-						xavRtStrictUnprivP(rtTbls),
-					}
+					strictP := xavRtStrictUnprivP(rtTbls)
+					bErr := func() any { if ((mirFns == nil) || (!(dupErr == nil))) { return nil }; return xavAmirVerifyBoundsLoop(mirFns, fnEntries, codeLbls, strictP) }()
+					preOk := ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil))
+					mirNhr := func() any { if alTruthy(preOk) { return xavAmirComputeNhrSet(mirFns, nth(0, rtTbls)) }; return map[any]any{} }()
+					fnAmasks, fnMvmin, icache := func() any { if alTruthy(preOk) { return xavAmirComputeInterproc(mirFns) }; return alValues(map[any]any{}, map[any]any{}, map[any]any{}) }()
 					okM, msgM, mFns, mInsts := func() any {
 	if (mirFns == nil) {
 		return alValues(true, "OK", 0, 0)
 	} else if (!(dupErr == nil)) {
 		return alValues(nil, dupErr, 0, 0)
+	} else if (!(bErr == nil)) {
+		return alValues(nil, bErr, 0, 0)
 	} else {
-		return xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTblsNhr, codeLbls, 0, 0)
+		return xavAmirVerifyFnsLoop(
+			mirFns,
+			fnEntries,
+			[]any{
+				nth(0, rtTbls),
+				nth(1, rtTbls),
+				nth(2, rtTbls),
+				nth(3, rtTbls),
+				nth(4, rtTbls),
+				mirNhr,
+				strictP,
+				fnAmasks,
+				fnMvmin,
+				icache,
+			},
+			codeLbls,
+			0,
+			0,
+		)
 	}
 }()
 					if (okM == nil) {

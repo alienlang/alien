@@ -651,8 +651,9 @@ pub fn xav_set_eq_p<K>(a: HashMap<K, bool>, b: HashMap<K, bool>) -> bool {
     (a == b)
 }
 
-/// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
-/// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+/// Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+/// or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+/// spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
 // local
 fn xav_rs_enc(v: Val) -> i64 {
     if v.is_none() {
@@ -667,12 +668,14 @@ fn xav_rs_enc(v: Val) -> i64 {
         4
     } else if al_eq(v, sym("alloc")) {
         5
+    } else if al_eq(v, sym("clob")) {
+        6
     } else {
         -1
     }
 }
 
-/// Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+/// Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
 // local
 fn xav_rs_dec(c: i64) -> Val {
     match c {
@@ -691,13 +694,16 @@ fn xav_rs_dec(c: i64) -> Val {
         5 => {
             sym("alloc")
         }
+        6 => {
+            sym("clob")
+        }
         _ => {
             true
         }
     }
 }
 
-/// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+/// Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
 // local
 fn xav_rs_set_lane(w: i64, slot: i64, c: i64) -> i64 {
     let sh = al_wrap((slot * 3));
@@ -840,7 +846,9 @@ pub fn xav_rs_del(rs: XaiRslotsMap, off: i64) -> XaiRslotsMap {
 /// Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
 // local
 fn xav_rs_merge_code(ca: i64, cb: i64) -> i64 {
-    if ((ca == 4) || (cb == 4)) {
+    if ((ca == 6) || (cb == 6)) {
+        6
+    } else if ((ca == 4) || (cb == 4)) {
         4
     } else if ((ca == 5) && (cb == 5)) {
         5
@@ -877,9 +885,12 @@ fn xav_rs_merge_word(wa: i64, wb: i64, diff: i64, sh: i64) -> i64 {
     }
 }
 
-/// Join stack-slot taints. An allocation pointer survives only when both paths agree.
+/// Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+/// both paths agree.
 pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
-    if (al_eq(va, true) || al_eq(vb, true)) {
+    if (al_eq(va, sym("clob")) || al_eq(vb, sym("clob"))) {
+        sym("clob")
+    } else if (al_eq(va, true) || al_eq(vb, true)) {
         true
     } else if (al_eq(va, sym("alloc")) && al_eq(vb, sym("alloc"))) {
         sym("alloc")
@@ -1007,13 +1018,13 @@ pub fn xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
     }
 }
 
-/// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+/// True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
 pub fn xav_rs_word_bad_p(w: i64, slot: i64, rem: i64, lo: i64, hi: i64) -> bool {
     if ((w == 0) || (rem <= 0) || (slot >= hi)) {
         None
     } else {
         let c = (w & 7);
-        if ((c == 4) || (c == 5) || ((c == 3) && (slot < lo))) {
+        if ((c >= 4) || ((c == 3) && (slot < lo))) {
             true
         } else {
             xav_rs_word_bad_p((w >> 3), al_wrap((slot + 1)), al_wrap((rem - 1)), lo, hi)
@@ -1877,19 +1888,19 @@ pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntM
     }
 }
 
-/// Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+/// Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 pub fn xav_reg_ok_p(x: Val) -> bool {
-    (numberp(x) && ((x >= 0) && (x <= 15)))
+    (if al_truthy(&(fixnump(x))) { ((x >= 0) && (x <= 15)) } else { None })
 }
 
-/// Check that a displacement or immediate fits in a signed 32-bit integer.
+/// Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer.
 pub fn xav_i32_ok_p(x: Val) -> bool {
-    (numberp(x) && ((x >= -2147483648) && (x <= 2147483647)))
+    (if al_truthy(&(fixnump(x))) { ((x >= -2147483648) && (x <= 2147483647)) } else { None })
 }
 
-/// Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+/// Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 pub fn xav_i64_ok_p(x: Val) -> bool {
-    (numberp(x) && ((x >= -9223372036854775808) && (x <= 18446744073709551615i128)))
+    (numberp(x) && ((!f64p(x)) && ((x >= -9223372036854775808) && (x <= 18446744073709551615i128))))
 }
 
 /// Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
@@ -2287,11 +2298,17 @@ pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
     }
 }
 
-/// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+/// True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+/// address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
 // local
 fn xav_inst_needs_ubnd_p(ins: Vec<Val>, op: i64) -> bool {
     if (op == 60) {
         true
+    } else if (op == 15) {
+        let l = xav_i2(ins);
+        (if stringp(l) { xav_str_contains_p(l, "xjtbl_") } else { None })
+    } else if (op == 71) {
+        (xav_i1(ins) == 216)
     } else if (((op == 5) || (op == 6)) && pairp(tail(ins)) && pairp(tail(tail(ins)))) {
         let tgt = xav_i2(ins);
         if stringp(tgt) {

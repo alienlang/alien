@@ -105,9 +105,9 @@ def xav_air_mir_pos_group_01() -> list[Any]:
         xav_amir_pos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2, True, [0, "xfn_apos10"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 7], [1, 0, 2], [28, 2, 2], [5, "ne", 9], [148, 1, 0, 2, 0, 0], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-frame-copy-fixed", "xfn_frame_fixed", 1, True, [0, "xfn_frame_fixed"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [14, 1, 5, -16], [4, 7, 7], [3, 1, 0, 7], [9, "rt_b_cons"], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-frame-copy-overwritten", "xfn_frame_overwritten", 0, True, [0, "xfn_frame_overwritten"], [1, 1, 4], [1, 1, 7], [45, 1, 2, 6], [21]),
-        xav_amir_pos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0, True, [0, "xfn_frame_catch_enter"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0, True, [0, "xfn_frame_catch_enter"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [4, 0, 7], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-tc-extra-args", "xfn_tc_extra_args", 0, True, [0, "xfn_tc_extra_args"], [18, 5], [1, 5, 4], [20, 0], [70, 11, 0], [3, 11, 520, 7], [97, 2, 11, 520], [70, 11, 0], [14, 1, 11, 512], [3, 1, 16, 7], [2, 6, 11, 528], [1, 8, 11], [76, "e", 8, 11], [3, 8, 536, 7], [1, 4, 5], [19, 5], [21]),
-        xav_amir_pos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0, True, [0, "xfn_catch_enter_sched"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [15, 0, 12], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0, True, [0, "xfn_catch_enter_sched"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [15, 0, 12], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [4, 0, 7], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-frame-mv-marker", "xfn_frame_mv_marker", 0, True, [0, "xfn_frame_mv_marker"], [18, 5], [1, 5, 4], [20, 0], [4, 11, 2], [71, 216, 11], [14, 11, 5, 16], [71, 224, 11], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-frame-mv-marker-unframed", "xfn_frame_mv_marker_unframed", 0, True, [0, "xfn_frame_mv_marker_unframed"], [4, 11, 2], [71, 216, 11], [14, 11, 4, 8], [71, 224, 11], [21]),
         xav_amir_pos("air-mir-pos-r48-setcc-movzx-tc", "xfn_r48_pos_setcc_movzx_tc", 0, True, [0, "xfn_r48_pos_setcc_movzx_tc"], [18, 5], [1, 5, 4], [20, 0], [20, 7], [70, 2, 0], [10, 7, 0], [140, "e", 2], [141, 2], [3, 5, -16, 2], [1, 4, 5], [19, 5], [21]),
@@ -497,7 +497,7 @@ def xav_air_mir_pos_group_02() -> list[Any]:
 # local
 def xav_air_mir_pos_group_03() -> list[Any]:
     return [
-        xav_amir_pos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1, True, [0, "xfn_r28_pos_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [142, 5, -16, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [1, 4, 5], [19, 5], [21], [0, 12], [4, 11, 7], [3, 5, -16, 11], [1, 7, 0], [9, "rt_b_cons"], [9, "rt_type_err"]),
+        xav_amir_pos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1, True, [0, "xfn_r28_pos_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [142, 5, -16, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [1, 4, 5], [19, 5], [21], [0, 12], [4, 11, 7], [3, 5, -16, 11], [1, 7, 0], [4, 6, 7], [9, "rt_b_cons"], [9, "rt_type_err"]),
         cons(
             "air-mir-pos-r28-jtbl-dispatch-arms",
             [
@@ -558,6 +558,7 @@ def xav_air_mir_pos_group_03() -> list[Any]:
                             [4, 2, 0],
                             [4, 1, 7],
                             [9, "rt_alloc_clo"],
+                            [4, 7, 7],
                             [15, 11, "xfn_r31_pos_1b"],
                             [1, 10, 11],
                             [14, 9, 10, 0],
@@ -739,7 +740,7 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-jtbl-clobber-spoof",
-            "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"
+            "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88"
         ),
         cons(
             "air-mir-neg-fx-guard-self-fallthrough",
@@ -1773,7 +1774,7 @@ def xav_air_neg_expected_group_03() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r48-h3-handler-rbx-root",
-            "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+            "xfn_r48_350@37: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
         ),
         cons(
             "air-mir-neg-r48-h3-handler-ret-dirty",
@@ -2011,7 +2012,7 @@ def xav_air_neg_expected_group_04() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r34-h3-running-count-uaf",
-            "xfn_r34_408@37: read of a GC slot never written or left unscanned across a GC call"
+            "xfn_r34_408@38: read of a GC slot never written or left unscanned across a GC call"
         ),
         cons(
             "air-mir-neg-r34-h3-ret-record-installed",
@@ -2035,7 +2036,7 @@ def xav_air_neg_expected_group_04() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r34-h3-trap-throw-raw-root",
-            "xfn_r34_414@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+            "xfn_r34_414@36: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons(
             "air-mir-neg-r34-h4-ctop32-null-record",
@@ -2220,7 +2221,7 @@ def xav_air_neg_expected_group_04() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r28-h1-handler-recurse-after-call",
-            "xfn_r28_461@37: forbidden indirect call-r to local code label"
+            "xfn_r28_461@38: forbidden indirect call-r to local code label"
         ),
         cons(
             "air-mir-neg-r28-h1-handler-r11-callr",
