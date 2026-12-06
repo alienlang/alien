@@ -194,9 +194,9 @@
   (if (fx<= n 0) acc
     (cpu-spin (fx- n 1) (fx+ acc (fxand n 15)))))
 
-;; CPU-bound spinner actor: runs cpu-spin and reports its checksum to parent.
+;; CPU-bound spinner actor: runs cpu-spin and reports a tagged checksum to parent.
 (def- spin-actor ((parent pid) (iters i64)) -> i64 !actors
-  (send parent (cpu-spin iters 0))
+  (send parent (cons 'spin (cpu-spin iters 0)))
   0)
 
 ;; Echo actor for Phase 6 interactive fairness verification.
@@ -204,18 +204,25 @@
   (if (fx<= n 0) 0
     (recv-match
       ((cons from seq)
-       (send from (fx+ (int seq) 1))
+       (send from (cons 'pong (fx+ (int seq) 1)))
        (pong-actor (fx- n 1)))
       ((:after 10000) (fail "phase6 pong timeout")))))
 
-;; Drive n interactive ping-pong round-trips while CPU spinners are running.
+;; Drive n interactive ping-pong round-trips while CPU spinners are running (matches tagged pong replies only).
 (def- ping-loop ((peer pid) (n i64) (acc i64)) -> i64 !actors
   (if (fx<= n 0) acc
     (progn
       (send peer (cons (self) n))
       (recv-match
-        (v (ping-loop peer (fx- n 1) (fx+ acc (int v))))
+        ((cons 'pong v) (ping-loop peer (fx- n 1) (fx+ acc (int v))))
         ((:after 10000) (fail "phase6 ping starved by CPU spinners"))))))
+
+;; Collect n tagged spinner completions without confusing them with pong replies.
+(def- collect-spin-sum ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      ((cons 'spin v) (collect-spin-sum (fx- n 1) (fx+ acc (int v))))
+      ((:after 20000) (fail (cat "phase6 spin collect timeout with " (str n) " pending"))))))
 
 ;; Spawn k CPU spinner actors.
 (def- spawn-spin-loop ((me pid) (k i64) (i i64) (iters i64)) -> i64 !actors
@@ -231,7 +238,7 @@
          (pong (spawn pong-actor (list 40))))
     (spawn-spin-loop me 4 0 iters)
     (let* ((pp (ping-loop pong 40 0))
-           (sp (collect-sum 4 0)))
+           (sp (collect-spin-sum 4 0)))
       (if (and (fx= pp 860) (fx> sp 0))
         (fx+ pp sp)
         (fail (cat "phase6 unexpected result pp=" (str pp) " sp=" (str sp)))))))
