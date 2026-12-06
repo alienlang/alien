@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1270,6 +1270,12 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
         __th_2 = xa_air_l_st_set_loophdr(__th_1)
         __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, cvargs]], None, None), __th_2)
         return xa_air_l_cont([sym("term")], kstk, __th_3)
+    elif (pairp(xa_air_l_nth_or_nil(data, 8)) and
+        al_num_eq(retcnt, 1) and
+        (rcc is None) and
+        al_num_eq(xa_list_len(vnames), 1)):
+        r = xa_air_l_emit_sacc_inline(fname, xa_air_l_nth_or_nil(data, 8), head(vnames), st0)
+        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     elif (al_truthy(eff_tail) and
         (not al_truthy(has_rg)) and
         al_truthy(rty_ok) and
@@ -1295,17 +1301,8 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
         return xa_air_l_return([sym("ok"), head(b)], in_tail, want_mv, kstk, tail(b))
     elif al_num_eq(retcnt, 1):
         rg0 = (head(callee_rg) if (pairp(callee_rg) and (tail(callee_rg) is None)) else None)
-        rfact = (("fix" if al_equal(rg0, "fix") else (None if al_truthy(xa_air_l_gk_int_p(rg0)) else (["kind", rg0] if (not (xa_air_kind_info(rg0) is None)) else None))) if stringp(rg0) else ((["kind", "vec"] if (al_eq(head(rg0), sym("tup")) or
-            al_eq(head(rg0), sym("struct")) or
-            al_eq(head(rg0), sym("adt")) or
-            al_eq(head(rg0), sym("pvec"))) else (["kind", nth(1, rg0)] if al_eq(head(rg0), sym("tvec")) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else (["kind", "symbol"] if (al_truthy(xa_air_l_gk_symlit_p(rg0)) or
-            (al_truthy(xa_air_l_gk_or_p(rg0)) and al_truthy(xa_air_l_cw_all_symlit_p(tail(rg0))))) else None))))) if pairp(rg0) else None))
-        r = (
-            xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
-            if (rfact is None)
-            else xa_air_l_emit1_facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st0)
-        )
-        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+        r = xa_air_l_emit_call1(fname, vargs, rg0, st0)
+        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
     else:
         r = xa_air_l_emit_mv(
             "r",
@@ -1316,6 +1313,152 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
             st0
         )
         return xa_air_l_return([sym("mv"), head(r), None, ("call" if (retcnt < 0) else None)], in_tail, want_mv, kstk, tail(r))
+
+# Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil.
+def xa_air_l_retguard_fact(rg0):
+    if stringp(rg0):
+        if al_equal(rg0, "fix"):
+            return "fix"
+        elif al_truthy(xa_air_l_gk_int_p(rg0)):
+            return None
+        elif (not (xa_air_kind_info(rg0) is None)):
+            return ["kind", rg0]
+        else:
+            return None
+    elif pairp(rg0):
+        if (al_eq(head(rg0), sym("tup")) or
+            al_eq(head(rg0), sym("struct")) or
+            al_eq(head(rg0), sym("adt")) or
+            al_eq(head(rg0), sym("pvec"))):
+            return ["kind", "vec"]
+        elif al_eq(head(rg0), sym("tvec")):
+            return ["kind", nth(1, rg0)]
+        elif al_eq(head(rg0), sym("raw-f64-struct")):
+            return ["kind", "raw-f64-struct"]
+        elif al_eq(head(rg0), sym("raw-i64-struct")):
+            return ["kind", "raw-i64-struct"]
+        elif (al_truthy(xa_air_l_gk_symlit_p(rg0)) or
+            (al_truthy(xa_air_l_gk_or_p(rg0)) and al_truthy(xa_air_l_cw_all_symlit_p(tail(rg0))))):
+            return ["kind", "symbol"]
+        else:
+            return None
+    else:
+        return None
+
+# Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
+def xa_air_l_emit_call1(fname, vargs, rg0, st):
+    rfact = xa_air_l_retguard_fact(rg0)
+    if (rfact is None):
+        return xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st)
+    else:
+        return xa_air_l_emit1_facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st)
+
+# Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
+def xa_air_l_sacc_key(v):
+    return (v + " st")
+
+# Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+# accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+def xa_air_l_sacc_note(v, rg0, st):
+    if (stringp(v) and pairp(rg0) and al_eq(head(rg0), sym("struct"))):
+        km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+        return xa_air_l_st_set_fbip_at(
+            st,
+            2,
+            xa_sb_put(xa_air_l_sacc_key(v), cons(nth(1, rg0), nth(2, rg0)), ({} if (km is None) else km))
+        )
+    else:
+        return st
+
+# True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function.
+def xa_air_l_sacc_proven_p(v, nf, tag, st):
+    km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+    hit = (None if ((km is None) or (not stringp(v))) else xa_sb_get_val(xa_air_l_sacc_key(v), km))
+    return (pairp(hit) and (al_equal(head(hit), nf) and al_equal(tail(hit), tag)))
+
+# Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+# proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+def xa_air_l_sacc_refine_field(v, rg0, st):
+    f = xa_air_l_retguard_fact(rg0)
+    if (f is None):
+        return cons(v, st)
+    else:
+        return xa_air_l_emit1("sarf", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), f]], st)
+
+# Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+# leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+def xa_air_l_sacc_load(obj, k, st):
+    bf = xa_air_l_fresh_blk("safl_", st)
+    st1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_l_open_blk(head(bf), None, None, __th_2)
+            )(xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bf), None]], None, None), __th_1))
+    )(tail(bf))
+    rr = xa_air_l_emit1(
+        "sar",
+        "val",
+        "h.refine",
+        [[sym("var"), obj], [sym("imm-fact"), ["kind", "vec"]]],
+        st1
+    )
+    return xa_air_l_emit1(
+        "saf",
+        "val",
+        "l.load",
+        [[sym("imm-type"), "val"], [sym("var"), head(rr)], [sym("imm-i"), al_wrap((11 + al_wrap((8 * k))))]],
+        tail(rr)
+    )
+
+# Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+# own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+def xa_air_l_emit_sacc_proven(k, rg0, obj, st):
+    fr = xa_air_l_sacc_load(obj, k, st)
+    gr = (fr if (rg0 is None) else xa_air_l_emit_one_retguard_nonopt(head(fr), rg0, tail(fr)))
+    return cons(head(gr), xa_air_l_sacc_note(head(gr), rg0, tail(gr)))
+
+# Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+# return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+# Returns `(result . st)`.
+def xa_air_l_emit_sacc_checked(fname, k, nf, tag, rg0, obj, st):
+    bfld = xa_air_l_fresh_blk("sash_", st)
+    bok = xa_air_l_fresh_blk("saok_", tail(bfld))
+    bslow = xa_air_l_fresh_blk("sasl_", tail(bok))
+    bj = xa_air_l_fresh_blk("saj_", tail(bslow))
+    sr = xa_air_l_emit_struct_retguard(obj, [sym("struct"), nf, tag], head(bfld), head(bslow), tail(bj))
+    fr = xa_air_l_sacc_load(head(sr), k, xa_air_l_open_blk(head(bfld), None, None, tail(sr)))
+    gr = (
+        xa_air_l_emit_guard_jump(head(fr), head(bok), tail(fr))
+        if (rg0 is None)
+        else xa_air_l_emit_guard_test_br(head(fr), rg0, head(bok), head(bslow), tail(fr))
+    )
+    vr = xa_air_l_sacc_refine_field(head(fr), rg0, xa_air_l_open_blk(head(bok), None, None, tail(gr)))
+    st1 = xa_air_l_close_blk(
+        xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(vr)]]]], None, None),
+        tail(vr)
+    )
+    cr = xa_air_l_emit_call1(fname, [[sym("var"), obj]], rg0, xa_air_l_open_blk(head(bslow), None, ["cold"], st1))
+    st2 = xa_air_l_close_blk(
+        xa_air_mk_term("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(cr)]]]], None, None),
+        tail(cr)
+    )
+    resr = xa_air_l_fresh_val("sav_", st2)
+    st3 = xa_air_l_open_blk(head(bj), [[head(resr), "val", None]], None, tail(resr))
+    return cons(head(resr), xa_air_l_sacc_note(head(resr), rg0, st3))
+
+# Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+# skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+def xa_air_l_emit_sacc_inline(fname, sacc, obj, st):
+    k = nth(0, sacc)
+    nf = nth(1, sacc)
+    tag = nth(2, sacc)
+    rgs = nth(3, sacc)
+    rg0 = (head(rgs) if pairp(rgs) else None)
+    if al_truthy(xa_air_l_sacc_proven_p(obj, nf, tag, st)):
+        return xa_air_l_emit_sacc_proven(k, rg0, obj, st)
+    else:
+        return xa_air_l_emit_sacc_checked(fname, k, nf, tag, rg0, obj, st)
 
 # Closure call completion for finished call arguments, choosing tail, multi-value, and plain closure call emission.
 # local
@@ -1587,7 +1730,8 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
                         want_mv,
                         nth(3, sig),
                         nth(4, sig),
-                        (nth(5, sig) if (xa_list_len(sig) > 5) else None)
+                        (nth(5, sig) if (xa_list_len(sig) > 5) else None),
+                        (nth(7, sig) if ((xa_list_len(sig) > 7) and al_eq(nth(6, sig), sym("sacc"))) else None)
                     ]
                 ]
             )
@@ -2348,8 +2492,9 @@ def xa_air_l_known_raw_struct_nf(sub, e, env, st):
         else:
             return None
 
-# Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
-# environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+# Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+# parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+# `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
 def xa_air_l_known_struct_map(kst, env, acc):
     if (kst is None):
         return acc
@@ -2357,11 +2502,7 @@ def xa_air_l_known_struct_map(kst, env, acc):
         it = head(kst)
         vh = xa_sb_get_val(nth(0, it), env)
         tag = nth(1, it)
-        return xa_air_l_known_struct_map(tail(kst), env, (
-            xa_sb_put(vh, cons(tag, nth(2, it)), acc)
-            if (stringp(vh) and (numberp(tag) or al_eq(tag, sym("opt"))))
-            else acc
-        ))
+        return xa_air_l_known_struct_map(tail(kst), env, (acc if (not stringp(vh)) else (xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) if al_eq(tag, sym("st")) else (xa_sb_put(vh, cons(tag, nth(2, it)), acc) if (numberp(tag) or al_eq(tag, sym("opt"))) else acc))))
 
 # Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
 # depth 0 (the `__u:<param>` seeds).

@@ -843,6 +843,10 @@
           (xa-air-l-close-blk
             (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
           (xa-air-l-cont (list 'term) kstk))))
+     ;; -O2 struct field accessor: inline field load with a cold call to the accessor on any check failure.
+     ((and (pairp (xa-air-l-nth-or-nil data 8)) (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 1))
+      (let ((r (xa-air-l-emit-sacc-inline fname (xa-air-l-nth-or-nil data 8) (car vnames) st0)))
+        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
      ((and eff-tail (not has-rg) rty-ok
            (or (fx= retcnt (xa-air-l-st-retcnt st0))
                (and (fx>= retcnt 0)
@@ -868,30 +872,8 @@
       ;; A callee with a single-value return guard checks every value it returns (tail calls are only emitted when
       ;; the target's guards cover the caller's), so its single result carries the verifier-valid return fact.
       (let* ((rg0 (if (and (pairp callee-rg) (null (cdr callee-rg))) (car callee-rg) nil))
-             (rfact (cond
-                      ((stringp rg0)
-                       (cond
-                         ((equal rg0 "fix") "fix")
-                         ;; The `int` guard proves `fix` or `bigint`, so no single kind fact holds.
-                         ((xa-air-l-gk-int-p rg0) nil)
-                         ((not (null (xa-air-kind-info rg0))) (list "kind" rg0))
-                         (t nil)))
-                      ((pairp rg0)
-                       (cond
-                         ((or (eq (car rg0) 'tup) (eq (car rg0) 'struct) (eq (car rg0) 'adt) (eq (car rg0) 'pvec))
-                          (list "kind" "vec"))
-                         ((eq (car rg0) 'tvec) (list "kind" (nth 1 rg0)))
-                         ((eq (car rg0) 'raw-f64-struct) (list "kind" "raw-f64-struct"))
-                         ((eq (car rg0) 'raw-i64-struct) (list "kind" "raw-i64-struct"))
-                         ((or (xa-air-l-gk-symlit-p rg0)
-                              (and (xa-air-l-gk-or-p rg0) (xa-air-l-cw-all-symlit-p (cdr rg0))))
-                          (list "kind" "symbol"))
-                         (t nil)))
-                      (t nil)))
-             (r (if (null rfact)
-                  (xa-air-l-emit1 "r" "val" "call" (cons (list 'imm-sym fname) vargs) st0)
-                  (xa-air-l-emit1-facts "r" "val" "call" (cons (list 'imm-sym fname) vargs) (list rfact) st0))))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+             (r (xa-air-l-emit-call1 fname vargs rg0 st0)))
+        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (xa-air-l-sacc-note (car r) rg0 (cdr r)))))
      (t
       ;; `mv-exact`: the callee returns exactly `retcnt` values on every path (xa-air-l-exact-mv-loop).
       (let ((r (xa-air-l-emit-mv "r" (xa-air-l-retcnt-capacity retcnt)
@@ -899,6 +881,115 @@
                  (if (and (nth 6 data) (fx>= retcnt 2)) (list (list "mv-exact" t)) nil)
                  st0)))
         (xa-air-l-return (list 'mv (car r) nil (if (fx< retcnt 0) "call" nil)) in-tail want-mv kstk (cdr r)))))))
+
+;; Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil.
+(def xa-air-l-retguard-fact (rg0)
+  (cond
+    ((stringp rg0)
+     (cond
+       ((equal rg0 "fix") "fix")
+       ;; The `int` guard proves `fix` or `bigint`, so no single kind fact holds.
+       ((xa-air-l-gk-int-p rg0) nil)
+       ((not (null (xa-air-kind-info rg0))) (list "kind" rg0))
+       (t nil)))
+    ((pairp rg0)
+     (cond
+       ((or (eq (car rg0) 'tup) (eq (car rg0) 'struct) (eq (car rg0) 'adt) (eq (car rg0) 'pvec))
+        (list "kind" "vec"))
+       ((eq (car rg0) 'tvec) (list "kind" (nth 1 rg0)))
+       ((eq (car rg0) 'raw-f64-struct) (list "kind" "raw-f64-struct"))
+       ((eq (car rg0) 'raw-i64-struct) (list "kind" "raw-i64-struct"))
+       ((or (xa-air-l-gk-symlit-p rg0)
+            (and (xa-air-l-gk-or-p rg0) (xa-air-l-cw-all-symlit-p (cdr rg0))))
+        (list "kind" "symbol"))
+       (t nil)))
+    (t nil)))
+
+;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
+(def xa-air-l-emit-call1 (fname vargs rg0 st)
+  (let ((rfact (xa-air-l-retguard-fact rg0)))
+    (if (null rfact)
+      (xa-air-l-emit1 "r" "val" "call" (cons (list 'imm-sym fname) vargs) st)
+      (xa-air-l-emit1-facts "r" "val" "call" (cons (list 'imm-sym fname) vargs) (list rfact) st))))
+
+;; Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
+(def xa-air-l-sacc-key (v)
+  (cat v " st"))
+
+;; Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+;; accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+(def xa-air-l-sacc-note (v rg0 st)
+  (if (and (stringp v) (pairp rg0) (eq (car rg0) 'struct))
+    (let ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2)))
+      (xa-air-l-st-set-fbip-at st 2
+        (xa-sb-put (xa-air-l-sacc-key v) (cons (nth 1 rg0) (nth 2 rg0)) (if (null km) (map) km))))
+    st))
+
+;; True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function.
+(def xa-air-l-sacc-proven-p (v nf tag st)
+  (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+         (hit (if (or (null km) (not (stringp v))) nil (xa-sb-get-val (xa-air-l-sacc-key v) km))))
+    (and (pairp hit) (equal (car hit) nf) (equal (cdr hit) tag))))
+
+;; Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+;; proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+(def xa-air-l-sacc-refine-field (v rg0 st)
+  (let ((f (xa-air-l-retguard-fact rg0)))
+    (if (null f)
+      (cons v st)
+      (xa-air-l-emit1 "sarf" "val" "h.refine" (list (list 'var v) (list 'imm-fact f)) st))))
+
+;; Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+;; leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+(def xa-air-l-sacc-load (obj k st)
+  (let* ((bf (xa-air-l-fresh-blk "safl_" st))
+         (st1 (->> (cdr bf)
+                (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bf) nil)) nil nil))
+                (xa-air-l-open-blk (car bf) nil nil)))
+         (rr (xa-air-l-emit1 "sar" "val" "h.refine" (list (list 'var obj) (list 'imm-fact (list "kind" "vec"))) st1)))
+    (xa-air-l-emit1 "saf" "val" "l.load" (list (list 'imm-type "val") (list 'var (car rr)) (list 'imm-i (fx+ 11 (fx* 8 k))))
+      (cdr rr))))
+
+;; Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+;; own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+(def xa-air-l-emit-sacc-proven (k rg0 obj st)
+  (let* ((fr (xa-air-l-sacc-load obj k st))
+         (gr (if (null rg0) fr (xa-air-l-emit-one-retguard-nonopt (car fr) rg0 (cdr fr)))))
+    (cons (car gr) (xa-air-l-sacc-note (car gr) rg0 (cdr gr)))))
+
+;; Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+;; return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+;; Returns `(result . st)`.
+(def xa-air-l-emit-sacc-checked (fname k nf tag rg0 obj st)
+  (let* ((bfld (xa-air-l-fresh-blk "sash_" st))
+         (bok (xa-air-l-fresh-blk "saok_" (cdr bfld)))
+         (bslow (xa-air-l-fresh-blk "sasl_" (cdr bok)))
+         (bj (xa-air-l-fresh-blk "saj_" (cdr bslow)))
+         (sr (xa-air-l-emit-struct-retguard obj (list 'struct nf tag) (car bfld) (car bslow) (cdr bj)))
+         (fr (xa-air-l-sacc-load (car sr) k (xa-air-l-open-blk (car bfld) nil nil (cdr sr))))
+         (gr (if (null rg0)
+               (xa-air-l-emit-guard-jump (car fr) (car bok) (cdr fr))
+               (xa-air-l-emit-guard-test-br (car fr) rg0 (car bok) (car bslow) (cdr fr))))
+         (vr (xa-air-l-sacc-refine-field (car fr) rg0 (xa-air-l-open-blk (car bok) nil nil (cdr gr))))
+         (st1 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) (list (list 'var (car vr))))) nil nil)
+                (cdr vr)))
+         (cr (xa-air-l-emit-call1 fname (list (list 'var obj)) rg0 (xa-air-l-open-blk (car bslow) nil (list "cold") st1)))
+         (st2 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) (list (list 'var (car cr))))) nil nil) (cdr cr)))
+         (resr (xa-air-l-fresh-val "sav_" st2))
+         (st3 (xa-air-l-open-blk (car bj) (list (list (car resr) "val" nil)) nil (cdr resr))))
+    (cons (car resr) (xa-air-l-sacc-note (car resr) rg0 st3))))
+
+;; Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+;; skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+(def xa-air-l-emit-sacc-inline (fname sacc obj st)
+  (let* ((k (nth 0 sacc))
+         (nf (nth 1 sacc))
+         (tag (nth 2 sacc))
+         (rgs (nth 3 sacc))
+         (rg0 (if (pairp rgs) (car rgs) nil)))
+    (if (xa-air-l-sacc-proven-p obj nf tag st)
+      (xa-air-l-emit-sacc-proven k rg0 obj st)
+      (xa-air-l-emit-sacc-checked fname k nf tag rg0 obj st))))
 
 ;; Closure call completion for finished call arguments, choosing tail, multi-value, and plain closure call emission.
 (def- xa-air-l-finish-args-call-clo (data vnames kstk st)
@@ -1116,7 +1207,8 @@
           (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig) (nth 4 sig)
-                                          (if (fx> (xa-list-len sig) 5) (nth 5 sig) nil))))))))
+                                          (if (fx> (xa-list-len sig) 5) (nth 5 sig) nil)
+                                          (if (and (fx> (xa-list-len sig) 7) (eq (nth 6 sig) 'sacc)) (nth 7 sig) nil))))))))
     ;; 2b. Unshadowed boolean/nil constants evaluate as values and trap at runtime with "Not callable"
     ((or (equal fn-name "t") (equal fn-name "nil"))
      (if (fx> argc 1030)
@@ -1703,8 +1795,9 @@
              (hit (if (and (stringp vh) (not (null km))) (xa-sb-get-val vh km) nil)))
         (if (and (pairp hit) (equal (car hit) sub)) (cdr hit) nil)))))
 
-;; Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
-;; environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+;; Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+;; parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+;; `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
 (def xa-air-l-known-struct-map (kst env acc)
   (if (null kst)
     acc
@@ -1712,9 +1805,11 @@
            (vh (xa-sb-get-val (nth 0 it) env))
            (tag (nth 1 it)))
       (xa-air-l-known-struct-map (cdr kst) env
-        (if (and (stringp vh) (or (numberp tag) (eq tag 'opt)))
-          (xa-sb-put vh (cons tag (nth 2 it)) acc)
-          acc)))))
+        (cond
+          ((not (stringp vh)) acc)
+          ((eq tag 'st) (xa-sb-put (xa-air-l-sacc-key vh) (nth 2 it) acc))
+          ((or (numberp tag) (eq tag 'opt)) (xa-sb-put vh (cons tag (nth 2 it)) acc))
+          (t acc))))))
 
 ;; Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
 ;; depth 0 (the `__u:<param>` seeds).

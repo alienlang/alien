@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3497,6 +3497,17 @@ pub fn xa_air_l_br_term(cvar: Val, t_blk: Val, f_blk: Val, st: Val) -> Val {
     )
 }
 
+/// Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
+pub fn xa_air_l_sacc_copy(v: Val, nv: Val, st: Val) -> Val {
+    let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
+    let hit = (if km.is_none() { None } else { xa_sb_get_val(xa_air_l_sacc_key(v), km) });
+    if pairp(hit) {
+        xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(xa_air_l_sacc_key(nv), hit, km))
+    } else {
+        st
+    }
+}
+
 /// Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
 /// (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
 pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Val {
@@ -3508,7 +3519,7 @@ pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Va
             vec![sym("var"), orig_v],
             vec![sym("imm-fact"), (if (kind == "fix") { "fix" } else { vec!["kind", kind] })]
         ], st);
-        cons(xa_sb_put(sym_2, head(rr), env), tail(rr))
+        cons(xa_sb_put(sym_2, head(rr), env), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
     } else {
         cons(env, st)
     }
