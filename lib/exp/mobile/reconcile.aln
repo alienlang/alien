@@ -366,11 +366,30 @@
       ((<= rem 0) t)
       (t (list-longer-than? (cdr xs) (- rem 1)))))
 
+  ;; Fast-path sibling uniqueness via an i64-keyed set on vnode-key alone.
+  ;; Returns #t = unique (safe), #f = key collision (caller falls back to the
+  ;; tuple-keyed slow path so same-key-different-kind siblings still verify).
+  (def- check-sibling-keys-unique-i64 ((cs (list lay/LayoutNode))
+                                       (seen (!map i64 bool))) -> bool
+    (if (null cs)
+      t
+      (let* ((vn (lay/layoutnode-vnode (car cs)))
+             (k (ui/vnode-key vn)))
+        (if (has seen k)
+          nil
+          (check-sibling-keys-unique-i64 (cdr cs) (put seen k t))))))
+
   ;; Validate sibling key uniqueness under one parent in O(N).
   (def- check-sibling-keys ((cs (list lay/LayoutNode))) -> (res/Result i64 i64)
     (cond
       ((or (null cs) (null (cdr cs))) (res/Ok 0))
-      ((list-longer-than? cs 8) (check-sibling-keys-map cs (map)))
+      ((list-longer-than? cs 8)
+       ;; Try the i64-key fast path (avoids 4-tuple alloc per sibling); fall
+       ;; back to the full tuple-keyed map only when a vnode-key collision
+       ;; is detected (same-key siblings with different kinds are legal).
+       (if (check-sibling-keys-unique-i64 cs (map))
+         (res/Ok 0)
+         (check-sibling-keys-map cs (map))))
       (t (check-sibling-keys-small cs nil))))
 
   ;; Validate tree depth, sibling key uniqueness, and globally unique live field_id/list_id, each in 1..2^32-1
@@ -913,6 +932,71 @@
           (build-old-child-map (cdr cs) (+ idx 1) m)
           (build-old-child-map (cdr cs) (+ idx 1) (put m k (res/Some (cons oc idx))))))))
 
+  ;; Fast path: index old children by vnode-key alone when sibling keys are
+  ;; unique and no two siblings share the same key with different kinds. The
+  ;; returned pair's cdr is #t when a vnode-key collision was detected, so the
+  ;; caller can fall back to the full tuple-keyed slow path above. This elides
+  ;; the per-child 4-tuple allocation (cuts ~1000 heap allocs per W2 frame).
+  (def- build-old-child-map-i64 ((cs (list MountedNode)) (idx i64)
+                                 (m (!map i64 (res/Option (pair MountedNode i64))))
+                                 (collision bool))
+    -> (pair (map i64 (res/Option (pair MountedNode i64))) bool)
+    (cond
+      ((null cs) (cons m collision))
+      (collision (cons m t))
+      (t
+       (let* ((oc (car cs))
+              (k (mountednode-key oc)))
+         (if (has m k)
+           (cons m t)
+           (build-old-child-map-i64 (cdr cs) (+ idx 1)
+                                    (put m k (res/Some (cons oc idx))) collision))))))
+
+  ;; Verify a key-only candidate match: new-vn must agree with the mounted
+  ;; node on (kind, field-id, list-id). Returns #t only when all three match.
+  (def- vnode-identity-match? ((oc MountedNode) (vn ui/VNode)) -> bool
+    (and (= (mountednode-kind oc) (ui/vnode-kind vn))
+         (= (mountednode-field-id oc) (ui/vnode-get-field-id vn))
+         (= (mountednode-list-id oc) (ui/vnode-get-list-id vn))))
+
+  ;; Fast-path match pass: look up each new child by vnode-key in an i64-keyed
+  ;; map, then verify (kind, field-id, list-id) and NATIVE_KIND agree before
+  ;; retaining it. Mirrors match-new-against-old exactly but skips 4-tuple
+  ;; allocation per lookup (cuts ~500 heap allocs per W2 frame).
+  (def- match-new-against-old-i64 ((new-cs (list lay/LayoutNode))
+                                   (old-map (map i64 (res/Option (pair MountedNode i64))))
+                                   (ret-flags !i64-vec) (m i64)
+                                   (acc-opts (list (res/Option MountedNode)))
+                                   (acc-idx (list i64)) (acc-id (list i64))
+                                   (prev-idx i64) (is-asc bool))
+    -> (tuple (list (res/Option MountedNode)) (list i64) (list i64) bool i64-vec)
+    (if (null new-cs)
+      (vec (reverse acc-opts) acc-idx acc-id is-asc ret-flags)
+      (let* ((ln (car new-cs))
+             (vn (lay/layoutnode-vnode ln))
+             (k (ui/vnode-key vn)))
+        (match (get-or old-map k (res/None))
+          ((res/None)
+           (match-new-against-old-i64 (cdr new-cs) old-map ret-flags m
+                                      (cons (res/None) acc-opts)
+                                      acc-idx acc-id prev-idx is-asc))
+          ((res/Some pr)
+           (let* ((oc (car pr))
+                  (oidx (cdr pr)))
+             (if (or (not (vnode-identity-match? oc vn))
+                     (not (native-kind-matches? oc ln)))
+               (match-new-against-old-i64 (cdr new-cs) old-map ret-flags m
+                                          (cons (res/None) acc-opts)
+                                          acc-idx acc-id prev-idx is-asc)
+               (let* ((asc1 (and is-asc (> oidx prev-idx)))
+                      (cnt (+ (i64-vec-ref ret-flags m) 1))
+                      ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
+                      ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
+                 (match-new-against-old-i64 (cdr new-cs) old-map rf2 m
+                                            (cons (res/Some oc) acc-opts)
+                                            (cons oidx acc-idx) (cons (mountednode-node-id oc) acc-id)
+                                            oidx asc1))))))))) 
+
   ;; Match all target children against old-map in one O(N) pass, marking retained flags in-place.
   (def- match-new-against-old ((new-cs (list lay/LayoutNode))
                                (old-map (map (tuple i64 i64 i64 i64) (res/Option (pair MountedNode i64))))
@@ -1032,8 +1116,18 @@
        (diff-children-zip old-cs new-cs edits acc nil))
       (t
        (let* ((m (len old-cs))
-              (old-map (build-old-child-map old-cs 0 (map)))
-              (mres (match-new-against-old new-cs old-map (i64-vec-make (+ m 1) 0) m nil nil nil -1 t))
+              ;; Try the i64-key fast path first; fall back to the tuple-keyed
+              ;; slow path when a vnode-key collision is detected (rare case
+              ;; of same-key siblings with different kinds/field-ids/list-ids).
+              (i64-pair (build-old-child-map-i64 old-cs 0 (map) nil))
+              (use-i64 (not (cdr i64-pair)))
+              (old-map-i64 (car i64-pair))
+              (old-map (if use-i64 (map) (build-old-child-map old-cs 0 (map))))
+              (mres (if use-i64
+                      (match-new-against-old-i64 new-cs old-map-i64
+                                                 (i64-vec-make (+ m 1) 0) m nil nil nil -1 t)
+                      (match-new-against-old new-cs old-map
+                                             (i64-vec-make (+ m 1) 0) m nil nil nil -1 t)))
               (matched-opts (at mres 0))
               (rev-orig-idxs (at mres 1))
               (rev-ret-ids (at mres 2))
