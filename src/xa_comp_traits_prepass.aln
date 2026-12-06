@@ -439,10 +439,22 @@
          (mod0 (if strict-p (xa-scan-pre-mark-gen mod) mod)))
     (xa-scan-pre-metas-loop forms mod0 nil 0 strict-p)))
 
-;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included).
+;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 (def xa-cflags-drop-strict (cf)
-  (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
-        (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)))
+  (let ((mt (xa-nth-safe 9 cf))
+        (acr (xa-nth-safe 10 cf)))
+    (cond
+      ((not (null acr))
+       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
+             nil mt acr))
+      ((not (null mt))
+       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf)
+             nil mt))
+      (t
+       (list (xa-nth-safe 0 cf) (xa-nth-safe 1 cf) (xa-nth-safe 2 cf) (xa-nth-safe 3 cf)
+             (xa-nth-safe 4 cf) (xa-nth-safe 5 cf) (xa-nth-safe 6 cf) (xa-nth-safe 7 cf))))))
 
 ;; Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 (def xa-scan-top-loop-if (forms mod ifm)
