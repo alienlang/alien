@@ -15,11 +15,51 @@
 /* ========================================================================= */
 
 static bool amev_kind_has_str(uint8_t kind) {
-    return kind == AM_EV_TEXT_CHANGE || kind == AM_EV_EFFECT_RESULT;
+    return kind == AM_EV_TEXT_CHANGE || kind == AM_EV_EFFECT_RESULT ||
+           kind == AM_EV_DEEP_LINK || kind == AM_EV_NATIVE_EVENT;
 }
 
-int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
-                   AmEvRec *recs, uint32_t max_recs) {
+bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len) {
+    if (s == NULL || len == 0U || len > max_len) return false;
+    for (uint32_t i = 0; i < len; ++i) {
+        uint8_t c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool am_bytes_have_nul(const uint8_t *s, uint32_t len) {
+    if (s == NULL) return false;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (s[i] == 0U) return true;
+    }
+    return false;
+}
+
+int am_eff_native_validate_payload(const uint8_t *s, uint32_t len) {
+    if (s == NULL || len == 0U) return AM_ERR_INVALID;
+    uint32_t lf = len;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (s[i] == 0x0AU) {
+            lf = i;
+            break;
+        }
+    }
+    if (lf == len) return AM_ERR_INVALID;
+    if (!am_ascii_id_valid(s, lf, AM_NATIVE_EFF_SVC_MAX)) return AM_ERR_INVALID;
+    uint32_t blen = len - lf - 1U;
+    const uint8_t *body = s + lf + 1U;
+    if (blen > AM_NATIVE_EFF_BODY_MAX) return AM_ERR_INVALID;
+    if (am_bytes_have_nul(body, blen)) return AM_ERR_INVALID;
+    if (!am_utf8_valid(body, blen)) return AM_ERR_UTF8;
+    return AM_OK;
+}
+
+int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
+                           AmEvRec *recs, uint32_t max_recs) {
+    if (!am_profile_valid(profile)) return AM_ERR_INVALID;
     if (buf == NULL || hdr == NULL) return AM_ERR_INVALID;
     if (len < AM_AMEV_HDR_SIZE || len > AM_EVENT_BUF_MAX_BYTES) return AM_ERR_INVALID;
     if (am_rd_u32(buf) != AM_MAGIC_AMEV) return AM_ERR_INVALID;
@@ -61,11 +101,12 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
         if (len - pos < (size_t)r->str_len) return AM_ERR_INVALID;
         r->str = buf + pos;
         pos += r->str_len;
-        if (r->kind < AM_EV_VIEWPORT || r->kind > AM_EV_KIND_MAX) return AM_ERR_INVALID;
+        if (!am_profile_event_admitted(profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
         if (!am_i_mob_in_range(r->arg0)) return AM_ERR_INVALID;
         if (r->str_len != 0U && !amev_kind_has_str(r->kind)) return AM_ERR_INVALID;
         if (!am_utf8_valid(r->str, r->str_len)) return AM_ERR_UTF8;
-        if (r->kind != AM_EV_SCROLL && r->kind != AM_EV_VIEWPORT && r->aux_seq != 0U) {
+        if (r->kind != AM_EV_SCROLL && r->kind != AM_EV_VIEWPORT &&
+            r->kind != AM_EV_INSETS && r->aux_seq != 0U) {
             return AM_ERR_INVALID;
         }
         switch (r->kind) {
@@ -73,10 +114,6 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
                 if (r->arg0 < AM_SCALE_Q4_MIN || r->arg0 > AM_SCALE_Q4_MAX) return AM_ERR_INVALID;
                 if (r->arg1 < 0 || r->arg2 < 0 || r->arg3 < 0 || r->arg4 < 0) return AM_ERR_INVALID;
                 if (r->arg1 > AM_Q4_COORD_MAX || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
-                /* safe_top/safe_bot become root frame origins and feed the
-                 * h - top - bot content height, so they share the q4 size
-                 * envelope: an unbounded inset overflowed int32 in layout and
-                 * produced an out-of-range OP_SET_FRAME y (R15 H-1). */
                 if (r->arg3 > AM_Q4_COORD_MAX || r->arg4 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
                 if (r->aux_seq < 1U || r->aux_seq >= AM_ROLLOVER_LIMIT) return AM_ERR_INVALID;
                 if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
@@ -87,12 +124,43 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
             case AM_EV_TOGGLE:
                 if (r->arg1 != 0 && r->arg1 != 1) return AM_ERR_INVALID;
                 break;
+            case AM_EV_PINCH:
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg0 < 16 || r->arg0 > 4096) return AM_ERR_INVALID;
+                if (r->arg1 < AM_Q4_COORD_MIN || r->arg1 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg2 < AM_Q4_COORD_MIN || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg4_u > (uint32_t)AM_GEST_PHASE_CANCEL) return AM_ERR_INVALID;
+                break;
+            case AM_EV_PAN:
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg0 < AM_Q4_COORD_MIN || r->arg0 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg2 < AM_Q4_COORD_MIN || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg4_u > (uint32_t)AM_GEST_PHASE_CANCEL) return AM_ERR_INVALID;
+                break;
+            case AM_EV_DOUBLE_TAP:
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg0 < AM_Q4_COORD_MIN || r->arg0 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg1_u != 0U || r->arg4_u != 0U) return AM_ERR_INVALID;
+                if (r->arg2 < AM_Q4_COORD_MIN || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                break;
+            case AM_EV_NATIVE_EVENT:
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg0 < INT64_C(-2147483648) || r->arg0 > INT64_C(2147483647)) return AM_ERR_INVALID;
+                if (r->arg4_u != 0U) return AM_ERR_INVALID;
+                if (r->str_len > AM_NATIVE_EVENT_STR_MAX) return AM_ERR_INVALID;
+                if (am_bytes_have_nul(r->str, r->str_len)) return AM_ERR_INVALID;
+                break;
             default:
                 break;
         }
     }
     if (pos != len) return AM_ERR_INVALID;
     return AM_OK;
+}
+
+int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
+                   AmEvRec *recs, uint32_t max_recs) {
+    return am_amev_decode_profile(AM_PROFILE_LEGACY_V1, buf, len, hdr, recs, max_recs);
 }
 
 int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view_epoch,
@@ -444,7 +512,9 @@ static bool bp_node_id(uint32_t id) {
     return id != 0U;
 }
 
-int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
+int am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                            size_t *pos, AmBpOp *op) {
+    if (!am_profile_valid(profile)) return AM_ERR_INVALID;
     if (buf == NULL || pos == NULL || op == NULL || len > AM_PATCH_BUF_BYTES) return AM_ERR_INVALID;
     size_t p0 = *pos;
     if (p0 >= len) return AM_ERR_INVALID;
@@ -459,7 +529,7 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
             op->a = p[4];
-            if (op->a >= AM_VIEW_KIND_COUNT) return AM_ERR_INVALID;
+            if (!am_profile_view_admitted(profile, op->a)) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_ROOT:
         case AM_BP_DESTROY:
@@ -517,7 +587,8 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->node_id = am_rd_u32(p);
             op->prop_id = am_rd_u16(p + 4);
             op->i32 = am_rd_i32(p + 6);
-            if (!am_prop_i32_valid(op->prop_id, op->i32)) return AM_ERR_INVALID;
+            if (!am_profile_prop_i32_admitted(profile, op->prop_id) ||
+                !am_prop_i32_valid(op->prop_id, op->i32)) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_PROP_STR:
             need = 8;
@@ -528,7 +599,7 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             if (rem - need < op->str_len) return AM_ERR_INVALID;
             op->str = p + 8;
             need += op->str_len;
-            if (!am_prop_is_str(op->prop_id)) return AM_ERR_INVALID;
+            if (!am_profile_prop_str_admitted(profile, op->prop_id)) return AM_ERR_INVALID;
             if (!am_utf8_valid(op->str, op->str_len)) return AM_ERR_UTF8;
             break;
         case AM_BP_UNSET_PROP:
@@ -536,7 +607,8 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
             op->prop_id = am_rd_u16(p + 4);
-            if (!am_prop_is_i32(op->prop_id) && !am_prop_is_str(op->prop_id)) return AM_ERR_INVALID;
+            if (!am_profile_prop_i32_admitted(profile, op->prop_id) &&
+                !am_profile_prop_str_admitted(profile, op->prop_id)) return AM_ERR_INVALID;
             break;
         case AM_BP_BIND_EVENT:
             need = 9;
@@ -544,7 +616,7 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->node_id = am_rd_u32(p);
             op->a = p[4];
             op->b = am_rd_u32(p + 5);
-            if (op->a < AM_EV_VIEWPORT || op->a > AM_EV_KIND_MAX) return AM_ERR_INVALID;
+            if (!am_profile_event_admitted(profile, op->a)) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_FRAME:
             need = 20;
@@ -600,6 +672,10 @@ finish:
     op->payload_len = (uint32_t)need;
     *pos = p0 + 1U + need;
     return AM_OK;
+}
+
+int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
+    return am_ambp_next_op_profile(AM_PROFILE_LEGACY_V1, buf, len, pos, op);
 }
 
 /* ========================================================================= */
