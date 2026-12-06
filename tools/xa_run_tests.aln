@@ -1756,7 +1756,8 @@
                          "bench/raft/run.aln" "bench/raft/driver.aln"
                          "bench/crypto_proto/alien_arm.aln"
                          "bench/crypto_proto/run.aln"
-                         "bench/rope_crdt/workload.aln" "bench/rope_crdt/run.aln"))
+                         "bench/rope_crdt/workload.aln" "bench/rope_crdt/run.aln"
+                         "bench/h2_ws/run.aln" "bench/h2_ws/driver.aln" "bench/h2_ws/fixtures.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1824,7 +1825,8 @@
                         "tests/exp_gif_oracle_test.aln"
                         "tests/exp_raft_test.aln" "tests/exp_raft_hostile_test.aln"
                         "tests/exp_rope_crdt_test.aln" "tests/exp_rope_crdt_hostile_test.aln" "tests/exp_rope_crdt_oracle_test.aln"
-                        "tests/exp_rope_crdt_regress_test.aln")))
+                        "tests/exp_rope_crdt_regress_test.aln"
+                        "tests/exp_h2_ws_test.aln" "tests/exp_h2_ws_hostile_test.aln" "tests/exp_h2_ws_regress_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -2028,7 +2030,8 @@
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
     (xrt-cmd-job "exp-raft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raft")) env-s wd nil)
     (xrt-cmd-job "exp-cryptoproto-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cryptoproto")) env-s wd nil)
-    (xrt-cmd-job "exp-ropecrdt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ropecrdt")) env-s wd nil)))
+    (xrt-cmd-job "exp-ropecrdt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ropecrdt")) env-s wd nil)
+    (xrt-cmd-job "exp-http2-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "http2")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
