@@ -892,6 +892,7 @@
                                     "t_w8h_obs_engine_restart"
                                     "t38_acr_quic_h3"
                                     "t63_acr_quic_rfc9001"
+                                    "t64_acr_quic_pq_hw_aead"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
                                     "t_r76_h3_conn_budget"

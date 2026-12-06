@@ -1088,9 +1088,9 @@ export namespace acr_quic {
   // local
   function clientStart(c: QConn): QConn {
     const hs = qconnHs(c);
-    const ch = qc.tlsBuildCh(
+    const ch = qc.quicBuildCh(
       qhsRandom(hs),
-      qhsPub(hs),
+      qhsPriv(hs),
       quicconfigAlpn(qconnCfg(c)),
       encodeTp(c),
       qhsCipherPref(hs)
@@ -1098,7 +1098,7 @@ export namespace acr_quic {
     return queueCrypto(qconnWithHs(c, qhsWithTranscript(hs, ch)), 0n, ch);
   }
 
-  /** Client: ServerHello -> cipher suite, X25519 secret, handshake keys. */
+  /** Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys. */
   // local
   function cliOnSh(c: QConn, body: string, raw: string): QConn {
     const hs = qconnHs(c);
@@ -1107,9 +1107,9 @@ export namespace acr_quic {
       return fail(c, 306n, "bad ServerHello");
     } else {
       const cipher = head(sh);
-      const shared = tls.x25519Scalarmult(qhsPriv(hs), tail(sh));
-      if (al_truthy(ctEq(shared, zeros(32n)))) {
-        return fail(c, 303n, "degenerate X25519 share");
+      const shared = qc.quicCliKex(qhsPriv(hs), tail(sh));
+      if ((al_len(shared) === 0n)) {
+        return fail(c, 303n, "degenerate key share");
       } else {
         const tr = (qhsTranscript(hs) + raw);
         const sec = hsSecrets(shared, sha256(tr));
@@ -1211,13 +1211,13 @@ export namespace acr_quic {
       return fail(c, qc.tlschparsedErr(ch), "bad ClientHello");
     } else {
       const tpm = decodeTp(qc.tlschparsedTp(ch), 0n, new Map());
-      const shared = tls.x25519Scalarmult(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
+      const kx = qc.quicSrvKex(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
       if ((tpm === null)) {
         return fail(c, 8n, "malformed transport parameters");
-      } else if (al_truthy(ctEq(shared, zeros(32n)))) {
-        return fail(c, 303n, "degenerate X25519 share");
+      } else if ((al_len(tail(kx)) === 0n)) {
+        return fail(c, 303n, "degenerate key share");
       } else {
-        return srvFlight(applyPeerTp(c, tpm), hs, shared, ch, raw);
+        return srvFlight(applyPeerTp(c, tpm), hs, kx, ch, raw);
       }
     }
   }
@@ -1227,15 +1227,15 @@ export namespace acr_quic {
    * CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
    */
   // local
-  function srvFlight(c0: QConn, hs: Qhs, shared: string, ch: qc.Tlschparsed, raw: string): QConn {
+  function srvFlight(c0: QConn, hs: Qhs, kx: [string, string], ch: qc.Tlschparsed, raw: string): QConn {
     if (al_truthy(connDone(c0))) {
       return c0;
     } else {
       const cfg = qconnCfg(c0);
       const cipher = qc.tlschparsedCipher(ch);
-      const sh = qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, qhsPub(hs));
+      const sh = qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, kx[0]);
       const tr1 = (raw + sh);
-      const sec = hsSecrets(shared, sha256(tr1));
+      const sec = hsSecrets(kx[1], sha256(tr1));
       const ee = qc.tlsBuildEe(qc.tlschparsedAlpn(ch), encodeTp(c0));
       const cert = qc.tlsBuildCert(qc.quicEd25519Cert(quicconfigSeed(cfg), quicconfigPub(cfg)));
       const tr2 = (tr1 + ee + cert);
@@ -3712,7 +3712,7 @@ export namespace acr_quic {
     }
   }
 
-  /** Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference. */
+  /** Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits. */
   /** @caps (!io !actors !fs-ro) */
   export function quicListenCipher(host: string, port: bigint, cfg: QuicConfig, cipherPref: bigint): QuicListener | null {
     return listenOpts(host, port, cfg, cipherPref, null);
@@ -3777,7 +3777,7 @@ export namespace acr_quic {
     return quicAwait(tag, 60000n, QRBool(tg, ok), ok, null);
   }
 
-  /** Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20). */
+  /** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits. */
   /** @caps (!io !actors !fs-ro) */
   export function quicConnectCipher(host: string, port: bigint, cfg: QuicConfig, tmo: bigint, cipherPref: bigint): QuicConn | null {
     const ip = (al_equal(host, "localhost") ? "127.0.0.1" : host);

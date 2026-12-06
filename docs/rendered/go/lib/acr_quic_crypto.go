@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 1 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 1 structs | 0 effectful]
 package acr_quic_crypto
 
 // Alien semantics helpers used below
@@ -129,20 +129,80 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_quic_crypto
 
-// export: cipher-aes-128-gcm, cipher-chacha20-poly1305, aes128-ecb-block, aes128-hp-mask, quic-hp-mask, quic-aead-encrypt, quic-aead-decrypt, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
 // import acr_tls as tls
 
 // import acr_quic_wire as w
+
+// import result as res
+
+// import exp.crypto_mlkem as kem
+
+// import exp.crypto_aes_ct as aesct
 
 // RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
 func cipherAes128Gcm() int64 {
 	return 4865
 }
 
+// RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+func cipherAes256Gcm() int64 {
+	return 4866
+}
+
 // RFC 8446 TLS_CHACHA20_POLY1305_SHA256 (0x1303).
 func cipherChacha20Poly1305() int64 {
 	return 4867
+}
+
+// TLS 1.3 NamedGroup x25519 (0x001d).
+func groupX25519() int64 {
+	return 29
+}
+
+// TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC): ML-KEM-768 share first, then X25519.
+func groupX25519Mlkem768() int64 {
+	return 4588
+}
+
+// Preference bit OR-ed into cipher-pref: the client offers X25519MLKEM768 and X25519 key shares.
+func kexPqFlag() int64 {
+	return 65536
+}
+
+// Preference bit: the client offers only X25519MLKEM768 and the server accepts only X25519MLKEM768.
+func kexPqOnlyFlag() int64 {
+	return 262144
+}
+
+// Preference bit: X25519 only (the client offers X25519 alone, the server ignores hybrid shares).
+func kexClassicFlag() int64 {
+	return 131072
+}
+
+// Cipher suite part of a combined cipher/key-exchange preference (0 = any).
+// local
+func prefCipher(pref int64) int64 {
+	return (pref & 65535)
+}
+
+// True when the preference is restricted to X25519.
+// local
+func prefClassic(pref int64) bool {
+	return ((pref & 131072) == 131072)
+}
+
+// True when the preference is restricted to X25519MLKEM768 (and not overridden by the classic bit).
+// local
+func prefPqOnly(pref int64) bool {
+	return ((!alTruthy(prefClassic(pref))) && ((pref & 262144) == 262144))
+}
+
+// True when a client with this preference offers an X25519MLKEM768 key share.
+// local
+func prefOfferPq(pref int64) bool {
+	return ((!alTruthy(prefClassic(pref))) && (alTruthy(prefPqOnly(pref)) || ((pref & 65536) == 65536)))
 }
 
 // Encode low 16 bits of v big-endian.
@@ -181,153 +241,23 @@ func tlsExt(etype int64, body string) string {
 	return alCat(u16be(etype), vec16(body))
 }
 
-// Build a 16-byte string from 16 byte values using two 64-bit little-endian words (2 chunks, not 16).
-// local
-func b16(a0 int64, a1 int64, a2 int64, a3 int64, a4 int64, a5 int64, a6 int64, a7 int64, a8 int64, a9 int64, a10 int64, a11 int64, a12 int64, a13 int64, a14 int64, a15 int64) string {
-	lo := (a0 | (alWrap(alShl(a1, 8)) | (alWrap(alShl(a2, 16)) | (alWrap(alShl(a3, 24)) | (alWrap(alShl(a4, 32)) | (alWrap(alShl(a5, 40)) | alWrap(alShl(a6, 48))))))))
-	hi := (a8 | (alWrap(alShl(a9, 8)) | (alWrap(alShl(a10, 16)) | (alWrap(alShl(a11, 24)) | (alWrap(alShl(a12, 32)) | (alWrap(alShl(a13, 40)) | alWrap(alShl(a14, 48))))))))
-	return alCat(alSub(bytesU64(lo), 0, 7), bytesByte(a7), alSub(bytesU64(hi), 0, 7), bytesByte(a15))
-}
-
-// FIPS 197 AES forward S-box as a 256-byte string.
-// local
-func aesSbox() string {
-	return bytesConcat(
-		[]any{
-			b16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-			b16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-			b16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-			b16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-			b16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-			b16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-			b16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-			b16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-			b16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-			b16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-			b16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-			b16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-			b16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-			b16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-			b16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-			b16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22),
-		},
-	)
-}
-
-// AES round constant for rounds 1..10.
-// local
-func aesRcon(r int64) int64 {
-	if (r == 1) {
-		return 1
-	} else if (r == 2) {
-		return 2
-	} else if (r == 3) {
-		return 4
-	} else if (r == 4) {
-		return 8
-	} else if (r == 5) {
-		return 16
-	} else if (r == 6) {
-		return 32
-	} else if (r == 7) {
-		return 64
-	} else if (r == 8) {
-		return 128
-	} else if (r == 9) {
-		return 27
-	} else {
-		return 54
-	}
-}
-
-// Multiply byte b by 2 in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), branch-free.
-// local
-func xtime(b int64) int64 {
-	return ((alWrap(alShl(b, 1)) & 255) ^ (27 & alWrap((0 - alShr(b, 7)))))
-}
-
-// Apply SubWord(RotWord(w)) XOR (rcon << 24) for one AES-128 key schedule step.
-// local
-func aesKeyCore(sb string, w int64, r int64) int64 {
-	b0 := alAt(sb, (alShr(w, 16) & 255))
-	b1 := alAt(sb, (alShr(w, 8) & 255))
-	b2 := alAt(sb, (w & 255))
-	b3 := alAt(sb, (alShr(w, 24) & 255))
-	return (alWrap(alShl((b0 ^ aesRcon(r)), 24)) | (alWrap(alShl(b1, 16)) | (alWrap(alShl(b2, 8)) | b3)))
-}
-
-// SubBytes + ShiftRows + MixColumns for one 32-bit state column (rounds 1..9).
-// local
-func aesMixCol(sb string, x0 int64, x1 int64, x2 int64, x3 int64) int64 {
-	a0 := alAt(sb, (alShr(x0, 24) & 255))
-	a1 := alAt(sb, (alShr(x1, 16) & 255))
-	a2 := alAt(sb, (alShr(x2, 8) & 255))
-	a3 := alAt(sb, (x3 & 255))
-	t0 := ((a0 ^ a1) ^ (a2 ^ a3))
-	b0 := (a0 ^ (t0 ^ xtime((a0 ^ a1))))
-	b1 := (a1 ^ (t0 ^ xtime((a1 ^ a2))))
-	b2 := (a2 ^ (t0 ^ xtime((a2 ^ a3))))
-	b3 := (a3 ^ (t0 ^ xtime((a3 ^ a0))))
-	return (alWrap(alShl(b0, 24)) | (alWrap(alShl(b1, 16)) | (alWrap(alShl(b2, 8)) | b3)))
-}
-
-// SubBytes + ShiftRows without MixColumns for one 32-bit column (final round 10).
-// local
-func aesFinCol(sb string, x0 int64, x1 int64, x2 int64, x3 int64) int64 {
-	a0 := alAt(sb, (alShr(x0, 24) & 255))
-	a1 := alAt(sb, (alShr(x1, 16) & 255))
-	a2 := alAt(sb, (alShr(x2, 8) & 255))
-	a3 := alAt(sb, (x3 & 255))
-	return (alWrap(alShl(a0, 24)) | (alWrap(alShl(a1, 16)) | (alWrap(alShl(a2, 8)) | a3)))
-}
-
-// Tail-recursive 10-round AES-128 block encryption in register-sized 32-bit column words.
-// local
-func aesRounds(sb string, r int64, c0 int64, c1 int64, c2 int64, c3 int64, k0 int64, k1 int64, k2 int64, k3 int64) string {
-	nk0 := (k0 ^ aesKeyCore(sb, k3, r))
-	nk1 := (k1 ^ nk0)
-	nk2 := (k2 ^ nk1)
-	nk3 := (k3 ^ nk2)
-	if (r == 10) {
-		return alCat(w.be32((aesFinCol(sb, c0, c1, c2, c3) ^ nk0)), w.be32((aesFinCol(sb, c1, c2, c3, c0) ^ nk1)), w.be32((aesFinCol(sb, c2, c3, c0, c1) ^ nk2)), w.be32((aesFinCol(sb, c3, c0, c1, c2) ^ nk3)))
-	} else {
-		return aesRounds(
-			sb,
-			alWrap((r + 1)),
-			(aesMixCol(sb, c0, c1, c2, c3) ^ nk0),
-			(aesMixCol(sb, c1, c2, c3, c0) ^ nk1),
-			(aesMixCol(sb, c2, c3, c0, c1) ^ nk2),
-			(aesMixCol(sb, c3, c0, c1, c2) ^ nk3),
-			nk0,
-			nk1,
-			nk2,
-			nk3,
-		)
-	}
-}
-
-// Encrypt one 16-byte block under a 16-byte key using FIPS 197 AES-128-ECB.
+// AES-128 single block on the bytes-aes128-ecb-block builtin (AES-NI / AArch64 AESE, constant-time portable
+// fallback under ALIEN_NO_HW_AEAD=1); other key or block lengths are fatal.
 func aes128EcbBlock(key string, block string) string {
 	if ((!(alLen(key) == 16)) || (!(alLen(block) == 16))) {
 		panic("acr_quic_crypto: AES-128-ECB requires 16-byte key and block")
 	} else {
-		sb := aesSbox()
-		k0 := w.rd32(key, 0)
-		k1 := w.rd32(key, 4)
-		k2 := w.rd32(key, 8)
-		k3 := w.rd32(key, 12)
-		return aesRounds(
-			sb,
-			1,
-			(w.rd32(block, 0) ^ k0),
-			(w.rd32(block, 4) ^ k1),
-			(w.rd32(block, 8) ^ k2),
-			(w.rd32(block, 12) ^ k3),
-			k0,
-			k1,
-			k2,
-			k3,
-		)
+		return bytesAes128EcbBlock(key, block)
+	}
+}
+
+// AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+// branches); other key or block lengths are fatal.
+func aes256EcbBlock(key string, block string) string {
+	if ((!(alLen(key) == 32)) || (!(alLen(block) == 16))) {
+		panic("acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block")
+	} else {
+		return aesct.aes256CtBlock(key, block)
 	}
 }
 
@@ -336,49 +266,126 @@ func aes128HpMask(hp string, sample string) string {
 	return alSub(aes128EcbBlock(hp, sample), 0, 5)
 }
 
+// RFC 9001 Section 5.4.3 AES-256-ECB header protection mask (5 bytes).
+func aes256HpMask(hp string, sample string) string {
+	return alSub(aes256EcbBlock(hp, sample), 0, 5)
+}
+
+// Legacy key-length cipher inference used by callers without an explicit suite: 16 B is AES-128-GCM,
+// anything else ChaCha20-Poly1305 (whose helpers reject non-32-byte keys).
+// local
+func cipherForKey(key string) int64 {
+	if (alLen(key) == 16) {
+		return cipherAes128Gcm()
+	} else {
+		return cipherChacha20Poly1305()
+	}
+}
+
+// Packet protection key length of a suite: 16 bytes for AES-128-GCM, 32 for AES-256-GCM and ChaCha20.
+func quicKeyLen(cipher int64) int64 {
+	if (cipher == cipherAes128Gcm()) {
+		return 16
+	} else {
+		return 32
+	}
+}
+
+// Header protection mask for an explicit suite: AES-128-ECB, AES-256-ECB or the RFC 9001 Section 5.4.4
+// ChaCha20 block; an unknown suite is fatal.
+func quicHpMaskFor(cipher int64, hp string, sample string) string {
+	if (cipher == cipherAes128Gcm()) {
+		return aes128HpMask(hp, sample)
+	} else if (cipher == cipherAes256Gcm()) {
+		return aes256HpMask(hp, sample)
+	} else if (cipher == cipherChacha20Poly1305()) {
+		return w.hpMask(hp, sample)
+	} else {
+		panic("acr_quic_crypto: unsupported header protection suite")
+	}
+}
+
+// AEAD seal for an explicit suite on the hardware builtins, returning ciphertext || 16-byte tag; bad key or
+// nonce lengths and unknown suites are fatal.
+func quicAeadSeal(cipher int64, key string, nonce string, aad string, pt string) string {
+	if (cipher == cipherAes128Gcm()) {
+		return tls.aes128GcmEncrypt(key, nonce, aad, pt)
+	} else if (cipher == cipherChacha20Poly1305()) {
+		return tls.aeadEncrypt(key, nonce, aad, pt)
+	} else if ((cipher == cipherAes256Gcm()) && (alLen(key) == 32) && (alLen(nonce) == 12)) {
+		return bytesAes256GcmSeal(key, nonce, aad, pt)
+	} else {
+		panic("acr_quic_crypto: unsupported AEAD suite or bad key/nonce length")
+	}
+}
+
+// AEAD open for an explicit suite: the plaintext, or nil on authentication failure, malformed input or an
+// unknown suite (the full tag is checked before any plaintext is released).
+func quicAeadOpen(cipher int64, key string, nonce string, aad string, ct string) *string {
+	if (cipher == cipherAes128Gcm()) {
+		return tls.aes128GcmDecrypt(key, nonce, aad, ct)
+	} else if (cipher == cipherChacha20Poly1305()) {
+		return tls.aeadDecrypt(key, nonce, aad, ct)
+	} else if ((cipher == cipherAes256Gcm()) &&
+		(alLen(key) == 32) &&
+		(alLen(nonce) == 12) &&
+		(alLen(ct) >= 16)) {
+		return bytesAes256GcmOpen(key, nonce, aad, ct)
+	} else {
+		return nil
+	}
+}
+
 // Dispatch header protection mask by key length: 16 B -> AES-128-ECB, 32 B -> ChaCha20.
 func quicHpMask(hp string, sample string) string {
-	if (alLen(hp) == 16) {
-		return aes128HpMask(hp, sample)
-	} else {
-		return w.hpMask(hp, sample)
-	}
+	return quicHpMaskFor(cipherForKey(hp), hp, sample)
 }
 
 // Dispatch AEAD encryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 func quicAeadEncrypt(key string, nonce string, aad string, pt string) string {
-	if (alLen(key) == 16) {
-		return tls.aes128GcmEncrypt(key, nonce, aad, pt)
-	} else {
-		return tls.aeadEncrypt(key, nonce, aad, pt)
-	}
+	return quicAeadSeal(cipherForKey(key), key, nonce, aad, pt)
 }
 
 // Dispatch AEAD decryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 func quicAeadDecrypt(key string, nonce string, aad string, ct string) *string {
-	if (alLen(key) == 16) {
-		return tls.aes128GcmDecrypt(key, nonce, aad, ct)
-	} else {
-		return tls.aeadDecrypt(key, nonce, aad, ct)
+	return quicAeadOpen(cipherForKey(key), key, nonce, aad, ct)
+}
+
+// RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
+// HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
+// TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+func quicPacketKeys(cipher int64, secret string) []string {
+	n := quicKeyLen(cipher)
+	return []any{
+		tls.hkdfExpandLabel(secret, "quic key", "", n),
+		tls.hkdfExpandLabel(secret, "quic iv", "", 12),
+		tls.hkdfExpandLabel(secret, "quic hp", "", n),
 	}
 }
 
-// Encrypt payload under hdr and apply RFC 9001 header protection.
+// RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+func quicKuSecret(secret string) string {
+	return tls.hkdfExpandLabel(secret, "quic ku", "", 32)
+}
+
+// Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
 // local
-func protectRaw(hdr string, pnoff int64, pnlen int64, pn int64, payload string, key string, iv string, hp string, long bool) string {
-	ct := quicAeadEncrypt(key, w.pnNonce(iv, pn), hdr, payload)
+func protectRaw(cipher int64, hdr string, pnoff int64, pnlen int64, pn int64, payload string, key string, iv string, hp string, long bool) string {
+	ct := quicAeadSeal(cipher, key, w.pnNonce(iv, pn), hdr, payload)
 	soff := alWrap((4 - pnlen))
-	mask := quicHpMask(hp, alSub(ct, soff, alWrap((soff + 16))))
+	mask := quicHpMaskFor(cipher, hp, alSub(ct, soff, alWrap((soff + 16))))
 	b0 := (alAt(hdr, 0) ^ (alAt(mask, 0) & func() any { if alTruthy(long) { return 15 }; return 31 }()))
 	pnm := w.xorBytes(alSub(hdr, pnoff, alWrap((pnoff + pnlen))), alSub(mask, 1, alWrap((1 + pnlen))))
 	return alCat(w.b1(b0), alSub(hdr, 1, pnoff), pnm, ct)
 }
 
-// Build a protected 1-RTT short header packet.
-func protectShortRaw(dcid string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
+// Build a protected 1-RTT short header packet for an explicit suite; phase is the RFC 9001 Section 6
+// Key Phase bit (0 or 1).
+func protectShortCipher(cipher int64, phase int64, dcid string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
 	pnlen := w.pnEncodeLen(pn, largestAcked)
-	hdr := alCat(w.b1((64 | alWrap((pnlen - 1)))), dcid, w.pnBytes(pn, pnlen))
+	hdr := alCat(w.b1((64 | (alWrap(alShl((phase & 1), 2)) | alWrap((pnlen - 1))))), dcid, w.pnBytes(pn, pnlen))
 	return protectRaw(
+		cipher,
 		hdr,
 		alWrap((1 + alLen(dcid))),
 		pnlen,
@@ -391,34 +398,55 @@ func protectShortRaw(dcid string, pn int64, largestAcked int64, payload string, 
 	)
 }
 
-// Build a protected long header packet (ptype 0 Initial, 2 Handshake).
-func protectLongRaw(ptype int64, dcid string, scid string, token string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
+// Build a protected 1-RTT short header packet (Key Phase 0, suite inferred from the key length).
+func protectShortRaw(dcid string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
+	return protectShortCipher(cipherForKey(key), 0, dcid, pn, largestAcked, payload, key, iv, hp)
+}
+
+// Build a protected long header packet (ptype 0 Initial, 2 Handshake) for an explicit suite.
+func protectLongCipher(cipher int64, ptype int64, dcid string, scid string, token string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
 	pnlen := w.pnEncodeLen(pn, largestAcked)
 	pl := w.padMin(payload, alWrap((4 - pnlen)))
 	h0 := alCat(w.b1((192 | (alWrap(alShl(ptype, 4)) | alWrap((pnlen - 1))))), w.be32(1), w.b1(alLen(dcid)), dcid, w.b1(alLen(scid)), scid, func() any { if (ptype == 0) { return alCat(w.vlq(alLen(token)), token) }; return "" }())
 	lenv := w.vlq(alWrap((pnlen + alWrap((alLen(pl) + 16)))))
 	hdr := alCat(h0, lenv, w.pnBytes(pn, pnlen))
-	return protectRaw(hdr, alWrap((alLen(h0) + alLen(lenv))), pnlen, pn, pl, key, iv, hp, true)
+	return protectRaw(cipher, hdr, alWrap((alLen(h0) + alLen(lenv))), pnlen, pn, pl, key, iv, hp, true)
 }
 
-// Remove header protection and authenticate pkt without rejecting reserved header bits (for
-// RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
-func unprotectRawAny(pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
-	if (((!(alLen(key) == 16)) && (!(alLen(key) == 32))) ||
-		(alWrap((pnoff + 20)) > end) ||
-		(end > alLen(pkt))) {
+// Build a protected long header packet (suite inferred from the key length).
+func protectLongRaw(ptype int64, dcid string, scid string, token string, pn int64, largestAcked int64, payload string, key string, iv string, hp string) string {
+	return protectLongCipher(
+		cipherForKey(key),
+		ptype,
+		dcid,
+		scid,
+		token,
+		pn,
+		largestAcked,
+		payload,
+		key,
+		iv,
+		hp,
+	)
+}
+
+// Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
+// nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
+// local
+func unprotectCore(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64, kpOk bool) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
+	if ((!(alLen(key) == quicKeyLen(cipher))) || (alWrap((pnoff + 20)) > end) || (end > alLen(pkt))) {
 		return nil
 	} else {
-		mask := quicHpMask(hp, alSub(pkt, alWrap((pnoff + 4)), alWrap((pnoff + 20))))
+		mask := quicHpMaskFor(cipher, hp, alSub(pkt, alWrap((pnoff + 4)), alWrap((pnoff + 20))))
 		b0 := (alAt(pkt, 0) ^ (alAt(mask, 0) & func() any { if alTruthy(long) { return 15 }; return 31 }()))
 		pnlen := alWrap(((b0 & 3) + 1))
 		pnraw := w.xorBytes(alSub(pkt, pnoff, alWrap((pnoff + pnlen))), alSub(mask, 1, alWrap((1 + pnlen))))
 		pn := w.pnDecode(largest, w.beInt(pnraw, 0, alLen(pnraw), 0), alWrap((8 * pnlen)))
-		if ((!alTruthy(long)) && ((b0 & 4) == 4)) {
+		if ((!alTruthy(long)) && (!alTruthy(kpOk)) && ((b0 & 4) == 4)) {
 			return nil
 		} else {
 			hdr := alCat(w.b1(b0), alSub(pkt, 1, pnoff), pnraw)
-			pt := quicAeadDecrypt(key, w.pnNonce(iv, pn), hdr, alSub(pkt, alWrap((pnoff + pnlen)), end))
+			pt := quicAeadOpen(cipher, key, w.pnNonce(iv, pn), hdr, alSub(pkt, alWrap((pnoff + pnlen)), end))
 			if (pt == nil) {
 				return nil
 			} else {
@@ -428,24 +456,45 @@ func unprotectRawAny(pkt string, pnoff int64, end int64, long bool, key string, 
 	}
 }
 
+// True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
+// strict additionally rejects a short header Key Phase of 1.
+// local
+func reservedOk(b0 int64, strict bool) bool {
+	if (!((b0 & 128) == 0)) {
+		return ((b0 & 12) == 0)
+	} else {
+		return ((b0 & func() any { if alTruthy(strict) { return 28 }; return 24 }()) == 0)
+	}
+}
+
+// Remove header protection and authenticate pkt without rejecting reserved header bits (for
+// RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
+func unprotectRawAny(pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
+	if ((!(alLen(key) == 16)) && (!(alLen(key) == 32))) {
+		return nil
+	} else {
+		return unprotectCore(cipherForKey(key), pkt, pnoff, end, long, key, iv, hp, largest, nil)
+	}
+}
+
 // Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 func unprotectRaw(pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
 	r := unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest)
-	if (r == nil) {
+	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), true))))) {
 		return nil
 	} else {
-		b0 := alTail(alTail(r))
-		if (!((b0 & 128) == 0)) {
-			if (!((b0 & 12) == 0)) {
-				return nil
-			} else {
-				return r
-			}
-		} else if (!((b0 & 28) == 0)) {
-			return nil
-		} else {
-			return r
-		}
+		return r
+	}
+}
+
+// Explicit-suite unprotect that accepts either Key Phase (bit 0x04 of the returned first byte, RFC 9001
+// Section 6) and rejects non-zero reserved bits; nil on any failure.
+func unprotectCipher(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
+	r := unprotectCore(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true)
+	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), nil))))) {
+		return nil
+	} else {
+		return r
 	}
 }
 
@@ -495,6 +544,7 @@ func quicEd25519Cert(seed string, pub string) string {
 }
 
 // Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
+// peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
 type TlsChParsed struct {
 	SessionId string
 	Cipher int64
@@ -508,26 +558,33 @@ func makeTlschparsed(sessionId string, cipher int64, peerPub string, alpn string
 	return TlsChParsed{SessionId: sessionId, Cipher: cipher, PeerPub: peerPub, Alpn: alpn, Tp: tp, Err: err}
 }
 
-// Build a standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and quic_transport_parameters (0x0039).
-// cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
-func tlsBuildCh(random string, pub string, alpn string, tp string, cipherPref int64) string {
+// Assemble a TLS 1.3 ClientHello from key_share entries ks and the supported_groups list groups.
+// local
+func buildCh(random string, ks string, groups string, alpn string, tp string, cipherPref int64) string {
+	cp := prefCipher(cipherPref)
 	suites := func() any {
-		if (cipherPref == cipherAes128Gcm()) {
+		if (cp == cipherAes128Gcm()) {
 			return u16be(cipherAes128Gcm())
-		} else if (cipherPref == cipherChacha20Poly1305()) {
+		} else if (cp == cipherChacha20Poly1305()) {
 			return u16be(cipherChacha20Poly1305())
 		} else {
 			return alCat(u16be(cipherAes128Gcm()), u16be(cipherChacha20Poly1305()))
 		}
 	}()
 	eVer := tlsExt(43, alCat(bytesByte(2), u16be(772)))
-	eGrp := tlsExt(10, vec16(u16be(29)))
+	eGrp := tlsExt(10, vec16(groups))
 	eSig := tlsExt(13, vec16(u16be(2055)))
-	eKs := tlsExt(51, vec16(alCat(u16be(29), vec16(pub))))
+	eKs := tlsExt(51, vec16(ks))
 	eAlpn := tlsExt(16, vec16(w.alpnBytes(alpn)))
 	eTp := tlsExt(57, tp)
 	body := alCat(u16be(771), random, bytesByte(0), vec16(suites), bytesByte(1), bytesByte(0), vec16(alCat(eVer, eGrp, eSig, eKs, eAlpn, eTp)))
 	return w.hsWrap(1, body)
+}
+
+// Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
+// cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+func tlsBuildCh(random string, pub string, alpn string, tp string, cipherPref int64) string {
+	return buildCh(random, alCat(u16be(29), vec16(pub)), u16be(29), alpn, tp, cipherPref)
 }
 
 // Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
@@ -578,21 +635,155 @@ func hasU16(s string, p int64, end int64, want int64) bool {
 	}
 }
 
-// Scan client key_share entries for X25519 (group 0x001d, 32-byte key), returning the key or "".
+// Scan client key_share entries for the X25519 (32 B) and X25519MLKEM768 (1216 B) shares as (x25519 hybrid ok);
+// ok is "0" for truncation, a wrongly sized share of either group or a repeated group (RFC 8446 Section 4.2.8).
 // local
-func findX25519Share(s string, p int64, end int64) string {
-	if (alWrap((p + 4)) > end) {
-		return ""
+func findShares(s string, p int64, end int64, x string, h string) []string {
+	if (p == end) {
+		return []any{x, h, "1"}
+	} else if (alWrap((p + 4)) > end) {
+		return []any{"", "", "0"}
 	} else {
 		grp := rd16(s, p)
 		kl := rd16(s, alWrap((p + 2)))
 		nxt := alWrap((alWrap((p + 4)) + kl))
 		if (nxt > end) {
-			return ""
-		} else if ((grp == 29) && (kl == 32)) {
-			return alSub(s, alWrap((p + 4)), nxt)
+			return []any{"", "", "0"}
+		} else if (grp == 29) {
+			if ((!(kl == 32)) || (alLen(x) > 0)) {
+				return []any{"", "", "0"}
+			} else {
+				return findShares(s, nxt, end, alSub(s, alWrap((p + 4)), nxt), h)
+			}
+		} else if (grp == 4588) {
+			if ((!(kl == 1216)) || (alLen(h) > 0)) {
+				return []any{"", "", "0"}
+			} else {
+				return findShares(s, nxt, end, x, alSub(s, alWrap((p + 4)), nxt))
+			}
 		} else {
-			return findX25519Share(s, nxt, end)
+			return findShares(s, nxt, end, x, h)
+		}
+	}
+}
+
+// Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
+// local
+func chErr(m string) []string {
+	return []any{m, "", "", "", "0", "", "0"}
+}
+
+// Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
+// QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
+// Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+// local
+func scanChExts(s string, p int64, end int64, wantAlpn string, seen map[int64]bool, cnt int64, v13 bool, pub string, alpn string, tp string, gotTp bool, hyb string, ghyb bool) []string {
+	if (p >= end) {
+		return []any{
+			func() any { if alTruthy(v13) { return "1" }; return "0" }(),
+			pub,
+			alpn,
+			tp,
+			func() any { if alTruthy(gotTp) { return "1" }; return "0" }(),
+			hyb,
+			func() any { if alTruthy(ghyb) { return "1" }; return "0" }(),
+		}
+	} else if ((alWrap((p + 4)) > end) || (cnt >= 64)) {
+		return chErr("E")
+	} else {
+		et := rd16(s, p)
+		el := rd16(s, alWrap((p + 2)))
+		b0 := alWrap((p + 4))
+		nxt := alWrap((b0 + el))
+		sn := alPut(seen, et, true)
+		c1 := alWrap((cnt + 1))
+		if (nxt > end) {
+			return chErr("E")
+		} else if alHas(seen, et) {
+			return chErr("I")
+		} else if (et == 43) {
+			ok := alAnd(
+				(el >= 3),
+				func() any {
+					return alAnd(
+						(alWrap((1 + alAt(s, b0))) == el),
+						func() any {
+							return hasU16(s, alWrap((b0 + 1)), nxt, 772)
+						},
+					)
+				},
+			)
+			return scanChExts(
+				s,
+				nxt,
+				end,
+				wantAlpn,
+				sn,
+				c1,
+				alOr(v13, func() any { return ok }),
+				pub,
+				alpn,
+				tp,
+				gotTp,
+				hyb,
+				ghyb,
+			)
+		} else if (et == 13) {
+			if ((el < 4) || (!((el & 1) == 0)) || (!(alWrap((2 + rd16(s, b0))) == el))) {
+				return chErr("E")
+			} else if (!(alTruthy(hasU16(s, alWrap((b0 + 2)), nxt, 2055)))) {
+				return chErr("S")
+			} else {
+				return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, pub, alpn, tp, gotTp, hyb, ghyb)
+			}
+		} else if (et == 10) {
+			if ((el < 4) || (!((el & 1) == 0)) || (!(alWrap((2 + rd16(s, b0))) == el))) {
+				return chErr("E")
+			} else {
+				return scanChExts(
+					s,
+					nxt,
+					end,
+					wantAlpn,
+					sn,
+					c1,
+					v13,
+					pub,
+					alpn,
+					tp,
+					gotTp,
+					hyb,
+					hasU16(s, alWrap((b0 + 2)), nxt, 4588),
+				)
+			}
+		} else if (et == 51) {
+			k := func() any { if ((el >= 2) && (alWrap((2 + rd16(s, b0))) == el)) { return findShares(s, alWrap((b0 + 2)), nxt, "", "") }; return []any{"", "", "0"} }()
+			if (!(alEqual(nth(2, k), "1"))) {
+				return chErr("P")
+			} else {
+				return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, nth(0, k), alpn, tp, gotTp, nth(1, k), ghyb)
+			}
+		} else if (et == 16) {
+			a := func() any { if ((el >= 2) && (alWrap((2 + rd16(s, b0))) == el)) { return findAlpn(s, alWrap((b0 + 2)), nxt, wantAlpn) }; return "" }()
+			return scanChExts(
+				s,
+				nxt,
+				end,
+				wantAlpn,
+				sn,
+				c1,
+				v13,
+				pub,
+				func() any { if (alLen(a) > 0) { return a }; return alpn }(),
+				tp,
+				gotTp,
+				hyb,
+				ghyb,
+			)
+		} else if (et == 57) {
+			return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, pub, alpn, alSub(s, b0, nxt), true, hyb, ghyb)
+		} else {
+			return scanChExts(s, nxt, end, wantAlpn, sn, c1, v13, pub, alpn, tp, gotTp, hyb, ghyb)
 		}
 	}
 }
@@ -615,137 +806,53 @@ func findAlpn(s string, p int64, end int64, want string) string {
 	}
 }
 
-// Walk ClientHello extensions extracting supported_versions, X25519 key_share, ALPN, sig_algs and QUIC TP.
-// Rejects duplicate extension types (RFC 8446 Section 4.2), > 64 extensions (DoS cap), and missing Ed25519 sig_alg.
+// Choose the key share from a scanned ClientHello under the server preference: X25519MLKEM768 when offered
+// (and listed in supported_groups) unless the preference is classic-only, else X25519; "" when none fits.
 // local
-func scanChExts(s string, p int64, end int64, wantAlpn string, seen map[int64]bool, cnt int64, v13 bool, pub string, alpn string, tp string, gotTp bool) []string {
-	if (p >= end) {
-		return []any{
-			func() any { if alTruthy(v13) { return "1" }; return "0" }(),
-			pub,
-			alpn,
-			tp,
-			func() any { if alTruthy(gotTp) { return "1" }; return "0" }(),
-		}
-	} else if ((alWrap((p + 4)) > end) || (cnt >= 64)) {
-		return []any{"E", "", "", "", "0"}
+func selectShare(xpub string, hyb string, pref int64) string {
+	if ((alLen(hyb) == 1216) && (!alTruthy(prefClassic(pref)))) {
+		return hyb
+	} else if alTruthy(prefPqOnly(pref)) {
+		return ""
 	} else {
-		et := rd16(s, p)
-		el := rd16(s, alWrap((p + 2)))
-		b0 := alWrap((p + 4))
-		nxt := alWrap((b0 + el))
-		if (nxt > end) {
-			return []any{"E", "", "", "", "0"}
-		} else if alHas(seen, et) {
-			return []any{"I", "", "", "", "0"}
-		} else if (et == 43) {
-			ok := alAnd(
-				(el >= 3),
-				func() any {
-					return alAnd(
-						(alWrap((1 + alAt(s, b0))) == el),
-						func() any {
-							return hasU16(s, alWrap((b0 + 1)), nxt, 772)
-						},
-					)
-				},
-			)
-			return scanChExts(
-				s,
-				nxt,
-				end,
-				wantAlpn,
-				alPut(seen, et, true),
-				alWrap((cnt + 1)),
-				alOr(v13, func() any { return ok }),
-				pub,
-				alpn,
-				tp,
-				gotTp,
-			)
-		} else if (et == 13) {
-			if ((el < 4) || (!((el & 1) == 0)) || (!(alWrap((2 + rd16(s, b0))) == el))) {
-				return []any{"E", "", "", "", "0"}
-			} else if (!(alTruthy(hasU16(s, alWrap((b0 + 2)), nxt, 2055)))) {
-				return []any{"S", "", "", "", "0"}
-			} else {
-				return scanChExts(
-					s,
-					nxt,
-					end,
-					wantAlpn,
-					alPut(seen, et, true),
-					alWrap((cnt + 1)),
-					v13,
-					pub,
-					alpn,
-					tp,
-					gotTp,
-				)
-			}
-		} else if (et == 51) {
-			k := func() any { if ((el >= 2) && (alWrap((2 + rd16(s, b0))) == el)) { return findX25519Share(s, alWrap((b0 + 2)), nxt) }; return "" }()
-			return scanChExts(
-				s,
-				nxt,
-				end,
-				wantAlpn,
-				alPut(seen, et, true),
-				alWrap((cnt + 1)),
-				v13,
-				func() any { if (alLen(k) == 32) { return k }; return pub }(),
-				alpn,
-				tp,
-				gotTp,
-			)
-		} else if (et == 16) {
-			a := func() any { if ((el >= 2) && (alWrap((2 + rd16(s, b0))) == el)) { return findAlpn(s, alWrap((b0 + 2)), nxt, wantAlpn) }; return "" }()
-			return scanChExts(
-				s,
-				nxt,
-				end,
-				wantAlpn,
-				alPut(seen, et, true),
-				alWrap((cnt + 1)),
-				v13,
-				pub,
-				func() any { if (alLen(a) > 0) { return a }; return alpn }(),
-				tp,
-				gotTp,
-			)
-		} else if (et == 57) {
-			return scanChExts(
-				s,
-				nxt,
-				end,
-				wantAlpn,
-				alPut(seen, et, true),
-				alWrap((cnt + 1)),
-				v13,
-				pub,
-				alpn,
-				alSub(s, b0, nxt),
-				true,
-			)
-		} else {
-			return scanChExts(
-				s,
-				nxt,
-				end,
-				wantAlpn,
-				alPut(seen, et, true),
-				alWrap((cnt + 1)),
-				v13,
-				pub,
-				alpn,
-				tp,
-				gotTp,
-			)
-		}
+		return xpub
+	}
+}
+
+// Map a ClientHello extension scan to the parsed result, checking versions, cipher, key share, ALPN and TP.
+// local
+func chFromScan(ex []string, sid string, cipher int64, wantAlpn string, pref int64) TlsChParsed {
+	v13 := nth(0, ex)
+	hyb := nth(5, ex)
+	share := selectShare(nth(1, ex), hyb, pref)
+	alpn := nth(2, ex)
+	if alEqual(v13, "E") {
+		return makeTlschparsed("", 0, "", "", "", 306)
+	} else if alEqual(v13, "I") {
+		return makeTlschparsed("", 0, "", "", "", 303)
+	} else if alEqual(v13, "P") {
+		return makeTlschparsed("", 0, "", "", "", 303)
+	} else if alEqual(v13, "S") {
+		return makeTlschparsed("", 0, "", "", "", 296)
+	} else if (!(alEqual(v13, "1"))) {
+		return makeTlschparsed("", 0, "", "", "", 326)
+	} else if ((alLen(hyb) > 0) && (!(alEqual(nth(6, ex), "1")))) {
+		return makeTlschparsed("", 0, "", "", "", 303)
+	} else if (cipher == 0) {
+		return makeTlschparsed("", 0, "", "", "", 296)
+	} else if (alLen(share) == 0) {
+		return makeTlschparsed("", 0, "", "", "", 296)
+	} else if (!(alEqual(alpn, wantAlpn))) {
+		return makeTlschparsed("", 0, "", "", "", 376)
+	} else if (!(alEqual(nth(4, ex), "1"))) {
+		return makeTlschparsed("", 0, "", "", "", 365)
+	} else {
+		return makeTlschparsed(sid, cipher, share, alpn, nth(3, ex), 0)
 	}
 }
 
 // Parse a standard RFC 8446 TLS 1.3 ClientHello body; err != 0 carries the RFC 9001 CRYPTO_ERROR code.
+// cipher-pref may carry the kex-* preference bits selecting which offered key share the server accepts.
 func tlsParseCh(body string, wantAlpn string, cipherPref int64) TlsChParsed {
 	n := alLen(body)
 	if ((n < 39) || (!(rd16(body, 0) == 771))) {
@@ -762,7 +869,7 @@ func tlsParseCh(body string, wantAlpn string, cipherPref int64) TlsChParsed {
 			if ((csl < 2) || (!((csl & 1) == 0)) || (alWrap((p2 + 1)) > n)) {
 				return makeTlschparsed("", 0, "", "", "", 306)
 			} else {
-				cipher := pickCipher(body, alWrap((p1 + 2)), p2, cipherPref, nil, nil)
+				cipher := pickCipher(body, alWrap((p1 + 2)), p2, prefCipher(cipherPref), nil, nil)
 				cml := alAt(body, p2)
 				p3 := alWrap((alWrap((p2 + 1)) + cml))
 				if ((!(cml == 1)) || (alWrap((p3 + 2)) > n) || (!(alAt(body, alWrap((p2 + 1))) == 0))) {
@@ -773,31 +880,13 @@ func tlsParseCh(body string, wantAlpn string, cipherPref int64) TlsChParsed {
 					if (!(alWrap((e0 + extl)) == n)) {
 						return makeTlschparsed("", 0, "", "", "", 306)
 					} else {
-						ex := scanChExts(body, e0, n, wantAlpn, map[any]any{}, 0, nil, "", "", "", nil)
-						v13 := nth(0, ex)
-						pub := nth(1, ex)
-						alpn := nth(2, ex)
-						tp := nth(3, ex)
-						gotTp := alEqual(nth(4, ex), "1")
-						if alEqual(v13, "E") {
-							return makeTlschparsed("", 0, "", "", "", 306)
-						} else if alEqual(v13, "I") {
-							return makeTlschparsed("", 0, "", "", "", 303)
-						} else if alEqual(v13, "S") {
-							return makeTlschparsed("", 0, "", "", "", 296)
-						} else if (!(alEqual(v13, "1"))) {
-							return makeTlschparsed("", 0, "", "", "", 326)
-						} else if (cipher == 0) {
-							return makeTlschparsed("", 0, "", "", "", 296)
-						} else if (!(alLen(pub) == 32)) {
-							return makeTlschparsed("", 0, "", "", "", 296)
-						} else if (!(alEqual(alpn, wantAlpn))) {
-							return makeTlschparsed("", 0, "", "", "", 376)
-						} else if (!alTruthy(gotTp)) {
-							return makeTlschparsed("", 0, "", "", "", 365)
-						} else {
-							return makeTlschparsed(sid, cipher, pub, alpn, tp, 0)
-						}
+						return chFromScan(
+							scanChExts(body, e0, n, wantAlpn, map[any]any{}, 0, nil, "", "", "", nil, "", nil),
+							sid,
+							cipher,
+							wantAlpn,
+							cipherPref,
+						)
 					}
 				}
 			}
@@ -805,19 +894,38 @@ func tlsParseCh(body string, wantAlpn string, cipherPref int64) TlsChParsed {
 	}
 }
 
-// Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and X25519 key_share.
+// Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and the selected key share: a
+// 32-byte X25519 key or a 1120-byte X25519MLKEM768 share (ML-KEM-768 ciphertext || X25519 key).
 func tlsBuildSh(random string, sessionId string, cipher int64, pub string) string {
 	eVer := tlsExt(43, u16be(772))
-	eKs := tlsExt(51, alCat(u16be(29), vec16(pub)))
+	eKs := tlsExt(
+		51,
+		alCat(u16be(func() any { if (alLen(pub) == 1120) { return 4588 }; return 29 }()), vec16(pub)),
+	)
 	body := alCat(u16be(771), random, bytesByte(alLen(sessionId)), sessionId, u16be(cipher), bytesByte(0), vec16(alCat(eVer, eKs)))
 	return w.hsWrap(2, body)
 }
 
-// Walk ServerHello extensions extracting supported_versions (0x0304) and X25519 key_share; rejects duplicates and > 64 extensions.
+// True when a ServerHello key_share body of el bytes at b0 is a group the client offered with its exact size.
 // local
-func scanShExts(s string, p int64, end int64, seen map[int64]bool, cnt int64, v13 bool, pub string) *string {
+func shShareOk(s string, b0 int64, el int64, pref int64) bool {
+	grp := rd16(s, b0)
+	kl := rd16(s, alWrap((b0 + 2)))
+	if ((el == 36) && (grp == 29) && (kl == 32)) {
+		return (!alTruthy(prefPqOnly(pref)))
+	} else if ((el == 1124) && (grp == 4588) && (kl == 1120)) {
+		return prefOfferPq(pref)
+	} else {
+		return nil
+	}
+}
+
+// Walk ServerHello extensions extracting supported_versions (0x0304) and the key share; rejects duplicates,
+// > 64 extensions and a group the client did not offer.
+// local
+func scanShExts(s string, p int64, end int64, seen map[int64]bool, cnt int64, v13 bool, pub string, pref int64) *string {
 	if (p >= end) {
-		if (alTruthy(v13) && (alLen(pub) == 32)) {
+		if (alTruthy(v13) && (alLen(pub) > 0)) {
 			return pub
 		} else {
 			panic("non-exhaustive")
@@ -833,12 +941,12 @@ func scanShExts(s string, p int64, end int64, seen map[int64]bool, cnt int64, v1
 			return nil
 		} else if (et == 43) {
 			if ((el == 2) && (rd16(s, b0) == 772)) {
-				return scanShExts(s, nxt, end, alPut(seen, et, true), alWrap((cnt + 1)), true, pub)
+				return scanShExts(s, nxt, end, alPut(seen, et, true), alWrap((cnt + 1)), true, pub, pref)
 			} else {
 				panic("non-exhaustive")
 			}
 		} else if (et == 51) {
-			if ((el == 36) && (rd16(s, b0) == 29) && (rd16(s, alWrap((b0 + 2))) == 32)) {
+			if ((el >= 4) && alTruthy(shShareOk(s, b0, el, pref))) {
 				return scanShExts(
 					s,
 					nxt,
@@ -847,12 +955,13 @@ func scanShExts(s string, p int64, end int64, seen map[int64]bool, cnt int64, v1
 					alWrap((cnt + 1)),
 					v13,
 					alSub(s, alWrap((b0 + 4)), nxt),
+					pref,
 				)
 			} else {
 				panic("non-exhaustive")
 			}
 		} else {
-			return scanShExts(s, nxt, end, alPut(seen, et, true), alWrap((cnt + 1)), v13, pub)
+			return scanShExts(s, nxt, end, alPut(seen, et, true), alWrap((cnt + 1)), v13, pub, pref)
 		}
 	}
 }
@@ -863,10 +972,12 @@ func hrrRandom() string {
 	return w.hexc("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 }
 
-// Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-x25519-pub), or nil.
+// Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-share), or nil; the share is a 32-byte
+// X25519 key or (only when cipher-pref offered it) a 1120-byte X25519MLKEM768 share.
 // Rejects HelloRetryRequest sentinel random and non-empty legacy_session_id_echo.
 func tlsParseSh(body string, cipherPref int64) *struct{ Head int64; Tail string } {
 	n := alLen(body)
+	cp := prefCipher(cipherPref)
 	if ((n < 40) || (!(rd16(body, 0) == 771)) || alEqual(alSub(body, 2, 34), hrrRandom())) {
 		return nil
 	} else {
@@ -879,12 +990,11 @@ func tlsParseSh(body string, cipherPref int64) *struct{ Head int64; Tail string 
 			comp := alAt(body, alWrap((p1 + 2)))
 			extl := rd16(body, alWrap((p1 + 3)))
 			e0 := alWrap((p1 + 5))
-			csOk := (((cs == cipherAes128Gcm()) || (cs == cipherChacha20Poly1305())) &&
-				((cipherPref == 0) || (cs == cipherPref)))
+			csOk := (((cs == cipherAes128Gcm()) || (cs == cipherChacha20Poly1305())) && ((cp == 0) || (cs == cp)))
 			if ((!alTruthy(csOk)) || (!(comp == 0)) || (!(alWrap((e0 + extl)) == n))) {
 				return nil
 			} else {
-				pub := scanShExts(body, e0, n, map[any]any{}, 0, nil, "")
+				pub := scanShExts(body, e0, n, map[any]any{}, 0, nil, "", cipherPref)
 				if (pub == nil) {
 					return nil
 				} else {
@@ -1045,6 +1155,120 @@ func tlsParseCv(body string) *struct{ Head int64; Tail string } {
 		} else {
 			return alCons(alg, alSub(body, 4, n))
 		}
+	}
+}
+
+// Per-connection key material from the CSPRNG-derived X25519 private scalar under a distinct label, so
+// the hybrid's ML-KEM seed, encapsulation message and X25519 scalar are independent of the classic share.
+// local
+func kexDerive(priv string, label string, n int64) string {
+	return tls.hkdfExpandLabel(priv, label, "", n)
+}
+
+// True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
+// constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+// local
+func hybridSsOk(ss string) bool {
+	return ((alLen(ss) == 64) &&
+		(!(alTruthy(w.ctEq(alSub(ss, 32, 64), w.zeros(32))))) &&
+		(!(alTruthy(w.ctEq(alSub(ss, 0, 32), w.zeros(32))))))
+}
+
+// Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
+func quicHybridClientShare(priv string) string {
+	_ = kem.x25519Mlkem768ClientShare(
+		kexDerive(priv, "quic mlkem seed", 64),
+		kexDerive(priv, "quic hybrid x25519", 32),
+	)
+	if false {
+		return s
+	}
+	if false {
+		return ""
+	}
+	panic("non-exhaustive")
+}
+
+// Server key agreement on the selected client share as (server-share . shared-secret): a 32-byte X25519 key
+// gives the classic share and secret, a 1216-byte hybrid share is validated (FIPS 203 Section 7.2 length and
+// modulus check, non-zero X25519 output) and encapsulated into a 1120-byte share and 64-byte secret.
+// Any failure returns ("" . "").
+func quicSrvKex(priv string, peer string) struct{ Head string; Tail string } {
+	if (alLen(peer) == 32) {
+		ss := tls.x25519Scalarmult(priv, peer)
+		if alTruthy(w.ctEq(ss, w.zeros(32))) {
+			return struct{ Head string; Tail string }{Head: "", Tail: ""}
+		} else {
+			return struct{ Head string; Tail string }{Head: tls.x25519Base(priv), Tail: ss}
+		}
+	} else if (alLen(peer) == 1216) {
+		_ = kem.x25519Mlkem768ServerEncaps(
+			peer,
+			kexDerive(priv, "quic mlkem m", 32),
+			kexDerive(priv, "quic hybrid x25519", 32),
+		)
+		if false {
+			if alTruthy(hybridSsOk(kem.kemencSs(enc))) {
+				return struct{ Head string; Tail string }{Head: kem.kemencCt(enc), Tail: kem.kemencSs(enc)}
+			} else {
+				return struct{ Head string; Tail string }{Head: "", Tail: ""}
+			}
+		}
+		if false {
+			return struct{ Head string; Tail string }{Head: "", Tail: ""}
+		}
+		panic("non-exhaustive")
+	} else {
+		return struct{ Head string; Tail string }{Head: "", Tail: ""}
+	}
+}
+
+// Client shared secret from the ServerHello share (32-byte X25519 or 1120-byte hybrid), or "" for a
+// degenerate X25519 output or a malformed share; a tampered ML-KEM ciphertext yields the FIPS 203 implicit
+// rejection secret, which then fails the server Finished check.
+func quicCliKex(priv string, peer string) string {
+	if (alLen(peer) == 32) {
+		ss := tls.x25519Scalarmult(priv, peer)
+		if alTruthy(w.ctEq(ss, w.zeros(32))) {
+			return ""
+		} else {
+			return ss
+		}
+	} else if (alLen(peer) == 1120) {
+		_ = kem.x25519Mlkem768ClientDecaps(
+			kexDerive(priv, "quic mlkem seed", 64),
+			kexDerive(priv, "quic hybrid x25519", 32),
+			peer,
+		)
+		if false {
+			if alTruthy(hybridSsOk(ss)) {
+				return ss
+			} else {
+				return ""
+			}
+		}
+		if false {
+			return ""
+		}
+		panic("non-exhaustive")
+	} else {
+		return ""
+	}
+}
+
+// Build the QUIC ClientHello for the X25519 scalar priv under cipher-pref: X25519 alone by default, the
+// X25519MLKEM768 share followed by X25519 with kex-pq-flag, or the hybrid share alone with kex-pq-only-flag.
+// The hybrid ClientHello exceeds one 1200-byte Initial and is carried in several CRYPTO frames.
+func quicBuildCh(random string, priv string, alpn string, tp string, cipherPref int64) string {
+	xks := alCat(u16be(29), vec16(tls.x25519Base(priv)))
+	hyb := func() any { if alTruthy(prefOfferPq(cipherPref)) { return quicHybridClientShare(priv) }; return "" }()
+	hks := func() any { if (alLen(hyb) == 1216) { return alCat(u16be(4588), vec16(hyb)) }; return "" }()
+	if (alLen(hks) == 0) {
+		return buildCh(random, xks, u16be(29), alpn, tp, cipherPref)
+	} else if alTruthy(prefPqOnly(cipherPref)) {
+		return buildCh(random, hks, u16be(4588), alpn, tp, cipherPref)
+	} else {
+		return buildCh(random, alCat(hks, xks), alCat(u16be(4588), u16be(29)), alpn, tp, cipherPref)
 	}
 }
 
