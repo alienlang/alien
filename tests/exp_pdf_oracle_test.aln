@@ -323,6 +323,15 @@
                     (emeta "Keywords" "pdf, alien, oracle") (emeta "Creator" "exp_pdf_oracle_test") (emeta "Producer" "Alien exp.pdf (custom)")
                     (emeta "CreationDate" "D:20261205120000Z"))))
 
+;; Text strings starting with the bytes of a byte-order mark: U+00FE U+00FF and U+00FF U+00FE read back as UTF-16,
+;; and U+00EF U+00BB U+00BF is the UTF-8 mark of PDF 2.0 that pypdf 7 strips from a PDFDocEncoding string.
+(def- c-bom () -> WCase
+  (let ((title "ï»¿abc") (author "þÿdef") (subject "ÿþghi") (mark "ï»¿Chapter"))
+    (make-wcase "w_bom.pdf"
+                (pw/render (->> (pw/new-writer) (pw/set-info "Title" title) (pw/set-info "Author" author) (pw/set-info "Subject" subject)
+                                (pw/add-page 612.0 792.0) (pw/text 72.0 700.0 "bom") (pw/bookmark mark 0 750.0)))
+                (list (emeta "Title" title) (emeta "Author" author) (emeta "Subject" subject) (eoutline 0 0 mark)))))
+
 ;; A writer rendered without pages gets one blank page.
 (def- c-empty () -> WCase (make-wcase "w_empty.pdf" (pw/render (pw/new-writer)) (list "pages 1" (etext 0 ""))))
 
@@ -392,7 +401,7 @@
         (c-raw-image "w_gray.pdf" 1 nil) (c-raw-image "w_gray_alpha.pdf" 1 t) (c-jpeg "w_jpeg_rgb.pdf" (jpeg-rgb) "RGB" 16 8)
         (c-jpeg "w_jpeg_gray.pdf" (jpeg-gray) "L" 12 12) (c-jpeg "w_jpeg_progressive.pdf" (jpeg-prog) "RGB" 20 10)
         (c-compress "w_nocompress.pdf" nil 0) (c-compress "w_level1.pdf" t 1) (c-compress "w_level9.pdf" t 9) (c-100) (c-sizes) (c-meta)
-        (c-empty) (c-mixed) (c-segments) (c-report (jpeg-rgb)) (c-long-words) (c-newlines) (c-transform) (c-outline) (c-internal)))
+        (c-empty) (c-bom) (c-mixed) (c-segments) (c-report (jpeg-rgb)) (c-long-words) (c-newlines) (c-transform) (c-outline) (c-internal)))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver
