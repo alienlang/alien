@@ -1591,6 +1591,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w1_sys_gc_b.aln",
         "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
+        "src/xa_air_rt_w1_uring.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
         "src/xa_air_rt_w2_par.aln",

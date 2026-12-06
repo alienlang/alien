@@ -728,6 +728,10 @@ def xa_air_rt_sys_pal_name(sname):
         return "rt_pal_sys_enosys1"
     elif al_equal(sname, "flock"):
         return "rt_pal_sys_enosys2"
+    elif al_equal(sname, "io_uring_setup"):
+        return "rt_pal_sys_enosys2"
+    elif al_equal(sname, "io_uring_enter"):
+        return "rt_pal_sys_enosys6"
     else:
         return "rt_pal_sys_enosys0"
 

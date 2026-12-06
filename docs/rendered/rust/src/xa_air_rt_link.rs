@@ -129,6 +129,7 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
             xa_air_rt_w1d_data(),
             xa_air_rt_w1s_data(),
             xa_air_rt_w1f_data(),
+            xa_air_rt_w1u_data(),
             xa_air_rt_w2s_data(),
             xa_air_rt_w2p_data(),
             pal
@@ -146,6 +147,7 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
         xa_air_rt_w1f_routines(),
+        xa_air_rt_w1u_routines(),
         xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
@@ -179,6 +181,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w1d_data(),
             xa_air_rt_w1s_data(),
             xa_air_rt_w1f_data(),
+            xa_air_rt_w1u_data(),
             xa_air_rt_w2s_data(),
             xa_air_rt_w2p_data(),
             xa_air_rt_pal_data(),
@@ -190,6 +193,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w1d_routines(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
+            xa_air_rt_w1u_routines(),
             xa_air_rt_w2s_routines(),
             xa_air_rt_w2p_routines(),
             xa_air_rt_pal_routines(),
@@ -554,7 +558,17 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["fd_fdatasync", 1],
         vec!["fd_ftruncate", 2],
         vec!["fd_fsync_dir", 1],
-        vec!["fd_flock", 2]
+        vec!["fd_flock", 2],
+        vec!["fd_mmap_ro", 3],
+        vec!["fd_munmap", 1],
+        vec!["fd_mmap_len", 1],
+        vec!["fd_mmap_read_u8", 3],
+        vec!["fd_mmap_read_i64", 2],
+        vec!["fd_mmap_read_i64_vec", 3],
+        vec!["fd_mmap_read_f64_vec", 3],
+        vec!["uring_probe", 0],
+        vec!["uring_batch_pwrite_sync", 4],
+        vec!["uring_batch_pread_u8", 3]
     ], m2);
     m3
 }
@@ -1941,7 +1955,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_rl_stdin_poison",
         "rt_proc_tab",
         "rt_has_avx2_fma",
-        "rt_has_sha_ni"
+        "rt_has_sha_ni",
+        "rt_mmap_tab"
     ];
     let all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),

@@ -1798,6 +1798,10 @@ export function xaBeA64SysNum(sname: unknown): unknown {
     return 82n;
   } else if (al_equal(sname, "fdatasync")) {
     return 83n;
+  } else if (al_equal(sname, "io_uring_setup")) {
+    return 425n;
+  } else if (al_equal(sname, "io_uring_enter")) {
+    return 426n;
   } else if (al_equal(sname, "exit")) {
     return 93n;
   } else if (al_equal(sname, "exit_group")) {

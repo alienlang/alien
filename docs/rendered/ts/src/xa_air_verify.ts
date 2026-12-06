@@ -1576,7 +1576,16 @@ export function xaAirVKnownSysP(sname: unknown): unknown {
                                                                                                                                                                         al_equal(sname, "accept4") ||
                                                                                                                                                                         (
                                                                                                                                                                           al_equal(sname, "prlimit64") ||
-                                                                                                                                                                          (al_equal(sname, "seccomp") || (al_equal(sname, "close_range") || al_equal(sname, "fchmod")))
+                                                                                                                                                                          (
+                                                                                                                                                                            al_equal(sname, "seccomp") ||
+                                                                                                                                                                            (
+                                                                                                                                                                              al_equal(sname, "close_range") ||
+                                                                                                                                                                              (
+                                                                                                                                                                                al_equal(sname, "fchmod") ||
+                                                                                                                                                                                (al_equal(sname, "io_uring_setup") || al_equal(sname, "io_uring_enter"))
+                                                                                                                                                                              )
+                                                                                                                                                                            )
+                                                                                                                                                                          )
                                                                                                                                                                         )
                                                                                                                                                                       )
                                                                                                                                                                     )
