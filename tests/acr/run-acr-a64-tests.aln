@@ -691,10 +691,14 @@
                       (record-skip t115 "t_w9d_cblk_msg_leak [aarch64]: build/alien CLI not found")))
               (t117 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t116 acr-comp alien-cli qemu "t_w9b_runtime_perf" "4" 180 verbose)
-                      (record-skip t116 "t_w9b_runtime_perf [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t117 0))
-                     " FAIL=" (str (at t117 1)) " SKIP=" (str (at t117 2)) " ==="))
-         (if (fx= (at t117 1) 0) 0 1))))))
+                      (record-skip t116 "t_w9b_runtime_perf [aarch64]: build/alien CLI not found")))
+              ;; Per-worker TCP receive scratch regions: isolation across workers, parks, host threads and sizes.
+              (t118 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t117 acr-comp alien-cli qemu "t_r16_acr_tcp_rbuf" "4" 180 verbose)
+                      (record-skip t117 "t_r16_acr_tcp_rbuf [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t118 0))
+                     " FAIL=" (str (at t118 1)) " SKIP=" (str (at t118 2)) " ==="))
+         (if (fx= (at t118 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
