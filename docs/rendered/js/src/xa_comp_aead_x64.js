@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -24,6 +24,28 @@ function xaAeadBytesLoop(bs, acc) {
 // local
 function xaAeadEmitBytes(acc, bs) {
   return xaAsm(acc, ascii(xaAeadBytesLoop(bs, null)));
+}
+
+/** Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`. */
+// local
+function xaAeadStoreU32s(acc, tmp, off, ws) {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    return xaAeadStoreU32s(xaAsm(acc, movRi(tmp, head(ws)), movMr32(4n, off, tmp)), tmp, (off + 4n), tail(ws));
+  }
+}
+
+/** Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`). */
+// local
+function xaAeadLoadXmm128(acc, xmm, tmp, off, ws) {
+  return xaAsm(xaAeadStoreU32s(acc, tmp, off, ws), movdquXm(xmm, 4n, off));
+}
+
+/** Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`). */
+// local
+function xaAeadLoadYmm256(acc, ymm, tmp, off, ws) {
+  return xaAsm(xaAeadStoreU32s(acc, tmp, off, ws), vmovdquYm(ymm, 4n, off));
 }
 
 /** Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm). */
@@ -207,12 +229,23 @@ function xaRtAeadProbeOnto(acc) {
     movRrip(8n, "rt_cli_envp"),
     cmpRi(8n, 0n),
     jcc("e", ".Laead_probe_cpuid"),
+    subRi(4n, 24n),
+    movRi(0n, 1162431553n),
+    movMr32(4n, 0n, 0n),
+    movRi(0n, 1330536270n),
+    movMr32(4n, 4n, 0n),
+    movRi(0n, 1599555679n),
+    movMr32(4n, 8n, 0n),
+    movRi(0n, 1145128257n),
+    movMr32(4n, 12n, 0n),
+    movRi(0n, 61n),
+    movMr8(4n, 16n, 0n),
     label(".Laead_env_lp"),
     movRm(9n, 8n, 0n),
     cmpRi(9n, 0n),
-    jcc("e", ".Laead_probe_cpuid"),
+    jcc("e", ".Laead_env_none"),
     addRi(8n, 8n),
-    leaRip(10n, ".Laead_env_key"),
+    movRr(10n, 4n),
     movRi(11n, 17n),
     label(".Laead_env_cmp"),
     cmpRi(11n, 0n),
@@ -232,8 +265,11 @@ function xaRtAeadProbeOnto(acc) {
     movzxRm8(0n, 9n, 1n),
     cmpRi(0n, 0n),
     jcc("ne", ".Laead_env_lp"),
+    addRi(4n, 24n),
     movRi(0n, 1n),
     ret(),
+    label(".Laead_env_none"),
+    addRi(4n, 24n),
     label(".Laead_probe_cpuid"),
     push(3n),
     movRi(8n, 1n),
@@ -269,9 +305,7 @@ function xaRtAeadProbeOnto(acc) {
     label(".Laead_probe_done"),
     pop(3n),
     movRr(0n, 8n),
-    ret(),
-    label(".Laead_env_key"),
-    ascii("ALIEN_NO_HW_AEAD=")
+    ret()
   );
 }
 
@@ -396,7 +430,7 @@ function xaAeadGhashInitH(acc) {
   const a4 = xaAeadPsrlq(a3, 14n, 63n);
   const a5 = xaAeadPslldq(a4, 14n, 8n);
   const a6 = xaAeadPor(a5, 13n, 14n);
-  const a7 = xaAsm(a6, movdquXrip(14n, ".Laead_ghash_pr"));
+  const a7 = xaAeadLoadXmm128(a6, 14n, 0n, 192n, [1n, 0n, 0n, 3254779904n]);
   const a8 = xaAeadPand(a7, 12n, 14n);
   return xaAsm(a8, movdqaXx(8n, 13n), pxorXx(8n, 12n), pshufdXxi(9n, 8n, 78n), pxorXx(9n, 8n));
 }
@@ -440,7 +474,7 @@ function xaAeadGcmBulk4Onto(acc) {
     label(".Lgcm_bulk4"),
     cmpRi(1n, 64n),
     jcc("b", ".Lgcm_bulk1"),
-    movdquXrip(12n, ".Laead_ctr1"),
+    movdquXm(12n, 4n, 232n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n),
@@ -494,7 +528,7 @@ function xaAeadGcmTailOnto(acc) {
     label(".Lgcm_bulk1"),
     cmpRi(1n, 16n),
     jcc("b", ".Lgcm_rem"),
-    movdquXrip(12n, ".Laead_ctr1"),
+    movdquXm(12n, 4n, 232n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n)
@@ -519,7 +553,7 @@ function xaAeadGcmTailOnto(acc) {
     label(".Lgcm_rem"),
     cmpRi(1n, 0n),
     jcc("e", ".Lgcm_payload_done"),
-    movdquXrip(12n, ".Laead_ctr1"),
+    movdquXm(12n, 4n, 232n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n)
@@ -591,7 +625,10 @@ function xaAeadGcmAuthOnto(acc) {
 function xaRtAeadGcmOnto(acc) {
   const a0 = xaAsm(acc, label("rt_aead_aes128_gcm_hw"), subRi(4n, 248n), movMr(4n, 208n, 7n), movRm(7n, 7n, 0n));
   const a1 = xaAeadAes128ExpandOnto(a0);
-  const a2 = xaAsm(a1, movdquXrip(6n, ".Laead_bswap"), movdquXrip(7n, ".Laead_ghash_poly"), pxorXx(8n, 8n));
+  const a1b = xaAeadStoreU32s(a1, 0n, 232n, [1n, 0n, 0n, 0n]);
+  const a1c = xaAeadLoadXmm128(a1b, 6n, 0n, 192n, [202182159n, 134810123n, 67438087n, 66051n]);
+  const a1d = xaAeadLoadXmm128(a1c, 7n, 0n, 192n, [0n, 3254779904n, 0n, 0n]);
+  const a2 = xaAsm(a1d, pxorXx(8n, 8n));
   const a3 = xaAeadAes128Enc1(a2, 8n);
   const a4 = xaAeadGhashInitH(xaAsm(a3, pshufbXx(8n, 6n)));
   const a5 = xaAsm(
@@ -795,8 +832,16 @@ function xaRtAeadChacha20Onto(acc) {
     shlRi(8n, 6n),
     cmpRr(1n, 8n),
     jcc("a", ".Lcc_zero"),
-    subRi(4n, 56n),
-    movdquXrip(8n, ".Laead_cc_sigma"),
+    subRi(4n, 88n),
+    movRi(0n, 1634760805n),
+    movMr32(4n, 16n, 0n),
+    movRi(0n, 857760878n),
+    movMr32(4n, 20n, 0n),
+    movRi(0n, 2036477234n),
+    movMr32(4n, 24n, 0n),
+    movRi(0n, 1797285236n),
+    movMr32(4n, 28n, 0n),
+    movdquXm(8n, 4n, 16n),
     movRm(6n, 7n, 0n),
     movdquXm(9n, 6n, 0n),
     movdquXm(10n, 6n, 16n),
@@ -815,18 +860,13 @@ function xaRtAeadChacha20Onto(acc) {
   const a2 = xaAeadVinserti128(a1, 9n, 9n, 9n, 1n);
   const a3 = xaAeadVinserti128(a2, 10n, 10n, 10n, 1n);
   const a4 = xaAeadVinserti128(a3, 11n, 11n, 11n, 1n);
+  const a4a = xaAeadLoadYmm256(a4, 15n, 0n, 16n, [0n, 0n, 0n, 0n, 1n, 0n, 0n, 0n]);
+  const a4b = xaAeadLoadYmm256(xaAsm(a4a, vpadddYyy(11n, 11n, 15n)), 15n, 0n, 16n, [2n, 0n, 0n, 0n, 2n, 0n, 0n, 0n]);
+  const a4c = xaAeadLoadYmm256(xaAsm(a4b, vpadddYyy(12n, 11n, 15n)), 13n, 0n, 16n, [16777986n, 84150022n, 151522058n, 218894094n, 16777986n, 84150022n, 151522058n, 218894094n]);
+  const a4d = xaAeadLoadYmm256(a4c, 14n, 0n, 16n, [33619971n, 100992007n, 168364043n, 235736079n, 33619971n, 100992007n, 168364043n, 235736079n]);
+  const a4e = xaAeadStoreU32s(a4d, 0n, 48n, [4n, 0n, 0n, 0n, 4n, 0n, 0n, 0n]);
   const a5 = xaAsm(
-    a4,
-    leaRip(8n, ".Laead_cc_inc01"),
-    vmovdquYm(15n, 8n, 0n),
-    vpadddYyy(11n, 11n, 15n),
-    leaRip(8n, ".Laead_cc_inc22"),
-    vmovdquYm(15n, 8n, 0n),
-    vpadddYyy(12n, 11n, 15n),
-    leaRip(8n, ".Laead_cc_rot16"),
-    vmovdquYm(13n, 8n, 0n),
-    leaRip(8n, ".Laead_cc_rot8"),
-    vmovdquYm(14n, 8n, 0n),
+    a4e,
     movRm(6n, 7n, 24n),
     movRm(2n, 7n, 40n),
     xorRr(9n, 9n),
@@ -865,8 +905,7 @@ function xaRtAeadChacha20Onto(acc) {
   const a11 = xaAeadCcXorHi(a10, 4n, 5n, 6n, 7n, 192n);
   return xaAsm(
     a11,
-    leaRip(8n, ".Laead_cc_inc44"),
-    vmovdquYm(15n, 8n, 0n),
+    vmovdquYm(15n, 4n, 48n),
     vpadddYyy(11n, 11n, 15n),
     vpadddYyy(12n, 12n, 15n),
     addRi(6n, 256n),
@@ -876,202 +915,13 @@ function xaRtAeadChacha20Onto(acc) {
     jmp(".Lcc_lp"),
     label(".Lcc_done"),
     vzeroupper(),
-    addRi(4n, 56n),
+    addRi(4n, 88n),
     movRr(0n, 9n),
     ret(),
     label(".Lcc_zero"),
     xorRr(0n, 0n),
     ret()
   );
-}
-
-/** Emit 16-byte / 32-byte aligned constant tables shared by AES-GCM and AVX2 ChaCha20. */
-// local
-function xaRtAeadConstsOnto(acc) {
-  const a0 = xaAsm(acc, align16(), label(".Laead_bswap"));
-  const a1 = xaAeadEmitBytes(a0, [15n, 14n, 13n, 12n, 11n, 10n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n, 0n]);
-  const a2 = xaAsm(a1, label(".Laead_ghash_poly"));
-  const a3 = xaAeadEmitBytes(a2, [0n, 0n, 0n, 0n, 0n, 0n, 0n, 194n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]);
-  const a4 = xaAsm(a3, label(".Laead_ghash_pr"));
-  const a5 = xaAeadEmitBytes(a4, [1n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 194n]);
-  const a6 = xaAsm(a5, label(".Laead_ctr1"));
-  const a7 = xaAeadEmitBytes(a6, [1n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]);
-  const a8 = xaAsm(a7, label(".Laead_cc_sigma"), ascii("expand 32-byte k"));
-  const a9 = xaAsm(a8, label(".Laead_cc_inc01"));
-  const a10 = xaAeadEmitBytes(a9, [
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    1n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n
-  ]);
-  const a11 = xaAsm(a10, label(".Laead_cc_inc22"));
-  const a12 = xaAeadEmitBytes(a11, [
-    2n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    2n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n
-  ]);
-  const a13 = xaAsm(a12, label(".Laead_cc_inc44"));
-  const a14 = xaAeadEmitBytes(a13, [
-    4n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    4n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n,
-    0n
-  ]);
-  const a15 = xaAsm(a14, label(".Laead_cc_rot16"));
-  const a16 = xaAeadEmitBytes(a15, [
-    2n,
-    3n,
-    0n,
-    1n,
-    6n,
-    7n,
-    4n,
-    5n,
-    10n,
-    11n,
-    8n,
-    9n,
-    14n,
-    15n,
-    12n,
-    13n,
-    2n,
-    3n,
-    0n,
-    1n,
-    6n,
-    7n,
-    4n,
-    5n,
-    10n,
-    11n,
-    8n,
-    9n,
-    14n,
-    15n,
-    12n,
-    13n
-  ]);
-  const a17 = xaAsm(a16, label(".Laead_cc_rot8"));
-  return xaAeadEmitBytes(a17, [
-    3n,
-    0n,
-    1n,
-    2n,
-    7n,
-    4n,
-    5n,
-    6n,
-    11n,
-    8n,
-    9n,
-    10n,
-    15n,
-    12n,
-    13n,
-    14n,
-    3n,
-    0n,
-    1n,
-    2n,
-    7n,
-    4n,
-    5n,
-    6n,
-    11n,
-    8n,
-    9n,
-    10n,
-    15n,
-    12n,
-    13n,
-    14n
-  ]);
 }
 
 /** True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`. */
@@ -1091,7 +941,7 @@ function xaRtAeadNeededP(rtNames) {
   );
 }
 
-/** Emit all x86-64 hardware AEAD leaves and their aligned constants as an xa-asm IR list. */
+/** Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions). */
 function xaRtAeadX64Ir() {
   return reverse(
     (() => {
@@ -1099,8 +949,7 @@ function xaRtAeadX64Ir() {
       const __th_2 = xaRtAeadProbeOnto(__th_1);
       const __th_3 = xaRtAeadEcbOnto(__th_2);
       const __th_4 = xaRtAeadGcmOnto(__th_3);
-      const __th_5 = xaRtAeadChacha20Onto(__th_4);
-      return xaRtAeadConstsOnto(__th_5);
+      return xaRtAeadChacha20Onto(__th_4);
     })()
   );
 }

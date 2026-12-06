@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -28,6 +28,33 @@ func xaAeadBytesLoop(bs any, acc any) any {
 // local
 func xaAeadEmitBytes(acc any, bs any) any {
 	return xaAsm(acc, ascii(xaAeadBytesLoop(bs, nil)))
+}
+
+// Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+// local
+func xaAeadStoreU32s(acc any, tmp any, off any, ws any) any {
+	if (ws == nil) {
+		return acc
+	} else {
+		return xaAeadStoreU32s(
+			xaAsm(acc, movRi(tmp, alHead(ws)), movMr32(4, off, tmp)),
+			tmp,
+			(off + 4),
+			alTail(ws),
+		)
+	}
+}
+
+// Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+// local
+func xaAeadLoadXmm128(acc any, xmm any, tmp any, off any, ws any) any {
+	return xaAsm(xaAeadStoreU32s(acc, tmp, off, ws), movdquXm(xmm, 4, off))
+}
+
+// Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+// local
+func xaAeadLoadYmm256(acc any, ymm any, tmp any, off any, ws any) any {
+	return xaAsm(xaAeadStoreU32s(acc, tmp, off, ws), vmovdquYm(ymm, 4, off))
 }
 
 // Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
@@ -224,12 +251,23 @@ func xaRtAeadProbeOnto(acc any) any {
 		movRrip(8, "rt_cli_envp"),
 		cmpRi(8, 0),
 		jcc("e", ".Laead_probe_cpuid"),
+		subRi(4, 24),
+		movRi(0, 1162431553),
+		movMr32(4, 0, 0),
+		movRi(0, 1330536270),
+		movMr32(4, 4, 0),
+		movRi(0, 1599555679),
+		movMr32(4, 8, 0),
+		movRi(0, 1145128257),
+		movMr32(4, 12, 0),
+		movRi(0, 61),
+		movMr8(4, 16, 0),
 		label(".Laead_env_lp"),
 		movRm(9, 8, 0),
 		cmpRi(9, 0),
-		jcc("e", ".Laead_probe_cpuid"),
+		jcc("e", ".Laead_env_none"),
 		addRi(8, 8),
-		leaRip(10, ".Laead_env_key"),
+		movRr(10, 4),
 		movRi(11, 17),
 		label(".Laead_env_cmp"),
 		cmpRi(11, 0),
@@ -249,8 +287,11 @@ func xaRtAeadProbeOnto(acc any) any {
 		movzxRm8(0, 9, 1),
 		cmpRi(0, 0),
 		jcc("ne", ".Laead_env_lp"),
+		addRi(4, 24),
 		movRi(0, 1),
 		ret(),
+		label(".Laead_env_none"),
+		addRi(4, 24),
 		label(".Laead_probe_cpuid"),
 		push(3),
 		movRi(8, 1),
@@ -287,8 +328,6 @@ func xaRtAeadProbeOnto(acc any) any {
 		pop(3),
 		movRr(0, 8),
 		ret(),
-		label(".Laead_env_key"),
-		ascii("ALIEN_NO_HW_AEAD="),
 	)
 }
 
@@ -413,7 +452,7 @@ func xaAeadGhashInitH(acc any) any {
 	a4 := xaAeadPsrlq(a3, 14, 63)
 	a5 := xaAeadPslldq(a4, 14, 8)
 	a6 := xaAeadPor(a5, 13, 14)
-	a7 := xaAsm(a6, movdquXrip(14, ".Laead_ghash_pr"))
+	a7 := xaAeadLoadXmm128(a6, 14, 0, 192, []any{1, 0, 0, 3254779904})
 	a8 := xaAeadPand(a7, 12, 14)
 	return xaAsm(a8, movdqaXx(8, 13), pxorXx(8, 12), pshufdXxi(9, 8, 78), pxorXx(9, 8))
 }
@@ -458,7 +497,7 @@ func xaAeadGcmBulk4Onto(acc any) any {
 		label(".Lgcm_bulk4"),
 		cmpRi(1, 64),
 		jcc("b", ".Lgcm_bulk1"),
-		movdquXrip(12, ".Laead_ctr1"),
+		movdquXm(12, 4, 232),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
@@ -512,7 +551,7 @@ func xaAeadGcmTailOnto(acc any) any {
 		label(".Lgcm_bulk1"),
 		cmpRi(1, 16),
 		jcc("b", ".Lgcm_rem"),
-		movdquXrip(12, ".Laead_ctr1"),
+		movdquXm(12, 4, 232),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
@@ -537,7 +576,7 @@ func xaAeadGcmTailOnto(acc any) any {
 		label(".Lgcm_rem"),
 		cmpRi(1, 0),
 		jcc("e", ".Lgcm_payload_done"),
-		movdquXrip(12, ".Laead_ctr1"),
+		movdquXm(12, 4, 232),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
@@ -609,7 +648,10 @@ func xaAeadGcmAuthOnto(acc any) any {
 func xaRtAeadGcmOnto(acc any) any {
 	a0 := xaAsm(acc, label("rt_aead_aes128_gcm_hw"), subRi(4, 248), movMr(4, 208, 7), movRm(7, 7, 0))
 	a1 := xaAeadAes128ExpandOnto(a0)
-	a2 := xaAsm(a1, movdquXrip(6, ".Laead_bswap"), movdquXrip(7, ".Laead_ghash_poly"), pxorXx(8, 8))
+	a1b := xaAeadStoreU32s(a1, 0, 232, []any{1, 0, 0, 0})
+	a1c := xaAeadLoadXmm128(a1b, 6, 0, 192, []any{202182159, 134810123, 67438087, 66051})
+	a1d := xaAeadLoadXmm128(a1c, 7, 0, 192, []any{0, 3254779904, 0, 0})
+	a2 := xaAsm(a1d, pxorXx(8, 8))
 	a3 := xaAeadAes128Enc1(a2, 8)
 	a4 := xaAeadGhashInitH(xaAsm(a3, pshufbXx(8, 6)))
 	a5 := xaAsm(
@@ -850,8 +892,16 @@ func xaRtAeadChacha20Onto(acc any) any {
 		shlRi(8, 6),
 		cmpRr(1, 8),
 		jcc("a", ".Lcc_zero"),
-		subRi(4, 56),
-		movdquXrip(8, ".Laead_cc_sigma"),
+		subRi(4, 88),
+		movRi(0, 1634760805),
+		movMr32(4, 16, 0),
+		movRi(0, 857760878),
+		movMr32(4, 20, 0),
+		movRi(0, 2036477234),
+		movMr32(4, 24, 0),
+		movRi(0, 1797285236),
+		movMr32(4, 28, 0),
+		movdquXm(8, 4, 16),
 		movRm(6, 7, 0),
 		movdquXm(9, 6, 0),
 		movdquXm(10, 6, 16),
@@ -870,18 +920,25 @@ func xaRtAeadChacha20Onto(acc any) any {
 	a2 := xaAeadVinserti128(a1, 9, 9, 9, 1)
 	a3 := xaAeadVinserti128(a2, 10, 10, 10, 1)
 	a4 := xaAeadVinserti128(a3, 11, 11, 11, 1)
+	a4a := xaAeadLoadYmm256(a4, 15, 0, 16, []any{0, 0, 0, 0, 1, 0, 0, 0})
+	a4b := xaAeadLoadYmm256(xaAsm(a4a, vpadddYyy(11, 11, 15)), 15, 0, 16, []any{2, 0, 0, 0, 2, 0, 0, 0})
+	a4c := xaAeadLoadYmm256(
+		xaAsm(a4b, vpadddYyy(12, 11, 15)),
+		13,
+		0,
+		16,
+		[]any{16777986, 84150022, 151522058, 218894094, 16777986, 84150022, 151522058, 218894094},
+	)
+	a4d := xaAeadLoadYmm256(
+		a4c,
+		14,
+		0,
+		16,
+		[]any{33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079},
+	)
+	a4e := xaAeadStoreU32s(a4d, 0, 48, []any{4, 0, 0, 0, 4, 0, 0, 0})
 	a5 := xaAsm(
-		a4,
-		leaRip(8, ".Laead_cc_inc01"),
-		vmovdquYm(15, 8, 0),
-		vpadddYyy(11, 11, 15),
-		leaRip(8, ".Laead_cc_inc22"),
-		vmovdquYm(15, 8, 0),
-		vpadddYyy(12, 11, 15),
-		leaRip(8, ".Laead_cc_rot16"),
-		vmovdquYm(13, 8, 0),
-		leaRip(8, ".Laead_cc_rot8"),
-		vmovdquYm(14, 8, 0),
+		a4e,
 		movRm(6, 7, 24),
 		movRm(2, 7, 40),
 		xorRr(9, 9),
@@ -920,8 +977,7 @@ func xaRtAeadChacha20Onto(acc any) any {
 	a11 := xaAeadCcXorHi(a10, 4, 5, 6, 7, 192)
 	return xaAsm(
 		a11,
-		leaRip(8, ".Laead_cc_inc44"),
-		vmovdquYm(15, 8, 0),
+		vmovdquYm(15, 4, 48),
 		vpadddYyy(11, 11, 15),
 		vpadddYyy(12, 12, 15),
 		addRi(6, 256),
@@ -931,216 +987,12 @@ func xaRtAeadChacha20Onto(acc any) any {
 		jmp(".Lcc_lp"),
 		label(".Lcc_done"),
 		vzeroupper(),
-		addRi(4, 56),
+		addRi(4, 88),
 		movRr(0, 9),
 		ret(),
 		label(".Lcc_zero"),
 		xorRr(0, 0),
 		ret(),
-	)
-}
-
-// Emit 16-byte / 32-byte aligned constant tables shared by AES-GCM and AVX2 ChaCha20.
-// local
-func xaRtAeadConstsOnto(acc any) any {
-	a0 := xaAsm(acc, align16(), label(".Laead_bswap"))
-	a1 := xaAeadEmitBytes(a0, []any{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0})
-	a2 := xaAsm(a1, label(".Laead_ghash_poly"))
-	a3 := xaAeadEmitBytes(a2, []any{0, 0, 0, 0, 0, 0, 0, 194, 0, 0, 0, 0, 0, 0, 0, 0})
-	a4 := xaAsm(a3, label(".Laead_ghash_pr"))
-	a5 := xaAeadEmitBytes(a4, []any{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 194})
-	a6 := xaAsm(a5, label(".Laead_ctr1"))
-	a7 := xaAeadEmitBytes(a6, []any{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-	a8 := xaAsm(a7, label(".Laead_cc_sigma"), ascii("expand 32-byte k"))
-	a9 := xaAsm(a8, label(".Laead_cc_inc01"))
-	a10 := xaAeadEmitBytes(
-		a9,
-		[]any{
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			1,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-		},
-	)
-	a11 := xaAsm(a10, label(".Laead_cc_inc22"))
-	a12 := xaAeadEmitBytes(
-		a11,
-		[]any{
-			2,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			2,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-		},
-	)
-	a13 := xaAsm(a12, label(".Laead_cc_inc44"))
-	a14 := xaAeadEmitBytes(
-		a13,
-		[]any{
-			4,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			4,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-		},
-	)
-	a15 := xaAsm(a14, label(".Laead_cc_rot16"))
-	a16 := xaAeadEmitBytes(
-		a15,
-		[]any{
-			2,
-			3,
-			0,
-			1,
-			6,
-			7,
-			4,
-			5,
-			10,
-			11,
-			8,
-			9,
-			14,
-			15,
-			12,
-			13,
-			2,
-			3,
-			0,
-			1,
-			6,
-			7,
-			4,
-			5,
-			10,
-			11,
-			8,
-			9,
-			14,
-			15,
-			12,
-			13,
-		},
-	)
-	a17 := xaAsm(a16, label(".Laead_cc_rot8"))
-	return xaAeadEmitBytes(
-		a17,
-		[]any{
-			3,
-			0,
-			1,
-			2,
-			7,
-			4,
-			5,
-			6,
-			11,
-			8,
-			9,
-			10,
-			15,
-			12,
-			13,
-			14,
-			3,
-			0,
-			1,
-			2,
-			7,
-			4,
-			5,
-			6,
-			11,
-			8,
-			9,
-			10,
-			15,
-			12,
-			13,
-			14,
-		},
 	)
 }
 
@@ -1153,7 +1005,7 @@ func xaRtAeadNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)))
 }
 
-// Emit all x86-64 hardware AEAD leaves and their aligned constants as an xa-asm IR list.
+// Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 func xaRtAeadX64Ir() any {
 	return reverse(
 		func() any {
@@ -1161,8 +1013,7 @@ func xaRtAeadX64Ir() any {
 			__th_2 := xaRtAeadProbeOnto(__th_1)
 			__th_3 := xaRtAeadEcbOnto(__th_2)
 			__th_4 := xaRtAeadGcmOnto(__th_3)
-			__th_5 := xaRtAeadChacha20Onto(__th_4)
-			return xaRtAeadConstsOnto(__th_5)
+			return xaRtAeadChacha20Onto(__th_4)
 		}(),
 	)
 }
