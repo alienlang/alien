@@ -1486,7 +1486,80 @@
                   ((result/Ok dead) (and (fx= (pvec-len dead) 1) (equal (pvec-ref dead 0) "tbl/s1"))))))
     (check "w5d-iceberg-v2-gc" (and rt-ok mf-ok v1-rej dec38-rej trav-rej gc-empty-rej gc-ok))))
 
-;; Run all M1a..M3 + Wave 5A/5B/5C/5D verification suites and exit 0 iff every suite passes.
+;; Deterministic LCG helper for adversarial binary wire parser fuzzing.
+(def- fuzz-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Build a mutated/adversarial byte string of length `n` from seed `st`.
+(def- fuzz-bytes-lp ((st i64) (i i64) (n i64) (v !u8-vec)) -> str
+  (if (fx>= i n)
+    (bytes-from-tvec v 0 n)
+    (let ((s2 (fuzz-next st)))
+      (fuzz-bytes-lp s2 (fx+ i 1) n (u8-vec-set v i (fxand (fxshr s2 16) 255))))))
+
+;; Flip one byte at index `pos` inside string `bs` (returning a fresh byte string).
+(def- fuzz-flip-byte ((bs str) (pos i64) (delta i64)) -> str
+  (let ((n (len bs)))
+    (if (or (fx<= n 0) (fx< pos 0) (fx>= pos n))
+      bs
+      (let ((nb (fxand (fxxor (byte bs pos) delta) 255)))
+        (cat (sub bs 0 pos) (sub (bytes-u32 nb) 0 1) (sub bs (fx+ pos 1) n))))))
+
+;; Exercise ALL 6 binary/text parsers on `n-iters` hostile/mutated payloads (must NEVER crash or raise!).
+(def- fuzz-parsers-lp ((sbbf i64-vec) (sc exp.dw.schema/DwSchema) (g-st str) (g-ar str) (g-pq str) (g-ice str)
+                       (st i64) (i i64) (n-iters i64)) -> bool
+  (if (fx>= i n-iters)
+    t
+    (let* ((s1 (fuzz-next st))
+           (s2 (fuzz-next s1))
+           (blen (fxmod s1 96))
+           (rnd (fuzz-bytes-lp s2 0 blen (u8-vec-make blen 0)))
+           (m-st (fuzz-flip-byte g-st (fxmod s1 (len g-st)) (fx+ 1 (fxmod s2 254))))
+           (m-ar (fuzz-flip-byte g-ar (fxmod s1 (len g-ar)) (fx+ 1 (fxmod s2 254))))
+           (m-pq (fuzz-flip-byte g-pq (fxmod s1 (len g-pq)) (fx+ 1 (fxmod s2 254))))
+           (m-ice (fuzz-flip-byte g-ice (fxmod s1 (len g-ice)) (fx+ 1 (fxmod s2 254))))
+           ;; All decoders must return clean Result (Ok or Err), NEVER trap/crash!
+           (_r1 (exp.dw.format/dw-stripe-decode sc m-st (exp.dw.format/TrustUntrusted)))
+           (_r2 (exp.dw.format/dw-stripe-decode sc rnd (exp.dw.format/TrustUntrusted)))
+           (_r3 (exp.dw.format/dw-manifest-decode rnd))
+           (_r4 (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf "fz" m-ar))
+           (_r5 (exp.dw.codec_arrow/dw-arrow-ipc->table sbbf "fz" rnd))
+           (_r6 (exp.dw.codec_parquet/dw-parquet->table sbbf "fz" m-pq))
+           (_r7 (exp.dw.codec_parquet/dw-parquet->table sbbf "fz" rnd))
+           (_r8 (exp.dw.codec_iceberg/dw-iceberg-decode-metadata m-ice "fz"))
+           (_r9 (exp.dw.codec_iceberg/dw-iceberg-decode-metadata rnd "fz"))
+           (_r10 (exp.dw.codec_iceberg/dw-iceberg-decode-manifest-json rnd))
+           (_r11 (exp.dw.lakehouse/dw-s3-valid-amz-date-p rnd))
+           (_r12 (exp.dw.lakehouse/dw-s3-valid-key-p rnd)))
+      (fuzz-parsers-lp sbbf sc g-st g-ar g-pq g-ice s2 (fx+ i 1) n-iters))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 18: Wave 5E Adversarial Binary Wire Parser Fuzzer (6 parsers x 600 cases)
+;; ---------------------------------------------------------------------------
+(def- test-w5e-wire-parser-fuzzer () -> i64 !io
+  (let* ((sbbf (exp.dw.schema/dw-sbbf-make-table))
+         (sc (match (exp.dw.schema/dw-make-schema "fzt"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "id" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)))
+                      (pvec-empty))
+               ((result/Ok s) s) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (dt (exp.dw.column/dw-build-table-from-rows sbbf sc (make-w5b-rows 0 16 (pvec-empty)) 0))
+         (st0 (pvec-ref (exp.dw.column/dwtable-stripes dt) 0))
+         (g-st (match (exp.dw.format/dw-stripe-encode-codec sc st0 (exp.dw.format/CODEC-LZ4))
+                 ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (g-ar (match (exp.dw.codec_arrow/dw-table->arrow-ipc-file dt nil)
+                 ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (g-pq (match (exp.dw.codec_parquet/dw-table->parquet dt (exp.dw.codec_parquet/PQ-CODEC-SNAPPY) 16)
+                 ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (g-ice (match (exp.dw.codec_iceberg/dw-iceberg-encode-metadata
+                         (exp.dw.codec_iceberg/make-dwicebergmeta "u1" "/tmp/fz" 1 1000 sc -1 (pvec-empty)))
+                  ((result/Ok b) b) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         ;; 50 iterations x 12 hostile decoder calls = 600 adversarial parse cases per run (2,400 across 4 modes)!
+         (ok (fuzz-parsers-lp sbbf sc g-st g-ar g-pq g-ice 1337 0 50)))
+    (check "w5e-wire-parser-fuzzer" ok)))
+
+;; Run all M1a..M3 + Wave 5A..5E verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1505,6 +1578,7 @@
          (p15 (test-w5c-multimodal-search-tsdb-asof))
          (p16 (test-w5a-gpu-olap-ptx-verify))
          (p17 (test-w5d-iceberg-v2-gc))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 p17))))))))))))))))))
-    (print "ALIEN-DW M1a-W5D TEST SUITE:" tot "/ 17 PASS")
-    (if (fx= tot 17) 0 1)))
+         (p18 (test-w5e-wire-parser-fuzzer))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 p18)))))))))))))))))))
+    (print "ALIEN-DW M1a-W5E TEST SUITE:" tot "/ 18 PASS")
+    (if (fx= tot 18) 0 1)))
