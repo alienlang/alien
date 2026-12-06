@@ -41,6 +41,43 @@
          (bytes-span-eq (strbuf-to-str bulk) 26 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
          (bytes-span-eq (strbuf-to-str bulk) 103 "abcdefghijklmnopqrstu"))))
 
+;; Oracle for short self-overlap: each emitted byte indexes the immutable period, not the builder.
+(def- short-oracle ((seed str) (distance i64) (n i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((p (fx+ (fx- (len seed) distance) (fxmod i distance))))
+      (short-oracle seed distance n (fx+ i 1) (strbuf-push-byte! out (byte seed p))))))
+
+;; Sweep either side of the 4/8/16/32-byte cutoffs, with exact and insufficient spare capacity.
+(def- short-copies ((seed str) (distance i64) (n i64)) -> bool
+  (cond ((fx> distance 18) t)
+        ((fx> n 33) (short-copies seed (fx+ distance 1) 2))
+        (t (let* ((want (short-oracle seed distance n 0 (strbuf-push-str! (strbuf-new 32) seed)))
+                  ((exact !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len seed) n)) seed))
+                  ((tight !strbuf) (strbuf-push-str! (strbuf-new 32) seed))
+                  ((roomy !strbuf) (strbuf-push-str! (strbuf-new 64) seed)))
+             (and (equal (strbuf-to-str (strbuf-push-backref! exact distance n)) want)
+                  (equal (strbuf-to-str (strbuf-push-backref! tight distance n)) want)
+                  (equal (strbuf-to-str (strbuf-push-backref! roomy distance n)) want)
+                  (short-copies seed distance (fx+ n 1)))))))
+
+;; Exercise the physical 16/32-byte margin, then overwrite every speculative byte with a new append.
+(def- wide-capacity ((seed str) (distance i64) (n i64) (cap i64)) -> bool
+  (let* (((out !strbuf) (strbuf-push-str! (strbuf-new cap) seed))
+         ((matched !strbuf) (strbuf-push-backref! out distance n))
+         (used (strbuf-len matched))
+         (snapshot (strbuf-to-str matched))
+         (suffix "01234567890123456789012345678901")
+         ((after !strbuf) (strbuf-push-str! matched suffix))
+         (want (short-oracle seed distance n 0 (strbuf-push-str! (strbuf-new 32) seed))))
+    (and (fx= used (fx+ (len seed) n)) (equal snapshot want)
+         (equal (strbuf-to-str after) (cat want suffix)))))
+
+;; Cover the byte before, at, and after each wide capacity guard with a non-multiple match count.
+(def- wide-margins () -> bool
+  (let ((seed "abcdefghijklmnopqrstuvwxyz!"))
+    (and (wide-capacity seed 16 15 42) (wide-capacity seed 16 15 43) (wide-capacity seed 16 15 44)
+         (wide-capacity seed 16 17 58) (wide-capacity seed 16 17 59) (wide-capacity seed 16 17 60))))
+
 ;; Pin the shared fallback, signed decimal limits, byte wrapping, and empty slices.
 (def main () -> str
   (let* ((shared (strbuf-new 0))
@@ -56,7 +93,7 @@
              (equal (strbuf-to-str a) "A") (equal (strbuf-to-str b) "B")
              (fx= (strbuf-len shared) 0) (fx= (strbuf-len clear) 0)
              (equal (strbuf-to-str unchanged) "-9223372036854775808,9223372036854775807")
-             (backrefs) (stress 8))
+             (backrefs) (short-copies "abcdefghijklmnopqrstuvwxyz!" 2 2) (wide-margins) (stress 8))
       "ALL_TESTS_PASSED"
       (error "strbuf regression"))))
 
