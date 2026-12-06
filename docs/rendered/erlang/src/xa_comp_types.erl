@@ -6951,13 +6951,16 @@ xa_gtyp_inv_arg_ok_p(A, B, Subst) ->
         true -> true;
         false -> case al_truthy(xa_gtyp_gradual_union_ok_p(Da, Db, Subst)) of
             true -> true;
-            false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_truthy(xa_gtyp_or_p(Db))) of
-                true -> xa_gtyp_or_set_eq_p(al_nth(1, Da), al_nth(1, Db));
-                false -> case al_truthy(xa_gtyp_or_p(Da)) of
-                    true -> nil;
-                    false -> case al_truthy(xa_gtyp_or_p(Db)) of
+            false -> case al_truthy(xa_sym_union_widen_ok_p(Da, Db)) of
+                true -> true;
+                false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_truthy(xa_gtyp_or_p(Db))) of
+                    true -> xa_gtyp_or_set_eq_p(al_nth(1, Da), al_nth(1, Db));
+                    false -> case al_truthy(xa_gtyp_or_p(Da)) of
                         true -> nil;
-                        false -> true
+                        false -> case al_truthy(xa_gtyp_or_p(Db)) of
+                            true -> nil;
+                            false -> true
+                        end
                     end
                 end
             end
@@ -6975,11 +6978,14 @@ xa_gtyp_cov_arg_ok_p(A, B, Subst) ->
         true -> true;
         false -> case ((is_list(Db) andalso Db =/= []) andalso (al_car(Db) =:= "?")) of
             true -> xa_gtyp_cov_arg_ok_p(Da, al_nth(1, Db), Subst);
-            false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_truthy(xa_gtyp_or_p(Db))) of
-                true -> xa_gtyp_or_subset_p(al_nth(1, Da), al_nth(1, Db));
-                false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_null(xa_gtyp_open_uv_p(Db))) of
-                    true -> nil;
-                    false -> true
+            false -> case al_truthy(xa_sym_union_widen_ok_p(Da, Db)) of
+                true -> true;
+                false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_truthy(xa_gtyp_or_p(Db))) of
+                    true -> xa_gtyp_or_subset_p(al_nth(1, Da), al_nth(1, Db));
+                    false -> case (al_truthy(xa_gtyp_or_p(Da)) andalso al_null(xa_gtyp_open_uv_p(Db))) of
+                        true -> nil;
+                        false -> true
+                    end
                 end
             end
         end
