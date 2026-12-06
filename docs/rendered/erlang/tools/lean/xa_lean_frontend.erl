@@ -783,7 +783,8 @@ xal_builtin_arity_problem(Hd, Args) ->
     end.
 
 %% Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-%% bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
+%% bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
+%% AVal definition yet).
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
@@ -797,7 +798,7 @@ xal_unmodeled_bytes_p(Op) ->
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             case Op of
-                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase' -> true;
+                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!' -> true;
                                 _ -> nil
                             end
                     end

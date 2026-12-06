@@ -356,6 +356,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 		return 2
 	} else if alTruthy(xaWordRtArity1P(rtName)) {
 		return 1
+	} else if alTruthy(xaWordRtArity4P(rtName)) {
+		return 4
 	} else {
 		__xar_case_k := alLen(rtName)
 		switch __xar_case_k {

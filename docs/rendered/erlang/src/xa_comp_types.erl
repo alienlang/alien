@@ -1778,11 +1778,15 @@ xa_strbuf_update_p(Hn, Argc) ->
             case xa_str_in(Hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!") of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_word_push_p(Hn)
+                    case xa_word_push_p(Hn) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            xa_word_pushf_p(Hn)
+                    end
             end;
         false -> nil
     end of
-        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
         _ ->
             case (Argc =:= case (Hn =:= "strbuf-push-backref!") of
                 true -> 3;
@@ -1900,9 +1904,12 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                     true -> 0;
                                     false -> case ((Idx =:= 1) andalso al_truthy(xa_str_in(Hn, "strbuf-push-str!", "strbuf-push-slice!"))) of
                                         true -> "str";
-                                        false -> case al_truthy(xa_word_push_p(Hn)) of
-                                            true -> "int";
-                                            false -> 1
+                                        false -> case al_truthy(xa_word_pushf_p(Hn)) of
+                                            true -> "num";
+                                            false -> case al_truthy(xa_word_push_p(Hn)) of
+                                                true -> "int";
+                                                false -> 1
+                                            end
                                         end
                                     end
                                 end

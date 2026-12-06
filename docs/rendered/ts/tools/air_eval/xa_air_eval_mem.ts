@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 182 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 183 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3194,6 +3194,16 @@ export function xairePackedRtSpec(rname: string): unknown {
     {
       return cons(2n, strbufPushU64Bang);
     }
+    case "rt_b_strbuf_push_f64":
+    case "rt_fbip_strbuf_push_f64":
+    {
+      return cons(2n, strbufPushF64Bang);
+    }
+    case "rt_b_strbuf_push_f32":
+    case "rt_fbip_strbuf_push_f32":
+    {
+      return cons(2n, strbufPushF32Bang);
+    }
     case "rt_b_strbuf_clear":
     case "rt_fbip_strbuf_clear":
     {
@@ -3370,12 +3380,8 @@ export function xairePackedApply(rname: string, f: unknown, args: XaaeAnyList, a
         (al_len(msg) >= 24n) &&
         al_equal(al_sub(msg, 0n, 24n), "Vector size out of range"))) ? "bounds" : (al_equal(msg, "Expected pair") ? "pair" : "type"));
     const strbufOp = al_or(stringEqAt(rname, 0n, "rt_b_strbuf_"), () => stringEqAt(rname, 0n, "rt_fbip_strbuf_"));
-    const prefix = "strbuf: expected builder, got ";
-    const virtualType = (
-      (al_truthy(strbufOp) && stringp(msg) && al_truthy(stringEqAt(msg, 0n, prefix)))
-        ? xaireVirtualTypeName(head(args), mem)
-        : null
-    );
+    const prefix = ((!(al_truthy(strbufOp) && stringp(msg))) ? null : (al_truthy(stringEqAt(msg, 0n, "strbuf: expected builder, got ")) ? "strbuf: expected builder, got " : ((al_truthy(stringEqAt(msg, 0n, "expected an f64 value, got ")) && pairp(tail(args))) ? "expected an f64 value, got " : (al_truthy(else_) ? null : null))));
+    const virtualType = ((prefix === null) ? null : (al_truthy(stringEqAt(prefix, 0n, "strbuf")) ? xaireVirtualTypeName(head(args), mem) : (al_truthy(else_) ? xaireVirtualTypeName(head(tail(args)), mem) : null)));
     return [null, [
       sym("trap"),
       kind,
@@ -3536,10 +3542,70 @@ export function xaireByteOp(key: string): unknown {
     {
       return ["rt_b_bytes_write_file", 3n, sym("write")];
     }
+    case "bytes-xxh32":
+    case "rt_b_bytes_xxh32":
+    {
+      return ["rt_b_bytes_xxh32", 4n, sym("xxh32")];
+    }
+    case "bytes-xxh64":
+    case "rt_b_bytes_xxh64":
+    {
+      return ["rt_b_bytes_xxh64", 4n, sym("xxh64")];
+    }
+    case "bytes-xxh64-low":
+    case "rt_b_bytes_xxh64_low":
+    {
+      return ["rt_b_bytes_xxh64_low", 4n, sym("xxh64-low")];
+    }
     default:
     {
       return null;
     }
+  }
+}
+
+/**
+ * Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+ * integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+ * XXH64 is arena-wrapped like every interpreted allocation.
+ */
+export function xaireByteXxh(op: string, args: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack, mem: XaaeMemMap): unknown {
+  const [okS, s] = xaireDerefMem(nth(0n, args), dgen, mem);
+  const [okA, a] = xaireDerefMem(nth(1n, args), dgen, mem);
+  const [okB, b] = xaireDerefMem(nth(2n, args), dgen, mem);
+  const [okK, k] = xaireDerefMem(nth(3n, args), dgen, mem);
+  if ((okS === null)) {
+    return [null, s];
+  } else if ((okA === null)) {
+    return [null, a];
+  } else if ((okB === null)) {
+    return [null, b];
+  } else if ((okK === null)) {
+    return [null, k];
+  } else if ((!stringp(s))) {
+    return [null, [sym("trap"), "type", "Expected string"]];
+  } else if ((!(al_truthy(integerp(a)) && al_truthy(integerp(b)) && al_truthy(integerp(k))))) {
+    return [null, [sym("trap"), "type", "Expected integer"]];
+  } else if (((!al_truthy(fixnump(a))) || (!al_truthy(fixnump(b))) || (a < 0n) || (b < a) || (b > al_len(s)))) {
+    return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+  } else {
+    const h = (() => {
+      switch (op) {
+        case sym("xxh32"):
+        {
+          return bytesXxh32(s, a, b, k);
+        }
+        case sym("xxh64"):
+        {
+          return bytesXxh64(s, a, b, k);
+        }
+        default:
+        {
+          return bytesXxh64Low(s, a, b, k);
+        }
+      }
+    })();
+    return [true, [(al_truthy(fixnump(h)) ? h : xaireWrapArena(h, astk))]];
   }
 }
 
@@ -3688,6 +3754,8 @@ export function xaireCallByteOp(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeSt
     } else {
       return [true, [xaireWrapArena(text, astk)]];
     }
+  } else if ((al_eq(op, sym("xxh32")) || al_eq(op, sym("xxh64")) || al_eq(op, sym("xxh64-low")))) {
+    return xaireByteXxh(op, args, dgen, astk, mem);
   } else if (al_eq(op, sym("find-in"))) {
     const [okByte, n] = xaireDerefMem(nth(3n, args), dgen, mem);
     if ((okByte === null)) {

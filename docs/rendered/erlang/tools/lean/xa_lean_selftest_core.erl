@@ -1861,18 +1861,20 @@ xal_st_bare_ctor_reject() ->
         end
     ).
 
-%% One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+%% One negative source per primitive name: a call with the parameter list `params` (also the argument list) when
+%% `call` is true, else a bare reference as a value.
 % local
-% -spec xal_st_native_prim_srcs(list(string()), boolean(), list(string())) -> list(string()).
-xal_st_native_prim_srcs(Ops, Call, Acc) ->
+% -spec xal_st_native_prim_srcs(list(string()), boolean(), string(), list(string())) -> list(string()).
+xal_st_native_prim_srcs(Ops, Call, Params, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
         false ->
             xal_st_native_prim_srcs(
                 al_cdr(Ops),
                 Call,
+                Params,
                 al_cons(case al_truthy(Call) of
-                    true -> ("(def f (a b) (" ++ al_car(Ops) ++ " a b))");
+                    true -> ("(def f (" ++ Params ++ ") (" ++ al_car(Ops) ++ " " ++ Params ++ "))");
                     false -> ("(def g () " ++ al_car(Ops) ++ ")")
                 end, Acc)
             )
@@ -1900,10 +1902,13 @@ xal_st_native_prim_reject() ->
         "bytes-f32-at",
         "bytes-f64be-at",
         "bytes-ascii-upcase",
-        "bytes-ascii-downcase"
+        "bytes-ascii-downcase",
+        "strbuf-push-f64!",
+        "strbuf-push-f32!"
     ],
-    Calls = xal_st_native_prim_srcs(Ops, true, nil),
-    Values = xal_st_native_prim_srcs(Ops, nil, nil),
+    Ops4 = ["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"],
+    Calls = xal_st_native_prim_srcs(Ops, true, "a b", xal_st_native_prim_srcs(Ops4, true, "s a b k", nil)),
+    Values = xal_st_native_prim_srcs(Ops, nil, "", xal_st_native_prim_srcs(Ops4, nil, "", nil)),
     Alias = [
         "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
         "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1925,7 +1930,7 @@ xal_st_native_prim_reject() ->
         "native-primitive-fail-closed",
         Pass,
         case al_truthy(Pass) of
-            true -> "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
+            true -> "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted";
             false ->
                 ("calls=" ++ case al_truthy(CallRej) of
             true -> "t";

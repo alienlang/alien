@@ -1261,7 +1261,8 @@ export function xalBuiltinArityProblem(hd: unknown, args: unknown): unknown {
 
 /**
  * Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
- * bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
+ * bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
+ * AVal definition yet).
  */
 // local
 function xalUnmodeledBytesP(op: string): boolean {
@@ -1290,6 +1291,11 @@ function xalUnmodeledBytesP(op: string): boolean {
                   case sym("bytes-f64be-at"):
                   case sym("bytes-ascii-upcase"):
                   case sym("bytes-ascii-downcase"):
+                  case sym("bytes-xxh32"):
+                  case sym("bytes-xxh64"):
+                  case sym("bytes-xxh64-low"):
+                  case sym("strbuf-push-f64!"):
+                  case sym("strbuf-push-f32!"):
                   {
                     return true;
                   }

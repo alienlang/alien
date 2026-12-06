@@ -1208,6 +1208,8 @@ export function xaBeX64RtFixedArity1(rtName: unknown): unknown {
     return 2n;
   } else if (al_truthy(xaWordRtArity1P(rtName))) {
     return 1n;
+  } else if (al_truthy(xaWordRtArity4P(rtName))) {
+    return 4n;
   } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
     return xaBeX64RtFixedArityB(rtName);
   } else {

@@ -1329,7 +1329,7 @@ def xa_strbuf_update_p(hn, argc):
         (
             al_or(
                 xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
-                lambda: xa_word_push_p(hn)
+                lambda: al_or(xa_word_push_p(hn), lambda: xa_word_pushf_p(hn))
             )
             if al_equal(argc, 2)
             else None
@@ -1441,6 +1441,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                     return 0
                 elif (al_equal(idx, 1) and al_truthy(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!"))):
                     return "str"
+                elif al_truthy(xa_word_pushf_p(hn)):
+                    return "num"
                 else:
                     if al_truthy(xa_word_push_p(hn)):
                         return "int"

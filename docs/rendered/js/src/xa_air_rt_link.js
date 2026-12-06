@@ -660,7 +660,12 @@ function xaAirRtBcloTable() {
     ["bytes_f64be_at", 2n],
     ["f64_vec_make", 2n],
     ["bytes_ascii_upcase", 1n],
-    ["bytes_ascii_downcase", 1n]
+    ["bytes_ascii_downcase", 1n],
+    ["bytes_xxh32", 4n],
+    ["bytes_xxh64", 4n],
+    ["bytes_xxh64_low", 4n],
+    ["strbuf_push_f64", 2n],
+    ["strbuf_push_f32", 2n]
   ], m3);
   return m4;
 }

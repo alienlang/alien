@@ -1533,7 +1533,7 @@ pub fn xa_strbuf_update_p(hn: Val, argc: Val) -> Val {
         if (argc == 2) {
             al_or(
                 xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
-                || xa_word_push_p(hn)
+                || al_or(xa_word_push_p(hn), || xa_word_pushf_p(hn))
             )
         } else {
             None
@@ -1658,6 +1658,8 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                         0
                     } else if ((idx == 1) && al_truthy(&(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
                         "str"
+                    } else if al_truthy(&(xa_word_pushf_p(hn))) {
+                        "num"
                     } else {
                         if al_truthy(&(xa_word_push_p(hn))) {
                             "int"

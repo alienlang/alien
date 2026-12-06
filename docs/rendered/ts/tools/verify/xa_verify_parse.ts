@@ -2164,6 +2164,11 @@ export function xanReservedOpP(sym_2: unknown): unknown {
                     case sym("bytes-f64be-at"):
                     case sym("bytes-ascii-upcase"):
                     case sym("bytes-ascii-downcase"):
+                    case sym("bytes-xxh32"):
+                    case sym("bytes-xxh64"):
+                    case sym("bytes-xxh64-low"):
+                    case sym("strbuf-push-f64!"):
+                    case sym("strbuf-push-f32!"):
                     {
                       return true;
                     }
