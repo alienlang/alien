@@ -1781,7 +1781,8 @@
                         "tests/exp_mime_test.aln" "tests/exp_mime_scale_test.aln"
                         "tests/exp_cron_test.aln" "tests/exp_cron_scale_test.aln"
                         "tests/exp_unicode_test.aln" "tests/exp_unicode_scale_test.aln" "tests/exp_unicode_python_test.aln"
-                        "tests/exp_thrift_compact_test.aln" "tests/exp_snappy_test.aln" "tests/exp_parquet_test.aln" "tests/exp_parquet_scale_test.aln" "tests/exp_parquet_fuzz_test.aln" "tests/exp_parquet_oracle_test.aln" "tests/exp_parquet_hostile_test.aln")))
+                        "tests/exp_thrift_compact_test.aln" "tests/exp_snappy_test.aln" "tests/exp_parquet_test.aln" "tests/exp_parquet_scale_test.aln" "tests/exp_parquet_fuzz_test.aln" "tests/exp_parquet_oracle_test.aln" "tests/exp_parquet_hostile_test.aln"
+                        "tests/exp_image_test.aln" "tests/exp_png_test.aln" "tests/exp_jpeg_test.aln" "tests/exp_image_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1954,7 +1955,8 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "unicode")) env-s wd nil)
     (xrt-cmd-job "exp-thrift-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "thrift")) env-s wd nil)
     (xrt-cmd-job "exp-snappy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "snappy")) env-s wd nil)
-    (xrt-cmd-job "exp-parquet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "parquet")) env-s wd nil)))
+    (xrt-cmd-job "exp-parquet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "parquet")) env-s wd nil)
+    (xrt-cmd-job "exp-image-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "png" "jpeg" "image")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
