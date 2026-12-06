@@ -500,13 +500,13 @@
                     (if (== gen 0) (set! gen 1))
                     (store i64 (i64->ptr ep) 0 gen)
                     ;; +16: drain token of rt_acr_tcp_read (none for a fresh handle); +24: socket kind; +32/+40:
-                    ;; retired-ring spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                    ;; retired-ring listener FIFO (kind 0) or stream spill (kind 1) and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                    (call-void "rt_acr_upb_spill_drop" ep)
                     (store i64 (i64->ptr ep) 16 0)
                     (store i64 (i64->ptr ep) 24 kind)
                     ;; A new handle starts with one owner for both TLS directions.
                     (store i64 (i64->ptr ep) 48 0)
                     (store i64 (i64->ptr ep) 56 0)
-                    (call-void "rt_acr_upb_spill_drop" ep)
                     (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
                     (set! h (or i (shl gen 12)))))
                 (call-void "rt_spin_unlock" lk))
