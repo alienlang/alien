@@ -426,7 +426,7 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "cons" => {
             "rt_b_cons"
         }
-        "numberp" => {
+        "numberp" | "integerp" => {
             "rt_b_numberp"
         }
         "strbufp" => {
@@ -710,7 +710,7 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                     )
                 )
             }
-            "pairp" | "stringp" | "symbolp" | "vecp" | "mapp" | "f64p" | "slicep" | "functionp" | "pidp" | "futurep" => {
+            "pairp" | "stringp" | "symbolp" | "vecp" | "mapp" | "f64p" | "slicep" | "functionp" | "pidp" | "futurep" | "fixnump" => {
                 xaire_req_arity(
                     1,
                     bname,
@@ -726,6 +726,9 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                                 }
                                 "mapp" => {
                                     "map"
+                                }
+                                "fixnump" => {
+                                    "fix"
                                 }
                                 _ => {
                                     (&bname[0..al_wrap((bname.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)

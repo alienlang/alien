@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9,6 +9,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
@@ -98,21 +99,35 @@ def xa_tr_zdec_loop(s, i, n, acc):
         else:
             return xa_tr_zdec_loop(s, (i + 3), n, (acc + bytes_byte(((hi * 16) + lo))))
 
-# Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
-# (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
-# the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
-def xa_tr_helper_trait(nm):
+# Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+# (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
+def xa_tr_helper_trait_off(nm):
     if ((al_len(nm) > 11) and
         al_equal(al_at(nm, 0), 95) and
         al_equal(al_at(nm, 4), 116) and
         al_equal(al_sub(nm, 0, 11), "__xat_impl_")):
-        e = string_find(nm, "_", 11)
-        if (e < 12):
+        return 11
+    elif ((al_len(nm) > 12) and
+        al_equal(al_at(nm, 0), 95) and
+        al_equal(al_at(nm, 4), 116) and
+        al_equal(al_sub(nm, 0, 12), "__xat_bimpl_")):
+        return 12
+    else:
+        return 0
+
+# Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+# `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+# or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+def xa_tr_helper_trait(nm):
+    off = xa_tr_helper_trait_off(nm)
+    if al_num_eq(off, 0):
+        return None
+    else:
+        e = string_find(nm, "_", off)
+        if (e <= off):
             return None
         else:
-            return xa_tr_zdec_loop(al_sub(nm, 11, e), 0, (e - 11), "")
-    else:
-        return None
+            return xa_tr_zdec_loop(al_sub(nm, off, e), 0, (e - off), "")
 
 # Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
 # it carries no module prefix.

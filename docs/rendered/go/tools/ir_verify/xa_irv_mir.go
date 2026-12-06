@@ -1016,7 +1016,7 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 		}
 	}()
 	fx1 := func() any {
-		if ((op == 34) && (nth(2, ins) == 3)) {
+		if ((op == 34) && (((nth(2, ins) & 63) >= 3) || alTruthy(xavAmirFxHasP(aux, nth(1, ins))))) {
 			return (fx0 | xavBit(nth(1, ins)))
 		} else if ((op == 4) && alEqual(alMod(nth(2, ins), 8), 0)) {
 			return (fx0 | xavBit(nth(1, ins)))
@@ -1024,7 +1024,7 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 			return (fx0 | xavBit(nth(1, ins)))
 		} else if (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins))) {
 			return (fx0 | xavBit(nth(1, ins)))
-		} else if ((op == 77) && alEqual(nth(3, ins), 8)) {
+		} else if ((op == 77) && (alEqual(alMod(nth(3, ins), 8), 0) || alTruthy(xavAmirFxHasP(aux, nth(2, ins))))) {
 			return (fx0 | xavBit(nth(1, ins)))
 		} else if ((op == 1) && alTruthy(xavAmirFxHasP(aux, nth(2, ins)))) {
 			return (fx0 | xavBit(nth(1, ins)))
@@ -1043,6 +1043,11 @@ func xavAmirStepAux(ins []any, prevIns any, prevAux int64, aux int64, vk int64, 
 			alTruthy(xavAmirFxHasP(aux, nth(1, ins)))) {
 			return (fx0 | xavBit(nth(1, ins)))
 		} else if ((op == 14) && ((nth(3, ins) & 7) == 0) && alTruthy(xavAmirFxHasP(aux, nth(2, ins)))) {
+			return (fx0 | xavBit(nth(1, ins)))
+		} else if ((op == 148) &&
+			((nth(5, ins) & 7) == 0) &&
+			alTruthy(xavAmirFxHasP(aux, nth(2, ins))) &&
+			((nth(4, ins) == 3) || alTruthy(xavAmirFxHasP(aux, nth(3, ins))))) {
 			return (fx0 | xavBit(nth(1, ins)))
 		} else if ((op == 12) &&
 			(nth(2, ins) == 8) &&
@@ -1552,14 +1557,16 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		dst := nth(1, ins)
 		base := nth(2, ins)
 		idx := nth(3, ins)
+		scale := nth(4, ins)
 		disp := nth(5, ins)
 		bk := xavVkGet(vk, base)
-		ik := xavVkGet(vk, idx)
+		ik := func() any { if (scale == 3) { return 1 }; return xavVkGet(vk, idx) }()
+		infx := func() any { if (scale == 3) { return nil }; return xavNfxP(nfx, idx) }()
 		k := func() any {
 			if ((bk == 2) ||
 				(ik == 2) ||
 				alTruthy(xavNfxP(nfx, base)) ||
-				alTruthy(xavNfxP(nfx, idx)) ||
+				alTruthy(infx) ||
 				(!((disp & 7) == 0))) {
 				return 2
 			} else if ((bk == 1) && (ik == 1)) {
