@@ -649,7 +649,7 @@
                 (ef (imax k (vec-sql-index-param sp "ef_search"))))
            (slot-pks slots
              (if filtered
-               (vec/hnsw-search-filtered ix qv k ef
+               (vec/hnsw-search-filtered-adaptive ix qv k ef
                  (lambda ((u i64)) -> bool
                    (let* ((row (if (slot-ok slots u) (get rows (i64-vec-ref slots u)) nil)))
                      (and (not (null row)) (row-ok row cols (vecquery-preds q))))))
