@@ -910,7 +910,7 @@ func qosPickLane[A any, R any](st QosSt[A, R], now int64) struct{ Head *AlSym; T
 	wn := qosHeadWait(qosstNm(st), now)
 	wl := qosHeadWait(qosstLo(st), now)
 	share := (qosstStreak(st) >= qosstBurst(st))
-	lower := func() any {
+	var lower *AlSym = func() any {
 		if ((wl >= 0) && (wl >= wn)) {
 			return alSym(":low")
 		} else if (wn >= 0) {
