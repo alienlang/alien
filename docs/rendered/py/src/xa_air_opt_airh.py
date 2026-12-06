@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2014,10 +2014,97 @@ def xa_air_opt_h_inline_data_ok_p(args, data_kinds):
         else:
             return xa_air_opt_h_inline_data_ok_p(tail(args), data_kinds)
 
-# Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
-# consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
-# multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
-# always preserves `'var` invariants after parameter substitution).
+# Whitelist of non-reentrant, non-allocating leaf runtime routines that only read or write foreign/ffi
+# memory and never capture continuations, inspect caller frames, mutate the sandbox TLS slot or invoke
+# closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
+# leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
+def xa_air_opt_h_inline_leaf_rt_p(rt_name):
+    if (not stringp(rt_name)):
+        return None
+    else:
+        return (
+            al_equal(rt_name, "rt_ffi_find_json_special") or
+            (
+                al_equal(rt_name, "rt_ffi_skip_json_ws") or
+                (
+                    al_equal(rt_name, "rt_ffi_span_eq") or
+                    (
+                        al_equal(rt_name, "rt_ffi_copy_at") or
+                        (
+                            al_equal(rt_name, "rt_ffi_memcpy") or
+                            (
+                                al_equal(rt_name, "rt_ffi_memset") or
+                                (
+                                    al_equal(rt_name, "rt_ffi_read_u8") or
+                                    (
+                                        al_equal(rt_name, "rt_ffi_write_u8") or
+                                        (al_equal(rt_name, "rt_ffi_write_i64") or al_equal(rt_name, "rt_ffi_write_f64"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+# True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+# `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts, dsts):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                xa_air_opt_h_inline_data_ok_p(args, data_kinds)
+                                                if (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl)))
+                                                else None
+                                            )
+                                            if (not al_truthy(xa_air_v_has_fact_p(facts, "unique")))
+                                            else None
+                                        )
+                                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "safepoint")))
+                                        else None
+                                    )
+                                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "caps")))
+                                    else None
+                                )
+                                if al_truthy((
+                                    lambda ca:
+                                        (al_bool((ca is None)) or al_equal(str(tail(ca)), "ffi"))
+                                )(xa_air_v_get_attr(attrs, "cap")))
+                                else None
+                            )
+                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline")))
+                            else None
+                        )
+                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
+                        else None
+                    )
+                    if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
+                    else None
+                )
+                if al_truthy(xa_air_opt_h_inline_leaf_rt_p(str(xa_air_v_op_arg1(head(args)))))
+                else None
+            )
+            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+            else None
+        )
+        if pairp(args)
+        else None
+    )
+
+# Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
+# only in multi-block DAG callees), `call.rt` to a whitelisted leaf runtime and the canonical
+# `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
+# small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
+# existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
 def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
     op = xa_air_inst_op(ins)
     opstr = str(op)
@@ -2026,10 +2113,15 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
         return None
     else:
         flags = xa_air_v_op_flags(info)
-        if al_truthy(xa_air_v_any_call_op_p(opstr)):
+        attrs = xa_air_inst_attrs(ins)
+        facts = xa_air_inst_facts(ins)
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        if al_equal(opstr, "call.rt"):
+            return xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts, dsts)
+        elif al_truthy(xa_air_v_any_call_op_p(opstr)):
             return None
         elif al_equal(opstr, "h.refine"):
-            args = xa_air_inst_args(ins)
             a0 = (head(args) if pairp(args) else None)
             ty0 = (
                 xa_air_v_op_type(a0, valtbl)
@@ -2042,8 +2134,8 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
                     (
                         al_equal(str(ty0), "val") and
                         (
-                            al_bool((not al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))) and
-                            al_bool((not al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl))))
+                            al_bool((not al_truthy(xa_air_v_has_fact_p(facts, "unique")))) and
+                            al_bool((not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl))))
                         )
                     )
                 )
@@ -2059,18 +2151,55 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
             al_equal(opstr, "l.alloca") or
             al_equal(opstr, "l.clo.self") or
             al_equal(opstr, "l.sys") or
-            al_equal(opstr, "l.tc.load") or
             al_equal(opstr, "l.tc.store")):
             return None
+        elif al_equal(opstr, "l.tc.load"):
+            return (
+                pairp(args) and
+                (
+                    pairp(tail(args)) and
+                    (
+                        al_bool((tail(tail(args)) is None)) and
+                        (
+                            al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) and
+                            (
+                                al_equal(xa_air_v_op_arg1(head(args)), "i64") and
+                                (
+                                    al_eq(xa_air_v_op_tag(head(tail(args))), sym("imm-sym")) and
+                                    (
+                                        al_equal(xa_air_v_op_arg1(head(tail(args))), "sandbox") and
+                                        (
+                                            al_bool((not al_truthy(xa_air_v_has_fact_p(facts, "unique")))) and
+                                            al_bool((not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        elif al_equal(opstr, "l.i64.to.ptr"):
+            ca = xa_air_v_get_attr(attrs, "cap")
+            return (
+                al_bool((not (ca is None))) and
+                (
+                    al_equal(str(tail(ca)), "ffi") and
+                    (
+                        al_bool((not al_truthy(xa_air_v_has_fact_p(facts, "unique")))) and
+                        al_bool((not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl))))
+                    )
+                )
+            )
         elif (not al_num_eq((flags & 1510), 0)):
             return None
         elif al_truthy(xa_air_v_is_consuming_p(ins)):
             return None
-        elif al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")):
+        elif al_truthy(xa_air_v_has_fact_p(facts, "unique")):
             return None
-        elif al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl)):
+        elif al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl)):
             return None
-        elif (not al_truthy(xa_air_opt_h_inline_data_ok_p(xa_air_inst_args(ins), data_kinds))):
+        elif (not al_truthy(xa_air_opt_h_inline_data_ok_p(args, data_kinds))):
             return None
         else:
             return True
@@ -2201,8 +2330,11 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
 
 # Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 # `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-# with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-# per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
+# with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
+# and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
+# `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
+# cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
+# ceiling (pure) or 28-block, 160-instruction ceiling (impure).
 def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)):
         return None
@@ -2212,7 +2344,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = ((64 if (nrets > 1) else 320) if al_truthy(pure_p) else 35)
+        max_insts = ((64 if (nrets > 1) else 320) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2232,7 +2364,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                         if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, None))
                         else None
                     )
-                    if (al_len(insts) <= 20)
+                    if (al_len(insts) <= (20 if al_truthy(pure_p) else 40))
                     else None
                 )
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
@@ -2240,7 +2372,11 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
             )
         elif ((nb >= 2) and
             (nrets <= 4) and
-            ((al_truthy(pure_p) and (nb <= (12 if (nrets > 1) else 48))) or (nb <= 6))):
+            al_truthy((
+                al_bool((nb <= (12 if (nrets > 1) else 48)))
+                if al_truthy(pure_p)
+                else al_bool((nb <= (28 if (nrets > 1) else 36)))
+            ))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
             return (
