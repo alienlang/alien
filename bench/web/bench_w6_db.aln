@@ -86,12 +86,11 @@
        (send reply (DbReplyErr ref 404 "Not Found"))
        sb))))
 
-;; Cold path: refresh or re-acquire the owner's LeaseAuthority fence if approaching TTL expiry.
+;; Cold path: refresh the owner's LeaseAuthority fence when approaching TTL expiry. lease-refresh advances
+;; or replaces the lease in one authority turn and leaves cap untouched on Err, so keeping cap is safe.
 (def- refresh-lease ((auth (pid lease/LeaseCmd)) (cap lease/DbReadCap) (tx i64))
   -> (res/Result lease/DbReadCap str) (!io !actors)
-  (match (lease/lease-advance auth cap tx 30000)
-    ((res/Ok cap1) (res/Ok cap1))
-    ((res/Err _) (lease/lease-acquire auth "bench" "reader" tx 30000))))
+  (lease/lease-refresh auth cap tx 30000))
 
 ;; Execute a real AlienDB transaction and return the updated engine, or nil on failure.
 (def- commit-row ((eng db/DbEngine) (id i64) (val i64)) -> (? db/DbEngine)
