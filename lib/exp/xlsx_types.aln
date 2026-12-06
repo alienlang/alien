@@ -714,12 +714,42 @@
         (merge-cells-col (sort-cells-col-list (take-cells xs h nil) h)
                          (sort-cells-col-list (drop-cells xs h) (fx- n h)) nil))))
 
-  ;; Return cells sorted by column-major (col, row) key; O(N) zero-copy when already column-sorted.
+  ;; Count bounded columns in row order; bucket zero reports input that needs the general stable sort.
+  (def- count-columns ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64) (counts !i32-vec)) -> !i32-vec
+    (if (fx>= i n) counts
+      (let* ((cell (at cells i)) (row (xlsxcell-row cell)) (col (xlsxcell-col cell)))
+        (if (or (fx< row 1) (fx< row prev) (fx> row 1048576) (fx< col 1) (fx> col 16384))
+          (i32-vec-set counts 0 -1)
+          (count-columns cells (fx+ i 1) n row (i32-vec-set counts col (fx+ (i32-vec-ref counts col) 1)))))))
+
+  ;; Replace each bucket count by its starting offset in the column-major output.
+  (def- column-offsets ((counts !i32-vec) (col i64) (off i64)) -> !i32-vec
+    (if (fx> col 16384) counts
+      (let ((next (fx+ off (i32-vec-ref counts col))))
+        (column-offsets (i32-vec-set counts col off) (fx+ col 1) next))))
+
+  ;; Record source indices in stable column order. Packed writes avoid pointer barriers on a large output buffer.
+  (def- scatter-columns ((cells (vec XlsxCell)) (i i64) (n i64) (offsets !i32-vec) (order !i32-vec)) -> i32-vec
+    (if (fx>= i n) order
+      (let* ((col (xlsxcell-col (at cells i))) (j (i32-vec-ref offsets col)))
+        (scatter-columns cells (fx+ i 1) n (i32-vec-set offsets col (fx+ j 1)) (i32-vec-set order j i)))))
+
+  ;; Collect entries in the packed permutation's order for one bulk, immutable vector construction.
+  (def- gather-columns ((cells (vec XlsxCell)) (order i32-vec) (i i64) (xs (list XlsxCell))) -> (list XlsxCell)
+    (if (fx< i 0) xs
+      (gather-columns cells order (fx- i 1) (cons (at cells (i32-vec-ref order i)) xs))))
+
+  ;; Return cells sorted by column-major (col, row) key. Transpose large row-ordered sheets in linear time.
   (def xlsx-sort-cells-by-col ((cells (vec XlsxCell))) -> (vec XlsxCell)
     (let ((n (len cells)))
-      (if (or (fx<= n 1) (cells-col-sorted? cells 0 n -1))
-        cells
-        (apply vec (sort-cells-col-list (vec-to-list-rev cells 0 n nil) n)))))
+      (cond
+        ((or (fx<= n 1) (cells-col-sorted? cells 0 n -1)) cells)
+        ((fx< n 4096) (apply vec (sort-cells-col-list (vec-to-list-rev cells 0 n nil) n)))
+        (t (let (((counts !i32-vec) (count-columns cells 0 n 0 (i32-vec-make 16385 0))))
+             (if (fx< (i32-vec-ref counts 0) 0)
+               (apply vec (sort-cells-col-list (vec-to-list-rev cells 0 n nil) n))
+               (let ((order (scatter-columns cells 0 n (column-offsets counts 1 0) (i32-vec-make n 0))))
+                 (apply vec (gather-columns cells order (fx- n 1) nil)))))))))
 
   ;; Binary search column-major cells for the first index with (col, row) key >= target.
   (def- col-lb-loop ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64)) -> i64
