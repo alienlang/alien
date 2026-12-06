@@ -15,6 +15,7 @@
   (import exp.db.store :as st)
   (import exp.db.sql_render :as sr)
   (import exp.db.sql_exec :as se)
+  (import exp.db.sql_adv :as adv)
   (import exp.sql_parse :as p)
 
   ;; Result returned by backward-compatible SQL execution over an AlienDB snapshot or engine.
@@ -305,21 +306,25 @@
             ((res/Ok drows) (res/Ok (make-sqlcompatresult (sql/sqlresult-columns last-r)
                                      drows (sql/sqlresult-changes last-r)))))))))
 
-  ;; Execute a read-only SQL query, using a direct aggregate path before the complete exp.sql fallback.
+  ;; Execute a read-only SQL query, supporting EXPLAIN and the direct aggregate fast path before exp.sql.
   (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
       -> (res/Result SqlCompatResult dbt/DbErr)
-    (let ((fast (try-fast-sum snap query-sql params)))
-      (if (not (null fast))
-        fast
-        (match (project-db snap)
-          ((res/Err e) (res/Err e))
-          ((res/Ok sdb)
-           (match (se/sql-normalize query-sql nil)
-             ((res/Err e) (res/Err (dbt/DbErrSql e)))
-             ((res/Ok normalized)
-              (match (sql/sql-exec-params sdb normalized (apply vec (params-to-sql params nil)))
-                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                ((res/Ok run) (run-result run))))))))))
+    (if (adv/sql-explain-p query-sql)
+      (match (adv/sql-exec-explain snap query-sql)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (res/Ok (make-sqlcompatresult (car pr) (cdr pr) 0))))
+      (let ((fast (try-fast-sum snap query-sql params)))
+        (if (not (null fast))
+          fast
+          (match (project-db snap)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sdb)
+             (match (se/sql-normalize query-sql nil)
+               ((res/Err e) (res/Err (dbt/DbErrSql e)))
+               ((res/Ok normalized)
+                (match (sql/sql-exec-params sdb normalized (apply vec (params-to-sql params nil)))
+                  ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                  ((res/Ok run) (run-result run)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; SQL Write Validation (Column Types & CHECK Refinements)
@@ -1035,25 +1040,41 @@
              ((res/Err e) (res/Err e))
              ((res/Ok _) (res/Ok t))))))))
 
-  ;; Stage SQL against the transaction snapshot, preserving the original script bridge as a fallback.
+  ;; Stage SQL against the transaction snapshot, supporting UPSERT/EXPLAIN and the legacy script fallback.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
-    (match (se/sql-command stmt-sql)
-      ((res/Err (dbt/DbErrSql _)) (legacy-stage tx stmt-sql params))
-      ((res/Err e) (res/Err e))
-      ((res/Ok cmd)
-       (let ((stmt (se/sqlcommand-stmt cmd)))
-         (match stmt
-           ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
-           ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
-           ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
-           ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx stmt)))
-           ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
-           ((p/SSelect _)
-            (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+    (let ((up (adv/sql-parse-upsert stmt-sql)))
+      (cond
+        ((not (null up))
+         (match up
+           ((res/Err e) (res/Err (dbt/DbErrSql e)))
+           ((res/Ok spec)
+            (match (adv/sql-stage-upsert tx spec params)
               ((res/Err e) (res/Err e))
-              ((res/Ok qr) (res/Ok (cons tx qr)))))
-           (_ (legacy-stage tx stmt-sql params)))))))
+              ((res/Ok pr)
+               (let ((out (cdr pr)))
+                 (res/Ok (cons (car pr) (make-sqlcompatresult (adv/upsertout-cols out) (adv/upsertout-rows out) (adv/upsertout-changes out))))))))))
+        ((adv/sql-explain-p stmt-sql)
+         (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+           ((res/Err e) (res/Err e))
+           ((res/Ok qr) (res/Ok (cons tx qr)))))
+        (t
+         (match (se/sql-command stmt-sql)
+           ((res/Err (dbt/DbErrSql _)) (legacy-stage tx stmt-sql params))
+           ((res/Err e) (res/Err e))
+           ((res/Ok cmd)
+            (let ((stmt (se/sqlcommand-stmt cmd)))
+              (match stmt
+                ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
+                ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
+                ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
+                ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx stmt)))
+                ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
+                ((p/SSelect _)
+                 (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok qr) (res/Ok (cons tx qr)))))
+                (_ (legacy-stage tx stmt-sql params))))))))))
 
   ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
   (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))
