@@ -1085,6 +1085,20 @@ def xa_builtin_info_fd(name):
         return [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     elif al_equal(name, "fd-flock"):
         return [2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    elif al_equal(name, "fd-mmap-ro"):
+        return [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"]
+    elif al_equal(name, "fd-munmap"):
+        return [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"]
+    elif al_equal(name, "fd-mmap-len"):
+        return [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"]
+    elif al_equal(name, "fd-mmap-read-u8"):
+        return [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"]
+    elif al_equal(name, "fd-mmap-read-i64"):
+        return [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"]
+    elif al_equal(name, "fd-mmap-read-i64-vec"):
+        return [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
+    elif al_equal(name, "fd-mmap-read-f64-vec"):
+        return [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
     else:
         return None
 
@@ -1444,6 +1458,12 @@ def xa_builtin_info_u(name):
         return [3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"]
     elif al_equal(name, "unix-close"):
         return [1, "rt_b_unix_close", "rt_clo_unix_close"]
+    elif al_equal(name, "uring-probe"):
+        return [0, "rt_b_uring_probe", "rt_clo_uring_probe"]
+    elif al_equal(name, "uring-batch-pwrite-sync"):
+        return [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
+    elif al_equal(name, "uring-batch-pread-u8"):
+        return [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
     else:
         return xa_builtin_info_u8(name)
 
