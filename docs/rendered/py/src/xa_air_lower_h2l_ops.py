@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1848,6 +1848,37 @@ def xa_air_h2l_emit_f64_from_fix(x_op, a_const, dst, facts, attrs, st):
     )
     return tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
 
+# Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
+# NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
+def xa_air_h2l_emit_f64_to_int(x_op, dst, st):
+    src = xa_air_h2l_st_src(st)
+    fr = xa_air_h2l_unbox_f64_chk(x_op, True, None, src, st)
+    fv = head(fr)
+    ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", [[sym("var"), fv]], tail(fr))
+    shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(ir)], [sym("imm-i"), 3]], tail(ir))
+    bkr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(shr)], [sym("imm-i"), 3]], tail(shr))
+    okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(bkr)], [sym("var"), head(ir)]], tail(bkr))
+    brf = xa_air_h2l_fresh_blk(tail(okr))
+    fblk = head(brf)
+    brs = xa_air_h2l_fresh_blk(tail(brf))
+    sblk = head(brs)
+    brj = xa_air_h2l_fresh_blk(tail(brs))
+    jblk = head(brj)
+    st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), fblk, None, sblk, None, src), tail(brj))
+    st2 = xa_air_h2l_open_blk(fblk, None, None, st1)
+    wr = xa_air_h2l_emit_fresh("val", "l.fix.word", [[sym("var"), head(shr)]], st2)
+    st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(wr)], src), tail(wr))
+    st4 = xa_air_h2l_open_blk(sblk, None, ["cold"], st3)
+    bx = xa_air_h2l_box_f64_to(fv, None, None, None, st4)
+    cr = xa_air_h2l_emit_fresh(
+        "val",
+        "call.rt",
+        [[sym("imm-sym"), "rt_b_f64_to_int"], [sym("var"), head(bx)]],
+        tail(bx)
+    )
+    st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cr)], src), tail(cr))
+    return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st5)
+
 # Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 # fixnum convert or cold `rt_b_f64` + unbox).
 def xa_air_h2l_emit_f64_dyn_unboxed(num_op, dst, st):
@@ -2686,7 +2717,14 @@ def xa_air_h2l_lower_rt_skip_ws(orig_args, args, valtbl, blocks, st0, kmap, dst,
 # Otherwise preserve the original call with its rewritten operands.
 # local
 def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, cname, blop, cpred):
-    if (al_equal(cname, "rt_b_f64") and
+    if (al_equal(cname, "rt_b_f64_to_int") and
+        al_num_eq(xa_list_len(args), 2) and
+        (not (dst is None)) and
+        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+        ((not (xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0) is None)) or
+            al_truthy(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64")))):
+        return xa_air_h2l_emit_f64_to_int(nth(1, args), dst, st0)
+    elif (al_equal(cname, "rt_b_f64") and
         al_num_eq(xa_list_len(args), 2) and
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
         b_const = xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks)

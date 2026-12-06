@@ -530,6 +530,37 @@
     (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
       "f32-vec-add" "f32-vec-scale" "i32-vec-add")))
 
+;; Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
+;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
+;; and the diversity selection its leading i32-vec), else -1.
+(def xa-uq-ro-upd-idx (hn argc)
+  (cond
+    ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
+    ((and (equal argc 7) (equal hn "f32-vec-dot-rows")) 6)
+    ((or (and (equal argc 4) (equal hn "f64-beam-reset")) (and (equal argc 7) (equal hn "f64-beam-merge"))
+         (and (equal argc 2) (equal hn "f64-beam-pop")) (and (equal argc 3) (equal hn "f64-beam-sort"))
+         (and (equal argc 10) (equal hn "f32-vec-rng-select"))
+         (and (equal argc 10) (equal hn "f32-beam-step")))
+     0)
+    (t -1)))
+
+;; Arguments of a call except the one at index tidx, in order.
+(def xa-uq-drop-nth (args tidx i acc)
+  (cond
+    ((null args) (reverse acc))
+    ((equal i tidx) (xa-uq-drop-nth (cdr args) tidx (+ i 1) acc))
+    (t (xa-uq-drop-nth (cdr args) tidx (+ i 1) (cons (car args) acc)))))
+
+;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+;; (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
+(def xa-uq-eval-ro-upd (hn args tidx env dead uid kstk state)
+  (let* ((ro (xa-uq-drop-nth args tidx 0 nil))
+         (targ (nth tidx args))
+         (bs (xa-uq-collect-ro-borrows ro env nil))
+         (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
+         (k2 (cons (list 'ro-upd-done env (if (equal hn "f32-vec-rng-select") "i32-vec" "f64-vec")) k3)))
+    (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
+
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 ;; base type it returns.
 (def xa-uq-upd-result-base (hn vbase)
@@ -950,8 +981,10 @@
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
                         (and (equal argc 4) (equal bhn "crc32c-u8-vec"))
-                        (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice")))
+                        (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
+                     ((>= (xa-uq-ro-upd-idx bhn argc) 0)
+                      (xa-uq-eval-ro-upd bhn args (xa-uq-ro-upd-idx bhn argc) env dead uid kstk state))
                      (t
                       (let ((tidx (xa-uq-upd-target-idx bhn argc)))
                         (if (>= tidx 0)
@@ -1157,6 +1190,12 @@
     ((eq kind 'chk-borrows)
      (let ((_ok (xa-uq-check-borrows (nth 1 fr) dead)))
        (xa-uq-cont val dead uid rem state)))
+    ((eq kind 'ro-upd-target)
+     (xa-uq-eval (nth 1 fr) nil (nth 2 fr) dead uid rem state))
+    ((eq kind 'ro-upd-done)
+     (let* ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
+            (wasu (and (pairp (car c)) (eq (car (car c)) 'ufresh))))
+       (xa-uq-cont (if wasu (list 'ufresh (nth 2 fr)) 'shared) (cdr c) uid rem state)))
     ((eq kind 'ret-shared) (xa-uq-cont 'shared dead uid rem state))
     ((eq kind 'ret-err) (xa-uq-cont 'err dead uid rem state))
     ((eq kind 'ret-fresh)

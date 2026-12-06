@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -628,6 +628,15 @@ function xaAirRtBcloTable() {
     ["i32_vec_mask_range", 5n],
     ["f64_vec_mask_filter", 6n],
     ["f64_vec_mask_dot", 4n],
+    ["f32_vec_dot_batch", 8n],
+    ["f32_vec_dot_rows", 7n],
+    ["f32_vec_dot_at", 5n],
+    ["f64_beam_reset", 4n],
+    ["f64_beam_merge", 7n],
+    ["f64_beam_pop", 2n],
+    ["f64_beam_sort", 3n],
+    ["f32_vec_rng_select", 10n],
+    ["f32_beam_step", 10n],
     ["uring_probe", 0n],
     ["uring_batch_pwrite_sync", 4n],
     ["uring_batch_pread_u8", 3n],
@@ -654,6 +663,29 @@ function xaAirRtBcloTable() {
     ["bytes_ascii_downcase", 1n]
   ], m3);
   return m4;
+}
+
+/**
+ * Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
+ * and in-place forms), else nil.
+ */
+function xaAirRtSimdFact(rtn) {
+  if (al_equal(rtn, "rt_b_f32_vec_dot_at")) {
+    return ["kind", "f64"];
+  } else if ((al_equal(rtn, "rt_b_f32_vec_rng_select") || al_equal(rtn, "rt_fbip_f32_vec_rng_select"))) {
+    return ["kind", "i32-vec"];
+  } else if ((al_equal(rtn, "rt_b_f32_vec_dot_batch") ||
+    al_equal(rtn, "rt_fbip_f32_vec_dot_batch") ||
+    al_equal(rtn, "rt_b_f32_vec_dot_rows") ||
+    al_equal(rtn, "rt_fbip_f32_vec_dot_rows") ||
+    al_truthy(stringEqAt(rtn, 0n, "rt_b_f64_beam_")) ||
+    al_truthy(stringEqAt(rtn, 0n, "rt_fbip_f64_beam_")) ||
+    al_equal(rtn, "rt_b_f32_beam_step") ||
+    al_equal(rtn, "rt_fbip_f32_beam_step"))) {
+    return ["kind", "f64-vec"];
+  } else {
+    return null;
+  }
 }
 
 /** Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing). */

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 134 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -586,7 +586,9 @@ export function xaAirLEvalCallPlanned(hd: unknown, hn: unknown, argc: unknown, a
         );
         return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
       } else if (((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
-        ((argc === 3n) || al_truthy(stringEqAt(xaBiName(hn), 0n, "strbuf-"))) &&
+        ((argc === 3n) ||
+          al_truthy(stringEqAt(xaBiName(hn), 0n, "strbuf-")) ||
+          (xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0n)) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
         return xaAirLEvalArgs(
           args,
@@ -778,12 +780,36 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
   }
 }
 
+/**
+ * Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
+ * gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
+ * diversity selection), else -1.
+ */
+export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
+  if (((argc === 8n) && al_equal(bn, "f32-vec-dot-batch"))) {
+    return 7n;
+  } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
+    return 6n;
+  } else if ((((argc === 4n) && al_equal(bn, "f64-beam-reset")) ||
+    ((argc === 7n) && al_equal(bn, "f64-beam-merge")) ||
+    ((argc === 2n) && al_equal(bn, "f64-beam-pop")) ||
+    ((argc === 3n) && al_equal(bn, "f64-beam-sort")) ||
+    ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
+    ((argc === 10n) && al_equal(bn, "f32-beam-step")))) {
+    return 0n;
+  } else {
+    return -1n;
+  }
+}
+
 /** Argument index of the container an ownership-preserving update builtin returns, else -1. */
 export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
   if ((al_truthy(xaStrbufUpdateP(bn, argc)) || ((argc === 1n) && al_equal(bn, "strbuf-clear!")))) {
     return 0n;
   } else if (((argc === 3n) && al_equal(bn, "f64-vec-axpy"))) {
     return 2n;
+  } else if ((xaAirLRoUpdIdx(bn, argc) >= 0n)) {
+    return xaAirLRoUpdIdx(bn, argc);
   } else if (((argc === 3n) &&
     (al_equal(bn, "put") ||
       al_equal(bn, "vec-set") ||
@@ -906,6 +932,12 @@ export function xaAirLFbipUpdLbl(hn: unknown, args: unknown, env: unknown, st: u
       return null;
     } else {
       return "rt_fbip_f64_vec_axpy";
+    }
+  } else if ((xaAirLRoUpdIdx(bn, xaListLen(args)) >= 0n)) {
+    if (al_equal(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), (al_equal(bn, "f32-vec-rng-select") ? "i32-vec" : "f64-vec"))) {
+      return ("rt_fbip_" + al_sub((nth(1n, xaBuiltinInfo(bn))), 5n, al_len(nth(1n, xaBuiltinInfo(bn)))));
+    } else {
+      return null;
     }
   } else if (al_equal(bn, "u8-vec-copy-str")) {
     if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {

@@ -3362,15 +3362,20 @@ export function xaBeX64LowerInstOpLc(ins: unknown, ipos: unknown, airFn: unknown
   } else if (al_equal(opstr, "l.cvt.i64.f64")) {
     const dx = xaBeX64OpGprId(d0Xloc);
     const rD = ((dx >= 0n) ? dx : 11n);
+    const sx = xaBeX64VOpXid(head(args), locMap, vmap, fr);
     const tx = xaBeX64PickXmmTemp(null);
     const tmp0 = xaBeX64FrTmp0(fr);
-    const s0 = (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), __th_1);
-      const __th_3 = xaBeX64LoadOpXmm(head(args), tx, locMap, vmap, fr, dataMap, __th_2);
-      const __th_4 = xaBeX64Emit([93n, rD, tx], __th_3);
-      return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), __th_4);
-    })();
+    const s0 = (
+      (sx >= 0n)
+        ? xaBeX64Emit([93n, rD, sx], st)
+        : (() => {
+          const __th_1 = st;
+          const __th_2 = xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, tx), __th_1);
+          const __th_3 = xaBeX64LoadOpXmm(head(args), tx, locMap, vmap, fr, dataMap, __th_2);
+          const __th_4 = xaBeX64Emit([93n, rD, tx], __th_3);
+          return xaBeX64Emit(xaBeX64XmmRestIns(fr, tx, 5n, tmp0), __th_4);
+        })()
+    );
     return xaBeX64StoreGpr(d0Xloc, rD, s0);
   } else if (al_equal(opstr, "l.cvt.f64.i64")) {
     const dx = xaBeX64OpXmmId(d0Xloc);

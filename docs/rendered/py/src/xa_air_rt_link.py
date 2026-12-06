@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -593,6 +593,15 @@ def xa_air_rt_bclo_table():
         ["i32_vec_mask_range", 5],
         ["f64_vec_mask_filter", 6],
         ["f64_vec_mask_dot", 4],
+        ["f32_vec_dot_batch", 8],
+        ["f32_vec_dot_rows", 7],
+        ["f32_vec_dot_at", 5],
+        ["f64_beam_reset", 4],
+        ["f64_beam_merge", 7],
+        ["f64_beam_pop", 2],
+        ["f64_beam_sort", 3],
+        ["f32_vec_rng_select", 10],
+        ["f32_beam_step", 10],
         ["uring_probe", 0],
         ["uring_batch_pwrite_sync", 4],
         ["uring_batch_pread_u8", 3],
@@ -619,6 +628,25 @@ def xa_air_rt_bclo_table():
         ["bytes_ascii_downcase", 1]
     ], m3)
     return m4
+
+# Proven result kind of the f32 gather-dot, f64 beam, beam-step and diversity-selection runtime builtins (copying
+# and in-place forms), else nil.
+def xa_air_rt_simd_fact(rtn):
+    if al_equal(rtn, "rt_b_f32_vec_dot_at"):
+        return ["kind", "f64"]
+    elif (al_equal(rtn, "rt_b_f32_vec_rng_select") or al_equal(rtn, "rt_fbip_f32_vec_rng_select")):
+        return ["kind", "i32-vec"]
+    elif (al_equal(rtn, "rt_b_f32_vec_dot_batch") or
+        al_equal(rtn, "rt_fbip_f32_vec_dot_batch") or
+        al_equal(rtn, "rt_b_f32_vec_dot_rows") or
+        al_equal(rtn, "rt_fbip_f32_vec_dot_rows") or
+        al_truthy(string_eq_at(rtn, 0, "rt_b_f64_beam_")) or
+        al_truthy(string_eq_at(rtn, 0, "rt_fbip_f64_beam_")) or
+        al_equal(rtn, "rt_b_f32_beam_step") or
+        al_equal(rtn, "rt_fbip_f32_beam_step")):
+        return ["kind", "f64-vec"]
+    else:
+        return None
 
 # Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
 def xa_air_rt_new_bclo_p(lbl, tbl, seen):

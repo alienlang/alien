@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4117,7 +4117,12 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 				alEqual(hn, "f64*") ||
 				alEqual(hn, "f64/") ||
 				alEqual(hn, "f64sqrt") ||
-				alEqual(hn, "f64"))
+				alEqual(hn, "f64") ||
+				alEqual(hn, "f64-vec-ref") ||
+				alEqual(hn, "f32-vec-ref") ||
+				alEqual(hn, "f64-vec-dot") ||
+				alEqual(hn, "f32-vec-dot") ||
+				alEqual(hn, "f32-vec-dot-at"))
 		}
 	}
 }
@@ -4261,6 +4266,8 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 						return xaAirLRccPushNone(args, rem)
 					} else if (cls > 0) {
 						return xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem)
+					} else if alTruthy(xaAirLRccFsetP(hn, args, fnSigs)) {
+						return xaAirLRccPushSetArgs(args, p, rem)
 					} else if alTruthy(xaSbHasP(hn0, pm)) {
 						return xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem)
 					} else {
@@ -4274,6 +4281,28 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 				fnSigs,
 			)
 		}
+	}
+}
+
+// True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
+// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+func xaAirLRccFsetP(hn any, args any, fnSigs any) any {
+	return ((alEqual(hn, "f64-vec-set") || alEqual(hn, "f32-vec-set")) &&
+		(!(alTruthy(xaSbHasP(hn, fnSigs)))) &&
+		pairp(args) &&
+		pairp(alTail(args)) &&
+		pairp(alTail(alTail(args))) &&
+		(alTail(alTail(alTail(args))) == nil))
+}
+
+// Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
+func xaAirLRccPushSetArgs(args any, p any, stk any) any {
+	x := nth(2, args)
+	s1 := alCons(alCons(alHead(args), alSym("none")), alCons(alCons(nth(1, args), alSym("none")), stk))
+	if (symbolp(x) && alEqual(symbolToString(x), p)) {
+		return s1
+	} else {
+		return alCons(alCons(x, alSym("none")), s1)
 	}
 }
 
