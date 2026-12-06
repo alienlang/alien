@@ -68,6 +68,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Construct a validated data-only JobInsert (usable standalone or inside RepoWriteBatch outbox).
+  ;; A run-at-unix-ms before the Writer clock (0 means immediately) makes the job due at its insertion time.
   (def make-job-insert ((queue str) (job-name str) (payload str) (idempotency-key str)
                         (max-attempts i64) (run-at-unix-ms i64)) -> (res/Result mdl/JobInsert core/RepoErr)
     (cond
@@ -526,21 +527,33 @@
       (send parent (cons 'sup-ready (cons (self) (cons (worker-summary ps (map-keys ps) nil) nil))))
       (pool-loop s dispatch parent ps nil)))
 
+  ;; Reason a pool could never claim (an empty or '|' queue, or a lease outside 1..MVC-JOB-MAX-LEASE-MS), or nil.
+  ;; Without this check its workers would retry failing or empty claims every poll-ms forever.
+  (def- pool-settings-error ((queue str) (lease-ms i64)) -> (? str)
+    (cond
+      ((or (fx= (len queue) 0) (fx>= (bytes-find-byte queue 0 124) 0)) "mvc: job pool queue must be non-empty without '|'")
+      ((or (fx< lease-ms 1) (fx> lease-ms (mdl/MVC-JOB-MAX-LEASE-MS))) "mvc: job pool lease-ms must be in 1..1099511627776")
+      (t nil)))
+
   ;; Start a supervised one-for-one pool without putting effectful callables in child-spec values.
+  ;; Invalid queue or lease settings raise before any actor is spawned.
   (def (job-pool-start !e) ((repo mdl/MvcRepo) (queue str) (num-workers i64) (lease-ms i64) (poll-ms i64)
                             (base-backoff-ms i64) (max-restarts i64)
                             (dispatch (fn (MvcJob) (res/Result bool str) !e)))
       -> JobPool (!io !actors !try !e)
-    (let* ((nw (if (fx< num-workers 1) 1 num-workers))
-           (s (make-poolsettings repo queue lease-ms (if (fx< poll-ms 5) 5 poll-ms) base-backoff-ms
-                (if (fx< max-restarts 0) 0 max-restarts)))
-           ((me (pid sup/SupNotice)) (self))
-           ((spid (pid sup/SupCtl)) (spawn (lambda () -> bool (pool-entry s dispatch me nw)) nil)))
-      (recv-match
-        ((list 'sup-ready p _) :when (equal p spid) (make-jobpool spid nw))
-        ((:after 5000)
-         (sup/exit-actor spid 'kill)
-         (error "mvc: job supervisor startup timed out")))))
+    (let ((bad (pool-settings-error queue lease-ms)))
+      (if (not (null bad))
+        (error bad)
+        (let* ((nw (if (fx< num-workers 1) 1 num-workers))
+               (s (make-poolsettings repo queue lease-ms (if (fx< poll-ms 5) 5 poll-ms) base-backoff-ms
+                    (if (fx< max-restarts 0) 0 max-restarts)))
+               ((me (pid sup/SupNotice)) (self))
+               ((spid (pid sup/SupCtl)) (spawn (lambda () -> bool (pool-entry s dispatch me nw)) nil)))
+          (recv-match
+            ((list 'sup-ready p _) :when (equal p spid) (make-jobpool spid nw))
+            ((:after 5000)
+             (sup/exit-actor spid 'kill)
+             (error "mvc: job supervisor startup timed out")))))))
 
   ;; Stop the supervised worker pool cleanly, waiting until every worker exits (zero leaked actors).
   (def job-pool-stop ((pool JobPool)) -> bool !actors
