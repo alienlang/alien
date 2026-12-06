@@ -2103,7 +2103,7 @@ xa_air_rt_pal_win_init_and_attach() ->
                                     [
                                         progn,
                                         [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, 0],
-                                        ['call-void', "rt_pal_munmap_raw", sb, 131072]
+                                        ['call-void', "rt_pal_munmap_raw", sb, 135168]
                                     ]
                                 ]
                             ],
@@ -2133,7 +2133,7 @@ xa_air_rt_pal_win_init_and_attach() ->
                                 [
                                     progn,
                                     [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, 0],
-                                    ['call-void', "rt_pal_munmap_raw", sb, 131072]
+                                    ['call-void', "rt_pal_munmap_raw", sb, 135168]
                                 ]
                             ]
                         ],
@@ -2369,7 +2369,7 @@ xa_air_rt_pal_win_shutdown_and_error() ->
                         [
                             progn,
                             [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, 0],
-                            ['call-void', "rt_pal_munmap_raw", sb, 131072]
+                            ['call-void', "rt_pal_munmap_raw", sb, 135168]
                         ]
                     ]
                 ],

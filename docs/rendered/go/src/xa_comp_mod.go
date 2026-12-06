@@ -18094,8 +18094,8 @@ func xaQsSrcItems(lbls any, acc any) any {
 	}
 }
 
-// User-data records of the static images, appended after the ordinary user data: images, descriptors and the
-// source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+// User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+// range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
 func xaQsData(imgs any, srcs any, mod any) any {
 	return reverse(
 		func() any {
@@ -18105,7 +18105,10 @@ func xaQsData(imgs any, srcs any, mod any) any {
 			__th_4 := xaQsDescItems(imgs, mod, __th_3)
 			__th_5 := alCons([]any{0, "xa_qs_src"}, __th_4)
 			__th_6 := xaQsSrcItems(srcs, __th_5)
-			return alCons([]any{0, "xa_qs_hi"}, __th_6)
+			__th_7 := alCons([]any{0, "xa_qs_hi"}, __th_6)
+			__th_8 := alCons([]any{50}, __th_7)
+			__th_9 := alCons([]any{0, "xa_qs_pf"}, __th_8)
+			return alCons([]any{46, 0}, __th_9)
 		}(),
 	)
 }
@@ -18147,8 +18150,10 @@ func xaQsFixFieldIr(off any, sfx any, acc any) any {
 
 // Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
 // descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
-// already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
-// every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+// already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+// the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+// thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+// then stores the tagged root (image + 1) into the quote slot.
 func xaQsRoutinesIr() any {
 	pushfq := bytesByte(156)
 	popfq := bytesByte(157)
@@ -18171,6 +18176,19 @@ func xaQsRoutinesIr() any {
 		push(9),
 		push(10),
 		push(11),
+		movRrip(0, "xa_qs_pf"),
+		cmpRi(0, 1),
+		jcc("ne", ".Lxa_qs_retry"),
+		push(7),
+		movRgs(0, 224),
+		push(0),
+		leaRip(7, "xa_qs_pf"),
+		leaRip(6, "xa_qs_lo"),
+		leaRip(2, "xa_qs_hi"),
+		call("rt_w2s_qs_pf_kick"),
+		pop(0),
+		movGsr(224, 0),
+		pop(7),
 		label(".Lxa_qs_retry"),
 		movRm(0, 7, 0),
 		testRr(0, 0),
@@ -18228,55 +18246,18 @@ func xaQsRoutinesIr() any {
 	)
 }
 
-// Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
-// ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
-// value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
-// (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
-// (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
-func xaQsPrefaultIr(envlbl any) any {
+// Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+// rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+// pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+// sandbox workers nor under ALIEN_NO_PREFAULT=1.
+func xaQsPrefaultIr() any {
 	return reverse(
 		xaAsm(
 			nil,
-			movRrip(0, "rt_opt_sbworker"),
-			cmpRi(0, 0),
-			jcc("ne", ".Lxa_qs_pf_done"),
-			leaRip(7, envlbl),
-			addRi(7, 2),
-			movRi(6, 18),
-			call("rt_w1s_env_flag1"),
-			cmpRi(0, 0),
-			jcc("ne", ".Lxa_qs_pf_done"),
-			call("rt_w1s_init_code_span"),
-			cmpRi(0, 0),
-			jcc("ne", ".Lxa_qs_pf_img"),
-			movRrip(6, "rt_nur_rsv_base"),
-			cmpRi(6, 0),
-			jcc("e", ".Lxa_qs_pf_img"),
-			movRgs(2, 32),
-			addRr(2, 6),
-			addRi(2, 1048576),
-			addRi(6, 524288),
-			movRrip(0, "rt_nur_rsv_end"),
-			cmpRr(2, 0),
-			jcc("be", ".Lxa_qs_pf_e1"),
-			movRr(2, 0),
-			label(".Lxa_qs_pf_e1"),
-			movRr(0, 6),
-			addRi(0, 67108864),
-			cmpRr(2, 0),
-			jcc("be", ".Lxa_qs_pf_e2"),
-			movRr(2, 0),
-			label(".Lxa_qs_pf_e2"),
-			cmpRr(6, 2),
-			jcc("ae", ".Lxa_qs_pf_img"),
-			movRi(7, 1),
-			call("rt_w1s_helper_spawn"),
-			label(".Lxa_qs_pf_img"),
-			movRi(7, 1),
+			leaRip(7, "xa_qs_pf"),
 			leaRip(6, "xa_qs_lo"),
 			leaRip(2, "xa_qs_hi"),
-			call("rt_w1s_helper_spawn"),
-			label(".Lxa_qs_pf_done"),
+			call("rt_w2s_qs_prefault"),
 		),
 	)
 }
@@ -18295,9 +18276,8 @@ func xaAirM4bCompileInitProgramQs(cmod any, topFn any, sst any) any {
 		st0 := []any{qmod0, map[any]any{}, nil, 0, bytesU64(6152)}
 		ir := xaQsImagesLoop(sq, nil, st0)
 		st1 := alAt(ir, 1)
-		epr := xaCmodInternStr("ALIEN_NO_PREFAULT=", alAt(st1, 0))
-		qmod1 := alTail(epr)
-		preIr := func() any { if alTruthy(xaQsPrefaultP(alAt(ir, 0), 0)) { return xaQsPrefaultIr(xaObjSym("xstr_", alHead(epr), qmod1)) }; return nil }()
+		qmod1 := alAt(st1, 0)
+		preIr := func() any { if alTruthy(xaQsPrefaultP(alAt(ir, 0), 0)) { return xaQsPrefaultIr() }; return nil }()
 		eager := xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, nil)
 		ipr := xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr)
 		sst2 := xaStreamAddIr(xaQsRoutinesIr(), 4194304, alTail(ipr))
@@ -19646,7 +19626,7 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 	} else {
 		linkMode := func() any { if alTruthy(compactP) { return alSym("compact") }; return true }()
 		er0 := xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)
-		extraRoots := func() any { if alTruthy(hasQuosP) { return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))) }; return er0 }()
+		extraRoots := func() any { if alTruthy(hasQuosP) { return alCons("rt_w2s_qs_prefault", alCons("rt_w2s_qs_pf_kick", alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))))) }; return er0 }()
 		roots := func() any { if alTruthy(xaAirM4bMainExportP(cmod0b)) { return extraRoots }; return xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots, compactP) }()
 		fast := func() any { if ((index == nil) || alTruthy(xaCmodSandboxP(cmod0b))) { return nil }; return xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP) }()
 		if (!(fast == nil)) {

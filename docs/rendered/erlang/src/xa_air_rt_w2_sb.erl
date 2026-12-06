@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2s_rev_prepend/2, xa_air_rt_w2s_concat_rev/2, xa_air_rt_w2s_concat/1, xa_air_rt_w2s_data/0, xa_air_rt_w2s_iso_codec_routines/0, xa_air_rt_w2s_iso_routines/0, xa_air_rt_w2s_jit_helpers/0, xa_air_rt_w2s_pool_routines/0, xa_air_rt_w2s_routines/0]).
+-export([xa_air_rt_w2s_rev_prepend/2, xa_air_rt_w2s_concat_rev/2, xa_air_rt_w2s_concat/1, xa_air_rt_w2s_data/0, xa_air_rt_w2s_iso_codec_routines/0, xa_air_rt_w2s_iso_routines/0, xa_air_rt_w2s_jit_helpers/0, xa_air_rt_w2s_pool_routines/0, xa_air_rt_w2s_nursery_thp_routines/0, xa_air_rt_w2s_qs_prefault_routines/0, xa_air_rt_w2s_routines/0]).
 
 %% Stage-0 tail-recursive reverse-prepend helper for assembling Wave 2 Sandbox routine lists.
 xa_air_rt_w2s_rev_prepend(Xs, Acc) ->
@@ -3314,6 +3314,128 @@ xa_air_rt_w2s_pool_part_02() ->
 xa_air_rt_w2s_pool_routines() ->
     xa_air_rt_w2s_concat([xa_air_rt_w2s_pool_part_01(), xa_air_rt_w2s_pool_part_02()]).
 
+%% Returns the soft main-nursery huge-page routines: the soft young space of a program that stays small keeps 4 KiB
+%% pages instead of faulting a partly used 2 MiB page past the hinted boundary of the main nursery reservation.
+xa_air_rt_w2s_nursery_thp_routines() ->
+    [
+        [
+            routine,
+            "rt_w2s_nursery_soft_init",
+            [[base, i64], [nb, i64], [nsz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [e, i64, ['+', nb, [call, "rt_w1s_nursery_soft0", nsz]]],
+                    [thp, i64, ['and', ['+', base, 4194303], -2097152]]
+                ],
+                ['if', ['or', ['u<=', e, thp], ['u>=', e, ['+', nb, nsz]]], [ret, e]],
+                ['if', ['u>=', thp, ['+', nb, 65536]], [ret, thp]],
+                [
+                    'call-void',
+                    "rt_w2s_thp_advise",
+                    ['and', ['+', nb, 2097151], -2097152],
+                    ['and', ['+', e, 2097151], -2097152],
+                    15
+                ],
+                [ret, e]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_thp_advise",
+            [[lo, i64], [hi, i64], [advice, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'linux-kernel',
+                    [
+                        'let',
+                        [[tcb, i64, ['tc-load', base]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['u<', lo, hi],
+                                ['!=', ['tc-load', sandbox], 2],
+                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 122888]], 0], 0],
+                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 123000]], 0], 0],
+                                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                            ],
+                            ['sys-void', madvise, lo, ['-', hi, lo], advice]
+                        ]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ]
+    ].
+
+%% Returns the static quote image prefault routines that a program's `xa-qs-prefault-ir` / `xa_qs_chk` stubs call.
+xa_air_rt_w2s_qs_prefault_routines() ->
+    [
+        [
+            routine,
+            "rt_w2s_qs_prefault",
+            [[pf, i64], [lo, i64], [hi, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0],
+                    ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0]
+                ],
+                [ret]
+            ],
+            [store, i64, ['i64->ptr', ['+', ['tc-load', base], 176]], 0, 1],
+            [
+                'let*',
+                [
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                    [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]],
+                    [start, i64, ['+', rb, 524288]],
+                    [e0, i64, ['+', ['+', rb, [call, "rt_w1s_nursery_soft0", ['tc-load', 'nursery-size']]], 1048576]],
+                    [e1, i64, ['if', ['u<', e0, re], e0, re]],
+                    ['end', i64, ['if', ['u<', ['+', start, 67108864], e1], ['+', start, 67108864], e1]]
+                ],
+                [
+                    'if',
+                    ['and', ['!=', rb, 0], ['u<', start, 'end'], ['==', [call, "rt_w1s_init_code_span"], 0]],
+                    ['call-void', "rt_w1s_helper_spawn", 1, start, 'end']
+                ]
+            ],
+            ['store-rel', i64, ['i64->ptr', pf], 0, 1],
+            ['if', ['!=', [call, "rt_w1s_compile_run_p"], 0], ['call-void', "rt_w2s_qs_pf_kick", pf, lo, hi]]
+        ],
+        [
+            routine,
+            "rt_w2s_qs_pf_kick",
+            [[pf, i64], [lo, i64], [hi, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['==', ['load-acq', i64, ['i64->ptr', pf], 0], 1], ['!=', ['tc-load', sandbox], 2]],
+                [
+                    'let-mv',
+                    [[old, i64], [ok, b1]],
+                    [cas, i64, ['i64->ptr', pf], 0, 1, 2],
+                    ['if', ['==', old, 1], ['call-void', "rt_w1s_helper_spawn", 1, lo, hi]]
+                ]
+            ],
+            [ret]
+        ]
+    ].
+
 %% Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 %% Groups guard, jev, and sb live in xa_air_rt_w2_sb_iso.aln; the rest live here.
 xa_air_rt_w2s_routines() ->
@@ -3325,7 +3447,9 @@ xa_air_rt_w2s_routines() ->
             xa_air_rt_w2s_sb_routines(),
             xa_air_rt_w2s_iso_codec_routines(),
             xa_air_rt_w2s_iso_routines(),
-            xa_air_rt_w2s_pool_routines()
+            xa_air_rt_w2s_pool_routines(),
+            xa_air_rt_w2s_nursery_thp_routines(),
+            xa_air_rt_w2s_qs_prefault_routines()
         ]),
         nil
     ).

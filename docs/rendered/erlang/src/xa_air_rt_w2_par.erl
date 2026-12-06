@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_cls_miss/3, xa_air_rt_w2p_sym_lookup_short/5, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_tail_routines/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_routines/0]).
+-export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_cls_miss/3, xa_air_rt_w2p_sym_lookup_short/5, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_tail_routines/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_sym_sweep_routines/0, xa_air_rt_w2p_routines/0]).
 
 %% Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 xa_air_rt_w2p_rev_prepend(Rxs, Acc) ->
@@ -1226,7 +1226,7 @@ xa_air_rt_w2p_sym_tail_part_02() ->
                     [store, i64, pp, 24, head],
                     ['call-void', "rt_rem_slot", ['+', p, 8], ['val->i64', nm]],
                     ['store-rel', i64, ['i64->ptr', slot_a], 0, p],
-                    ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], 1]],
+                    ['call-void', "rt_w2p_sym_young", bkt],
                     [ret, ['i64->val', ['or', p, 3]]]
                 ]
             ]
@@ -3390,6 +3390,161 @@ xa_air_rt_w2p_actor_routines() ->
         ]
     ).
 
+%% Returns the young-symbol sweep routines: interning a nursery symbol marks its bucket in a bitmap that follows the
+%% symbol table, so a single-core minor collection sweeps only the marked buckets instead of all 16384 chains.
+xa_air_rt_w2p_sym_sweep_routines() ->
+    [
+        [
+            routine,
+            "rt_w2p_sym_young",
+            [[bkt, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [
+                        wa,
+                        i64,
+                        [
+                            '+',
+                            ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], 131072],
+                            [shl, [shr, bkt, 6], 3]
+                        ]
+                    ]
+                ],
+                [
+                    store,
+                    i64,
+                    ['i64->ptr', wa],
+                    0,
+                    ['or', [load, i64, ['i64->ptr', wa], 0], [shl, 1, ['and', bkt, 63]]]
+                ],
+                ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], 1]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_sym_young_clear",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            ['tc-store', 'weak-sym-dirty', 0],
+            [
+                memset,
+                ['i64->ptr', ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], 131072]],
+                [trunc, i8, 0],
+                2048
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_sym_sweep_chain",
+            [[bp, i64], [ns, i64], [nsz, i64], [os, i64], [osz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[scur, i64, [load, i64, ['i64->ptr', bp], 0]], [pa, i64, bp], [any_surv, i64, 0]],
+                [
+                    while,
+                    ['!=', scur, 0],
+                    [
+                        'let',
+                        [[snxt, i64, [load, i64, ['i64->ptr', ['+', scur, 24]], 0]]],
+                        [
+                            'if',
+                            ['or', ['u<', ['-', scur, ns], nsz], ['u<', ['-', scur, os], osz]],
+                            [
+                                'let',
+                                [[hdr, i64, [load, i64, ['i64->ptr', scur], 0]]],
+                                [
+                                    'if',
+                                    ['!=', ['and', hdr, 1], 0],
+                                    [
+                                        'let',
+                                        [[moved, i64, ['-', hdr, 1]]],
+                                        [store, i64, ['i64->ptr', pa], 0, moved],
+                                        [store, i64, ['i64->ptr', ['+', moved, 24]], 0, snxt],
+                                        ['set!', pa, ['+', moved, 24]],
+                                        ['set!', any_surv, 1]
+                                    ],
+                                    [
+                                        'let',
+                                        [[wsp, ptr, ['i64->ptr', ['sym-addr', "rt_weak_swept"]]]],
+                                        [store, i64, ['i64->ptr', pa], 0, snxt],
+                                        [store, i64, wsp, 0, ['+', [load, i64, wsp, 0], 1]]
+                                    ]
+                                ]
+                            ],
+                            ['set!', pa, ['+', scur, 24]]
+                        ],
+                        ['set!', scur, snxt]
+                    ]
+                ],
+                [ret, any_surv]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_sym_sweep_table",
+            [[ns, i64], [nsz, i64], [os, i64], [osz, i64], [is_maj, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                    [bm, i64, ['+', bkts, 131072]],
+                    [keep, i64, ['if', ['==', ['tc-load', 'old-start'], 0], 1, 0]],
+                    [any_surv, i64, 0],
+                    [w, i64, 0]
+                ],
+                ['if', ['!=', is_maj, 0], [progn, [memset, ['i64->ptr', bm], [trunc, i8, 0], 2048], [ret, 0]]],
+                [
+                    while,
+                    ['<', w, 256],
+                    [
+                        'let*',
+                        [[wa, i64, ['+', bm, [shl, w, 3]]], [bits, i64, [load, i64, ['i64->ptr', wa], 0]], [left, i64, 0]],
+                        [
+                            'if',
+                            ['!=', bits, 0],
+                            [
+                                progn,
+                                [
+                                    while,
+                                    ['!=', bits, 0],
+                                    [
+                                        'let',
+                                        [[b, i64, [ctz, bits]]],
+                                        [
+                                            'if',
+                                            [
+                                                '!=',
+                                                [call, "rt_w2p_sym_sweep_chain", ['+', bkts, [shl, ['+', [shl, w, 6], b], 3]], ns, nsz, os, osz],
+                                                0
+                                            ],
+                                            [progn, ['set!', any_surv, 1], ['if', ['!=', keep, 0], ['set!', left, ['or', left, [shl, 1, b]]]]]
+                                        ],
+                                        ['set!', bits, ['and', bits, ['-', bits, 1]]]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', wa], 0, left]
+                            ]
+                        ]
+                    ],
+                    ['set!', w, ['+', w, 1]]
+                ],
+                [ret, any_surv]
+            ]
+        ]
+    ].
+
 %% Public export concatenating all Wave 2 Parallel Alien-S v2 routines across the 4 shards
 %% in exact template order.
 xa_air_rt_w2p_routines() ->
@@ -3401,7 +3556,8 @@ xa_air_rt_w2p_routines() ->
             xa_air_rt_w2p_pool_routines(),
             xa_air_rt_w2p_actor_routines(),
             xa_air_rt_w2p_tcp_routines(),
-            xa_air_rt_w2p_pool_grow_routines()
+            xa_air_rt_w2p_pool_grow_routines(),
+            xa_air_rt_w2p_sym_sweep_routines()
         ]
     ).
 
