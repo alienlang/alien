@@ -771,12 +771,17 @@ export function xaGtypChkRet(expr: unknown, env: unknown, exp: unknown, state: u
   }
 }
 
-/** Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression. */
+/**
+ * Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+ * variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
+ */
 export function xaGtypChkPushSeq(exprs: unknown, env: unknown, exp: unknown, stk: unknown): unknown {
   if ((exprs === null)) {
     return stk;
   } else if ((tail(exprs) === null)) {
     return cons([head(exprs), env, exp], stk);
+  } else if (symbolp(head(exprs))) {
+    return xaGtypChkPushSeq(tail(exprs), env, exp, stk);
   } else {
     return xaGtypChkPushSeq(tail(exprs), env, exp, cons([head(exprs), env, null], stk));
   }
@@ -918,7 +923,7 @@ export function xaGtypChkLoop(stk: unknown, state: unknown, dyn: unknown): unkno
     const env = nth(1n, item);
     const exp = nth(2n, item);
     if ((pairp(expr) === null)) {
-      if (((exp === null) && (al_vec_ref(state, 8n) === null))) {
+      if (((exp === null) && (al_vec_ref(state, 8n) === null) && (symbolp(expr) === null))) {
         return xaGtypChkLoop(rem, state, dyn);
       } else {
         return xaGtypChkLoop(rem, state, xaGtypChkRet(expr, env, exp, state, dyn));

@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_air_m2_selftest.aln -- End-to-end AIR Milestone 2 gate:
-;;;   1. Backend x86-64 codegen unit self-test (xa-be-x64-selftest).
+;;;   1. Backend x86-64 codegen unit self-test (xa-be-x64-selftest), plus the tc-r15 / Win64 relocatable encoder
+;;;      check (page-probe pseudo-op vs movdqu-xrip sizing and encoding).
 ;;;   2. CLI --emit-air & --emit-air-l: emit, parse, verify (xa-air-verify-str),
 ;;;      and evaluate identically in alien-air-eval vs native ELF.
 ;;;   3. 26-case Differential Suite (-O1 vs -O2):
@@ -897,6 +898,57 @@
                  -1)
                (fx+ p1 1)))))))))
 
+;; (label argv expected-stdout) cases of check-tc-r15-probe-enc. The Win64 page probe pseudo-op once shared opcode 180
+;; with movdqu-xrip: tc-r15 (Win64, x86-64 Android) sizing then gave a REX-prefixed movdqu xmm9 8 bytes instead of 9,
+;; and the relocatable pass encoded the `(180 -4096)` probe as a movdqu ("register out of range 0..15: -4096"). The
+;; probe is sized 8 bytes without tc-r15 too, so a Win64-only bundle passes the pass-1/pass-2 size check.
+(def tc-r15-probe-enc-cases (comp)
+  (let ((code "((0 \"f\") (12 4 8192) (180 9 \"k\") (180 2 \"k\") (21))")
+        (data "((0 \"k\") (46 0) (46 0))"))
+    (list
+      (list "tc-r15 size movdqu-xrip xmm9" (list comp "--call" "xa-inst-size-opts" "--args" "((180 9 \"k\") 0 t)") "9")
+      (list "tc-r15 size movdqu-xrip xmm2" (list comp "--call" "xa-inst-size-opts" "--args" "((180 2 \"k\") 0 t)") "8")
+      (list "tc-r15 size win64 probe" (list comp "--call" "xa-inst-size-opts" "--args" "((182 -4096) 0 t)") "8")
+      (list "win64 probe size without tc-r15" (list comp "--call" "xa-inst-size-opts" "--args" "((182 -4096) 0 nil)") "8")
+      (list "win64 bundle: 2 page probes, sub rsp 8192, movdqu xmm9/xmm2 rip-relative"
+            (list comp "--call" "xa-emit-x64-obj-bundle-opts" "--args"
+                  (cat "(" code " " data " 0 (\"f\") () ((win64 . t) (tc-r15 . t)))"))
+            (win64-probe-bundle-out))
+      (list "win64-only bundle (no tc-r15): pass 1 sizes the probes as pass 2 encodes them"
+            (list comp "--call" "xa-emit-x64-obj-bundle-opts" "--args" (cat "(" code " " data " 0 (\"f\") () ((win64 . t)))"))
+            (win64-probe-bundle-out))
+      (list "x86-64 Android bundle: no probes, movdqu xmm9 9 bytes"
+            (list comp "--call" "xa-emit-x64-obj-bundle-opts" "--args" (cat "(" code " " data " 0 (\"f\") () ((tc-r15 . t)))"))
+            (cat "(\"x86-64\" \"android\" \"elf64\" nil \"\" 0 0 (72 129 236 0 32 0 0 243 68 15 111 13 0 0 0 0 243 15"
+                 " 111 21 0 0 0 0 195) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 ((12 x64-pc32 data \"k\" 0 16)"
+                 " (20 x64-pc32 data \"k\" 0 24)) nil ((\"f\" text 0 25 func) (\"k\" data 0 16 obj)"
+                 " (\"xa_bss_base\" bss 0 0 obj)) ((\"f\" text 0 25 func)) nil)")))))
+
+;; Expected `xa-emit-x64-obj-bundle-opts` answer for the Win64 probe case of tc-r15-probe-enc-cases.
+(def win64-probe-bundle-out ()
+  (cat "(\"x86-64\" \"windows\" \"coff64\" nil \"\" 0 0 (72 133 164 36 0 240 255 255 72 133 164 36 0 224 255 255"
+       " 72 129 236 0 32 0 0 243 68 15 111 13 0 0 0 0 243 15 111 21 0 0 0 0 195) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0"
+       " ((28 x64-pc32 data \"k\" 0 32) (36 x64-pc32 data \"k\" 0 40)) nil ((\"f\" text 0 41 func)"
+       " (\"k\" data 0 16 obj) (\"xa_bss_base\" bss 0 0 obj)) ((\"f\" text 0 41 func)) nil"
+       " ((\"f\" 16 41 7 ((alloc 7 8192)))))"))
+
+;; Run every tc-r15 / Win64 encoder case through `comp --call`, printing a FAIL line and returning nil on a mismatch.
+(def check-tc-r15-probe-enc (comp) (!io !exec)
+  (check-probe-enc-loop (tc-r15-probe-enc-cases comp)))
+
+;; Worker of check-tc-r15-probe-enc over the remaining cases.
+(def check-probe-enc-loop (cases) (!io !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (r (sh/exec-cmd (nth 1 c) ""))
+           (out (s/rstrip-nl (cat (at r 1) (at r 2)))))
+      (if (and (fx= (at r 0) 0) (equal out (nth 2 c)))
+        (check-probe-enc-loop (cdr cases))
+        (progn
+          (print (cat "FAIL: " (nth 0 c) " (rc=" (str (at r 0)) "): got " out " expected " (nth 2 c)))
+          nil)))))
+
 ;; Run the complete AIR M2 selftest suite inside work-dir w, returning exit code 0 or 1.
 (def run-m2-in-dir (w comp alien eval-bin) (!io !fs !exec)
   (if (or (s/contains w "\"") (s/contains w "\\"))
@@ -911,6 +963,7 @@
          (progn
            (print (cat "FAIL: xa-be-x64-selftest (rc=" (str be-rc) "): " be-out))
            1))
+        ((not (check-tc-r15-probe-enc comp)) 1)
         ((not (check-emit-air w comp alien eval-bin)) 1)
         ((not (check-emit-air-map-keys w comp alien eval-bin)) 1)
         ((not (check-emit-air-r17-regress w comp alien eval-bin)) 1)

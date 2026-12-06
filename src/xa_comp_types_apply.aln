@@ -1,12 +1,18 @@
 ;;; xa_comp_types_apply.aln -- Higher-order builtins, call dispatcher (`xa-gtyp-apply-call-val`), uvar erasure, flags, `mv-let` binding
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+;; its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+(def xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
+  (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
+    (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
+
 ;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 ;; `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 ;; `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 ;; effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 ;; its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-(def xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
+(def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "funcall") (pairp arg_vals))
      (let ((_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
@@ -732,6 +738,7 @@
          (par (if (not (null fnent)) (at fnent 0) (xa-list-len ptypes)))
          (_sl (if (vec-ref state 10) (xa-gtyp-chk-strict-lam-args args_orig ptypes state dyn) t))
          (dyn1 (cond
+                 ((xa-gtyp-gen-pred-call-p hn argc state) dyn)
                  ((and hasf (fx= argc par) (or (null fnent) (null (at fnent 4))))
                   (let ((la (if (or (null fnent) (at fnent 3))
                               (xa-gtyp-lit-args args_orig arg_vals ptypes env state dyn nil)

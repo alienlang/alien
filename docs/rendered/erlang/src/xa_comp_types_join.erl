@@ -28,9 +28,21 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                     false -> case ((D1 =:= nil orelse D1 =:= []) orelse (D2 =:= nil orelse D2 =:= [])) of
                         true -> xa_gtyp_join_cont(xa_gtyp_join_any_claim(D1, D2, Subst), Kstk, Dyn, N1, StrictP);
                         false -> case (D1 =:= "nil") of
-                            true -> xa_gtyp_join_cont(xa_gtyp_join_nil_with(D2, StrictP), Kstk, Dyn, N1, StrictP);
+                            true -> xa_gtyp_join_cont(
+                                xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(D2, StrictP), D1, D2, Subst),
+                                Kstk,
+                                Dyn,
+                                N1,
+                                StrictP
+                            );
                             false -> case (D2 =:= "nil") of
-                                true -> xa_gtyp_join_cont(xa_gtyp_join_nil_with(D1, StrictP), Kstk, Dyn, N1, StrictP);
+                                true -> xa_gtyp_join_cont(
+                                    xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(D1, StrictP), D1, D2, Subst),
+                                    Kstk,
+                                    Dyn,
+                                    N1,
+                                    StrictP
+                                );
                                 false -> case ((is_list(D1) andalso D1 =/= []) andalso
                                     (al_car(D1) =:= "?") andalso
                                     (is_list(D2) andalso D2 =/= []) andalso
@@ -102,7 +114,13 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                 false -> case (al_truthy(xa_gtyp_vn_p(D1)) orelse al_truthy(xa_gtyp_vn_p(D2))) of
                                                                     true -> xa_gtyp_join_cont(xa_gtyp_join_vn(D1, D2, Subst), Kstk, Dyn, N1, StrictP);
                                                                     false -> case (is_list(D1) andalso is_list(D2)) of
-                                                                        true -> xa_gtyp_join_cont(xa_gtyp_join_strs(D1, D2), Kstk, Dyn, N1, StrictP);
+                                                                        true -> xa_gtyp_join_cont(
+                                                                            xa_gtyp_join_keep_neg(xa_gtyp_join_strs(D1, D2), D1, D2, Subst),
+                                                                            Kstk,
+                                                                            Dyn,
+                                                                            N1,
+                                                                            StrictP
+                                                                        );
                                                                         false -> case ((is_list(D1) andalso D1 =/= []) andalso
                                                                             (is_list(D2) andalso D2 =/= []) andalso
                                                                             (al_car(D1) =:= "tp") andalso
@@ -168,7 +186,7 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                                                         );
                                                                                                         false -> case al_truthy(xa_gtyp_subst_strict_p(Subst)) of
                                                                                                             true -> error(("Strict type error: branches join function types " ++ (xa_gtyp_fmt_eval(D1, Subst, nil) ++ (" and " ++ (xa_gtyp_fmt_eval(D2, Subst, nil) ++ " whose parameter types admit no common argument")))));
-                                                                                                            false -> xa_gtyp_join_cont("fn", Kstk, Dyn, N1, StrictP)
+                                                                                                            false -> xa_gtyp_join_cont(xa_gtyp_join_keep_neg("fn", D1, D2, Subst), Kstk, Dyn, N1, StrictP)
                                                                                                         end
                                                                                                     end;
                                                                                                     false -> case (is_list(D2) andalso
@@ -252,7 +270,7 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                                                                                         StrictP
                                                                                                                                     );
                                                                                                                                     false -> Jr = xa_gtyp_join_eval_fallback(D1, D2, Dyn),
-                                                                                                                                    xa_gtyp_join_cont(al_car(Jr), Kstk, al_cdr(Jr), N1, StrictP)
+                                                                                                                                    xa_gtyp_join_cont(xa_gtyp_join_keep_neg(al_car(Jr), D1, D2, Subst), Kstk, al_cdr(Jr), N1, StrictP)
                                                                                                                                 end
                                                                                                                             end
                                                                                                                         end
@@ -434,13 +452,15 @@ xa_gtyp_join_cont(Val, Kstk, Dyn, N, StrictP) ->
             end
     end.
 
-%% Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+%% Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+%% except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 xa_gtyp_join2(T1, T2, Dyn) ->
-    xa_gtyp_join_eval(T1, T2, nil, Dyn, 0, nil).
+    xa_gtyp_join_top_keep_neg(T1, T2, xa_gtyp_join_eval(T1, T2, nil, Dyn, 0, nil)).
 
-%% Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+%% Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+%% negative effect obligation as `xa-gtyp-join2` does.
 xa_gtyp_join2_strict(T1, T2, Dyn, StrictP) ->
-    xa_gtyp_join_eval(T1, T2, nil, Dyn, 0, StrictP).
+    xa_gtyp_join_top_keep_neg(T1, T2, xa_gtyp_join_eval(T1, T2, nil, Dyn, 0, StrictP)).
 
 %% Rebinds a local and replaces its variant/alias facts while advancing the binding version.
 xa_gtyp_env_rebind(Vn, Tp, Alias, Env) ->
@@ -2698,7 +2718,7 @@ end, al_cdr(Jr))
                                     true -> case ((al_nth(1, T0) =:= "vec") orelse ((Hn =:= "at") andalso (al_nth(1, T0) =:= "list"))) of
                                         true ->
                                             Dyn1_4 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                                            al_cons(nil, Dyn1_4);
+                                            xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, al_cons(nil, Dyn1_4));
                                         false -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected vec, got " ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))))))
                                     end;
                                     false -> case ((Hn =:= "at") andalso (T0 =:= "nil")) of
@@ -2756,14 +2776,14 @@ end ++ xa_gtyp_fmt_eval(T0, al_car(Dyn), nil)))))));
                                                                             al_null(al_nth(3, Tm_1)) andalso
                                                                             (Idx =< xa_list_len(al_nth(2, Tm_1)))) of
                                                                             true -> al_cons(xa_gtyp_raw_eval(al_nth((Idx - 1), al_nth(2, Tm_1)), nil, St0, nil), Dyn1_7);
-                                                                            false -> al_cons(xa_gtyp_norm_base(xa_typ_st_field(T0, Idx, St0)), Dyn1_7)
+                                                                            false -> xa_gtyp_nom_at_type(T0, Idx, Tm_1, St0, Dyn1_7)
                                                                         end;
-                                                                        false -> xa_gtyp_eval_vecref_prim(T0, Dyn1_7)
+                                                                        false -> xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1_7))
                                                                     end
                                                                 end
                                                             end;
                                                             false -> Dyn1_8 = xa_gtyp_chk_arg_pairs(Hn, [al_nth(1, ArgVals)], ["i64"], State, Dyn),
-                                                            xa_gtyp_eval_vecref_prim(T0, Dyn1_8)
+                                                            xa_gtyp_vecref_neg_chk(Hn, T0, Idx, State, xa_gtyp_eval_vecref_prim(T0, Dyn1_8))
                                                         end
                                                     end
                                                 end

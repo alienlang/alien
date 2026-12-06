@@ -21,8 +21,8 @@
       ((and (null d1) (pairp d2) (equal (car d2) "eff")) (xa-gtyp-join-cont d2 kstk dyn n1 strict-p))
       ((and (null d2) (pairp d1) (equal (car d1) "eff")) (xa-gtyp-join-cont d1 kstk dyn n1 strict-p))
       ((or (null d1) (null d2)) (xa-gtyp-join-cont (xa-gtyp-join-any-claim d1 d2 subst) kstk dyn n1 strict-p))
-      ((equal d1 "nil") (xa-gtyp-join-cont (xa-gtyp-join-nil-with d2 strict-p) kstk dyn n1 strict-p))
-      ((equal d2 "nil") (xa-gtyp-join-cont (xa-gtyp-join-nil-with d1 strict-p) kstk dyn n1 strict-p))
+      ((equal d1 "nil") (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-nil-with d2 strict-p) d1 d2 subst) kstk dyn n1 strict-p))
+      ((equal d2 "nil") (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-nil-with d1 strict-p) d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (equal (car d1) "?") (pairp d2) (equal (car d2) "?"))
        (xa-gtyp-join-eval (nth 1 d1) (nth 1 d2) (cons (list 4 (and (xa-nth-safe 2 d1) (xa-nth-safe 2 d2))) kstk) dyn n1 strict-p))
       ((and (pairp d1) (equal (car d1) "?"))
@@ -59,7 +59,7 @@
       ((or (xa-gtyp-vn-p d1) (xa-gtyp-vn-p d2))
        (xa-gtyp-join-cont (xa-gtyp-join-vn d1 d2 subst) kstk dyn n1 strict-p))
       ((and (stringp d1) (stringp d2))
-       (xa-gtyp-join-cont (xa-gtyp-join-strs d1 d2) kstk dyn n1 strict-p))
+       (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (xa-gtyp-join-strs d1 d2) d1 d2 subst) kstk dyn n1 strict-p))
       ((and (pairp d1) (pairp d2) (equal (car d1) "tp") (equal (car d2) "tp"))
        (xa-gtyp-join-cont (xa-gtyp-join-tp-tp d1 d2) kstk dyn n1 strict-p))
       ((or (and (xa-gtyp-vec-tp-p d1) (xa-gtyp-vec-any-p d2 subst))
@@ -98,7 +98,7 @@
               (cat "Strict type error: branches join function types "
                 (cat (xa-gtyp-fmt-eval d1 subst nil)
                   (cat " and " (cat (xa-gtyp-fmt-eval d2 subst nil) " whose parameter types admit no common argument"))))))
-           (t (xa-gtyp-join-cont "fn" kstk dyn n1 strict-p)))))
+           (t (xa-gtyp-join-cont (xa-gtyp-join-keep-neg "fn" d1 d2 subst) kstk dyn n1 strict-p)))))
       ((and (stringp d2) (pairp d1) (or (equal (car d1) "g") (equal (car d1) "m")) (xa-gtyp-gradual-compat-p d1 d2))
        (xa-gtyp-join-cont
          (cond
@@ -140,7 +140,7 @@
       ;; The other shapes: the side the other unifies into, with its bottom slots filled (`xa-gtyp-bot-keep`).
       (t
        (let ((jr (xa-gtyp-join-eval-fallback d1 d2 dyn)))
-         (xa-gtyp-join-cont (car jr) kstk (cdr jr) n1 strict-p))))))
+         (xa-gtyp-join-cont (xa-gtyp-join-keep-neg (car jr) d1 d2 subst) kstk (cdr jr) n1 strict-p))))))
 
 ;; Join arm for two bare type names: numeric lattice, pair/list -> list, vec/struct -> vec, else nil.
 (def- xa-gtyp-join-strs (d1 d2)
@@ -216,13 +216,15 @@
         (t
          (xa-gtyp-join-cont (xa-gtyp-mk-opt-k val (nth 1 fr)) rem dyn n strict-p))))))
 
-;; Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+;; Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+;; except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 (def xa-gtyp-join2 (t1 t2 dyn)
-  (xa-gtyp-join-eval t1 t2 nil dyn 0 nil))
+  (xa-gtyp-join-top-keep-neg t1 t2 (xa-gtyp-join-eval t1 t2 nil dyn 0 nil)))
 
-;; Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+;; Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+;; negative effect obligation as `xa-gtyp-join2` does.
 (def xa-gtyp-join2-strict (t1 t2 dyn strict-p)
-  (xa-gtyp-join-eval t1 t2 nil dyn 0 strict-p))
+  (xa-gtyp-join-top-keep-neg t1 t2 (xa-gtyp-join-eval t1 t2 nil dyn 0 strict-p)))
 
 ;; Rebinds a local and replaces its variant/alias facts while advancing the binding version.
 (def xa-gtyp-env-rebind (vn tp alias env)
@@ -1559,7 +1561,7 @@
       ((and (pairp t0) (equal (car t0) "h"))
        (if (or (equal (nth 1 t0) "vec") (and (equal hn "at") (equal (nth 1 t0) "list")))
          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
-           (cons nil dyn1))
+           (xa-gtyp-vecref-neg-chk hn t0 idx state (cons nil dyn1)))
          (error
            (cat "Type error in "
              (cat (vec-ref state 0)
@@ -1624,11 +1626,11 @@
             (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
               (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
                 (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
-                (cons (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) dyn1))))
-           (t (xa-gtyp-eval-vecref-prim t0 dyn1)))))
+                (xa-gtyp-nom-at-type t0 idx tm st0 dyn1))))
+           (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
       (t
        (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
-         (xa-gtyp-eval-vecref-prim t0 dyn1))))))
+         (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1)))))))
 
 ;; Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
 ;; `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also

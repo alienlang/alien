@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3024,6 +3024,16 @@ def xa_obj_x64_section_payload(chunks, flat_p):
     else:
         return xa_obj_unpack_chunks_loop(reverse(chunks), None)
 
+# Fails closed unless pass 2 emitted exactly the `sz` bytes pass 1 sized for a section (`what`): every label,
+# relocation and symbol size was placed from the pass-1 sizes, so an opcode the two passes read differently (the
+# old Win64 probe pseudo-op 180 sized as a 9-byte movdqu-xrip) would otherwise shift them silently.
+# local
+def xa_obj_x64_chk_sec_size(bytes, sz, what):
+    if al_num_eq(al_len(bytes), sz):
+        return bytes
+    else:
+        raise RuntimeError(("xa-emit-x64-obj-bundle: pass 2 emitted " + (str(al_len(bytes)) + (" " + (what + (" bytes but pass 1 sized " + str(sz)))))))
+
 # Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 # local
 def xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, flat_p):
@@ -3060,9 +3070,9 @@ def xa_emit_x64_obj_bundle_format(code_insts, data_insts, bss_size, global_defs,
     sym_m = xa_obj_x64_sym_map(local_defs, {})
     gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
     cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None)
-    text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p)
+    text_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(cp2), flat_p), text_sz, ".text")
     dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
-    data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p)
+    data_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(dp2), flat_p), data_sz, ".data")
     tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, {}, None, None)
     dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None)
     trelocs = nth(0, tmap)
@@ -3107,18 +3117,16 @@ def xa_enc_mov_r15i64_raw(off, imm, acc):
     __th_2 = cons(xa_pk3_u32(73, 199, 135, o32), __th_1)
     return cons(xa_pk_u32(i32), __th_2)
 
-# Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
+# Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
+# pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 def xa_inst_size_opts(ins, pos, tc_r15_p):
-    if al_truthy(tc_r15_p):
-        op = head(ins)
-        if (al_num_eq(op, 70) or al_num_eq(op, 71)):
-            return 7
-        elif al_num_eq(op, 150):
-            return 11
-        elif al_num_eq(op, 182):
-            return 8
-        else:
-            return xa_inst_size(ins, pos)
+    op = head(ins)
+    if al_num_eq(op, 182):
+        return 8
+    elif (al_truthy(tc_r15_p) and (al_num_eq(op, 70) or al_num_eq(op, 71))):
+        return 7
+    elif (al_truthy(tc_r15_p) and al_num_eq(op, 150)):
+        return 11
     else:
         return xa_inst_size(ins, pos)
 
@@ -3503,10 +3511,10 @@ def xa_emit_x64_obj_bundle_opts(code_insts, data_insts, bss_size, global_defs, e
         sym_m = xa_obj_x64_sym_map(local_defs, {})
         gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
         cp2 = xa_obj_x64_pass2_code_opts(ncode, 0, text_m, data_m, bss_m, ext_m, None, None, tc_r15_p, win64_p)
-        text_bytes = xa_obj_x64_section_payload(head(cp2), flat_p)
+        text_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(cp2), flat_p), text_sz, ".text")
         trelocs = tail(cp2)
         dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
-        data_bytes = xa_obj_x64_section_payload(head(dp2), flat_p)
+        data_bytes = xa_obj_x64_chk_sec_size(xa_obj_x64_section_payload(head(dp2), flat_p), data_sz, ".data")
         drelocs = tail(dp2)
         lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
         lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")

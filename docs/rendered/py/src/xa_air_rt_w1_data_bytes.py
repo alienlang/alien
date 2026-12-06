@@ -8516,7 +8516,6 @@ def xa_air_rt_w1d_f32_dot_scalar():
 
 # Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 # canonical order (x86-64 form).
-# local
 def xa_air_rt_w1d_f32_red_x64(lo, hi, dst):
     return [
         sym("let*"),
@@ -9079,6 +9078,7 @@ def xa_air_rt_w1d_f32_dots():
             [
                 sym("impl"),
                 xa_air_rt_w1d_f32_dots_x64(),
+                xa_air_rt_w1d_f32_dots_win(),
                 xa_air_rt_w1d_f32_dots_a64(),
                 [
                     sym("portable"),

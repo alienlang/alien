@@ -8806,8 +8806,7 @@ function xaAirRtW1dF32DotScalar(): unknown {
  * Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
  * canonical order (x86-64 form).
  */
-// local
-function xaAirRtW1dF32RedX64(lo: unknown, hi: unknown, dst: unknown): unknown {
+export function xaAirRtW1dF32RedX64(lo: unknown, hi: unknown, dst: unknown): unknown {
   return [
     sym("let*"),
     [
@@ -9417,6 +9416,7 @@ function xaAirRtW1dF32Dots(): unknown {
       [
         sym("impl"),
         xaAirRtW1dF32DotsX64(),
+        xaAirRtW1dF32DotsWin(),
         xaAirRtW1dF32DotsA64(),
         [
           sym("portable"),

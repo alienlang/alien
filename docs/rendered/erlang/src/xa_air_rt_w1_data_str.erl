@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 17 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0]).
+-export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0, xa_air_rt_w1d_f32_dots_win/0]).
 
 %% Part 1 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 %% `rt_slice_chk` .. `rt_b_slice_ref` (6 routines), verbatim in template order.
@@ -2677,6 +2677,109 @@ xa_air_rt_w1d_vec_make_routines() ->
                     ]
                 ]
             ]
+        ]
+    ].
+
+%% Windows x64 one-row gather-dot loop of rt_w1d_f32_dots (src/xa_air_rt_w1_data_bytes.aln, kept here for that file's
+%% size cap): Win64 allocates only xmm0..xmm5, so the x86-64 arm's eight 8-lane accumulators spill and a spilled
+%% 256-bit value has no lowering. Each row keeps its own two accumulators (the same 16 canonical lanes, f64 reduction
+%% xa-air-rt-w1d-f32-red-x64 and unfused tail), so every result is bit-identical to the x86-64 arm.
+xa_air_rt_w1d_f32_dots_win() ->
+    [
+        windows,
+        [
+            'let',
+            [
+                [has, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]],
+                [rb4, i64, [shl, rs, 2]],
+                [lim16, i64, ['and', dim, -16]],
+                [i, i64, 0]
+            ],
+            [
+                'if',
+                ['==', has, 0],
+                [
+                    progn,
+                    [
+                        while,
+                        ['<', i, cnt],
+                        [
+                            'let',
+                            [
+                                [
+                                    r,
+                                    i64,
+                                    ['if', ['==', idp, 0], ['+', start, i], [sext, i64, [loadx, i32, ['i64->ptr', idp], i, 4, 0]]]
+                                ]
+                            ],
+                            [
+                                storex,
+                                f64,
+                                ['i64->ptr', op],
+                                i,
+                                8,
+                                0,
+                                [call, "rt_w1d_f32_dot32_sc", qp, ['+', fp, ['*', r, rb4]], dim]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [ret]
+                ]
+            ],
+            [
+                while,
+                ['<', i, cnt],
+                [
+                    'let*',
+                    [
+                        [
+                            r0,
+                            i64,
+                            ['if', ['==', idp, 0], ['+', start, i], [sext, i64, [loadx, i32, ['i64->ptr', idp], i, 4, 0]]]
+                        ],
+                        [pa, ptr, ['i64->ptr', ['+', fp, ['*', r0, rb4]]]],
+                        [pq, ptr, ['i64->ptr', qp]],
+                        [a0, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [a1, [vec, f32, 8], [vzero, [vec, f32, 8]]],
+                        [k, i64, 0],
+                        [da, f64, [f, 0.0]]
+                    ],
+                    [
+                        while,
+                        ['<', k, lim16],
+                        ['set!', a0, [vfma, [vload, [vec, f32, 8], pa, 0], [vload, [vec, f32, 8], pq, 0], a0]],
+                        ['set!', a1, [vfma, [vload, [vec, f32, 8], pa, 32], [vload, [vec, f32, 8], pq, 32], a1]],
+                        ['set!', pq, ['ptr+', pq, 64]],
+                        ['set!', pa, ['ptr+', pa, 64]],
+                        ['set!', k, ['+', k, 16]]
+                    ],
+                    [
+                        'if',
+                        ['<=', ['+', k, 8], dim],
+                        [
+                            progn,
+                            ['set!', a0, [vfma, [vload, [vec, f32, 8], pa, 0], [vload, [vec, f32, 8], pq, 0], a0]],
+                            ['set!', pq, ['ptr+', pq, 32]],
+                            ['set!', pa, ['ptr+', pa, 32]],
+                            ['set!', k, ['+', k, 8]]
+                        ]
+                    ],
+                    xa_air_rt_w1d_f32_red_x64(a0, a1, da),
+                    [vzeroupper],
+                    [
+                        while,
+                        ['<', k, dim],
+                        ['set!', da, [fadd, da, [fmul, ['f32->f64', [load, f32, pq, 0]], ['f32->f64', [load, f32, pa, 0]]]]],
+                        ['set!', pq, ['ptr+', pq, 4]],
+                        ['set!', pa, ['ptr+', pa, 4]],
+                        ['set!', k, ['+', k, 1]]
+                    ],
+                    [storex, f64, ['i64->ptr', op], i, 8, 0, da],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ],
+            [ret]
         ]
     ].
 

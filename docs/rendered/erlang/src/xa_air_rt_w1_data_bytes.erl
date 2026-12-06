@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_bytes_routines/0]).
+-export([xa_air_rt_w1d_f32_red_x64/3, xa_air_rt_w1d_bytes_routines/0]).
 
 %% Part 1 of the Group E bytes routine bundle assembled by xa-air-rt-w1d-bytes-routines:
 %% `rt_w1d_bytes_byte_slow` .. `rt_b_bytes_u32_at` (9 routines), verbatim in template order.
@@ -5234,7 +5234,6 @@ xa_air_rt_w1d_f32_dot_scalar() ->
 
 %% Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 %% canonical order (x86-64 form).
-% local
 xa_air_rt_w1d_f32_red_x64(Lo, Hi, Dst) ->
     [
         'let*',
@@ -5534,6 +5533,7 @@ xa_air_rt_w1d_f32_dots() ->
             [
                 impl,
                 xa_air_rt_w1d_f32_dots_x64(),
+                xa_air_rt_w1d_f32_dots_win(),
                 xa_air_rt_w1d_f32_dots_a64(),
                 [
                     portable,

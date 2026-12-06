@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_tp_marked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/3, xa_gtyp_claim_pass/5, xa_gtyp_eff_tp_bound/4, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/6, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_eff_cov/4, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_has_effparam_p/1, xa_gtyp_effvar_decls/3, xa_gtyp_ev_flip/1, xa_gtyp_ev_push/3, xa_gtyp_ev_push_nom/4, xa_gtyp_ev_scan/4, xa_gtyp_ev_flags/3, xa_gtyp_ev_pass/3, xa_gtyp_ev_fix/3, xa_gtyp_ev_seed/2, xa_gtyp_effvar_tbl/2, xa_gtyp_eff_cov_at_p/3, xa_gtyp_join_ev_args/6, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1]).
+-export([xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_nom_negclaim_p/2, xa_gtyp_nom_pol_claim_p/3, xa_gtyp_nom_tbl_claim_p/3, xa_gtyp_tp_marked_p/2, xa_gtyp_tp_nmarked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/4, xa_gtyp_claim_pass/6, xa_gtyp_eff_tp_bound/5, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/7, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_recheck_if/7, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_eff_cov/4, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_has_effparam_p/1, xa_gtyp_effvar_decls/3, xa_gtyp_ev_flip/1, xa_gtyp_ev_push/3, xa_gtyp_ev_push_nom/4, xa_gtyp_ev_scan/4, xa_gtyp_ev_flags/3, xa_gtyp_ev_pass/3, xa_gtyp_ev_fix/3, xa_gtyp_ev_seed/2, xa_gtyp_effvar_tbl/2, xa_gtyp_eff_cov_at_p/3, xa_gtyp_join_ev_args/6, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1]).
 
 %% Sub-effecting check: returns `t` when actual effect `eff1` is permitted by expected effect `eff2`
 %% (an unconstrained `nil` actual effect cannot satisfy an explicit monomorphic effect bound).
@@ -33,7 +33,7 @@ xa_gtyp_eff_definite_p(Ef) ->
 %% that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 %% effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
 %% A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
-%% re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+%% re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
 %% what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 %% a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 xa_gtyp_eff_claim_p(Stk, Subst, N) ->
@@ -65,7 +65,8 @@ xa_gtyp_claim_push_g(Name, Args, Pos, Idx, Subst, Rem) ->
     end.
 
 %% Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-%% and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+%% parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+%% user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 xa_gtyp_eff_claim_pol_p(Stk, Subst, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -77,7 +78,7 @@ xa_gtyp_eff_claim_pol_p(Stk, Subst, N) ->
             case (N > (4 * xa_gtyp_size_lim())) of
                 true -> true;
                 false -> case al_null((is_list(T0) andalso T0 =/= [])) of
-                    true -> case (al_truthy(Pos) andalso is_list(T0) andalso al_truthy(xa_gtyp_nom_claim_p(T0, Subst))) of
+                    true -> case (is_list(T0) andalso al_truthy(xa_gtyp_nom_pol_claim_p(T0, Pos, Subst))) of
                         true -> true;
                         false -> xa_gtyp_eff_claim_pol_p(Rem, Subst, (N + 1))
                     end;
@@ -97,7 +98,7 @@ xa_gtyp_eff_claim_pol_p(Stk, Subst, N) ->
                                     )
                             end;
                             false -> case ((al_car(T0) =:= "g") orelse (al_car(T0) =:= "m")) of
-                                true -> case (al_truthy(Pos) andalso al_truthy(xa_gtyp_nom_claim_p(T0, Subst))) of
+                                true -> case al_truthy(xa_gtyp_nom_pol_claim_p(T0, Pos, Subst)) of
                                     true -> true;
                                     false ->
                                         Lits = xa_nth_safe(3, T0),
@@ -118,7 +119,10 @@ xa_gtyp_eff_claim_pol_p(Stk, Subst, N) ->
                                         )
                                 end;
                                 false -> case (al_car(T0) =:= "tp") of
-                                    true -> case (al_truthy(Pos) andalso al_truthy(xa_gtyp_tp_marked_p(al_nth(1, T0), Subst))) of
+                                    true -> case al_truthy(case al_truthy(Pos) of
+                                        true -> xa_gtyp_tp_marked_p(al_nth(1, T0), Subst);
+                                        false -> xa_gtyp_tp_nmarked_p(al_nth(1, T0), Subst)
+                                    end) of
                                         true -> true;
                                         false -> xa_gtyp_eff_claim_pol_p(Rem, Subst, (N + 1))
                                     end;
@@ -313,19 +317,24 @@ xa_gtyp_eff_erase_args_bad_p(Name, Mode, Args, Idx, Subst) ->
     end.
 
 %% Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-%% contravariant definite effect claim.
+%% contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+%% (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 xa_gtyp_eff_erase_bad_p(T1, Subst) ->
     case (is_list(T1) andalso T1 =/= []) of
         true ->
             case ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) of
                 true ->
-                    xa_gtyp_eff_erase_args_bad_p(
+                    case xa_gtyp_eff_erase_args_bad_p(
                         al_nth(1, T1),
                         xa_gtyp_inv_mode(al_nth(1, T1)),
                         al_nth(2, T1),
                         0,
                         Subst
-                    );
+                    ) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_gtyp_erase_neg_p(T1, Subst)
+                    end;
                 false -> nil
             end;
         false -> nil
@@ -439,9 +448,26 @@ xa_gtyp_claim_nom_name(T0) ->
 %% `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
 %% `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
 xa_gtyp_nom_claim_p(T0, Subst) ->
+    xa_gtyp_nom_tbl_claim_p(T0, " ?eclaims", Subst).
+
+%% True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+%% an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+%% `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+xa_gtyp_nom_negclaim_p(T0, Subst) ->
+    xa_gtyp_nom_tbl_claim_p(T0, " ?enclaims", Subst).
+
+%% The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
+xa_gtyp_nom_pol_claim_p(T0, Pos, Subst) ->
+    case al_truthy(Pos) of
+        true -> xa_gtyp_nom_claim_p(T0, Subst);
+        false -> xa_gtyp_nom_negclaim_p(T0, Subst)
+    end.
+
+%% True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
+xa_gtyp_nom_tbl_claim_p(T0, Key, Subst) ->
     Tbl = case (Subst =:= nil orelse Subst =:= []) of
         true -> nil;
-        false -> maps:get(" ?eclaims", Subst, nil)
+        false -> maps:get(Key, Subst, nil)
     end,
     case (not (Tbl =:= nil orelse Tbl =:= [])) of
         true ->
@@ -458,6 +484,15 @@ xa_gtyp_tp_marked_p(Nm, Subst) ->
     Ms = case (Subst =:= nil orelse Subst =:= []) of
         true -> nil;
         false -> maps:get(" ?efftp", Subst, nil)
+    end,
+    case (not (Ms =:= nil orelse Ms =:= [])) of true -> xa_sb_has_p(Nm, Ms); false -> nil end.
+
+%% True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+%% a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+xa_gtyp_tp_nmarked_p(Nm, Subst) ->
+    Ms = case (Subst =:= nil orelse Subst =:= []) of
+        true -> nil;
+        false -> maps:get(" ?effntp", Subst, nil)
     end,
     case (not (Ms =:= nil orelse Ms =:= [])) of true -> xa_sb_has_p(Nm, Ms); false -> nil end.
 
@@ -728,25 +763,31 @@ xa_gtyp_with_tvar_noms(Keys, St0) ->
         false -> al_put(St0, " ?tvar", Tbl)
     end.
 
-%% `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
-%% `" ?eclaims"` when one qualifies.
+%% `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+%% `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
 xa_gtyp_with_claim_noms(Keys, St0) ->
-    Tbl = xa_gtyp_claim_noms(Keys, St0),
-    case (Tbl =:= nil orelse Tbl =:= []) of
+    Tbls = xa_gtyp_claim_noms(Keys, St0),
+    St1 = case al_null(al_car(Tbls)) of
         true -> St0;
-        false -> al_put(St0, " ?eclaims", Tbl)
+        false -> al_put(St0, " ?eclaims", al_car(Tbls))
+    end,
+    case al_null(al_cdr(Tbls)) of
+        true -> St1;
+        false -> al_put(St1, " ?enclaims", al_cdr(Tbls))
     end.
 
-%% Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
-%% ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
-%% type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
-%% or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+%% Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+%% struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+%% (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+%% `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+%% for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+%% to a joint fixpoint over the finite set of declarations.
 xa_gtyp_claim_noms(Keys, St0) ->
     Decls = xa_gtyp_claim_decls(Keys, St0, nil),
     Tvtbl = xa_sb_get_val(" ?tvar", St0),
     case (Decls =:= nil orelse Decls =:= []) of
-        true -> nil;
-        false -> xa_gtyp_claim_fix(Decls, nil, Tvtbl)
+        true -> [nil];
+        false -> xa_gtyp_claim_fix(Decls, nil, nil, Tvtbl)
     end.
 
 %% `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
@@ -790,38 +831,79 @@ xa_gtyp_claim_tmap(Tps, Acc) ->
         end
     end.
 
-%% Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
-%% it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
-xa_gtyp_claim_fix(Decls, Tbl, Tvtbl) ->
-    R = xa_gtyp_claim_pass(Decls, Tbl, Tvtbl, nil, nil),
+%% Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+%% every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+%% that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+%% per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
+xa_gtyp_claim_fix(Decls, Ptbl, Ntbl, Tvtbl) ->
+    R = xa_gtyp_claim_pass(Decls, Ptbl, Ntbl, Tvtbl, nil, nil),
     case al_truthy(al_nth(0, R)) of
-        true -> xa_gtyp_claim_fix(al_nth(2, R), al_nth(1, R), Tvtbl);
-        false -> Tbl
+        true -> xa_gtyp_claim_fix(al_nth(3, R), al_nth(1, R), al_nth(2, R), Tvtbl);
+        false -> al_cons(Ptbl, Ntbl)
     end.
 
-%% One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
-xa_gtyp_claim_pass(Decls, Tbl, Tvtbl, Moved, Pend) ->
+%% One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
+xa_gtyp_claim_pass(Decls, Ptbl, Ntbl, Tvtbl, Moved, Pend) ->
     case (Decls =:= nil orelse Decls =:= []) of
-        true -> [Moved, Tbl, Pend];
+        true -> [Moved, Ptbl, Ntbl, Pend];
         false ->
             D = al_car(Decls),
+            Nm = al_car(D),
             S0 = xa_avl_put(
-                " ?eclaims",
-                Tbl,
-                case (Tvtbl =:= nil orelse Tvtbl =:= []) of
-                    true -> nil;
-                    false -> xa_avl_put(" ?tvar", Tvtbl, nil)
-                end
+                " ?enclaims",
+                Ntbl,
+                xa_avl_put(
+                    " ?eclaims",
+                    Ptbl,
+                    case (Tvtbl =:= nil orelse Tvtbl =:= []) of
+                        true -> nil;
+                        false -> xa_avl_put(" ?tvar", Tvtbl, nil)
+                    end
+                )
             ),
-            case al_truthy(xa_gtyp_eff_claim_p(al_cdr(D), S0, 0)) of
-                true -> xa_gtyp_claim_pass(al_cdr(Decls), xa_avl_put(al_car(D), true, Tbl), Tvtbl, true, Pend);
-                false -> xa_gtyp_claim_pass(al_cdr(Decls), Tbl, Tvtbl, Moved, al_cons(D, Pend))
-            end
+            P0 = (not al_null(xa_sb_get_val(Nm, Ptbl))),
+            N0 = (not al_null(xa_sb_get_val(Nm, Ntbl))),
+            P1 = case P0 of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_gtyp_eff_claim_p(al_cdr(D), S0, 0)
+            end,
+            N1 = case N0 of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_gtyp_eff_claim_pol_p(xa_gtyp_claim_push_pol(al_cdr(D), nil, nil), S0, 0)
+            end,
+            Moved1 = case Moved of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    case case al_truthy(P1) of true -> (not al_truthy(P0)); false -> nil end of
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                        _ ->
+                            case al_truthy(N1) of true -> (not al_truthy(N0)); false -> nil end
+                    end
+            end,
+            xa_gtyp_claim_pass(
+                al_cdr(Decls),
+                case (al_truthy(P1) andalso (not al_truthy(P0))) of
+                    true -> xa_avl_put(Nm, true, Ptbl);
+                    false -> Ptbl
+                end,
+                case (al_truthy(N1) andalso (not al_truthy(N0))) of
+                    true -> xa_avl_put(Nm, true, Ntbl);
+                    false -> Ntbl
+                end,
+                Tvtbl,
+                Moved1,
+                case (al_truthy(P1) andalso al_truthy(N1)) of
+                    true -> Pend;
+                    false -> al_cons(D, Pend)
+                end
+            )
     end.
 
 %% Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
-%% effect claim.
-xa_gtyp_eff_tp_bound(Tps, Tmap, Subst, Acc) ->
+%% effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
+xa_gtyp_eff_tp_bound(Tps, Tmap, Subst, Acc, Neg) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> Acc;
         false ->
@@ -830,7 +912,10 @@ xa_gtyp_eff_tp_bound(Tps, Tmap, Subst, Acc) ->
                 true ->
                     case (not al_null(al_cdr(Hit))) of
                         true ->
-                            xa_gtyp_eff_claim_p([al_cdr(Hit)], Subst, 0);
+                            case al_truthy(Neg) of
+                                true -> xa_gtyp_eff_claim_neg_p(al_cdr(Hit), Subst);
+                                false -> xa_gtyp_eff_claim_p([al_cdr(Hit)], Subst, 0)
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -842,7 +927,8 @@ xa_gtyp_eff_tp_bound(Tps, Tmap, Subst, Acc) ->
                 case al_truthy(Hot) of
                     true -> al_cons(al_car(Tps), Acc);
                     false -> Acc
-                end
+                end,
+                Neg
             )
     end.
 
@@ -1047,17 +1133,31 @@ xa_gtyp_str_list_in_avl_p(Tps, Done) ->
 
 %% Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
 %% claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
-%% one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+%% one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+%% escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
 %% (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
-%% is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
-%% (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
-%% `state` has a budget.
-xa_gtyp_eff_tp_recheck(Fn, Frec, Ghit, Tpavl, State, W) ->
+%% is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+%% marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+%% `w`, advanced by the re-check when `state` has a budget.
+xa_gtyp_eff_tp_recheck(Fn, Frec, Ghit, Tpavl, Neg, State, W) ->
     St0a = al_at(State, 3),
     Funs = al_at(State, 1),
     Grtbl = al_at(State, 5),
     Wlim = al_at(State, 8),
-    St0 = xa_sb_put(" ?efftp", Tpavl, xa_sb_put((" ?efftp-active:" ++ Fn), Tpavl, St0a)),
+    St0 = case al_truthy(Neg) of
+        true ->
+            xa_sb_put(
+                " ?efftp",
+                nil,
+                xa_sb_put(" ?effntp", Tpavl, xa_sb_put((" ?effntp-active:" ++ Fn), Tpavl, St0a))
+            );
+        false ->
+            xa_sb_put(
+                " ?effntp",
+                nil,
+                xa_sb_put(" ?efftp", Tpavl, xa_sb_put((" ?efftp-active:" ++ Fn), Tpavl, St0a))
+            )
+    end,
     Rawps = al_car(Ghit),
     Fntps = xa_sb_get_val((" ?gfntp:" ++ Fn), St0),
     Sktmap = xa_gtyp_ret_only_tmap(
@@ -1118,10 +1218,11 @@ xa_gtyp_eff_tp_recheck(Fn, Frec, Ghit, Tpavl, State, W) ->
 
 %% At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 %% (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
-%% instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
-%% body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
-%% so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
-%% work clock advanced in a sandbox.
+%% instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+%% negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+%% them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+%% compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+%% are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 xa_gtyp_eff_tp_chk_call(Hn, Tps, Tmap, State, Dyn) ->
     case ((Tps =:= nil orelse Tps =:= []) orelse (not al_null(al_at(State, 6)))) of
         true -> Dyn;
@@ -1134,28 +1235,56 @@ xa_gtyp_eff_tp_chk_call(Hn, Tps, Tmap, State, Dyn) ->
             end,
             Bound = case (Ghit =:= nil orelse Ghit =:= []) of
                 true -> nil;
-                false -> xa_gtyp_eff_tp_bound(xa_gtyp_tp_out_filter(Tps, Ghit, Grhit, nil), Tmap, al_car(Dyn), nil)
+                false -> xa_gtyp_eff_tp_bound(xa_gtyp_tp_out_filter(Tps, Ghit, Grhit, nil), Tmap, al_car(Dyn), nil, nil)
+            end,
+            Nbound = case (Ghit =:= nil orelse Ghit =:= []) of
+                true -> nil;
+                false -> xa_gtyp_eff_tp_bound(Tps, Tmap, al_car(Dyn), nil, true)
             end,
             Funs = al_at(State, 1),
             Frec = case (Funs =:= nil orelse Funs =:= []) of
                 true -> nil;
                 false -> maps:get(Hn, Funs, nil)
             end,
-            case (Bound =:= nil orelse Bound =:= []) of
+            case ((Bound =:= nil orelse Bound =:= []) andalso (Nbound =:= nil orelse Nbound =:= [])) of
                 true -> Dyn;
                 false -> case ((Frec =:= nil orelse Frec =:= []) orelse al_null(al_nth(3, Frec))) of
                     true -> error(("Capability error in " ++ (al_at(State, 0) ++ (": generic " ++ (Hn ++ (" is defined in a separately compiled unit, so its body cannot be re-checked for the " ++ "effect-carrying instantiation of its type parameters; compile the units together"))))));
-                    false -> Prev = xa_sb_get_val((" ?efftp-active:" ++ Hn), St0),
-                    case al_truthy(xa_gtyp_str_list_in_avl_p(Bound, Prev)) of
-                        true -> Dyn;
-                        false ->
-                            W = xa_gtyp_eff_tp_recheck(Hn, Frec, Ghit, xa_str_list_to_avl(Bound, Prev), State, al_cdr(Dyn)),
-                            case al_null(al_at(State, 8)) of
-                                true -> Dyn;
-                                false -> al_cons(al_car(Dyn), W)
-                            end
-                    end
+                    false -> xa_gtyp_eff_tp_recheck_if(
+                        Hn,
+                        Frec,
+                        Ghit,
+                        Nbound,
+                        true,
+                        State,
+                        xa_gtyp_eff_tp_recheck_if(Hn, Frec, Ghit, Bound, nil, State, Dyn)
+                    )
                 end
+            end
+    end.
+
+%% Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+%% as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+%% `dyn`, its work clock advanced in a sandbox.
+xa_gtyp_eff_tp_recheck_if(Hn, Frec, Ghit, Bound, Neg, State, Dyn) ->
+    case (Bound =:= nil orelse Bound =:= []) of
+        true -> Dyn;
+        false ->
+            Prev = xa_sb_get_val(
+                (case al_truthy(Neg) of
+                    true -> " ?effntp-active:";
+                    false -> " ?efftp-active:"
+                end ++ Hn),
+                al_at(State, 3)
+            ),
+            case al_truthy(xa_gtyp_str_list_in_avl_p(Bound, Prev)) of
+                true -> Dyn;
+                false ->
+                    W = xa_gtyp_eff_tp_recheck(Hn, Frec, Ghit, xa_str_list_to_avl(Bound, Prev), Neg, State, al_cdr(Dyn)),
+                    case al_null(al_at(State, 8)) of
+                        true -> Dyn;
+                        false -> al_cons(al_car(Dyn), W)
+                    end
             end
     end.
 
@@ -1839,7 +1968,8 @@ xa_gtyp_unify_loop_n(Stk, Subst, N0) ->
                                                                                                                         (al_car(T2) =:= "h")) of
                                                                                                                         true -> xa_gtyp_unify_h_h(T1, T2, Rem, Subst, N);
                                                                                                                         false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "h") andalso is_list(T2)) of
-                                                                                                                            true -> case al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) of
+                                                                                                                            true -> case (al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) andalso
+                                                                                                                                al_null(xa_gtyp_eff_claim_neg_p(T1, Subst))) of
                                                                                                                                 true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
                                                                                                                                 false -> al_cons(nil, Subst)
                                                                                                                             end;
@@ -1858,7 +1988,7 @@ xa_gtyp_unify_loop_n(Stk, Subst, N0) ->
                                                                                                                                         false -> case ((is_list(T1) andalso T1 =/= []) andalso
                                                                                                                                             ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
                                                                                                                                             is_list(T2)) of
-                                                                                                                                            true -> case al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) of
+                                                                                                                                            true -> case (al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) andalso al_null(xa_gtyp_erase_neg_p(T1, Subst))) of
                                                                                                                                                 true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
                                                                                                                                                 false -> al_cons(nil, Subst)
                                                                                                                                             end;
@@ -2035,7 +2165,8 @@ xa_gtyp_unify_or_t2(T1, T2, Rem, Subst, N) ->
     end.
 
 %% `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
-%% vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+%% vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+%% a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
 % local
 xa_gtyp_unify_strs(T1, T2, Rem, Subst, N) ->
     case (T1 =:= T2) of
@@ -2048,12 +2179,17 @@ xa_gtyp_unify_strs(T1, T2, Rem, Subst, N) ->
                     al_truthy(xa_typ_is_struct_p(T2)) andalso
                     al_truthy(xa_gtyp_nom_claim_p(T2, Subst))) of
                     true -> al_cons(nil, Subst);
-                    false -> case ((al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) orelse
-                        (al_truthy(xa_typ_is_struct_p(T2)) andalso (T1 =:= "vec")) orelse
-                        ((T1 =:= "list") andalso (T2 =:= "pair")) orelse
-                        ((T1 =:= "pair") andalso (T2 =:= "list"))) of
-                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                        false -> al_cons(nil, Subst)
+                    false -> case ((T2 =:= "vec") andalso
+                        al_truthy(xa_typ_is_struct_p(T1)) andalso
+                        al_truthy(xa_gtyp_nom_negclaim_p(T1, Subst))) of
+                        true -> al_cons(nil, Subst);
+                        false -> case ((al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) orelse
+                            (al_truthy(xa_typ_is_struct_p(T2)) andalso (T1 =:= "vec")) orelse
+                            ((T1 =:= "list") andalso (T2 =:= "pair")) orelse
+                            ((T1 =:= "pair") andalso (T2 =:= "list"))) of
+                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                            false -> al_cons(nil, Subst)
+                        end
                     end
                 end
             end
@@ -2506,8 +2642,9 @@ xa_gtyp_open_uv_p(D) ->
 %% Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 %% sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
 %% (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
-%% effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
-%% `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+%% effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+%% (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+%% never meet a binding.
 xa_gtyp_init_dyn(St0, Wlim, W) ->
     Gid = case (Wlim =:= nil orelse Wlim =:= []) of
         true -> 1;
@@ -2517,10 +2654,16 @@ xa_gtyp_init_dyn(St0, Wlim, W) ->
         true -> al_cons(nil, Gid);
         false ->
             Cl = xa_sb_get_val(" ?eclaims", St0),
+            Ncl = xa_sb_get_val(" ?enclaims", St0),
             Tv = xa_sb_get_val(" ?tvar", St0),
             Mk = xa_sb_get_val(" ?efftp", St0),
+            Nmk = xa_sb_get_val(" ?effntp", St0),
             Ec = xa_sb_get_val(" ?effcov", St0),
-            S1 = xa_avl_put(" ?st0", St0, nil),
+            S0 = xa_avl_put(" ?st0", St0, nil),
+            S1 = case (Ncl =:= nil orelse Ncl =:= []) of
+                true -> S0;
+                false -> xa_avl_put(" ?enclaims", Ncl, S0)
+            end,
             S2 = case (Cl =:= nil orelse Cl =:= []) of
                 true -> S1;
                 false -> xa_avl_put(" ?eclaims", Cl, S1)
@@ -2533,9 +2676,13 @@ xa_gtyp_init_dyn(St0, Wlim, W) ->
                 true -> S3;
                 false -> xa_avl_put(" ?effcov", Ec, S3)
             end,
+            S5 = case (Nmk =:= nil orelse Nmk =:= []) of
+                true -> S4;
+                false -> xa_avl_put(" ?effntp", Nmk, S4)
+            end,
             al_cons(case (Mk =:= nil orelse Mk =:= []) of
-    true -> S4;
-    false -> xa_avl_put(" ?efftp", Mk, S4)
+    true -> S5;
+    false -> xa_avl_put(" ?efftp", Mk, S5)
 end, Gid)
     end.
 

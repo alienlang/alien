@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -111,12 +111,26 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
 
+// Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+// its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
+	return xaGtypEvalHoBiCore(
+		hn,
+		argc,
+		args_orig,
+		arg_vals,
+		env,
+		state,
+		xaGtypChkApplyUnkCallee(hn, arg_vals, args_orig, env, state, dyn),
+	)
+}
+
 // Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 // `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 // `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 // effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 // its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
+func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	if (alEqual(hn, "funcall") && pairp(arg_vals)) {
 		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
 		return xaGtypCallFnType(
@@ -1235,7 +1249,9 @@ func xaGtypApcvPlain(hn any, args_orig any, arg_vals any, env any, state any, dy
 	par := func() any { if (!(fnent == nil)) { return alAt(fnent, 0) }; return xaListLen(ptypes) }()
 	_sl := func() any { if alTruthy(alVecRef(state, 10)) { return xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn) }; return true }()
 	dyn1 := func() any {
-		if (alTruthy(hasf) && (argc == par) && ((fnent == nil) || (alAt(fnent, 4) == nil))) {
+		if alTruthy(xaGtypGenPredCallP(hn, argc, state)) {
+			return dyn
+		} else if (alTruthy(hasf) && (argc == par) && ((fnent == nil) || (alAt(fnent, 4) == nil))) {
 			la := func() any { if ((fnent == nil) || alTruthy(alAt(fnent, 3))) { return xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, nil) }; return alCons(arg_vals, dyn) }()
 			return xaGtypChkArgPairs(hn, alHead(la), ptypes, state, alTail(la))
 		} else if ((hasf == nil) || (argc == par)) {
