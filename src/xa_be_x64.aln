@@ -227,12 +227,17 @@
 ;; do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
 (def- xa-be-x64-ffi-nogc-p (nm)
   (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
-      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
       (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
       (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
+      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
       (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
       (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
-      (equal nm "rt_ffi_parse_f64_to")))
+      (equal nm "rt_ffi_parse_f64_to")
+      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
+      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -1455,6 +1460,33 @@
 (def xa-be-x64-xmm-rest-ins (fr xreg base disp)
   (list (if (xa-be-x64-fr-has-simd fr) 97 95) xreg base disp))
 
+;; True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+;; assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+(def xa-be-x64-xmm-free-p (fr x)
+  (and (fx= x 15) (fx> (vec-len fr) 27) (not (null (vec-ref fr 27)))))
+
+;; Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
+(def xa-be-x64-emit-xmm-tmp-save (fr base disp x st)
+  (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr base disp x) st)))
+
+;; Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch.
+(def xa-be-x64-emit-xmm-tmp-rest (fr x base disp st)
+  (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr x base disp) st)))
+
+;; Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch.
+(def xa-be-x64-emit-xmm-tmp-save-op (fr op disp x st)
+  (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (list op 5 disp x) st)))
+
+;; Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch.
+(def xa-be-x64-emit-xmm-tmp-rest-op (fr op x disp st)
+  (if (xa-be-x64-xmm-free-p fr x) st (xa-be-x64-emit (list op x 5 disp) st)))
+
+;; Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+(def xa-be-x64-fr-with-scratch (fr target)
+  (if (fx> (vec-len fr) 27)
+    fr
+    (xa-air-list-to-vec (append (xa-be-x64-vec-to-list fr) (list (xa-air-ra-tgt-is-reserved-p target "xmm15"))))))
+
 ;; Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 (def xa-be-x64-store-xmm (xloc xreg fr st)
   (let ((tag (car xloc))
@@ -2219,7 +2251,9 @@
       (cons (xa-be-x64-mir-inst (xa-air-v-inst-at insts i) vmap vrep-m target all-caller-clobs) acc))))
 
 ;; Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
-;; Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+;; Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+;; cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+;; unlock needs an uncounted frame, which a cold safepoint's save plan would count).
 (def- xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs nogc-fns acc fmask clo-rev)
   (if (fx>= i n)
     (vec acc fmask clo-rev)
@@ -2227,7 +2261,8 @@
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0)))
            (c0 (if (fx> (len op) 0) (byte op 0) 0))
-           (mi (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns))
+           (mi0 (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns))
+           (mi (if (fx= (fxand fmask 5120) 1024) (xa-be-x64-mir-cold-call op mi0) mi0))
            (extra (cond
                     ((and (fx= c0 104) (equal op "h.case")) 512)
                     ((and (fx= c0 99) (fx= (fxand fmask 3072) 0)
@@ -2241,6 +2276,37 @@
         insts (fx+ i 1) n vmap vrep-m target all-caller-clobs nogc-fns
         (cons mi acc) (fxor fmask (fxor (xa-air-ra-minst-flags mi) extra)) clo1))))
 
+;; True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+;; cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+;; the arena scrub plan does not cover the save slots.
+(def xa-be-x64-cold-csp-ok-p (blocks i n)
+  (cond
+    ((fx>= i n) t)
+    ((xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blocks i)) "handler") nil)
+    ((xa-be-x64-insts-open-region-p (xa-air-blk-insts (xa-air-v-blk-at blocks i)) 0
+       (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
+     nil)
+    (t (xa-be-x64-cold-csp-ok-p blocks (fx+ i 1) n))))
+
+;; True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
+(def xa-be-x64-insts-open-region-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (str (xa-air-inst-op (xa-air-v-inst-at insts i)))))
+       (or (equal op "h.catch.enter") (equal op "h.arena.enter")))
+     t)
+    (t (xa-be-x64-insts-open-region-p insts (fx+ i 1) n))))
+
+;; A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+;; live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+;; around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+(def xa-be-x64-mir-cold-call (op mi)
+  (let ((fl (xa-air-ra-minst-flags mi)))
+    (if (and (not (fx= (fxand fl 2) 0)) (fx= (fxand fl 256) 0)
+             (or (equal op "call.rt") (equal op "call") (equal op "call.u") (equal op "call.clo")))
+      (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2) nil (fxor fl 256))
+      mi)))
+
 ;; Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
 ;; layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
 (def xa-be-x64-noreturn-rt-p (nm)
@@ -2252,7 +2318,7 @@
 
 ;; Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 ;; Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
-(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns clo-rev blk-acc sp-p catch-p)
+(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns clo-rev blk-acc sp-p catch-p csp-off)
   (if (fx>= i n)
     (let* ((clo-vids (reverse clo-rev))
            (blks (xa-air-list-to-vec (reverse blk-acc)))
@@ -2266,10 +2332,11 @@
            (battrs (xa-air-blk-attrs blk))
            (insts (xa-air-blk-insts blk))
            (ni (xa-air-v-ninsts insts))
-           (cold-seed (cond
-                        ((and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")) 1024)
-                        ((fx= i 0) 2048)
-                        (t 0)))
+           (cold-seed (fxor csp-off
+                        (cond
+                          ((and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")) 1024)
+                          ((fx= i 0) 2048)
+                          (t 0))))
            (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
            (params (vec-ref bpvids i))
            (mi-res (xa-be-x64-mir-insts-rev insts 0 ni vmap vrep-m target all-caller-clobs nogc-fns nil cold-seed clo-rev))
@@ -2326,7 +2393,8 @@
         blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns (vec-ref mi-res 2)
         (cons mblk blk-acc)
         (or sp-p blk-sp)
-        (or catch-p blk-catch)))))
+        (or catch-p blk-catch)
+        csp-off))))
 
 ;; Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 ;; vreg list needed to drive register allocation.
@@ -2350,7 +2418,8 @@
                           (put (map) 0 t)
                           blocks bmap (put (map) 0 nil) (map))))
          (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil)))
+         (csp-off (if (and (xa-air-ra-tgt-is-pinned-p target "r12") (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 0 4096))
+         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil csp-off)))
     (list
       (xa-air-ra-mk-mfn
         (xa-air-fn-name air-fn)

@@ -2353,10 +2353,40 @@ pub fn xa_be_x64_rt_nhr_p(callee: Val) -> Val {
                                     (
                                         (!(callee == "rt_w1d_vec_writable")) &&
                                         (
-                                            (!(callee == "rt_b_fx_add")) &&
+                                            (!(callee == "rt_w1d_strbuf_writable")) &&
                                             (
-                                                (!(callee == "rt_b_fx_sub")) &&
-                                                ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                (!(callee == "rt_b_equal")) &&
+                                                (
+                                                    (!(callee == "rt_equal_bool")) &&
+                                                    (
+                                                        (!(callee == "rt_b_map_get")) &&
+                                                        (
+                                                            (!(callee == "rt_b_map_has")) &&
+                                                            (
+                                                                (!(callee == "rt_b_map_get_raw")) &&
+                                                                (
+                                                                    (!(callee == "rt_b_map_has_raw")) &&
+                                                                    (
+                                                                        (!(callee == "rt_b_map_get_sym_raw")) &&
+                                                                        (
+                                                                            (!(callee == "rt_b_map_has_sym_raw")) &&
+                                                                            (
+                                                                                (!(callee == "rt_map_get_str_range")) &&
+                                                                                (
+                                                                                    (!(callee == "rt_b_fx_add")) &&
+                                                                                    (
+                                                                                        (!(callee == "rt_b_fx_sub")) &&
+                                                                                        ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -2403,6 +2433,8 @@ fn xa_be_x64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
                 (op == "l.sys") ||
                 (op == "l.store.wb") ||
                 (op == "l.fp.get") ||
+                (op == "l.arena.enter") ||
+                (op == "l.arena.exit") ||
                 (op == "l.hp.get") ||
                 (op == "l.hp.set") ||
                 (op == "l.hl.get") ||
@@ -2605,7 +2637,10 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_m
         let use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, xa_air_ra_mfn_vregs(mfn).len());
         let bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, HashMap::new()));
         let emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None);
-        let fr0 = xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless"));
+        let fr0 = xa_be_x64_fr_with_scratch(
+            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
+            target
+        );
         let res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td);
         let need_retry = if al_truthy(&(xa_be_x64_fr_frameless_p(fr0))) {
             xa_be_x64_ir_uses_neg_rbp_p(head(res0))
@@ -2613,7 +2648,10 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0: Val, fn_lbl_map: Val, data_m
             None
         };
         let fr = if al_truthy(&(need_retry)) {
-            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame"))
+            xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+                target
+            )
         } else {
             fr0
         };

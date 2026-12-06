@@ -1736,7 +1736,8 @@ def xa_air_ra_iv_walk_inst_full(minsts: list[Any], i: int, n: int, blk_start: in
         al_bool((not al_truthy(tcall_p))) and
         (al_bool((not al_num_eq((fl & 1), 0))) and al_bool(al_num_eq((fl & 256), 0)))
     )
-    call_p = (al_bool((not al_truthy(tcall_p))) and al_bool((not al_num_eq((fl & 2), 0))))
+    rcall_p = (al_bool((not al_truthy(tcall_p))) and al_bool((not al_num_eq((fl & 2), 0))))
+    call_p = (al_bool(al_num_eq((fl & 256), 0)) if al_truthy(rcall_p) else None)
     fdef_p = al_bool((not al_num_eq((fl & 4), 0)))
     fuse_p = al_bool((not al_num_eq((fl & 8), 0)))
     aenter_p = al_bool((not al_num_eq((fl & 16), 0)))
@@ -1746,7 +1747,7 @@ def xa_air_ra_iv_walk_inst_full(minsts: list[Any], i: int, n: int, blk_start: in
         if ((not (flag_open is None)) and
             (not al_truthy(fuse_p)) and
             (al_truthy(fdef_p) or
-                al_truthy(call_p) or
+                al_truthy(rcall_p) or
                 (pairp(clobs) and al_truthy(xa_air_ra_in_list_p("flags", clobs)))))
         else fclob_acc
     )

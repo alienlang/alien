@@ -147,21 +147,57 @@ function xaAcrReactorCoreShardRoutines(): unknown {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("while"),
-        [sym("=="), 1n, 1n],
+        sym("let"),
+        [[sym("hp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdsh_ptr", sym("fd")]]],
         [
-          sym("let"),
-          [[sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_shard_ptr", sym("fd")]]],
-          [sym("call-void"), "rt_spin_lock", sym("sp")],
+          sym("while"),
+          [sym("=="), 1n, 1n],
           [
-            sym("if"),
-            [sym("=="), [sym("call"), "rt_acr_reactor_shard_ptr", sym("fd")], sym("sp")],
-            [sym("ret"), sym("sp")]
-          ],
-          [sym("call-void"), "rt_spin_unlock", sym("sp")]
+            sym("let"),
+            [[sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_shard_ptr", sym("fd")]]],
+            [sym("call-void"), "rt_spin_lock", sym("sp")],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), [sym("call"), "rt_acr_reactor_shard_ptr", sym("fd")], sym("sp")],
+                [
+                  sym("or"),
+                  [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 64n], 0n],
+                  [sym("!="), [sym("call"), "rt_acr_reactor_claim_fallback", sym("hp")], 0n]
+                ]
+              ],
+              [sym("ret"), sym("sp")]
+            ],
+            [sym("call-void"), "rt_spin_unlock", sym("sp")]
+          ]
         ]
       ],
       [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_reactor_claim_fallback",
+      [[sym("hp"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("=="), sym("hp"), 0n], [sym("ret"), 1n]],
+      [
+        sym("let"),
+        [[sym("cell"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n]]],
+        [
+          sym("if"),
+          [sym("!="), sym("cell"), 0n],
+          [sym("ret"), [sym("if"), [sym("=="), [sym("and"), sym("cell"), 255n], 0n], 1n, 0n]]
+        ]
+      ],
+      [
+        sym("let-mv"),
+        [[sym("_seen"), sym("i64")], [sym("ok"), sym("b1")]],
+        [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, 0n, 65536n],
+        [sym("ret"), [sym("if"), sym("ok"), 1n, 0n]]
+      ]
     ],
     [
       sym("routine"),
@@ -223,6 +259,11 @@ function xaAcrReactorCoreShardRoutines(): unknown {
         ],
         [
           sym("if"),
+          [sym("!="), [sym("call"), "rt_acr_uring_handoff_locked", sym("sp")], 0n],
+          [sym("ret"), 0n]
+        ],
+        [
+          sym("if"),
           [sym("!="), [sym("call"), "rt_acr_upb_pinned", sym("sp"), sym("fd")], 0n],
           [sym("ret"), 0n]
         ],
@@ -263,7 +304,7 @@ function xaAcrReactorCoreShardRoutines(): unknown {
               sym("and"),
               [sym("!="), sym("wt"), 0n],
               [sym("!="), sym("want"), 0n],
-              [sym("<"), [sym("shr"), sym("cell"), 8n], 1n]
+              [sym("=="), [sym("and"), sym("cell"), 65280n], 0n]
             ],
             [
               sym("progn"),
@@ -339,7 +380,13 @@ function xaAcrReactorCoreShardRoutines(): unknown {
             [sym("!="), sym("wt"), 0n],
             [
               sym("progn"),
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, sym("want")],
+              [
+                sym("store-rel"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("hp")],
+                0n,
+                [sym("if"), [sym("=="), sym("want"), 0n], 65536n, sym("want")]
+              ],
               [sym("ret"), 1n]
             ]
           ],
@@ -360,7 +407,13 @@ function xaAcrReactorCoreShardRoutines(): unknown {
                 [sym("or"), [sym("=="), sym("want"), 0n], [sym("<="), sym("nws"), 1n]],
                 [
                   sym("progn"),
-                  [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, sym("want")],
+                  [
+                    sym("store-rel"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("hp")],
+                    0n,
+                    [sym("if"), [sym("=="), sym("want"), 0n], 65536n, sym("want")]
+                  ],
                   [sym("ret"), 1n]
                 ]
               ],
@@ -384,7 +437,7 @@ function xaAcrReactorCoreShardRoutines(): unknown {
           ],
           [
             sym("if"),
-            [sym("and"), [sym("!="), sym("want"), 0n], [sym("<"), [sym("shr"), sym("cell"), 8n], 1n]],
+            [sym("and"), [sym("!="), sym("want"), 0n], [sym("=="), [sym("and"), sym("cell"), 65280n], 0n]],
             [
               sym("progn"),
               [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, [sym("+"), sym("cell"), 256n]],
@@ -461,7 +514,13 @@ function xaAcrReactorCoreShardRoutines(): unknown {
                 [sym("trunc"), sym("i32"), [sym("or"), [sym("shl"), sym("gen"), 8n], [sym("and"), sym("st"), 255n]]]
               ]
             ],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, sym("want")],
+            [
+              sym("store-rel"),
+              sym("i64"),
+              [sym("i64->ptr"), sym("hp")],
+              0n,
+              [sym("if"), [sym("=="), sym("want"), 0n], 65536n, sym("want")]
+            ],
             [sym("call-void"), "rt_spin_unlock", sym("nsb")],
             [sym("ret"), 1n]
           ]
@@ -497,6 +556,54 @@ function xaAcrReactorCoreHeapRoutines(): unknown {
             ]
           ],
           [sym("moves"), sym("i64"), 0n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("!="), sym("cw"), 0n],
+            [sym("!="), sym("hp"), 0n],
+            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n], 0n]
+          ],
+          [
+            sym("let*"),
+            [
+              [
+                sym("want"),
+                sym("i64"),
+                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72n], 1n]
+              ],
+              [
+                sym("shs"),
+                sym("i64"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0n]
+              ]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("!="), sym("shs"), 0n],
+                [
+                  sym("<="),
+                  sym("want"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0n]
+                ]
+              ],
+              [
+                sym("let"),
+                [[sym("sp"), sym("i64"), [sym("+"), sym("shs"), [sym("shl"), [sym("-"), sym("want"), 1n], 7n]]]],
+                [sym("call-void"), "rt_spin_lock", sym("sp")],
+                [
+                  sym("let-mv"),
+                  [[sym("_seen"), sym("i64")], [sym("ok"), sym("b1")]],
+                  [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0n, 0n, sym("want")],
+                  [sym("if"), sym("ok"), [sym("ret"), sym("sp")]]
+                ],
+                [sym("call-void"), "rt_spin_unlock", sym("sp")]
+              ]
+            ]
+          ]
         ],
         [
           sym("while"),
@@ -536,6 +643,15 @@ function xaAcrReactorCoreHeapRoutines(): unknown {
               ]
             ],
             [sym("call-void"), "rt_spin_lock", sym("sp")],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("tag"), 0n],
+                [sym("=="), [sym("call"), "rt_acr_reactor_claim_fallback", sym("hp")], 0n]
+              ],
+              [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("sp")], [sym("continue")]]
+            ],
             [
               sym("let"),
               [
@@ -1206,12 +1322,20 @@ function xaAcrReactorCoreLinkRoutines(): unknown {
               ],
               [
                 sym("if"),
+                [sym("!="), sym("ring"), 0n],
                 [
-                  sym("and"),
-                  [sym("!="), sym("ring"), 0n],
-                  [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ring")], 280n], sym("w")]
-                ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ring")], 280n, sym("nxt")]
+                  sym("progn"),
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ring")], 280n], sym("w")],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ring")], 280n, sym("nxt")]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n], 6n],
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ring")], 4200n, 1n]
+                  ]
+                ]
               ],
               [
                 sym("if"),
@@ -1872,6 +1996,11 @@ function xaAcrReactorCorePollRoutines(): unknown {
               [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sh")], 88n, 0n],
               [
                 sym("if"),
+                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 56n], 0n],
+                [sym("call-void"), "rt_acr_upb_accept_release", sym("sh")]
+              ],
+              [
+                sym("if"),
                 [sym("!="), sym("out_act"), 0n],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_act")], 0n, sym("first_act")]
               ]
@@ -2138,6 +2267,35 @@ function xaAcrReactorCoreStealRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_acr_reactor_lock_delete",
+      [[sym("fd"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("while"),
+        [sym("=="), 1n, 1n],
+        [
+          sym("let"),
+          [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_home", sym("fd")]]],
+          [
+            sym("if"),
+            [sym("=="), [sym("call"), "rt_acr_uring_handoff_locked", sym("sb")], 0n],
+            [sym("ret"), sym("sb")]
+          ],
+          [sym("call-void"), "rt_acr_uring_kick", sym("sb")],
+          [sym("call-void"), "rt_spin_unlock", sym("sb")],
+          [
+            sym("while"),
+            [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sb")], 88n], 0n],
+            [sym("spin-hint")]
+          ]
+        ]
+      ],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
       "rt_acr_reactor_del_fd",
       [[sym("fd"), sym("i64")], [sym("sync"), sym("i64")]],
       sym("->"),
@@ -2155,7 +2313,7 @@ function xaAcrReactorCoreStealRoutines(): unknown {
       [
         sym("let*"),
         [
-          [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_home", sym("fd")]],
+          [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_delete", sym("fd")]],
           [sym("epfd"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 8n]]
         ],
         [
@@ -3524,7 +3682,7 @@ function xaAcrReactorEnsureThreadForms(): unknown {
 /** Emit the dedicated reactor thread loop and lazy reactor initialization. */
 // local
 function xaAcrReactorCoreEnsureRoutines(): unknown {
-  return [[sym("routine"), "rt_acr_reactor_entry", [[sym("sb"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("epfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n]], [sym("ev_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 1024n]]], [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]], [sym("need_drain"), sym("i64"), 0n], [sym("spin"), sym("i64"), 0n], [sym("rspin"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_rspin"]], 0n]]], [sym("while"), [sym("=="), 1n, 1n], [sym("impl"), [sym("acr-lib"), [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n], 0n], [sym("break")]]]], [sym("if"), [sym("!="), sym("need_drain"), 0n], [sym("progn"), [sym("call-void"), "rt_acr_reactor_evfd_drain", sym("sb")], [sym("set!"), sym("need_drain"), 0n]]], [sym("let*"), [[sym("next"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sb")], 32n]], [sym("now"), sym("i64"), [sym("if"), [sym("=="), sym("next"), 0n], 0n, [sym("call"), "rt_w1s_now_ns"]]]], [sym("if"), [sym("and"), [sym("!="), sym("next"), 0n], [sym("or"), [sym("<"), sym("now"), 0n], [sym("<="), sym("next"), sym("now")]]], [sym("set!"), sym("next"), [sym("call"), "rt_acr_reactor_expire", sym("sb"), [sym("if"), [sym("<"), sym("now"), 0n], 9223372036854775807n, sym("now")]]]], [sym("let*"), [[sym("ns"), sym("i64"), [sym("if"), [sym(">"), sym("spin"), 0n], 0n, [sym("call"), "rt_acr_reactor_timeout_ns", sym("next"), sym("now")]]], [sym("n"), sym("i64"), [sym("call"), "rt_acr_reactor_epoll_wait", sym("epfd"), sym("ev_buf"), sym("ns"), sym("ts")]]], [sym("if"), [sym("and"), [sym("<"), sym("n"), 0n], [sym("!="), sym("n"), -4n]], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0n, 0n], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8n, 1000000n], [sym("sys-void"), sym("nanosleep"), sym("ts"), 0n]]], [sym("if"), [sym(">"), sym("n"), 0n], [sym("progn"), [sym("set!"), sym("need_drain"), [sym("and"), [sym("call"), "rt_acr_reactor_dispatch", sym("sb"), sym("ev_buf"), sym("n")], 1n]], [sym("set!"), sym("spin"), sym("rspin")]], [sym("if"), [sym(">"), sym("spin"), 0n], [sym("set!"), sym("spin"), [sym("-"), sym("spin"), 1n]]]]]]]]], [sym("routine"), "rt_acr_reactor_ensure", null, sym("->"), null, [sym("attrs"), sym("noguard")], [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n], 0n], [sym("ret")]], [sym("call-void"), "rt_w2p_enter_multicore"], [sym("let"), [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_reactor_init_lock"]]], [sym("call-void"), "rt_spin_lock", sym("lk")], [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n], 0n], [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret")]]], [sym("let*"), [[sym("uring_req"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_uring"]], 19n, 0n, 0n, 1n]], [sym("explicit_n"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_reactors"]], 19n, 0n, 1n, 16n]], [sym("sim_on"), sym("i64"), [sym("if"), [sym("or"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sim_seed"]], 0n], 0n], [sym("!="), [sym("call"), "rt_acr_parse_sim_seed"], 0n]], 1n, 0n]], [sym("inline_ring"), sym("i64"), [sym("if"), [sym("and"), [sym("!="), sym("uring_req"), 0n], [sym("=="), sym("explicit_n"), 0n], [sym("=="), sym("sim_on"), 0n]], [sym("call"), "rt_acr_uring_choose_mode"], 0n]], [sym("nshards"), sym("i64"), [sym("if"), [sym("!="), sym("explicit_n"), 0n], sym("explicit_n"), [sym("if"), [sym("and"), [sym("!="), sym("uring_req"), 0n], [sym("=="), sym("inline_ring"), 0n]], 4n, 1n]]]], [sym("let"), [[sym("shards"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 4096n, 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("shards"), 0n], [sym("u>"), sym("shards"), -4096n]], [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_reactor_init_err"]], [sym("ret")]]], [sym("let"), [[sym("fst"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 4194304n, 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("fst"), 0n], [sym("u>"), sym("fst"), -4096n]], [sym("progn"), [sym("sys-void"), sym("munmap"), sym("shards"), 4096n], [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_reactor_init_err"]], [sym("ret")]]], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, sym("fst")], [sym("let"), [[sym("rspin_n"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_rspin"]], 23n, 0n, 0n, 4096n]]], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_rspin"]], 0n, sym("rspin_n")]], [sym("let"), [[sym("si"), sym("i64"), 0n], [sym("ev_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]]], ...xaAcrReactorEnsureThreadForms(), ...xaAcrReactorEnsureWorkerForms(), [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0n, sym("nshards")], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0n, sym("shards")], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 1n], [sym("call-void"), "rt_spin_unlock", sym("lk")]]]]]]]];
+  return [[sym("routine"), "rt_acr_reactor_entry", [[sym("sb"), sym("i64")]], sym("->"), null, [sym("attrs"), sym("noguard")], [sym("let"), [[sym("epfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n]], [sym("ev_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 1024n]]], [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]], [sym("need_drain"), sym("i64"), 0n], [sym("spin"), sym("i64"), 0n], [sym("rspin"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_rspin"]], 0n]]], [sym("while"), [sym("=="), 1n, 1n], [sym("impl"), [sym("acr-lib"), [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n], 0n], [sym("break")]]]], [sym("if"), [sym("!="), sym("need_drain"), 0n], [sym("progn"), [sym("call-void"), "rt_acr_reactor_evfd_drain", sym("sb")], [sym("set!"), sym("need_drain"), 0n]]], [sym("let*"), [[sym("next"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sb")], 32n]], [sym("now"), sym("i64"), [sym("if"), [sym("=="), sym("next"), 0n], 0n, [sym("call"), "rt_w1s_now_ns"]]]], [sym("if"), [sym("and"), [sym("!="), sym("next"), 0n], [sym("or"), [sym("<"), sym("now"), 0n], [sym("<="), sym("next"), sym("now")]]], [sym("set!"), sym("next"), [sym("call"), "rt_acr_reactor_expire", sym("sb"), [sym("if"), [sym("<"), sym("now"), 0n], 9223372036854775807n, sym("now")]]]], [sym("let*"), [[sym("ns"), sym("i64"), [sym("if"), [sym(">"), sym("spin"), 0n], 0n, [sym("call"), "rt_acr_reactor_timeout_ns", sym("next"), sym("now")]]], [sym("n"), sym("i64"), [sym("call"), "rt_acr_reactor_epoll_wait", sym("epfd"), sym("ev_buf"), sym("ns"), sym("ts")]]], [sym("if"), [sym("and"), [sym("<"), sym("n"), 0n], [sym("!="), sym("n"), -4n]], [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0n, 0n], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8n, 1000000n], [sym("sys-void"), sym("nanosleep"), sym("ts"), 0n]]], [sym("if"), [sym(">"), sym("n"), 0n], [sym("progn"), [sym("set!"), sym("need_drain"), [sym("and"), [sym("call"), "rt_acr_reactor_dispatch", sym("sb"), sym("ev_buf"), sym("n")], 1n]], [sym("set!"), sym("spin"), sym("rspin")]], [sym("if"), [sym(">"), sym("spin"), 0n], [sym("set!"), sym("spin"), [sym("-"), sym("spin"), 1n]]]]]]]]], [sym("routine"), "rt_acr_reactor_ensure", null, sym("->"), null, [sym("attrs"), sym("noguard")], [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n], 0n], [sym("ret")]], [sym("call-void"), "rt_w2p_enter_multicore"], [sym("let"), [[sym("lk"), sym("i64"), [sym("sym-addr"), "acr_reactor_init_lock"]]], [sym("call-void"), "rt_spin_lock", sym("lk")], [sym("if"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n], 0n], [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret")]]], [sym("let*"), [[sym("uring_req"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_uring"]], 19n, 0n, 0n, 1n]], [sym("explicit_n"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_reactors"]], 19n, 0n, 1n, 16n]], [sym("sim_on"), sym("i64"), [sym("if"), [sym("or"), [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_sim_seed"]], 0n], 0n], [sym("!="), [sym("call"), "rt_acr_parse_sim_seed"], 0n]], 1n, 0n]], [sym("inline_ring"), sym("i64"), [sym("if"), [sym("and"), [sym("!="), sym("uring_req"), 0n], [sym("=="), sym("explicit_n"), 0n], [sym("=="), sym("sim_on"), 0n]], [sym("call"), "rt_acr_uring_choose_mode"], 0n]], [sym("nshards"), sym("i64"), [sym("if"), [sym("!="), sym("explicit_n"), 0n], sym("explicit_n"), [sym("if"), [sym("and"), [sym("!="), sym("uring_req"), 0n], [sym("=="), sym("inline_ring"), 0n]], 4n, 1n]]]], [sym("if"), [sym("=="), sym("inline_ring"), 12801n], [sym("call"), "rt_acr_upb_choose"]], [sym("let"), [[sym("shards"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 4096n, 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("shards"), 0n], [sym("u>"), sym("shards"), -4096n]], [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_reactor_init_err"]], [sym("ret")]]], [sym("let"), [[sym("fst"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 4194304n, 3n, 34n, -1n, 0n]]], [sym("if"), [sym("or"), [sym("<="), sym("fst"), 0n], [sym("u>"), sym("fst"), -4096n]], [sym("progn"), [sym("sys-void"), sym("munmap"), sym("shards"), 4096n], [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_reactor_init_err"]], [sym("ret")]]], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, sym("fst")], [sym("let"), [[sym("rspin_n"), sym("i64"), [sym("call"), "rt_acr_parse_env_u64", [sym("val->i64"), [sym("data"), "acr_d_env_rspin"]], 23n, 0n, 0n, 4096n]]], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_rspin"]], 0n, sym("rspin_n")]], [sym("let"), [[sym("si"), sym("i64"), 0n], [sym("ev_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16n]]]], ...xaAcrReactorEnsureThreadForms(), ...xaAcrReactorEnsureWorkerForms(), [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0n, sym("nshards")], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0n, sym("shards")], [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 1n], [sym("call-void"), "rt_spin_unlock", sym("lk")]]]]]]]];
 }
 
 /** Emit ring test counters, shard selection and the wait-fd entry points. */

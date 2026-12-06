@@ -47,6 +47,10 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                             handler:(AMNativeEffectHandlerBlock)handler;
 - (void)registerStandardNativeEffects;
 - (void)dispatchCommittedEffects;
+/* Wave 3 (§A.5.1, §A.5.4) HTTPS image & Universal Link allowlists + ingress. */
+- (void)setAllowedImageHosts:(NSArray<NSString *> *)hosts;
+- (void)setAllowedDeepLinkHosts:(NSArray<NSString *> *)hosts;
+- (BOOL)handleDeepLinkURL:(NSURL *)url;
 @end
 #endif
 #endif

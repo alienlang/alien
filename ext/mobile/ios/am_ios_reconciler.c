@@ -103,6 +103,16 @@ struct AmIosHost {
   uint32_t committed_view_epoch, committed_frame_seq;
   uint32_t measure_env_gen;
   int32_t display_scale_q4;
+  int32_t w3_vp_w, w3_vp_h, w3_safe_top, w3_safe_bot, w3_safe_left, w3_safe_right, w3_kb_bot;
+  bool w3_has_env;
+  /* §A.5.4 bounded 16-cap drop-newest deep-link FIFO. */
+  struct {
+    uint32_t code_epoch;
+    uint16_t len;
+    uint8_t  route[2049];
+  } dl_fifo[16];
+  uint32_t dl_head;
+  uint32_t dl_count;
   uint64_t next_bind_incarnation;
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
@@ -1631,6 +1641,243 @@ int am_ios_host_send_viewport(AmIosHost *h, int32_t w, int32_t hh, int32_t st,
 int am_ios_host_send_viewport_reset(AmIosHost *h, int32_t w, int32_t hh,
                                     int32_t st, int32_t sb, int32_t scale) {
   return send_viewport_impl(h, w, hh, st, sb, scale, true);
+}
+
+static bool is_dns_alnum_lc(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+static bool is_bundle_id_char(uint8_t c) {
+  return is_dns_alnum_lc(c) || c == '_';
+}
+
+static bool is_img_path_char(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static bool valid_dns_host_lc(const uint8_t *s, size_t n) {
+  if (n == 0U || n > 253U) return false;
+  size_t labels = 0, i = 0, last_start = 0;
+  while (i < n) {
+    size_t start = i;
+    while (i < n && s[i] != '.') {
+      uint8_t c = s[i];
+      if (!is_dns_alnum_lc(c) && c != '-') return false;
+      i++;
+    }
+    size_t llen = i - start;
+    if (llen == 0U || llen > 63U) return false;
+    if (!is_dns_alnum_lc(s[start]) || !is_dns_alnum_lc(s[i - 1U])) return false;
+    last_start = start;
+    labels++;
+    if (i < n) {
+      i++;
+      if (i == n) return false;
+    }
+  }
+  return labels >= 2U && (s[last_start] >= 'a' && s[last_start] <= 'z');
+}
+
+bool am_ios_valid_image_uri(const uint8_t *uri, size_t len) {
+  if (!uri || len == 0U || len > 2048U) return false;
+  if (len > 9U && am_memcmp(uri, "bundle://", 9) == 0) {
+    size_t idlen = len - 9U;
+    if (idlen == 0U || idlen > 64U) return false;
+    for (size_t i = 9U; i < len; ++i) {
+      if (!is_bundle_id_char(uri[i])) return false;
+    }
+    return true;
+  }
+  if (len <= 9U || am_memcmp(uri, "https://", 8) != 0) return false;
+  size_t slash = 8U;
+  while (slash < len && uri[slash] != '/') slash++;
+  if (slash >= len) return false;
+  if (!valid_dns_host_lc(uri + 8U, slash - 8U)) return false;
+  const uint8_t *p = uri + slash;
+  size_t plen = len - slash;
+  if (plen == 1U) return p[0] == '/';
+  if (p[plen - 1U] == '/') return false;
+  size_t i = 1U;
+  while (i < plen) {
+    size_t start = i;
+    while (i < plen && p[i] != '/') {
+      if (!is_img_path_char(p[i])) return false;
+      i++;
+    }
+    size_t slen = i - start;
+    if (slen == 0U) return false;
+    if ((slen == 1U && p[start] == '.') ||
+        (slen == 2U && p[start] == '.' && p[start + 1U] == '.')) {
+      return false;
+    }
+    if (i < plen) i++;
+  }
+  return true;
+}
+
+bool am_ios_valid_deep_link_route(const uint8_t *route, size_t len) {
+  if (!route || len == 0U || len > 2048U || route[0] != '/') return false;
+  if (len == 1U) return true;
+  if (route[len - 1U] == '/') return false;
+  size_t i = 1U;
+  while (i < len) {
+    size_t start = i;
+    while (i < len && route[i] != '/') {
+      uint8_t c = route[i];
+      bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-';
+      if (!ok) return false;
+      i++;
+    }
+    if (i == start) return false;
+    if (i < len) i++;
+  }
+  return true;
+}
+
+int am_ios_host_send_viewport_insets(AmIosHost *h, int32_t w, int32_t hh,
+                                     int32_t st, int32_t sb, int32_t sl,
+                                     int32_t sr, int32_t kb, int32_t scale,
+                                     bool request_reset, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  if (w < 0 || hh < 0 || st < 0 || sb < 0 || sl < 0 || sr < 0 || kb < 0 ||
+      w > AM_Q4_COORD_MAX || hh > AM_Q4_COORD_MAX || st > AM_Q4_COORD_MAX ||
+      sb > AM_Q4_COORD_MAX || sl > AM_Q4_COORD_MAX || sr > AM_Q4_COORD_MAX ||
+      kb > AM_Q4_COORD_MAX || scale < AM_SCALE_Q4_MIN || scale > AM_SCALE_Q4_MAX)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress) return AM_ERR_BUSY;
+  bool changed = !h->w3_has_env || w != h->w3_vp_w || hh != h->w3_vp_h ||
+                 st != h->w3_safe_top || sb != h->w3_safe_bot ||
+                 sl != h->w3_safe_left || sr != h->w3_safe_right ||
+                 kb != h->w3_kb_bot || scale != h->display_scale_q4;
+  uint16_t flags = request_reset ? AM_EV_FLAG_REQUEST_RESET : 0U;
+  if (h->committed_frame_seq != 0U && changed) {
+    int rc = am_ios_host_invalidate_measure_env(h);
+    if (rc != AM_OK) return rc;
+    if (scale != h->display_scale_q4) flags = AM_EV_FLAG_REQUEST_RESET;
+  }
+  size_t z = AM_AMEV_HDR_SIZE + 2U * AM_AMEV_REC_HDR_SIZE;
+  uint8_t b[AM_AMEV_HDR_SIZE + 2U * AM_AMEV_REC_HDR_SIZE];
+  int n = am_amev_write_header(b, z, flags, h->committed_view_epoch,
+                               h->committed_frame_seq, 2);
+  AmEvRec r0, r1;
+  am_memset(&r0, 0, sizeof(r0));
+  am_memset(&r1, 0, sizeof(r1));
+  r0.kind = AM_EV_VIEWPORT; r0.timestamp_ms = ts;
+  r0.arg0 = scale; r0.arg1 = w; r0.arg2 = hh; r0.arg3 = st; r0.arg4 = sb;
+  r0.aux_seq = h->measure_env_gen;
+  r1.kind = AM_EV_INSETS; r1.timestamp_ms = ts;
+  r1.arg1 = sl; r1.arg2 = sr; r1.arg3 = kb;
+  r1.aux_seq = h->measure_env_gen;
+  int m0 = (n > 0) ? am_amev_write_record(b + n, z - (size_t)n, &r0) : -1;
+  int m1 = (m0 > 0) ? am_amev_write_record(b + n + m0, z - (size_t)(n + m0), &r1) : -1;
+  if (n <= 0 || m0 <= 0 || m1 <= 0) return AM_ERR_INVALID;
+  int rc = am_ios_host_step_raw(h, b, (size_t)(n + m0 + m1));
+  if (rc == AM_OK) {
+    h->display_scale_q4 = scale;
+    h->w3_vp_w = w; h->w3_vp_h = hh; h->w3_safe_top = st; h->w3_safe_bot = sb;
+    h->w3_safe_left = sl; h->w3_safe_right = sr; h->w3_kb_bot = kb;
+    h->w3_has_env = true;
+  }
+  return rc;
+}
+
+int am_ios_host_send_long_press(AmIosHost *h, uint32_t id, uint32_t hd,
+                                uint32_t ep, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_LONG_PRESS, hd, ep);
+  if (!n) return AM_IOS_ERR_STALE_EVENT;
+  return send_event(h, AM_EV_LONG_PRESS, id, hd, ts, 0, 0, 0,
+                    am_u32_to_i32(ep), 0, 0, NULL, 0);
+}
+
+int am_ios_host_send_swipe(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep,
+                           int32_t dx_q4, uint32_t direction, int32_t dy_q4,
+                           uint32_t elapsed_ms, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_SWIPE, hd, ep);
+  if (!n) return AM_IOS_ERR_STALE_EVENT;
+  return send_event(h, AM_EV_SWIPE, id, hd, ts, (int64_t)dx_q4,
+                    am_u32_to_i32(direction), dy_q4, am_u32_to_i32(ep),
+                    am_u32_to_i32(elapsed_ms), 0, NULL, 0);
+}
+
+int am_ios_host_send_refresh(AmIosHost *h, uint32_t id, uint32_t hd,
+                             uint32_t ep, int64_t pull_q4, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  const ShadowNode *n = event_node(h, id, AM_EV_REFRESH, hd, ep);
+  if (!n || (n->kind != AM_VIEW_SCROLL_VIEW && n->kind != AM_VIEW_LAZY_LIST))
+    return AM_IOS_ERR_STALE_EVENT;
+  return send_event(h, AM_EV_REFRESH, id, hd, ts, pull_q4, 0, 0,
+                    am_u32_to_i32(ep), 0, 0, NULL, 0);
+}
+
+int am_ios_host_send_deep_link(AmIosHost *h, const uint8_t *route_utf8,
+                               uint16_t route_len, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  if (!am_ios_valid_deep_link_route(route_utf8, route_len)) return AM_ERR_INVALID;
+  uint32_t cep = h->app ? h->app->committed_code_epoch : 0U;
+  return send_event(h, AM_EV_DEEP_LINK, 0, 0, ts, 0, 0, 0, am_u32_to_i32(cep),
+                    0, 0, route_utf8, route_len);
+}
+
+static void dl_evict_stale(AmIosHost *h) {
+  if (!h || !h->app) return;
+  uint32_t cur = h->app->committed_code_epoch;
+  while (h->dl_count > 0U) {
+    uint32_t idx = h->dl_head & 15U;
+    uint32_t ep = h->dl_fifo[idx].code_epoch;
+    if (ep != 0U && ep != cur) {
+      h->dl_head = (h->dl_head + 1U) & 15U;
+      h->dl_count -= 1U;
+    } else {
+      break;
+    }
+  }
+}
+
+int am_ios_host_enqueue_deep_link(AmIosHost *h, const uint8_t *route_utf8,
+                                  uint16_t route_len) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  if (!am_ios_valid_deep_link_route(route_utf8, route_len)) return AM_ERR_INVALID;
+  dl_evict_stale(h);
+  if (h->dl_count >= 16U) return AM_OK;
+  uint32_t slot = (h->dl_head + h->dl_count) & 15U;
+  h->dl_fifo[slot].code_epoch = (h->app && h->app->code[h->app->code_active].loaded)
+                                    ? h->app->committed_code_epoch : 0U;
+  h->dl_fifo[slot].len = route_len;
+  am_memcpy(h->dl_fifo[slot].route, route_utf8, route_len);
+  h->dl_fifo[slot].route[route_len] = 0;
+  h->dl_count += 1U;
+  return AM_OK;
+}
+
+int am_ios_host_drain_deep_link(AmIosHost *h, uint32_t ts) {
+  int guard = owner_status(h);
+  if (guard != AM_OK) return guard;
+  dl_evict_stale(h);
+  if (h->dl_count == 0U) return AM_OK;
+  uint32_t idx = h->dl_head & 15U;
+  if (h->dl_fifo[idx].code_epoch == 0U && h->app) {
+    h->dl_fifo[idx].code_epoch = h->app->committed_code_epoch;
+  }
+  int rc = am_ios_host_send_deep_link(h, h->dl_fifo[idx].route, h->dl_fifo[idx].len, ts);
+  if (rc == AM_OK) {
+    h->dl_head = (h->dl_head + 1U) & 15U;
+    h->dl_count -= 1U;
+  }
+  return rc;
+}
+
+uint32_t am_ios_host_pending_deep_links(const AmIosHost *h) {
+  return on_owner_thread(h) ? h->dl_count : 0U;
 }
 int am_ios_host_send_tap(AmIosHost *h, uint32_t id, uint32_t hd, uint32_t ep,
                          uint32_t ts) {

@@ -1228,14 +1228,14 @@ def xa_air_rt_s_guarded(specs, st):
     __th_2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), __th_1)
     return xa_air_rt_open_blk(head(r), None, None, __th_2)
 
-# Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-# "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
-# Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
-# and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+# Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+# len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 def xa_air_rt_s_idx_specs(mode, len_2, idx, span):
     neg = ["l.lt", idx, [sym("imm-i"), 0]]
     has_end = (al_equal(mode, "both") or al_equal(mode, "end"))
-    if (not (al_truthy(has_end) or al_equal(mode, "neg") or al_equal(mode, "none"))):
+    if ((span > 1) and al_equal(mode, "range")):
+        return [["subk", len_2, span], ["l.ugt", idx, sym("tmp")]]
+    elif (not (al_truthy(has_end) or al_equal(mode, "neg") or al_equal(mode, "none"))):
         raise RuntimeError(("xa-air-rt: unknown typed Alien-S check mode " + str(mode)))
     elif ((span > 1) and al_truthy(has_end)):
         return [["l.lt", len_2, [sym("imm-i"), span]], ["subk", len_2, span], ["l.ugt", idx, sym("tmp")]]
@@ -1282,10 +1282,12 @@ def xa_air_rt_s_width_ty(w):
     else:
         raise RuntimeError(("xa-air-rt: unsupported Alien-S width " + str(w)))
 
-# Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+# Adds the field offset after checking the base. A literal base index stays a single displacement.
 def xa_air_rt_s_add_off(idx, off, st):
     if al_num_eq(off, 0):
         return cons(idx, st)
+    elif al_eq(xa_air_v_op_tag(idx), sym("imm-i")):
+        return cons([sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))], st)
     else:
         r = xa_air_rt_emit1("fo_", "i64", "l.add", [idx, [sym("imm-i"), off]], st)
         return cons(head(head(r)), tail(r))

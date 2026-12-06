@@ -396,6 +396,11 @@
                                          (htapview-dw-table view) new-rows new-dels
                                          (dwb/dwcdctx-tx-id cdc-tx))))))))))))
 
+  ;; True when pk-bs is long enough to hold the canonical 10-byte i64 PK encoding and its value is a 61-bit fixnum; a
+  ;; short or out-of-range key (never produced by the AlienDB CDC path) is skipped instead of trapping the reader.
+  (def- canonical-i64-pk-p ((pk-bs str)) -> bool
+    (and (fx>= (len pk-bs) 10) (fixnump (bytes-i64-at pk-bs 2))))
+
   ;; Collect i64 PKs suppressed relative to base-snap-tx into a map plus (min-pk . max-pk) bounds.
   (def- collect-suppressed-i64-pks ((dels (pvec dwf/DwDelEntry)) (base-tx i64) (i i64) (n i64)
                                     (m (map i64 bool)) (mn i64) (mx i64) (cnt i64))
@@ -406,7 +411,7 @@
              (dtx (dwf/dwdelentry-tx-id d))
              (dsq (dwf/dwdelentry-seq d))
              (newer (or (fx> dtx base-tx) (and (fx= dtx base-tx) (fx> dsq 0)))))
-        (if (not newer)
+        (if (or (not newer) (not (canonical-i64-pk-p (dwf/dwdelentry-pk-bytes d))))
           (collect-suppressed-i64-pks dels base-tx (fx+ i 1) n m mn mx cnt)
           (let* ((pk-bs (dwf/dwdelentry-pk-bytes d))
                  (pk (bytes-i64-at pk-bs 2))

@@ -1,0 +1,83 @@
+;;; Compiled with the assembled compiler and tests/alien_s_os_selftest.aln by alien_s_os_bench.aln.
+
+;; Exercises the exact Layer-0 test leaves on mutable data, returning a checksum for each timed run.
+(def xa-os-bench-loops ()
+  '((def bench_bitmap ((n i64) (bm (slice u8 mut)) (unused (slice u8))) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i n)
+          (let* ((frame i64 (call-leaf phys_alloc_frame bm))
+                 (status i64 (call-leaf phys_free_frame bm frame)))
+            (set! sum (+ sum (+ frame status))))
+          (set! i (+ i 1)))
+        (return sum)))
+    (def bench_pte ((n i64) (pt (slice u8 mut)) (unused (slice u8))) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i n)
+          (let* ((off i64 (* (bit-and i 255) 8))
+                 (prev i64 (* (bit-and (- i 1) 255) 8))
+                 (pte i64 (call-leaf pte_encode (shl i 12) 3 (bit-and i 2))))
+            (put-u64! pt off pte)
+            (let* ((walked i64 (load-u64 pt prev))
+                   (phys i64 (call-leaf pte_phys walked))
+                   (ok i64 (call-leaf pte_check walked (bit-and i 1))))
+              (set! sum (+ sum (+ (shr phys 12) ok)))))
+          (set! i (+ i 1)))
+        (return sum)))
+    (def bench_caps ((n i64) (caps (slice u8 mut)) (objs (slice u8))) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i n)
+          (let* ((slot i64 (bit-and i 7))
+                 (both i64 (bit-or (shl slot 32) slot))
+                 (mint i64 (call-leaf cap_mint caps objs both 39))
+                 (check i64 (call-leaf cap_check caps objs slot 3))
+                 (revoke i64 (call-leaf cap_revoke_slot caps slot)))
+            (set! sum (+ sum (+ mint (+ check revoke)))))
+          (set! i (+ i 1)))
+        (return sum)))
+    (def bench_ipc ((n i64) (ring (slice u8 mut)) (unused (slice u8))) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i n)
+          (let ((j i64 0))
+            (while (< j 4)
+              (set! sum (+ sum (call-leaf ipc_ring_push ring (+ i j) 1 2 4096)))
+              (set! j (+ j 1)))
+            (set! j 0)
+            (while (< j 4)
+              (set! sum (+ sum (call-leaf ipc_ring_pop ring)))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return sum)))))
+
+;; Dispatches from the companion's SysV signature (kernel, n, ptr, len, ptr, len) once per sample.
+(def xa-os-bench-entry ()
+  (reverse (xa-asm nil
+             (label "_start")
+             (mov-rr 0 7)
+             (mov-rr 7 6) (mov-rr 6 2) (mov-rr 2 1) (mov-rr 1 8) (mov-rr 8 9)
+             (cmp-ri 0 0) (jcc "e" "bench_bitmap")
+             (cmp-ri 0 1) (jcc "e" "bench_pte")
+             (cmp-ri 0 2) (jcc "e" "bench_caps")
+             (jmp "bench_ipc"))))
+
+;; Records final file offsets so sectionless ELF text can be disassembled by kernel and leaf name.
+(def xa-os-bench-offsets (routines tbl acc)
+  (if (null routines)
+    (cat acc "end " (str (- (xa-lbl-get-val "rt_prim_oob" tbl) 4194304)) "\n")
+    (let ((name (car (xa-air-rt-parse-routine-hdr (car routines)))))
+      (xa-os-bench-offsets (cdr routines) tbl
+        (cat acc name " " (str (- (xa-lbl-get-val name tbl) 4194304)) "\n")))))
+
+;; Emits relocatable text (no absolute data addresses) with all direct call-leaf targets and a fatal trap.
+(def xa-os-bench-emit (out offsets) !fs-rw
+  (let* ((target "x86-64")
+         (src (append (xa-os-s-kernel-mod-src) (xa-os-bench-loops)))
+         (routines (xa-air-rt-s-expand-mod src))
+         (m (xa-os-s-lower-and-verify routines target))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
+         (trap (reverse (xa-asm nil (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall))))
+         (core (xa-emit-elf-core (append (xa-os-bench-entry) ir trap) nil 0)))
+    (xa-write-elf-raw out (cons (nth 1 core) (car core)))
+    (write-file offsets (xa-os-bench-offsets routines (nth 4 core) ""))
+    "ok"))

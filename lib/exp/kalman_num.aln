@@ -1,0 +1,141 @@
+;;; Small dense packed kernels for validated state-space workspaces.
+(module exp.kalman_num
+  (import exp.stats_num :as num)
+  (import exp.ml.num :as ieee)
+  (import exp.ml.math_pure :as math)
+  (export mm mt symmetrize combine eye-minus chol chol-ok? symmetric? right-solve logdet dot finite-vec?)
+
+  ;; Keeps the finite predicate close to the kernels used in each filter iteration.
+  (def finite-vec? ((a f64-vec)) -> bool (num/finite-vector? a))
+
+  ;; Accumulates a row/strided-column product in a fixed order on both backends.
+  (def- mul-dot ((a f64-vec) (b f64-vec) (i i64) (j i64) (end i64) (stride i64) (acc f64)) -> f64
+    (if (fx= i end) acc
+      (mul-dot a b (fx+ i 1) (fx+ j stride) end stride
+        (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j))))))
+
+  ;; Computes the scalar product of two equal-length vectors already checked by the caller.
+  (def dot ((a f64-vec) (b f64-vec)) -> f64 (mul-dot a b 0 0 (f64-vec-len a) 1 0.0))
+
+  ;; Iterates row-major cells, avoiding matrix operands or intermediate transpose allocations.
+  (def- mul-loop ((a f64-vec) (b f64-vec) (inner i64) (cols i64) (trans? bool) (r i64) (c i64)
+                  (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((row (fx* r inner)) (offset (if trans? (fx* c inner) c)) (stride (if trans? 1 cols))
+             (d (mul-dot a b row offset (fx+ row inner) stride 0.0)) (j (fx+ c 1)))
+        (mul-loop a b inner cols trans? (if (fx= j cols) (fx+ r 1) r) (if (fx= j cols) 0 j)
+          (fx+ i 1) (f64-vec-set out i d)))))
+
+  ;; Computes A*B in prevalidated rectangular workspaces.
+  (def mm ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
+    (mul-loop a b inner cols nil 0 0 0 (f64-vec-make (fx* rows cols) 0.0)))
+
+  ;; Computes A*B^T, with B stored in its original row-major shape.
+  (def mt ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
+    (mul-loop a b inner cols t 0 0 0 (f64-vec-make (fx* rows cols) 0.0)))
+
+  ;; Adds the signed second operand after a caller has checked shapes.
+  (def- add-loop ((a f64-vec) (b f64-vec) (subtract bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+        (add-loop a b subtract (fx+ i 1) (f64-vec-set out i (if subtract (f64- x y) (f64+ x y)))))))
+
+  ;; Returns immutable a+b or a-b without exposing or mutating either operand.
+  (def combine ((a f64-vec) (b f64-vec) (subtract bool)) -> f64-vec
+    (add-loop a b subtract 0 (f64-vec-make (f64-vec-len a) 0.0)))
+
+  ;; Builds I minus the supplied square matrix for the Joseph update.
+  (def- eye-loop ((a f64-vec) (n i64) (i i64) (diag i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let ((d (fx= i diag)))
+        (eye-loop a n (fx+ i 1) (if d (fx+ diag (fx+ n 1)) diag)
+          (f64-vec-set out i (f64- (if d 1.0 0.0) (f64-vec-ref a i)))))))
+
+  ;; Forms the square correction operator for the covariance congruence.
+  (def eye-minus ((a f64-vec) (n i64)) -> f64-vec (eye-loop a n 0 0 (f64-vec-make (fx* n n) 0.0)))
+
+  ;; Mirrors each averaged off-diagonal exactly, without overflow from x+y.
+  (def- sym-loop ((a f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= i j) (let ((k (fx+ (fx* i n) i)))
+                   (sym-loop a n (fx+ i 1) 0 (f64-vec-set out k (f64-vec-ref a k)))))
+      (t (let* ((k (fx+ (fx* i n) j)) (l (fx+ (fx* j n) i))
+                (x (f64-vec-ref a k)) (y (f64-vec-ref a l))
+                (v (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y)))))
+           (sym-loop a n i (fx+ j 1) (f64-vec-set (f64-vec-set out k v) l v))))))
+
+  ;; Eliminates the antisymmetric part due to floating-point arithmetic.
+  (def symmetrize ((a f64-vec) (n i64)) -> f64-vec (sym-loop a n 0 0 (f64-vec-make (fx* n n) 0.0)))
+
+  ;; Checks actual covariance symmetry, not just its factorized triangle.
+  (def- symmetric-loop ((a f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond ((fx= i n) t) ((fx= i j) (symmetric-loop a n (fx+ i 1) 0))
+      (t (and (f64= (f64-vec-ref a (fx+ (fx* i n) j)) (f64-vec-ref a (fx+ (fx* j n) i)))
+              (symmetric-loop a n i (fx+ j 1))))))
+
+  ;; Requires exact symmetry and finite entries for supplied covariances.
+  (def symmetric? ((a f64-vec) (n i64)) -> bool (and (finite-vec? a) (symmetric-loop a n 0 0)))
+
+  ;; Computes a semidefinite zero-pivot tolerance from the affected diagonal scales.
+  (def- pivot-tol ((a f64-vec) (n i64) (i i64) (j i64)) -> f64
+    (f64* 1.4210854715202004e-14
+      (num/max-f (num/abs (f64-vec-ref a (fx+ (fx* i n) i))) (num/abs (f64-vec-ref a (fx+ (fx* j n) j))))))
+
+  ;; Performs an unpivoted Cholesky sweep. A failed pivot returns an empty factor.
+  ;; Semidefinite mode accepts consistent zero pivots within roundoff but never adds jitter.
+  (def- factor ((a f64-vec) (n i64) (strict bool) (i i64) (j i64) (k i64) (left f64) (l !f64-vec)) -> f64-vec
+    (let* ((ir (fx* i n)) (jr (fx* j n)))
+      (if (fx< k j)
+        (let ((d (f64- left (f64* (f64-vec-ref l (fx+ ir k)) (f64-vec-ref l (fx+ jr k))))))
+          (factor a n strict i j (fx+ k 1) d l))
+        (let* ((diag (f64-vec-ref l (fx+ jr j)))
+               (v (cond
+                    ((not (num/finite? left)) (ieee/f64-nan))
+                    ((fx= i j) (cond ((f64> left 0.0) (f64sqrt left))
+                                 ((and (not strict) (not (f64< left (f64- 0.0 (pivot-tol a n i j))))) 0.0)
+                                 (t (ieee/f64-nan))))
+                    ((f64> diag 0.0) (f64/ left diag))
+                    ((and (not strict) (not (f64> (num/abs left) (pivot-tol a n i j)))) 0.0)
+                    (t (ieee/f64-nan)))))
+          (cond
+            ((not (num/finite? v)) (f64-vec-make 0 0.0))
+            ((and (fx= i j) (fx= (fx+ i 1) n)) (f64-vec-set l (fx+ ir j) v))
+            ((fx= i j) (factor a n strict (fx+ i 1) 0 0 (f64-vec-ref a (fx+ ir n)) (f64-vec-set l (fx+ ir j) v)))
+            (t (factor a n strict i (fx+ j 1) 0 (f64-vec-ref a (fx+ (fx+ ir j) 1)) (f64-vec-set l (fx+ ir j) v))))))))
+
+  ;; Factors a validated symmetric, positive-order matrix, using length zero as a numerical failure sentinel.
+  (def chol ((a f64-vec) (n i64) (strict bool)) -> f64-vec
+    (factor a n strict 0 0 0 (f64-vec-ref a 0) (f64-vec-make (fx* n n) 0.0)))
+
+  ;; Checks the sentinel before any triangular solve reads the factor.
+  (def chol-ok? ((l f64-vec)) -> bool (fx> (f64-vec-len l) 0))
+
+  ;; Advances one row of B through L and L^T using a single reusable output buffer.
+  (def- solve ((b f64-vec) (l f64-vec) (n i64) (r i64) (j i64) (k i64) (forward bool)
+               (v f64) (out !f64-vec)) -> f64-vec
+    (let ((diag (fx+ (fx* j n) j)))
+      (if (if forward (fx< k j) (fx> k j))
+        (let* ((c (if forward (fx+ (fx* j n) k) (fx+ (fx* k n) j)))
+               (d (f64- v (f64* (f64-vec-ref l c) (f64-vec-ref out (fx+ r k))))))
+          (solve b l n r j (if forward (fx+ k 1) (fx- k 1)) forward d out))
+        (let* ((value (f64/ v (f64-vec-ref l diag))) (last (fx- n 1)) (i (fx+ r j)))
+          (cond
+            ((and forward (fx< j last)) (solve b l n r (fx+ j 1) 0 t (f64-vec-ref b (fx+ i 1)) (f64-vec-set out i value)))
+            (forward (solve b l n r j j nil value (f64-vec-set out i value)))
+            ((fx> j 0) (let ((next (f64-vec-ref out (fx- i 1))))
+                         (solve b l n r (fx- j 1) last nil next (f64-vec-set out i value))))
+            ((fx= (fx+ r n) (f64-vec-len out)) (f64-vec-set out i value))
+            (t (solve b l n (fx+ r n) 0 0 t (f64-vec-ref b (fx+ r n)) (f64-vec-set out i value))))))))
+
+  ;; Right-solves X S=B with the supplied strictly positive Cholesky factor of S.
+  (def right-solve ((b f64-vec) (l f64-vec) (n i64)) -> f64-vec
+    (solve b l n 0 0 0 t (f64-vec-ref b 0) (f64-vec-make (f64-vec-len b) 0.0)))
+
+  ;; Adds one log diagonal at a time instead of forming a potentially overflowing determinant.
+  (def- logs ((l f64-vec) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i (f64-vec-len l)) acc
+      (logs l n (fx+ i (fx+ n 1)) (f64+ acc (math/log (f64-vec-ref l i))))))
+
+  ;; Returns log(det(S)) from S's strictly positive Cholesky factor.
+  (def logdet ((l f64-vec) (n i64)) -> f64 (f64* 2.0 (logs l n 0 0.0))))

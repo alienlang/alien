@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 43 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1804,6 +1804,53 @@ export function xaBeX64RotateSelftest(): unknown {
     return true;
   } else {
     throw new Error("x64 selftest: 64-bit rotate idiom (ror r64) regression");
+  }
+}
+
+/** Helper: build a stub AIR-L instruction with op and optional symbolic callee arg. */
+// local
+function xaBeX64StNhrIns(op: unknown, callee: unknown): unknown {
+  return xaAirMkInst(null, op, ((callee === null) ? null : [[sym("imm-sym"), callee]]), null, null, null);
+}
+
+/** Helper: build a minimal one-block AIR-L function from an explicit instruction list. */
+// local
+function xaBeX64StNhrFn(name: unknown, insts: unknown): unknown {
+  return xaAirMkFn(
+    name,
+    null,
+    null,
+    null,
+    null,
+    [xaAirMkBlk(null, null, null, insts, xaAirMkTerm(sym("ret"), null, null, null), null)],
+    null,
+    null,
+    null,
+    null
+  );
+}
+
+/** Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers. */
+export function xaBeX64NhrHardenSelftest(): unknown {
+  const fnPure = xaBeX64StNhrFn("nhr_pure", null);
+  const fnOkcall = xaBeX64StNhrFn("nhr_okcall", [xaBeX64StNhrIns(sym("call"), "nhr_pure")]);
+  const fnSbuf = xaBeX64StNhrFn("nhr_sbuf", [xaBeX64StNhrIns(sym("call.rt"), "rt_w1d_strbuf_writable")]);
+  const fnEq = xaBeX64StNhrFn("nhr_eq", [xaBeX64StNhrIns(sym("call.rt"), "rt_b_equal")]);
+  const fnMap = xaBeX64StNhrFn("nhr_map", [xaBeX64StNhrIns(sym("call.rt"), "rt_b_map_get")]);
+  const fnAr = xaBeX64StNhrFn("nhr_ar", [xaBeX64StNhrIns(sym("l.arena.enter"), null)]);
+  const fnBadcall = xaBeX64StNhrFn("nhr_badcall", [xaBeX64StNhrIns(sym("call"), "nhr_eq")]);
+  const m = xaBeX64ComputeNhrFns([fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall]);
+  if ((al_truthy(m) &&
+    m.has("nhr_pure") &&
+    m.has("nhr_okcall") &&
+    (!m.has("nhr_sbuf")) &&
+    (!m.has("nhr_eq")) &&
+    (!m.has("nhr_map")) &&
+    (!m.has("nhr_ar")) &&
+    (!m.has("nhr_badcall")))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: no-heap-regs hardening regression");
   }
 }
 

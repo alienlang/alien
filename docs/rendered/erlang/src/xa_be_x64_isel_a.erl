@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8]).
+-export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8]).
 
 %% Emit prologue + entry parameter setup
 %% Push `cnt` tagged-nil (7) qwords in a counted prologue to zero-initialize GC spill/staging slots.
@@ -1733,10 +1733,10 @@ xa_be_x64_store_to_mem(Ty, BaseReg, Disp, OpVal, ScP, LocMap, Vmap, Fr, DataMap,
                 T0 = xa_be_x64_pick_xmm_temp(nil),
                 Tmp1 = xa_be_x64_fr_tmp1(Fr),
                 _Th1 = St,
-                _Th2 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(Fr, 5, Tmp1, T0), _Th1),
+                _Th2 = xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp1, T0, _Th1),
                 _Th3 = xa_be_x64_load_op_xmm(OpVal, T0, LocMap, Vmap, Fr, DataMap, _Th2),
                 _Th4 = xa_be_x64_emit([96, BaseReg, Disp, T0], _Th3),
-                xa_be_x64_emit(xa_be_x64_xmm_rest_ins(Fr, T0, 5, Tmp1), _Th4)
+                xa_be_x64_emit_xmm_tmp_rest(Fr, T0, 5, Tmp1, _Th4)
         end;
         false -> case (Ty =:= "f32") of
             true -> NeedCvt = ((not al_truthy(VVarP)) andalso (not (xa_air_v_op_tag(OpVal) =:= 'imm-i'))),
@@ -1745,7 +1745,7 @@ xa_be_x64_store_to_mem(Ty, BaseReg, Disp, OpVal, ScP, LocMap, Vmap, Fr, DataMap,
                 false ->
                     T0_1 = xa_be_x64_pick_xmm_temp(nil),
                     Tmp1_1 = xa_be_x64_fr_tmp1(Fr),
-                    S0 = xa_be_x64_emit(xa_be_x64_xmm_save_ins(Fr, 5, Tmp1_1, T0_1), St),
+                    S0 = xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp1_1, T0_1, St),
                     S1 = xa_be_x64_load_op_xmm(OpVal, T0_1, LocMap, Vmap, Fr, DataMap, S0),
                     S2 = case al_truthy(NeedCvt) of
                         true -> xa_be_x64_emit([117, T0_1, T0_1], S1);
@@ -1753,7 +1753,7 @@ xa_be_x64_store_to_mem(Ty, BaseReg, Disp, OpVal, ScP, LocMap, Vmap, Fr, DataMap,
                     end,
                     _Th1_1 = S2,
                     _Th2_1 = xa_be_x64_emit([115, BaseReg, Disp, T0_1], _Th1_1),
-                    xa_be_x64_emit(xa_be_x64_xmm_rest_ins(Fr, T0_1, 5, Tmp1_1), _Th2_1)
+                    xa_be_x64_emit_xmm_tmp_rest(Fr, T0_1, 5, Tmp1_1, _Th2_1)
             end;
             false -> case (Ty =:= "b1") of
                 true -> case (not (BaseReg =:= 11)) of
@@ -2618,16 +2618,35 @@ xa_be_x64_plan_max_raw(Plan, Mx) ->
 %% Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 %% preserve into its save slot (GPRs by mov, FP values by movsd).
 xa_be_x64_emit_csp_saves_cold(Saves, Fr, St) ->
+    xa_be_x64_emit_csp_saves_in(true, Saves, Fr, St).
+
+%% Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
+%% reset to nil so no stale root outlives the call.
+xa_be_x64_emit_csp_restores_cold(Saves, Fr, St) ->
+    xa_be_x64_emit_csp_restores_in(true, Saves, Fr, St).
+
+%% Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
+xa_be_x64_emit_in(ColdP, Ins, St) ->
+    case al_truthy(ColdP) of
+        true -> xa_be_x64_emit_cold(Ins, St);
+        false -> xa_be_x64_emit(Ins, St)
+    end.
+
+%% Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+%% the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+xa_be_x64_emit_csp_saves_in(ColdP, Saves, Fr, St) ->
     case (Saves =:= nil orelse Saves =:= []) of
         true -> St;
         false ->
             Sv = al_car(Saves),
             Rx = xa_be_x64_resolve_loc(al_nth(0, Sv), Fr),
             Sx = xa_be_x64_resolve_loc(al_nth(1, Sv), Fr),
-            xa_be_x64_emit_csp_saves_cold(
+            xa_be_x64_emit_csp_saves_in(
+                ColdP,
                 al_cdr(Saves),
                 Fr,
-                xa_be_x64_emit_cold(
+                xa_be_x64_emit_in(
+                    ColdP,
                     case (al_car(Rx) =:= xmm) of
                         true -> [96, 5, al_cdr(Sx), al_cdr(Rx)];
                         false -> [3, 5, al_cdr(Sx), al_cdr(Rx)]
@@ -2637,31 +2656,56 @@ xa_be_x64_emit_csp_saves_cold(Saves, Fr, St) ->
             )
     end.
 
-%% Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
-%% reset to nil so no stale root outlives the call.
-xa_be_x64_emit_csp_restores_cold(Saves, Fr, St) ->
+%% Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+%% stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+xa_be_x64_emit_csp_restores_in(ColdP, Saves, Fr, St) ->
     case (Saves =:= nil orelse Saves =:= []) of
         true -> St;
         false ->
             Sv = al_car(Saves),
             Rx = xa_be_x64_resolve_loc(al_nth(0, Sv), Fr),
             Sx = xa_be_x64_resolve_loc(al_nth(1, Sv), Fr),
-            St1 = xa_be_x64_emit_cold(
+            St1 = xa_be_x64_emit_in(
+                ColdP,
                 case (al_car(Rx) =:= xmm) of
                     true -> [95, al_cdr(Rx), 5, al_cdr(Sx)];
                     false -> [2, al_cdr(Rx), 5, al_cdr(Sx)]
                 end,
                 St
             ),
-            xa_be_x64_emit_csp_restores_cold(
+            xa_be_x64_emit_csp_restores_in(
+                ColdP,
                 al_cdr(Saves),
                 Fr,
                 case al_truthy(xa_air_ra_gc_slot_p(al_nth(1, Sv))) of
-                    true -> xa_be_x64_emit_cold([142, 5, al_cdr(Sx), 7], St1);
+                    true -> xa_be_x64_emit_in(ColdP, [142, 5, al_cdr(Sx), 7], St1);
                     false -> St1
                 end
             )
     end.
+
+%% Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+%% (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+xa_be_x64_lower_inst_op_c(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, DataMap, LocMap, Vmap, Fr, Valtbl, HasD0, D0, D0Ty, D0Xloc) ->
+    Saves = xa_be_x64_csp_saves(Ctx, Ipos),
+    xa_be_x64_emit_csp_restores_in(
+        nil,
+        Saves,
+        Fr,
+        xa_be_x64_lower_call_op(
+            Ins,
+            Ctx,
+            xa_be_x64_emit_csp_saves_in(nil, Saves, Fr, St),
+            Opstr,
+            Args,
+            Dsts,
+            DataMap,
+            LocMap,
+            Vmap,
+            Fr,
+            Valtbl
+        )
+    ).
 
 %% Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 xa_be_x64_emit_alloc_hdr(RDst, Hdr, St) ->

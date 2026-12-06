@@ -150,7 +150,7 @@ Defines 3 clean jobs: `linux-x64` (full suite + Wasm32 Node/Bun + Win64 COFF + A
 
 ### 4.3 Sound Copying GC & Shadow-Stack Reload Protocol
 To guarantee **100% soundness under moving Cheney copying GC** (zero dangling from-space pointers!):
-1. Every Wasm function that contains at least one safepoint (`l.alloc`, `l.call`, `l.call.ind`, `l.call.rt` that may allocate, or `call.ext` that may reenter) reserves `K` shadow-stack slots on entry (checking `$shadow_sp + K*8 <= SHADOW_LIMIT`, trapping cleanly on overflow) and **zero-initializes** all `K` slots (`0` = fixnum 0 / non-pointer).
+1. Every Wasm function that contains at least one safepoint (`l.alloc`, `l.call`, `l.call.ind`, `l.call.rt` that may allocate, or `call.ext` that may reenter; a direct call to a function of the no-collection set of section 4.5 is not one) reserves `K` shadow-stack slots on entry (checking `$shadow_sp + K*8 <= SHADOW_LIMIT`, trapping cleanly on overflow) and **zero-initializes** all `K` slots (`0` = fixnum 0 / non-pointer).
 2. **Spill-before & Reload-after every safepoint**:
    - Every SSA `val` value live across a safepoint is assigned a shadow-stack slot `s_i`.
    - Immediately **before** the safepoint, live `val` locals are stored into `[frame_shadow_base + s_i*8]`.
@@ -176,6 +176,14 @@ To guarantee **100% soundness under moving Cheney copying GC** (zero dangling fr
 - **CFG Structuring**: Simple single-block / acyclic `if` emit direct Wasm control flow; general CFGs emit the canonical `loop` + nested `block` + `br_table $pc` dispatcher (handling irreducible loops, phi edge copies, and self-TCO with O(1) Wasm call stack!).
 - **Live Verification**: Executed LIVE in **Node v24 (V8)** AND **Bun 1.4.2 (JSC)** (with `[SKIP]` preflight if absent), validating `WebAssembly.validate`, forced GC-after-every-alloc stress, nested closures, WASI stdout, host imports/exports, and differential parity against native x86-64 `-O1`/`-O2`!
 
+
+### 4.5 Code Size and Speed Passes (`src/xa_be_wasm.aln`, `src/xa_be_wasm_isel.aln`, `src/xa_obj_wasm.aln`)
+- **Body post-pass** (`xa-obj-wasm-pp-body`): every function body is decoded instruction by instruction (an unknown opcode is a compile error, so immediates are never mistaken for opcodes). `local.set x; local.get x` becomes `local.tee x`, or nothing when that get is the only read of `x`; an integer compare followed by `i32.eqz` becomes the inverse compare; locals that are never touched are dropped and the most used ones take the indices below 128 (one-byte LEB).
+- **Shared trap block**: a failed bounds check is a `br_if` into one block per function that calls `rt_wasm_oob_trap` (branch labels that leave the body are shifted past the wrapper), and the check compares `addr - 4096` against per-width limit globals (`$memlim4k - nb`, resynced on every memory growth). A load or store with a nonzero constant offset `k` adds `k - 4096` and puts the 4096 back in its memarg offset.
+- **Dead-function shaking** (`xa-obj-wasm-pp-shake`): functions that no export, closure table slot or start function reaches are dropped after code generation, renumbering calls, exports, table elements and the name section.
+- **No-collection calls** (`xa-be-wasm-nogc-set`): a function collects when it has a safepoint other than a direct call to a known function, or calls or tail-calls one that collects (closure, host and unknown callees always collect). Direct calls to the other functions are not safepoints, so live `val`s are neither spilled nor reloaded around them.
+- **Branches**: a forward, argument-free conditional edge is a single `br_if`; when the true side falls through, the false side gets an inverted `br_if`.
+- On `examples/alien_os` (`--target wasm32-web -O2`) these passes cut the module from 894,005 B to 629,460 B (code section 771,720 B to 509,218 B, gzip -9 281,518 B to 200,856 B).
 ---
 
 ## 5. Track D — Phase 3B: Windows x86-64 (`x86-64-pc-windows-msvc`)

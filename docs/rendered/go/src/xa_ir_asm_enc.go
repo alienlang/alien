@@ -4681,12 +4681,13 @@ func xaObjX64UnwChkTailPushes(fn any, insts any) any {
 	}
 }
 
-// True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
-// mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+// True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+// sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
 func xaObjX64UnwPrologOpP(ins any) any {
 	op := alHead(ins)
 	return ((op == 18) ||
 		(op == 20) ||
+		(op == 182) ||
 		((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) ||
 		((op == 12) && (nth(1, ins) == 4) && (nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)) ||
 		((op == 14) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) ||
