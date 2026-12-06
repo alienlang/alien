@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 186 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2190,6 +2190,19 @@ function xalListKindP(k) {
   return (pairp(k) ? xalnTagP(k, sym("list")) : null);
 }
 
+/** Tests whether an internal type-kind descriptor represents a typed nullable `(? T)` (`Option <LeanType>`). */
+function xalOptKindP(k) {
+  return (
+    pairp(k)
+      ? (
+        al_truthy(xalnTagP(k, sym("opt")))
+          ? (pairp(tail(k)) && al_bool((tail(tail(k)) === null)))
+          : null
+      )
+      : null
+  );
+}
+
 /** Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind. */
 function xalKindTargs(k) {
   if ((pairp(k) &&
@@ -2311,6 +2324,23 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
       (tlen === 1n) &&
       ((!(xalVecLenLitP(head(targs)) === null)) || al_truthy(xalT12LenSymP(head(targs)))))) {
       return sym("u8vec");
+    } else if (((allowAval === null) &&
+      al_equal(hs, "vec") &&
+      (tlen === 2n) &&
+      al_truthy(xalT12LenSymP(head(tail(targs)))))) {
+      return sym("bvec");
+    } else if (((allowAval === null) && al_equal(hs, "?") && (tlen === 1n))) {
+      const ik = xalTypeKindIn(head(targs), tpEnv, smap, dmap, null);
+      if (((!(ik === null)) &&
+        (al_eq(ik, sym("int")) ||
+          al_eq(ik, sym("str")) ||
+          al_eq(ik, sym("float")) ||
+          al_eq(ik, sym("sym")) ||
+          al_truthy(xalT12SymsetKindP(ik))))) {
+        return [sym("opt"), ik];
+      } else {
+        return null;
+      }
     } else if (((al_equal(hs, "vec") && ((tlen === 1n) || (tlen === 2n))) ||
       ((al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "pid")) && (tlen === 1n)) ||
       ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)) ||
@@ -2449,11 +2479,24 @@ function xalKindLeanTypeInner(k, topP) {
     } else {
       return "(List Int)";
     }
+  } else if (al_eq(k, sym("bvec"))) {
+    if (al_truthy(topP)) {
+      return "List AVal";
+    } else {
+      return "(List AVal)";
+    }
   } else if ((al_eq(k, sym("f32vec")) || al_eq(k, sym("f64vec")))) {
     if (al_truthy(topP)) {
       return "List Float";
     } else {
       return "(List Float)";
+    }
+  } else if (al_truthy(xalOptKindP(k))) {
+    const inner = ("Option " + xalKindLeanTypeInner(head(tail(k)), null));
+    if (al_truthy(topP)) {
+      return inner;
+    } else {
+      return ("(" + inner + ")");
     }
   } else if (al_truthy(xalListKindP(k))) {
     const inner = ("List " + xalKindLeanTypeInner(head(tail(k)), null));
@@ -3580,6 +3623,7 @@ function xalVecLenExprSym(expr, vt) {
       al_truthy(xalnTagP(expr, sym("i32-vec-len"))) ||
       al_truthy(xalnTagP(expr, sym("u8-vec-len"))) ||
       al_truthy(xalnTagP(expr, sym("f32-vec-len"))) ||
+      al_truthy(xalnTagP(expr, sym("vec-len"))) ||
       al_truthy(xalnTagP(expr, sym("len")))))) {
     return xalVecBaseSym(nth(1n, expr), vt);
   } else {

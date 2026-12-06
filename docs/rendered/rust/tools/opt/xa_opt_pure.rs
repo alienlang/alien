@@ -91,6 +91,8 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec") {
         true
+    } else if __xar_case_k == sym("vec-make") {
+        true
     } else if __xar_case_k == sym("car") {
         true
     } else if __xar_case_k == sym("cdr") {
@@ -132,6 +134,8 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
     } else if __xar_case_k == sym("f64>") {
         true
     } else if __xar_case_k == sym("f64=") {
+        true
+    } else if __xar_case_k == sym("f64-vec-make") {
         true
     } else if __xar_case_k == sym("f32-vec-make") {
         true
@@ -1074,10 +1078,9 @@ fn xao_refine_preds_p(ps: Val) -> bool {
 }
 
 /// A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
-/// qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
-/// shadow only the declaration whose own target is being read right now, which `visiting` carries: in
-/// `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
-/// refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+/// qualified name, a builtin type name or a declared nominal `struct`/`data` name would make the form an ordinary
+/// applied type instead. Type aliases are per-declaration and do not block binders in other aliases, so
+/// `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly.
 // local
 fn xao_refine_binder_p(b: Val, cur_al: Val, visiting: Val) -> bool {
     if al_truthy(&(xao_non_nil_sym_p(b))) {
@@ -1097,7 +1100,13 @@ fn xao_refine_binder_p(b: Val, cur_al: Val, visiting: Val) -> bool {
                                         (!al_truthy(&(xao_builtin_type_ctor_p(s)))) &&
                                         (
                                             cur_al.is_none() ||
-                                            ((!cur_al.contains_key(s)) || ((!visiting.is_none()) && visiting.contains_key(s)))
+                                            (
+                                                (!cur_al.contains_key(s)) ||
+                                                (
+                                                    (!(al_eq(al_at(cur_al.get(s), 0), sym("nominal")))) ||
+                                                    ((!visiting.is_none()) && visiting.contains_key(s))
+                                                )
+                                            )
                                         )
                                     )
                                 )

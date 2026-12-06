@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 22 structs | 79 effectful]
+# [Alien pure view (python) | 129 fns, 23 structs | 79 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1377,13 +1377,33 @@ def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q
         case _:
             return acr_reload__mod_actor_loop(spec)
 
+# Startup handshake from a newly spawned module actor after trap-exit is armed.
+@dataclass(frozen=True)
+class AcrReload__ModReadyAck(Generic[S, Q, R, K, X]):
+    who: AcrReload__ModActorPid[S, Q, R, K, X]
+
+AcrReload__ModActorReady = AcrReload__ModReadyAck[S, Q, R, K, X]
+
 # Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
 # servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 # dispatcher (and with it every other server on the version) down; the exit notices are discarded.
+# Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
 # local
 # !caps: (!io !actors !try !e)
 def acr_reload__spawn_mod_actor[S, Q, R, K, X](spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> AcrReload__ModActorPid[S, Q, R, K, X]:
-    return spawn((lambda : (sup.trap_exit(True), acr_reload__mod_actor_loop(spec))[-1]), None)
+    caller: Pid[AcrReload__ModActorReady[S, Q, R, K, X]] = self()
+    mp = spawn(
+        (lambda : (sup.trap_exit(True), (lambda me: send(caller, AcrReload__ModReadyAck(me)))(self()), acr_reload__mod_actor_loop(spec))[-1]),
+        None
+    )
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return mp
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrReload__ModReadyAck(who) if al_equal(who, mp):
+                return mp
 
 # Synchronous request protocol for the versioned code registry GenServer.
 @dataclass(frozen=True)

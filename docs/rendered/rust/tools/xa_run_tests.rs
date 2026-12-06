@@ -2625,6 +2625,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
         "bench/linalg_fft/run_bench.aln",
+        "bench/bzip2_xz/run.aln",
+        "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
         "bench/audio/bench_audio.aln",
         "bench/tsdb/run.aln",
@@ -2632,7 +2634,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/tsdb/fixtures.aln",
         "bench/search/run.aln",
         "bench/search/bm25_alien.aln",
-        "bench/search/hnsw_alien.aln"
+        "bench/search/hnsw_alien.aln",
+        "bench/raster/scene.aln",
+        "bench/raster/run.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2658,6 +2662,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/air_m6_selfhost.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
+        "tests/exp_bzip2_xz_test.aln",
+        "tests/exp_bzip2_xz_edge_test.aln",
+        "tests/run_exp_bzip2_xz_oracle.aln",
         "tests/exp_script_pure_test.aln",
         "tests/exp_script_os_test.aln",
         "tests/exp_script_raises_test.aln",
@@ -2792,7 +2799,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_xlsx_test.aln",
         "tests/exp_xlsx_regress_test.aln",
         "tests/exp_xlsx_hostile_test.aln",
-        "tests/exp_xlsx_oracle_test.aln"
+        "tests/exp_xlsx_oracle_test.aln",
+        "tests/exp_raster_test.aln",
+        "tests/exp_raster_hostile_test.aln"
     ];
     append(
         src_fs,
@@ -2888,6 +2897,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prop"]), env_s, wd, None),
         xrt_cmd_job("exp-regex-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["regex"]), env_s, wd, None),
         xrt_cmd_job("exp-deflate-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["deflate"]), env_s, wd, None),
+        xrt_cmd_job("exp-bzip2-xz-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bzip2xz"]), env_s, wd, None),
         xrt_cmd_job("exp-crypto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["crypto"]), env_s, wd, None),
         xrt_cmd_job("exp-webauth-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["webauth"]), env_s, wd, None),
         xrt_cmd_job("exp-wasm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wasm"]), env_s, wd, None),
@@ -2937,7 +2947,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsdb"]), env_s, wd, None),
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geo"]), env_s, wd, None),
-        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None)
+        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None),
+        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None)
     ]
 }
 

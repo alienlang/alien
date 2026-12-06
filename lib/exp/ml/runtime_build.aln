@@ -79,10 +79,10 @@
 
   ;; Builds shared C11 flags for both native and portable daemon builds, with extra link inputs.
   ;; UBSan failures are fatal; floating-point contraction stays disabled in both modes.
-  (def- daemon-compile-flags ((src-path str) (out-path str) (asan-p bool) (extra (list str))) -> (list str)
+  (def- daemon-compile-flags ((src-path str) (out-path str) (asan-p bool) (extra (list str)) (darwin bool)) -> (list str)
     (append (sanitizer-flags asan-p)
-            (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
-                    (append extra (list "-o" out-path "-pthread" "-ldl" "-lm")))))
+            (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
+            extra (list "-o" out-path) (if darwin nil (list "-pthread" "-ldl" "-lm"))))
 
   ;; Returns t iff the host kernel reports Darwin (macOS), where the Metal backend is linked.
   (def- darwin-host-p () -> bool (!fs-ro !exec)
@@ -91,9 +91,9 @@
 
   ;; On Darwin, compiles ext/ml/rt_metal_ops.m (ARC, same sanitizers as the daemon) and returns
   ;; (ok . link-args); (ok . nil) on other hosts; (err . msg) when the Objective-C compile fails.
-  (def- darwin-metal-link-args ((cc str) (src-path str) (out-path str) (asan-p bool)) -> (pair sym any) (!fs-ro !exec)
+  (def- darwin-metal-link-args ((cc str) (src-path str) (out-path str) (asan-p bool) (darwin bool)) -> (pair sym any) (!fs-ro !exec)
     (let ((m-src (cat (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c"))) "rt_metal_ops.m")))
-      (if (or (not (darwin-host-p)) (not (sh/file-p m-src)))
+      (if (or (not darwin) (not (sh/file-p m-src)))
         (cons 'ok nil)
         (let* ((obj (cat out-path ".rt_metal_ops.o"))
                (opt (if asan-p (list "-O1" "-g") (list "-O2")))
@@ -106,16 +106,23 @@
             (cons 'ok (list obj "-framework" "Metal" "-framework" "Foundation"))
             (cons 'err (cat "rt_metal_ops.m failed to compile with " cc ": " (at res 2))))))))
 
+  ;; Links the Vulkan adapter when building the runtime; its loader remains a runtime-only dependency.
+  (def- vulkan-link-args ((src-path str)) -> (list str)
+    (let ((dir (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c")))))
+      (list "-DALIEN_ML_WITH_VULKAN" (cat dir "rt_vulkan_dispatch.c") (cat dir "rt_vulkan_ops.c"))))
+
   ;; Tries each compiler with native ISA flags first, then with portable flags, returning the last error.
   ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
   (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!fs-ro !exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
       (let* ((cc (car ccs))
-             (mtl (darwin-metal-link-args cc src-path out-path asan-p)))
+             (darwin (darwin-host-p))
+             (mtl (darwin-metal-link-args cc src-path out-path asan-p darwin)))
         (if (not (eq (car mtl) 'ok))
           (try-compile-daemon (cdr ccs) src-path out-path asan-p (cdr mtl))
-          (let* ((flags (daemon-compile-flags src-path out-path asan-p (cdr mtl)))
+          (let* ((flags (daemon-compile-flags src-path out-path asan-p
+                          (append (vulkan-link-args src-path) (cdr mtl)) darwin))
                  (native (if asan-p (list "-O1" "-g" "-march=native") (list "-O3" "-march=native")))
                  (res (sh/exec-cmd (cons cc (cons "-std=c11" (append native flags))) "")))
             (if (fx= (at res 0) 0)

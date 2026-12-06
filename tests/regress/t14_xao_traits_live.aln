@@ -1,0 +1,73 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 live: a trait-constrained generic called across separately compiled `--xao-cache` units. Unit A (module
+;; `t14lib`) publishes `sort-ord` with its private template closure as `__xa_tgen_meta` records; units B and C both
+;; instantiate `t14lib/sort-ord__xat_i64` (one symbol, folded at link) and C also the `str` specialization; unit D
+;; instantiates it at a struct whose `(impl (a/Ord MyRec) ...)` only D declares. The final link used to report
+;; `Unresolved symbols (1): xfn:t14lib/sort-ord`.
+
+;; Unit A: trait, impls, a public constrained generic over private templates and private linked helpers.
+(def- t14-lib () -> str
+  (string-join
+    (list "(module t14lib (export Ord cmp sort-ord show-max)"
+      "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))"
+      "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))"
+      "  (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))"
+      "  (def- (insert-ord (a Ord)) ((x a) (ys (list a))) -> (list a)"
+      "    (cond ((null ys) (list x)) ((<= (cmp x (car ys)) 0) (cons x ys)) (t (cons (car ys) (insert-ord x (cdr ys))))))"
+      "  (def- (count-up a) ((xs (list a)) (n i64)) -> i64 (if (null xs) n (count-up (cdr xs) (+ n 1))))"
+      "  (def- (sort-loop (a Ord)) ((xs (list a)) (acc (list a))) -> (list a)"
+      "    (if (null xs) acc (sort-loop (cdr xs) (insert-ord (car xs) acc))))"
+      "  (def- (say a) ((x a)) -> a !io (progn (if nil (print x) nil) x))"
+      "  (def (show-max (a Ord)) ((x a) (y a)) -> a !io (say (if (>= (cmp x y) 0) x y)))"
+      "  (def (sort-ord (a Ord)) ((xs (list a))) -> (list a) (if (< (count-up xs 0) 2) xs (sort-loop xs nil))))"
+      "")
+    "\n"))
+
+;; Unit B: the entry point, an `i64` instance and the effectful `show-max` instance.
+(def- t14-b () -> str
+  (cat "(import t14lib :as a)\n"
+    "(def main () !io (progn (print (list (a/sort-ord (list 3 1 2)) (c-run) (d-run) (a/show-max 4 9))) 0))\n"))
+
+;; Unit C: the same `i64` instances as unit B (`sort-ord` and the effectful `show-max`), plus a `str` instance.
+(def- t14-c () -> str
+  (cat "(import t14lib :as a)\n"
+    "(def c-run () -> list !io (list (a/sort-ord (list 9 4)) (a/sort-ord (list \"bb\" \"a\")) (a/show-max 2 5)))\n"))
+
+;; Unit D: a struct and its own impl of the sibling trait, instantiating the template at that struct.
+(def- t14-d () -> str
+  (string-join
+    (list "(import t14lib :as a)" "(struct MyRec (k i64) (tag str))"
+      "(impl (a/Ord MyRec) (def cmp ((x MyRec) (y MyRec)) -> i64 (- (MyRec-k x) (MyRec-k y))))"
+      "(def- tags ((rs (list MyRec)) (acc (list str))) -> (list str)"
+      "  (if (null rs) (reverse acc) (tags (cdr rs) (cons (MyRec-tag (car rs)) acc))))"
+      "(def d-run () -> (list str) (tags (a/sort-ord (list (make-MyRec 3 \"c\") (make-MyRec 1 \"a\") (make-MyRec 2 \"b\"))) nil))"
+      "")
+    "\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t14-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Writes the four units and their manifest, builds and runs `main` through the incremental XAO cache.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t14_live_" (str (sys-time-ns))))
+         (_md (t14-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (t14-lib)))
+         (_w2 (write-file (cat dir "/b.aln") (t14-b)))
+         (_w3 (write-file (cat dir "/c.aln") (t14-c)))
+         (_w4 (write-file (cat dir "/d.aln") (t14-d)))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (list (cat dir "/a.aln") (cat dir "/b.aln") (cat dir "/c.aln") (cat dir "/d.aln") "") "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t14-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (res (list (t14-has out "((1 2 3) ((4 9) (\"a\" \"bb\") 5) (\"a\" \"b\" \"c\") 9)")
+                    (not (t14-has out "Unresolved symbols"))
+                    (not (t14-has out "ERROR"))))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

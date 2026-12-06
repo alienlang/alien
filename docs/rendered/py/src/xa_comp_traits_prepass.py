@@ -602,8 +602,9 @@ def xa_scan_top_raw(forms, mod):
             elif (pairp(f) and al_equal(head(f), sym("defvar"))):
                 return xa_scan_defvar(f, rem, mod)
             else:
+                f1 = xa_ref_lower_asserts(f, xa_cmod_contracts_p(mod))
                 v = tail(tail(tail(mod)))
-                mod2 = xa_cmod_with_v(mod, map_put(v, 4, cons(f, al_at(v, 4))))
+                mod2 = xa_cmod_with_v(mod, map_put(v, 4, cons(f1, al_at(v, 4))))
                 return xa_scan_top_raw(rem, mod2)
 
 # Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
@@ -1266,7 +1267,7 @@ def xa_scan_defun(f, isloc, rem, mod):
     reqs = xa_append_fast(preqs, head(cr))
     enss = (nth(1, cr) if (retpred is None) else cons(retpred, nth(1, cr)))
     decs = nth(2, cr)
-    real_body = nth(3, cr)
+    real_body = xa_ref_lower_asserts(nth(3, cr), xa_cmod_contracts_p(mod))
     hascon = (
         al_bool((not (reqs is None))) or
         (al_bool((not (enss is None))) or al_bool((not (decs is None))))
@@ -2476,7 +2477,8 @@ def xa_shake_mod_opts(mod, force_2, include_std_roots):
             else None
         )
         tfn = xa_cmod_trace_fn(mod)
-        stds = (cons("xa-std-json-str", stds0) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds0)
+        stds1 = (cons("xa-std-json-str", stds0) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds0)
+        stds = xa_append_fast(xa_tgx_keep(mod), stds1)
         r0 = xa_shake_seed_names(stds, funs, None, None)
         roots = exps
         if (roots is None):

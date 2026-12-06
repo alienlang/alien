@@ -1853,20 +1853,24 @@ function xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang) {
     } else {
       return ("al_vec_ref(" + v0 + ", " + i + ")");
     }
-  } else if ((al_truthy(xarPjtrMStrIn(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) &&
+  } else if ((al_truthy(xarPjtrMStrIn(hn, "vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) &&
     (n === 2n))) {
     const cnt = xarRenderExpr(head(args), env, stbl, lang);
     const fill = xarRenderExpr(head(tail(args)), env, stbl, lang);
-    const jsCtor = xarPjtrMStrCase(hn, "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(null));
+    const jsCtor = xarPjtrMStrCase(hn, "f64-vec-make"("Float64Array"), "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(null));
     return xarLangCase(
       lang,
-      ("([" + fill + "] * " + xarWrapRecv(cnt) + ")"),
+      ("([" + (al_equal(hn, "f64-vec-make") ? ("float(" + fill + ")") : fill) + "] * " + xarWrapRecv(cnt) + ")"),
       (
         (jsCtor === null)
           ? ("new Array(al_idx(" + cnt + ")).fill(" + fill + ")")
-          : ("new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (al_truthy(xarStrEq2(hn, "u8-vec-make", "i32-vec-make")) ? ("Number(" + fill + ")") : fill) + ")")
+          : ("new " + jsCtor + "(al_idx(" + cnt + ")).fill(" + (
+            al_truthy(xarPjtrMStrIn(hn, "u8-vec-make", "i32-vec-make", "f64-vec-make"))
+              ? ("Number(" + fill + ")")
+              : fill
+          ) + ")")
       ),
-      ("vec![" + fill + "; (" + cnt + ") as usize]")
+      ("vec![" + (al_equal(hn, "f64-vec-make") ? ("(" + fill + ") as f64") : fill) + "; (" + cnt + ") as usize]")
     );
   } else if ((al_truthy(xarPjtrMStrIn(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list")) &&
     (n === 1n))) {
