@@ -360,12 +360,31 @@
       (check "python zlib hello" (ok-is (z/zlib-decompress (unhex "789ccb48cdc9c95728cf2fca4901001a0b045d")) "hello world"))
       (check "python gzip hello" (ok-is (z/gzip-decompress (unhex "1f8b08000000000000ffcb48cdc9c95728cf2fca49010085114a0d0b000000")) "hello world")))))
 
-;; Hand-built fixed blocks with overlapping and maximum-distance matches.
+;; Hand-built dynamic block with 10-bit literal/EOB codes and a 7-bit distance code. Both need a subtable.
+(def- dyn-long-codes () -> str
+  (let* ((ll (lens-with 258 (list (cons 0 1) (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 5)
+                                  (cons 5 6) (cons 6 7) (cons 7 8) (cons 257 9) (cons 65 10) (cons 256 10))))
+         (w (dyn-head ll (list 7 1 2 3 4 5 6 7))))
+    (bdone (bcode (bcode (bcode (bcode w 1022 10) 510 9) 126 7) 1023 10))))
+
+;; Repeats the short codes A (0) and B (10) to exercise fused literal lookup and a page boundary.
+(def- short-literal-pairs ((w Bw) (k i64)) -> Bw
+  (if (fx= k 0) w (short-literal-pairs (bcode (bput w 0 1) 2 2) (fx- k 1))))
+
+;; A complete dynamic literal tree permits packed pairs, while the EOB must still return to the checked path.
+(def- dyn-literal-pairs () -> str
+  (let* ((ll (lens-with 257 (list (cons 65 1) (cons 66 2) (cons 256 2))))
+         (w (short-literal-pairs (dyn-head ll (list 0)) 2051)))
+    (bdone (bcode w 3 2))))
+
+;; Hand-built fixed blocks with overlapping, page-crossing and maximum-distance matches.
 (def- t-overlap ((tl Tally)) -> Tally
   (let* ((d1 (bdone (fx-lit (fx-lit (fx-start t) 97) 285)))
          (d1b (bdone (fx-lit (bcode (fx-lit (fx-lit (fx-start t) 97) 285) 0 5) 256)))
          (d2 (bdone (fx-lit (bcode (fx-lit (fx-str (fx-start t) "ab" 0) 264) 1 5) 256)))
          (d3 (bdone (fx-lit (bcode (fx-lit (fx-str (fx-start t) "xyz" 0) 261) 2 5) 256)))
+         (prefix (cat (rep "q" 4090) "abcde"))
+         (cross (bdone (fx-lit (bput (bcode (fx-lit (fx-str (fx-start t) prefix 0) 262) 4 5) 0 1) 256)))
          (pat (noise 11 32768))
          (stored (cat (unhex "000080ff7f") pat))
          (far (cat stored (bdone (fx-lit (bput (bcode (fx-lit (fx-start t) 259) 29 5) 8191 13) 256)))))
@@ -374,6 +393,11 @@
       (check "distance 1 run (length 258)" (ok-is (z/deflate-decompress d1b) (rep "a" 259)))
       (check "distance 2 overlap" (ok-is (z/deflate-decompress d2) "abababababab"))
       (check "distance 3 overlap" (ok-is (z/deflate-decompress d3) "xyzxyzxyzx"))
+      (check "unaligned distance 5 crosses a page" (ok-is (z/deflate-decompress cross) (cat prefix "abcdeabc")))
+      (check "two-level literal, length and distance lookup" (ok-is (z/deflate-decompress (dyn-long-codes)) "AAAA"))
+      (check "long Huffman codes cannot consume truncated bits" (prefixes-rejected (dyn-long-codes) 0))
+      (check "fused literal pairs exactly fill their cap" (ok-is (z/deflate-decompress-limit (dyn-literal-pairs) 4102) (rep "AB" 2051)))
+      (check "fused literals cannot cross the output cap" (err-is (z/deflate-decompress-limit (dyn-literal-pairs) 4101) "deflate: output exceeds limit"))
       (check "distance 32768 after a stored block" (ok-is (z/deflate-decompress far) (cat pat (sub pat 0 5)))))))
 
 ;; Malformed raw streams: block types, stored lengths, Huffman tables, codes, distances and truncations.
@@ -516,6 +540,38 @@
       (check "gzip bit flips (FHCRC): only padding bits pass"
              (let ((k (flips-accepted full 0 t d 0))) (and (fx>= k 0) (fx<= k 7)))))))
 
+;; Raw vectors for the fast decoder's output margin, distance check, literal batching and cross-lane copy.
+;; The dynamic streams end with empty fixed blocks so input lookahead does not force the critical symbol slow.
+(def- t-fast-guards ((tl Tally)) -> Tally
+  (let* ((margin (unhex (cat "ecc181000000008020d6fc2516b9" (rep "00" 37) "6009208000020820800002082080000300")))
+         ;; One-bit length and distance codes plus seven extra distance bits fit in one action.
+         (too-far (unhex (cat "0cd0010900000080a0adfd3f9117ac" (rep "aa" 74) "c2bf00020820800002082080000208208000020c00")))
+         (literals (unhex "4b4c4a4e494d4bcf0000"))
+         ;; An empty leading fixed block shifts the bit cursor so the second word can be batched.
+         (batched (unhex "022c31293925352d3d0300"))
+         (cross-lane (unhex (cat "ec9d0501003008c0b2e2f44ff0e329263d0805dddd181dccc0855101008c0dd89d95d9050c49508d45dcc0d98c54"
+                                "d1914c1d1cc48818984dd5058cd8c095cdd514d481895000111c840549058984445cdd11c4d45850d880c108c88d9"
+                                "dc1d44088411045c88400d8098c15d9d8d1c4414d8058498d054d9d11908858545415859d50c1d088140d1945055"
+                                "d1004000d81d9089d98d04cc415590140d44d0d511d855d85589815053d067c02082080000208208000020820c000")))
+         (limit "deflate: output exceeds limit"))
+    (->> tl
+      (check "fused length 258 cannot exceed remaining output room by one byte"
+             (err-is (z/deflate-decompress-limit margin 557) limit))
+      (check "fused length 258 exactly fits remaining output room"
+             (ok-is (z/deflate-decompress-limit margin 558) (rep "a" 558)))
+      (check "fused distance 383 cannot read before 300 output bytes"
+             (err-is (z/deflate-decompress-limit too-far 1024) "deflate: invalid distance too far back"))
+      (check "fixed literal word cannot write past cap 7"
+             (and (err-is (z/deflate-decompress-limit literals 7) limit)
+                  (err-is (z/deflate-decompress-limit batched 7) limit)))
+      (check "fixed literal word exactly fits cap 8"
+             (and (ok-is (z/deflate-decompress-limit literals 8) "abcdefgh")
+                  (ok-is (z/deflate-decompress-limit batched 8) "abcdefgh")))
+      (check "fused length 4 reads both live source lanes"
+             (match (z/deflate-decompress-limit cross-lane 1024)
+               ((res/Ok v) (and (fx= (len v) 307) (fx= (z/crc32 v) 3779666013) (fx= (z/adler32 v) 2322823284)))
+               ((res/Err _) nil))))))
+
 ;; Output caps: exact boundaries, wrappers, and the 100 MiB bomb at a 64 KiB cap.
 (def- t-limits ((tl Tally)) -> Tally
   (let* ((small (bomb 4000))
@@ -550,6 +606,7 @@
               (t-ratios)
               (t-python-vectors)
               (t-overlap)
+              (t-fast-guards)
               (t-raw-errors)
               (t-zlib)
               (t-gzip)
