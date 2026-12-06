@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 216" width="390" height="216" role="img" aria-label="W4: Escaped SSR HTML (pages/s)">
+  <title>W4: Escaped SSR HTML (pages/s)</title>
+  <desc>AlienWeb vs C, Go, and Node.js on escaped SafeHtml SSR throughput.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="212.0" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">W4: Escaped SSR HTML (pages/s)</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">32 clients x 100 tables (N64) · Higher is better</text>
+  <text x="16.0" y="60.0" font-size="10.6" font-weight="700" fill="#f0f6fc">AlienWeb</text>
+  <text x="370.0" y="60.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">110.4k pages/s</text>
+  <rect x="16.0" y="65.5" width="354.0" height="10.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="65.5" width="354.0" height="10.0" rx="3" fill="#2dd4bf"/>
+  <text x="16.0" y="92.0" font-size="10.6" font-weight="600" fill="#94a3b8">C (-O3 epoll)</text>
+  <text x="370.0" y="92.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">90.0k pages/s</text>
+  <rect x="16.0" y="97.5" width="354.0" height="10.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="97.5" width="288.5" height="10.0" rx="3" fill="#94a3b8"/>
+  <text x="16.0" y="124.0" font-size="10.6" font-weight="600" fill="#94a3b8">Go</text>
+  <text x="370.0" y="124.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">6.1k pages/s</text>
+  <rect x="16.0" y="129.5" width="354.0" height="10.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="129.5" width="19.7" height="10.0" rx="3" fill="#38bdf8"/>
+  <text x="16.0" y="156.0" font-size="10.6" font-weight="600" fill="#94a3b8">Node.js</text>
+  <text x="370.0" y="156.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">15.0k pages/s</text>
+  <rect x="16.0" y="161.5" width="354.0" height="10.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="161.5" width="48.3" height="10.0" rx="3" fill="#4ade80"/>
+  <rect x="16.0" y="184.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
+  <text x="193.0" y="198.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">18x Go · 7.34x Node.js · 123% of C</text>
+</svg>
