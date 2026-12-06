@@ -1218,6 +1218,8 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     case sym("strbuf-push-u32!"):
     case sym("strbuf-push-u56!"):
     case sym("strbuf-push-u64!"):
+    case sym("strbuf-push-f64!"):
+    case sym("strbuf-push-f32!"):
     {
       return xaeDispatchStrbuf(bname, argVals, genv);
     }
@@ -1283,6 +1285,10 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     case sym("bytes-u32-at"):
     case sym("bytes-u64-at"):
     case sym("bytes-i64-at"):
+    case sym("bytes-xxh32"):
+    case sym("bytes-xxh64"):
+    case sym("bytes-xxh64-low"):
+    case sym("f64-vec-make"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {

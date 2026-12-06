@@ -1537,7 +1537,9 @@ def xa_uq_cont3(kind, fr, val, dead, uid, rem, state):
         return xa_uq_cont4(kind, fr, val, dead, uid, rem, state)
 
 # Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
-# `*-set`/`put` ownership transfers.
+# `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
+# place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
+# own fallback too) always returns a freshly allocated vector, an empty one included.
 def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
     if al_eq(kind, sym("upd-sym-axpy")):
         targ = nth(1, fr)
@@ -1558,6 +1560,8 @@ def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
         if (pairp(c1) and al_eq(head(c1), sym("uvar"))):
             cu = xa_uq_consume_any(c1, env, tail(cs), nth(3, state))
             return xa_uq_cont([sym("ufresh"), xa_uq_upd_result_base(hn, nth(1, c1))], tail(cu), uid, rem, state)
+        elif al_equal(hn, "f64-vec-axpy"):
+            return xa_uq_cont([sym("ufresh"), "f64-vec"], tail(cs), uid, rem, state)
         else:
             return xa_uq_cont(sym("shared"), tail(cs), uid, rem, state)
     elif al_eq(kind, sym("upd-cmpd-axpy")):
@@ -1574,10 +1578,8 @@ def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
         k3 = cons([sym("upd-cmpd-axpy3"), env], rem)
         return xa_uq_eval(nth(1, fr), None, env, tail(c), uid, (k3 if (bs is None) else cons([sym("chk-borrows"), bs], k3)), state)
     elif al_eq(kind, sym("upd-cmpd-axpy3")):
-        env = nth(1, fr)
-        c = xa_uq_consume_any(val, env, dead, nth(3, state))
-        wasu = (pairp(head(c)) and al_eq(head(head(c)), sym("ufresh")))
-        return xa_uq_cont(([sym("ufresh"), "f64-vec"] if al_truthy(wasu) else sym("shared")), tail(c), uid, rem, state)
+        c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
+        return xa_uq_cont([sym("ufresh"), "f64-vec"], tail(c), uid, rem, state)
     elif al_eq(kind, sym("upd-cmpd-target")):
         hn = nth(1, fr)
         rest = nth(2, fr)

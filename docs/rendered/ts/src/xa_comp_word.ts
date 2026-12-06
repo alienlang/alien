@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 34 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 47 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,6 +55,16 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [1n, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"];
   } else if (al_equal(name, "bytes-ascii-downcase")) {
     return [1n, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase"];
+  } else if (al_equal(name, "bytes-xxh32")) {
+    return [4n, "rt_b_bytes_xxh32", "rt_clo_bytes_xxh32"];
+  } else if (al_equal(name, "bytes-xxh64")) {
+    return [4n, "rt_b_bytes_xxh64", "rt_clo_bytes_xxh64"];
+  } else if (al_equal(name, "bytes-xxh64-low")) {
+    return [4n, "rt_b_bytes_xxh64_low", "rt_clo_bytes_xxh64_low"];
+  } else if (al_equal(name, "strbuf-push-f64!")) {
+    return [2n, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"];
+  } else if (al_equal(name, "strbuf-push-f32!")) {
+    return [2n, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"];
   } else {
     return null;
   }
@@ -63,6 +73,14 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
 /** The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP). */
 export function xaWordPushP(hn: unknown): unknown {
   return xaStrIn(hn, "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!");
+}
+
+/**
+ * The strbuf float appends, shaped like the integer ones: the 8 IEEE-754 bytes of a number as f64, or the 4 of its
+ * single rounding.
+ */
+export function xaWordPushfP(hn: unknown): unknown {
+  return xaStrIn(hn, "strbuf-push-f64!", "strbuf-push-f32!");
 }
 
 /**
@@ -91,9 +109,14 @@ export function xaWordCaseP(hn: unknown): unknown {
   return xaStrIn(hn, "bytes-ascii-upcase", "bytes-ascii-downcase");
 }
 
+/** The range hashes `(s start end seed)`: XXH32, the exact XXH64 and the low 32 bits of the XXH64. */
+export function xaWordXxhP(hn: unknown): unknown {
+  return xaStrIn(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low");
+}
+
 /**
- * Static return type of a wave-2 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
- * f64-vec-make and a string for the ASCII case maps.
+ * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
+ * f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
  */
 export function xaWordRetType(hn: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -102,14 +125,21 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
     return "f64-vec";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
     return "str";
+  } else if ((al_equal(argc, 4n) && al_truthy(xaWordXxhP(hn)))) {
+    if (al_equal(hn, "bytes-xxh64")) {
+      return "int";
+    } else {
+      return 1n;
+    }
   } else {
     return 0n;
   }
 }
 
 /**
- * Static argument type of a wave-2 builtin call (0 = any): the loads take a string and an integer offset,
- * f64-vec-make an integer count and any number, the ASCII case maps a string.
+ * Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
+ * offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
+ * two fixnum bounds and an exact integer seed.
  */
 export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -126,6 +156,14 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
     }
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
     return "str";
+  } else if ((al_equal(argc, 4n) && al_truthy(xaWordXxhP(hn)))) {
+    if (al_equal(idx, 0n)) {
+      return "str";
+    } else if (al_equal(idx, 3n)) {
+      return "int";
+    } else {
+      return 1n;
+    }
   } else {
     return 0n;
   }
@@ -136,7 +174,10 @@ export function xaWordRtF64P(rtn: unknown): unknown {
   return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at");
 }
 
-/** Proven result kind of a wave-2 runtime label for the AIR-H facts and the H-to-L kind map, or nil. */
+/**
+ * Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
+ * (XXH32 and the XXH64 low word always return a fixnum or raise).
+ */
 export function xaWordRtKind(rtn: unknown): unknown {
   if (al_truthy(xaWordRtF64P(rtn))) {
     return "f64";
@@ -144,6 +185,8 @@ export function xaWordRtKind(rtn: unknown): unknown {
     return "f64-vec";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
     return "string";
+  } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+    return "fix";
   } else {
     return null;
   }
@@ -163,6 +206,14 @@ export function xaWordRtFixP(rtn: unknown): unknown {
 }
 
 /**
+ * Runtime labels whose result is always a fixnum (the AIR-H `fix` fact): the pure word builtins, plus the wave-3
+ * labels of proven kind `fix` (XXH32 and the XXH64 low word, which raise rather than return anything else).
+ */
+export function xaWordRtFixresP(rtn: unknown): unknown {
+  return al_or(xaWordRtFixP(rtn), () => al_equal(xaWordRtKind(rtn), "fix"));
+}
+
+/**
  * Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
  * in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
  */
@@ -171,8 +222,8 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
 }
 
 /**
- * Runtime labels of the word builtins, their affine appends, the float loads and f64-vec-make, all of fixed
- * arity two (backend ABI descriptors).
+ * Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
+ * fixed arity two (backend ABI descriptors).
  */
 export function xaWordRtArity2P(rtn: unknown): unknown {
   return al_or(
@@ -180,7 +231,11 @@ export function xaWordRtArity2P(rtn: unknown): unknown {
     () => (
       (xaWordPushRtWidth(rtn) > 0n)
         ? true
-        : al_or(xaWordRtF64P(rtn), () => al_equal(rtn, "rt_b_f64_vec_make"))
+        : (
+          (xaWordPushfRtWidth(rtn) > 0n)
+            ? true
+            : al_or(xaWordRtF64P(rtn), () => al_equal(rtn, "rt_b_f64_vec_make"))
+        )
     )
   );
 }
@@ -201,6 +256,35 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
   );
 }
 
+/**
+ * Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
+ * keeps only the first four argument registers.
+ */
+export function xaWordRtArity4P(rtn: unknown): unknown {
+  return xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low");
+}
+
+/** True when both backend kits give runtime label `rtn` the fixed arity `n`. */
+export function xaWordAbiArityOkP(rtn: unknown, n: unknown): unknown {
+  return (al_bool((xaBeX64RtFixedArity1(rtn) === n)) && al_bool((xaBeA64RtFixedArity1(rtn) === n)));
+}
+
+/**
+ * Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
+ * appends arity 2; raises on any mismatch.
+ */
+export function xaWordAbiSelftest(): unknown {
+  if ((al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh32", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh64", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2n)))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)");
+  }
+}
+
 /** Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label. */
 export function xaWordPushRtWidth(rtn: unknown): unknown {
   if (al_truthy(xaStrIn(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16"))) {
@@ -216,7 +300,21 @@ export function xaWordPushRtWidth(rtn: unknown): unknown {
   }
 }
 
-/** Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. */
+/** Byte width of a float append routine (`rt_b_` or `rt_fbip_strbuf_push_f64` / `_f32`), or 0 for any other label. */
+export function xaWordPushfRtWidth(rtn: unknown): unknown {
+  if (al_truthy(xaStrIn(rtn, "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64"))) {
+    return 8n;
+  } else if (al_truthy(xaStrIn(rtn, "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32"))) {
+    return 4n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
+ * loads (`i64s` signed, `u64` unsigned) return a BigInt for a word outside the fixnum range.
+ */
 export function xaWordLoadRtKind(rtn: unknown): unknown {
   if (al_equal(rtn, "rt_b_bytes_u32_at")) {
     return "i32";
@@ -228,6 +326,10 @@ export function xaWordLoadRtKind(rtn: unknown): unknown {
     return "be16";
   } else if (al_equal(rtn, "rt_b_bytes_u32be_at")) {
     return "be32";
+  } else if (al_equal(rtn, "rt_b_bytes_i64_at")) {
+    return "i64s";
+  } else if (al_equal(rtn, "rt_b_bytes_u64_at")) {
+    return "u64";
   } else {
     return null;
   }
@@ -235,7 +337,8 @@ export function xaWordLoadRtKind(rtn: unknown): unknown {
 
 /**
  * Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
- * an affine append (`rt_fbip_strbuf_push_uN`) and `fxmulhi`, each with two tagged `val` arguments.
+ * an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
+ * `val` arguments.
  */
 export function xaAirH2lWordP(cname: unknown, args: unknown, origArgs: unknown, ak1: unknown, kmap: unknown, valtbl: unknown, dst: unknown): unknown {
   return (
@@ -248,10 +351,38 @@ export function xaAirH2lWordP(cname: unknown, args: unknown, origArgs: unknown, 
                 al_truthy(stringEqAt(cname, 0n, "rt_fbip_"))
                   ? (al_bool((!(dst === null))) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))
                   : null
-              ) : null)))
+              ) : ((xaWordPushfRtWidth(cname) > 0n) ? xaAirH2lWordPushfP(cname, args, valtbl, dst) : null))))
               : null
           )
           : null
+      )
+      : null
+  );
+}
+
+/**
+ * Selects the affine float appends lowered inline (`rt_fbip_strbuf_push_f64` / `_f32` on a named builder, with two
+ * tagged arguments and a destination). The H-to-L box-elision scan applies the same test, since such a site reads
+ * its value from `f64-unbox-map` when the producer's box was elided.
+ */
+export function xaAirH2lWordPushfP(cname: unknown, args: unknown, valtbl: unknown, dst: unknown): unknown {
+  return (
+    al_truthy(stringEqAt(cname, 0n, "rt_fbip_"))
+      ? (
+        al_bool((xaWordPushfRtWidth(cname) > 0n)) &&
+        (
+          al_bool((xaListLen(args) === 3n)) &&
+          (
+            al_bool((!(dst === null))) &&
+            (
+              al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+              (
+                al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+                al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")
+              )
+            )
+          )
+        )
       )
       : null
   );
@@ -274,8 +405,10 @@ export function xaAirH2lWordEmit(cname: unknown, args: unknown, origArgs: unknow
   } else if (al_equal(cname, "rt_b_fxmulhi")) {
     const c1 = xaAirH2lConstFixnum(a1, valtbl, blocks);
     return xaAirH2lWordEmitMulhi(a1, a2, ((!(c1 === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks)), ((!(c2 === null)) ? true : kf2), c1, c2, dst, st);
+  } else if ((xaWordPushfRtWidth(cname) > 0n)) {
+    return xaAirH2lWordEmitPush(args, xaWordPushfRtWidth(cname), xaAirH2lArgKindP(2n, ak2, origArgs, args, kmap, "f64"), true, dst, st);
   } else {
-    return xaAirH2lWordEmitPush(args, xaWordPushRtWidth(cname), kf2, dst, st);
+    return xaAirH2lWordEmitPush(args, xaWordPushRtWidth(cname), kf2, null, dst, st);
   }
 }
 
@@ -346,14 +479,17 @@ export function xaAirH2lWordPushStore(sbOp: unknown, nOp: unknown, rawOp: unknow
 }
 
 /**
- * Inline an affine strbuf integer append into a writable builder with room for the store (xa-air-h2l-word-owner-guard:
- * the nursery or current arena, or old space outside arenas, so large builders stay inline): length and capacity
- * loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short builder and a non-fixnum
- * value (BigInts included) branch to the cold `rt_fbip_strbuf_push_uN` routine, which owns those cases.
+ * Inline an affine strbuf integer or float append into a writable builder with room for the store
+ * (xa-air-h2l-word-owner-guard: the nursery or current arena, or old space outside arenas, so large builders stay
+ * inline): length and capacity loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short
+ * builder and a value outside the inline case (a non-fixnum for the integer appends, BigInts included; anything but
+ * an f64 for the float appends, integers included) branch to the cold `rt_fbip_strbuf_push_*` routine, which owns
+ * those cases. `kf` proves the value a fixnum (integer) or an f64 (`float`).
  */
-export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, dst: unknown, st: unknown): unknown {
+export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, float_2: unknown, dst: unknown, st: unknown): unknown {
   const sbOp = nth(1n, args);
   const xOp = nth(2n, args);
+  const uv = (al_truthy(float_2) ? xaAirH2lLookupUnboxedF64(xOp, st) : null);
   const src = xaAirH2lStSrc(st);
   const slow = xaAirH2lFreshBlk(st);
   const fail = head(slow);
@@ -366,8 +502,8 @@ export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, dst
   );
   const s0 = xaAirH2lWordGuard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2n]], fail, src, tail(sbm));
   const s1 = xaAirH2lEmitSubtagGuard(sbOp, 208n, fail, src, s0);
-  const s2 = (al_truthy(kf) ? s1 : xaAirH2lEmitFixGuard(xOp, fail, src, s1));
-  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, s2);
+  const xr = xaAirH2lWordPushVal(xOp, float_2, kf, fail, src, s1);
+  const s3 = xaAirH2lWordOwnerGuard(sbOp, fail, src, tail(xr));
   const nr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 3n]], s3);
   const capr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sbOp, [sym("imm-i"), 11n]], tail(nr));
   const endr = xaAirH2lEmitFresh(
@@ -377,9 +513,8 @@ export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, dst
     tail(capr)
   );
   const s4 = xaAirH2lWordGuard("l.ule", [[sym("var"), head(endr)], [sym("var"), head(capr)]], fail, src, tail(endr));
-  const xw = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], s4);
-  const raw = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(xw)], [sym("imm-i"), 3n]], tail(xw));
-  const s5 = xaAirH2lWordPushStore(sbOp, [sym("var"), head(nr)], [sym("var"), head(raw)], k, tail(raw));
+  const rw = xaAirH2lWordPushRaw(xOp, (al_truthy(float_2) ? k : 0n), head(xr), s4);
+  const s5 = xaAirH2lWordPushStore(sbOp, [sym("var"), head(nr)], head(rw), k, tail(rw));
   const n1 = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5);
   const s6 = xaAirH2lEmitFacts(
     null,
@@ -391,9 +526,62 @@ export function xaAirH2lWordEmitPush(args: unknown, k: unknown, kf: unknown, dst
   );
   const s7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(sbOp)], src), s6);
   const s8 = xaAirH2lOpenBlk(fail, null, ["cold"], s7);
-  const ret = xaAirH2lEmitFresh("val", "call.rt", args, s8);
+  const ret = xaAirH2lWordPushCold(args, uv, s8);
   const s9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
   return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s9);
+}
+
+/**
+ * Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when
+ * `kf` proves it; no f64), or the unboxed f64 of a float append (the elided box's value, a proven f64's payload or a
+ * checked f64 box; anything else, an integer included, branches to `fail`).
+ */
+export function xaAirH2lWordPushVal(xOp: unknown, float_2: unknown, kf: unknown, fail: unknown, src: unknown, st: unknown): unknown {
+  if (al_truthy(float_2)) {
+    return xaAirH2lUnboxF64Chk(xOp, kf, fail, src, st);
+  } else if (al_truthy(kf)) {
+    return cons(null, st);
+  } else {
+    return cons(null, xaAirH2lEmitFixGuard(xOp, fail, src, st));
+  }
+}
+
+/**
+ * Raw little-endian word an inline append stores, as `(operand . state)`: the untagged fixnum `x-op` (`fk` 0), the
+ * bits of the f64 `fv` (`fk` 8), or the zero-extended bits of its single rounding (`fk` 4, like f32-vec-set).
+ */
+export function xaAirH2lWordPushRaw(xOp: unknown, fk: unknown, fv: unknown, st: unknown): unknown {
+  if ((fk === 8n)) {
+    const b = xaAirH2lEmitFresh("i64", "l.bitcast", [[sym("imm-type"), "i64"], [sym("var"), fv]], st);
+    return cons([sym("var"), head(b)], tail(b));
+  } else if ((fk === 4n)) {
+    const c = xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [[sym("var"), fv]], st);
+    const b = xaAirH2lEmitFresh("i32", "l.bitcast", [[sym("imm-type"), "i32"], [sym("var"), head(c)]], tail(c));
+    const z = xaAirH2lEmitFresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(b)]], tail(b));
+    return cons([sym("var"), head(z)], tail(z));
+  } else {
+    const xw = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st);
+    const raw = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(xw)], [sym("imm-i"), 3n]], tail(xw));
+    return cons([sym("var"), head(raw)], tail(raw));
+  }
+}
+
+/**
+ * Cold call of an inline append: the original runtime call, re-boxing an elided f64 operand from its unboxed value
+ * `uv` (nil when the operand is an ordinary tagged value).
+ */
+export function xaAirH2lWordPushCold(args: unknown, uv: unknown, st: unknown): unknown {
+  if ((uv === null)) {
+    return xaAirH2lEmitFresh("val", "call.rt", args, st);
+  } else {
+    const bx = xaAirH2lBoxF64To(uv, null, null, null, st);
+    return xaAirH2lEmitFresh(
+      "val",
+      "call.rt",
+      [nth(0n, args), nth(1n, args), [sym("var"), head(bx)]],
+      tail(bx)
+    );
+  }
 }
 
 /** Bytes spanned by a string word load kind (see xa-air-h2l-emit-str-word). */
@@ -404,6 +592,8 @@ export function xaAirH2lWordSpan(ty: unknown): unknown {
     return 2n;
   } else if (al_equal(ty, "u56")) {
     return 7n;
+  } else if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
+    return 8n;
   } else {
     return 4n;
   }
@@ -421,14 +611,21 @@ export function xaAirH2lWordMem(ty: unknown): unknown {
     return cons("i32", 12n);
   } else if (al_equal(ty, "be32")) {
     return cons("i32", 14n);
+  } else if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
+    return cons("i64", 14n);
   } else {
     return cons(ty, 14n);
   }
 }
 
-/** Turn the loaded `mty` word `wv` into the zero-extended unsigned value of load kind `ty`: `(var . state)`. */
+/**
+ * Turn the loaded `mty` word `wv` into the zero-extended unsigned value of load kind `ty` (the 64-bit kinds keep
+ * the whole word): `(var . state)`.
+ */
 export function xaAirH2lWordValue(ty: unknown, mty: unknown, wv: unknown, st: unknown): unknown {
-  if (al_equal(ty, "u56")) {
+  if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
+    return cons(wv, st);
+  } else if (al_equal(ty, "u56")) {
     return xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), wv], [sym("imm-i"), 8n]], st);
   } else if (al_truthy(xaStrIn(ty, "be16", "be32"))) {
     const sw = xaAirH2lEmitFresh(mty, "l.bswap", [[sym("var"), wv]], st);
@@ -483,8 +680,26 @@ export function xaAirH2lWordStrGuards(sOp: unknown, idxOp: unknown, knownStr: un
 }
 
 /**
+ * The 64-bit loads keep only fixnum-range words inline, `raw` being the loaded word and `sh` its tagged shift:
+ * `i64s` when shifting the tag back out restores the signed word, `u64` when the top four bits are clear. Any other
+ * word branches to `sblk`, whose runtime call boxes the exact BigInt. Every narrower kind fits and passes `st` on.
+ */
+export function xaAirH2lWordFixCheck(ty: unknown, raw: unknown, sh: unknown, sblk: unknown, src: unknown, st: unknown): unknown {
+  if (al_equal(ty, "i64s")) {
+    const back = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), sh], [sym("imm-i"), 3n]], st);
+    return xaAirH2lWordGuard("l.eq", [[sym("var"), head(back)], [sym("var"), raw]], sblk, src, tail(back));
+  } else if (al_equal(ty, "u64")) {
+    const top = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), raw], [sym("imm-i"), 60n]], st);
+    return xaAirH2lWordGuard("l.eq", [[sym("var"), head(top)], [sym("imm-i"), 0n]], sblk, src, tail(top));
+  } else {
+    return st;
+  }
+}
+
+/**
  * Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
- * reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
+ * reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
+ * 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
  */
 export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unknown, knownStr: unknown, knownFixIdx: unknown, constK: unknown, ty: unknown, rtn: unknown, dst: unknown, st: unknown): unknown {
   const src = xaAirH2lStSrc(st);
@@ -522,7 +737,30 @@ export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unkn
   );
   const zr = xaAirH2lWordValue(ty, head(mem), head(b8r), tail(b8r));
   const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
-  return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
+    return xaAirH2lWordEmitWide(ty, head(zr), head(shr), sOp, idxOp, isI64Idx, rtn, dst, src, tail(shr));
+  } else {
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  }
+}
+
+/**
+ * Tags the 64-bit word `raw` (tagged shift `sh`) into `dst` when it fits a fixnum (xa-air-h2l-word-fix-check); any
+ * other word joins from a cold `rtn` call on the original operands, which returns the exact BigInt.
+ */
+export function xaAirH2lWordEmitWide(ty: unknown, raw: unknown, sh: unknown, sOp: unknown, idxOp: unknown, isI64Idx: unknown, rtn: unknown, dst: unknown, src: unknown, st: unknown): unknown {
+  const brs = xaAirH2lFreshBlk(st);
+  const sblk = head(brs);
+  const brj = xaAirH2lFreshBlk(tail(brs));
+  const jblk = head(brj);
+  const stf = xaAirH2lWordFixCheck(ty, raw, sh, sblk, src, tail(brj));
+  const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), sh]], [["tag0", true]], stf);
+  const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr)], src), tail(fwr));
+  const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], st7);
+  const boxr = (al_truthy(isI64Idx) ? xaAirH2lBoxI64Idx(idxOp, st8) : cons(idxOp, st8));
+  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtn], sOp, head(boxr)], tail(boxr));
+  const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
+  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
 }
 
 /**

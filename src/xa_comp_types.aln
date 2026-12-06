@@ -1037,7 +1037,8 @@
 
 ;; Recognize the arity of each strbuf append for typing and ownership transfer.
 (def xa-strbuf-update-p (hn argc)
-  (or (and (equal argc 2) (or (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!") (xa-word-push-p hn)))
+  (or (and (equal argc 2) (or (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!") (xa-word-push-p hn)
+                              (xa-word-pushf-p hn)))
       (and (equal argc (if (equal hn "strbuf-push-backref!") 3 4)) (xa-str-in hn "strbuf-push-slice!" "strbuf-push-backref!"))))
 
 ;; Filters builtin signatures by initial byte before checking arity and argument position.
@@ -1078,6 +1079,7 @@
           (cond ((equal idx 0) "strbuf")
                 ((equal hn "strbuf-push-i64!") 0)
                 ((and (equal idx 1) (xa-str-in hn "strbuf-push-str!" "strbuf-push-slice!")) "str")
+                ((xa-word-pushf-p hn) "num")
                 (t (if (xa-word-push-p hn) "int" 1))))
          ((or (and (equal argc 4) (equal hn "bytes-find-byte-in"))
               (and (equal argc 3) (xa-str-in hn "bytes-find-json-special" "bytes-skip-json-ws")))

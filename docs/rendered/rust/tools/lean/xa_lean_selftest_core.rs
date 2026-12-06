@@ -1701,15 +1701,16 @@ pub fn xal_st_bare_ctor_reject() -> Val {
     )
 }
 
-/// One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+/// One negative source per primitive name: a call with the parameter list `params` (also the argument list) when
+/// `call` is true, else a bare reference as a value.
 // local
-fn xal_st_native_prim_srcs(ops: Vec<String>, call: bool, acc: Vec<String>) -> Vec<String> {
+fn xal_st_native_prim_srcs(ops: Vec<String>, call: bool, params: String, acc: Vec<String>) -> Vec<String> {
     if ops.is_none() {
         acc
     } else {
-        xal_st_native_prim_srcs(tail(ops), call, cons(
+        xal_st_native_prim_srcs(tail(ops), call, params, cons(
             if al_truthy(&(call)) {
-                concat("(def f (a b) (", head(ops), " a b))")
+                concat("(def f (", params, ") (", head(ops), " ", params, "))")
             } else {
                 concat("(def g () ", head(ops), ")")
             },
@@ -1740,10 +1741,13 @@ pub fn xal_st_native_prim_reject() -> Val {
         "bytes-f32-at",
         "bytes-f64be-at",
         "bytes-ascii-upcase",
-        "bytes-ascii-downcase"
+        "bytes-ascii-downcase",
+        "strbuf-push-f64!",
+        "strbuf-push-f32!"
     ];
-    let calls = xal_st_native_prim_srcs(ops, true, None);
-    let values = xal_st_native_prim_srcs(ops, None, None);
+    let ops4 = vec!["bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low"];
+    let calls = xal_st_native_prim_srcs(ops, true, "a b", xal_st_native_prim_srcs(ops4, true, "s a b k", None));
+    let values = xal_st_native_prim_srcs(ops, None, "", xal_st_native_prim_srcs(ops4, None, "", None));
     let alias = vec![
         "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
         "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
@@ -1766,7 +1770,7 @@ pub fn xal_st_native_prim_reject() -> Val {
         "native-primitive-fail-closed",
         pass,
         if al_truthy(&(pass)) {
-            "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+            "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         } else {
             concat("calls=", (if al_truthy(&(call_rej)) { "t" } else { "nil" }), " values=", (if al_truthy(&(val_rej)) { "t" } else { "nil" }), " good=", (if al_truthy(&(good_ok)) { "t" } else { "nil" }))
         }
