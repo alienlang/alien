@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_idx_disp/1, xcb_fresh/1, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_step_unary/4, xcb_step_mem/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/3, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/7, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/6]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/3, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/7, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/6]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -350,14 +350,10 @@ xcb_load(C, St, B, Ix, Disp, W, SignedP, Idx) ->
     Base = xcb_reg(St, B),
     So = xct_so(Base),
     case ((not (So =:= nil orelse So =:= [])) andalso (Ix < 0)) of
-        true -> Off = al_wrap((So + Disp)),
-        {values, C1, case ((Off band 7) =:= 0) of
-    true -> xcb_narrow(xcb_slot(St, Off), W, SignedP);
-    false -> xct_top()
-end};
+        true -> {values, C1, xcb_stack_load(St, al_wrap((So + Disp)), W, SignedP)};
         false -> case (not (So =:= nil orelse So =:= [])) of
             true -> {values, C1, xct_top()};
-            false -> Orel = xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)),
+            false -> Orel = xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
             {values, S, Fx} = xct_rg_read_loop(C1, xct_base_ids(Base), Orel, nil, true),
             V = xcb_loaded_av(S, Fx, W, SignedP, xcb_raw_regions_p(C1, Base)),
             {values, C1, case ((Ix < 0) andalso al_truthy(xct_meta_load_p(C1, Base, Orel))) of
@@ -365,6 +361,34 @@ end};
     false -> V
 end}
         end
+    end.
+
+%% The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
+% -spec xcb_span(integer(), integer()) -> list().
+xcb_span(Off, W) ->
+    xcb_span_loop(al_wrap((Off - (Off band 7))), al_wrap((Off + W)), nil).
+
+%% Aligned slot offsets from a below end (accumulated in reverse, returned in order).
+% -spec xcb_span_loop(integer(), integer(), list()) -> list().
+xcb_span_loop(A, End, Acc) ->
+    case (A >= End) of
+        true -> lists:reverse(Acc);
+        false -> xcb_span_loop(al_wrap((A + 8)), End, al_cons(A, Acc))
+    end.
+
+%% Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
+%% access joins the taint of every overlapped slot (caller-frame slots read as top).
+% -spec xcb_stack_load(any(), integer(), integer(), boolean()) -> any().
+xcb_stack_load(St, Off, W, SignedP) ->
+    Sp = xcb_span(Off, W),
+    case (((Off band 7) =:= 0) andalso (W =< 8)) of
+        true -> xcb_narrow(xcb_slot(St, Off), W, SignedP);
+        false ->
+            S = xav_list_any_p(fun(A) -> (not al_null(xct_s(xcb_slot(St, A)))) end, Sp),
+            case (W =:= 8) of
+                true -> xct_mk(S, 0, 0, nil, nil, xct_unk_rs(), nil);
+                false -> xcb_narrow(xct_mk(S, 0, 0, nil, nil, nil, nil), W, SignedP)
+            end
     end.
 
 %% True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
@@ -401,24 +425,38 @@ xcb_store(C, St, B, Ix, Disp, W, V, Idx) ->
     So = xct_so(Base),
     case ((not (So =:= nil orelse So =:= [])) andalso (Ix < 0)) of
         true -> Off = al_wrap((So + Disp)),
-        case (Off >= 0) of
+        case (al_wrap((Off + W)) > 0) of
             true -> {values, xct_viol(C1, (xcb_where(C, Idx) ++ ": store into the caller frame (unmodeled, fail closed)")), St};
-            false -> case ((W =:= 8) andalso ((Off band 7) =:= 0)) of
-                true -> {values, C1, xcb_set_slot(St, Off, V)};
-                false -> A = al_wrap((Off - (Off band 7))),
-                {values, C1, xcb_set_slot(St, A, xct_join(xcb_slot(St, A), xct_with_rs(xct_with_s(V, xct_s(V)), nil, nil)))}
-            end
+            false -> {values, C1, xcb_stack_store(St, Off, W, V)}
         end;
         false -> case (not (So =:= nil orelse So =:= [])) of
             true -> {values, xct_viol(C1, (xcb_where(C, Idx) ++ ": indexed stack store (unmodeled, fail closed)")), St};
             false -> {values, xct_rg_write_loop(
     C1,
     xct_base_ids(Base),
-    xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)),
+    xct_orel_w(xct_objrel(Base, Disp, (Ix >= 0), xcb_idx_nn_p(St, Ix)), W),
     xct_store_taint(C1, V),
     case (W =:= 8) of true -> xct_fx(V); false -> nil end
 ), St}
         end
+    end.
+
+%% Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
+%% wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+% -spec xcb_stack_store(any(), integer(), integer(), any()) -> any().
+xcb_stack_store(St, Off, W, V) ->
+    D = xct_mk(xct_s(V), 0, 0, nil, nil, xct_rs(V), nil),
+    case ((W =:= 8) andalso ((Off band 7) =:= 0)) of
+        true -> xcb_set_slot(St, Off, V);
+        false ->
+            xav_list_fold(
+                fun(Acc, A) -> case ((A >= Off) andalso (al_wrap((A + 8)) =< al_wrap((Off + W)))) of
+                        true -> xcb_set_slot(Acc, A, D);
+                        false -> xcb_set_slot(Acc, A, xct_join(xcb_slot(Acc, A), D))
+                    end end,
+                St,
+                xcb_span(Off, W)
+            )
     end.
 
 %% Displacement operand of an indexed MIR form (optional trailing element).
@@ -667,7 +705,11 @@ xcb_step_mov(C, St, Ins, Idx) ->
     ),
     case (not (al_nth(1, Ins) =:= al_nth(2, Ins))) of
         true ->
-            xct_s(xcb_reg(St, al_nth(2, Ins)));
+            case xct_s(xcb_reg(St, al_nth(1, Ins))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xct_s(xcb_reg(St, al_nth(2, Ins)))
+            end;
         false -> nil
     end,
     nil
@@ -751,25 +793,59 @@ xcb_step_unary(C, St, Ins, Idx) ->
     xct_s(xcb_reg(St, al_nth(2, Ins))),
     nil
 ), 0, nil};
-                            false -> case ((Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 139)) of
+                            false -> case (Op =:= 69) of
                                 true -> A_2 = xcb_reg(St, al_nth(2, Ins)),
                                 {values, C, xcb_set_flags(
     xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A_2), 65408, 0, true, true, nil, nil)),
     xct_s(A_2),
     nil
 ), 0, nil};
-                                false -> A_3 = xcb_reg(St, al_nth(1, Ins)),
-                                {values, C, xcb_set_flags(
-    xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A_3), 0, 0, nil, true, nil, nil)),
+                                false -> case ((Op =:= 78) orelse (Op =:= 139)) of
+                                    true -> A_3 = xcb_reg(St, al_nth(2, Ins)),
+                                    Old = xcb_reg(St, al_nth(1, Ins)),
+                                    R_1 = case (xct_ko(A_3) =:= 0) of
+                                        true -> xct_join(Old, xct_mk(xct_s(A_3), 65408, 0, true, true, nil, nil));
+                                        false -> xct_mk(xct_s(A_3), 65408, 0, true, true, nil, nil)
+                                    end,
+                                    {values, C, xcb_set_flags(
+    xcb_set(
+        St,
+        al_nth(1, Ins),
+        xct_with_s(
+            R_1,
+            case xct_s(R_1) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(A_3) end
+        )
+    ),
     xct_s(A_3),
     nil
-), 0, nil}
+), 0, nil};
+                                    false -> xcb_step_rot(C, St, Ins, Idx)
+                                end
                             end
                         end
                     end
                 end
             end
         end
+    end.
+
+%% ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+% -spec xcb_step_rot(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_rot(C, St, Ins, Idx) ->
+    Op = al_nth(0, Ins),
+    A = xcb_reg(St, al_nth(1, Ins)),
+    St1 = xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A), 0, 0, nil, true, nil, nil)),
+    case ((Op =:= 138) orelse ((al_nth(2, Ins) band 31) =:= 0)) of
+        true -> {values, C, St1, 0, nil};
+        false -> {values, C, xcb_set_flags(
+    St1,
+    case al_at(xcb_flags(St), 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xct_s(A)
+    end,
+    nil
+), 0, nil}
     end.
 
 %% Memory load/store forms (64/32/16/8-bit, indexed, XMM/YMM) and push/pop.
@@ -792,18 +868,8 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                 true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 8, nil);
                                 false -> case (Op =:= 120) of
                                     true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 4, true);
-                                    false -> case ((Op =:= 81) orelse
-                                        (Op =:= 95) orelse
-                                        (Op =:= 97) orelse
-                                        (Op =:= 114) orelse
-                                        (Op =:= 106) orelse
-                                        (Op =:= 121) orelse
-                                        (Op =:= 127) orelse
-                                        (Op =:= 111) orelse
-                                        (Op =:= 126) orelse
-                                        (Op =:= 134) orelse
-                                        (Op =:= 171)) of
-                                        true -> xcb_ld(C, St, Idx, al_wrap((16 + al_nth(1, Ins))), al_nth(2, Ins), -1, al_nth(3, Ins), 8, nil);
+                                    false -> case al_truthy(xcb_xmm_load_w(Op)) of
+                                        true -> xcb_ld_x(C, St, Ins, Idx);
                                         false -> case (Op =:= 3) of
                                             true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 8, xcb_reg(St, al_nth(3, Ins)));
                                             false -> case (Op =:= 39) of
@@ -847,13 +913,7 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                             8,
                                                                             xcb_reg(St, al_nth(3, Ins))
                                                                         );
-                                                                        false -> case ((Op =:= 96) orelse
-                                                                            (Op =:= 98) orelse
-                                                                            (Op =:= 115) orelse
-                                                                            (Op =:= 151) orelse
-                                                                            (Op =:= 107) orelse
-                                                                            (Op =:= 122) orelse
-                                                                            (Op =:= 128)) of
+                                                                        false -> case al_truthy(xcb_xmm_store_w(Op)) of
                                                                             true -> xcb_st(
                                                                                 C,
                                                                                 St,
@@ -861,7 +921,7 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                                 al_nth(1, Ins),
                                                                                 -1,
                                                                                 al_nth(2, Ins),
-                                                                                8,
+                                                                                xcb_xmm_store_w(Op),
                                                                                 xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
                                                                             );
                                                                             false -> xcb_step_stack(C, St, Ins, Idx)
@@ -882,6 +942,60 @@ xcb_step_mem(C, St, Ins, Idx) ->
                 end
             end
         end
+    end.
+
+%% Byte width of an XMM/YMM load opcode, or nil when op is not one.
+% -spec xcb_xmm_load_w(integer()) -> any().
+xcb_xmm_load_w(Op) ->
+    case ((Op =:= 81) orelse (Op =:= 97) orelse (Op =:= 134) orelse (Op =:= 171)) of
+        true -> 16;
+        false -> case ((Op =:= 106) orelse (Op =:= 121) orelse (Op =:= 127)) of
+            true -> 32;
+            false -> case ((Op =:= 114) orelse (Op =:= 126)) of
+                true -> 4;
+                false -> case ((Op =:= 95) orelse (Op =:= 111)) of
+                    true -> 8;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Byte width of an XMM/YMM store opcode, or nil when op is not one.
+% -spec xcb_xmm_store_w(integer()) -> any().
+xcb_xmm_store_w(Op) ->
+    case (Op =:= 96) of
+        true -> 8;
+        false -> case (Op =:= 115) of
+            true -> 4;
+            false -> case ((Op =:= 98) orelse (Op =:= 151)) of
+                true -> 16;
+                false -> case ((Op =:= 107) orelse (Op =:= 122) orelse (Op =:= 128)) of
+                    true -> 32;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% XMM/YMM load (dst xmm, base, disp) with its true width; vcvtps2pd from memory is a floating-point sink.
+% -spec xcb_ld_x(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_ld_x(C, St, Ins, Idx) ->
+    {values, C2, St2, Ctl, Tgt} = xcb_ld(
+        C,
+        St,
+        Idx,
+        al_wrap((16 + al_nth(1, Ins))),
+        al_nth(2, Ins),
+        -1,
+        al_nth(3, Ins),
+        xcb_xmm_load_w(al_nth(0, Ins)),
+        nil
+    ),
+    case ((al_nth(0, Ins) =:= 134) andalso
+        al_truthy(xct_s(xcb_reg(St2, al_wrap((16 + al_nth(1, Ins))))))) of
+        true -> {values, xct_viol(C2, (xcb_where(C, Idx) ++ ": secret operand to floating-point MIR opcode 134")), St2, Ctl, Tgt};
+        false -> {values, C2, St2, Ctl, Tgt}
     end.
 
 %% Load helper: write the loaded value into register dst (16..31 for XMM/YMM).
@@ -909,10 +1023,10 @@ xcb_step_stack(C, St, Ins, Idx) ->
                 true -> {values, C, xcb_set_slot(xcb_set_sp(St, al_wrap((Sp - 8))), al_wrap((Sp - 8)), xct_const(al_nth(1, Ins))), 0, nil};
                 false -> case (Op =:= 19) of
                     true -> V = xcb_slot(St, Sp),
-                    {values, C, case (al_nth(1, Ins) =:= 4) of
-    true -> xcb_set_sp(St, al_wrap((Sp + 8)));
-    false -> xcb_set(xcb_set_sp(St, al_wrap((Sp + 8))), al_nth(1, Ins), V)
-end, 0, nil};
+                    case (al_nth(1, Ins) =:= 4) of
+                        true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": pop rsp (unmodeled, fail closed)")), St, 3, nil};
+                        false -> {values, C, xcb_set(xcb_set_sp(St, al_wrap((Sp + 8))), al_nth(1, Ins), V), 0, nil}
+                    end;
                     false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": unmodeled MIR opcode " ++ al_str(Op) ++ " (fail closed)")), St, 3, nil}
                 end
             end
@@ -931,7 +1045,11 @@ xcb_step_global(C, St, Ins, Idx) ->
     xcb_fresh(Idx)
 ), 0, nil};
         false -> case (Op =:= 71) of
-            true -> {values, al_put(C, "gs", al_put(maps:get("gs", C, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C, nil), nil), xcb_reg(St, al_nth(2, Ins))))), St, 0, nil};
+            true -> C1 = case al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins)))) of
+                true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
+                false -> C
+            end,
+            {values, al_put(C1, "gs", al_put(maps:get("gs", C1, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C1, nil), nil), xcb_reg(St, al_nth(2, Ins))))), St, 0, nil};
             false -> case (Op =:= 150) of
                 true -> {values, al_put(C, "gs", al_put(maps:get("gs", C, nil), al_nth(1, Ins), xct_join(maps:get(al_nth(1, Ins), maps:get("gs", C, nil), nil), xct_const(al_nth(2, Ins))))), St, 0, nil};
                 false -> case (Op =:= 15) of
@@ -972,22 +1090,31 @@ xcb_step_simd(C, St, Ins, Idx) ->
         false -> case ((Op =:= 80) orelse (Op =:= 84) orelse (Op =:= 132) orelse (Op =:= 93)) of
             true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
             false -> case (Op =:= 92) of
-                true -> [xcb_reg(St, al_nth(2, Ins))];
-                false -> case ((Op =:= 94) orelse
-                    (Op =:= 152) orelse
-                    (Op =:= 164) orelse
-                    (Op =:= 165) orelse
-                    (Op =:= 166) orelse
-                    (Op =:= 167) orelse
-                    (Op =:= 173) orelse
-                    (Op =:= 112) orelse
-                    (Op =:= 133)) of
-                    true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
-                    false -> case al_truthy(Three) of
-                        true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))];
-                        false -> case (Op =:= 158) of
-                            true -> [D, xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, 16)];
-                            false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))]
+                true -> [xcb_reg(St, D), xcb_reg(St, al_nth(2, Ins))];
+                false -> case (Op =:= 94) of
+                    true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, D)];
+                    false -> case ((Op =:= 152) orelse
+                        (Op =:= 164) orelse
+                        (Op =:= 165) orelse
+                        (Op =:= 166) orelse
+                        (Op =:= 167) orelse
+                        (Op =:= 173) orelse
+                        (Op =:= 112) orelse
+                        (Op =:= 133)) of
+                        true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
+                        false -> case al_truthy(xcb_fma_p(Op)) of
+                            true -> [
+                                xcb_reg(St, D),
+                                xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))),
+                                xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
+                            ];
+                            false -> case al_truthy(Three) of
+                                true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))];
+                                false -> case (Op =:= 158) of
+                                    true -> [D, xcb_reg(St, al_wrap((16 + al_nth(2, Ins)))), xcb_reg(St, 16)];
+                                    false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))]
+                                end
+                            end
                         end
                     end
                 end
@@ -1013,9 +1140,12 @@ xcb_step_simd(C, St, Ins, Idx) ->
     end,
     case (Op =:= 91) of
         true -> {values, C1, xcb_set_flags(St, xct_s(R), nil), 0, nil};
-        false -> case ((Op =:= 79) orelse (Op =:= 80) orelse (Op =:= 94) orelse (Op =:= 152) orelse (Op =:= 164)) of
-            true -> {values, C1, xcb_set(St, Dst, al_car(Avs2)), 0, nil};
-            false -> {values, C1, xcb_set(St, Dst, R), 0, nil}
+        false -> case (Op =:= 94) of
+            true -> {values, C1, xcb_set(St, Dst, xct_join(al_car(Avs2), al_nth(1, Avs2))), 0, nil};
+            false -> case ((Op =:= 79) orelse (Op =:= 80) orelse (Op =:= 152) orelse (Op =:= 164)) of
+                true -> {values, C1, xcb_set(St, Dst, al_car(Avs2)), 0, nil};
+                false -> {values, C1, xcb_set(St, Dst, R), 0, nil}
+            end
         end
     end.
 
@@ -1054,6 +1184,11 @@ xcb_simd_float_p(Op) ->
             176
         ]
     ).
+
+%% Fused multiply-add forms, which also read their destination.
+% -spec xcb_fma_p(integer()) -> boolean().
+xcb_fma_p(Op) ->
+    xav_list_any_p(fun(X) -> (X =:= Op) end, [110, 125, 161, 162, 175, 176]).
 
 %% Three-operand AVX forms (dst, src1, src2).
 % -spec xcb_simd_three_p(integer()) -> boolean().
@@ -1171,7 +1306,7 @@ xcb_rebase(M, Delta, Floor) ->
 % -spec xcb_user_call(xai_cfg_map(), any(), string(), integer(), boolean(), integer()) -> any().
 xcb_user_call(C, St, Lbl, EntryOff, TailP, Idx) ->
     Cregs = xcb_rebase(al_at(St, 0), al_wrap((0 - EntryOff)), nil),
-    Cst = al_vec([al_put(Cregs, 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), al_vec([true, nil]), #{}, #{}]),
+    Cst = al_vec([al_put(Cregs, 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), al_vec([true, nil, nil]), #{}, #{}]),
     {values, C2, Ex} = xcb_call_fn(C, Lbl, Cst),
     case (Ex =:= nil orelse Ex =:= []) of
         true -> {values, C2, nil};
@@ -1186,9 +1321,9 @@ xcb_user_call(C, St, Lbl, EntryOff, TailP, Idx) ->
             ),
             Regs = case al_truthy(TailP) of
                 true -> Back;
-                false -> al_put(al_put(Back, 4, xcb_reg(St, 4)), 5, xcb_reg(St, 5))
+                false -> al_put(Back, 4, xcb_reg(St, 4))
             end,
-            {values, C2, al_vec([Regs, al_vec([true, nil]), al_at(St, 2), #{}])}
+            {values, C2, al_vec([Regs, al_vec([true, nil, nil]), al_at(St, 2), #{}])}
     end.
 
 %% Record a function exit state (ret or tail transfer).
@@ -1750,7 +1885,7 @@ xcb_entry_state(Avs) ->
     ),
     Argr = [7, 6, 2, 1, 8, 9],
     Regs2 = xcb_bind_arg_regs(Regs, Argr, Avs),
-    al_vec([al_put(Regs2, 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), al_vec([nil, nil]), #{}, #{}]).
+    al_vec([al_put(Regs2, 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), al_vec([nil, nil, nil]), #{}, #{}]).
 
 %% Place argument values into argument registers.
 % -spec xcb_bind_arg_regs(xct_amap(), list(), list()) -> xct_amap().
@@ -1855,17 +1990,21 @@ xcb_check_mir(Lmod, Mir, Want, Idxs, Ovr, Declass, RtTbls) ->
     true -> ("MIR function not found: " ++ Want);
     false -> Rerr
 end, nil};
-        false -> case al_truthy(xav_list_any_p(fun(I) -> (I >= 6) end, Idxs)) of
-            true -> {values, nil, (Want ++ ": secret parameter index >= 6 (stack-passed arguments are not modeled at Level B)"), nil};
-            false -> case al_truthy(xav_list_any_p(fun(I_1) -> (I_1 >= xav_list_len(Kinds)) end, Idxs)) of
-                true -> {values, nil, (Want ++ ": secret parameter index out of range"), nil};
-                false -> C0 = al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "mfns", Mfns), "mnames", Mnames), "rt", RtTbls), "gs", #{}),
-                {values, C1, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
-                Viols = lists:reverse(maps:get("viol", xcb_rounds(C1, Lbl, xcb_entry_state(Avs), 0), nil)),
-                {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
+        false -> case ((not (ByAir =:= nil orelse ByAir =:= [])) andalso
+            (not (xav_list_len(Labels) =:= xav_list_len(Lnames)))) of
+            true -> {values, nil, ("AIR-L/MIR function count mismatch (" ++ al_str(xav_list_len(Lnames)) ++ " vs " ++ al_str(xav_list_len(Labels)) ++ "): cannot map " ++ Want ++ " to its MIR label"), nil};
+            false -> case al_truthy(xav_list_any_p(fun(I) -> (I >= 6) end, Idxs)) of
+                true -> {values, nil, (Want ++ ": secret parameter index >= 6 (stack-passed arguments are not modeled at Level B)"), nil};
+                false -> case al_truthy(xav_list_any_p(fun(I_1) -> (I_1 >= xav_list_len(Kinds)) end, Idxs)) of
+                    true -> {values, nil, (Want ++ ": secret parameter index out of range"), nil};
+                    false -> C0 = al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "mfns", Mfns), "mnames", Mnames), "rt", RtTbls), "gs", #{}),
+                    {values, C1, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
+                    Viols = lists:reverse(maps:get("viol", xcb_rounds(C1, Lbl, xcb_entry_state(Avs), 0), nil)),
+                    {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
     true -> "OK";
     false -> al_car(Viols)
 end, Viols}
+                end
             end
         end
     end.
@@ -1943,16 +2082,18 @@ xcb_check_form(Form, Spec, Tag, Level, Declass, RtTbls) ->
         true -> {values, nil, [Serr]};
         false -> case (Okd =:= nil orelse Okd =:= []) of
             true -> {values, nil, [Derr]};
-            false -> {values, Oka, Msga, Va, Namea} = case ((not (Level =:= "b")) andalso (not (Lmod =:= nil orelse Lmod =:= []))) of
-                true -> xct_check_air(Lmod, Fname, Idxs, Ovr, Declass);
-                false -> {values, true, "skipped", nil, Fname}
-            end,
-            {values, Okb, Msgb, Vb} = case ((not (Level =:= "a")) andalso (not (Mir =:= nil orelse Mir =:= []))) of
-                true -> xcb_check_mir(Lmod, Mir, Fname, Idxs, Ovr, Declass, RtTbls);
-                false -> {values, true, "skipped", nil}
-            end,
-            Ok = case al_truthy(Oka) of true -> Okb; false -> nil end,
-            Head = ("CT-CHECK " ++ case al_truthy(Ok) of
+            false -> case al_truthy(xcb_level_missing(Level, Lmod, Mir)) of
+                true -> {values, nil, [("CT-CHECK FAIL [" ++ Tag ++ "] " ++ Spec ++ " " ++ xcb_level_missing(Level, Lmod, Mir))]};
+                false -> {values, Oka, Msga, Va, Namea} = case ((not (Level =:= "b")) andalso (not (Lmod =:= nil orelse Lmod =:= []))) of
+                    true -> xct_check_air(Lmod, Fname, Idxs, Ovr, Declass);
+                    false -> {values, true, "skipped", nil, Fname}
+                end,
+                {values, Okb, Msgb, Vb} = case ((not (Level =:= "a")) andalso (not (Mir =:= nil orelse Mir =:= []))) of
+                    true -> xcb_check_mir(Lmod, Mir, Fname, Idxs, Ovr, Declass, RtTbls);
+                    false -> {values, true, "skipped", nil}
+                end,
+                Ok = case al_truthy(Oka) of true -> Okb; false -> nil end,
+                Head = ("CT-CHECK " ++ case al_truthy(Ok) of
     true -> "PASS";
     false -> "FAIL"
 end ++ " [" ++ Tag ++ "] " ++ Spec ++ " levelA=" ++ case (not (Msga =:= "skipped")) of
@@ -1968,7 +2109,7 @@ end ++ " levelB=" ++ case (not (Msgb =:= "skipped")) of
     end;
     false -> "skipped"
 end),
-            {values, Ok, al_cons(Head, xav_append_fast(
+                {values, Ok, al_cons(Head, xav_append_fast(
     case ((Oka =:= nil orelse Oka =:= []) andalso (Va =:= nil orelse Va =:= [])) of
         true -> [("  error: " ++ Msga)];
         false -> xcb_viol_lines(Va)
@@ -1978,6 +2119,21 @@ end),
         false -> xcb_viol_lines(Vb)
     end
 ))}
+            end
+        end
+    end.
+
+%% Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
+% -spec xcb_level_missing(string(), any(), any()) -> any().
+xcb_level_missing(Level, Lmod, Mir) ->
+    case ((Level =:= "a") andalso (Lmod =:= nil orelse Lmod =:= [])) of
+        true -> "error: --ct-level a requested but the dump has no AIR-L module";
+        false -> case ((Level =:= "b") andalso (Mir =:= nil orelse Mir =:= [])) of
+            true -> "error: --ct-level b requested but the dump has no MIR";
+            false -> case ((Lmod =:= nil orelse Lmod =:= []) andalso (Mir =:= nil orelse Mir =:= [])) of
+                true -> "error: the dump has neither AIR-L nor MIR, so no CT level can run";
+                false -> nil
+            end
         end
     end.
 

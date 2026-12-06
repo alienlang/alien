@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -833,6 +833,19 @@ func xctObjrel(base any, disp any, idxP bool, idxNn bool) any {
 	}
 }
 
+// Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+// strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+func xctOrelW(objrel any, w int64) any {
+	if (!numberp(objrel)) {
+		return objrel
+	} else if (((objrel < 16) && (alWrap((objrel + w)) > 16)) ||
+		((objrel < 24) && (alWrap((objrel + w)) > 24))) {
+		return []any{objrel}
+	} else {
+		return objrel
+	}
+}
+
 // True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 func xctMetaLoadP(c XaiCfgMap, base any, objrel any) bool {
 	return (numberp(objrel) &&
@@ -1133,7 +1146,7 @@ func xctRtApply(c XaiCfgMap, name string, args []any, site string, where string)
 	} else if alEqual(kind, "meta0") {
 		return alValues(xctNeedPub(c, xctArg(args, 0), alCat("pointer passed to ", name), where), xctMk(nil, 65534, 0, true, true, nil, nil), true)
 	} else if alEqual(kind, "mulhi") {
-		return alValues(c, xctFixnumAv(alOr(xctS(xctArg(args, 0)), func() any { return xctS(xctArg(args, 1)) })), true)
+		return alValues(xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0), name, where), xctArg(args, 1), name, where), xctFixnumAv(alOr(xctS(xctArg(args, 0)), func() any { return xctS(xctArg(args, 1)) })), true)
 	} else {
 		c2, r := xctRtWrite(c, kind, name, args, site, where)
 		return alValues(c2, r, true)
@@ -1590,23 +1603,74 @@ func xctLoaded(ty string, s any, fx any) any {
 	}
 }
 
+// Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+// ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+// [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+func xctMemShape(op string, args []any) []any {
+	typed := (pairp(alHead(args)) && alEqual(xavAirId(alHead(alHead(args))), "type"))
+	rem := func() any { if (alEqual(op, "l.store.wb") && (!alTruthy(typed))) { return args }; return alTail(args) }()
+	n := xavListLen(rem)
+	if alEqual(op, "l.loadx") {
+		return []any{nth(0, rem), nth(1, rem), nth(2, rem), nth(3, rem), nil}
+	} else if alEqual(op, "l.storex") {
+		return []any{
+			nth(0, rem),
+			nth(1, rem),
+			nth(2, rem),
+			func() any { if (n > 4) { return nth(3, rem) }; return nil }(),
+			nth(alWrap((n - 1)), rem),
+		}
+	} else {
+		return []any{nth(0, rem), nil, nil, nth(1, rem), nth(2, rem)}
+	}
+}
+
+// Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position).
+func xctDispOf(x any) any {
+	if (x == nil) {
+		return 0
+	} else if alTruthy(xctImm(x)) {
+		return xctImm(x)
+	} else {
+		return nil
+	}
+}
+
+// Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate).
+func xctDispAv(c XaiCfgMap, x any) any {
+	if ((x == nil) || alTruthy(xctImm(x))) {
+		return xctConst(0)
+	} else {
+		return xctOpnd(c, x)
+	}
+}
+
+// Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address.
+func xctAddrCheck(c XaiCfgMap, op string, base any, idx any, dav any) XaiCfgMap {
+	c1 := func() any { if alTruthy(xctS(base)) { return xctViol(c, alCat(xctWhere(c), ": secret base address in ", op)) }; return c }()
+	c2 := func() any { if alTruthy(xctS(idx)) { return xctViol(c1, alCat(xctWhere(c), ": secret index in ", op, " (secret table lookup)")) }; return c1 }()
+	if alTruthy(xctS(dav)) {
+		return xctViol(c2, alCat(xctWhere(c), ": secret address offset in ", op, " (secret table lookup)"))
+	} else {
+		return c2
+	}
+}
+
 // Transfer and sink checks for l.load / l.loadx and their ordered variants.
 func xctEvalLoad(c XaiCfgMap, op string, dsts []any, args []any) any {
+	sh := xctMemShape(op, args)
 	indexed := alEqual(op, "l.loadx")
 	ty := xctTypeOf(nth(0, args))
-	base := xctOpnd(c, nth(1, args))
-	idx := func() any { if alTruthy(indexed) { return xctOpnd(c, nth(2, args)) }; return xctConst(0) }()
-	disp := func() any { if alTruthy(indexed) { return xctImm(nth(4, args)) }; return xctImm(nth(2, args)) }()
-	if (!(alTruthy(xctAllP([]any{base, idx})))) {
+	base := xctOpnd(c, nth(0, sh))
+	idx := func() any { if alTruthy(indexed) { return xctOpnd(c, nth(1, sh)) }; return xctConst(0) }()
+	dav := xctDispAv(c, nth(3, sh))
+	if (!(alTruthy(xctAllP([]any{base, idx, dav})))) {
 		return c
 	} else {
-		c1 := func() any { if alTruthy(xctS(base)) { return xctViol(c, alCat(xctWhere(c), ": secret base address in ", op)) }; return c }()
-		c2 := func() any { if alTruthy(xctS(idx)) { return xctViol(c1, alCat(xctWhere(c), ": secret index in ", op, " (secret table lookup)")) }; return c1 }()
-		orel := xctObjrel(
-			base,
-			func() any { if (disp == nil) { return 0 }; return disp }(),
-			indexed,
-			xctIdxNnP(c, nth(2, args), idx),
+		c2 := xctAddrCheck(c, op, base, idx, dav)
+		orel := xctOrelW(
+			xctObjrel(base, xctDispOf(nth(3, sh)), indexed, xctIdxNnP(c, nth(1, sh), idx)),
+			alShr(alWrap((xctTyWidth(ty) + 7)), 3),
 		)
 		s, fx := xctRgReadLoop(c2, xctBaseIds(base), orel, nil, true)
 		v := xctLoaded(ty, s, fx)
@@ -1625,46 +1689,31 @@ func xctIdxNnP(c XaiCfgMap, x any, idx any) bool {
 
 // Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 func xctEvalStore(c XaiCfgMap, op string, args []any) any {
+	sh := xctMemShape(op, args)
 	indexed := alEqual(op, "l.storex")
-	wb := alEqual(op, "l.store.wb")
-	ty := func() any { if alTruthy(wb) { return "val" }; return xctTypeOf(nth(0, args)) }()
-	base := xctOpnd(c, nth(func() any { if alTruthy(wb) { return 0 }; return 1 }(), args))
-	idx := func() any { if alTruthy(indexed) { return xctOpnd(c, nth(2, args)) }; return xctConst(0) }()
-	disp := func() any {
-		if alTruthy(indexed) {
-			return xctImm(nth(4, args))
-		} else if alTruthy(wb) {
-			return xctImm(nth(1, args))
-		} else {
-			return xctImm(nth(2, args))
-		}
-	}()
-	val := xctOpnd(
-		c,
-		func() any {
-			if alTruthy(indexed) {
-				return nth(5, args)
-			} else if alTruthy(wb) {
-				return nth(alWrap((xavListLen(args) - 1)), args)
-			} else {
-				return nth(3, args)
-			}
-		}(),
-	)
-	if (!(alTruthy(xctAllP([]any{base, idx, val})))) {
+	ty := func() any { if alEqual(op, "l.store.wb") { return "val" }; return xctTypeOf(nth(0, args)) }()
+	base := xctOpnd(c, nth(0, sh))
+	idx := func() any { if alTruthy(indexed) { return xctOpnd(c, nth(1, sh)) }; return xctConst(0) }()
+	dav := xctDispAv(c, nth(3, sh))
+	val := func() any { if (nth(4, sh) == nil) { return nil }; return xctOpnd(c, nth(4, sh)) }()
+	if (nth(4, sh) == nil) {
+		return xctViol(c, alCat(xctWhere(c), ": malformed ", op, " (no stored value)"))
+	} else if (!(alTruthy(xctAllP([]any{base, idx, dav, val})))) {
 		return c
 	} else {
-		c1 := func() any { if alTruthy(xctS(base)) { return xctViol(c, alCat(xctWhere(c), ": secret base address in ", op)) }; return c }()
-		c2 := func() any { if alTruthy(xctS(idx)) { return xctViol(c1, alCat(xctWhere(c), ": secret index in ", op, " (secret table store)")) }; return c1 }()
+		c2 := xctAddrCheck(c, op, base, idx, dav)
 		fx := alAnd(alEqual(ty, "i64"), func() any { return xctFx(val) })
 		return xctRgWriteLoop(
 			c2,
 			xctBaseIds(base),
-			xctObjrel(
-				base,
-				func() any { if (disp == nil) { return 0 }; return disp }(),
-				indexed,
-				alAnd(indexed, func() any { return xctIdxNnP(c, nth(2, args), idx) }),
+			xctOrelW(
+				xctObjrel(
+					base,
+					xctDispOf(nth(3, sh)),
+					indexed,
+					alAnd(indexed, func() any { return xctIdxNnP(c, nth(1, sh), idx) }),
+				),
+				alShr(alWrap((xctTyWidth(ty) + 7)), 3),
 			),
 			xctStoreTaint(c2, val),
 			fx,
@@ -1702,7 +1751,7 @@ func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 	}
 }
 
-// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets).
+// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 func xctEvalBinop(c XaiCfgMap, op string, dst string, args []any) any {
 	a := xctOpnd(c, nth(0, args))
 	b := xctOpnd(c, nth(1, args))
@@ -1720,6 +1769,12 @@ func xctEvalBinop(c XaiCfgMap, op string, dst string, args []any) any {
 		return xctDef(c, dst, xctOr(a, b))
 	} else if alEqual(op, "l.xor") {
 		return xctDef(c, dst, xctXor(a, b))
+	} else if (alEqual(op, "l.rotr32") && (xctImm(nth(1, args)) == nil) && alTruthy(xctS(b))) {
+		return xctDef(
+			xctViol(c, alCat(xctWhere(c), ": secret variable shift count in ", op)),
+			dst,
+			xctData([]any{a, b}),
+		)
 	} else if (alEqual(op, "l.sdiv") ||
 		alEqual(op, "l.udiv") ||
 		alEqual(op, "l.srem") ||
@@ -1817,8 +1872,27 @@ func xctEvalAlloc(c XaiCfgMap, op string, dst string, args []any) any {
 		return c
 	} else {
 		c1 := func() any { if alTruthy(xctS(sz)) { return xctViol(c, alCat(xctWhere(c), ": secret allocation size in ", op)) }; return c }()
+		if alEqual(op, "l.alloc.fill") {
+			return xctEvalAllocFill(c1, dst, site, args)
+		} else {
+			return xctDef(
+				xctRgPut(c1, site, nil, nil, nil, "obj"),
+				dst,
+				xctWithPo(xctMk(nil, 7, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 0),
+			)
+		}
+	}
+}
+
+// l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v.
+func xctEvalAllocFill(c XaiCfgMap, dst string, site string, args []any) XaiCfgMap {
+	hdr := xctOpnd(c, nth(1, args))
+	v := xctOpnd(c, nth(2, args))
+	if (!(alTruthy(xctAllP([]any{hdr, v})))) {
+		return c
+	} else {
 		return xctDef(
-			xctRgPut(c1, site, nil, nil, nil, "obj"),
+			xctRgPut(c, site, xctS(hdr), xctStoreTaint(c, v), nil, "obj"),
 			dst,
 			xctWithPo(xctMk(nil, 7, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 0),
 		)
@@ -2499,7 +2573,7 @@ func xctCallFn(c XaiCfgMap, name string, avs0 []any) any {
 	name,
 )
 		if stringp(pf) {
-			return alValues(xctViol(alPut(c1, "check", true), alCat("[A] unparsable AIR-L function ", pf)), xctTop())
+			return alValues(alPut(xctViol(alPut(c1, "check", true), alCat("[A] unparsable AIR-L function ", pf)), "check", alGet(c1, "check")), xctTop())
 		} else {
 			c2, r := xctRunFn(c1, pf, avs)
 			old := alGet(alGet(c2, "memo"), key)
