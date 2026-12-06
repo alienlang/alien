@@ -105,7 +105,8 @@ static inline uint64_t rt_f64_abs_bits(double x) {
 
 static inline uint32_t rt_f64_hi32(const double *p) {
     uint32_t h;
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#if (defined(__FLOAT_WORD_ORDER__) && __FLOAT_WORD_ORDER__ == __ORDER_BIG_ENDIAN__) || \
+    (!defined(__FLOAT_WORD_ORDER__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     memcpy(&h, (const char *)p, sizeof h);
 #else
     memcpy(&h, (const char *)p + 4, sizeof h);
@@ -235,13 +236,12 @@ static inline __m128i rt_ops_f64_nan_128(__m128i v) {
     const __m128i vinf = _mm_set1_epi64x(INT64_C(0x7ff0000000000000));
     return _mm_cmpgt_epi64(_mm_and_si128(v, v7fff), vinf);
 #else
-    __m128i abs32 = _mm_and_si128(v, _mm_set_epi32(0x7fffffff, (int)0xffffffffu, 0x7fffffff, (int)0xffffffffu));
-    __m128i hi_gt = _mm_cmpgt_epi32(abs32, _mm_set_epi32(0x7ff00000, 0, 0x7ff00000, 0));
-    __m128i hi_eq = _mm_cmpeq_epi32(abs32, _mm_set_epi32(0x7ff00000, 0, 0x7ff00000, 0));
-    __m128i lo_nz = _mm_andnot_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
-    __m128i lo_part = _mm_and_si128(hi_eq, _mm_shuffle_epi32(lo_nz, _MM_SHUFFLE(2, 2, 0, 0)));
-    __m128i m = _mm_or_si128(hi_gt, lo_part);
-    return _mm_shuffle_epi32(m, _MM_SHUFFLE(3, 3, 1, 1));
+    /* Exact 64-bit NaN detector via PADDQ: bit 63 of (|v| + 0x000fffffffffffff) is 1 iff NaN
+     * (0 for all finite values and +-Inf, 1 for all qNaN/sNaN payloads including lo=1). */
+    const __m128i v7fff = _mm_set1_epi64x(INT64_C(0x7fffffffffffffff));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
+    __m128i s = _mm_add_epi64(_mm_and_si128(v, v7fff), vbias);
+    return _mm_shuffle_epi32(_mm_srai_epi32(s, 31), _MM_SHUFFLE(3, 3, 1, 1));
 #endif
 }
 #endif
@@ -1659,8 +1659,8 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
         else { RT_EW64_AVX1_VS(_mm256_or_pd(_mm256_min_pd(ca, vs), _mm256_min_pd(vs, ca))) }
 #undef RT_EW64_AVX1_VS
 #elif defined(__SSE2__)
-        const __m128i vhi = _mm_set_epi32(0x7fffffff, 0, 0x7fffffff, 0);
-        const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+        const __m128i v7fff = _mm_set1_epi64x(INT64_C(0x7fffffffffffffff));
+        const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
         const __m128d vqnan = _mm_castsi128_pd(_mm_set1_epi64x(INT64_C(0x7ff8000000000000)));
         const __m128d vs = _mm_set1_pd(sv);
 #define RT_EW64_SSE2_VS_SAFE(VA, OUT, COMB)                                                 \
@@ -1677,11 +1677,11 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
             __m128i va2 = _mm_loadu_si128((const __m128i *)(const void *)(vp + i + 4));     \
             __m128i va3 = _mm_loadu_si128((const __m128i *)(const void *)(vp + i + 6));     \
             __m128i nf = _mm_or_si128(                                                      \
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va0, vhi), v7fe),                \
-                             _mm_cmpgt_epi32(_mm_and_si128(va1, vhi), v7fe)),               \
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va2, vhi), v7fe),                \
-                             _mm_cmpgt_epi32(_mm_and_si128(va3, vhi), v7fe)));              \
-            if (__builtin_expect(_mm_movemask_epi8(nf) == 0, 1)) {                          \
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(va0, v7fff), vbias),               \
+                             _mm_add_epi64(_mm_and_si128(va1, v7fff), vbias)),              \
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(va2, v7fff), vbias),               \
+                             _mm_add_epi64(_mm_and_si128(va3, v7fff), vbias)));             \
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(nf)) == 0, 1)) {          \
                 __m128d ca = _mm_castsi128_pd(va0); __asm__("" : "+x"(ca)); _mm_storeu_pd(op_p + i, (COMB)); \
                 ca = _mm_castsi128_pd(va1); __asm__("" : "+x"(ca)); _mm_storeu_pd(op_p + i + 2, (COMB)); \
                 ca = _mm_castsi128_pd(va2); __asm__("" : "+x"(ca)); _mm_storeu_pd(op_p + i + 4, (COMB)); \
@@ -1703,48 +1703,62 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
 #undef RT_EW64_SSE2_VS_SAFE
 #else
 #if defined(__GNUC__) || defined(__clang__)
-        const bool sv_zero = (su == 0u || su == UINT64_C(0x8000000000000000));
-#define RT_EW64_PORT_VS(CMP, BITOP, FN)                                                             \
-        for (; i < n; ) {                                                                           \
-            int64_t chunk = (n - i > 256) ? 256 : (n - i);                                          \
-            uint32_t sp = 0;                                                                        \
-            if (!sv_zero) {                                                                         \
+        const int64_t ks = rt_f64_ord_key(su);
+        /* Two-stage adaptive screen: Loop 1 uses 4-wide 32-bit hi32 on clean/zero data and breaks to
+         * Loop 2 (exact 64-bit NaN screen, 0 false positives on +-Inf) on the first +-Inf chunk.
+         * Choosing operand order from sv makes single-compare FP bit-exact on +-0.0. */
+#define RT_EW64_PORT_VS(FAST_EXPR, KEY_CMP)                                                         \
+        do {                                                                                        \
+            for (; i < n; ) {                                                                       \
+                int64_t chunk = (n - i > 256) ? 256 : (n - i);                                      \
+                uint32_t sp = 0;                                                                    \
                 for (int64_t j = 0; j < chunk; ++j)                                                 \
                     sp |= (uint32_t)((rt_f64_hi32(vp + i + j) & 0x7fffffffu) > 0x7fefffffu);        \
-            } else {                                                                                \
-                for (int64_t j = 0; j < chunk; ++j)                                                 \
-                    sp |= (uint32_t)(((rt_f64_hi32(vp + i + j) & 0x7fffffffu) - 1u) >= 0x7fefffffu); \
-            }                                                                                       \
-            if (__builtin_expect(!sp, 1)) {                                                         \
+                if (__builtin_expect(sp != 0, 0)) break;                                            \
                 const double * __restrict__ cv = vp + i;                                            \
                 double * __restrict__ co = op_p + i;                                                \
                 __asm__("" : "+r"(cv));                                                             \
                 for (int64_t j = 0; j < chunk; ++j) {                                               \
                     double a = cv[j];                                                               \
-                    co[j] = (a CMP sv) ? a : sv;                                                    \
+                    co[j] = (FAST_EXPR);                                                            \
                 }                                                                                   \
-            } else {                                                                                \
-                uint32_t bad = 0;                                                                   \
-                for (int64_t j = 0; j < chunk; ++j)                                                 \
-                    bad |= (uint32_t)((rt_f64_hi32(vp + i + j) & 0x7fffffffu) > 0x7fefffffu);       \
-                if (__builtin_expect(!bad, 1)) {                                                    \
+                i += chunk;                                                                         \
+            }                                                                                       \
+            for (; i < n; ) {                                                                       \
+                int64_t chunk = (n - i > 256) ? 256 : (n - i);                                      \
+                uint64_t bad = 0;                                                                   \
+                for (int64_t j = 0; j < chunk; ++j) {                                               \
+                    uint64_t ua;                                                                    \
+                    memcpy(&ua, vp + i + j, sizeof ua);                                             \
+                    bad |= (ua & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);      \
+                }                                                                                   \
+                if (__builtin_expect((bad >> 63) == 0, 1)) {                                        \
                     const double * __restrict__ cv = vp + i;                                        \
                     double * __restrict__ co = op_p + i;                                            \
                     __asm__("" : "+r"(cv));                                                         \
                     for (int64_t j = 0; j < chunk; ++j) {                                           \
                         double a = cv[j];                                                           \
-                        double r1 = (a CMP sv) ? a : sv;                                            \
-                        double r2 = (sv CMP a) ? sv : a;                                            \
-                        co[j] = rt_f64_from_bits(rt_f64_bits(r1) BITOP rt_f64_bits(r2));            \
+                        co[j] = (FAST_EXPR);                                                        \
                     }                                                                               \
                 } else {                                                                            \
-                    for (int64_t j = 0; j < chunk; ++j) op_p[i + j] = FN(vp[i + j], sv);            \
+                    for (int64_t j = 0; j < chunk; ++j) {                                           \
+                        uint64_t ua = rt_f64_bits(vp[i + j]);                                       \
+                        uint64_t sel = (KEY_CMP) ? su : ua;                                         \
+                        op_p[i + j] = rt_f64_from_bits(                                             \
+                            (ua & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)      \
+                                ? UINT64_C(0x7ff8000000000000) : sel);                              \
+                    }                                                                               \
                 }                                                                                   \
+                i += chunk;                                                                         \
             }                                                                                       \
-            i += chunk;                                                                             \
+        } while (0)
+        if (is_max) {
+            if (su == UINT64_C(0x8000000000000000)) { RT_EW64_PORT_VS((sv > a) ? sv : a, ks > rt_f64_ord_key(ua)); }
+            else { RT_EW64_PORT_VS((a > sv) ? a : sv, ks > rt_f64_ord_key(ua)); }
+        } else {
+            if (su == UINT64_C(0)) { RT_EW64_PORT_VS((sv < a) ? sv : a, rt_f64_ord_key(ua) > ks); }
+            else { RT_EW64_PORT_VS((a < sv) ? a : sv, rt_f64_ord_key(ua) > ks); }
         }
-        if (is_max) { RT_EW64_PORT_VS(>, &, rt_max_f64) }
-        else { RT_EW64_PORT_VS(<, |, rt_min_f64) }
 #undef RT_EW64_PORT_VS
 #else
         const int64_t ks = rt_f64_ord_key(su);
@@ -1851,48 +1865,37 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
 #undef RT_EW64_512_NAN4
 #undef RT_EW64_512_VV_SAFE
 #elif defined(__AVX2__)
-    const __m256i vhi = _mm256_set1_epi64x(INT64_C(0x7fffffff00000000));
-    const __m256i v7fe = _mm256_set1_epi32(0x7fefffff);
+    const __m256i v7fff = _mm256_set1_epi64x(INT64_C(0x7fffffffffffffff));
+    const __m256i vbias = _mm256_set1_epi64x(INT64_C(0x000fffffffffffff));
 #define RT_EW64_256_VV_SAFE(VA, VB, OUT, COMB)                                                  \
     do {                                                                                        \
-        const __m256i v7fff_ = _mm256_set1_epi64x(INT64_C(0x7fffffffffffffff));                 \
         const __m256i vinf_ = _mm256_set1_epi64x(INT64_C(0x7ff0000000000000));                  \
         const __m256d vqnan_ = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7ff8000000000000))); \
-        __m256i nm_ = _mm256_or_si256(_mm256_cmpgt_epi64(_mm256_and_si256((VA), v7fff_), vinf_), \
-                                      _mm256_cmpgt_epi64(_mm256_and_si256((VB), v7fff_), vinf_)); \
+        __m256i nm_ = _mm256_or_si256(_mm256_cmpgt_epi64(_mm256_and_si256((VA), v7fff), vinf_), \
+                                      _mm256_cmpgt_epi64(_mm256_and_si256((VB), v7fff), vinf_)); \
         __m256d nmp_ = _mm256_castsi256_pd(nm_);                                                \
         __m256d ca = _mm256_andnot_pd(nmp_, _mm256_castsi256_pd(VA));                           \
         __m256d cb = _mm256_andnot_pd(nmp_, _mm256_castsi256_pd(VB));                           \
         _mm256_storeu_pd((OUT), _mm256_or_pd((COMB), _mm256_and_pd(nmp_, vqnan_)));             \
     } while (0)
 #define RT_EW64_256_VV(COMB)                                                                    \
-    for (; i + 16 <= n; i += 16) {                                                              \
+    for (; i + 8 <= n; i += 8) {                                                                \
         __m256i va0 = _mm256_loadu_si256((const __m256i *)(const void *)(rap + i));             \
         __m256i vb0 = _mm256_loadu_si256((const __m256i *)(const void *)(rbp + i));             \
         __m256i va1 = _mm256_loadu_si256((const __m256i *)(const void *)(rap + i + 4));         \
         __m256i vb1 = _mm256_loadu_si256((const __m256i *)(const void *)(rbp + i + 4));         \
-        __m256i va2 = _mm256_loadu_si256((const __m256i *)(const void *)(rap + i + 8));         \
-        __m256i vb2 = _mm256_loadu_si256((const __m256i *)(const void *)(rbp + i + 8));         \
-        __m256i va3 = _mm256_loadu_si256((const __m256i *)(const void *)(rap + i + 12));        \
-        __m256i vb3 = _mm256_loadu_si256((const __m256i *)(const void *)(rbp + i + 12));        \
-        __m256i mx = _mm256_max_epi32(_mm256_and_si256(va0, vhi), _mm256_and_si256(vb0, vhi));  \
-        mx = _mm256_max_epi32(mx, _mm256_max_epi32(_mm256_and_si256(va1, vhi), _mm256_and_si256(vb1, vhi))); \
-        mx = _mm256_max_epi32(mx, _mm256_max_epi32(_mm256_and_si256(va2, vhi), _mm256_and_si256(vb2, vhi))); \
-        mx = _mm256_max_epi32(mx, _mm256_max_epi32(_mm256_and_si256(va3, vhi), _mm256_and_si256(vb3, vhi))); \
-        if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) == 0, 1)) {     \
+        __m256i s0 = _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(va0, v7fff), vbias),     \
+                                     _mm256_add_epi64(_mm256_and_si256(vb0, v7fff), vbias));    \
+        __m256i s1 = _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(va1, v7fff), vbias),     \
+                                     _mm256_add_epi64(_mm256_and_si256(vb1, v7fff), vbias));    \
+        if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_or_si256(s0, s1))) == 0, 1)) { \
             __m256d ca = _mm256_castsi256_pd(va0), cb = _mm256_castsi256_pd(vb0);               \
             __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i, (COMB));               \
             ca = _mm256_castsi256_pd(va1); cb = _mm256_castsi256_pd(vb1);                       \
             __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 4, (COMB));           \
-            ca = _mm256_castsi256_pd(va2); cb = _mm256_castsi256_pd(vb2);                       \
-            __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 8, (COMB));           \
-            ca = _mm256_castsi256_pd(va3); cb = _mm256_castsi256_pd(vb3);                       \
-            __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 12, (COMB));          \
         } else {                                                                                \
             RT_EW64_256_VV_SAFE(va0, vb0, op_p + i, COMB);                                      \
             RT_EW64_256_VV_SAFE(va1, vb1, op_p + i + 4, COMB);                                  \
-            RT_EW64_256_VV_SAFE(va2, vb2, op_p + i + 8, COMB);                                  \
-            RT_EW64_256_VV_SAFE(va3, vb3, op_p + i + 12, COMB);                                 \
         }                                                                                       \
     }                                                                                           \
     for (; i + 4 <= n; i += 4) {                                                                \
@@ -1907,6 +1910,8 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
 #elif defined(__AVX__)
     const __m256d vhi = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffff00000000)));
     const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+    const __m256d v7fff_256 = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffffffffffff)));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
     const __m256d vqnan = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7ff8000000000000)));
 #define RT_EW64_AVX1_VV_SAFE(VA, VB, OUT, COMB)                                                       \
     do {                                                                                              \
@@ -1919,40 +1924,77 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
         __m256d cb = _mm256_andnot_pd(nmp_, (VB));                                                    \
         _mm256_storeu_pd((OUT), _mm256_or_pd((COMB), _mm256_and_pd(nmp_, vqnan)));                    \
     } while (0)
+#define RT_EW64_AVX1_PADDQ_PAIR(VA, VB, S)                                                            \
+    do {                                                                                              \
+        __m256d aa_ = _mm256_and_pd((VA), v7fff_256), ab_ = _mm256_and_pd((VB), v7fff_256);           \
+        (S) = _mm_or_si128(                                                                           \
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(aa_)), vbias),         \
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(aa_, 1)), vbias)),      \
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(ab_)), vbias),         \
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(ab_, 1)), vbias)));     \
+    } while (0)
 #define RT_EW64_AVX1_VV(COMB)                                                                         \
-    for (; i + 8 <= n; i += 8) {                                                                      \
-        __m256d va0 = _mm256_loadu_pd(rap + i), vb0 = _mm256_loadu_pd(rbp + i);                       \
-        __m256d va1 = _mm256_loadu_pd(rap + i + 4), vb1 = _mm256_loadu_pd(rbp + i + 4);               \
-        __m256d aa0 = _mm256_and_pd(va0, vhi), ab0 = _mm256_and_pd(vb0, vhi);                         \
-        __m256d aa1 = _mm256_and_pd(va1, vhi), ab1 = _mm256_and_pd(vb1, vhi);                         \
-        __m128i ml0 = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(aa0)),                    \
-                                    _mm_castpd_si128(_mm256_castpd256_pd128(ab0)));                   \
-        __m128i mh0 = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(aa0, 1)),                  \
-                                    _mm_castpd_si128(_mm256_extractf128_pd(ab0, 1)));                 \
-        __m128i ml1 = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(aa1)),                    \
-                                    _mm_castpd_si128(_mm256_castpd256_pd128(ab1)));                   \
-        __m128i mh1 = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(aa1, 1)),                  \
-                                    _mm_castpd_si128(_mm256_extractf128_pd(ab1, 1)));                 \
-        __m128i mx = _mm_max_epi32(_mm_max_epi32(ml0, mh0), _mm_max_epi32(ml1, mh1));                 \
-        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx, v7fe)) == 0, 1)) {                 \
-            __m256d ca = va0, cb = vb0; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i, (COMB)); \
-            ca = va1; cb = vb1; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 4, (COMB)); \
-        } else {                                                                                      \
-            RT_EW64_AVX1_VV_SAFE(va0, vb0, op_p + i, COMB);                                           \
-            RT_EW64_AVX1_VV_SAFE(va1, vb1, op_p + i + 4, COMB);                                       \
+    do {                                                                                              \
+        int64_t inf_hits = 0;                                                                         \
+        const int64_t inf_lim = 4;                                                                    \
+        for (; i + 8 <= n; i += 8) {                                                                  \
+            __m256d va0 = _mm256_loadu_pd(rap + i), vb0 = _mm256_loadu_pd(rbp + i);                   \
+            __m256d va1 = _mm256_loadu_pd(rap + i + 4), vb1 = _mm256_loadu_pd(rbp + i + 4);           \
+            __m256d aa0 = _mm256_and_pd(va0, vhi), ab0 = _mm256_and_pd(vb0, vhi);                     \
+            __m256d aa1 = _mm256_and_pd(va1, vhi), ab1 = _mm256_and_pd(vb1, vhi);                     \
+            __m128i ml0 = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(aa0)),                \
+                                        _mm_castpd_si128(_mm256_castpd256_pd128(ab0)));               \
+            __m128i mh0 = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(aa0, 1)),              \
+                                        _mm_castpd_si128(_mm256_extractf128_pd(ab0, 1)));             \
+            __m128i ml1 = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(aa1)),                \
+                                        _mm_castpd_si128(_mm256_castpd256_pd128(ab1)));               \
+            __m128i mh1 = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(aa1, 1)),              \
+                                        _mm_castpd_si128(_mm256_extractf128_pd(ab1, 1)));             \
+            __m128i mx = _mm_max_epi32(_mm_max_epi32(ml0, mh0), _mm_max_epi32(ml1, mh1));             \
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx, v7fe)) == 0, 1)) {             \
+                __m256d ca = va0, cb = vb0; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i, (COMB)); \
+                ca = va1; cb = vb1; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 4, (COMB)); \
+            } else {                                                                                  \
+                __m128i s0, s1;                                                                       \
+                RT_EW64_AVX1_PADDQ_PAIR(va0, vb0, s0);                                                \
+                RT_EW64_AVX1_PADDQ_PAIR(va1, vb1, s1);                                                \
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(s0, s1))) == 0, 1)) { \
+                    __m256d ca = va0, cb = vb0; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i, (COMB)); \
+                    ca = va1; cb = vb1; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 4, (COMB)); \
+                    if (++inf_hits >= inf_lim) { i += 8; break; }                                     \
+                } else {                                                                              \
+                    RT_EW64_AVX1_VV_SAFE(va0, vb0, op_p + i, COMB);                                   \
+                    RT_EW64_AVX1_VV_SAFE(va1, vb1, op_p + i + 4, COMB);                               \
+                }                                                                                     \
+            }                                                                                         \
         }                                                                                             \
-    }                                                                                                 \
-    for (; i + 4 <= n; i += 4) {                                                                      \
-        __m256d va = _mm256_loadu_pd(rap + i), vb = _mm256_loadu_pd(rbp + i);                         \
-        RT_EW64_AVX1_VV_SAFE(va, vb, op_p + i, COMB);                                                 \
-    }
-    if (is_max) { RT_EW64_AVX1_VV(_mm256_and_pd(_mm256_max_pd(ca, cb), _mm256_max_pd(cb, ca))) }
-    else { RT_EW64_AVX1_VV(_mm256_or_pd(_mm256_min_pd(ca, cb), _mm256_min_pd(cb, ca))) }
+        for (; i + 8 <= n; i += 8) {                                                                  \
+            __m256d va0 = _mm256_loadu_pd(rap + i), vb0 = _mm256_loadu_pd(rbp + i);                   \
+            __m128i s0, s1;                                                                           \
+            RT_EW64_AVX1_PADDQ_PAIR(va0, vb0, s0);                                                    \
+            __m256d va1 = _mm256_loadu_pd(rap + i + 4), vb1 = _mm256_loadu_pd(rbp + i + 4);           \
+            RT_EW64_AVX1_PADDQ_PAIR(va1, vb1, s1);                                                    \
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(s0, s1))) == 0, 1)) {  \
+                __m256d ca = va0, cb = vb0; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i, (COMB)); \
+                ca = va1; cb = vb1; __asm__("" : "+x"(ca), "+x"(cb)); _mm256_storeu_pd(op_p + i + 4, (COMB)); \
+            } else {                                                                                  \
+                RT_EW64_AVX1_VV_SAFE(va0, vb0, op_p + i, COMB);                                       \
+                RT_EW64_AVX1_VV_SAFE(va1, vb1, op_p + i + 4, COMB);                                   \
+            }                                                                                         \
+        }                                                                                             \
+        for (; i + 4 <= n; i += 4) {                                                                  \
+            __m256d va = _mm256_loadu_pd(rap + i), vb = _mm256_loadu_pd(rbp + i);                     \
+            RT_EW64_AVX1_VV_SAFE(va, vb, op_p + i, COMB);                                             \
+        }                                                                                             \
+    } while (0)
+    if (is_max) { RT_EW64_AVX1_VV(_mm256_and_pd(_mm256_max_pd(ca, cb), _mm256_max_pd(cb, ca))); }
+    else { RT_EW64_AVX1_VV(_mm256_or_pd(_mm256_min_pd(ca, cb), _mm256_min_pd(cb, ca))); }
 #undef RT_EW64_AVX1_VV
+#undef RT_EW64_AVX1_PADDQ_PAIR
 #undef RT_EW64_AVX1_VV_SAFE
 #elif defined(__SSE2__)
-    const __m128i vhi = _mm_set_epi32(0x7fffffff, 0, 0x7fffffff, 0);
-    const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+    const __m128i v7fff = _mm_set1_epi64x(INT64_C(0x7fffffffffffffff));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
     const __m128d vqnan = _mm_castsi128_pd(_mm_set1_epi64x(INT64_C(0x7ff8000000000000)));
 #define RT_EW64_SSE2_VV_SAFE(VA, VB, OUT, COMB)                                         \
     do {                                                                                \
@@ -1971,15 +2013,16 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
         __m128i vb2 = _mm_loadu_si128((const __m128i *)(const void *)(rbp + i + 4));    \
         __m128i va3 = _mm_loadu_si128((const __m128i *)(const void *)(rap + i + 6));    \
         __m128i vb3 = _mm_loadu_si128((const __m128i *)(const void *)(rbp + i + 6));    \
-        __m128i n0 = _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va0, vhi), v7fe),       \
-                                  _mm_cmpgt_epi32(_mm_and_si128(vb0, vhi), v7fe));      \
-        __m128i n1 = _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va1, vhi), v7fe),       \
-                                  _mm_cmpgt_epi32(_mm_and_si128(vb1, vhi), v7fe));      \
-        __m128i n2 = _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va2, vhi), v7fe),       \
-                                  _mm_cmpgt_epi32(_mm_and_si128(vb2, vhi), v7fe));      \
-        __m128i n3 = _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(va3, vhi), v7fe),       \
-                                  _mm_cmpgt_epi32(_mm_and_si128(vb3, vhi), v7fe));      \
-        if (__builtin_expect(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(n0, n1), _mm_or_si128(n2, n3))) == 0, 1)) { \
+        __m128i s0 = _mm_or_si128(_mm_add_epi64(_mm_and_si128(va0, v7fff), vbias),      \
+                                  _mm_add_epi64(_mm_and_si128(vb0, v7fff), vbias));     \
+        __m128i s1 = _mm_or_si128(_mm_add_epi64(_mm_and_si128(va1, v7fff), vbias),      \
+                                  _mm_add_epi64(_mm_and_si128(vb1, v7fff), vbias));     \
+        __m128i s2 = _mm_or_si128(_mm_add_epi64(_mm_and_si128(va2, v7fff), vbias),      \
+                                  _mm_add_epi64(_mm_and_si128(vb2, v7fff), vbias));     \
+        __m128i s3 = _mm_or_si128(_mm_add_epi64(_mm_and_si128(va3, v7fff), vbias),      \
+                                  _mm_add_epi64(_mm_and_si128(vb3, v7fff), vbias));     \
+        __m128i any = _mm_or_si128(_mm_or_si128(s0, s1), _mm_or_si128(s2, s3));         \
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(any)) == 0, 1)) {         \
             __m128d ca = _mm_castsi128_pd(va0), cb = _mm_castsi128_pd(vb0);             \
             __asm__("" : "+x"(ca), "+x"(cb)); _mm_storeu_pd(op_p + i, (COMB));          \
             ca = _mm_castsi128_pd(va1); cb = _mm_castsi128_pd(vb1);                     \
@@ -2006,48 +2049,91 @@ static void rt_ew_maxmin_f64(bool is_max, const double *ap, const double *bp,
 #undef RT_EW64_SSE2_VV_SAFE
 #else
 #if defined(__GNUC__) || defined(__clang__)
-#define RT_EW64_PORT_VV(CMP, BITOP, FN)                                                             \
-    for (; i < n; ) {                                                                               \
-        int64_t chunk = (n - i > 256) ? 256 : (n - i);                                              \
-        uint32_t sp = 0;                                                                            \
-        for (int64_t j = 0; j < chunk; ++j) {                                                       \
-            sp |= (uint32_t)(((rt_f64_hi32(rap + i + j) & 0x7fffffffu) - 1u) >= 0x7fefffffu) |      \
-                  (uint32_t)(((rt_f64_hi32(rbp + i + j) & 0x7fffffffu) - 1u) >= 0x7fefffffu);       \
-        }                                                                                           \
-        if (__builtin_expect(!sp, 1)) {                                                             \
+    /* Two-stage adaptive screen: Loop 1 uses 4-wide 32-bit hi32 separating Inf/NaN from both-hi-zero
+     * in one pass (zero rescan on clean or zero chunks), breaking cleanly into Loop 2 (exact 64-bit
+     * NaN + signed-zero pair screen) on the first +-Inf/NaN chunk so both loops keep zero spills. */
+#define RT_EW64_PORT_VV(CMP, BITOP, FIX_DIFF, KEY_CMP)                                              \
+    do {                                                                                            \
+        for (; i < n; ) {                                                                           \
+            int64_t chunk = (n - i > 256) ? 256 : (n - i);                                          \
+            uint32_t hi_inf = 0, hi_z = 0;                                                          \
+            for (int64_t j = 0; j < chunk; ++j) {                                                   \
+                uint32_t ha = rt_f64_hi32(rap + i + j) & 0x7fffffffu;                               \
+                uint32_t hb = rt_f64_hi32(rbp + i + j) & 0x7fffffffu;                               \
+                hi_inf |= (ha + 0x00100000u) | (hb + 0x00100000u);                                  \
+                hi_z |= (ha | hb) - 1u;                                                             \
+            }                                                                                       \
+            if (__builtin_expect((hi_inf >> 31) != 0, 0)) break;                                    \
             const double * __restrict__ ca = rap + i;                                               \
             const double * __restrict__ cb = rbp + i;                                               \
             double * __restrict__ co = op_p + i;                                                    \
             __asm__("" : "+r"(ca), "+r"(cb));                                                       \
-            for (int64_t j = 0; j < chunk; ++j) {                                                   \
-                double a = ca[j], b = cb[j];                                                        \
-                co[j] = (a CMP b) ? a : b;                                                          \
-            }                                                                                       \
-        } else {                                                                                    \
-            uint32_t bad = 0;                                                                       \
-            for (int64_t j = 0; j < chunk; ++j) {                                                   \
-                bad |= (uint32_t)((rt_f64_hi32(rap + i + j) & 0x7fffffffu) > 0x7fefffffu) |         \
-                       (uint32_t)((rt_f64_hi32(rbp + i + j) & 0x7fffffffu) > 0x7fefffffu);          \
-            }                                                                                       \
-            if (__builtin_expect(!bad, 1)) {                                                        \
-                const double * __restrict__ ca = rap + i;                                           \
-                const double * __restrict__ cb = rbp + i;                                           \
-                double * __restrict__ co = op_p + i;                                                \
-                __asm__("" : "+r"(ca), "+r"(cb));                                                   \
+            if (__builtin_expect((hi_z >> 31) == 0, 1)) {                                           \
+                for (int64_t j = 0; j < chunk; ++j) {                                               \
+                    double a = ca[j], b = cb[j];                                                    \
+                    co[j] = (a CMP b) ? a : b;                                                      \
+                }                                                                                   \
+            } else {                                                                                \
                 for (int64_t j = 0; j < chunk; ++j) {                                               \
                     double a = ca[j], b = cb[j];                                                    \
                     double r1 = (a CMP b) ? a : b;                                                  \
                     double r2 = (b CMP a) ? b : a;                                                  \
                     co[j] = rt_f64_from_bits(rt_f64_bits(r1) BITOP rt_f64_bits(r2));                \
                 }                                                                                   \
-            } else {                                                                                \
-                for (int64_t j = 0; j < chunk; ++j) op_p[i + j] = FN(rap[i + j], rbp[i + j]);       \
             }                                                                                       \
+            i += chunk;                                                                             \
         }                                                                                           \
-        i += chunk;                                                                                 \
+        for (; i < n; ) {                                                                           \
+            int64_t chunk = (n - i > 256) ? 256 : (n - i);                                          \
+            uint64_t bad = 0, fix = 0;                                                              \
+            for (int64_t j = 0; j < chunk; ++j) {                                                   \
+                uint64_t ua, ub;                                                                    \
+                memcpy(&ua, rap + i + j, sizeof ua);                                                \
+                memcpy(&ub, rbp + i + j, sizeof ub);                                                \
+                bad |= ((ua & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff)) |       \
+                       ((ub & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff));        \
+                uint64_t d = (FIX_DIFF);                                                            \
+                fix |= (d - UINT64_C(1)) & ~d;                                                      \
+            }                                                                                       \
+            if (__builtin_expect((bad >> 63) == 0, 1)) {                                            \
+                const double * __restrict__ ca = rap + i;                                           \
+                const double * __restrict__ cb = rbp + i;                                           \
+                double * __restrict__ co = op_p + i;                                                \
+                __asm__("" : "+r"(ca), "+r"(cb));                                                   \
+                if (__builtin_expect((fix >> 63) == 0, 1)) {                                        \
+                    for (int64_t j = 0; j < chunk; ++j) {                                           \
+                        double a = ca[j], b = cb[j];                                                \
+                        co[j] = (a CMP b) ? a : b;                                                  \
+                    }                                                                               \
+                } else {                                                                            \
+                    for (int64_t j = 0; j < chunk; ++j) {                                           \
+                        double a = ca[j], b = cb[j];                                                \
+                        double r1 = (a CMP b) ? a : b;                                              \
+                        double r2 = (b CMP a) ? b : a;                                              \
+                        co[j] = rt_f64_from_bits(rt_f64_bits(r1) BITOP rt_f64_bits(r2));            \
+                    }                                                                               \
+                }                                                                                   \
+            } else {                                                                                \
+                for (int64_t j = 0; j < chunk; ++j) {                                               \
+                    uint64_t ua = rt_f64_bits(rap[i + j]), ub = rt_f64_bits(rbp[i + j]);            \
+                    uint64_t aa = ua & UINT64_C(0x7fffffffffffffff);                                \
+                    uint64_t ab = ub & UINT64_C(0x7fffffffffffffff);                                \
+                    uint64_t sel = (KEY_CMP) ? ub : ua;                                             \
+                    op_p[i + j] = rt_f64_from_bits(                                                 \
+                        (aa > ab ? aa : ab) > UINT64_C(0x7ff0000000000000)                          \
+                            ? UINT64_C(0x7ff8000000000000) : sel);                                  \
+                }                                                                                   \
+            }                                                                                       \
+            i += chunk;                                                                             \
+        }                                                                                           \
+    } while (0)
+    if (is_max) {
+        RT_EW64_PORT_VV(>, &, (ua | (ub ^ UINT64_C(0x8000000000000000))),
+                        rt_f64_ord_key(ub) > rt_f64_ord_key(ua));
+    } else {
+        RT_EW64_PORT_VV(<, |, ((ua ^ UINT64_C(0x8000000000000000)) | ub),
+                        rt_f64_ord_key(ua) > rt_f64_ord_key(ub));
     }
-    if (is_max) { RT_EW64_PORT_VV(>, &, rt_max_f64) }
-    else { RT_EW64_PORT_VV(<, |, rt_min_f64) }
 #undef RT_EW64_PORT_VV
 #else
     if (is_max) {
@@ -6415,7 +6501,136 @@ static inline void rt_reduce_max_inner_f32(float * __restrict__ dst, const float
         _mm256_maskstore_epi32((int *)(void *)(dst + 16), msk, _mm256_blendv_epi8(rt_ops_f32_key256(kmx2, v7fff), vqnan, nm2));
         return;
     }
-    if (inner <= 48 || (inner <= 96 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
+    int64_t full = inner & ~INT64_C(7);
+    int64_t nan_a = -1, nan_i = 0;
+    if (inner <= 48) {
+        /* Single-pass register-resident overlapping YMM accumulators (4..6 YMMs): zero DRAM multi-pass
+         * and zero 1 MiB cliff across every axis_len, with exact f32 NaN screen (0 false positives on +-Inf). */
+        const int64_t off_last = inner - 8;
+        if (inner <= 32) {
+            __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
+            __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
+            __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 16));
+            __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+            __m256i mx0 = _mm256_max_epi32(
+                _mm256_max_epi32(_mm256_and_si256(r0, v7fff), _mm256_and_si256(r1, v7fff)),
+                _mm256_max_epi32(_mm256_and_si256(r2, v7fff), _mm256_and_si256(r3, v7fff)));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx2_nan_fb;
+            }
+            __m256 m0 = _mm256_castsi256_ps(r0), m1 = _mm256_castsi256_ps(r1);
+            __m256 m2 = _mm256_castsi256_ps(r2), m3 = _mm256_castsi256_ps(r3);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                __m256i s0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
+                __m256i s1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 8));
+                __m256i s2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 16));
+                __m256i s3 = _mm256_loadu_si256((const __m256i *)(const void *)(src + off_last));
+                __m256i mx = _mm256_max_epi32(
+                    _mm256_max_epi32(_mm256_and_si256(s0, v7fff), _mm256_and_si256(s1, v7fff)),
+                    _mm256_max_epi32(_mm256_and_si256(s2, v7fff), _mm256_and_si256(s3, v7fff)));
+                if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1);
+                    _mm256_storeu_ps(dst + 16, m2); _mm256_storeu_ps(dst + off_last, m3);
+                    nan_a = a; nan_i = 0; goto f32_avx2_nan_fb;
+                }
+                __m256 f0 = _mm256_castsi256_ps(s0), f1 = _mm256_castsi256_ps(s1);
+                __m256 f2 = _mm256_castsi256_ps(s2), f3 = _mm256_castsi256_ps(s3);
+                __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3));
+                m0 = _mm256_and_ps(_mm256_max_ps(m0, f0), _mm256_max_ps(f0, m0));
+                m1 = _mm256_and_ps(_mm256_max_ps(m1, f1), _mm256_max_ps(f1, m1));
+                m2 = _mm256_and_ps(_mm256_max_ps(m2, f2), _mm256_max_ps(f2, m2));
+                m3 = _mm256_and_ps(_mm256_max_ps(m3, f3), _mm256_max_ps(f3, m3));
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1);
+            _mm256_storeu_ps(dst + 16, m2); _mm256_storeu_ps(dst + off_last, m3);
+            return;
+        }
+        if (inner <= 40) {
+            __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
+            __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
+            __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 16));
+            __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 24));
+            __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+            __m256i mx0 = _mm256_max_epi32(
+                _mm256_max_epi32(_mm256_and_si256(r0, v7fff), _mm256_and_si256(r1, v7fff)),
+                _mm256_max_epi32(_mm256_and_si256(r2, v7fff),
+                                 _mm256_max_epi32(_mm256_and_si256(r3, v7fff), _mm256_and_si256(r4, v7fff))));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx2_nan_fb;
+            }
+            __m256 m0 = _mm256_castsi256_ps(r0), m1 = _mm256_castsi256_ps(r1), m2 = _mm256_castsi256_ps(r2);
+            __m256 m3 = _mm256_castsi256_ps(r3), m4 = _mm256_castsi256_ps(r4);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                __m256i mx = _mm256_max_epi32(
+                    _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)src), v7fff),
+                    _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 8)), v7fff));
+                mx = _mm256_max_epi32(mx, _mm256_max_epi32(
+                    _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 16)), v7fff),
+                    _mm256_max_epi32(
+                        _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 24)), v7fff),
+                        _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + off_last)), v7fff))));
+                if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+                    _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + off_last, m4);
+                    nan_a = a; nan_i = 0; goto f32_avx2_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                __m256 f = _mm256_loadu_ps(src);      m0 = _mm256_and_ps(_mm256_max_ps(m0, f), _mm256_max_ps(f, m0));
+                f = _mm256_loadu_ps(src + 8);         m1 = _mm256_and_ps(_mm256_max_ps(m1, f), _mm256_max_ps(f, m1));
+                f = _mm256_loadu_ps(src + 16);        m2 = _mm256_and_ps(_mm256_max_ps(m2, f), _mm256_max_ps(f, m2));
+                f = _mm256_loadu_ps(src + 24);        m3 = _mm256_and_ps(_mm256_max_ps(m3, f), _mm256_max_ps(f, m3));
+                f = _mm256_loadu_ps(src + off_last);  m4 = _mm256_and_ps(_mm256_max_ps(m4, f), _mm256_max_ps(f, m4));
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+            _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + off_last, m4);
+            return;
+        }
+        __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
+        __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
+        __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 16));
+        __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 24));
+        __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 32));
+        __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+        __m256i mx0 = _mm256_max_epi32(
+            _mm256_max_epi32(_mm256_max_epi32(_mm256_and_si256(r0, v7fff), _mm256_and_si256(r1, v7fff)),
+                             _mm256_max_epi32(_mm256_and_si256(r2, v7fff), _mm256_and_si256(r3, v7fff))),
+            _mm256_max_epi32(_mm256_and_si256(r4, v7fff), _mm256_and_si256(r5, v7fff)));
+        if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, vinf)) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f32_avx2_nan_fb;
+        }
+        __m256 m0 = _mm256_castsi256_ps(r0), m1 = _mm256_castsi256_ps(r1), m2 = _mm256_castsi256_ps(r2);
+        __m256 m3 = _mm256_castsi256_ps(r3), m4 = _mm256_castsi256_ps(r4), m5 = _mm256_castsi256_ps(r5);
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const float *src = base + a * inner;
+            __m256i mx = _mm256_max_epi32(
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)src), v7fff),
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 8)), v7fff));
+            mx = _mm256_max_epi32(mx, _mm256_max_epi32(
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 16)), v7fff),
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 24)), v7fff)));
+            mx = _mm256_max_epi32(mx, _mm256_max_epi32(
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 32)), v7fff),
+                _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + off_last)), v7fff)));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, vinf)) != 0, 0)) {
+                _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+                _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + 32, m4); _mm256_storeu_ps(dst + off_last, m5);
+                nan_a = a; nan_i = 0; goto f32_avx2_nan_fb;
+            }
+            __asm__("" : "+r"(src));
+            __m256 f = _mm256_loadu_ps(src);      m0 = _mm256_and_ps(_mm256_max_ps(m0, f), _mm256_max_ps(f, m0));
+            f = _mm256_loadu_ps(src + 8);         m1 = _mm256_and_ps(_mm256_max_ps(m1, f), _mm256_max_ps(f, m1));
+            f = _mm256_loadu_ps(src + 16);        m2 = _mm256_and_ps(_mm256_max_ps(m2, f), _mm256_max_ps(f, m2));
+            f = _mm256_loadu_ps(src + 24);        m3 = _mm256_and_ps(_mm256_max_ps(m3, f), _mm256_max_ps(f, m3));
+            f = _mm256_loadu_ps(src + 32);        m4 = _mm256_and_ps(_mm256_max_ps(m4, f), _mm256_max_ps(f, m4));
+            f = _mm256_loadu_ps(src + off_last);  m5 = _mm256_and_ps(_mm256_max_ps(m5, f), _mm256_max_ps(f, m5));
+        }
+        _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+        _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + 32, m4); _mm256_storeu_ps(dst + off_last, m5);
+        return;
+    }
+    if (inner <= 96 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES) {
         int64_t a_blk = (int64_t)(RT_RMAX_STRIP_CHUNK_BYTES / ((uint64_t)inner * 4u));
         if (a_blk < 16) a_blk = 16;
         for (int64_t a0 = 0; a0 < axis_len; a0 += a_blk) {
@@ -6457,8 +6672,6 @@ static inline void rt_reduce_max_inner_f32(float * __restrict__ dst, const float
         }
         return;
     }
-    int64_t full = inner & ~INT64_C(7);
-    int64_t nan_a = -1, nan_i = 0;
     for (int64_t i = 0; i < full; i += 8) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(base + i));
         if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_and_si256(v0, v7fff), vinf)) != 0, 0)) {
@@ -6565,8 +6778,7 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
     const __m256i vninf = _mm256_set1_epi64x((int64_t)UINT64_C(0x800fffffffffffff));
     const __m256i vqnan = _mm256_set1_epi64x(INT64_C(0x7ff8000000000000));
     const __m256i vzero = _mm256_setzero_si256();
-    const __m256i vhi = _mm256_set1_epi64x(INT64_C(0x7fffffff00000000));
-    const __m256i v7fe = _mm256_set1_epi32(0x7fefffff);
+    const __m256i vbias = _mm256_set1_epi64x(INT64_C(0x000fffffffffffff));
     if (inner <= 8) {
         const __m256i msk = _mm256_cmpgt_epi64(_mm256_set1_epi64x(inner - 4), _mm256_setr_epi64x(0, 1, 2, 3));
         __m256i k0 = rt_ops_f64_key256(_mm256_loadu_si256((const __m256i *)(const void *)base), v7fff, vzero);
@@ -6585,129 +6797,181 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
         _mm256_maskstore_epi64((long long *)(void *)(dst + 4), msk, _mm256_blendv_epi8(rt_ops_f64_key256(kmx1, v7fff, vzero), vqnan, nm1));
         return;
     }
-    int64_t strip_a0 = 0;
-    if (inner <= 20) {
+    int64_t full = inner & ~INT64_C(3);
+    int64_t nan_a = -1, nan_i = 0;
+    if (inner <= 24) {
+        /* Single-pass register-resident overlapping YMM accumulators (3..6 YMMs) with exact 64-bit PADDQ
+         * NaN screen: zero DRAM multi-pass, zero 1 MiB cliff, zero false positives on +-Inf. */
+        const int64_t off_last = inner - 4;
         if (inner <= 12) {
-            const __m256i msk = _mm256_cmpgt_epi64(_mm256_set1_epi64x(inner - 8), _mm256_setr_epi64x(0, 1, 2, 3));
             __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
             __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 4));
-            __m256i r2 = _mm256_maskload_epi64((const long long *)(const void *)(base + 8), msk);
-            __m256i mx0 = _mm256_max_epi32(_mm256_max_epi32(_mm256_and_si256(r0, vhi), _mm256_and_si256(r1, vhi)),
-                                           _mm256_and_si256(r2, vhi));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, v7fe)) == 0, 1)) {
-                __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1), m2 = _mm256_castsi256_pd(r2);
-                int64_t a = 1;
-                for (; a < axis_len; ++a) {
-                    const double *src = base + a * inner;
-                    __m256i s0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
-                    __m256i s1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4));
-                    __m256i s2 = _mm256_maskload_epi64((const long long *)(const void *)(src + 8), msk);
-                    __m256i mx = _mm256_max_epi32(_mm256_max_epi32(_mm256_and_si256(s0, vhi), _mm256_and_si256(s1, vhi)),
-                                                  _mm256_and_si256(s2, vhi));
-                    if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) != 0, 0)) break;
-                    __m256d f0 = _mm256_castsi256_pd(s0), f1 = _mm256_castsi256_pd(s1), f2 = _mm256_castsi256_pd(s2);
-                    __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2));
-                    m0 = _mm256_and_pd(_mm256_max_pd(m0, f0), _mm256_max_pd(f0, m0));
-                    m1 = _mm256_and_pd(_mm256_max_pd(m1, f1), _mm256_max_pd(f1, m1));
-                    m2 = _mm256_and_pd(_mm256_max_pd(m2, f2), _mm256_max_pd(f2, m2));
-                }
-                _mm256_storeu_pd(dst, m0);
-                _mm256_storeu_pd(dst + 4, m1);
-                _mm256_maskstore_epi64((long long *)(void *)(dst + 8), msk, _mm256_castpd_si256(m2));
-                if (__builtin_expect(a == axis_len, 1)) return;
-                strip_a0 = a;
+            __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+            __m256i s0 = _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r0, v7fff), vbias),
+                                         _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r1, v7fff), vbias),
+                                                         _mm256_add_epi64(_mm256_and_si256(r2, v7fff), vbias)));
+            if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(s0)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx2_nan_fb;
             }
-        } else if (inner <= 16) {
-            const __m256i msk = _mm256_cmpgt_epi64(_mm256_set1_epi64x(inner - 12), _mm256_setr_epi64x(0, 1, 2, 3));
+            __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1), m2 = _mm256_castsi256_pd(r2);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m256i u0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
+                __m256i u1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4));
+                __m256i u2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + off_last));
+                __m256i any = _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u0, v7fff), vbias),
+                                              _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u1, v7fff), vbias),
+                                                              _mm256_add_epi64(_mm256_and_si256(u2, v7fff), vbias)));
+                if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(any)) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + off_last, m2);
+                    nan_a = a; nan_i = 0; goto f64_avx2_nan_fb;
+                }
+                __m256d f0 = _mm256_castsi256_pd(u0), f1 = _mm256_castsi256_pd(u1), f2 = _mm256_castsi256_pd(u2);
+                __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2));
+                m0 = _mm256_and_pd(_mm256_max_pd(m0, f0), _mm256_max_pd(f0, m0));
+                m1 = _mm256_and_pd(_mm256_max_pd(m1, f1), _mm256_max_pd(f1, m1));
+                m2 = _mm256_and_pd(_mm256_max_pd(m2, f2), _mm256_max_pd(f2, m2));
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + off_last, m2);
+            return;
+        }
+        if (inner <= 16) {
             __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
             __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 4));
             __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
-            __m256i r3 = _mm256_maskload_epi64((const long long *)(const void *)(base + 12), msk);
-            __m256i mx0 = _mm256_max_epi32(
-                _mm256_max_epi32(_mm256_and_si256(r0, vhi), _mm256_and_si256(r1, vhi)),
-                _mm256_max_epi32(_mm256_and_si256(r2, vhi), _mm256_and_si256(r3, vhi)));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, v7fe)) == 0, 1)) {
-                __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1);
-                __m256d m2 = _mm256_castsi256_pd(r2), m3 = _mm256_castsi256_pd(r3);
-                int64_t a = 1;
-                for (; a < axis_len; ++a) {
-                    const double *src = base + a * inner;
-                    __m256i s0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
-                    __m256i s1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4));
-                    __m256i s2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 8));
-                    __m256i s3 = _mm256_maskload_epi64((const long long *)(const void *)(src + 12), msk);
-                    __m256i mx = _mm256_max_epi32(
-                        _mm256_max_epi32(_mm256_and_si256(s0, vhi), _mm256_and_si256(s1, vhi)),
-                        _mm256_max_epi32(_mm256_and_si256(s2, vhi), _mm256_and_si256(s3, vhi)));
-                    if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) != 0, 0)) break;
-                    __m256d f0 = _mm256_castsi256_pd(s0), f1 = _mm256_castsi256_pd(s1);
-                    __m256d f2 = _mm256_castsi256_pd(s2), f3 = _mm256_castsi256_pd(s3);
-                    __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3));
-                    m0 = _mm256_and_pd(_mm256_max_pd(m0, f0), _mm256_max_pd(f0, m0));
-                    m1 = _mm256_and_pd(_mm256_max_pd(m1, f1), _mm256_max_pd(f1, m1));
-                    m2 = _mm256_and_pd(_mm256_max_pd(m2, f2), _mm256_max_pd(f2, m2));
-                    m3 = _mm256_and_pd(_mm256_max_pd(m3, f3), _mm256_max_pd(f3, m3));
-                }
-                _mm256_storeu_pd(dst, m0);
-                _mm256_storeu_pd(dst + 4, m1);
-                _mm256_storeu_pd(dst + 8, m2);
-                _mm256_maskstore_epi64((long long *)(void *)(dst + 12), msk, _mm256_castpd_si256(m3));
-                if (__builtin_expect(a == axis_len, 1)) return;
-                strip_a0 = a;
+            __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+            __m256i s0 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r0, v7fff), vbias),
+                                _mm256_add_epi64(_mm256_and_si256(r1, v7fff), vbias)),
+                _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r2, v7fff), vbias),
+                                _mm256_add_epi64(_mm256_and_si256(r3, v7fff), vbias)));
+            if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(s0)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx2_nan_fb;
             }
-        } else {
-            const __m256i msk = _mm256_cmpgt_epi64(_mm256_set1_epi64x(inner - 16), _mm256_setr_epi64x(0, 1, 2, 3));
+            __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1);
+            __m256d m2 = _mm256_castsi256_pd(r2), m3 = _mm256_castsi256_pd(r3);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m256i u0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
+                __m256i u1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4));
+                __m256i u2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 8));
+                __m256i u3 = _mm256_loadu_si256((const __m256i *)(const void *)(src + off_last));
+                __m256i any = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u0, v7fff), vbias),
+                                    _mm256_add_epi64(_mm256_and_si256(u1, v7fff), vbias)),
+                    _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u2, v7fff), vbias),
+                                    _mm256_add_epi64(_mm256_and_si256(u3, v7fff), vbias)));
+                if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(any)) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1);
+                    _mm256_storeu_pd(dst + 8, m2); _mm256_storeu_pd(dst + off_last, m3);
+                    nan_a = a; nan_i = 0; goto f64_avx2_nan_fb;
+                }
+                __m256d f0 = _mm256_castsi256_pd(u0), f1 = _mm256_castsi256_pd(u1);
+                __m256d f2 = _mm256_castsi256_pd(u2), f3 = _mm256_castsi256_pd(u3);
+                __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3));
+                m0 = _mm256_and_pd(_mm256_max_pd(m0, f0), _mm256_max_pd(f0, m0));
+                m1 = _mm256_and_pd(_mm256_max_pd(m1, f1), _mm256_max_pd(f1, m1));
+                m2 = _mm256_and_pd(_mm256_max_pd(m2, f2), _mm256_max_pd(f2, m2));
+                m3 = _mm256_and_pd(_mm256_max_pd(m3, f3), _mm256_max_pd(f3, m3));
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1);
+            _mm256_storeu_pd(dst + 8, m2); _mm256_storeu_pd(dst + off_last, m3);
+            return;
+        }
+        if (inner <= 20) {
             __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
             __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 4));
             __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
             __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 12));
-            __m256i r4 = _mm256_maskload_epi64((const long long *)(const void *)(base + 16), msk);
-            __m256i mx0 = _mm256_max_epi32(
-                _mm256_max_epi32(_mm256_and_si256(r0, vhi), _mm256_and_si256(r1, vhi)),
-                _mm256_max_epi32(_mm256_and_si256(r2, vhi),
-                                 _mm256_max_epi32(_mm256_and_si256(r3, vhi), _mm256_and_si256(r4, vhi))));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx0, v7fe)) == 0, 1)) {
-                __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1);
-                __m256d m2 = _mm256_castsi256_pd(r2), m3 = _mm256_castsi256_pd(r3);
-                __m256d m4 = _mm256_castsi256_pd(r4);
-                int64_t a = 1;
-                for (; a < axis_len; ++a) {
-                    const double *src = base + a * inner;
-                    __m256i s0 = _mm256_loadu_si256((const __m256i *)(const void *)src);
-                    __m256i s1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4));
-                    __m256i s2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 8));
-                    __m256i s3 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 12));
-                    __m256i s4 = _mm256_maskload_epi64((const long long *)(const void *)(src + 16), msk);
-                    __m256i mx = _mm256_max_epi32(
-                        _mm256_max_epi32(_mm256_and_si256(s0, vhi), _mm256_and_si256(s1, vhi)),
-                        _mm256_max_epi32(_mm256_and_si256(s2, vhi),
-                                         _mm256_max_epi32(_mm256_and_si256(s3, vhi), _mm256_and_si256(s4, vhi))));
-                    if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) != 0, 0)) break;
-                    __m256d f0 = _mm256_castsi256_pd(s0), f1 = _mm256_castsi256_pd(s1);
-                    __m256d f2 = _mm256_castsi256_pd(s2), f3 = _mm256_castsi256_pd(s3);
-                    __m256d f4 = _mm256_castsi256_pd(s4);
-                    __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3), "+x"(f4));
-                    m0 = _mm256_and_pd(_mm256_max_pd(m0, f0), _mm256_max_pd(f0, m0));
-                    m1 = _mm256_and_pd(_mm256_max_pd(m1, f1), _mm256_max_pd(f1, m1));
-                    m2 = _mm256_and_pd(_mm256_max_pd(m2, f2), _mm256_max_pd(f2, m2));
-                    m3 = _mm256_and_pd(_mm256_max_pd(m3, f3), _mm256_max_pd(f3, m3));
-                    m4 = _mm256_and_pd(_mm256_max_pd(m4, f4), _mm256_max_pd(f4, m4));
-                }
-                _mm256_storeu_pd(dst, m0);
-                _mm256_storeu_pd(dst + 4, m1);
-                _mm256_storeu_pd(dst + 8, m2);
-                _mm256_storeu_pd(dst + 12, m3);
-                _mm256_maskstore_epi64((long long *)(void *)(dst + 16), msk, _mm256_castpd_si256(m4));
-                if (__builtin_expect(a == axis_len, 1)) return;
-                strip_a0 = a;
+            __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+            __m256i s0 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r0, v7fff), vbias),
+                                _mm256_add_epi64(_mm256_and_si256(r1, v7fff), vbias)),
+                _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r2, v7fff), vbias),
+                                _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r3, v7fff), vbias),
+                                                _mm256_add_epi64(_mm256_and_si256(r4, v7fff), vbias))));
+            if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(s0)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx2_nan_fb;
             }
+            __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1), m2 = _mm256_castsi256_pd(r2);
+            __m256d m3 = _mm256_castsi256_pd(r3), m4 = _mm256_castsi256_pd(r4);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m256i any = _mm256_or_si256(
+                    _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)src), v7fff), vbias),
+                    _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 4)), v7fff), vbias));
+                any = _mm256_or_si256(any, _mm256_or_si256(
+                    _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 8)), v7fff), vbias),
+                    _mm256_or_si256(
+                        _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 12)), v7fff), vbias),
+                        _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + off_last)), v7fff), vbias))));
+                if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(any)) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+                    _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + off_last, m4);
+                    nan_a = a; nan_i = 0; goto f64_avx2_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                __m256d f = _mm256_loadu_pd(src);     m0 = _mm256_and_pd(_mm256_max_pd(m0, f), _mm256_max_pd(f, m0));
+                f = _mm256_loadu_pd(src + 4);         m1 = _mm256_and_pd(_mm256_max_pd(m1, f), _mm256_max_pd(f, m1));
+                f = _mm256_loadu_pd(src + 8);         m2 = _mm256_and_pd(_mm256_max_pd(m2, f), _mm256_max_pd(f, m2));
+                f = _mm256_loadu_pd(src + 12);        m3 = _mm256_and_pd(_mm256_max_pd(m3, f), _mm256_max_pd(f, m3));
+                f = _mm256_loadu_pd(src + off_last);  m4 = _mm256_and_pd(_mm256_max_pd(m4, f), _mm256_max_pd(f, m4));
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+            _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + off_last, m4);
+            return;
         }
+        __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)base);
+        __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 4));
+        __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 8));
+        __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 12));
+        __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(base + 16));
+        __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)(base + off_last));
+        __m256i s0 = _mm256_or_si256(
+            _mm256_or_si256(_mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r0, v7fff), vbias),
+                                            _mm256_add_epi64(_mm256_and_si256(r1, v7fff), vbias)),
+                            _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r2, v7fff), vbias),
+                                            _mm256_add_epi64(_mm256_and_si256(r3, v7fff), vbias))),
+            _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(r4, v7fff), vbias),
+                            _mm256_add_epi64(_mm256_and_si256(r5, v7fff), vbias)));
+        if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(s0)) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f64_avx2_nan_fb;
+        }
+        __m256d m0 = _mm256_castsi256_pd(r0), m1 = _mm256_castsi256_pd(r1), m2 = _mm256_castsi256_pd(r2);
+        __m256d m3 = _mm256_castsi256_pd(r3), m4 = _mm256_castsi256_pd(r4), m5 = _mm256_castsi256_pd(r5);
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const double *src = base + a * inner;
+            __m256i any = _mm256_or_si256(
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)src), v7fff), vbias),
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 4)), v7fff), vbias));
+            any = _mm256_or_si256(any, _mm256_or_si256(
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 8)), v7fff), vbias),
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 12)), v7fff), vbias)));
+            any = _mm256_or_si256(any, _mm256_or_si256(
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + 16)), v7fff), vbias),
+                _mm256_add_epi64(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)(const void *)(src + off_last)), v7fff), vbias)));
+            if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(any)) != 0, 0)) {
+                _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+                _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + 16, m4); _mm256_storeu_pd(dst + off_last, m5);
+                nan_a = a; nan_i = 0; goto f64_avx2_nan_fb;
+            }
+            __asm__("" : "+r"(src));
+            __m256d f = _mm256_loadu_pd(src);     m0 = _mm256_and_pd(_mm256_max_pd(m0, f), _mm256_max_pd(f, m0));
+            f = _mm256_loadu_pd(src + 4);         m1 = _mm256_and_pd(_mm256_max_pd(m1, f), _mm256_max_pd(f, m1));
+            f = _mm256_loadu_pd(src + 8);         m2 = _mm256_and_pd(_mm256_max_pd(m2, f), _mm256_max_pd(f, m2));
+            f = _mm256_loadu_pd(src + 12);        m3 = _mm256_and_pd(_mm256_max_pd(m3, f), _mm256_max_pd(f, m3));
+            f = _mm256_loadu_pd(src + 16);        m4 = _mm256_and_pd(_mm256_max_pd(m4, f), _mm256_max_pd(f, m4));
+            f = _mm256_loadu_pd(src + off_last);  m5 = _mm256_and_pd(_mm256_max_pd(m5, f), _mm256_max_pd(f, m5));
+        }
+        _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+        _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + 16, m4); _mm256_storeu_pd(dst + off_last, m5);
+        return;
     }
-    if (inner <= 24 || (inner <= 48 && (uint64_t)axis_len * (uint64_t)inner * 8u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
+    if (inner <= 48 && (uint64_t)axis_len * (uint64_t)inner * 8u <= RT_RMAX_MEDIUM_MAX_BYTES) {
         const __m256d vqnan_pd = _mm256_castsi256_pd(vqnan);
         int64_t a_blk = (int64_t)(RT_RMAX_STRIP_CHUNK_BYTES / ((uint64_t)inner * 8u));
         if (a_blk < 16) a_blk = 16;
-        for (int64_t a0 = strip_a0; a0 < axis_len; a0 += a_blk) {
+        for (int64_t a0 = 0; a0 < axis_len; a0 += a_blk) {
             const double *cb = base + a0 * inner;
             int64_t alen = (axis_len - a0 < a_blk) ? (axis_len - a0) : a_blk;
             bool merge = (a0 > 0);
@@ -6729,10 +6993,12 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
                     __m256i u1 = _mm256_loadu_si256((const __m256i *)(const void *)(src0 + 4));
                     __m256i w0 = _mm256_loadu_si256((const __m256i *)(const void *)src1);
                     __m256i w1 = _mm256_loadu_si256((const __m256i *)(const void *)(src1 + 4));
-                    __m256i mx = _mm256_max_epi32(
-                        _mm256_max_epi32(_mm256_and_si256(u0, vhi), _mm256_and_si256(u1, vhi)),
-                        _mm256_max_epi32(_mm256_and_si256(w0, vhi), _mm256_and_si256(w1, vhi)));
-                    if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) == 0, 1)) {
+                    __m256i sn = _mm256_or_si256(
+                        _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u0, v7fff), vbias),
+                                        _mm256_add_epi64(_mm256_and_si256(u1, v7fff), vbias)),
+                        _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(w0, v7fff), vbias),
+                                        _mm256_add_epi64(_mm256_and_si256(w1, v7fff), vbias)));
+                    if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(sn)) == 0, 1)) {
                         __m256d fu0 = _mm256_castsi256_pd(u0), fu1 = _mm256_castsi256_pd(u1);
                         __m256d fw0 = _mm256_castsi256_pd(w0), fw1 = _mm256_castsi256_pd(w1);
                         __asm__("" : "+x"(fu0), "+x"(fu1), "+x"(fw0), "+x"(fw1));
@@ -6745,8 +7011,7 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
                         __m256i nu1 = _mm256_cmpgt_epi64(_mm256_and_si256(u1, v7fff), vinf);
                         __m256i nw0 = _mm256_cmpgt_epi64(_mm256_and_si256(w0, v7fff), vinf);
                         __m256i nw1 = _mm256_cmpgt_epi64(_mm256_and_si256(w1, v7fff), vinf);
-                        if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(nu0, nu1), _mm256_or_si256(nw0, nw1))) != 0)
-                            any_nan = 1;
+                        any_nan = 1;
                         any0 = _mm256_or_si256(any0, _mm256_or_si256(nu0, nw0));
                         any1 = _mm256_or_si256(any1, _mm256_or_si256(nu1, nw1));
                         __m256d cu0 = _mm256_andnot_pd(_mm256_castsi256_pd(nu0), _mm256_castsi256_pd(u0));
@@ -6791,8 +7056,9 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
                     const double *src0 = cb + a * inner + c;
                     __m256i u0 = _mm256_loadu_si256((const __m256i *)(const void *)src0);
                     __m256i w0 = _mm256_loadu_si256((const __m256i *)(const void *)(src0 + inner));
-                    __m256i mx = _mm256_max_epi32(_mm256_and_si256(u0, vhi), _mm256_and_si256(w0, vhi));
-                    if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) == 0, 1)) {
+                    __m256i sn = _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(u0, v7fff), vbias),
+                                                 _mm256_add_epi64(_mm256_and_si256(w0, v7fff), vbias));
+                    if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(sn)) == 0, 1)) {
                         __m256d fu0 = _mm256_castsi256_pd(u0), fw0 = _mm256_castsi256_pd(w0);
                         __asm__("" : "+x"(fu0), "+x"(fw0));
                         __m256d p0 = _mm256_and_pd(_mm256_max_pd(fu0, fw0), _mm256_max_pd(fw0, fu0));
@@ -6800,7 +7066,7 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
                     } else {
                         __m256i nu0 = _mm256_cmpgt_epi64(_mm256_and_si256(u0, v7fff), vinf);
                         __m256i nw0 = _mm256_cmpgt_epi64(_mm256_and_si256(w0, v7fff), vinf);
-                        if (_mm256_movemask_epi8(_mm256_or_si256(nu0, nw0)) != 0) any_nan = 1;
+                        any_nan = 1;
                         any0 = _mm256_or_si256(any0, _mm256_or_si256(nu0, nw0));
                         __m256d cu0 = _mm256_andnot_pd(_mm256_castsi256_pd(nu0), _mm256_castsi256_pd(u0));
                         __m256d cw0 = _mm256_andnot_pd(_mm256_castsi256_pd(nw0), _mm256_castsi256_pd(w0));
@@ -6827,12 +7093,10 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
         }
         return;
     }
-    int64_t full = inner & ~INT64_C(3);
-    int64_t nan_a = -1, nan_i = 0;
     for (int64_t i = 0; i < full; i += 4) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(base + i));
-        __m256i n0 = _mm256_cmpgt_epi64(_mm256_and_si256(v0, v7fff), vinf);
-        if (__builtin_expect(_mm256_movemask_epi8(n0) != 0, 0)) {
+        __m256i s0 = _mm256_add_epi64(_mm256_and_si256(v0, v7fff), vbias);
+        if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(s0)) != 0, 0)) {
             nan_a = 0; nan_i = i; break;
         }
         _mm256_storeu_si256((__m256i *)(void *)(dst + i), v0);
@@ -6847,16 +7111,13 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
                 __m256i s1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + i + 4));
                 __m256i s2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + i + 8));
                 __m256i s3 = _mm256_loadu_si256((const __m256i *)(const void *)(src + i + 12));
-                __m256i mx = _mm256_max_epi32(
-                    _mm256_max_epi32(_mm256_and_si256(s0, vhi), _mm256_and_si256(s1, vhi)),
-                    _mm256_max_epi32(_mm256_and_si256(s2, vhi), _mm256_and_si256(s3, vhi)));
-                if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(mx, v7fe)) != 0, 0)) {
-                    __m256i na = _mm256_or_si256(
-                        _mm256_or_si256(_mm256_cmpgt_epi64(_mm256_and_si256(s0, v7fff), vinf),
-                                        _mm256_cmpgt_epi64(_mm256_and_si256(s1, v7fff), vinf)),
-                        _mm256_or_si256(_mm256_cmpgt_epi64(_mm256_and_si256(s2, v7fff), vinf),
-                                        _mm256_cmpgt_epi64(_mm256_and_si256(s3, v7fff), vinf)));
-                    if (_mm256_movemask_epi8(na) != 0) { nan_a = a; nan_i = i; goto f64_avx2_nan_fb; }
+                __m256i any = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(s0, v7fff), vbias),
+                                    _mm256_add_epi64(_mm256_and_si256(s1, v7fff), vbias)),
+                    _mm256_or_si256(_mm256_add_epi64(_mm256_and_si256(s2, v7fff), vbias),
+                                    _mm256_add_epi64(_mm256_and_si256(s3, v7fff), vbias)));
+                if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(any)) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_avx2_nan_fb;
                 }
                 __m256d f0 = _mm256_castsi256_pd(s0), f1 = _mm256_castsi256_pd(s1);
                 __m256d f2 = _mm256_castsi256_pd(s2), f3 = _mm256_castsi256_pd(s3);
@@ -6870,9 +7131,9 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
             }
             for (; i < full; i += 4) {
                 __m256i s0 = _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
-                if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_and_si256(s0, vhi), v7fe)) != 0, 0)) {
-                    __m256i n0 = _mm256_cmpgt_epi64(_mm256_and_si256(s0, v7fff), vinf);
-                    if (_mm256_movemask_epi8(n0) != 0) { nan_a = a; nan_i = i; goto f64_avx2_nan_fb; }
+                __m256i sn = _mm256_add_epi64(_mm256_and_si256(s0, v7fff), vbias);
+                if (__builtin_expect(_mm256_movemask_pd(_mm256_castsi256_pd(sn)) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_avx2_nan_fb;
                 }
                 __m256d f0 = _mm256_castsi256_pd(s0);
                 __asm__("" : "+x"(f0));
@@ -7169,8 +7430,8 @@ static inline double rt_reduce_max_row_f64(const double * __restrict__ base, int
     }
 #elif defined(__SSE2__)
     if (axis_len >= 2) {
-        const __m128i vhi = _mm_set_epi32(0x7fffffff, 0, 0x7fffffff, 0);
-        const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+        const __m128i v7fff = _mm_set1_epi64x(INT64_C(0x7fffffffffffffff));
+        const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
         __m128d vm0 = _mm_set1_pd(-INFINITY), vm1 = vm0, vm2 = vm0, vm3 = vm0;
         int64_t a = 0;
         for (; a + 8 <= axis_len; a += 8) {
@@ -7179,16 +7440,11 @@ static inline double rt_reduce_max_row_f64(const double * __restrict__ base, int
             __m128i v0i = _mm_castpd_si128(v0), v1i = _mm_castpd_si128(v1);
             __m128i v2i = _mm_castpd_si128(v2), v3i = _mm_castpd_si128(v3);
             __m128i nf = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(v0i, vhi), v7fe),
-                             _mm_cmpgt_epi32(_mm_and_si128(v1i, vhi), v7fe)),
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(v2i, vhi), v7fe),
-                             _mm_cmpgt_epi32(_mm_and_si128(v3i, vhi), v7fe)));
-            if (__builtin_expect(_mm_movemask_epi8(nf) != 0, 0)) {
-                __m128i nm = _mm_or_si128(
-                    _mm_or_si128(rt_ops_f64_nan_128(v0i), rt_ops_f64_nan_128(v1i)),
-                    _mm_or_si128(rt_ops_f64_nan_128(v2i), rt_ops_f64_nan_128(v3i)));
-                if (_mm_movemask_epi8(nm) != 0) return (double)NAN;
-            }
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(v0i, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(v1i, v7fff), vbias)),
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(v2i, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(v3i, v7fff), vbias)));
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(nf)) != 0, 0)) return (double)NAN;
             __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
             vm0 = _mm_and_pd(_mm_max_pd(vm0, v0), _mm_max_pd(v0, vm0));
             vm1 = _mm_and_pd(_mm_max_pd(vm1, v1), _mm_max_pd(v1, vm1));
@@ -7204,16 +7460,11 @@ static inline double rt_reduce_max_row_f64(const double * __restrict__ base, int
             __m128i v0i = _mm_castpd_si128(v0), v1i = _mm_castpd_si128(v1);
             __m128i v2i = _mm_castpd_si128(v2), v3i = _mm_castpd_si128(v3);
             __m128i nf = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(v0i, vhi), v7fe),
-                             _mm_cmpgt_epi32(_mm_and_si128(v1i, vhi), v7fe)),
-                _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(v2i, vhi), v7fe),
-                             _mm_cmpgt_epi32(_mm_and_si128(v3i, vhi), v7fe)));
-            if (__builtin_expect(_mm_movemask_epi8(nf) != 0, 0)) {
-                __m128i nm = _mm_or_si128(
-                    _mm_or_si128(rt_ops_f64_nan_128(v0i), rt_ops_f64_nan_128(v1i)),
-                    _mm_or_si128(rt_ops_f64_nan_128(v2i), rt_ops_f64_nan_128(v3i)));
-                if (_mm_movemask_epi8(nm) != 0) return (double)NAN;
-            }
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(v0i, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(v1i, v7fff), vbias)),
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(v2i, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(v3i, v7fff), vbias)));
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(nf)) != 0, 0)) return (double)NAN;
             __asm__("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3));
             vm0 = _mm_and_pd(_mm_max_pd(vm0, v0), _mm_max_pd(v0, vm0));
             vm1 = _mm_and_pd(_mm_max_pd(vm1, v1), _mm_max_pd(v1, vm1));
@@ -7241,43 +7492,39 @@ static inline double rt_reduce_max_row_f64(const double * __restrict__ base, int
     }
 #if defined(__GNUC__) || defined(__clang__)
     double m = -INFINITY;
-    uint32_t has_z = 0;
+    uint64_t pz_acc = 0;
     for (int64_t a = 0; a < axis_len; ) {
         int64_t chunk = (axis_len - a > 256) ? 256 : (axis_len - a);
-        uint32_t sp = 0;
+        uint64_t nan_acc = 0;
         for (int64_t j = 0; j < chunk; ++j) {
-            sp |= (uint32_t)(((rt_f64_hi32(base + a + j) & 0x7fffffffu) - 1u) >= 0x7fefffffu);
+            uint64_t u;
+            memcpy(&u, base + a + j, sizeof u);
+            nan_acc |= (u & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);
+            pz_acc |= (u - UINT64_C(1)) & ~u;
         }
-        if (__builtin_expect(sp != 0, 0)) {
-            for (int64_t j = 0; j < chunk; ++j) {
-                uint64_t u = rt_f64_bits(base[a + j]);
-                if (__builtin_expect((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000), 0))
-                    return (double)NAN;
-                has_z |= (uint32_t)(u == 0u);
-            }
-        }
+        if (__builtin_expect((nan_acc >> 63) != 0, 0)) return (double)NAN;
         const double * __restrict__ pb = base + a;
         __asm__("" : "+r"(pb));
         double m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
         int64_t j = 0;
         for (; j + 4 <= chunk; j += 4) {
             double v0 = pb[j], v1 = pb[j + 1], v2 = pb[j + 2], v3 = pb[j + 3];
-            if (v0 > m0) m0 = v0;
-            if (v1 > m1) m1 = v1;
-            if (v2 > m2) m2 = v2;
-            if (v3 > m3) m3 = v3;
+            m0 = v0 > m0 ? v0 : m0;
+            m1 = v1 > m1 ? v1 : m1;
+            m2 = v2 > m2 ? v2 : m2;
+            m3 = v3 > m3 ? v3 : m3;
         }
-        if (m1 > m0) m0 = m1;
-        if (m3 > m2) m2 = m3;
-        if (m2 > m0) m0 = m2;
+        m0 = m1 > m0 ? m1 : m0;
+        m2 = m3 > m2 ? m3 : m2;
+        m0 = m2 > m0 ? m2 : m0;
         for (; j < chunk; ++j) {
             double v = pb[j];
-            if (v > m0) m0 = v;
+            m0 = v > m0 ? v : m0;
         }
         if (a == 0 || m0 > m) m = m0;
         a += chunk;
     }
-    if (__builtin_expect(rt_f64_bits(m) == UINT64_C(0x8000000000000000), 0) && has_z) return 0.0;
+    if (__builtin_expect(rt_f64_bits(m) == UINT64_C(0x8000000000000000), 0) && (pz_acc >> 63) != 0) return 0.0;
     return m;
 #else
     int64_t kmx0 = (int64_t)UINT64_C(0x800fffffffffffff), kmx1 = kmx0, kmx2 = kmx0, kmx3 = kmx0;
@@ -7561,12 +7808,12 @@ static inline void rt_rmax_f32_avx1_strip8(float * __restrict__ dst, const float
     _mm256_storeu_ps(dst + c, m);
 }
 
-/* AVX1 8-double register-resident strip: row 0 outside loop, 2-row pairwise unroll, fast hi32 finite
- * pre-screen, two-order and(max,max) for exact +0.0 > -0.0 with zero spills. */
+/* AVX1 8-double register-resident strip: row 0 outside loop, 2-row pairwise unroll, exact 64-bit
+ * PADDQ NaN screen (0 false positives on +-Inf), two-order and(max,max) with zero spills. */
 static inline void rt_rmax_f64_avx1_strip8(double * __restrict__ dst, const double * __restrict__ base,
                                            int64_t axis_len, int64_t inner, int64_t c, bool merge_dst) {
-    const __m256d vhi = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffff00000000)));
-    const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+    const __m256d v7fff_256 = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffffffffffff)));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
     const double *init = merge_dst ? dst : base;
     __m256d i0 = _mm256_loadu_pd(init + c), i1 = _mm256_loadu_pd(init + c + 4);
     __m128i n0l = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(i0)));
@@ -7583,15 +7830,19 @@ static inline void rt_rmax_f64_avx1_strip8(double * __restrict__ dst, const doub
         const double *src1 = src0 + inner;
         __m256d u0 = _mm256_loadu_pd(src0), u1 = _mm256_loadu_pd(src0 + 4);
         __m256d w0 = _mm256_loadu_pd(src1), w1 = _mm256_loadu_pd(src1 + 4);
-        __m256d au0 = _mm256_and_pd(u0, vhi), au1 = _mm256_and_pd(u1, vhi);
-        __m256d aw0 = _mm256_and_pd(w0, vhi), aw1 = _mm256_and_pd(w1, vhi);
-        __m128i ml = _mm_max_epi32(
-            _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(au0)), _mm_castpd_si128(_mm256_castpd256_pd128(au1))),
-            _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(aw0)), _mm_castpd_si128(_mm256_castpd256_pd128(aw1))));
-        __m128i mh = _mm_max_epi32(
-            _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(au0, 1)), _mm_castpd_si128(_mm256_extractf128_pd(au1, 1))),
-            _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(aw0, 1)), _mm_castpd_si128(_mm256_extractf128_pd(aw1, 1))));
-        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), v7fe)) == 0, 1)) {
+        __m256d au0 = _mm256_and_pd(u0, v7fff_256), au1 = _mm256_and_pd(u1, v7fff_256);
+        __m256d aw0 = _mm256_and_pd(w0, v7fff_256), aw1 = _mm256_and_pd(w1, v7fff_256);
+        __m128i sl = _mm_or_si128(
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(au0)), vbias),
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(au1)), vbias)),
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(aw0)), vbias),
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(aw1)), vbias)));
+        __m128i sh = _mm_or_si128(
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(au0, 1)), vbias),
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(au1, 1)), vbias)),
+            _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(aw0, 1)), vbias),
+                         _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(aw1, 1)), vbias)));
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) == 0, 1)) {
             __asm__("" : "+x"(u0), "+x"(u1), "+x"(w0), "+x"(w1));
             __m256d p0 = _mm256_and_pd(_mm256_max_pd(u0, w0), _mm256_max_pd(w0, u0));
             __m256d p1 = _mm256_and_pd(_mm256_max_pd(u1, w1), _mm256_max_pd(w1, u1));
@@ -7606,9 +7857,7 @@ static inline void rt_rmax_f64_avx1_strip8(double * __restrict__ dst, const doub
             __m128i ew0h = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(w0, 1)));
             __m128i ew1l = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(w1)));
             __m128i ew1h = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(w1, 1)));
-            __m128i o0 = _mm_or_si128(_mm_or_si128(eu0l, eu0h), _mm_or_si128(eu1l, eu1h));
-            __m128i o1 = _mm_or_si128(_mm_or_si128(ew0l, ew0h), _mm_or_si128(ew1l, ew1h));
-            if (_mm_movemask_epi8(_mm_or_si128(o0, o1)) != 0) any_nan = 1;
+            any_nan = 1;
             __m256d eu0 = _mm256_castsi256_pd(_mm256_insertf128_si256(_mm256_castsi128_si256(eu0l), eu0h, 1));
             __m256d eu1 = _mm256_castsi256_pd(_mm256_insertf128_si256(_mm256_castsi128_si256(eu1l), eu1h, 1));
             __m256d ew0 = _mm256_castsi256_pd(_mm256_insertf128_si256(_mm256_castsi128_si256(ew0l), ew0h, 1));
@@ -7648,11 +7897,11 @@ static inline void rt_rmax_f64_avx1_strip8(double * __restrict__ dst, const doub
     _mm256_storeu_pd(dst + c + 4, m1);
 }
 
-/* AVX1 4-double register-resident strip: row 0 outside loop, 2-row pairwise unroll, fast hi32 screen. */
+/* AVX1 4-double register-resident strip: row 0 outside loop, 2-row pairwise unroll, exact 64-bit PADDQ screen. */
 static inline void rt_rmax_f64_avx1_strip4(double * __restrict__ dst, const double * __restrict__ base,
                                            int64_t axis_len, int64_t inner, int64_t c, bool merge_dst) {
-    const __m256d vhi = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffff00000000)));
-    const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+    const __m256d v7fff_256 = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffffffffffff)));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
     const double *init = merge_dst ? dst : base;
     __m256d i0 = _mm256_loadu_pd(init + c);
     __m128i nlo = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(i0)));
@@ -7664,12 +7913,12 @@ static inline void rt_rmax_f64_avx1_strip4(double * __restrict__ dst, const doub
     for (; a + 1 < axis_len; a += 2) {
         const double *src0 = base + a * inner + c;
         __m256d u = _mm256_loadu_pd(src0), w = _mm256_loadu_pd(src0 + inner);
-        __m256d au = _mm256_and_pd(u, vhi), aw = _mm256_and_pd(w, vhi);
-        __m128i ml = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(au)),
-                                   _mm_castpd_si128(_mm256_castpd256_pd128(aw)));
-        __m128i mh = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(au, 1)),
-                                   _mm_castpd_si128(_mm256_extractf128_pd(aw, 1)));
-        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), v7fe)) == 0, 1)) {
+        __m256d au = _mm256_and_pd(u, v7fff_256), aw = _mm256_and_pd(w, v7fff_256);
+        __m128i sl = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(au)), vbias),
+                                  _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(aw)), vbias));
+        __m128i sh = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(au, 1)), vbias),
+                                  _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(aw, 1)), vbias));
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) == 0, 1)) {
             __asm__("" : "+x"(u), "+x"(w));
             __m256d p = _mm256_and_pd(_mm256_max_pd(u, w), _mm256_max_pd(w, u));
             m = _mm256_and_pd(_mm256_max_pd(m, p), _mm256_max_pd(p, m));
@@ -7678,7 +7927,7 @@ static inline void rt_rmax_f64_avx1_strip4(double * __restrict__ dst, const doub
             __m128i euh = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(u, 1)));
             __m128i ewl = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(w)));
             __m128i ewh = rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(w, 1)));
-            if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(eul, euh), _mm_or_si128(ewl, ewh))) != 0) any_nan = 1;
+            any_nan = 1;
             __m256d eu = _mm256_castsi256_pd(_mm256_insertf128_si256(_mm256_castsi128_si256(eul), euh, 1));
             __m256d ew = _mm256_castsi256_pd(_mm256_insertf128_si256(_mm256_castsi128_si256(ewl), ewh, 1));
             any = _mm256_or_pd(any, _mm256_or_pd(eu, ew));
@@ -7712,7 +7961,203 @@ static inline void rt_reduce_max_inner_f32(float * __restrict__ dst, const float
         return;
     }
 #if defined(__AVX__)
-    if (inner <= 48 || (inner <= 96 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
+    if (inner <= 4) {
+        rt_rmax_f32_cols_scalar(dst, base, axis_len, inner, 0, inner, false);
+        return;
+    }
+    if (inner == 8) {
+        rt_rmax_f32_avx1_strip8(dst, base, axis_len, 8, 0, false);
+        return;
+    }
+    if (inner == 16) {
+        rt_rmax_f32_avx1_strip16(dst, base, axis_len, 16, 0, false);
+        return;
+    }
+    const __m128i vinf = _mm_set1_epi32(0x7f800000);
+    const __m256 v7fff_ps = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    int64_t full = inner & ~INT64_C(7);
+    int64_t nan_a = -1, nan_i = 0;
+    if (inner < 8) {
+        /* Single-pass 2 overlapping XMM accumulators for inner = 5..7. */
+        const __m128i v7fff_128 = _mm_set1_epi32(0x7fffffff);
+        const int64_t off1 = inner - 4;
+        __m128i r0 = _mm_loadu_si128((const __m128i *)(const void *)base);
+        __m128i r1 = _mm_loadu_si128((const __m128i *)(const void *)(base + off1));
+        __m128i mx0 = _mm_max_epi32(_mm_and_si128(r0, v7fff_128), _mm_and_si128(r1, v7fff_128));
+        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx0, vinf)) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+        }
+        __m128 m0 = _mm_castsi128_ps(r0), m1 = _mm_castsi128_ps(r1);
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const float *src = base + a * inner;
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+            __m128i s1 = _mm_loadu_si128((const __m128i *)(const void *)(src + off1));
+            __m128i mx = _mm_max_epi32(_mm_and_si128(s0, v7fff_128), _mm_and_si128(s1, v7fff_128));
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx, vinf)) != 0, 0)) {
+                _mm_storeu_ps(dst, m0); _mm_storeu_ps(dst + off1, m1);
+                nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            __m128 f0 = _mm_castsi128_ps(s0), f1 = _mm_castsi128_ps(s1);
+            __asm__("" : "+x"(f0), "+x"(f1));
+            m0 = _mm_and_ps(_mm_max_ps(m0, f0), _mm_max_ps(f0, m0));
+            m1 = _mm_and_ps(_mm_max_ps(m1, f1), _mm_max_ps(f1, m1));
+        }
+        _mm_storeu_ps(dst, m0); _mm_storeu_ps(dst + off1, m1);
+        return;
+    }
+    if (inner <= 48) {
+        /* Single-pass register-resident overlapping YMM accumulators (2..6 YMMs): zero DRAM multi-pass
+         * and zero 1 MiB cliff, with exact f32 NaN screen (0 false positives on +-Inf). */
+        const int64_t off_last = inner - 8;
+#define RT_AVX1_F32_SCR_INIT(V, ML, MH)                                                         \
+        do {                                                                                    \
+            __m256 a_ = _mm256_and_ps((V), v7fff_ps);                                           \
+            (ML) = _mm_castps_si128(_mm256_castps256_ps128(a_));                                \
+            (MH) = _mm_castps_si128(_mm256_extractf128_ps(a_, 1));                              \
+        } while (0)
+#define RT_AVX1_F32_SCR_ADD(V, ML, MH)                                                          \
+        do {                                                                                    \
+            __m256 a_ = _mm256_and_ps((V), v7fff_ps);                                           \
+            (ML) = _mm_max_epi32((ML), _mm_castps_si128(_mm256_castps256_ps128(a_)));           \
+            (MH) = _mm_max_epi32((MH), _mm_castps_si128(_mm256_extractf128_ps(a_, 1)));         \
+        } while (0)
+#define RT_AVX1_F32_UPD(M, P)                                                                   \
+        do { __m256 f_ = _mm256_loadu_ps(P); (M) = _mm256_and_ps(_mm256_max_ps((M), f_), _mm256_max_ps(f_, (M))); } while (0)
+        if (inner <= 16) {
+            __m256 m0 = _mm256_loadu_ps(base), m1 = _mm256_loadu_ps(base + off_last);
+            __m128i ml, mh;
+            RT_AVX1_F32_SCR_INIT(m0, ml, mh); RT_AVX1_F32_SCR_ADD(m1, ml, mh);
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                __m256 s0 = _mm256_loadu_ps(src), s1 = _mm256_loadu_ps(src + off_last);
+                RT_AVX1_F32_SCR_INIT(s0, ml, mh); RT_AVX1_F32_SCR_ADD(s1, ml, mh);
+                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + off_last, m1);
+                    nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+                }
+                __asm__("" : "+x"(s0), "+x"(s1));
+                m0 = _mm256_and_ps(_mm256_max_ps(m0, s0), _mm256_max_ps(s0, m0));
+                m1 = _mm256_and_ps(_mm256_max_ps(m1, s1), _mm256_max_ps(s1, m1));
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + off_last, m1);
+            return;
+        }
+        if (inner <= 24) {
+            __m256 m0 = _mm256_loadu_ps(base), m1 = _mm256_loadu_ps(base + 8), m2 = _mm256_loadu_ps(base + off_last);
+            __m128i ml, mh;
+            RT_AVX1_F32_SCR_INIT(m0, ml, mh); RT_AVX1_F32_SCR_ADD(m1, ml, mh); RT_AVX1_F32_SCR_ADD(m2, ml, mh);
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                __m256 s0 = _mm256_loadu_ps(src), s1 = _mm256_loadu_ps(src + 8), s2 = _mm256_loadu_ps(src + off_last);
+                RT_AVX1_F32_SCR_INIT(s0, ml, mh); RT_AVX1_F32_SCR_ADD(s1, ml, mh); RT_AVX1_F32_SCR_ADD(s2, ml, mh);
+                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + off_last, m2);
+                    nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+                }
+                __asm__("" : "+x"(s0), "+x"(s1), "+x"(s2));
+                m0 = _mm256_and_ps(_mm256_max_ps(m0, s0), _mm256_max_ps(s0, m0));
+                m1 = _mm256_and_ps(_mm256_max_ps(m1, s1), _mm256_max_ps(s1, m1));
+                m2 = _mm256_and_ps(_mm256_max_ps(m2, s2), _mm256_max_ps(s2, m2));
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + off_last, m2);
+            return;
+        }
+        if (inner <= 32) {
+            __m256 m0 = _mm256_loadu_ps(base), m1 = _mm256_loadu_ps(base + 8);
+            __m256 m2 = _mm256_loadu_ps(base + 16), m3 = _mm256_loadu_ps(base + off_last);
+            __m128i ml, mh;
+            RT_AVX1_F32_SCR_INIT(m0, ml, mh); RT_AVX1_F32_SCR_ADD(m1, ml, mh);
+            RT_AVX1_F32_SCR_ADD(m2, ml, mh); RT_AVX1_F32_SCR_ADD(m3, ml, mh);
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                RT_AVX1_F32_SCR_INIT(_mm256_loadu_ps(src), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 8), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 16), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + off_last), ml, mh);
+                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1);
+                    _mm256_storeu_ps(dst + 16, m2); _mm256_storeu_ps(dst + off_last, m3);
+                    nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                RT_AVX1_F32_UPD(m0, src); RT_AVX1_F32_UPD(m1, src + 8);
+                RT_AVX1_F32_UPD(m2, src + 16); RT_AVX1_F32_UPD(m3, src + off_last);
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1);
+            _mm256_storeu_ps(dst + 16, m2); _mm256_storeu_ps(dst + off_last, m3);
+            return;
+        }
+        if (inner <= 40) {
+            __m256 m0 = _mm256_loadu_ps(base), m1 = _mm256_loadu_ps(base + 8), m2 = _mm256_loadu_ps(base + 16);
+            __m256 m3 = _mm256_loadu_ps(base + 24), m4 = _mm256_loadu_ps(base + off_last);
+            __m128i ml, mh;
+            RT_AVX1_F32_SCR_INIT(m0, ml, mh); RT_AVX1_F32_SCR_ADD(m1, ml, mh);
+            RT_AVX1_F32_SCR_ADD(m2, ml, mh); RT_AVX1_F32_SCR_ADD(m3, ml, mh); RT_AVX1_F32_SCR_ADD(m4, ml, mh);
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const float *src = base + a * inner;
+                RT_AVX1_F32_SCR_INIT(_mm256_loadu_ps(src), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 8), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 16), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 24), ml, mh);
+                RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + off_last), ml, mh);
+                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                    _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+                    _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + off_last, m4);
+                    nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                RT_AVX1_F32_UPD(m0, src); RT_AVX1_F32_UPD(m1, src + 8); RT_AVX1_F32_UPD(m2, src + 16);
+                RT_AVX1_F32_UPD(m3, src + 24); RT_AVX1_F32_UPD(m4, src + off_last);
+            }
+            _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+            _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + off_last, m4);
+            return;
+        }
+        __m256 m0 = _mm256_loadu_ps(base), m1 = _mm256_loadu_ps(base + 8), m2 = _mm256_loadu_ps(base + 16);
+        __m256 m3 = _mm256_loadu_ps(base + 24), m4 = _mm256_loadu_ps(base + 32), m5 = _mm256_loadu_ps(base + off_last);
+        __m128i ml, mh;
+        RT_AVX1_F32_SCR_INIT(m0, ml, mh); RT_AVX1_F32_SCR_ADD(m1, ml, mh); RT_AVX1_F32_SCR_ADD(m2, ml, mh);
+        RT_AVX1_F32_SCR_ADD(m3, ml, mh); RT_AVX1_F32_SCR_ADD(m4, ml, mh); RT_AVX1_F32_SCR_ADD(m5, ml, mh);
+        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f32_avx1_nan_fb;
+        }
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const float *src = base + a * inner;
+            RT_AVX1_F32_SCR_INIT(_mm256_loadu_ps(src), ml, mh);
+            RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 8), ml, mh);
+            RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 16), ml, mh);
+            RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 24), ml, mh);
+            RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + 32), ml, mh);
+            RT_AVX1_F32_SCR_ADD(_mm256_loadu_ps(src + off_last), ml, mh);
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), vinf)) != 0, 0)) {
+                _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+                _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + 32, m4); _mm256_storeu_ps(dst + off_last, m5);
+                nan_a = a; nan_i = 0; goto f32_avx1_nan_fb;
+            }
+            __asm__("" : "+r"(src));
+            RT_AVX1_F32_UPD(m0, src); RT_AVX1_F32_UPD(m1, src + 8); RT_AVX1_F32_UPD(m2, src + 16);
+            RT_AVX1_F32_UPD(m3, src + 24); RT_AVX1_F32_UPD(m4, src + 32); RT_AVX1_F32_UPD(m5, src + off_last);
+        }
+        _mm256_storeu_ps(dst, m0); _mm256_storeu_ps(dst + 8, m1); _mm256_storeu_ps(dst + 16, m2);
+        _mm256_storeu_ps(dst + 24, m3); _mm256_storeu_ps(dst + 32, m4); _mm256_storeu_ps(dst + off_last, m5);
+#undef RT_AVX1_F32_SCR_INIT
+#undef RT_AVX1_F32_SCR_ADD
+#undef RT_AVX1_F32_UPD
+        return;
+    }
+    if (inner <= 96 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES) {
         int64_t a_blk = (int64_t)(RT_RMAX_STRIP_CHUNK_BYTES / ((uint64_t)inner * 4u));
         if (a_blk < 16) a_blk = 16;
         for (int64_t a0 = 0; a0 < axis_len; a0 += a_blk) {
@@ -7724,7 +8169,6 @@ static inline void rt_reduce_max_inner_f32(float * __restrict__ dst, const float
             if (c + 8 <= inner) { rt_rmax_f32_avx1_strip8(dst, cb, alen, inner, c, merge); c += 8; }
             if (c + 4 <= inner) {
                 const __m128i v7fff = _mm_set1_epi32(0x7fffffff);
-                const __m128i vinf = _mm_set1_epi32(0x7f800000);
                 const __m128i vninf = _mm_set1_epi32((int)0x807fffffu);
                 const __m128i vqnan = _mm_set1_epi32(0x7fc00000);
                 const float *init = merge ? dst : cb;
@@ -7746,10 +8190,6 @@ static inline void rt_reduce_max_inner_f32(float * __restrict__ dst, const float
         }
         return;
     }
-    const __m128i vinf = _mm_set1_epi32(0x7f800000);
-    const __m256 v7fff_ps = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-    int64_t full = inner & ~INT64_C(7);
-    int64_t nan_a = -1, nan_i = 0;
     for (int64_t i = 0; i < full; i += 8) {
         __m256 v0 = _mm256_loadu_ps(base + i);
         __m256 a0 = _mm256_and_ps(v0, v7fff_ps);
@@ -7839,7 +8279,7 @@ f32_avx1_nan_fb:;
     }
     return;
 #elif defined(__SSE2__)
-    if (inner <= 16) {
+    if (inner <= 4 || (inner <= 16 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
         int64_t c = 0;
         for (; c + 4 <= inner; c += 4) rt_rmax_f32_cols_scalar(dst, base, axis_len, inner, c, 4, false);
         if (c < inner) rt_rmax_f32_cols_scalar(dst, base, axis_len, inner, c, inner - c, false);
@@ -7941,7 +8381,7 @@ f32_sse2_nan_fb:;
     }
     return;
 #else
-    if (inner <= 16) {
+    if (inner <= 4 || (inner <= 16 && (uint64_t)axis_len * (uint64_t)inner * 4u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
         int64_t c = 0;
         for (; c + 4 <= inner; c += 4) rt_rmax_f32_cols_scalar(dst, base, axis_len, inner, c, 4, false);
         if (c < inner) rt_rmax_f32_cols_scalar(dst, base, axis_len, inner, c, inner - c, false);
@@ -7976,7 +8416,175 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
         return;
     }
 #if defined(__AVX__)
-    if (inner <= 24 || (inner <= 48 && (uint64_t)axis_len * (uint64_t)inner * 8u <= RT_RMAX_MEDIUM_MAX_BYTES)) {
+    if (inner < 4) {
+        rt_rmax_f64_cols_scalar(dst, base, axis_len, inner, 0, inner, false);
+        return;
+    }
+    if (inner == 4) {
+        rt_rmax_f64_avx1_strip4(dst, base, axis_len, 4, 0, false);
+        return;
+    }
+    if (inner == 8) {
+        rt_rmax_f64_avx1_strip8(dst, base, axis_len, 8, 0, false);
+        return;
+    }
+    const __m256d v7fff_256 = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffffffffffff)));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
+    int64_t full = inner & ~INT64_C(3);
+    int64_t nan_a = -1, nan_i = 0;
+    if (inner <= 24) {
+        /* Single-pass register-resident overlapping YMM accumulators (2..6 YMMs) with exact 64-bit
+         * PADDQ NaN screen: zero DRAM multi-pass, zero 1 MiB cliff, zero false positives on +-Inf. */
+        const int64_t off_last = inner - 4;
+#define RT_AVX1_F64_SCR_INIT(V, SL, SH)                                                         \
+        do {                                                                                    \
+            __m256d a_ = _mm256_and_pd((V), v7fff_256);                                         \
+            (SL) = _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a_)), vbias);          \
+            (SH) = _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a_, 1)), vbias);        \
+        } while (0)
+#define RT_AVX1_F64_SCR_ADD(V, SL, SH)                                                          \
+        do {                                                                                    \
+            __m256d a_ = _mm256_and_pd((V), v7fff_256);                                         \
+            (SL) = _mm_or_si128((SL), _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a_)), vbias)); \
+            (SH) = _mm_or_si128((SH), _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a_, 1)), vbias)); \
+        } while (0)
+#define RT_AVX1_F64_UPD(M, P)                                                                   \
+        do { __m256d f_ = _mm256_loadu_pd(P); (M) = _mm256_and_pd(_mm256_max_pd((M), f_), _mm256_max_pd(f_, (M))); } while (0)
+        if (inner < 8) {
+            __m256d m0 = _mm256_loadu_pd(base), m1 = _mm256_loadu_pd(base + off_last);
+            __m128i sl, sh;
+            RT_AVX1_F64_SCR_INIT(m0, sl, sh); RT_AVX1_F64_SCR_ADD(m1, sl, sh);
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m256d s0 = _mm256_loadu_pd(src), s1 = _mm256_loadu_pd(src + off_last);
+                RT_AVX1_F64_SCR_INIT(s0, sl, sh); RT_AVX1_F64_SCR_ADD(s1, sl, sh);
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + off_last, m1);
+                    nan_a = a; nan_i = 0; goto f64_avx1_nan_fb;
+                }
+                __asm__("" : "+x"(s0), "+x"(s1));
+                m0 = _mm256_and_pd(_mm256_max_pd(m0, s0), _mm256_max_pd(s0, m0));
+                m1 = _mm256_and_pd(_mm256_max_pd(m1, s1), _mm256_max_pd(s1, m1));
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + off_last, m1);
+            return;
+        }
+        if (inner <= 12) {
+            __m256d m0 = _mm256_loadu_pd(base), m1 = _mm256_loadu_pd(base + 4), m2 = _mm256_loadu_pd(base + off_last);
+            __m128i sl, sh;
+            RT_AVX1_F64_SCR_INIT(m0, sl, sh); RT_AVX1_F64_SCR_ADD(m1, sl, sh); RT_AVX1_F64_SCR_ADD(m2, sl, sh);
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m256d s0 = _mm256_loadu_pd(src), s1 = _mm256_loadu_pd(src + 4), s2 = _mm256_loadu_pd(src + off_last);
+                RT_AVX1_F64_SCR_INIT(s0, sl, sh); RT_AVX1_F64_SCR_ADD(s1, sl, sh); RT_AVX1_F64_SCR_ADD(s2, sl, sh);
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + off_last, m2);
+                    nan_a = a; nan_i = 0; goto f64_avx1_nan_fb;
+                }
+                __asm__("" : "+x"(s0), "+x"(s1), "+x"(s2));
+                m0 = _mm256_and_pd(_mm256_max_pd(m0, s0), _mm256_max_pd(s0, m0));
+                m1 = _mm256_and_pd(_mm256_max_pd(m1, s1), _mm256_max_pd(s1, m1));
+                m2 = _mm256_and_pd(_mm256_max_pd(m2, s2), _mm256_max_pd(s2, m2));
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + off_last, m2);
+            return;
+        }
+        if (inner <= 16) {
+            __m256d m0 = _mm256_loadu_pd(base), m1 = _mm256_loadu_pd(base + 4);
+            __m256d m2 = _mm256_loadu_pd(base + 8), m3 = _mm256_loadu_pd(base + off_last);
+            __m128i sl, sh;
+            RT_AVX1_F64_SCR_INIT(m0, sl, sh); RT_AVX1_F64_SCR_ADD(m1, sl, sh);
+            RT_AVX1_F64_SCR_ADD(m2, sl, sh); RT_AVX1_F64_SCR_ADD(m3, sl, sh);
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                RT_AVX1_F64_SCR_INIT(_mm256_loadu_pd(src), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 4), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 8), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + off_last), sl, sh);
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1);
+                    _mm256_storeu_pd(dst + 8, m2); _mm256_storeu_pd(dst + off_last, m3);
+                    nan_a = a; nan_i = 0; goto f64_avx1_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                RT_AVX1_F64_UPD(m0, src); RT_AVX1_F64_UPD(m1, src + 4);
+                RT_AVX1_F64_UPD(m2, src + 8); RT_AVX1_F64_UPD(m3, src + off_last);
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1);
+            _mm256_storeu_pd(dst + 8, m2); _mm256_storeu_pd(dst + off_last, m3);
+            return;
+        }
+        if (inner <= 20) {
+            __m256d m0 = _mm256_loadu_pd(base), m1 = _mm256_loadu_pd(base + 4), m2 = _mm256_loadu_pd(base + 8);
+            __m256d m3 = _mm256_loadu_pd(base + 12), m4 = _mm256_loadu_pd(base + off_last);
+            __m128i sl, sh;
+            RT_AVX1_F64_SCR_INIT(m0, sl, sh); RT_AVX1_F64_SCR_ADD(m1, sl, sh);
+            RT_AVX1_F64_SCR_ADD(m2, sl, sh); RT_AVX1_F64_SCR_ADD(m3, sl, sh); RT_AVX1_F64_SCR_ADD(m4, sl, sh);
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_avx1_nan_fb;
+            }
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                RT_AVX1_F64_SCR_INIT(_mm256_loadu_pd(src), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 4), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 8), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 12), sl, sh);
+                RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + off_last), sl, sh);
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                    _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+                    _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + off_last, m4);
+                    nan_a = a; nan_i = 0; goto f64_avx1_nan_fb;
+                }
+                __asm__("" : "+r"(src));
+                RT_AVX1_F64_UPD(m0, src); RT_AVX1_F64_UPD(m1, src + 4); RT_AVX1_F64_UPD(m2, src + 8);
+                RT_AVX1_F64_UPD(m3, src + 12); RT_AVX1_F64_UPD(m4, src + off_last);
+            }
+            _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+            _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + off_last, m4);
+            return;
+        }
+        __m256d m0 = _mm256_loadu_pd(base), m1 = _mm256_loadu_pd(base + 4), m2 = _mm256_loadu_pd(base + 8);
+        __m256d m3 = _mm256_loadu_pd(base + 12), m4 = _mm256_loadu_pd(base + 16), m5 = _mm256_loadu_pd(base + off_last);
+        __m128i sl, sh;
+        RT_AVX1_F64_SCR_INIT(m0, sl, sh); RT_AVX1_F64_SCR_ADD(m1, sl, sh); RT_AVX1_F64_SCR_ADD(m2, sl, sh);
+        RT_AVX1_F64_SCR_ADD(m3, sl, sh); RT_AVX1_F64_SCR_ADD(m4, sl, sh); RT_AVX1_F64_SCR_ADD(m5, sl, sh);
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f64_avx1_nan_fb;
+        }
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const double *src = base + a * inner;
+            RT_AVX1_F64_SCR_INIT(_mm256_loadu_pd(src), sl, sh);
+            RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 4), sl, sh);
+            RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 8), sl, sh);
+            RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 12), sl, sh);
+            RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + 16), sl, sh);
+            RT_AVX1_F64_SCR_ADD(_mm256_loadu_pd(src + off_last), sl, sh);
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+                _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + 16, m4); _mm256_storeu_pd(dst + off_last, m5);
+                nan_a = a; nan_i = 0; goto f64_avx1_nan_fb;
+            }
+            __asm__("" : "+r"(src));
+            RT_AVX1_F64_UPD(m0, src); RT_AVX1_F64_UPD(m1, src + 4); RT_AVX1_F64_UPD(m2, src + 8);
+            RT_AVX1_F64_UPD(m3, src + 12); RT_AVX1_F64_UPD(m4, src + 16); RT_AVX1_F64_UPD(m5, src + off_last);
+        }
+        _mm256_storeu_pd(dst, m0); _mm256_storeu_pd(dst + 4, m1); _mm256_storeu_pd(dst + 8, m2);
+        _mm256_storeu_pd(dst + 12, m3); _mm256_storeu_pd(dst + 16, m4); _mm256_storeu_pd(dst + off_last, m5);
+#undef RT_AVX1_F64_SCR_INIT
+#undef RT_AVX1_F64_SCR_ADD
+#undef RT_AVX1_F64_UPD
+        return;
+    }
+    if (inner <= 48 && (uint64_t)axis_len * (uint64_t)inner * 8u <= RT_RMAX_MEDIUM_MAX_BYTES) {
         int64_t a_blk = (int64_t)(RT_RMAX_STRIP_CHUNK_BYTES / ((uint64_t)inner * 8u));
         if (a_blk < 16) a_blk = 16;
         for (int64_t a0 = 0; a0 < axis_len; a0 += a_blk) {
@@ -7990,19 +8598,13 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
         }
         return;
     }
-    const __m256d vhi = _mm256_castsi256_pd(_mm256_set1_epi64x(INT64_C(0x7fffffff00000000)));
-    const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
-    int64_t full = inner & ~INT64_C(3);
-    int64_t nan_a = -1, nan_i = 0;
     for (int64_t i = 0; i < full; i += 4) {
         __m256d v0 = _mm256_loadu_pd(base + i);
-        __m256d a0 = _mm256_and_pd(v0, vhi);
-        __m128i mx = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(a0)),
-                                   _mm_castpd_si128(_mm256_extractf128_pd(a0, 1)));
-        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx, v7fe)) != 0, 0)) {
-            __m128i nm = _mm_or_si128(rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(v0))),
-                                      rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(v0, 1))));
-            if (_mm_movemask_epi8(nm) != 0) { nan_a = 0; nan_i = i; break; }
+        __m256d a0 = _mm256_and_pd(v0, v7fff_256);
+        __m128i sn = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a0)), vbias),
+                                  _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a0, 1)), vbias));
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+            nan_a = 0; nan_i = i; break;
         }
         _mm256_storeu_pd(dst + i, v0);
     }
@@ -8013,18 +8615,13 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
             int64_t i = 0;
             for (; i + 8 <= full; i += 8) {
                 __m256d s0 = _mm256_loadu_pd(src + i), s1 = _mm256_loadu_pd(src + i + 4);
-                __m256d a0 = _mm256_and_pd(s0, vhi), a1 = _mm256_and_pd(s1, vhi);
-                __m128i ml = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(a0)),
-                                           _mm_castpd_si128(_mm256_castpd256_pd128(a1)));
-                __m128i mh = _mm_max_epi32(_mm_castpd_si128(_mm256_extractf128_pd(a0, 1)),
-                                           _mm_castpd_si128(_mm256_extractf128_pd(a1, 1)));
-                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_max_epi32(ml, mh), v7fe)) != 0, 0)) {
-                    __m128i nm = _mm_or_si128(
-                        _mm_or_si128(rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(s0))),
-                                     rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(s0, 1)))),
-                        _mm_or_si128(rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(s1))),
-                                     rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(s1, 1)))));
-                    if (_mm_movemask_epi8(nm) != 0) { nan_a = a; nan_i = i; goto f64_avx1_nan_fb; }
+                __m256d a0 = _mm256_and_pd(s0, v7fff_256), a1 = _mm256_and_pd(s1, v7fff_256);
+                __m128i sl = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a0)), vbias),
+                                          _mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a1)), vbias));
+                __m128i sh = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a0, 1)), vbias),
+                                          _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a1, 1)), vbias));
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(_mm_or_si128(sl, sh))) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_avx1_nan_fb;
                 }
                 __asm__("" : "+x"(s0), "+x"(s1));
                 __m256d d0 = _mm256_loadu_pd(dst + i), d1 = _mm256_loadu_pd(dst + i + 4);
@@ -8033,13 +8630,11 @@ static inline void rt_reduce_max_inner_f64(double * __restrict__ dst, const doub
             }
             for (; i < full; i += 4) {
                 __m256d s0 = _mm256_loadu_pd(src + i);
-                __m256d a0 = _mm256_and_pd(s0, vhi);
-                __m128i mx = _mm_max_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(a0)),
-                                           _mm_castpd_si128(_mm256_extractf128_pd(a0, 1)));
-                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(mx, v7fe)) != 0, 0)) {
-                    __m128i nm = _mm_or_si128(rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_castpd256_pd128(s0))),
-                                              rt_ops_f64_nan_128(_mm_castpd_si128(_mm256_extractf128_pd(s0, 1))));
-                    if (_mm_movemask_epi8(nm) != 0) { nan_a = a; nan_i = i; goto f64_avx1_nan_fb; }
+                __m256d a0 = _mm256_and_pd(s0, v7fff_256);
+                __m128i sn = _mm_or_si128(_mm_add_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(a0)), vbias),
+                                          _mm_add_epi64(_mm_castpd_si128(_mm256_extractf128_pd(a0, 1)), vbias));
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_avx1_nan_fb;
                 }
                 __asm__("" : "+x"(s0));
                 __m256d d0 = _mm256_loadu_pd(dst + i);
@@ -8092,20 +8687,96 @@ f64_avx1_nan_fb:;
     }
     return;
 #elif defined(__SSE2__)
-    if (inner <= 7) {
-        int64_t c = 0;
-        for (; c + 4 <= inner; c += 4) rt_rmax_f64_cols_scalar(dst, base, axis_len, inner, c, 4, false);
-        if (c < inner) rt_rmax_f64_cols_scalar(dst, base, axis_len, inner, c, inner - c, false);
+    if (inner <= 4) {
+        rt_rmax_f64_cols_scalar(dst, base, axis_len, inner, 0, inner, false);
         return;
     }
-    const __m128i vhi = _mm_set_epi32(0x7fffffff, 0, 0x7fffffff, 0);
-    const __m128i v7fe = _mm_set1_epi32(0x7fefffff);
+    const __m128i v7fff = _mm_set1_epi64x(INT64_C(0x7fffffffffffffff));
+    const __m128i vbias = _mm_set1_epi64x(INT64_C(0x000fffffffffffff));
     int64_t full = inner & ~INT64_C(1);
     int64_t nan_a = -1, nan_i = 0;
+    if (inner <= 8) {
+        /* Single-pass register-resident overlapping XMM accumulators (3..4 XMMs) for inner = 5..8. */
+        const int64_t off_last = inner - 2;
+        if (inner <= 6) {
+            __m128i r0 = _mm_loadu_si128((const __m128i *)(const void *)base);
+            __m128i r1 = _mm_loadu_si128((const __m128i *)(const void *)(base + 2));
+            __m128i r2 = _mm_loadu_si128((const __m128i *)(const void *)(base + off_last));
+            __m128i sn0 = _mm_or_si128(_mm_add_epi64(_mm_and_si128(r0, v7fff), vbias),
+                                       _mm_or_si128(_mm_add_epi64(_mm_and_si128(r1, v7fff), vbias),
+                                                    _mm_add_epi64(_mm_and_si128(r2, v7fff), vbias)));
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn0)) != 0, 0)) {
+                nan_a = 0; nan_i = 0; goto f64_sse2_nan_fb;
+            }
+            __m128d m0 = _mm_castsi128_pd(r0), m1 = _mm_castsi128_pd(r1), m2 = _mm_castsi128_pd(r2);
+            for (int64_t a = 1; a < axis_len; ++a) {
+                const double *src = base + a * inner;
+                __m128i u0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+                __m128i u1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 2));
+                __m128i u2 = _mm_loadu_si128((const __m128i *)(const void *)(src + off_last));
+                __m128i sn = _mm_or_si128(_mm_add_epi64(_mm_and_si128(u0, v7fff), vbias),
+                                          _mm_or_si128(_mm_add_epi64(_mm_and_si128(u1, v7fff), vbias),
+                                                       _mm_add_epi64(_mm_and_si128(u2, v7fff), vbias)));
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+                    _mm_storeu_pd(dst, m0); _mm_storeu_pd(dst + 2, m1); _mm_storeu_pd(dst + off_last, m2);
+                    nan_a = a; nan_i = 0; goto f64_sse2_nan_fb;
+                }
+                __m128d f0 = _mm_castsi128_pd(u0), f1 = _mm_castsi128_pd(u1), f2 = _mm_castsi128_pd(u2);
+                __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2));
+                m0 = _mm_and_pd(_mm_max_pd(m0, f0), _mm_max_pd(f0, m0));
+                m1 = _mm_and_pd(_mm_max_pd(m1, f1), _mm_max_pd(f1, m1));
+                m2 = _mm_and_pd(_mm_max_pd(m2, f2), _mm_max_pd(f2, m2));
+            }
+            _mm_storeu_pd(dst, m0); _mm_storeu_pd(dst + 2, m1); _mm_storeu_pd(dst + off_last, m2);
+            return;
+        }
+        __m128i r0 = _mm_loadu_si128((const __m128i *)(const void *)base);
+        __m128i r1 = _mm_loadu_si128((const __m128i *)(const void *)(base + 2));
+        __m128i r2 = _mm_loadu_si128((const __m128i *)(const void *)(base + 4));
+        __m128i r3 = _mm_loadu_si128((const __m128i *)(const void *)(base + off_last));
+        __m128i sn0 = _mm_or_si128(
+            _mm_or_si128(_mm_add_epi64(_mm_and_si128(r0, v7fff), vbias),
+                         _mm_add_epi64(_mm_and_si128(r1, v7fff), vbias)),
+            _mm_or_si128(_mm_add_epi64(_mm_and_si128(r2, v7fff), vbias),
+                         _mm_add_epi64(_mm_and_si128(r3, v7fff), vbias)));
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn0)) != 0, 0)) {
+            nan_a = 0; nan_i = 0; goto f64_sse2_nan_fb;
+        }
+        __m128d m0 = _mm_castsi128_pd(r0), m1 = _mm_castsi128_pd(r1);
+        __m128d m2 = _mm_castsi128_pd(r2), m3 = _mm_castsi128_pd(r3);
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const double *src = base + a * inner;
+            __m128i u0 = _mm_loadu_si128((const __m128i *)(const void *)src);
+            __m128i u1 = _mm_loadu_si128((const __m128i *)(const void *)(src + 2));
+            __m128i u2 = _mm_loadu_si128((const __m128i *)(const void *)(src + 4));
+            __m128i u3 = _mm_loadu_si128((const __m128i *)(const void *)(src + off_last));
+            __m128i sn = _mm_or_si128(
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(u0, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(u1, v7fff), vbias)),
+                _mm_or_si128(_mm_add_epi64(_mm_and_si128(u2, v7fff), vbias),
+                             _mm_add_epi64(_mm_and_si128(u3, v7fff), vbias)));
+            if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+                _mm_storeu_pd(dst, m0); _mm_storeu_pd(dst + 2, m1);
+                _mm_storeu_pd(dst + 4, m2); _mm_storeu_pd(dst + off_last, m3);
+                nan_a = a; nan_i = 0; goto f64_sse2_nan_fb;
+            }
+            __m128d f0 = _mm_castsi128_pd(u0), f1 = _mm_castsi128_pd(u1);
+            __m128d f2 = _mm_castsi128_pd(u2), f3 = _mm_castsi128_pd(u3);
+            __asm__("" : "+x"(f0), "+x"(f1), "+x"(f2), "+x"(f3));
+            m0 = _mm_and_pd(_mm_max_pd(m0, f0), _mm_max_pd(f0, m0));
+            m1 = _mm_and_pd(_mm_max_pd(m1, f1), _mm_max_pd(f1, m1));
+            m2 = _mm_and_pd(_mm_max_pd(m2, f2), _mm_max_pd(f2, m2));
+            m3 = _mm_and_pd(_mm_max_pd(m3, f3), _mm_max_pd(f3, m3));
+        }
+        _mm_storeu_pd(dst, m0); _mm_storeu_pd(dst + 2, m1);
+        _mm_storeu_pd(dst + 4, m2); _mm_storeu_pd(dst + off_last, m3);
+        return;
+    }
     for (int64_t i = 0; i < full; i += 2) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(base + i));
-        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_and_si128(v0, vhi), v7fe)) != 0, 0)) {
-            if (_mm_movemask_epi8(rt_ops_f64_nan_128(v0)) != 0) { nan_a = 0; nan_i = i; break; }
+        __m128i sn = _mm_add_epi64(_mm_and_si128(v0, v7fff), vbias);
+        if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+            nan_a = 0; nan_i = i; break;
         }
         _mm_storeu_si128((__m128i *)(void *)(dst + i), v0);
     }
@@ -8120,15 +8791,12 @@ f64_avx1_nan_fb:;
                 __m128i s2 = _mm_loadu_si128((const __m128i *)(const void *)(src + i + 4));
                 __m128i s3 = _mm_loadu_si128((const __m128i *)(const void *)(src + i + 6));
                 __m128i nf = _mm_or_si128(
-                    _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(s0, vhi), v7fe),
-                                 _mm_cmpgt_epi32(_mm_and_si128(s1, vhi), v7fe)),
-                    _mm_or_si128(_mm_cmpgt_epi32(_mm_and_si128(s2, vhi), v7fe),
-                                 _mm_cmpgt_epi32(_mm_and_si128(s3, vhi), v7fe)));
-                if (__builtin_expect(_mm_movemask_epi8(nf) != 0, 0)) {
-                    __m128i nm = _mm_or_si128(
-                        _mm_or_si128(rt_ops_f64_nan_128(s0), rt_ops_f64_nan_128(s1)),
-                        _mm_or_si128(rt_ops_f64_nan_128(s2), rt_ops_f64_nan_128(s3)));
-                    if (_mm_movemask_epi8(nm) != 0) { nan_a = a; nan_i = i; goto f64_sse2_nan_fb; }
+                    _mm_or_si128(_mm_add_epi64(_mm_and_si128(s0, v7fff), vbias),
+                                 _mm_add_epi64(_mm_and_si128(s1, v7fff), vbias)),
+                    _mm_or_si128(_mm_add_epi64(_mm_and_si128(s2, v7fff), vbias),
+                                 _mm_add_epi64(_mm_and_si128(s3, v7fff), vbias)));
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(nf)) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_sse2_nan_fb;
                 }
                 __m128d f0 = _mm_castsi128_pd(s0), f1 = _mm_castsi128_pd(s1);
                 __m128d f2 = _mm_castsi128_pd(s2), f3 = _mm_castsi128_pd(s3);
@@ -8142,8 +8810,9 @@ f64_avx1_nan_fb:;
             }
             for (; i < full; i += 2) {
                 __m128i s0 = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
-                if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi32(_mm_and_si128(s0, vhi), v7fe)) != 0, 0)) {
-                    if (_mm_movemask_epi8(rt_ops_f64_nan_128(s0)) != 0) { nan_a = a; nan_i = i; goto f64_sse2_nan_fb; }
+                __m128i sn = _mm_add_epi64(_mm_and_si128(s0, v7fff), vbias);
+                if (__builtin_expect(_mm_movemask_pd(_mm_castsi128_pd(sn)) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_sse2_nan_fb;
                 }
                 __m128d f0 = _mm_castsi128_pd(s0);
                 __asm__("" : "+x"(f0));
@@ -8202,61 +8871,182 @@ f64_sse2_nan_fb:;
         return;
     }
 #if defined(__GNUC__) || defined(__clang__)
+    /* Exact 64-bit NaN screen (0 false positives on +-Inf or +-0.0) + fast 2-row-unrolled FP max,
+     * with rare per-chunk -0.0 post-check (gated by pz_acc so all -0.0 and clean/Inf data pay 0 rescan). */
     int64_t nan_a = -1, nan_i = 0;
-    uint32_t seen_sp = 0;
+    uint64_t nan0 = 0;
     for (int64_t i = 0; i < inner; ++i) {
-        uint32_t ah = rt_f64_hi32(base + i) & 0x7fffffffu;
-        if (__builtin_expect(ah > 0x7fefffffu, 0)) {
-            if ((rt_f64_bits(base[i]) & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) {
-                nan_a = 0; nan_i = i; goto f64_port_nan_fb;
-            }
-        }
-        seen_sp |= (uint32_t)(ah == 0u);
+        uint64_t u;
+        memcpy(&u, base + i, sizeof u);
+        nan0 |= (u & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);
         dst[i] = base[i];
     }
-    if (inner <= 512) {
-        int64_t a_blk = 512 / inner;
+    if (__builtin_expect((nan0 >> 63) != 0, 0)) {
+        nan_a = 0; nan_i = 0; goto f64_port_nan_fb;
+    }
+    if (inner <= 8) {
+        double m0 = dst[0], m1 = dst[1], m2 = dst[2], m3 = dst[3], m4 = dst[4];
+        double m5 = inner > 5 ? dst[5] : 0.0;
+        double m6 = inner > 6 ? dst[6] : 0.0;
+        double m7 = inner > 7 ? dst[7] : 0.0;
+        int64_t a_blk = 2048 / inner;
+        for (int64_t a0 = 1; a0 < axis_len; a0 += a_blk) {
+            int64_t alen = (axis_len - a0 < a_blk) ? (axis_len - a0) : a_blk;
+            const double *cb = base + a0 * inner;
+            int64_t total = alen * inner;
+            uint64_t nan_acc = 0;
+            for (int64_t k = 0; k < total; ++k) {
+                uint64_t u;
+                memcpy(&u, cb + k, sizeof u);
+                nan_acc |= (u & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);
+            }
+            if (__builtin_expect((nan_acc >> 63) != 0, 0)) {
+                dst[0] = m0; dst[1] = m1; dst[2] = m2; dst[3] = m3; dst[4] = m4;
+                if (inner > 5) dst[5] = m5;
+                if (inner > 6) dst[6] = m6;
+                if (inner > 7) dst[7] = m7;
+                nan_a = a0; nan_i = 0; goto f64_port_nan_fb;
+            }
+            const double * __restrict__ pb = cb;
+            __asm__("" : "+r"(pb));
+            int64_t a = 0;
+#define RT_PORT64_R2_PAIR(K) \
+            do { double v_ = p0[(K)] > p1[(K)] ? p0[(K)] : p1[(K)]; m##K = v_ > m##K ? v_ : m##K; } while (0)
+#define RT_PORT64_R1(K) \
+            do { m##K = p0[(K)] > m##K ? p0[(K)] : m##K; } while (0)
+            if (inner == 5) {
+                for (; a + 1 < alen; a += 2) {
+                    const double *p0 = pb + a * 5, *p1 = p0 + 5;
+                    RT_PORT64_R2_PAIR(0); RT_PORT64_R2_PAIR(1); RT_PORT64_R2_PAIR(2);
+                    RT_PORT64_R2_PAIR(3); RT_PORT64_R2_PAIR(4);
+                }
+                if (a < alen) {
+                    const double *p0 = pb + a * 5;
+                    RT_PORT64_R1(0); RT_PORT64_R1(1); RT_PORT64_R1(2); RT_PORT64_R1(3); RT_PORT64_R1(4);
+                }
+            } else if (inner == 6) {
+                for (; a + 1 < alen; a += 2) {
+                    const double *p0 = pb + a * 6, *p1 = p0 + 6;
+                    RT_PORT64_R2_PAIR(0); RT_PORT64_R2_PAIR(1); RT_PORT64_R2_PAIR(2);
+                    RT_PORT64_R2_PAIR(3); RT_PORT64_R2_PAIR(4); RT_PORT64_R2_PAIR(5);
+                }
+                if (a < alen) {
+                    const double *p0 = pb + a * 6;
+                    RT_PORT64_R1(0); RT_PORT64_R1(1); RT_PORT64_R1(2);
+                    RT_PORT64_R1(3); RT_PORT64_R1(4); RT_PORT64_R1(5);
+                }
+            } else if (inner == 7) {
+                for (; a + 1 < alen; a += 2) {
+                    const double *p0 = pb + a * 7, *p1 = p0 + 7;
+                    RT_PORT64_R2_PAIR(0); RT_PORT64_R2_PAIR(1); RT_PORT64_R2_PAIR(2);
+                    RT_PORT64_R2_PAIR(3); RT_PORT64_R2_PAIR(4); RT_PORT64_R2_PAIR(5); RT_PORT64_R2_PAIR(6);
+                }
+                if (a < alen) {
+                    const double *p0 = pb + a * 7;
+                    RT_PORT64_R1(0); RT_PORT64_R1(1); RT_PORT64_R1(2); RT_PORT64_R1(3);
+                    RT_PORT64_R1(4); RT_PORT64_R1(5); RT_PORT64_R1(6);
+                }
+            } else {
+                for (; a + 1 < alen; a += 2) {
+                    const double *p0 = pb + a * 8, *p1 = p0 + 8;
+                    RT_PORT64_R2_PAIR(0); RT_PORT64_R2_PAIR(1); RT_PORT64_R2_PAIR(2); RT_PORT64_R2_PAIR(3);
+                    RT_PORT64_R2_PAIR(4); RT_PORT64_R2_PAIR(5); RT_PORT64_R2_PAIR(6); RT_PORT64_R2_PAIR(7);
+                }
+                if (a < alen) {
+                    const double *p0 = pb + a * 8;
+                    RT_PORT64_R1(0); RT_PORT64_R1(1); RT_PORT64_R1(2); RT_PORT64_R1(3);
+                    RT_PORT64_R1(4); RT_PORT64_R1(5); RT_PORT64_R1(6); RT_PORT64_R1(7);
+                }
+            }
+#undef RT_PORT64_R2_PAIR
+#undef RT_PORT64_R1
+            const uint64_t nz_bits = UINT64_C(0x8000000000000000);
+            uint64_t has_nz = (uint64_t)(rt_f64_bits(m0) == nz_bits) | (uint64_t)(rt_f64_bits(m1) == nz_bits) |
+                              (uint64_t)(rt_f64_bits(m2) == nz_bits) | (uint64_t)(rt_f64_bits(m3) == nz_bits) |
+                              (uint64_t)(rt_f64_bits(m4) == nz_bits) |
+                              (uint64_t)(inner > 5 && rt_f64_bits(m5) == nz_bits) |
+                              (uint64_t)(inner > 6 && rt_f64_bits(m6) == nz_bits) |
+                              (uint64_t)(inner > 7 && rt_f64_bits(m7) == nz_bits);
+            if (__builtin_expect(has_nz != 0, 0)) {
+                uint64_t pz_acc = 0;
+                for (int64_t k = 0; k < total; ++k) {
+                    uint64_t u;
+                    memcpy(&u, cb + k, sizeof u);
+                    pz_acc |= (u - UINT64_C(1)) & ~u;
+                }
+                if (__builtin_expect((pz_acc >> 63) != 0, 0)) {
+                    double ms[8] = {m0, m1, m2, m3, m4, m5, m6, m7};
+                    for (int64_t c = 0; c < inner; ++c) {
+                        if (rt_f64_bits(ms[c]) == nz_bits) {
+                            for (int64_t r = 0; r < alen; ++r) {
+                                if (rt_f64_bits(pb[r * inner + c]) == UINT64_C(0)) { ms[c] = 0.0; break; }
+                            }
+                        }
+                    }
+                    m0 = ms[0]; m1 = ms[1]; m2 = ms[2]; m3 = ms[3];
+                    m4 = ms[4]; m5 = ms[5]; m6 = ms[6]; m7 = ms[7];
+                }
+            }
+        }
+        dst[0] = m0; dst[1] = m1; dst[2] = m2; dst[3] = m3; dst[4] = m4;
+        if (inner > 5) dst[5] = m5;
+        if (inner > 6) dst[6] = m6;
+        if (inner > 7) dst[7] = m7;
+        return;
+    }
+    if (inner <= 2048) {
+        int64_t a_blk = 2048 / inner;
         if (a_blk < 1) a_blk = 1;
         for (int64_t a0 = 1; a0 < axis_len; a0 += a_blk) {
             int64_t alen = (axis_len - a0 < a_blk) ? (axis_len - a0) : a_blk;
             const double *cb = base + a0 * inner;
             int64_t total = alen * inner;
-            uint32_t sp = 0;
+            uint64_t nan_acc = 0;
             for (int64_t k = 0; k < total; ++k) {
-                sp |= (uint32_t)(((rt_f64_hi32(cb + k) & 0x7fffffffu) - 1u) >= 0x7fefffffu);
+                uint64_t u;
+                memcpy(&u, cb + k, sizeof u);
+                nan_acc |= (u & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);
             }
-            if (__builtin_expect(sp != 0, 0)) {
-                uint32_t bad = 0;
-                for (int64_t k = 0; k < total; ++k) {
-                    bad |= (uint32_t)((rt_f64_hi32(cb + k) & 0x7fffffffu) > 0x7fefffffu);
-                }
-                if (__builtin_expect(bad != 0, 0)) {
-                    for (int64_t k = 0; k < total; ++k) {
-                        if ((rt_f64_bits(cb[k]) & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) {
-                            nan_a = a0; nan_i = 0; goto f64_port_nan_fb;
-                        }
-                    }
-                }
-                seen_sp = 1;
+            if (__builtin_expect((nan_acc >> 63) != 0, 0)) {
+                nan_a = a0; nan_i = 0; goto f64_port_nan_fb;
             }
             const double * __restrict__ pb = cb;
             double * __restrict__ pd = dst;
             __asm__("" : "+r"(pb), "+r"(pd));
-            if (__builtin_expect(!seen_sp, 1)) {
-                for (int64_t a = 0; a < alen; ++a) {
-                    const double * __restrict__ ps = pb + a * inner;
-                    for (int64_t i = 0; i < inner; ++i) {
-                        double s = ps[i], d = pd[i];
-                        pd[i] = s > d ? s : d;
-                    }
+            int64_t a = 0;
+            for (; a + 1 < alen; a += 2) {
+                const double * __restrict__ p0 = pb + a * inner;
+                const double * __restrict__ p1 = p0 + inner;
+                for (int64_t i = 0; i < inner; ++i) {
+                    double s0 = p0[i], s1 = p1[i], d = pd[i];
+                    double s = s0 > s1 ? s0 : s1;
+                    pd[i] = s > d ? s : d;
                 }
-            } else {
-                for (int64_t a = 0; a < alen; ++a) {
-                    const double * __restrict__ ps = pb + a * inner;
+            }
+            if (a < alen) {
+                const double * __restrict__ p0 = pb + a * inner;
+                for (int64_t i = 0; i < inner; ++i) {
+                    double s = p0[i], d = pd[i];
+                    pd[i] = s > d ? s : d;
+                }
+            }
+            uint64_t has_nz = 0;
+            for (int64_t i = 0; i < inner; ++i)
+                has_nz |= (uint64_t)(rt_f64_bits(pd[i]) == UINT64_C(0x8000000000000000));
+            if (__builtin_expect(has_nz != 0, 0)) {
+                uint64_t pz_acc = 0;
+                for (int64_t k = 0; k < total; ++k) {
+                    uint64_t u;
+                    memcpy(&u, cb + k, sizeof u);
+                    pz_acc |= (u - UINT64_C(1)) & ~u;
+                }
+                if (__builtin_expect((pz_acc >> 63) != 0, 0)) {
                     for (int64_t i = 0; i < inner; ++i) {
-                        double s = ps[i], d = pd[i];
-                        double r1 = s > d ? s : d, r2 = d > s ? d : s;
-                        pd[i] = rt_f64_from_bits(rt_f64_bits(r1) & rt_f64_bits(r2));
+                        if (rt_f64_bits(pd[i]) == UINT64_C(0x8000000000000000)) {
+                            for (int64_t r = 0; r < alen; ++r) {
+                                if (rt_f64_bits(pb[r * inner + i]) == UINT64_C(0)) { pd[i] = 0.0; break; }
+                            }
+                        }
                     }
                 }
             }
@@ -8265,38 +9055,29 @@ f64_sse2_nan_fb:;
         for (int64_t a = 1; a < axis_len; ++a) {
             const double *src = base + a * inner;
             for (int64_t i = 0; i < inner; ) {
-                int64_t chunk = (inner - i > 256) ? 256 : (inner - i);
-                uint32_t sp = 0;
+                int64_t chunk = (inner - i > 2048) ? 2048 : (inner - i);
+                uint64_t nan_acc = 0, pz_acc = 0;
                 for (int64_t j = 0; j < chunk; ++j) {
-                    sp |= (uint32_t)(((rt_f64_hi32(src + i + j) & 0x7fffffffu) - 1u) >= 0x7fefffffu);
+                    uint64_t u;
+                    memcpy(&u, src + i + j, sizeof u);
+                    nan_acc |= (u & UINT64_C(0x7fffffffffffffff)) + UINT64_C(0x000fffffffffffff);
+                    pz_acc |= (u - UINT64_C(1)) & ~u;
                 }
-                if (__builtin_expect(sp != 0, 0)) {
-                    uint32_t bad = 0;
-                    for (int64_t j = 0; j < chunk; ++j) {
-                        bad |= (uint32_t)((rt_f64_hi32(src + i + j) & 0x7fffffffu) > 0x7fefffffu);
-                    }
-                    if (__builtin_expect(bad != 0, 0)) {
-                        for (int64_t j = 0; j < chunk; ++j) {
-                            if ((rt_f64_bits(src[i + j]) & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) {
-                                nan_a = a; nan_i = i; goto f64_port_nan_fb;
-                            }
-                        }
-                    }
-                    seen_sp = 1;
+                if (__builtin_expect((nan_acc >> 63) != 0, 0)) {
+                    nan_a = a; nan_i = i; goto f64_port_nan_fb;
                 }
                 const double * __restrict__ ps = src + i;
                 double * __restrict__ pd = dst + i;
                 __asm__("" : "+r"(ps), "+r"(pd));
-                if (__builtin_expect(!seen_sp, 1)) {
+                for (int64_t j = 0; j < chunk; ++j) {
+                    double s = ps[j], d = pd[j];
+                    pd[j] = s > d ? s : d;
+                }
+                if (__builtin_expect((pz_acc >> 63) != 0, 0)) {
                     for (int64_t j = 0; j < chunk; ++j) {
-                        double s = ps[j], d = pd[j];
-                        pd[j] = s > d ? s : d;
-                    }
-                } else {
-                    for (int64_t j = 0; j < chunk; ++j) {
-                        double s = ps[j], d = pd[j];
-                        double r1 = s > d ? s : d, r2 = d > s ? d : s;
-                        pd[j] = rt_f64_from_bits(rt_f64_bits(r1) & rt_f64_bits(r2));
+                        if (rt_f64_bits(pd[j]) == UINT64_C(0x8000000000000000) &&
+                            rt_f64_bits(ps[j]) == UINT64_C(0))
+                            pd[j] = 0.0;
                     }
                 }
                 i += chunk;
@@ -8615,7 +9396,37 @@ static inline void rt_reduce_max_inner_u16(uint16_t * __restrict__ dst, const ui
     const __m256i vinf = _mm256_set1_epi16((int16_t)inf_bits);
     const __m256i vninf = _mm256_set1_epi16((int16_t)(~inf_bits));
     const __m256i vqnan = _mm256_set1_epi16((int16_t)qnan_out);
-    if (inner <= 128) {
+    if (inner <= 32) {
+        if (inner == 16) {
+            __m256i k0 = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)base), v7fff);
+            __m256i kmax = k0, kmin = k0;
+            for (int64_t a = 1; a < axis_len; ++a) {
+                __m256i k = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)(base + a * 16)), v7fff);
+                kmax = _mm256_max_epi16(kmax, k);
+                kmin = _mm256_min_epi16(kmin, k);
+            }
+            __m256i nm = _mm256_or_si256(_mm256_cmpgt_epi16(kmax, vinf), _mm256_cmpgt_epi16(vninf, kmin));
+            _mm256_storeu_si256((__m256i *)(void *)dst, _mm256_blendv_epi8(rt_ops_u16_key256(kmax, v7fff), vqnan, nm));
+            return;
+        }
+        const int64_t off1 = inner - 16;
+        __m256i k0 = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)base), v7fff);
+        __m256i k1 = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)(base + off1)), v7fff);
+        __m256i kmx0 = k0, kmn0 = k0, kmx1 = k1, kmn1 = k1;
+        for (int64_t a = 1; a < axis_len; ++a) {
+            const uint16_t *src = base + a * inner;
+            __m256i s0 = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)src), v7fff);
+            __m256i s1 = rt_ops_u16_key256(_mm256_loadu_si256((const __m256i *)(const void *)(src + off1)), v7fff);
+            kmx0 = _mm256_max_epi16(kmx0, s0); kmn0 = _mm256_min_epi16(kmn0, s0);
+            kmx1 = _mm256_max_epi16(kmx1, s1); kmn1 = _mm256_min_epi16(kmn1, s1);
+        }
+        __m256i nm0 = _mm256_or_si256(_mm256_cmpgt_epi16(kmx0, vinf), _mm256_cmpgt_epi16(vninf, kmn0));
+        __m256i nm1 = _mm256_or_si256(_mm256_cmpgt_epi16(kmx1, vinf), _mm256_cmpgt_epi16(vninf, kmn1));
+        _mm256_storeu_si256((__m256i *)(void *)dst, _mm256_blendv_epi8(rt_ops_u16_key256(kmx0, v7fff), vqnan, nm0));
+        _mm256_storeu_si256((__m256i *)(void *)(dst + off1), _mm256_blendv_epi8(rt_ops_u16_key256(kmx1, v7fff), vqnan, nm1));
+        return;
+    }
+    if (inner <= 128 && (uint64_t)axis_len * (uint64_t)inner * 2u <= RT_RMAX_MEDIUM_MAX_BYTES) {
         int64_t a_blk = (int64_t)(RT_RMAX_STRIP_CHUNK_BYTES / ((uint64_t)inner * 2u));
         if (a_blk < 16) a_blk = 16;
         for (int64_t a0 = 0; a0 < axis_len; a0 += a_blk) {
