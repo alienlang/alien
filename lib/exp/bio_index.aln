@@ -1,0 +1,131 @@
+;;; Canonical DNA substring sketches and bounded colinear anchor chaining.
+(module exp.bio_index
+  (export BioMinimizer biominimizer-key biominimizer-position biominimizer-reverse?
+          BioAnchor make-bioanchor bioanchor-query bioanchor-ref bioanchor-weight
+          BioChain biochain-score biochain-indices bio-minimizers bio-kmer-count bio-chain-anchors)
+  (import result :as r)
+  (import exp.bio_seq :as b)
+
+  ;; Keys are canonical 2-bit encodings, with the forward strand preferred for palindromes.
+  (struct BioMinimizer (key i64) (position i64) (reverse? bool))
+
+  ;; Positions are zero-based starts; the weight is the contribution of a fully new anchor.
+  (struct BioAnchor (query int) (ref int) (weight int))
+
+  ;; Keep original input indices so callers can recover their own anchor metadata.
+  (struct BioChain (score i64) (indices (list i64)))
+
+  ;; A 30-mer fits in a nonnegative fixnum, including the all-T bit pattern.
+  (def- mask ((k i64)) -> i64
+    (if (fx= k 30) 1152921504606846975 (fx- (fxshl 1 (fx* k 2)) 1)))
+
+  ;; Drop the outgoing base before shifting so the intermediate is still a fixnum.
+  (def- forward ((f i64) (c i64) (mask i64)) -> i64 (fxor (fxshl (fxand f (fxshr mask 2)) 2) c))
+
+  ;; The reverse complement shifts in the opposite direction, injecting a complemented base.
+  (def- rev ((rv i64) (c i64) (shift i64)) -> i64 (fxor (fxshr rv 2) (fxshl (fx- 3 c) shift)))
+
+  ;; Short inputs are valid but cannot produce any kmers or windows.
+  (def- k-valid? ((s str) (k i64) (l b/BioLimits)) -> bool
+    (and (b/bio-valid-limits? l) (fx>= k 1) (<= k 30) (<= (len s) (b/biolimits-max-bytes l))
+         (<= (len s) (b/biolimits-max-work l))))
+
+  ;; Keep at most w candidates. Front/back are monotonic absolute ring cursors within a valid run.
+  (def- sketch ((s str) (k i64) (w i64) (m i64) (shift i64) (i i64) (run i64) (f i64) (rv i64)
+                 (front i64) (back i64) (keys !i64-vec) (positions !i32-vec) (prev i64)
+                 (out (list BioMinimizer))) -> (list BioMinimizer)
+    (if (fx= i (len s)) (reverse out)
+      (let ((c (b/bio-base-code (byte s i))))
+        (if (fx< c 0) (sketch s k w m shift (fx+ i 1) 0 0 0 0 0 keys positions -1 out)
+          (let* ((nf (forward f c m)) (nr (rev rv c shift)) (n (fx+ run 1)) (p (fx- n k)))
+            (if (fx< p 0) (sketch s k w m shift (fx+ i 1) n nf nr front back keys positions prev out)
+              (let* ((position (fx- (fx+ i 1) k)) (flipped (fx< nr nf)) (key (if flipped nr nf))
+                     (h (if (and (fx< front back)
+                                 (fx<= (fxshr (i32-vec-ref positions (fxmod front w)) 1) (fx- position w)))
+                          (fx+ front 1) front))
+                     (slot (fxmod back w)) (hs (fxmod h w)))
+                (if (and (fx< h back) (fx> (i64-vec-ref keys (fxmod (fx- back 1) w)) key))
+                  ;; Drop strictly larger keys from the tail before appending; keep earlier ties.
+                  (sketch s k w m shift i run f rv h (fx- back 1) keys positions prev out)
+                  (let* ((item (fx+ (fxshl position 1) (if flipped 1 0)))
+                         (first (if (fx= h back) item (i32-vec-ref positions hs)))
+                         (winner (fxshr first 1)) (take (and (fx>= (fx+ p 1) w) (not (fx= winner prev))))
+                         (out1 (if take (cons (make-biominimizer (if (fx= h back) key (i64-vec-ref keys hs))
+                                               winner (fx= (fxand first 1) 1)) out) out)))
+                    (sketch s k w m shift (fx+ i 1) n nf nr h (fx+ back 1)
+                      (i64-vec-set keys slot key) (i32-vec-set positions slot item) (if take winner prev) out1))))))))))
+
+  ;; In each window of w consecutive k-mers, emit the leftmost minimum only when its position changes.
+  (def bio-minimizers ((s str) (w int) (k int) (l b/BioLimits)) -> (r/Result (list BioMinimizer) str)
+    (if (not (and (fixnump w) (fixnump k) (k-valid? s k l) (fx>= w 1) (<= w (b/biolimits-max-items l)))) (r/Err "invalid minimizer dimensions")
+      (let ((windows (fx- (fx- (fx+ (len s) 2) k) w)))
+        (cond ((fx<= windows 0) (r/Ok nil))
+              ((> windows (b/biolimits-max-items l)) (r/Err "minimizer output budget exceeded"))
+              (t (r/Ok (sketch s k w (mask k) (fx* (fx- k 1) 2) 0 0 0 0 0 0
+                         (i64-vec-make w 0) (i32-vec-make w 0) -1 nil)))))))
+
+  ;; Count every valid canonical key, not just keys that win minimizer windows.
+  (def- count-kmers ((s str) (k i64) (m i64) (shift i64) (i i64) (run i64) (f i64) (rv i64)
+                      (out (!map i64 i64))) -> (map i64 i64)
+    (if (fx= i (len s)) out
+      (let ((c (b/bio-base-code (byte s i))))
+        (if (fx< c 0) (count-kmers s k m shift (fx+ i 1) 0 0 0 out)
+          (let* ((nf (forward f c m)) (nr (rev rv c shift)) (n (fx+ run 1)) (key (if (fx< nr nf) nr nf)))
+            (if (fx< n k) (count-kmers s k m shift (fx+ i 1) n nf nr out)
+              (count-kmers s k m shift (fx+ i 1) n nf nr (put out key (fx+ 1 (get-or out key 0))))))))))
+
+  ;; Return exact counts keyed by lexicographically canonical two-bit words, including key zero.
+  (def bio-kmer-count ((s str) (k int) (l b/BioLimits)) -> (r/Result (map i64 i64) str)
+    (if (and (fixnump k) (k-valid? s k l) (<= (fx- (fx+ (len s) 1) k) (b/biolimits-max-items l)))
+      (r/Ok (count-kmers s k (mask k) (fx* (fx- k 1) 2) 0 0 0 0 (map))) (r/Err "invalid k-mer dimensions")))
+
+  ;; Keeping coordinates and weights small bounds both the gap products and the complete chain score.
+  (def- anchors? ((anchors (vec BioAnchor)) (i i64) (prev i64)) -> bool
+    (or (fx= i (len anchors))
+        (let* ((a (at anchors i)) (q (bioanchor-query a)) (s (bioanchor-ref a)) (w (bioanchor-weight a)))
+          (and (fixnump q) (fixnump s) (fixnump w)
+               (fx>= q prev) (fx<= q 67108864) (fx>= s 0) (fx<= s 67108864) (fx> w 0) (fx<= w 67108864)
+               (anchors? anchors (fx+ i 1) q)))))
+
+  ;; After anchors? validates each field, narrow the inputs for the colinear recurrence.
+  (def- anchor-lane ((n int)) -> i64 (if (fixnump n) n 0))
+
+  ;; A transition rewards new span, penalizes diagonal drift, and accounts for uncovered colinear distance.
+  (def- link-score ((dx i64) (dy i64) (w i64) (drift i64) (dist i64)) -> i64
+    (let* ((span (if (fx< dx dy) dx dy)) (e (if (fx< dx dy) (fx- dy dx) (fx- dx dy)))
+           (gain (if (fx< span w) span w)))
+      (fx- (fx- gain (fx* e drift)) (fx* (fx- span gain) dist))))
+
+  ;; Recover the optimal chain by following strictly decreasing input indices.
+  (def- chain-path ((parents i32-vec) (i i64) (out (list i64))) -> (list i64)
+    (if (fx< i 0) out (chain-path parents (i32-vec-ref parents i) (cons i out))))
+
+  ;; Compute the exact DP with affine storage, scanning predecessors in increasing index order.
+  (def- chain-dp ((as (vec BioAnchor)) (band i64) (drift i64) (dist i64) (i i64) (j i64)
+                   (scores !i64-vec) (parents !i32-vec) (v i64) (prev i64) (best i64) (end i64)) -> BioChain
+    (cond
+      ((fx= i (len as)) (make-biochain best (chain-path parents end nil)))
+      ((fx= i j)
+       (let* ((next (fx+ i 1)) (low (if (fx> next band) (fx- next band) 0))
+              (weight (if (fx= next (len as)) 0 (anchor-lane (bioanchor-weight (at as next))))))
+         (chain-dp as band drift dist next low (i64-vec-set scores i v) (i32-vec-set parents i prev)
+           weight -1 (if (fx> v best) v best) (if (fx> v best) i end))))
+      (t
+       (let* ((a (at as i)) (other (at as j)) (dx (fx- (anchor-lane (bioanchor-query a)) (anchor-lane (bioanchor-query other))))
+              (dy (fx- (anchor-lane (bioanchor-ref a)) (anchor-lane (bioanchor-ref other))))
+              (candidate (if (and (fx> dx 0) (fx> dy 0))
+                           (fx+ (i64-vec-ref scores j) (link-score dx dy (anchor-lane (bioanchor-weight a)) drift dist)) 0)))
+         (chain-dp as band drift dist i (fx+ j 1) scores parents
+           (if (fx> candidate v) candidate v) (if (fx> candidate v) j prev) best end)))))
+
+  ;; Input is sorted by query coordinate. Both coordinates must strictly increase along any chain.
+  (def bio-chain-anchors ((as (vec BioAnchor)) (band int) (drift int) (distance int) (l b/BioLimits)) -> (r/Result BioChain str)
+    (if (not (and (fixnump band) (fixnump drift) (fixnump distance) (b/bio-valid-limits? l)
+                  (fx>= band 0) (<= (len as) (b/biolimits-max-items l))
+                  (fx>= drift 0) (fx<= drift 100000000) (fx>= distance 0) (fx<= distance 100000000)))
+      (r/Err "invalid anchor band, penalties or limits")
+      (let* ((n (len as)) (width (if (fx< band n) band n)))
+        (if (not (and (<= (fx* n (fx+ width 1)) (b/biolimits-max-work l)) (anchors? as 0 0)))
+          (r/Err "invalid anchors or work budget")
+          (r/Ok (chain-dp as width drift distance 0 0 (i64-vec-make n 0) (i32-vec-make n -1)
+                  (if (fx= n 0) 0 (anchor-lane (bioanchor-weight (at as 0)))) -1 0 -1)))))))
