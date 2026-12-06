@@ -8,7 +8,7 @@
   (export
     HtmlAttr AAttr AUrl AData AAria ABool
     HtmlNode HText HElem HFrag HJsonScript HScriptBootstrap
-    SafeHtml safehtml-bytes
+    SafeHtml safehtml-bytes safehtml-part-count safehtml-push-part!
     SafeHtmlBuilder html-builder-new html-sb-open html-sb-attr html-sb-attr-url html-sb-attr-id html-sb-end-open
     html-sb-text html-sb-int html-sb-close html-sb-finish
     ScriptManifest make-scriptmanifest scriptmanifest-entries
@@ -24,10 +24,24 @@
   (import result :as res)
   (import exp.json :as json)
 
-  ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module.
-  ;; make-safehtml is intentionally unexported so no external module can forge active HTML bytes.
+  ;; Deferred auto-escaped table page: the escaped link-text row tails are computed once at mint time, and rows are
+  ;; rendered from the pure cell functions only when the document is serialized (see safehtml-push-part!).
+  (struct (TablePage !e)
+    (title str)
+    (base i64)
+    (rows i64)
+    (name-fn (fn (i64) str !e))
+    (url-fn (fn (i64) str !e))
+    (tail-mid str)
+    (tail-last str))
+
+  ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module: either
+  ;; finished bytes (page nil) or a deferred table page whose parts are streamed by the serializer.
+  ;; make-safehtml and the raw/page accessors are intentionally unexported so no external module can forge HTML bytes.
   (struct SafeHtml
-    (bytes str))
+    (raw str)
+    (page (? (TablePage !pure)))
+    (parts i64))
 
   ;; Local ASCII lowercase helper (keeps exp.web.html dependency-free from exp.web.types).
   (def- html-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -281,7 +295,7 @@
        (push-escaped-loop s (fx+ i 4) n run-start sb))
       (t
        (let ((b (byte s i)))
-         (if (and (fx<= b 62) (fx= (byte "000000000000000000000000000000000010001100000000000000000000101" b) 49))
+         (if (and (fx<= b 62) (fx>= b 34) (or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39)))
            (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
                   ((sb2 !strbuf) (strbuf-push-str! sb1 (case b (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (else "&#x27;")))))
              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) sb2))
@@ -551,11 +565,11 @@
 
   ;; Render closed HtmlNode with manifest & CSP nonce into an unforgeable SafeHtml document.
   (def html-render-safe-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> SafeHtml
-    (make-safehtml (html-render-with node mf nonce)))
+    (make-safehtml (html-render-with node mf nonce) nil 1))
 
   ;; Render closed HtmlNode with empty manifest into an unforgeable SafeHtml document.
   (def html-render-safe ((node HtmlNode)) -> SafeHtml
-    (make-safehtml (html-render node)))
+    (make-safehtml (html-render node) nil 1))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Streaming SafeHtmlBuilder (no HtmlNode tree, same escaping and allowlists)
@@ -666,51 +680,92 @@
   (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
     (if (or (fx> (safehtmlbuilder-drop b) 0) (pairp (safehtmlbuilder-stack b)))
       (html-sb-finish (html-sb-close b))
-      (make-safehtml (string-join (reverse (safehtmlbuilder-chunks b)) ""))))
+      (make-safehtml (string-join (reverse (safehtmlbuilder-chunks b)) "") nil 1)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page
   ;; ---------------------------------------------------------------------------
 
-  ;; Initial strbuf capacity for a table page: fixed markup plus a per-row budget that covers typical escaped name
-  ;; and URL cells, so common pages are written with zero buffer regrowth.
-  (def- table-page-cap ((title str) (rows i64) (link-len i64)) -> i64
-    (fx+ (fx+ 160 (fx* 6 (len title))) (fx* rows (fx+ 144 link-len))))
-
-  ;; Streaming auto-escaped table row loop. Each row emits the uid digits, the escaped name cell, the validated link
-  ;; URL and the row tail (pre-escaped link text, row close and next row open), i.e. 6 appends plus escaped spans.
-  (def- table-rows-safe-loop ((i i64) (count i64) (base i64)
-                              (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+  ;; Append auto-escaped table rows i..end-1. Each row emits the uid digits, the escaped name cell, the validated link
+  ;; URL and the row tail (pre-escaped link text, row close and, except after the last row, the next row open).
+  (def- table-rows-safe-loop ((i i64) (end i64) (rows i64) (base i64) (tp (TablePage !pure))
                               (tail-mid str) (tail-last str) (sb !strbuf)) -> !strbuf
-    (if (fx>= i count)
+    (if (fx>= i end)
       sb
       (let* ((uid (fx+ base i))
              ((sb1 !strbuf) (strbuf-push-i64! sb uid))
              ((sb2 !strbuf) (strbuf-push-str! sb1 "</td><td>"))
-             ((sb3 !strbuf) (strbuf-push-html-text! sb2 (funcall name-fn uid)))
+             ((sb3 !strbuf) (strbuf-push-html-text! sb2 (funcall (tablepage-name-fn tp) uid)))
              ((sb4 !strbuf) (strbuf-push-str! sb3 "</td><td><a href=\""))
-             ((sb5 !strbuf) (strbuf-push-safe-url! sb4 (funcall url-fn uid)))
-             ((sb6 !strbuf) (strbuf-push-str! sb5 (if (fx< (fx+ i 1) count) tail-mid tail-last))))
-        (table-rows-safe-loop (fx+ i 1) count base name-fn url-fn tail-mid tail-last sb6))))
+             ((sb5 !strbuf) (strbuf-push-safe-url! sb4 (funcall (tablepage-url-fn tp) uid)))
+             ((sb6 !strbuf) (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))
+        (table-rows-safe-loop (fx+ i 1) end rows base tp tail-mid tail-last sb6))))
 
-  ;; Render an auto-escaped HTML5 table document straight into one pre-sized !strbuf and seal it as SafeHtml
-  ;; (zero HtmlNode allocations; title, names and link text are HTML-escaped, every href goes through the URL gate).
+  ;; Append part k (1 <= k < parts) of a deferred table page: parts - 1 closes the document and every other part is
+  ;; a group of 4 rows, small enough to stay well below a serializer's chunk slack and large enough to amortize the
+  ;; per-part dispatch. Part 0, the document head, is appended by push-table-head!.
+  (def- push-table-part! ((sb !strbuf) (tp (TablePage !pure)) (k i64) (parts i64)) -> !strbuf
+    (if (fx>= (fx+ k 1) parts)
+      (strbuf-push-str! sb "</tbody></table></body></html>")
+      (let* ((rows (tablepage-rows tp))
+             (i (fx* (fx- k 1) 4))
+             (e (fx+ i 4)))
+        (table-rows-safe-loop i (if (fx< e rows) e rows) rows (tablepage-base tp) tp
+          (tablepage-tail-mid tp) (tablepage-tail-last tp) sb))))
+
+  ;; Append the document head of a deferred table page: doctype, escaped title and, when it has rows, the first
+  ;; row open.
+  (def- push-table-head! ((sb !strbuf) (tp (TablePage !pure))) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "<!doctype html><html><head><title>"))
+           ((sb2 !strbuf) (strbuf-push-html-text! sb1 (tablepage-title tp))))
+      (strbuf-push-str! sb2 (if (fx> (tablepage-rows tp) 0)
+                              "</title></head><body><table><tbody><tr><td>"
+                              "</title></head><body><table><tbody>"))))
+
+  ;; Number of parts safehtml-push-part! appends for doc, in order: 1 for finished bytes, the document head, one per
+  ;; row group and the document close for a table page.
+  (def safehtml-part-count ((doc SafeHtml)) -> i64
+    (safehtml-parts doc))
+
+  ;; Append part k (0 <= k < safehtml-part-count) of doc to sb. Serializers stream a document part by part into a
+  ;; reusable buffer, so a large page never needs one contiguous intermediate copy; the parts concatenate to exactly
+  ;; safehtml-bytes. Out-of-range k appends nothing.
+  (def safehtml-push-part! ((sb !strbuf) (doc SafeHtml) (k i64)) -> !strbuf
+    (let ((tp (safehtml-page doc))
+          (parts (safehtml-parts doc)))
+      (cond
+        ((or (fx< k 0) (fx>= k parts)) sb)
+        ((null tp) (strbuf-push-str! sb (safehtml-raw doc)))
+        ((fx= k 0) (push-table-head! sb tp))
+        (t (push-table-part! sb tp k parts)))))
+
+  ;; Append parts k..n-1 of doc.
+  (def- push-parts-loop ((sb !strbuf) (doc SafeHtml) (k i64) (n i64)) -> !strbuf
+    (if (fx>= k n) sb (push-parts-loop (safehtml-push-part! sb doc k) doc (fx+ k 1) n)))
+
+  ;; Initial strbuf capacity for a table page: fixed markup plus a per-row budget that covers typical escaped name
+  ;; and URL cells, so common pages are written with zero buffer regrowth.
+  (def- table-page-cap ((tp (TablePage !pure))) -> i64
+    (fx+ (fx+ 160 (fx* 6 (len (tablepage-title tp)))) (fx* (tablepage-rows tp) (fx+ 130 (len (tablepage-tail-mid tp))))))
+
+  ;; The complete document bytes; a deferred table page is rendered into one pre-sized buffer on each call.
+  (def safehtml-bytes ((doc SafeHtml)) -> str
+    (let ((tp (safehtml-page doc)))
+      (if (null tp)
+        (safehtml-raw doc)
+        (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
+
+  ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
+  ;; HTML-escaped, every href goes through the URL gate). Rows are rendered when the document is serialized.
   (def html-render-table-page-safe ((title str) (base i64) (count i64)
                                     (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
                                     (link-text str)) -> SafeHtml
     (let* ((link-esc (html-escape-text link-text))
            (tail-last (cat "\">" link-esc "</a></td></tr>"))
            (tail-mid (cat tail-last "<tr><td>"))
-           (rows (if (fx> count 0) count 0))
-           ((sb0 !strbuf) (strbuf-new (table-page-cap title rows (len link-esc))))
-           ((sb1 !strbuf) (strbuf-push-str! sb0 "<!doctype html><html><head><title>"))
-           ((sb2 !strbuf) (strbuf-push-html-text! sb1 title))
-           ((sb3 !strbuf) (strbuf-push-str! sb2 (if (fx> rows 0)
-                                                  "</title></head><body><table><tbody><tr><td>"
-                                                  "</title></head><body><table><tbody>")))
-           ((sb4 !strbuf) (table-rows-safe-loop 0 rows base name-fn url-fn tail-mid tail-last sb3))
-           ((sb5 !strbuf) (strbuf-push-str! sb4 "</tbody></table></body></html>")))
-      (make-safehtml (strbuf-to-str sb5))))
+           (rows (if (fx> count 0) count 0)))
+      (make-safehtml "" (make-tablepage title base rows name-fn url-fn tail-mid tail-last)
+        (fx+ (fx/ (fx+ rows 3) 4) 2))))
 
   ;; Validate a dynamic DOM patch SetAttr operation using the exact same tag, URL, and "u-" ID prefix rules as SSR.
   (def html-patch-attr-ok-p ((tag sym) (attr str) (val str)) -> bool
