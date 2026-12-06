@@ -1350,6 +1350,11 @@ fn xa_acr_lib_free_routines() -> Val {
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
                     ],
+                    vec![
+                        sym("rbufs"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_rbufs"]], 0]
+                    ],
                     vec![sym("i"), sym("i64"), 0]
                 ],
                 vec![
@@ -1383,6 +1388,11 @@ fn xa_acr_lib_free_routines() -> Val {
                     sym("if"),
                     vec![sym("!="), sym("fst"), 0],
                     vec![sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 4194304]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("rbufs"), 0],
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
                 ],
                 vec![
                     sym("if"),
@@ -1460,6 +1470,13 @@ fn xa_acr_lib_free_routines() -> Val {
                     sym("store-rel"),
                     sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_rbufs"]],
                     0,
                     0
                 ],
