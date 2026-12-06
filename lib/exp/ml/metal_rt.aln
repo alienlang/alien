@@ -21,9 +21,10 @@
           mtl-sdpa! mtl-add! mtl-embed! mtl-cast! mtl-copy! mtl-simdgroup! mtl-bench-gemm!
           LlamaCfg make-llamacfg llamacfg-vocab llamacfg-dim llamacfg-heads llamacfg-kv-heads llamacfg-ffn
           llamacfg-layers llamacfg-max-seq llamacfg-eps llamacfg-theta llamacfg-head-dim
-          LlamaLayerW llamalayerw-attn-norm llamalayerw-wq llamalayerw-wk llamalayerw-wv llamalayerw-wo
+          LlamaLayerW make-llamalayerw llamalayerw-attn-norm llamalayerw-wq llamalayerw-wk llamalayerw-wv llamalayerw-wo
           llamalayerw-ffn-norm llamalayerw-wg llamalayerw-wu llamalayerw-wd
-          LlamaWeights llamaweights-embed llamaweights-layers llamaweights-final-norm llamaweights-lm-head
+          LlamaWeights make-llamaweights llamaweights-embed llamaweights-layers llamaweights-final-norm
+          llamaweights-lm-head
           LlamaModel llamamodel-cfg llamamodel-fmt
           llama-random-weights llama-dequant-weights llama-rope-tables
           quant-q8-rows dequant-q8-rows quant-q4-g32 dequant-q4-g32 round-f16-vec argmax-f32
@@ -216,19 +217,22 @@
         (cons 'ok (at r 1))
         (cons 'err (str (at r 1))))))
 
-  ;; Times iters runs of an n^3 GEMM of dtype dt ("f32" or "f16") and returns GFLOPS.
+  ;; Times iters runs of an n^3 GEMM of dtype dt ("f32" or "f16") and returns GFLOPS. The operands live in
+  ;; a runtime epoch, so they are freed on every path, including a failed GEMM.
   (def mtl-bench-gemm! ((sess rt/RtSession) (dt str) (n i64) (iters i64)) -> (pair sym any) (!io !net !try)
-    (guarded
-      (lambda () -> any
-        (let* ((a (ok! (rt/rt-fill sess dt (fx* n n) 0.5) "bench A"))
-               (b (ok! (rt/rt-fill sess dt (fx* n n) 0.25) "bench B"))
-               (c (ok! (rt/rt-fill sess dt (fx* n n) 0) "bench C"))
-               (_w (ok! (mtl-gemm! sess dt a b c n n n nil nil) "bench warmup"))
-               (t0 (sys-time-ns))
-               (_r (bench-loop sess dt a b c n iters))
-               (dt-ns (fx- (sys-time-ns) t0))
-               (_f (map-list (lambda ((h any)) -> any (rt/rt-free sess h)) (list a b c))))
-          (f64/ (f64* 2.0 (f64* (f64 n) (f64* (f64 n) (f64* (f64 n) (f64 iters))))) (f64 (fx+ dt-ns 1)))))))
+    (let ((r (rt/with-ml-epoch sess (lambda () -> any (bench-body sess dt n iters)) nil)))
+      (if (eq (car r) 'ok) r (cons 'err (str (cdr r))))))
+
+  ;; Allocates the bench operands, warms up, and times the GEMM loop.
+  (def- bench-body ((sess rt/RtSession) (dt str) (n i64) (iters i64)) -> f64 (!io !net !try)
+    (let* ((a (ok! (rt/rt-fill sess dt (fx* n n) 0.5) "bench A"))
+           (b (ok! (rt/rt-fill sess dt (fx* n n) 0.25) "bench B"))
+           (c (ok! (rt/rt-fill sess dt (fx* n n) 0) "bench C"))
+           (_w (ok! (mtl-gemm! sess dt a b c n n n nil nil) "bench warmup"))
+           (t0 (sys-time-ns))
+           (_r (bench-loop sess dt a b c n iters))
+           (dt-ns (fx- (sys-time-ns) t0)))
+      (f64/ (f64* 2.0 (f64* (f64 n) (f64* (f64 n) (f64* (f64 n) (f64 iters))))) (f64 (fx+ dt-ns 1)))))
 
   ;; Issues iters GEMMs back to back.
   (def- bench-loop ((sess rt/RtSession) (dt str) (a i64) (b i64) (c i64) (n i64) (iters i64)) -> bool (!io !net !try)
@@ -349,18 +353,27 @@
       ((fx> x hi) hi)
       (t x)))
 
-  ;; Max |w[i]| over [lo, hi).
+  ;; Max |w[i]| over [lo, hi); a NaN or infinite weight has no int8/int4 code under any scale, so it raises
+  ;; (llama-load! reports it as an error) instead of failing later in f64->int.
   (def- absmax-loop ((w f32-vec) (i i64) (hi i64) (acc f64)) -> f64
     (if (fx>= i hi)
       acc
       (let* ((x (f32-vec-ref w i))
              (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (absmax-loop w (fx+ i 1) hi (if (f64> ax acc) ax acc)))))
+        (if (not (num/f64-finite-p x))
+          (error (cat "quantize: weight " (str i) " is NaN or infinite"))
+          (absmax-loop w (fx+ i 1) hi (if (f64> ax acc) ax acc))))))
 
-  ;; Scale mapping a block's max |w| onto qmax (1.0 for an all-zero block), f32 rounded.
+  ;; Scale mapping a block's max |w| onto qmax (1.0 for an all-zero block), f32 rounded. When max |w| / qmax
+  ;; underflows f32 (max |w| < qmax * 2^-150, subnormal weights) the scale is the smallest subnormal 2^-149
+  ;; instead of 0, which would make every code w / 0 non-finite.
   (def- block-scale ((w f32-vec) (lo i64) (hi i64) (qmax f64)) -> f64
-    (let ((mx (absmax-loop w lo hi 0.0)))
-      (if (not (f64> mx 0.0)) 1.0 (num/f32-round (f64/ mx qmax)))))
+    (let* ((mx (absmax-loop w lo hi 0.0))
+           (s (num/f32-round (f64/ mx qmax))))
+      (cond
+        ((not (f64> mx 0.0)) 1.0)
+        ((f64> s 0.0) s)
+        (t 1.401298464324817e-45))))
 
   ;; Computes one scale per block of bs consecutive weights (block i covers [i*bs, (i+1)*bs)).
   (def- scale-loop ((w f32-vec) (sc !f32-vec) (i i64) (nb i64) (bs i64) (qmax f64)) -> f32-vec
@@ -617,10 +630,22 @@
           (llamascratch-dn s0) (llamascratch-last s0) (llamascratch-lastn s0) (llamascratch-logits s0)
           (llamascratch-x16 s0) (llamascratch-y16 s0) (llamascratch-rin s0) (llamascratch-rout s0)))
 
-  ;; Validates config divisibility and format (Q4_G32 needs dim and ffn multiples of 32).
+  ;; True iff every extent of xs is in [1, 2^31).
+  (def- extents-ok ((xs (list i64))) -> bool
+    (or (null xs) (and (fx> (car xs) 0) (fx< (car xs) 2147483648) (extents-ok (cdr xs)))))
+
+  ;; Validates config extents, divisibility and format (Q4_G32 needs dim and ffn multiples of 32). Extents are
+  ;; checked first, so a zero heads or kv-heads count is reported instead of dividing by zero, and kept below
+  ;; 2^31 so every two-extent size product stays exact.
   (def- cfg-error ((c LlamaCfg) (fmt sym)) -> str
     (cond
       ((not (or (eq fmt 'f32) (eq fmt 'f16) (eq fmt 'q8) (eq fmt 'q4))) "fmt must be f32, f16, q8 or q4")
+      ((not (extents-ok (list (llamacfg-vocab c) (llamacfg-dim c) (llamacfg-heads c) (llamacfg-kv-heads c)
+                              (llamacfg-ffn c) (llamacfg-max-seq c))))
+       "vocab, dim, heads, kv-heads, ffn and max-seq must be in [1, 2^31)")
+      ((or (fx< (llamacfg-layers c) 0) (fx>= (llamacfg-layers c) 2147483648)) "layers must be in [0, 2^31)")
+      ((not (and (num/f64-finite-p (llamacfg-eps c)) (not (f64< (llamacfg-eps c) 0.0)))) "eps must be finite and >= 0")
+      ((not (and (num/f64-finite-p (llamacfg-theta c)) (f64> (llamacfg-theta c) 0.0))) "theta must be finite and > 0")
       ((not (fx= (fxmod (llamacfg-dim c) (llamacfg-heads c)) 0)) "heads must divide dim")
       ((not (fx= (fxmod (llamacfg-heads c) (llamacfg-kv-heads c)) 0)) "kv-heads must divide heads")
       ((not (fx= (fxmod (llamacfg-head-dim c) 2) 0)) "head-dim must be even")
@@ -628,23 +653,77 @@
        "q4 needs dim and ffn multiples of 32")
       (t "")))
 
+  ;; "" when vector v holds exactly n values, else "<what> must hold <n> values, got <len>".
+  (def- len-error ((what str) (v f32-vec) (n i64)) -> str
+    (if (fx= (f32-vec-len v) n) "" (cat what " must hold " (str n) " values, got " (str (f32-vec-len v)))))
+
+  ;; First non-empty message of msgs ("" when every check passed).
+  (def- first-error ((msgs (list str))) -> str
+    (cond
+      ((null msgs) "")
+      ((fx> (len (car msgs)) 0) (car msgs))
+      (t (first-error (cdr msgs)))))
+
+  ;; Shape check of decoder layer li against c (linear weights are [out, in]).
+  (def- layer-error ((c LlamaCfg) (lw LlamaLayerW) (li i64)) -> str
+    (let* ((d (llamacfg-dim c))
+           (kvd (fx* (llamacfg-kv-heads c) (llamacfg-head-dim c)))
+           (f (llamacfg-ffn c))
+           (p (cat "layer " (str li) " ")))
+      (first-error (list (len-error (cat p "attn-norm") (llamalayerw-attn-norm lw) d)
+                         (len-error (cat p "wq") (llamalayerw-wq lw) (fx* d d))
+                         (len-error (cat p "wk") (llamalayerw-wk lw) (fx* kvd d))
+                         (len-error (cat p "wv") (llamalayerw-wv lw) (fx* kvd d))
+                         (len-error (cat p "wo") (llamalayerw-wo lw) (fx* d d))
+                         (len-error (cat p "ffn-norm") (llamalayerw-ffn-norm lw) d)
+                         (len-error (cat p "wg") (llamalayerw-wg lw) (fx* f d))
+                         (len-error (cat p "wu") (llamalayerw-wu lw) (fx* f d))
+                         (len-error (cat p "wd") (llamalayerw-wd lw) (fx* d f))))))
+
+  ;; Shape check of layers li.. against c.
+  (def- layers-error ((c LlamaCfg) (lws (list LlamaLayerW)) (li i64)) -> str
+    (if (null lws)
+      ""
+      (let ((e (layer-error c (car lws) li)))
+        (if (fx> (len e) 0) e (layers-error c (cdr lws) (fx+ li 1))))))
+
+  ;; Shape check of every weight tensor against c, so a mis-sized checkpoint is refused before any upload
+  ;; instead of failing inside quantization or with a device shape error mid-forward.
+  (def- weights-error ((c LlamaCfg) (w LlamaWeights)) -> str
+    (let ((vd (fx* (llamacfg-vocab c) (llamacfg-dim c))))
+      (first-error (list (len-error "embed" (llamaweights-embed w) vd)
+                         (len-error "final-norm" (llamaweights-final-norm w) (llamacfg-dim c))
+                         (len-error "lm-head" (llamaweights-lm-head w) vd)
+                         (if (fx= (length (llamaweights-layers w)) (llamacfg-layers c))
+                           ""
+                           (cat "layers must hold " (str (llamacfg-layers c)) " LlamaLayerW, got "
+                                (str (length (llamaweights-layers w)))))
+                         (layers-error c (llamaweights-layers w) 0)))))
+
+  ;; Uploads every tensor of the model and allocates its KV caches and scratch.
+  (def- load-model ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (w LlamaWeights)) -> LlamaModel (!io !fs !net !try)
+    (let* ((tabs (llama-rope-tables c))
+           (emb (ok! (mtl-upload-f32 sess (llamaweights-embed w)) "upload embedding"))
+           (fin (ok! (mtl-upload-f32 sess (llamaweights-final-norm w)) "upload final norm"))
+           (cs (ok! (mtl-upload-f32 sess (car tabs)) "upload rope cos"))
+           (sn (ok! (mtl-upload-f32 sess (cdr tabs)) "upload rope sin"))
+           (lm (upload-linear sess fmt (llamaweights-lm-head w) (llamacfg-vocab c) (llamacfg-dim c)))
+           (lys (upload-layers sess c fmt (llamaweights-layers w) nil nil))
+           (scr (alloc-scratch sess c)))
+      (make-llamamodel c fmt emb (car lys) fin (car lm) cs sn scr
+                       (append (list emb fin cs sn) (cdr lm) (cdr lys) (scratch-handles scr)))))
+
   ;; Uploads weights in fmt ('f32, 'f16, 'q8, 'q4), RoPE tables, KV caches and scratch: (ok . LlamaModel).
+  ;; The upload runs in its own runtime epoch that keeps only the model's handles, so a failure part way
+  ;; (out of memory, a non-finite weight to quantize) frees everything already on the device.
   (def llama-load! ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (w LlamaWeights)) -> (pair sym any) (!io !fs !net !try)
-    (let ((bad (cfg-error c fmt)))
+    (let* ((cfg-bad (cfg-error c fmt))
+           (bad (if (fx> (len cfg-bad) 0) cfg-bad (weights-error c w))))
       (if (fx> (len bad) 0)
         (cons 'err (cat "llama-load!: " bad))
-        (guarded
-          (lambda () -> any
-            (let* ((tabs (llama-rope-tables c))
-                   (emb (ok! (mtl-upload-f32 sess (llamaweights-embed w)) "upload embedding"))
-                   (fin (ok! (mtl-upload-f32 sess (llamaweights-final-norm w)) "upload final norm"))
-                   (cs (ok! (mtl-upload-f32 sess (car tabs)) "upload rope cos"))
-                   (sn (ok! (mtl-upload-f32 sess (cdr tabs)) "upload rope sin"))
-                   (lm (upload-linear sess fmt (llamaweights-lm-head w) (llamacfg-vocab c) (llamacfg-dim c)))
-                   (lys (upload-layers sess c fmt (llamaweights-layers w) nil nil))
-                   (scr (alloc-scratch sess c)))
-              (make-llamamodel c fmt emb (car lys) fin (car lm) cs sn scr
-                               (append (list emb fin cs sn) (cdr lm) (cdr lys) (scratch-handles scr)))))))))
+        (let ((r (rt/with-ml-epoch sess (lambda () -> any (load-model sess c fmt w))
+                                   (lambda ((md any)) -> (list i64) (llamamodel-handles md)))))
+          (if (eq (car r) 'ok) r (cons 'err (str (cdr r))))))))
 
   ;; Frees every handle the model owns.
   (def llama-free! ((sess rt/RtSession) (md LlamaModel)) -> (pair sym any) (!io !net !try)
