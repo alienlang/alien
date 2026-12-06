@@ -298,6 +298,7 @@ const AmSlabConfig AM_SLAB_WIDGET = {
        + (size_t)total_str_props * 9U + total_str_bytes
        + (size_t)total_binds * 10U
        + (size_t)total_lazy_nodes * 57U
+       + (size_t)total_scroll_views * 17U   /* AM_BP_SCROLL_RESTORE per AM_VIEW_SCROLL_VIEW */
        + (size_t)present_count * 12U + total_present_title_bytes;
    ```
    Whenever `reset_bound > app->cfg.patch_buf_bytes`, run exact `count_only` serialization (`am_pw_begin(..., true)`); if exact `FULL_RESET` size `> app->cfg.patch_buf_bytes`, reject with `AM_ERR_OOM (-7)` **before commit**! CI verifies `reset_bound >= exact_count_only` on adversarial trees plus exact-fit, `+1 B` overflow, `widget_140_nodes_reset`, and `widget_pool_overflow_recovery`.
