@@ -44,7 +44,7 @@
           (t (scrub s (fx+ i 1) (fx+ i 1) (cons "?" (cons (sub s run i) acc))))))
 
   ;; Reinterprets a value whose runtime shape was already checked.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; True for a proper list of at most cap (string . string) pairs; forged or improper lists fail.
   (def- (str-pairs? a) ((x a) (cap i64)) -> bool

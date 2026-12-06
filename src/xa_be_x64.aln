@@ -1321,6 +1321,10 @@
 (def xa-be-x64-emit (ins st)
   (cons (cons ins (car st)) (cdr st)))
 
+;; Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+(def xa-be-x64-emit-if (p ins st)
+  (if p (xa-be-x64-emit ins st) st))
+
 ;; Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 (def xa-be-x64-emit-cold (ins st)
   (list (nth 0 st) (cons ins (nth 1 st)) (nth 2 st)))

@@ -364,14 +364,16 @@
 (def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
   (equal a b))
 
-;; Join stack-slot taints. An allocation pointer survives only when both paths agree.
+;; Join stack-slot taints. An address spill dominates plain raw taint; an allocation pointer survives only when both paths agree.
 (def xav-rslots-merge-val (va vb)
   (cond
+    ((or (eq va 'adr) (eq vb 'adr)) 'adr)
     ((or (eq va t) (eq vb t)) t)
     ((and (eq va 'alloc) (eq vb 'alloc)) 'alloc)
     ((or (eq va 'alloc) (eq vb 'alloc)) t)
     ((or (eq va 'uninit) (eq vb 'uninit)) 'uninit)
     ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
+    ((or (eq va 'nfx-nil) (eq vb 'nfx-nil)) 'nfx-nil)
     ((and (eq va 'fx) (eq vb 'fx)) 'fx)
     (t nil)))
 

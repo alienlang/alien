@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 9: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
@@ -518,7 +517,7 @@
       (not (xav-amir-fx-has-p aux r)))))
 
 ;; Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64)) -> i64
+(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64) (nfx i64) (fpm xai-fp-map)) -> i64
   (let* ((op (car ins))
          (notw (fxand (fxxor wmask 65535) 65535))
          (h0 (fxand aux notw))
@@ -548,24 +547,35 @@
                 (fxor u0 (xav-bit (nth 1 ins))))
                (t u0)))
          (fx1 (cond
-                ((and (fx= op 34) (or (fx>= (fxand (nth 2 ins) 63) 3) (xav-amir-fx-has-p aux (nth 1 ins))))
+                ((and (fx= op 34) (or (fx>= (fxand (nth 2 ins) 63) 3) (xav-amir-fx-has-p aux (nth 1 ins)))
+                      (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 4) (equal (mod (nth 2 ins) 8) 0))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (fx= op 31) (fx= (fxand (nth 2 ins) 7) 0))
+                ((and (fx= op 31) (fx= (fxand (nth 2 ins) 7) 0)
+                      (or (equal (nth 2 ins) 0)
+                          (and (not (xav-amir-nfx-ptr-p nfx fpm (nth 1 ins)))
+                               (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm)))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (fx= op 77) (or (equal (mod (nth 3 ins) 8) 0) (xav-amir-fx-has-p aux (nth 2 ins))))
+                ((and (fx= op 77) (or (equal (mod (nth 3 ins) 8) 0) (xav-amir-fx-has-p aux (nth 2 ins)))
+                      (not (xav-amir-adr-reg-p (nth 2 ins) amask aux fpm)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 1) (xav-amir-fx-has-p aux (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 37)
+                      (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm))
+                      (not (xav-amir-adr-reg-p (nth 2 ins) amask aux fpm))
                       (or (xav-amir-fx-has-p aux (nth 1 ins))
                           (xav-amir-fx-has-p aux (nth 2 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ;; and-rr keeps the low 3 bits zero when either input is a proven fixnum; add/sub/or/xor-rr need both.
+                ;; and-rr keeps the low 3 bits zero when either input is a proven fixnum and neither is a pointer (`nfx` key 42) or address-derived reg; add/sub/or/xor-rr need both.
                 ((and (fx= op 26)
+                      (not (xav-amir-nfx-ptr-p nfx fpm (nth 1 ins)))
+                      (not (xav-amir-nfx-ptr-p nfx fpm (nth 2 ins)))
+                      (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm))
+                      (not (xav-amir-adr-reg-p (nth 2 ins) amask aux fpm))
                       (or (xav-amir-fx-has-p aux (nth 1 ins))
                           (xav-amir-fx-has-p aux (nth 2 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
@@ -580,7 +590,8 @@
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ;; lea-sib (148 d base idx scale disp) keeps a proven fixnum when base is proven fx, disp%8==0, and scale==3 or idx is proven fx.
                 ((and (fx= op 148) (fx= (fxand (nth 5 ins) 7) 0) (xav-amir-fx-has-p aux (nth 2 ins))
-                      (or (fx= (nth 4 ins) 3) (xav-amir-fx-has-p aux (nth 3 ins))))
+                      (or (and (fx= (nth 4 ins) 3) (not (xav-amir-adr-reg-p (nth 3 ins) amask aux fpm)))
+                          (xav-amir-fx-has-p aux (nth 3 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 12) (fx= (nth 2 ins) 8) (not (null prev-ins))
                       (fx= (car prev-ins) 35) (fx= (nth 1 prev-ins) (nth 1 ins)) (fx= (nth 2 prev-ins) 8)
@@ -639,9 +650,11 @@
 (def xav-amir-rslots-has-gc-loop ((ks xai-int-list) (rslots xai-rslots-map) (framed bool) (has-pushi bool) (nslots i64)) -> bool
   (cond
     ((null ks) nil)
-    ((and (not (eq (get rslots (car ks)) 'nfx))
-          (not (eq (get rslots (car ks)) 'fx))
-          (xav-amir-is-gc-slot-p framed has-pushi nslots (car ks)))
+    ((let ((v (get rslots (car ks))))
+       (and (not (eq v 'nfx))
+            (not (eq v 'nfx-nil))
+            (not (eq v 'fx))
+            (xav-amir-is-gc-slot-p framed has-pushi nslots (car ks))))
      t)
     (t (xav-amir-rslots-has-gc-loop (cdr ks) rslots framed has-pushi nslots))))
 
@@ -747,7 +760,7 @@
     ((null ks) nil)
     ((let ((v (get rslots (car ks))))
        (cond
-         ((or (eq v 'nfx) (eq v 'fx)) nil)
+         ((or (eq v 'nfx) (eq v 'nfx-nil) (eq v 'fx)) nil)
          ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo (car ks)))
          (t (xav-amir-is-gc-slot-p framed has-pushi hi (car ks)))))
      t)
@@ -905,7 +918,7 @@
              (cond
                ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
                 (cond
-                  ((equal imm 7) (values vk (put rslots roff 'nfx) nfx))
+                  ((equal imm 7) (values vk (put rslots roff 'nfx-nil) nfx))
                   ((equal (mod imm 8) 0) (values vk (put rslots roff 'fx) nfx))
                   (t (values vk (put rslots roff t) nfx))))
                (t
@@ -924,8 +937,9 @@
       ((148)
        (let* ((dst (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (scale (nth 4 ins)) (disp (nth 5 ins))
               (bk (xav-vk-get vk base))
-              (ik (if (fx= scale 3) 1 (xav-vk-get vk idx)))
-              (infx (if (fx= scale 3) nil (xav-nfx-p nfx idx)))
+              (sh3 (and (fx= scale 3) (not (xav-amir-adr-reg-p idx amask aux fpm))))
+              (ik (if sh3 1 (xav-vk-get vk idx)))
+              (infx (if sh3 nil (xav-nfx-p nfx idx)))
               (k (cond
                    ((or (fx= bk 2) (fx= ik 2)
                         (xav-nfx-p nfx base) infx
@@ -936,8 +950,25 @@
          (values (xav-vk-set vk dst k) rslots (xav-nfx-clr nfx dst))))
       ;; R5 mov-gsi64 (150 gs_off imm32)
       ((150) (values vk rslots nfx))
-      ;; FSGSBASE rdgsbase (177 dst): reads raw 64-bit GS base pointer -> ALWAYS raw (2)!
-      ((177) (let ((d (nth 1 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
+      ;; R2-03 address re-tag guard on and-ri (31): clearing tag bits of a pointer (`nfx` key 42) or address-derived reg stays raw (2)!
+      ((31)
+       (let ((d (nth 1 ins)) (imm (nth 2 ins)))
+         (if (and (not (equal imm 0))
+                  (or (xav-amir-nfx-ptr-p nfx fpm d) (xav-amir-adr-reg-p d amask aux fpm)))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; R2-03 address re-tag guard on shl-ri (34): shifting an address-derived reg never re-tags it into a fixnum!
+      ((34)
+       (let ((d (nth 1 ins)) (cnt (fxand (nth 2 ins) 63)))
+         (if (and (not (fx= cnt 0)) (xav-amir-adr-reg-p d amask aux fpm))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; R2-03 address re-tag guard on imul-rri (77): multiplying an address-derived reg by imm never re-tags it into a fixnum!
+      ((77)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)) (imm (nth 3 ins)))
+         (if (and (not (equal imm 0)) (xav-amir-adr-reg-p s amask aux fpm))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; sub-ri (12 dst 8): AIR header-size extraction (mov dst, [obj-5|-2|-1]; shr dst, 8; sub dst, 8) yields tagged fixnum (8*nfields)!
       ((12)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
@@ -946,20 +977,25 @@
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
-      ;; and-rr (26 d s): masking any integer by a proven fixnum (fx-mask, low 3 bits == 0) clears tag bits -> valid tagged fixnum (1)!
+      ;; and-rr (26 d s): masking any non-address/non-pointer integer by a proven fixnum (fx-mask, low 3 bits == 0) clears tag bits -> valid tagged fixnum (1); pointers (`nfx` key 42) and address-derived regs stay raw (2)!
       ((26)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
-              (is-fx-and (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
-         (if is-fx-and
-           (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
-      ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
+              (is-bad (or (xav-amir-nfx-ptr-p nfx fpm d) (xav-amir-nfx-ptr-p nfx fpm s)
+                          (xav-amir-adr-reg-p d amask aux fpm) (xav-amir-adr-reg-p s amask aux fpm)))
+              (is-fx-and (and (not is-bad) (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s)))))
+         (cond
+           (is-bad (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d)))
+           (is-fx-and (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d)))
+           (t (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
+      ;; imul-rr (37 d s): multiplying any non-address integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
-              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
-         (if is-fx-prod
-           (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+              (is-adr (or (xav-amir-adr-reg-p d amask aux fpm) (xav-amir-adr-reg-p s amask aux fpm)))
+              (is-fx-prod (and (not is-adr) (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s)))))
+         (cond
+           (is-adr (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d)))
+           (is-fx-prod (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d)))
+           (t (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
       ;; add-ri (11 dst imm): if dst holds a fresh alloc ptr and 1 <= imm <= 6, l.tag produces tagged ptr (1) + nfx=1!
       ((11)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
@@ -991,32 +1027,16 @@
             (let ((roff (fx+ (fx+ be off) 8)))
               (values (xav-vk-set vk dst (xav-frame-load-kind roff -16 rslots (xav-amir-is-gc-slot-p framed has-pushi nslots roff)))
                       rslots
-                      (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
+                      (xav-nfx-put nfx dst
+                        (and (fx= (fxand roff 7) 0)
+                             (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil))))))))
            ((numberp be)
             (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
            (t
             (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
-      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx; a tagged proven-fixnum source makes
-      ;; an 'fx slot, whose reload keeps that proof (xav-amir-fx-slot-load)
+      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + adr/fx/nfx via xav-amir-vk-mov-mr
       ((3)
-       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (src (nth 3 ins))
-              (be (xav-fp-base-ea base rsp framed fpm)))
-         (if (and framed (numberp be))
-           (let ((roff (fx+ (fx+ be off) 8)))
-             (cond
-               ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
-                (let ((sk (xav-vk-get vk src)))
-                  (cond
-                    ((and (fx= sk 1) (xav-amir-fx-has-p aux src))
-                     (values vk (put rslots roff 'fx) nfx))
-                    ((or (fx= sk 2) (fx= sk 0))
-                     (values vk (put rslots roff t) nfx))
-                    ((xav-nfx-p nfx src)
-                     (values vk (put rslots roff 'nfx) nfx))
-                    (t (values vk (if (has rslots roff) (del rslots roff) rslots) nfx)))))
-               (t
-                (values vk (xav-amir-taint-store-range roff (fx+ roff 8) rslots) nfx))))
-           (values vk rslots nfx))))
+       (xav-amir-vk-mov-mr ins rsp framed amask aux vk rslots nfx fpm))
       (else
        (xav-amir-update-vkind-b ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nslots amask aux vk rslots nfx code-lbls fpm)))))
 
@@ -1047,20 +1067,22 @@
                     ((numberp be) 2)
                     (t 3)))
               (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))
+              (ln (and fp (fx= (fxand roff 7) 0) (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
               (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-amir-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))
       ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit
       ((96 98 107 115 122 128 151)
-       (let* ((base (nth 1 ins))
-              (off (nth 2 ins))
-              (width (case op (115 4) (96 8) ((98 151) 16) (else 32)))
-              (be (xav-fp-base-ea base rsp framed fpm)))
-         (if (and framed (numberp be))
-           (let ((roff (fx+ (fx+ be off) 8)))
-             (values vk (xav-amir-taint-store-range roff (fx+ roff width) rslots) nfx))
-           (values vk rslots nfx))))
+        (let* ((base (nth 1 ins))
+               (off (nth 2 ins))
+               (width (case op (115 4) (96 8) ((98 151) 16) (else 32)))
+               (be (xav-fp-base-ea base rsp framed fpm)))
+          (if (and framed (numberp be))
+            (let* ((roff (fx+ (fx+ be off) 8))
+                   (r1 (xav-amir-taint-store-range roff (fx+ roff width) rslots)))
+              (values vk (if (fx= (get-or fpm 39 0) 0) r1 (xav-amir-adr-store-range (xav-align-down-8 roff) (fx+ roff width) r1))
+                      nfx))
+            (values vk rslots nfx))))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
 
@@ -1430,13 +1452,13 @@
        (xav-fpm-call-clobber f2 mask (fx+ r 1))))))
 
 ;; True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
-;; no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
-;; xav-amir-handler-st) and a value the handler may root (tagged or any), never a raw or uninitialized word.
+;; no local code label, exact label address or R2-03 extra address mark (fpm keys 36, 37, 38: the handler receives it
+;; in an unmarked rax, see xav-amir-handler-st) and a value the handler may root (tagged or any), never a raw word.
 (def xav-amir-deliver-ok-p ((st list) (r i64)) -> bool
   (let ((fpm (nth 10 st))
         (k (xav-vk-get (nth 5 st) r)))
     (and (not (has fpm r)) (not (has fpm (fx+ r 16)))
-         (fx= (fxand (fxor (get-or fpm 36 0) (get-or fpm 37 0)) (xav-bit r)) 0)
+         (fx= (fxand (fxor (get-or fpm 36 0) (fxor (get-or fpm 37 0) (get-or fpm 38 0))) (xav-bit r)) 0)
          (or (fx= k 1) (fx= k 3)))))
 
 ;; "" or why state `st` may not deliver a `k`-value h.catch-ret: the handler takes rdi (copied into rax) as a tagged
@@ -1492,7 +1514,7 @@
         (xav-amir-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
           (xav-vk-clobber-mask-loop (nth 5 st) m 0) (nth 6 st) (nth 7 st)
           (xav-amir-pack-aux (fxand aux keep) (fxand (fxshr aux 16) keep) (fxand (fxshr aux 32) keep))
-          (fxand (nth 9 st) keep) fpm)))))
+          (fxand (nth 9 st) keep) (xav-amir-ptr42-clr fpm m))))))
 
 ;; True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
 ;; or a jump table (`xjtbl_*`, bare or behind an XAO object prefix such as `std_xjtbl_1` (xav-amir-user-ns-p), whose
@@ -1717,7 +1739,7 @@
 ;; from throw state `s` (xav-amir-throw-edge): the frame as `s` holds it (slots, GC count, saved roots), rsp and rbp
 ;; restored from the record (rsp-h), the record popped (catch stack `rest`); rax the delivered value (tagged and
 ;; unmarked: both unwind paths copy rdi into rax, and every delivery site refuses an rdi with provenance or an fpm key
-;; 36/37 mark, xav-amir-deliver-err), r9 and r10 the popped record and its prev link (TC pointers of unknown
+;; 36/37/38 mark, xav-amir-deliver-err), r9 and r10 the popped record and its prev link (TC pointers of unknown
 ;; offset), r11 the handler address (both unwind paths enter through `jmp r11`, so r11 is a local code label, fpm key
 ;; 36, and the handler can never call or jump back into itself in an unchecked state), rbx/r14/r15 what the thrower
 ;; left (raw, dirty, frame and TC pointers of unknown offset), the other caller-saved GPRs raw with the provenance `s`
@@ -1732,7 +1754,8 @@
     (xav-amir-mk-st rsp-h (nth 1 s)
       (xav-flag-set (xav-flag-set (xav-flag-clr (nth 2 s) 14848) 16384) 448)
       4096 0 (xav-vk-set (xav-vk-clobber-mask-loop (nth 5 s) 53198 0) 0 1)
-      (nth 6 s) (nth 7 s) (xav-amir-pack-aux 0 0 0) (fxand (nth 9 s) 4096) f3)))
+      (nth 6 s) (nth 7 s) (xav-amir-pack-aux 0 0 0) (fxand (nth 9 s) 4096)
+      (xav-amir-ptr42-clr (xav-amir-adr-clr f3 1) 61439))))
 
 ;; Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
 ;; 35, xav-amir-cstack-step) is non-empty, every call (a callee may execute h.catch-ret) and every call, jump or
