@@ -939,9 +939,33 @@
          (f4c (chk (and (fx= (at r4d 0) 1) (s/contains (at r4d 2) mdiag)
                         (fx= (at r4e 0) 1) (s/contains (at r4e 2) mdiag))
                 "update-bench-docs rejects missing and non-regular explicit ML files" f4b))
+         (r4f (sh/exec-env env-base (append bench (list "--check" "--db-results" missing)) ""))
+         (r4g (sh/exec-env env-base (append bench (list "--check" "--db-results" tdir)) ""))
+         (ddiag "DB results not found or not a regular file")
+         (f4d (chk (and (fx= (at r4f 0) 1) (s/contains (at r4f 2) ddiag)
+                        (fx= (at r4g 0) 1) (s/contains (at r4g 2) ddiag))
+                "update-bench-docs rejects missing and non-regular explicit DB files" f4c))
+         (r4h (sh/exec-env env-base (append bench (list "--check" "--web-results" missing)) ""))
+         (r4i (sh/exec-env env-base (append bench (list "--check" "--web-results" tdir)) ""))
+         (wdiag "Web results not found or not a regular file")
+         (f4e (chk (and (fx= (at r4h 0) 1) (s/contains (at r4h 2) wdiag)
+                        (fx= (at r4i 0) 1) (s/contains (at r4i 2) wdiag))
+                "update-bench-docs rejects missing and non-regular explicit Web files" f4d))
+         (r4j (sh/exec-env env-base (append bench (list "--check" "--dw-results" missing)) ""))
+         (r4k (sh/exec-env env-base (append bench (list "--check" "--dw-results" tdir)) ""))
+         (dwdiag "DW results not found or not a regular file")
+         (f4f (chk (and (fx= (at r4j 0) 1) (s/contains (at r4j 2) dwdiag)
+                        (fx= (at r4k 0) 1) (s/contains (at r4k 2) dwdiag))
+                "update-bench-docs rejects missing and non-regular explicit DW files" f4e))
+         (r4l (sh/exec-env env-base (append bench (list "--check" "--ml-a100-results" missing)) ""))
+         (r4m (sh/exec-env env-base (append bench (list "--check" "--ml-a100-results" tdir)) ""))
+         (a100diag "A100 ML results not found or not a regular file")
+         (f4g (chk (and (fx= (at r4l 0) 1) (s/contains (at r4l 2) a100diag)
+                        (fx= (at r4m 0) 1) (s/contains (at r4m 2) a100diag))
+                "update-bench-docs rejects missing and non-regular explicit A100 ML files" f4f))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "12 benchmark output files"))
-         "update-bench-docs counts 8 SVG charts plus 4 Markdown files (12 outputs)" f4c)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "16 benchmark output files"))
+         "update-bench-docs counts 12 SVG charts plus 4 Markdown files (16 outputs)" f4g)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
@@ -954,11 +978,15 @@
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web\" \"$d/bench/dw\"; "
                         "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md \"$d/docs/\"; "
                         "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; cp bench/results.json \"$d/bench/\"; "
                         "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
-                        "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi")
+                        "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi; "
+                        "if [ -f bench/ml/results_a100_infer.json ]; then cp bench/ml/results_a100_infer.json \"$d/bench/ml/\"; fi; "
+                        "if [ -f bench/db/results.json ]; then cp bench/db/results.json \"$d/bench/db/\"; fi; "
+                        "if [ -f bench/web/results.json ]; then cp bench/web/results.json \"$d/bench/web/\"; fi; "
+                        "if [ -f bench/dw/results.json ]; then cp bench/dw/results.json \"$d/bench/dw/\"; fi")
                    "sh" dir)
              "")))
     (fx= (at r 0) 0)))
