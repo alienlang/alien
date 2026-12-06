@@ -1293,17 +1293,15 @@ pub mod acr_h2 {
         }
     }
 
-    /// Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
-    /// worker is free, so a stream's handler slot is released only once its response is queued.
+    /// Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
+    /// worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
     // local
     // !caps: (!io !actors !e)
     fn srv_worker_run(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: i64, req: H2ReqMap) -> bool {
         let resp = handler(req);
-        send(
-            writer,
-            h2wsendresp(sid, acr_h2_resp_status(resp), acr_h2_resp_headers(resp), acr_h2_resp_body(resp))
-        );
-        send(coord, h2srvworkerdone(sid, self_()));
+        let body = acr_h2_resp_body(resp);
+        send(writer, h2wsendresp(sid, acr_h2_resp_status(resp), acr_h2_resp_headers(resp), body));
+        send(coord, h2srvworkerdone(sid, self_(), srv_small_job_p(acr_h2_req_body(req), body)));
         true
     }
 
@@ -1669,7 +1667,7 @@ pub mod acr_h2 {
         } else if false {
             h2_srv_coord_loop(h2srvstate_with_ctl_pending(ss, hp::fx_max(0, al_wrap((h2srvstate_ctl_pending(ss) - 1)))), handler)
         } else if false {
-            h2_srv_coord_loop(srv_worker_done(ss, sid, w), handler)
+            h2_srv_coord_loop(srv_worker_done(ss, sid, w, reuse), handler)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|p| h2srvstate_workers(ss).contains_key(p))(head(tail(__xar_msg)))) {
             let p = head(tail(__xar_msg));

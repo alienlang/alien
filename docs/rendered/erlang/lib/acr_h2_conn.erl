@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 15 structs | 24 effectful]
+% [Alien pure view (erlang) | 71 fns, 15 structs | 24 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/3, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/2, srv_stop_workers/1]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/2, srv_stop_workers/1]).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -40,8 +40,9 @@
 %% -type h2workermsg() :: {h2wkrun, integer(), string(), string(), string(), string(), #{string() => string()}, #{string() => string()}, string()} | {h2wkpooled} | {h2wkstop}.
 
 %% Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
-%% H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
-%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvworkerdone, integer(), pid()} | {h2srvworkeridleexit, pid()} | {h2srvstopconn}.
+%% H2SrvWorkerDone reports a clean handler completion (reuse nil after a large body: retire, do not pool the
+%% worker); H2SrvWorkerIdleExit asks to retire an idle worker.
+%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvworkerdone, integer(), pid(), boolean()} | {h2srvworkeridleexit, pid()} | {h2srvstopconn}.
 
 %% Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
 %% so a flood cannot grow the coordinator mailbox without limit.
@@ -830,7 +831,7 @@ srv_await_slot(Ss, Ms) ->
         false ->
             receive
                 {h2srvwriterev, Sid, Kind} -> srv_await_slot(srv_apply_writer_ev(Ss, Sid, Kind), Ms);
-                {h2srvworkerdone, Sid_1, W} -> srv_await_slot(srv_worker_done(Ss, Sid_1, W), Ms);
+                {h2srvworkerdone, Sid_1, W, Reuse} -> srv_await_slot(srv_worker_done(Ss, Sid_1, W, Reuse), Ms);
                 [down, P, _] ->
                     case maps:is_key(P, h2srvstate_workers(Ss)) of
                         true -> srv_await_slot(srv_worker_down(Ss, P), Ms);
@@ -937,6 +938,20 @@ srv_retired_tag() ->
 srv_pool_cap(Ss) ->
     fx_min(32, h2srvstate_max_streams(Ss)).
 
+%% Largest request or response body (bytes) a job may carry and still return its worker to the pool. An idle
+%% pooled worker keeps its whole heap until it next runs, so a larger body would stay resident for up to its
+%% minute of idleness on each of up to 32 idle workers per connection; such a worker is retired instead.
+% local
+% -spec srv_reuse_max_body() -> integer().
+srv_reuse_max_body() ->
+    65535.
+
+%% True when neither the request body nor the response body of a finished job exceeds srv-reuse-max-body,
+%% so its worker may be pooled.
+% -spec srv_small_job_p(string(), string()) -> boolean().
+srv_small_job_p(ReqBody, RespBody) ->
+    ((al_len(ReqBody) =< srv_reuse_max_body()) andalso (al_len(RespBody) =< srv_reuse_max_body())).
+
 %% Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
 % -spec srv_worker_take(h2srvstate()) -> pid() | nil.
 srv_worker_take(Ss) ->
@@ -1002,10 +1017,11 @@ remove_pid(Xs, P, Acc) ->
     end.
 
 %% A worker finished stream sid cleanly (its response is already queued on the writer): release the
-%% handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+%% handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
+%% the job carried a large body (reuse nil).
 % !caps: !actors
-% -spec srv_worker_done(h2srvstate(), integer(), pid()) -> h2srvstate().
-srv_worker_done(Ss, Sid, W) ->
+% -spec srv_worker_done(h2srvstate(), integer(), pid(), boolean()) -> h2srvstate().
+srv_worker_done(Ss, Sid, W, Reuse) ->
     Workers = h2srvstate_workers(Ss),
     St = al_map_get_or(Workers, W, 0),
     case (not ((St =:= Sid) orelse (St =:= al_wrap((0 - Sid))))) of
@@ -1015,7 +1031,9 @@ srv_worker_done(Ss, Sid, W) ->
                 h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid, 2)),
                 maps:remove(Sid, h2srvstate_wsid(Ss))
             ),
-            case ((St =:= Sid) andalso (al_len(h2srvstate_idle(Ss1)) < srv_pool_cap(Ss1))) of
+            case (al_truthy(Reuse) andalso
+                (St =:= Sid) andalso
+                (al_len(h2srvstate_idle(Ss1)) < srv_pool_cap(Ss1))) of
                 true ->
                     (W ! {h2wkpooled}),
                     h2srvstate_with_idle(
