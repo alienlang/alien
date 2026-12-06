@@ -1260,14 +1260,16 @@ static int test_llama_2layer_e2e(void) {
                 fprintf(stderr, "FAIL alien_sampler par_reduce got=%.9f exp=%.9f\n", a_red, ref_sum);
                 fails++;
             }
+            /* Release only this thread's Alien context. alien_lib_shutdown() is final for the whole process
+             * (a later alien_lib_init() fails with "library has been shut down"), so this exported, re-callable
+             * entry point leaves it to main() or the embedding app. */
             int32_t det_rc = alien_lib_thread_detach();
-            int32_t shut_rc = alien_lib_shutdown();
-            if (det_rc != 0 || shut_rc != 0) {
-                fprintf(stderr, "FAIL alien_shutdown detach=%d shutdown=%d\n", det_rc, shut_rc);
+            if (det_rc != 0) {
+                fprintf(stderr, "FAIL alien_thread_detach=%d\n", det_rc);
                 fails++;
             }
-            printf("alien_sampler top1=%lld top5_sum=%.6f par_sum=%.6f alien_shutdown=%d\n",
-                   (long long)a_greedy, a_topk, a_red, shut_rc);
+            printf("alien_sampler top1=%lld top5_sum=%.6f par_sum=%.6f alien_detach=%d\n",
+                   (long long)a_greedy, a_topk, a_red, det_rc);
         }
     }
 #endif
@@ -1480,6 +1482,12 @@ int main(int argc, char **argv) {
     if (do_bench) {
         run_bench_suite();
     }
+#ifdef MOBILE_ML_WITH_ALIEN
+    /* Process exit is the one place that ends the Alien library lifecycle (shutdown cannot be undone). */
+    int32_t shut_rc = alien_lib_shutdown();
+    printf("alien_shutdown=%d\n", shut_rc);
+    if (shut_rc != 0) fails++;
+#endif
     printf("RESULT %s arch=%s dotprod=%d page_size=%ld failures=%d\n",
            (fails == 0) ? "PASS" : "FAIL",
            detect_arch_name(),
