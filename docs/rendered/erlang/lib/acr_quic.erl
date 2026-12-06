@@ -1062,7 +1062,7 @@ cli_on_sh(C, Body, Raw) ->
         false ->
             Cipher = al_car(Sh),
             Shared = acr_tls:x25519_scalarmult(qhs_priv(Hs), al_cdr(Sh)),
-            case (Shared =:= zeros(32)) of
+            case al_truthy(ct_eq(Shared, zeros(32))) of
                 true -> fail(C, 303, "degenerate X25519 share");
                 false ->
                     Tr = (qhs_transcript(Hs) ++ Raw),
@@ -1180,7 +1180,7 @@ srv_on_ch(C, Body, Raw) ->
             Shared = acr_tls:x25519_scalarmult(qhs_priv(Hs), acr_quic_crypto:tlschparsed_peer_pub(Ch)),
             case (Tpm =:= nil orelse Tpm =:= []) of
                 true -> fail(C, 8, "malformed transport parameters");
-                false -> case (Shared =:= zeros(32)) of
+                false -> case al_truthy(ct_eq(Shared, zeros(32))) of
                     true -> fail(C, 303, "degenerate X25519 share");
                     false -> srv_flight(apply_peer_tp(C, Tpm), Hs, Shared, Ch, Raw)
                 end
