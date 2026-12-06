@@ -8,9 +8,32 @@
 (struct Options (against str) (out str) (only str) (reps i64))
 (struct Sample (wall-ns i64) (cpu-us i64) (rss-kib i64) (packed i64))
 
+;; The original matrix uses only standard-library implementations.
+(def- base-workloads () -> (list str)
+  (list "json" "regex" "sha256" "hmac" "base64" "deflate" "csv" "url"))
+
+;; Expands each reference level against the three pinned corpora.
+(def- codec-family ((name str) (levels (list str))) -> (list str)
+  (if (null levels) nil
+      (let ((p (cat name "-" (car levels) "-")))
+        (cons (cat p "text") (cons (cat p "json") (cons (cat p "binary") (codec-family name (cdr levels))))))))
+
+;; LZ4 level 12 uses the high-compression encoder while keeping the same decode format.
+(def- codec-workloads () -> (list str)
+  (append (codec-family "zstd" (list "1" "3" "19")) (codec-family "lz4" (list "1" "12"))))
+
 ;; Order is stable so the same interleaving can be reproduced on another host.
 (def- workloads () -> (list str)
-  (append (list "json" "regex" "sha256" "hmac" "base64" "deflate" "csv" "url") (unicode-workloads)))
+  (append (base-workloads) (unicode-workloads) (codec-workloads)))
+
+;; Any selected workload of this family warrants building its reference arms.
+(def- selected-kind-p ((ws (list str)) (codec bool)) -> bool
+  (if (null ws) nil
+    (or (eq (codec-key-p (car ws)) codec) (selected-kind-p (cdr ws) codec))))
+
+;; Lets a whole codec campaign avoid unrelated small-program comparators.
+(def- codec-key-p ((w str)) -> bool
+  (or (s/starts-with w "zstd-") (s/starts-with w "lz4-")))
 
 ;; The exp.unicode rows: normalization, case mapping and grapheme clusters over one multi-script text.
 (def- unicode-workloads () -> (list str)
@@ -28,7 +51,8 @@
          (options (cddr args) (make-options (cadr args) (options-out o) (options-only o) (options-reps o))))
         ((equal (car args) "--out")
          (options (cddr args) (make-options (options-against o) (cadr args) (options-only o) (options-reps o))))
-        ((and (equal (car args) "--only") (known-workloads-p (s/split-char (cadr args) 44)))
+        ((and (equal (car args) "--only")
+              (or (equal (cadr args) "codecs") (known-workloads-p (s/split-char (cadr args) 44))))
          (options (cddr args) (make-options (options-against o) (options-out o) (cadr args) (options-reps o))))
         ((equal (car args) "--reps")
          (let ((reps (s/parse-pos-int (cadr args))))
@@ -93,6 +117,32 @@
                   (available (if (equal (cadr probe) "true") works (cdr works))))
              (checked (list "/usr/bin/env" "ERL_FLAGS=+S 1:1 +SDcpu 1 +SDio 1" erlc "-Werror" "-o" dir src) "Erlang build")
              (make-arm "erlang" (append common (list "-pa" dir "-s" "baseline" "main" "-extra")) available "" (cat "OTP " (car probe))))))))
+
+;; Probe one optional library separately; a missing library is not a failed codec call.
+(def- c-codec-arm ((kind str) (works (list str)) (bin str)) -> Arm !exec
+  (let ((name (cat "lib" kind)))
+    (if (equal bin "") (make-arm name nil works "cc not found" "")
+        (let* ((probe (sh/exec-cmd (list bin (cat "--probe-" kind)) "")) (rc (at probe 0)))
+          (cond ((= rc 0) (make-arm name (list bin) works "" (s/trim (at probe 1))))
+                ((= rc 77) (make-arm name nil works (cat name " not found") ""))
+                (t (error (cat name " reference probe failed: " (at probe 2)))))))))
+
+;; Keep downloads out of the runner; callers may build the pinned optional Go and Rust programs.
+(def- external-codec-arm ((name str) (variable str) (works (list str))) -> Arm (!fs-ro !exec)
+  (let ((path (sh/getenv-or variable "")))
+    (cond ((equal path "") (make-arm name nil works (cat variable " not set") ""))
+          ((sh/exec-p path) (make-arm name (list (sh/abs-path path)) works "" (version (sh/abs-path path) (list "--version"))))
+          (t (error (cat variable " must name an executable codec adapter"))))))
+
+;; Resolve optional codec references without changing the stdlib-only comparator builds.
+(def- codec-arms ((src str) (dir str)) -> (list Arm) (!fs-ro !exec)
+  (let* ((cc (locate "cc")) (out (cat dir "/codec-c")) (works (codec-workloads))
+         (bin (if (equal cc "") ""
+                 (progn (checked (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/codec_c.c") "-ldl") "C codec references") out))))
+    (list (c-codec-arm "zstd" (codec-family "zstd" (list "1" "3" "19")) bin)
+          (c-codec-arm "lz4" (codec-family "lz4" (list "1" "12")) bin)
+          (external-codec-arm "go-codecs" "EXP_XLANG_GO_CODECS" works)
+          (external-codec-arm "rust-codecs" "EXP_XLANG_RUST_CODECS" works))))
 
 ;; ICU's C API from the system headers and libraries; without the headers the arm is a skip.
 (def- icu-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
@@ -159,11 +209,12 @@
                          (cat (version rustc (list "--version")) ", unicode-normalization 0.1.24, unicode-segmentation 1.12.0")))))))
 
 ;; Build the Alien worker once, with launch, compilation and profiling kept separate.
-(def- arms ((src str) (dir str) (runner str) (against str)) -> (list Arm) (!fs-ro !exec)
+(def- arms ((src str) (dir str) (runner str) (against str) (ws (list str))) -> (list Arm) (!fs-ro !exec)
   (let* ((native (checked (list runner "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
          (main (make-arm "alien" (list native) (workloads) "" "-O2"))
-         (classic (list "json" "regex" "sha256" "hmac" "base64" "deflate" "csv" "url"))
-         (others (list (compiled-arm "c" "cc" (list "json" "regex" "sha256" "hmac" "base64" "csv" "url") (cat src "/baseline.c") dir)
+         (classic (base-workloads))
+         (ordinary (if (selected-kind-p ws nil)
+                       (list (compiled-arm "c" "cc" (list "json" "regex" "sha256" "hmac" "base64" "csv" "url") (cat src "/baseline.c") dir)
                        (icu-arm src dir)
                        (compiled-arm "go" "go" classic (cat src "/baseline.go") dir)
                        (xtext-arm src dir)
@@ -174,7 +225,8 @@
                                         (cat src "/baseline.js"))
                        (interpreted-arm "python" "/usr/bin/python3" (append classic (list "nfc" "nfc-from-nfd" "nfd" "casefold" "upper"))
                                         (cat src "/baseline.py"))
-                       (erlang-arm (cat src "/baseline.erl") dir))))
+                            (erlang-arm (cat src "/baseline.erl") dir)) nil))
+         (others (if (selected-kind-p ws t) (append ordinary (codec-arms src dir)) ordinary)))
     (cond
       ((equal against "") (cons main others))
       ((sh/exec-p against)
@@ -276,17 +328,43 @@
 
 ;; Verify fixture identity and produce one interleaved series per workload.
 (def- one ((w str) (g (map str any)) (as (list Arm)) (dir str) (timer str) (n i64)) -> (map str any) (!io !fs-ro !exec)
-  (let* ((input (cat dir "/" (get g "fixture"))) (bytes (sh/file-size input))
-         (input-hash (get g "input_sha256")) (output-hash (get g "output_sha256"))
+  (let* ((input (cat dir "/" (get g "fixture")))
+         (bytes (sh/file-size input))
+         (input-hash (get g "input_sha256"))
+         (output-hash (get g "output_sha256"))
          (sig (get g "sample")))
     (if (not (and (= bytes (get g "input_bytes")) (equal (s/bytes-to-hex (sha256 (read-file input))) input-hash)))
-        (error (cat w " fixture SHA-256 mismatch"))
-        (let* ((_ (print (cat "[RUN] " w " (" (str bytes) " input bytes)")))
-               (selected (select as w input (cat dir "/" w ".verify") output-hash nil nil))
-               (eligible (car selected)) (timings (rounds eligible w input (cat dir "/timing") sig timer n (map))))
-          (map "workload" w "input_bytes" bytes "input_sha256" input-hash "output_sha256" output-hash
-               "sample_signature" sig "skips" (apply vec (cdr selected))
-               "arms" (apply vec (arm-rows eligible timings)))))))
+      (error (cat w " fixture SHA-256 mismatch"))
+      (let* ((_ (print (cat "[RUN] " w " (" (str bytes) " input bytes)")))
+             (selected (select as w input (cat dir "/" w ".verify") output-hash nil nil))
+             (eligible (car selected))
+             (timings (rounds eligible w input (cat dir "/timing") sig timer n (map)))
+             (row (map "workload" w "input_bytes" bytes "input_sha256" input-hash "output_sha256" output-hash
+                       "sample_signature" sig "skips" (apply vec (cdr selected))
+                       "arms" (apply vec (arm-rows eligible timings)))))
+        (if (codec-key-p w) (put (put row "output_bytes" (get g "output_bytes")) "encoder" (get g "encoder")) row)))))
+
+;; Runs the synthetic compression workload on a separately pinned reference CLI.
+;; Compressed bytes need not be identical across CLI versions; the output SHA is pinned.
+(def- codec-fixture ((key str) (gold (map str any)) (dir str) (enc str)) -> (map str any) (!fs-ro !exec)
+  (let* ((parts (s/split-char key 45)) (codec (car parts)) (level (cadr parts))
+         (plain (cat dir "/" (get gold "fixture"))) (name (cat key ".wire")) (out (cat dir "/" name))
+         (cmd (if (equal codec "zstd")
+                  (list enc "-q" "-T1" (cat "-" level) "--check" "-f" "-o" out plain)
+                  (list enc "-q" "-f" "-BI" "-B7" "--content-size" (cat "-" level) plain out)))
+         (_ (checked cmd "reference fixture compression"))
+         (wire (read-file out)))
+    (put (put (put (put gold "fixture" name) "input_bytes" (len wire))
+              "input_sha256" (s/bytes-to-hex (sha256 wire)))
+         "encoder" (version enc (list "--version")))))
+
+;; Selects the matching original-corpus golden before running any arm.
+(def- codec-one ((w str) (gold (map str any)) (as (list Arm)) (dir str) (timer str) (n i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((parts (s/split-char w 45)) (enc (locate (car parts))) (g (get gold (cat "codec_" (nth 2 parts)))))
+    (if (equal enc "")
+        (progn (print (cat "[SKIP] " w ": " (car parts) " encoder not found"))
+               (map "workload" w "arms" (vec) "skips" (vec (map "arm" "all" "reason" "reference encoder missing"))))
+        (one w (codec-fixture w g dir enc) as dir timer n))))
 
 ;; Use local Linux metadata without recording the machine's hostname or user paths.
 (def- proc-field ((lines (list str)) (key str)) -> str
@@ -300,8 +378,10 @@
 (def- suite ((o Options) (src str) (runner str) (dir str) (timer str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((decoded (json/decode (read-file (cat src "/goldens.json"))))
          (gold (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
-         (as (arms src dir runner (options-against o)))
-         (ws (if (equal (options-only o) "") (workloads) (s/split-char (options-only o) 44)))
+         (ws (cond ((equal (options-only o) "") (workloads))
+                   ((equal (options-only o) "codecs") (codec-workloads))
+                   (t (s/split-char (options-only o) 44))))
+         (as (arms src dir runner (options-against o) ws))
          (_ (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation"))
          (uptime (locate "uptime"))
          (cpu (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name"))
@@ -318,7 +398,8 @@
 ;; Keep effectful iteration explicit rather than hiding it in a higher-order pure map.
 (def- suite-rows ((ws (list str)) (gold (map str any)) (as (list Arm)) (dir str) (timer str) (n i64) (out (list any))) -> (list any) (!io !fs-ro !exec)
   (if (null ws) (reverse out)
-      (suite-rows (cdr ws) gold as dir timer n (cons (one (car ws) (get gold (car ws)) as dir timer n) out))))
+      (let* ((w (car ws)) (row (if (codec-key-p w) (codec-one w gold as dir timer n) (one w (get gold w) as dir timer n))))
+        (suite-rows (cdr ws) gold as dir timer n (cons row out)))))
 
 ;; Anchor discovery to the script's canonical path rather than the caller's CWD.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
