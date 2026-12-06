@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge-review OM4(b): an associated-type bound (:type Elem Show) must hold for the impl's binding.
+(trait (Show a) (shw ((v a)) -> str))
+(trait (Seq c) (:type Elem Show) (seq-first ((xs c)) -> Elem))
+
+(impl (Seq i64)
+  (:type Elem bool)
+  ;; bool does not implement Show, so this impl must be rejected.
+  (def seq-first ((xs i64)) -> bool t))
+
+;; Entry point (program must fail before running).
+(def main () -> i64 0)

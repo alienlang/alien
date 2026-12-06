@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge-review OM4(d): an untyped empty (list) must not infer a constrained generic type argument.
+(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))
+
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  ;; Head of a list, or nil when empty.
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs))))
+
+;; Returns the first element of xs or default d.
+(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+  (let ((h (seq-head xs))) (if (null h) d h)))
+
+;; Untyped empty (list) leaves c undetermined.
+(def main () (first-or (list) 5))
