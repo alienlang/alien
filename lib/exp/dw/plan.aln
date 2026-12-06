@@ -144,11 +144,9 @@
     (match e
       ((ExprCol _) t)
       ((ExprLit _) t)
-      ((ExprBin op l r)
-       (and (match op (BinDivChecked nil) (_ t))
-            (dw-expr-total-p l)
-            (dw-expr-total-p r)))
-      ((ExprNeg x) (dw-expr-total-p x))
+      ;; Integer and Dec64 arithmetic fail closed on overflow (and BinDivChecked on zero), so they can raise.
+      ((ExprBin _ _ _) nil)
+      ((ExprNeg _) nil)
       ((ExprCastF64 x) (dw-expr-total-p x))
       ((ExprCase cp te ee)
        (and (dw-pred-total-p cp) (dw-expr-total-p te) (dw-expr-total-p ee)))))
@@ -302,10 +300,11 @@
       (JoinSemi t)
       (_ nil)))
 
-  ;; Estimate output column count of a plan node (for PlanEmpty / join column split).
+  ;; Output column count of a plan node, or -1 when unknown: a scan with an empty projection reads every table column
+  ;; and the table width is not visible here (counting it as 0 made every column look like a right-side column).
   (def- plan-col-count ((pl DwPlan)) -> i64
     (match pl
-      ((PlanScan _ proj _) (pvec-len proj))
+      ((PlanScan _ proj _) (if (fx= (pvec-len proj) 0) -1 (pvec-len proj)))
       ((PlanFilter inp _) (plan-col-count inp))
       ((PlanProject _ es _) (pvec-len es))
       ((PlanHashAgg _ gcs aggs) (fx+ (pvec-len gcs) (pvec-len aggs)))
@@ -314,12 +313,16 @@
          (JoinSemi (plan-col-count l))
          (JoinAnti (plan-col-count l))
          (JoinNullAwareAnti (plan-col-count l))
-         (_ (fx+ (plan-col-count l) (plan-col-count r)))))
-      ((PlanAsofJoin _ l r _ _ _ _ _ _ _ _ _) (fx+ (plan-col-count l) (plan-col-count r)))
+         (_ (col-count-sum (plan-col-count l) (plan-col-count r)))))
+      ((PlanAsofJoin _ l r _ _ _ _ _ _ _ _ _) (col-count-sum (plan-col-count l) (plan-col-count r)))
       ((PlanTopN inp _ _ _) (plan-col-count inp))
       ((PlanSort inp _) (plan-col-count inp))
       ((PlanLimit inp _ _) (plan-col-count inp))
       ((PlanEmpty n) n)))
+
+  ;; Sum of two plan-col-count results, unknown (-1) when either side is unknown.
+  (def- col-count-sum ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0)) -1 (fx+ a b)))
 
   ;; Partition conjuncts ps into (left-only . remaining) where left-only references cols < left-n.
   (def- split-left-preds ((ps (list DwPred)) (left-n i64)
@@ -361,7 +364,7 @@
          (cond
            ((match pred (PredTrue t) (_ nil)) opt-in)
            ((and (pred-unsat-p pred) (dw-pred-total-p pred))
-            (PlanEmpty (plan-col-count opt-in)))
+            (PlanEmpty (let ((k (plan-col-count opt-in))) (if (fx< k 0) 0 k))))
            (t
             (match opt-in
               ;; Merge adjacent total filters into Scan pushdown or single Filter.
@@ -374,11 +377,12 @@
                (if (and (dw-pred-total-p p1) (dw-pred-total-p pred))
                  (dw-optimize-plan (PlanFilter inner (PredAnd p1 pred)))
                  (PlanFilter opt-in pred)))
-              ;; Push total left-side predicates past Join; convert null-rejecting Left -> Inner!
+              ;; Push total left-side predicates past Join; convert null-rejecting Left -> Inner! Both need the
+              ;; left width, so a join over a scan of unknown width keeps its Filter.
               ((PlanHashJoin kind l r lks rks resid _)
                (let* ((ln (plan-col-count l))
                       (resid-tot (if (null resid) t (dw-pred-total-p resid)))
-                      (all-tot (and (dw-pred-total-p pred) resid-tot))
+                      (all-tot (and (dw-pred-total-p pred) resid-tot (fx>= ln 0)))
                       (kind2 (if (and all-tot
                                       (match kind (JoinLeft t) (_ nil))
                                       (dw-pred-null-rejecting-on-col-p pred ln))
