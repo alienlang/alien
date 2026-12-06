@@ -372,11 +372,12 @@
        (vnode-binds-err profile kind (cdr bs)))
       (t (p/AM-ERR-INVALID))))
 
-  ;; am_rt_mk_vnode's profile rules for one node with UTF-8 strings: view kind, props, the mandatory nonzero
-  ;; TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds; returns AM_ERR_INVALID or 0.
+  ;; am_rt_mk_vnode's style and profile rules for one node with UTF-8 strings: a style vn_parse_style admits
+  ;; (ui/style-ok?, so no out-of-range size reaches measurement or the flex solver), view kind, props, the mandatory
+  ;; nonzero TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds; returns AM_ERR_INVALID or 0.
   (def- vnode-profile-rules-err ((profile i64) (vn ui/VNode)) -> i64
     (let* ((kind (ui/vnode-kind vn))
-           (e1 (if (p/am-profile-view-admitted-p profile kind)
+           (e1 (if (and (ui/style-ok? (ui/vnode-style vn)) (p/am-profile-view-admitted-p profile kind))
                  (vnode-props-i32-err profile kind (ui/vnode-props-i32 vn))
                  (p/AM-ERR-INVALID)))
            (e2 (if (= e1 0) (vnode-props-str-err profile kind (ui/vnode-props-str vn)) e1)))
@@ -390,14 +391,15 @@
          (p/AM-ERR-INVALID))
         (t (vnode-binds-err profile kind (ui/vnode-binds vn))))))
 
-  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do (string UTF-8 first, then the profile rules); the
-  ;; reconcile kernel re-checks every laid-out node with it, where SCROLL_CONTENT_H is layout's injected extent.
+  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do (string UTF-8 first, then the style and profile
+  ;; rules); the reconcile kernel re-checks every laid-out node with it, where SCROLL_CONTENT_H is layout's injected
+  ;; extent.
   (def vnode-profile-err ((profile i64) (vn ui/VNode)) -> i64
     (let ((e0 (vnode-props-utf8-err (ui/vnode-props-str vn))))
       (if (= e0 0) (vnode-profile-rules-err profile vn) e0)))
 
   ;; The first error building n alone under profile, else 0: a non-UTF-8 string prop first (am_rt_mk_str runs
-  ;; before the node's constructor), then AM_ERR_INVALID for any shape or profile rule of am_rt_mk_vnode.
+  ;; before the node's constructor), then AM_ERR_INVALID for any shape, style or profile rule of am_rt_mk_vnode.
   (def- node-admit-err ((profile i64) (n ui/VNode)) -> i64
     (cond
       ((not (= (vnode-props-utf8-err (ui/vnode-props-str n)) 0)) (p/AM-ERR-UTF8))
