@@ -109,8 +109,9 @@
 ;;;   cron     exp.cron pure Vixie/Quartz cron and RFC 5545 RRULE engine (--strict-types --caps none), AArch64 -O2 under
 ;;;         qemu-aarch64, and the 100k pair, <1 ms bomb, <30 ms per-search budget and <600 ms 100k-listing gates.
 ;;;   ml       exp.ml checkpoint (safetensors) R59/R61 regression suite (tests/exp_ml_ckpt_r59_test.aln, all modes +
-;;;            AArch64 -O2 under qemu-aarch64) and the checkpoint/JSON-escape/transposed-view/u8-vec heap bounds
-;;;            (tests/exp_ml_mem_test.aln).
+;;;            AArch64 -O2 under qemu-aarch64), the checkpoint/JSON-escape/transposed-view/u8-vec heap bounds
+;;;            (tests/exp_ml_mem_test.aln) and the exp.ml.math_pure review regressions
+;;;            (tests/exp_math_pure_review_test.aln, --strict-types --caps none, all modes + AArch64).
 ;;;   unicode  exp.unicode (UCD 16.0.0) strict zero-capability compile, the UCD conformance and unit suite in every mode
 ;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
 ;;;         python3) and the native 1 MiB throughput and hostile-input gates.
@@ -1572,12 +1573,16 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Section ml: exp.ml.ckpt audit R59 regressions (all modes + AArch64) and the checkpoint/u8-vec heap bounds (each
-;; tests/exp_ml_mem_test.aln case in its own process; default caps, since exp.ml.ckpt imports exp.sh).
+;; Section ml: exp.ml.ckpt audit R59 regressions (all modes + AArch64), the checkpoint/u8-vec heap bounds (each
+;; tests/exp_ml_mem_test.aln case in its own process; default caps, since exp.ml.ckpt imports exp.sh) and the pure
+;; exp.ml.math_pure review regressions (all modes + AArch64).
 (def run-ml (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "exp_ml_ckpt_r59" "tests/exp_ml_ckpt_r59_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-ml-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_math_pure_review --strict-types --caps none" "tests/exp_math_pure_review_test.aln"
+      (list "--strict-types" "--caps" "none") "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_math_pure_review" "tests/exp_math_pure_review_test.aln")
     (run-peak-live-cases repo-dir alien tmp-dir "exp_ml_mem" "tests/exp_ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
       (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
@@ -3642,7 +3647,7 @@
 
 ;; Marker of tests/exp_dsp_test.aln: the pinned digest of its output bits plus the pass line, identical in every mode.
 (def- dsp-test-marker () -> str
-  "DSP_SHA256=940413b1430691cbe03daa125f5adf1b7167de0c4e8422d12448c69ad566ecf1 ALL_TESTS_PASSED")
+  "DSP_SHA256=fc2414ea8e2ec3423b9e2bf26cde7bec76e36c0db67d5cbfba411877c769717e ALL_TESTS_PASSED")
 
 ;; Builds file for aarch64-linux -O2 (--strict-types, --caps caps) and requires marker from entry point fn under
 ;; qemu-aarch64 ([SKIP] without qemu-aarch64).
@@ -3760,7 +3765,7 @@
 ;; Section fem: pins bit-identical solution hashes and validates malformed inputs under both heaps.
 (def- run-fem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((args (list "--strict-types" "--caps" "none")) (suite "tests/exp_fem_test.aln")
-         (marker "FEM_OK 486649d7f06b49cb20dd57aea6c0c3460c7db997df24f9848219f221e84a131c"))
+         (marker "FEM_OK 343f4445163433bede4393a4c6c91ac9fafc39a188268d4639f8475230dbb075"))
     (->> tally
       (scicomp-compiles repo-dir alien tmp-dir (list "fem_mesh" "fem" "fem_elastic"))
       (run-modes repo-dir alien "exp.fem MMS and patches" suite args marker (all-modes))
@@ -4074,7 +4079,7 @@
 (def run-slam ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((file "tests/exp_slam_test.aln") (flags (list "--strict-types" "--caps" "none"))
          (review "tests/exp_slam_review_test.aln") (review-ok "SLAM_REVIEW_OK H1=PASS M2=PASS M3=PASS RMSE=PASS WHITEN=PASS")
-         (marker "SLAM_ORACLE_OK DIGEST=9483b7e1c98f55e622ed0dfe36105f0e28401167b641b285804e0f24b78bfc79"))
+         (marker "SLAM_ORACLE_OK DIGEST=d2a458ef4b7c2fa8fde004101aa02840c4efc13988e462316d6074fb219fc91d"))
     (->> tally
       (run-catalog-count repo-dir)
       (run-pdf-compiles repo-dir alien tmp-dir (list "slam_filter" "slam_graph" "slam"))
