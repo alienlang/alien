@@ -693,23 +693,27 @@ function xaeT12RejectQuotedKey(k) {
 
 /**
  * Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
- * duplicates, whether they repeat across arms or inside one arm's key list.
+ * duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+ * singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+ * and repeated keys.
  */
-function xaeT12ChkCaseKeys(keys, mems, seen) {
+function xaeT12ChkCaseKeys(keys, mems, seen, open) {
   if ((!pairp(keys))) {
     return true;
   } else {
     const k = head(keys);
     if (al_truthy(xaeT12QuoteTypeP(k))) {
       return xaeT12RejectQuotedKey(k);
+    } else if ((al_truthy(open) && (!(symbolp(k) && (!(k === null)))))) {
+      return xaeT12ChkCaseKeys(tail(keys), mems, seen, open);
     } else if ((!(symbolp(k) && (!(k === null))))) {
       return xaeRaise(("Type error: unreachable case arm key " + xaeFormatSexp(k) + ": not a member of " + xaeT12MemsName(mems, "")));
-    } else if ((!(al_truthy(xaeT12MemP(stringDowncase(al_str(k)), mems))))) {
-      return xaeRaise(("Type error: unreachable case arm key '" + stringDowncase(al_str(k)) + ": not a member of " + xaeT12MemsName(mems, "")));
     } else if (seen.has(stringDowncase(al_str(k)))) {
       return xaeRaise(("Type error: duplicate case arm key '" + stringDowncase(al_str(k))));
+    } else if (((!al_truthy(open)) && (!(al_truthy(xaeT12MemP(stringDowncase(al_str(k)), mems)))))) {
+      return xaeRaise(("Type error: unreachable case arm key '" + stringDowncase(al_str(k)) + ": not a member of " + xaeT12MemsName(mems, "")));
     } else {
-      return xaeT12ChkCaseKeys(tail(keys), mems, mapPut(seen, stringDowncase(al_str(k)), true));
+      return xaeT12ChkCaseKeys(tail(keys), mems, mapPut(seen, stringDowncase(al_str(k)), true), open);
     }
   }
 }
@@ -725,11 +729,12 @@ function xaeT12KeyNames(keys, acc) {
 
 /**
  * Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
- * absorbs the remaining members.
+ * absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+ * (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
  */
 function xaeT12ChkCaseArms(mems, cls) {
   const [keys, dflt] = xaeT12CaseKeys(cls, null, null);
-  xaeT12ChkCaseKeys(keys, mems, new Map());
+  xaeT12ChkCaseKeys(keys, mems, new Map(), (al_truthy(dflt) ? al_bool((!pairp(tail(mems)))) : null));
   if (al_truthy(dflt)) {
     return true;
   } else {
