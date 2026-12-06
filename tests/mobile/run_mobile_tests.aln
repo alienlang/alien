@@ -175,16 +175,27 @@
 ;; no C compiler is installed instead of appearing as a compilation failure.
 (def- find-clang () -> (? str) (!exec !fs-ro) (sh/sys-which "clang"))
 
-;; True iff clang ships an ASan+UBSan runtime on this host (`clang
-;; -fsanitize=address,undefined -print-file-name=libclang_rt.asan-x86_64.so`
-;; returns a real path, not the bare search key). Returns false if clang is
-;; missing or the runtime shared object is not installed, so the ASan gate
-;; reports [SKIP] instead of a compiler-error FAIL.
-(def- have-asan? ((clang str)) -> bool (!exec)
-  (let* ((r (sh/exec-cmd (list clang "-print-file-name=libclang_rt.asan-x86_64.so") ""))
-         (raw (s/trim (at r 1))))
-    (and (= (at r 0) 0)
-         (not (equal raw "libclang_rt.asan-x86_64.so")))))
+;; Keep the sanitizer preflight and the real build on the same instrumentation.
+(def- asan-flags () -> (list str)
+  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
+        "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"))
+
+;; Link a program instead of guessing the host's sanitizer library filename.
+(def- have-asan? ((clang str) (probe str)) -> bool !exec
+  (let ((r (sh/exec-cmd (cons clang (append (asan-flags) (list "-x" "c" "-" "-o" probe)))
+             "int main(void) { return 0; }\n")))
+    (= (at r 0) 0)))
+
+;; Exercise an iOS fixture under both sanitizers when the local compiler can link them.
+(def- ios-asan ((clang str) (label str) (bin str) (srcs (list str)) (args (list str)))
+  -> i64 (!io !exec)
+  (if (have-asan? clang (cat bin "-probe"))
+    (let ((rc (run (cat label " ASan+UBSan compile")
+                (cons clang (append (asan-flags)
+                              (append (list "-Iext/mobile/core" "-Iext/mobile/ios" "-pthread")
+                                      (append srcs (list "-o" bin))))))))
+      (if (= rc 0) (run (cat label " ASan+UBSan execute") (cons bin args)) 1))
+    (progn (print (cat "[SKIP] " label " ASan+UBSan: clang cannot link the runtimes")) 0)))
 
 ;; Compile and exercise both iOS mock-host programs in dev and release modes.
 (def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
@@ -249,28 +260,12 @@
                   (list release-bin (cat assets "/counter.ambc")
                         (cat assets "/pulse_feed.ambc")))
                 1))
-         ;; ASan+UBSan sanitized dev-host suite: compile the same iOS mock
-         ;; host program under -fsanitize=address,undefined and run it. Skips
-         ;; transparently on hosts where the sanitizer runtime is not
-         ;; installed so the gate does not fail for infrastructure reasons.
-         (asan-bin (cat dir "/ios-asan"))
-         (f8c (if (have-asan? clang)
-                (let ((frc (run "iOS ASan+UBSan compile"
-                             (append (list clang "-std=c11" "-Wall" "-Wextra"
-                                           "-Werror" "-O1" "-g"
-                                           "-fsanitize=address,undefined"
-                                           "-fno-sanitize-recover=all"
-                                           "-Iext/mobile/core" "-Iext/mobile/ios"
-                                           "ext/mobile/ios/test_ios_smoke.c")
-                               (append (core-srcs)
-                                 (append adapter (list "-o" asan-bin)))))))
-                  (if (= frc 0)
-                    (run "iOS ASan+UBSan execute"
-                      (list asan-bin (cat assets "/counter.ambc")
-                            (cat assets "/pulse_feed.ambc")))
-                    1))
-                (progn (print "[SKIP] iOS ASan+UBSan: sanitizer runtime not installed on host")
-                       0)))
+         (f8c (ios-asan clang "iOS smoke" (cat dir "/ios-asan")
+                (cons "ext/mobile/ios/test_ios_smoke.c" (append (core-srcs) adapter))
+                (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+         (f8d (ios-asan clang "R15 iOS regressions" (cat dir "/r15-asan")
+                (cons "tests/mobile/test_r15_regress.c" (append (core-srcs) adapter))
+                (list (cat assets "/r15_textfield.ambc"))))
          (cross-dir (cat dir "/cross"))
          (_ (sh/mkdir-p cross-dir))
          (cross-srcs (append (core-srcs)
@@ -286,7 +281,7 @@
          (f11 (if (= f10 0)
                 (audit-object "iOS host object format" host-obj "Mach-O 64-bit" "arm64")
                 1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f9 (+ f10 f11))))))))))))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 f11)))))))))))))))
 
 ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
 ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -537,7 +532,9 @@
         (list "ext/mobile/core/am_vm.c")
         (list "ext/mobile/ios/am_ios_reconciler.c")
         (list "ext/mobile/ios/AMUIKitMockRuntime.c")
-        (list "ext/mobile/ios/test_ios_smoke.c")
+        ;; Catch stack-resident mock view tables even without sanitizer runtimes.
+        (list "ext/mobile/ios/test_ios_smoke.c" "-Wframe-larger-than=262144")
+        (list "tests/mobile/test_r15_regress.c" "-Wframe-larger-than=262144")
         (list "tests/mobile/test_compact_slab.c")
         (list "tests/mobile/test_r72_mcache_thrash.c")
         (list "bench/mobile/am_napi_addon.c")

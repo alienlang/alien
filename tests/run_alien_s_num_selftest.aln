@@ -295,10 +295,12 @@
             (print (cat "[PASS] Reusing pre-verified compiler (" seed ")"))
             (cons seed alien-env))
           (let* ((alien-w (sh/path-join work-dir "alien"))
-                 (cr (tk/compile-aln seed "x86-64" nil "tools/xa_cli.aln" alien-w)))
+                 (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
+                 (_ac (write-file cli-all (string-join (map read-file (list "tools/alien_cli/xa_cli_core.aln" "tools/alien_cli/xa_cli_daemon_jit.aln" "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_bundle.aln" "tools/alien_cli/xa_cli_verify.aln" "tools/xa_cli.aln")) "\n")))
+                 (cr (tk/compile-aln seed "x86-64" nil cli-all alien-w)))
             (if (not (fx= (at cr 0) 0))
               (progn
-                (print (cat "FAIL: compile tools/xa_cli.aln: " (at cr 2)))
+                (print (cat "FAIL: compile xa_cli_all.aln: " (at cr 2)))
                 nil)
               (progn
                 (print (cat "[PASS] Reusing pre-verified compiler (" seed ")"))
@@ -330,10 +332,12 @@
                    (let* ((sz (sh/file-size s2))
                           (_p2 (print (cat "[PASS] Stage-2 == Stage-3 fixed point (" (str sz) " B)")))
                           (alien-w (sh/path-join work-dir "alien"))
-                          (ra (tk/compile-aln s2 "x86-64" nil "tools/xa_cli.aln" alien-w)))
+                          (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
+                          (_ac (write-file cli-all (string-join (map read-file (list "tools/alien_cli/xa_cli_core.aln" "tools/alien_cli/xa_cli_daemon_jit.aln" "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_bundle.aln" "tools/alien_cli/xa_cli_verify.aln" "tools/xa_cli.aln")) "\n")))
+                          (ra (tk/compile-aln s2 "x86-64" nil cli-all alien-w)))
                      (if (not (fx= (at ra 0) 0))
                        (progn
-                         (print (cat "FAIL: compile tools/xa_cli.aln: " (at ra 2)))
+                         (print (cat "FAIL: compile xa_cli_all.aln: " (at ra 2)))
                          nil)
                        (cons s2 alien-w)))))))))))))
 
