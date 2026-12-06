@@ -4151,8 +4151,8 @@ pub fn xa_obj_x64_unw_chk_tail_pushes(fn_: Val, insts: Val) -> Val {
     }
 }
 
-/// True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
-/// mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+/// True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+/// sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
 pub fn xa_obj_x64_unw_prolog_op_p(ins: Val) -> Val {
     let op = head(ins);
     (
@@ -4160,12 +4160,15 @@ pub fn xa_obj_x64_unw_prolog_op_p(ins: Val) -> Val {
         (
             (op == 20) ||
             (
-                ((op == 1) && ((nth(1, ins) == 5) && (nth(2, ins) == 4))) ||
+                (op == 182) ||
                 (
-                    ((op == 12) && ((nth(1, ins) == 4) && ((nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)))) ||
+                    ((op == 1) && ((nth(1, ins) == 5) && (nth(2, ins) == 4))) ||
                     (
-                        ((op == 14) && ((nth(1, ins) == 5) && (nth(2, ins) == 4))) ||
-                        (((op == 151) || (op == 98)) && ((nth(1, ins) == 4) && (nth(3, ins) >= 6)))
+                        ((op == 12) && ((nth(1, ins) == 4) && ((nth(2, ins) > 0) && ((nth(2, ins) & 7) == 0)))) ||
+                        (
+                            ((op == 14) && ((nth(1, ins) == 5) && (nth(2, ins) == 4))) ||
+                            (((op == 151) || (op == 98)) && ((nth(1, ins) == 4) && (nth(3, ins) >= 6)))
+                        )
                     )
                 )
             )

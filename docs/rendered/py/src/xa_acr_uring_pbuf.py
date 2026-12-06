@@ -1054,7 +1054,10 @@ def xa_acr_upb_accept_cqe_routines():
                 ],
                 [
                     sym("let"),
-                    [[sym("one"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4232]]],
+                    [
+                        [sym("mode"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4232]],
+                        [sym("f"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32]]
+                    ],
                     [
                         sym("if"),
                         [
@@ -1065,7 +1068,7 @@ def xa_acr_upb_accept_cqe_routines():
                                 sym("r"),
                                 13,
                                 sym("fd"),
-                                [sym("if"), [sym("=="), sym("one"), 0], 1, 0],
+                                [sym("if"), [sym("=="), sym("mode"), 0], 1, 0],
                                 sym("id")
                             ],
                             0
@@ -1074,13 +1077,9 @@ def xa_acr_upb_accept_cqe_routines():
                     ],
                     [
                         sym("if"),
-                        [sym("!="), sym("one"), 0],
+                        [sym("!="), sym("mode"), 0],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4232, 0]
-                    ]
-                ],
-                [
-                    sym("let"),
-                    [[sym("f"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32]]],
+                    ],
                     [
                         sym("if"),
                         [sym("!="), [sym("and"), sym("f"), 4], 0],
@@ -1092,7 +1091,13 @@ def xa_acr_upb_accept_cqe_routines():
                             [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4144], 1]
                         ]
                     ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32, [sym("or"), sym("f"), 5]]
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), sym("a")],
+                        32,
+                        [sym("or"), sym("f"), [sym("if"), [sym("=="), sym("mode"), 2], 69, 5]]
+                    ]
                 ],
                 [
                     sym("store"),
@@ -1334,7 +1339,7 @@ def xa_acr_upb_accept_cqe_routines():
                 [sym("sb"), sym("i64")],
                 [sym("r"), sym("i64")],
                 [sym("id"), sym("i64")],
-                [sym("res"), sym("i64")],
+                [sym("result"), sym("i64")],
                 [sym("flags"), sym("i64")],
                 [sym("wake0"), sym("i64")]
             ],
@@ -1358,20 +1363,28 @@ def xa_acr_upb_accept_cqe_routines():
                     ],
                     [
                         sym("progn"),
-                        [sym("if"), [sym(">="), sym("res"), 0], [sym("sys-void"), sym("close"), sym("res")]],
+                        [sym("if"), [sym(">="), sym("result"), 0], [sym("sys-void"), sym("close"), sym("result")]],
                         [sym("ret"), sym("wake")]
                     ]
                 ],
                 [
                     sym("let"),
-                    [[sym("f"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32]]],
+                    [
+                        [sym("f"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 32]],
+                        [sym("res"), sym("i64"), sym("result")]
+                    ],
                     [
                         sym("if"),
                         [sym("!="), sym("terminal"), 0],
                         [
                             sym("progn"),
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 24, 0],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32, [sym("and"), sym("f"), -50]]
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("a")], 32, [sym("and"), sym("f"), -114]],
+                            [
+                                sym("if"),
+                                [sym("and"), [sym("!="), [sym("and"), sym("f"), 64], 0], [sym(">="), sym("res"), 0]],
+                                [sym("progn"), [sym("sys-void"), sym("close"), sym("res")], [sym("set!"), sym("res"), -24]]
+                            ]
                         ]
                     ],
                     [
@@ -1494,7 +1507,12 @@ def xa_acr_upb_accept_cqe_routines():
                                 sym("let-mv"),
                                 [[sym("w"), sym("i64")], [sym("_taken"), sym("i64")]],
                                 [sym("call"), "rt_acr_upb_accept_deliver_locked", sym("sb"), sym("fd"), sym("res"), 0, sym("wake")],
-                                [sym("set!"), sym("wake"), sym("w")]
+                                [
+                                    sym("let-mv"),
+                                    [[sym("retry"), sym("i64")], [sym("_taken"), sym("i64")]],
+                                    [sym("call"), "rt_acr_upb_accept_deliver_locked", sym("sb"), sym("fd"), -1000, 1, sym("w")],
+                                    [sym("set!"), sym("wake"), sym("retry")]
+                                ]
                             ]
                         ]
                     ]
@@ -3737,7 +3755,7 @@ def xa_acr_upb_cancel_routines():
                 sym("if"),
                 [
                     sym("or"),
-                    [sym("u>"), sym("which"), 38],
+                    [sym("u>"), sym("which"), 39],
                     [
                         sym("=="),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0],
@@ -3820,10 +3838,16 @@ def xa_acr_upb_cancel_routines():
                                 [sym("and"), [sym(">="), sym("which"), 27], [sym("!="), sym("r"), 0]],
                                 [
                                     sym("if"),
-                                    [sym("=="), sym("which"), 37],
+                                    [sym("or"), [sym("=="), sym("which"), 37], [sym("=="), sym("which"), 39]],
                                     [
                                         sym("progn"),
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4232, 1],
+                                        [
+                                            sym("store"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), sym("r")],
+                                            4232,
+                                            [sym("if"), [sym("=="), sym("which"), 39], 2, 1]
+                                        ],
                                         [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
                                     ],
                                     [
