@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -52,6 +52,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -141,6 +142,28 @@ func xaAirRtPalConcat(groups any) any {
 	return reverse(xaAirRtPalConcatRev(groups, nil))
 }
 
+// Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
+// local
+func xaAirRtPalU64Bytes(v any, k any, acc any) any {
+	if (k <= 0) {
+		return reverse(acc)
+	} else {
+		q := alDiv(v, 256)
+		return xaAirRtPalU64Bytes(q, (k - 1), alCons((v - (q * 256)), acc))
+	}
+}
+
+// Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes.
+// local
+func xaAirRtPalU64sBytes(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		bs := xaAirRtPalU64Bytes(alHead(xs), 8, nil)
+		return xaAirRtPalU64sBytes(alTail(xs), xaRevPrepend(bs, acc))
+	}
+}
+
 // Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
 // futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 func xaAirRtPalData() any {
@@ -169,6 +192,32 @@ func xaAirRtPalData() any {
 		[]any{alSym("data"), "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"},
 		[]any{alSym("data"), "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"},
 		[]any{alSym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"},
+		[]any{
+			alSym("data"),
+			"rt_d_pow10_16",
+			"raw",
+			xaAirRtPalU64sBytes(
+				[]any{
+					4607182418800017408,
+					4621819117588971520,
+					4636737291354636288,
+					4652007308841189376,
+					4666723172467343360,
+					4681608360884174848,
+					4696837146684686336,
+					4711630319722168320,
+					4726483295884279808,
+					4741671816366391296,
+					4756540486875873280,
+					4771362005757984768,
+					4786511204640096256,
+					4801453603149578240,
+					4816244402031689728,
+					4831355200913801216,
+				},
+				nil,
+			),
+		},
 		[]any{alSym("data"), "rt_d_lib_init_fail", "string", "alien_lib_init: initialization failed"},
 		[]any{
 			alSym("data"),

@@ -808,7 +808,7 @@ func xaBeX64RcsDefMask(ins any, lblToBid any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 3, 5, 6, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 51, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179:
+	case 0, 3, 5, 6, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 51, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181:
 		return 0
 	case 7, 8:
 		if ((!(lblToBid == nil)) && (!(alGet(lblToBid, nth(1, ins)) == nil))) {
@@ -962,7 +962,7 @@ func xaBeX64RcsSubstIns(ins any, remapM any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 103, 104, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179:
+	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 103, 104, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179, 180, 181:
 		return ins
 	case 1:
 		d := xaBeX64RcsR(nth(1, ins), remapM)
@@ -1108,7 +1108,30 @@ func xaBeX64RcsCanStripFrameP(xs any, seenPro any) any {
 				(op == 54) ||
 				(op == 55) ||
 				(op == 68) ||
-				(op == 75)) {
+				(op == 75) ||
+				(op == 82) ||
+				(op == 83) ||
+				(op == 85) ||
+				(op == 86) ||
+				(op == 87) ||
+				(op == 88) ||
+				(op == 89) ||
+				(op == 90) ||
+				(op == 91) ||
+				(op == 94) ||
+				(op == 99) ||
+				(op == 100) ||
+				(op == 101) ||
+				(op == 102) ||
+				(op == 116) ||
+				(op == 117) ||
+				(op == 118) ||
+				(op == 119) ||
+				(op == 152) ||
+				(op == 168) ||
+				(op == 179) ||
+				(op == 180) ||
+				(op == 181)) {
 				return xaBeX64RcsCanStripFrameP(alTail(xs), seenPro)
 			} else if ((op == 57) ||
 				(op == 58) ||
@@ -1117,9 +1140,22 @@ func xaBeX64RcsCanStripFrameP(xs any, seenPro any) any {
 				(op == 65) ||
 				(op == 66) ||
 				(op == 67) ||
+				(op == 80) ||
+				(op == 84) ||
+				(op == 93) ||
+				(op == 96) ||
+				(op == 98) ||
+				(op == 115) ||
 				(op == 137) ||
-				(op == 138)) {
+				(op == 138) ||
+				(op == 151)) {
 				if ((nth(1, ins) == 4) || (nth(1, ins) == 5)) {
+					return nil
+				} else {
+					return xaBeX64RcsCanStripFrameP(alTail(xs), seenPro)
+				}
+			} else if ((op == 79) || (op == 81) || (op == 92) || (op == 95) || (op == 97) || (op == 114)) {
+				if ((nth(2, ins) == 4) || (nth(2, ins) == 5)) {
 					return nil
 				} else {
 					return xaBeX64RcsCanStripFrameP(alTail(xs), seenPro)
@@ -1189,12 +1225,17 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 	if ((ir == nil) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
 		alTruthy(xaBeX64FrCountedP(fr)) ||
-		(xaBeX64FrSavedRawOffs(fr) == nil) ||
 		(!(xaBeX64FrProfFid(fr) == nil)) ||
 		alTruthy(xaBeX64FrHasSimd(fr)) ||
 		(xaBeX64FrAllocaBase(fr) < 0) ||
 		alTruthy(hasFpGetP)) {
 		return ir
+	} else if (xaBeX64FrSavedRawOffs(fr) == nil) {
+		if alTruthy(xaBeX64RcsCanStripFrameP(ir, nil)) {
+			return xaBeX64RcsStripFrame(ir, nil, nil)
+		} else {
+			return ir
+		}
 	} else {
 		sb := xaBeX64RcsBuildSaved(xaBeX64FrSavedRawOffs(fr), nil, map[any]any{}, 0)
 		csList := nth(0, sb)

@@ -1546,7 +1546,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 179)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 181)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))

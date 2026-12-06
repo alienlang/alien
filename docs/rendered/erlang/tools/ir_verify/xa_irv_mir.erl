@@ -758,11 +758,11 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 179) orelse
+                (Op > 181) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..179: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..181: " ++ al_str(Op));
                 false -> case ((Op =:= 177) orelse (Op =:= 178)) of
                     true -> case (not ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))))) of
                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid FSGSBASE reg operand in op " ++ al_str(Op));
@@ -900,7 +900,8 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
                                                                                 (Op =:= 158) orelse
                                                                                 (Op =:= 159) orelse
                                                                                 (Op =:= 160) orelse
-                                                                                (Op =:= 179)) of
+                                                                                (Op =:= 179) orelse
+                                                                                (Op =:= 181)) of
                                                                                 true -> case ((Alen =:= 3) andalso
                                                                                     al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
                                                                                     al_truthy(xav_reg_ok_p(al_nth(2, Ins)))) of
@@ -990,42 +991,53 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op,
                             end
                         end
                     end;
-                    false -> case ((Op =:= 16) andalso
-                        (Alen =:= 3) andalso
-                        al_truthy(xav_amir_foreign_code_lbl_p(al_nth(2, Ins), LocalLbls, FnEntries, CodeLbls))) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rip-relative reference to another function's internal code label: " ++ al_str(al_nth(2, Ins)));
-                        false -> case ((Op =:= 17) andalso
+                    false -> case (Op =:= 180) of
+                        true -> case (not ((Alen =:= 3) andalso
+                            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+                            al_truthy(xav_lbl_operand_ok_p(al_nth(2, Ins))))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-xrip operand in op 180");
+                            false -> case (not al_truthy(xav_amir_static_obj_lbl_p(al_nth(2, Ins), CodeLbls))) of
+                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden movdqu-xrip of a non-static-data label: " ++ al_str(al_nth(2, Ins)));
+                                false -> nil
+                            end
+                        end;
+                        false -> case ((Op =:= 16) andalso
                             (Alen =:= 3) andalso
-                            al_truthy(xav_amir_foreign_code_lbl_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))) of
-                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rip-relative reference to another function's internal code label: " ++ al_str(al_nth(1, Ins)));
-                            false -> case ((Op =:= 16) andalso
+                            al_truthy(xav_amir_foreign_code_lbl_p(al_nth(2, Ins), LocalLbls, FnEntries, CodeLbls))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rip-relative reference to another function's internal code label: " ++ al_str(al_nth(2, Ins)));
+                            false -> case ((Op =:= 17) andalso
                                 (Alen =:= 3) andalso
-                                (not al_truthy(xav_amir_rrip_val_lbl_p(al_nth(2, Ins), CodeLbls))) andalso
-                                (not al_truthy(xav_amir_rrip_raw_lbl_p(al_nth(2, Ins), CodeLbls)))) of
-                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden mov-rrip of a label that is no value slot, flag or counter: " ++ al_str(al_nth(2, Ins)));
-                                false -> case ((Op =:= 17) andalso
+                                al_truthy(xav_amir_foreign_code_lbl_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))) of
+                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rip-relative reference to another function's internal code label: " ++ al_str(al_nth(1, Ins)));
+                                false -> case ((Op =:= 16) andalso
                                     (Alen =:= 3) andalso
-                                    (not (is_list(al_nth(1, Ins)) andalso al_truthy(xav_str_starts_with_p(al_nth(1, Ins), "xpc_"))))) of
-                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden mov-ripr to a label that is no profiling counter: " ++ al_str(al_nth(1, Ins)));
-                                    false -> case ((Op =:= 47) andalso
-                                        (Alen =:= 2) andalso
-                                        al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))) andalso
-                                        (al_truthy(begin
-                                                K = xav_lbl_key(al_nth(1, Ins)),
-                                                (maps:is_key(K, CodeLbls) andalso (not maps:is_key(K, FnEntries)))
-                                            end) orelse
-                                            al_truthy(xav_amir_forbid_lrip_p(al_nth(1, Ins), LocalLbls)) orelse
-                                            (not al_truthy(xav_amir_lrip_lbl_ok_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))))) of
-                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": quad-label data word names a non-entry code label or forbidden runtime label: " ++ al_str(al_nth(1, Ins)));
-                                        false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                                    (not al_truthy(xav_amir_rrip_val_lbl_p(al_nth(2, Ins), CodeLbls))) andalso
+                                    (not al_truthy(xav_amir_rrip_raw_lbl_p(al_nth(2, Ins), CodeLbls)))) of
+                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden mov-rrip of a label that is no value slot, flag or counter: " ++ al_str(al_nth(2, Ins)));
+                                    false -> case ((Op =:= 17) andalso
+                                        (Alen =:= 3) andalso
+                                        (not (is_list(al_nth(1, Ins)) andalso al_truthy(xav_str_starts_with_p(al_nth(1, Ins), "xpc_"))))) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden mov-ripr to a label that is no profiling counter: " ++ al_str(al_nth(1, Ins)));
+                                        false -> case ((Op =:= 47) andalso
                                             (Alen =:= 2) andalso
-                                            al_truthy(xav_amir_internal_unwind_p(al_nth(1, Ins)))) of
-                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to internal runtime unwind trampoline: " ++ al_str(al_nth(1, Ins)));
+                                            al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))) andalso
+                                            (al_truthy(begin
+                                                    K = xav_lbl_key(al_nth(1, Ins)),
+                                                    (maps:is_key(K, CodeLbls) andalso (not maps:is_key(K, FnEntries)))
+                                                end) orelse
+                                                al_truthy(xav_amir_forbid_lrip_p(al_nth(1, Ins), LocalLbls)) orelse
+                                                (not al_truthy(xav_amir_lrip_lbl_ok_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))))) of
+                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": quad-label data word names a non-entry code label or forbidden runtime label: " ++ al_str(al_nth(1, Ins)));
                                             false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
                                                 (Alen =:= 2) andalso
-                                                al_truthy(xav_amir_rt_data_lbl_p(al_nth(1, Ins)))) of
-                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to a runtime data label: " ++ al_str(al_nth(1, Ins)));
-                                                false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                al_truthy(xav_amir_internal_unwind_p(al_nth(1, Ins)))) of
+                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to internal runtime unwind trampoline: " ++ al_str(al_nth(1, Ins)));
+                                                false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                                                    (Alen =:= 2) andalso
+                                                    al_truthy(xav_amir_rt_data_lbl_p(al_nth(1, Ins)))) of
+                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to a runtime data label: " ++ al_str(al_nth(1, Ins)));
+                                                    false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                end
                                             end
                                         end
                                     end

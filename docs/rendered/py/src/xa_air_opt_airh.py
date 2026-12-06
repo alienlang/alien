@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2976,17 +2976,157 @@ def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, 
         __th_4 = map_put(extra_blks_m, next_bid, __th_3)
         return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), __th_4)
 
-# Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
-def xa_air_opt_h_inline_post_params(dsts, facts, acc):
+# Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
+def xa_air_opt_h_op_proven_fix_p(opnd, valtbl):
+    tag = xa_air_v_op_tag(opnd)
+    if al_eq(tag, sym("imm-i")):
+        v = xa_air_v_op_arg1(opnd)
+        return ((xa_air_l_fixnum_fits(v) if (not f64p(v)) else None) if numberp(v) else None)
+    elif al_eq(tag, sym("var")):
+        return xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(opnd), valtbl), "fix")
+    else:
+        return None
+
+# Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits).
+def xa_air_opt_h_mkbs(n, v, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_air_opt_h_mkbs(al_wrap((n - 1)), v, cons(v, acc))
+
+# Pairwise-AND of two equal-length boolean lists.
+def xa_air_opt_h_and_bools(xs, ys, acc):
+    if ((xs is None) or (ys is None)):
+        return reverse(acc)
+    else:
+        return xa_air_opt_h_and_bools(tail(xs), tail(ys), cons((head(ys) if al_truthy(head(xs)) else None), acc))
+
+# Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil.
+def xa_air_opt_h_ret_args_fix(args, valtbl, i, nrets, acc):
+    if (i >= nrets):
+        return reverse(acc)
+    else:
+        a = (nth(i, args) if (i < xa_list_len(args)) else None)
+        return xa_air_opt_h_ret_args_fix(args, valtbl, al_wrap((i + 1)), nrets, cons((xa_air_opt_h_op_proven_fix_p(a, valtbl) if (not (a is None)) else None), acc))
+
+# Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable.
+def xa_air_opt_h_ret_slot_fix(term, valtbl, fn_fix_map, nrets):
+    op = str(xa_air_term_op(term))
+    args = xa_air_term_args(term)
+    if al_equal(op, "ret"):
+        return xa_air_opt_h_ret_args_fix(args, valtbl, 0, nrets, None)
+    elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
+        cn = (
+            str(xa_air_v_op_arg1(head(args)))
+            if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else None
+        )
+        entry = (None if (cn is None) else fn_fix_map.get(cn))
+        if ((not (entry is None)) and al_num_eq(xa_list_len(entry), nrets)):
+            return entry
+        else:
+            return None
+    else:
+        return None
+
+# Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
+# terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
+def xa_air_opt_h_fn_slot_fix_visit_blks(blocks, b, nb, valtbl, fn_fix_map, nrets, acc):
+    if (b >= nb):
+        if (acc is None):
+            return xa_air_opt_h_mkbs(nrets, None, None)
+        else:
+            return acc
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        op = (None if (term is None) else str(xa_air_term_op(term)))
+        if ((op is None) or al_equal(op, "jump") or al_equal(op, "br") or al_equal(op, "switch")):
+            return xa_air_opt_h_fn_slot_fix_visit_blks(blocks, al_wrap((b + 1)), nb, valtbl, fn_fix_map, nrets, acc)
+        elif (al_equal(op, "ret") or al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
+            this = xa_air_opt_h_ret_slot_fix(term, valtbl, fn_fix_map, nrets)
+            this2 = (xa_air_opt_h_mkbs(nrets, None, None) if (this is None) else this)
+            nacc = (this2 if (acc is None) else xa_air_opt_h_and_bools(acc, this2, None))
+            return xa_air_opt_h_fn_slot_fix_visit_blks(blocks, al_wrap((b + 1)), nb, valtbl, fn_fix_map, nrets, nacc)
+        else:
+            return xa_air_opt_h_mkbs(nrets, None, None)
+
+# Seeds GFP with all-true booleans for every local fn with at least one return.
+def xa_air_opt_h_fn_slot_fix_init(funcs, acc):
+    if (funcs is None):
+        return acc
+    else:
+        fn = head(funcs)
+        nrets = xa_list_len(xa_air_fn_rets(fn))
+        return xa_air_opt_h_fn_slot_fix_init(tail(funcs), (
+            acc
+            if (nrets <= 0)
+            else map_put(acc, xa_air_fn_name(fn), xa_air_opt_h_mkbs(nrets, True, None))
+        ))
+
+# One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
+def xa_air_opt_h_fn_slot_fix_iter(funcs, acc, chg, prev_map):
+    if (funcs is None):
+        return cons(acc, chg)
+    else:
+        fn = head(funcs)
+        nrets = xa_list_len(xa_air_fn_rets(fn))
+        if (nrets <= 0):
+            return xa_air_opt_h_fn_slot_fix_iter(tail(funcs), acc, chg, prev_map)
+        else:
+            bs = xa_air_opt_h_fn_slot_fix_visit_blks(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)), xa_air_fn_valtbl(fn), prev_map, nrets, None)
+            name = xa_air_fn_name(fn)
+            diff = al_bool((not al_equal(prev_map.get(name), bs)))
+            return xa_air_opt_h_fn_slot_fix_iter(tail(funcs), map_put(acc, name, bs), (chg if al_truthy(chg) else diff), prev_map)
+
+# Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
+# bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
+# function whose matching slot is not proven fix.
+def xa_air_opt_h_fn_slot_fix_fp(funcs, prev, iter, maxi):
+    if (iter >= maxi):
+        return {}
+    else:
+        r = xa_air_opt_h_fn_slot_fix_iter(funcs, {}, None, prev)
+        if (not al_truthy(tail(r))):
+            return head(r)
+        else:
+            return xa_air_opt_h_fn_slot_fix_fp(funcs, head(r), al_wrap((iter + 1)), maxi)
+
+# Public builder: returns the converged fn-slot-fix-map keyed by local fn name.
+def xa_air_opt_h_fn_slot_fix_build(funcs):
+    return xa_air_opt_h_fn_slot_fix_fp(funcs, xa_air_opt_h_fn_slot_fix_init(funcs, {}), 0, 8)
+
+# Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+def xa_air_opt_h_inline_mv_slot_facts(fix_bs, dsts, acc):
+    if (dsts is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_h_inline_mv_slot_facts((tail(fix_bs) if pairp(fix_bs) else None), tail(dsts), cons((["fix"] if (pairp(fix_bs) and al_truthy(head(fix_bs))) else None), acc))
+
+# Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
+# multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
+def xa_air_opt_h_inline_post_slot_facts(dsts, callee_name, fn_fix_m, scalar_facts):
+    if (dsts is None):
+        return None
+    elif (tail(dsts) is None):
+        return [scalar_facts]
+    else:
+        return xa_air_opt_h_inline_mv_slot_facts(fn_fix_m.get(callee_name), dsts, None)
+
+# Makes one continuation parameter per call result; `per-slot-facts` lists the facts attached to each dst in
+# order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
+# `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
+def xa_air_opt_h_inline_post_params(dsts, per_slot_facts, acc):
     if (dsts is None):
         return reverse(acc)
     else:
         d0 = head(dsts)
-        return xa_air_opt_h_inline_post_params(tail(dsts), None, cons([xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), facts], acc))
+        sf = (head(per_slot_facts) if pairp(per_slot_facts) else None)
+        return xa_air_opt_h_inline_post_params(tail(dsts), (tail(per_slot_facts) if pairp(per_slot_facts) else None), cons([xa_air_v_dst_name(d0), xa_air_v_dst_type(d0), sf], acc))
 
 # Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 # types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, acc, chg):
+def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, acc, chg):
     if (i >= n):
         return [
             xa_air_list_to_vec(reverse(acc)),
@@ -3032,7 +3172,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
             else None
         )
         if (callee is None):
-            return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (chg if al_truthy(chg) else sub_chg))
+            return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (chg if al_truthy(chg) else sub_chg))
         else:
             callee_caps = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(callee))
             cargs = tail(args)
@@ -3065,7 +3205,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 else None
             )
             if (can_inline is None):
-                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (chg if al_truthy(chg) else sub_chg))
+                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, cons(ins, acc), (chg if al_truthy(chg) else sub_chg))
             elif al_num_eq(cnb, 1):
                 cinsts = xa_air_blk_insts(cblk0)
                 cni = al_len(cinsts)
@@ -3076,7 +3216,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 srets = xa_air_opt_h_inline_subst_ops(ret_args, nth(3, cl), None)
                 br = xa_air_opt_h_inline_bind_rets(dsts, srets, csrc, ret_subst, nth(4, cl), 0)
                 net_added = al_wrap((al_wrap((cni + al_wrap((nth(5, bp) + nth(2, br))))) - 1))
-                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, nth(0, cl), nth(1, cl), nth(2, cl), used_bnames, b_cnt, next_bid, nth(0, br), al_wrap((added + net_added)), blks_m, extra_blks_m, nth(1, br), True)
+                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, cur_bid, cur_bname, cur_bparams, cur_battrs, orig_nb, nth(0, cl), nth(1, cl), nth(2, cl), used_bnames, b_cnt, next_bid, nth(0, br), al_wrap((added + net_added)), blks_m, extra_blks_m, nth(1, br), True)
             else:
                 csrc = xa_air_inst_src(ins)
                 bp = xa_air_opt_h_inline_bind_params(cparams, cargs, csrc, used_names, cur_vt, cnt, {}, acc, 0)
@@ -3115,19 +3255,19 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 ex2 = nth(5, clb)
                 post_bid = next_bid1
                 next_bid2 = al_wrap((post_bid + 1))
-                post_params = xa_air_opt_h_inline_post_params(dsts, (xa_air_inst_facts(ins) if (tail(dsts) is None) else None), None)
+                post_params = xa_air_opt_h_inline_post_params(dsts, xa_air_opt_h_inline_post_slot_facts(dsts, xa_air_fn_name(callee), fn_fix_m, xa_air_inst_facts(ins)), None)
                 net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))))
-                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, True)
+                return xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, True)
 
 # Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
-def xa_air_opt_h_inline_rpo_loop(rpo, blocks, orig_nb, caller_name, caller_caps, cand_map, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m):
+def xa_air_opt_h_inline_rpo_loop(rpo, blocks, orig_nb, caller_name, caller_caps, cand_map, fn_fix_m, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m):
     if (rpo is None):
         return [ret_subst, blks_m, extra_blks_m, next_bid]
     else:
         b = head(rpo)
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        ir = xa_air_opt_h_inline_insts(insts, 0, al_len(insts), caller_name, caller_caps, cand_map, b, xa_air_blk_name(blk), xa_air_blk_params(blk), xa_air_blk_attrs(blk), orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, None, None)
+        ir = xa_air_opt_h_inline_insts(insts, 0, al_len(insts), caller_name, caller_caps, cand_map, fn_fix_m, b, xa_air_blk_name(blk), xa_air_blk_params(blk), xa_air_blk_attrs(blk), orig_nb, used_names, cur_vt, cnt, used_bnames, b_cnt, next_bid, ret_subst, added, blks_m, extra_blks_m, None, None)
         ninsts = nth(0, ir)
         fin_bid = nth(1, ir)
         fin_bn = nth(2, ir)
@@ -3158,7 +3298,7 @@ def xa_air_opt_h_inline_rpo_loop(rpo, blocks, orig_nb, caller_name, caller_caps,
             else blks_m1
         )
         nex = (map_put(ex1, fin_bid, fin_blk) if (fin_bid >= orig_nb) else ex1)
-        return xa_air_opt_h_inline_rpo_loop(tail(rpo), blocks, orig_nb, caller_name, caller_caps, cand_map, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblks_m, nex)
+        return xa_air_opt_h_inline_rpo_loop(tail(rpo), blocks, orig_nb, caller_name, caller_caps, cand_map, fn_fix_m, u1, vt1, cnt1, ub1, bc1, nbid1, rsub1, add1, nblks_m, nex)
 
 # Converts a block vector into a reversed list for O(N) appending of newly cloned inline blocks.
 def xa_air_opt_vec_to_rev_list(v, i, n, acc):
@@ -3175,7 +3315,7 @@ def xa_air_opt_h_inline_append_extra(b, end_b, extra_blks_m, acc):
         return xa_air_opt_h_inline_append_extra(al_wrap((b + 1)), end_b, extra_blks_m, cons(extra_blks_m.get(b), acc))
 
 # Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
-def xa_air_opt_h_inline_fn(fn, cand_map):
+def xa_air_opt_h_inline_fn(fn, cand_map, fn_fix_m):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
     if (nb <= 0):
@@ -3186,7 +3326,7 @@ def xa_air_opt_h_inline_fn(fn, cand_map):
         used_bnames = xa_air_opt_h_inline_seed_bnames(blocks, 0, nb, {})
         caller_caps = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(fn))
         rpo = ([0] if al_num_eq(nb, 1) else head(xa_air_opt_blks_rpo(blocks, xa_air_fn_blkidx(fn))))
-        rr = xa_air_opt_h_inline_rpo_loop(rpo, blocks, nb, xa_air_fn_name(fn), caller_caps, cand_map, used_names, valtbl, 0, used_bnames, 0, nb, {}, 0, {}, {})
+        rr = xa_air_opt_h_inline_rpo_loop(rpo, blocks, nb, xa_air_fn_name(fn), caller_caps, cand_map, fn_fix_m, used_names, valtbl, 0, used_bnames, 0, nb, {}, 0, {}, {})
         ret_subst = nth(0, rr)
         blks_m = nth(1, rr)
         extra_blks_m = nth(2, rr)
@@ -3214,7 +3354,7 @@ def xa_air_opt_h_inline_fn(fn, cand_map):
             return xa_air_opt_rebuild_fn(fn, blks2)
 
 # Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
-def xa_air_opt_h_inline_fns_loop(fns, orig, cand_map, acc, chg):
+def xa_air_opt_h_inline_fns_loop(fns, orig, cand_map, fn_fix_m, acc, chg):
     if (fns is None):
         if al_truthy(chg):
             return reverse(acc)
@@ -3222,8 +3362,8 @@ def xa_air_opt_h_inline_fns_loop(fns, orig, cand_map, acc, chg):
             return orig
     else:
         fn = head(fns)
-        nfn = xa_air_opt_h_inline_fn(fn, cand_map)
-        return xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
+        nfn = xa_air_opt_h_inline_fn(fn, cand_map, fn_fix_m)
+        return xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, fn_fix_m, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
 # Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
 def xa_air_opt_h_fn_insts_have_call_p(insts, i, n):
@@ -3400,7 +3540,8 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
             if al_eq(devirt_fns, funcs)
             else xa_air_opt_h_inline_build_cands(devirt_fns, data_kinds, {})
         )
-        pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, None, None)
+        fix_m1 = xa_air_opt_h_fn_slot_fix_build(devirt_fns)
+        pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None)
         if al_eq(pass1, devirt_fns):
             return pass1
         else:
@@ -3411,10 +3552,11 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
                 else xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
             )
             cand_map3 = (cand_p1 if al_eq(devirt2, pass1) else xa_air_opt_h_inline_build_cands(devirt2, data_kinds, {}))
+            fix_m2 = xa_air_opt_h_fn_slot_fix_build(devirt2)
             if al_num_eq(al_len(cand_map3), 0):
                 return devirt2
             else:
-                return xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, None, None)
+                return xa_air_opt_h_inline_fns_loop(devirt2, devirt2, cand_map3, fix_m2, None, None)
 
 # Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 def xa_air_opt_h_known_clo_origin(opnd, caller):

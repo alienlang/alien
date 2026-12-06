@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -267,23 +267,6 @@ func xaBeX64LoadOpXmmTyped(op any, ety any, xreg any, locMap any, vmap any, fr a
 	}
 }
 
-// Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
-// 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
-// Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
-// local
-func xaBeX64PcmpgtbQ64(dst any, src any) any {
-	modrm := (192 | (alWrap(alShl((dst & 7), 3)) | (src & 7)))
-	if ((dst >= 8) || (src >= 8)) {
-		rex := (64 | (func() any { if (dst >= 8) { return 4 }; return 0 }() | func() any { if (src >= 8) { return 1 }; return 0 }()))
-		lo := (102 | (alWrap(alShl(rex, 8)) | (alWrap(alShl(15, 16)) | alWrap(alShl(100, 24)))))
-		hi := (modrm | 2035456)
-		return (lo | alWrap(alShl(hi, 32)))
-	} else {
-		lo := (6557542 | alWrap(alShl(modrm, 24)))
-		return (lo | alWrap(alShl(4202255, 32)))
-	}
-}
-
 // Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
 // (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
 // local
@@ -296,16 +279,6 @@ func xaBeX64VpcmpgtbQ64(dst any, src1 any, src2 any) any {
 	lo := (196 | (alWrap(alShl(b1, 8)) | (alWrap(alShl(b2, 16)) | alWrap(alShl(100, 24)))))
 	hi := (modrm | 2035456)
 	return (lo | alWrap(alShl(hi, 32)))
-}
-
-// Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work.
-// local
-func xaBeX64EmitXxOp(xxOp any, rD any, rS any, st any) any {
-	if alEq(xxOp, alSym("pcmpgtb")) {
-		return xaBeX64Emit([]any{46, xaBeX64PcmpgtbQ64(rD, rS)}, st)
-	} else {
-		return xaBeX64Emit([]any{xxOp, rD, rS}, st)
-	}
 }
 
 // Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
@@ -344,10 +317,10 @@ func xaBeX64EmitXmmBinopEx(xxOp any, dstXloc any, opA any, opB any, locMap any, 
 				__th_1 := s1
 				__th_2 := xaBeX64Emit([]any{116, rD, rD}, __th_1)
 				__th_3 := xaBeX64Emit([]any{116, t1, t1}, __th_2)
-				__th_4 := xaBeX64EmitXxOp(xxOp, rD, t1, __th_3)
+				__th_4 := xaBeX64Emit([]any{xxOp, rD, t1}, __th_3)
 				return xaBeX64Emit([]any{117, rD, rD}, __th_4)
 			} else {
-				return xaBeX64EmitXxOp(xxOp, rD, t1, s1)
+				return xaBeX64Emit([]any{xxOp, rD, t1}, s1)
 			}
 		}()
 		s3 := func() any {
@@ -364,13 +337,13 @@ func xaBeX64EmitXmmBinopEx(xxOp any, dstXloc any, opA any, opB any, locMap any, 
 		st1 := xaBeX64LoadOpXmmTyped(opA, ety, rD, locMap, vmap, fr, dataMap, st0)
 		st2 := func() any {
 			if (bx >= 0) {
-				return xaBeX64EmitXxOp(xxOp, rD, bx, st1)
+				return xaBeX64Emit([]any{xxOp, rD, bx}, st1)
 			} else {
 				t1 := xaBeX64PickXmmTemp([]any{rD})
 				__th_1 := st1
 				__th_2 := xaBeX64Emit([]any{stOp, 5, tmp1, t1}, __th_1)
 				__th_3 := xaBeX64LoadOpXmmTyped(opB, ety, t1, locMap, vmap, fr, dataMap, __th_2)
-				__th_4 := xaBeX64EmitXxOp(xxOp, rD, t1, __th_3)
+				__th_4 := xaBeX64Emit([]any{xxOp, rD, t1}, __th_3)
 				return xaBeX64Emit([]any{ldOp, t1, 5, tmp1}, __th_4)
 			}
 		}()
@@ -1064,8 +1037,8 @@ func xaBeX64ConstBcastRep64(ety any, imm any) any {
 	}
 }
 
-// Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
-// avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
+// Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+// avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 // local
 func xaBeX64EmitConstV16Load(rep64 any, tx any, st any) any {
 	lp := xaBeX64NewDataLbl("xbx_vb16_", st)
@@ -1078,9 +1051,7 @@ func xaBeX64EmitConstV16Load(rep64 any, tx any, st any) any {
 		__th_4 := xaCmodEmitData([]any{46, rep64}, __th_3)
 		return xaCmodEmitData([]any{46, rep64}, __th_4)
 	}()
-	__th_1 := []any{nth(0, st1), nth(1, st1), cm1}
-	__th_2 := xaBeX64Emit([]any{15, 11, lbl}, __th_1)
-	return xaBeX64Emit([]any{81, tx, 11, 0}, __th_2)
+	return xaBeX64Emit([]any{180, tx, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
 }
 
 // Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
@@ -1441,20 +1412,7 @@ func xaBeX64EmitVBinop(opstr any, d0Xloc any, args any, valtbl any, locMap any, 
 	} else if (alEqual(opstr, "v.cmpeq") && alEqual(ety, "i8") && (lanes == 16)) {
 		return xaBeX64EmitXmmBinopEx(82, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", nil, true)
 	} else if (alEqual(opstr, "v.cmpgt") && alEqual(ety, "i8") && (lanes == 16)) {
-		return xaBeX64EmitXmmBinopEx(
-			alSym("pcmpgtb"),
-			d0Xloc,
-			opA,
-			opB,
-			locMap,
-			vmap,
-			fr,
-			dataMap,
-			st,
-			"i64",
-			nil,
-			true,
-		)
+		return xaBeX64EmitXmmBinopEx(181, d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st, "i64", nil, true)
 	} else {
 		return xaBeX64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
 	}
@@ -2330,7 +2288,7 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			}
 		} else if alEqual(opstr, "v.cmpgt") {
 			if alEqual(ety, "i8") {
-				return alSym("pcmpgtb")
+				return 181
 			} else {
 				return nil
 			}
@@ -2368,15 +2326,15 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 			return xaBeX64Emit([]any{opc, dx, ax, bx}, st)
 		}
 	} else if (dx == ax) {
-		return xaBeX64EmitXxOp(opc, dx, bx, st)
+		return xaBeX64Emit([]any{opc, dx, bx}, st)
 	} else if (!(dx == bx)) {
 		__th_1 := st
 		__th_2 := xaBeX64Emit([]any{152, dx, ax}, __th_1)
-		return xaBeX64EmitXxOp(opc, dx, bx, __th_2)
+		return xaBeX64Emit([]any{opc, dx, bx}, __th_2)
 	} else if (alEqual(opstr, "v.cmpgt") || (alTruthy(xaBeX64VFloatP(ety)) && (!(alEqual(opstr, "v.or"))))) {
 		return nil
 	} else {
-		return xaBeX64EmitXxOp(opc, dx, ax, st)
+		return xaBeX64Emit([]any{opc, dx, ax}, st)
 	}
 }
 

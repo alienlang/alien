@@ -2294,7 +2294,7 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
         let ok_ent = ((flen == 5) || (flen == 6));
         let ngc = (if al_truthy(&(ok_ent)) { nth(1, fe) } else { 0 });
         let e = (if (!al_truthy(&(ok_ent))) { None } else { (if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) { concat((nth(0, fe)).to_string(), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", ngc.to_string()) } else { {
-            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 179);
+            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 181);
             if (!ie.is_none()) {
                 ie
             } else if (flen == 6) {

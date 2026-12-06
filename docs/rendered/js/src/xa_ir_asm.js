@@ -340,6 +340,8 @@ function xaOpIdM2(op) {
     return 151n;
   } else if (al_equal(op, "movdqa-xx")) {
     return 152n;
+  } else if (al_equal(op, "movdqu-xrip")) {
+    return 180n;
   } else {
     return xaOpIdBad(op);
   }
@@ -372,6 +374,8 @@ function xaOpIdP(op) {
     return 154n;
   } else if (al_equal(op, "paddb-xx")) {
     return 179n;
+  } else if (al_equal(op, "pcmpgtb-xx")) {
+    return 181n;
   } else if (al_equal(op, "pshufd-xxi")) {
     return 155n;
   } else if (al_equal(op, "pshufb-xx")) {
@@ -2591,6 +2595,8 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 176n:
     case 178n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return null;
     }
@@ -3950,6 +3956,8 @@ function xaGcdRegpos(op) {
     case 175n:
     case 176n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return null;
     }
@@ -5662,6 +5670,14 @@ function xaGasInstHigh(op, ins) {
     case 178n:
     {
       return xaCat3("  wrgsbase ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 180n:
+    {
+      return xaCat5("  movdqu ", xaXmmName(nth(1n, ins)), ", xmmword ptr [rip + ", xaGasLbl(nth(2n, ins)), "]\n");
+    }
+    case 181n:
+    {
+      return xaGasXx("  pcmpgtb ", nth(1n, ins), nth(2n, ins));
     }
     default:
     {

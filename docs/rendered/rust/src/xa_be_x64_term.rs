@@ -3253,8 +3253,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
-            cons(concat("opcode out of range 0..179 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
+            cons(concat("opcode out of range 0..181 at #", idx.to_string()), errs)
         } else if ((op == 177) || (op == 178)) {
             if al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) {
                 errs
@@ -3302,7 +3302,7 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             } else {
                 cons(concat("invalid shift/rot imm operand at #", idx.to_string()), errs)
             }
-        } else if ((op == 15) || (op == 16)) {
+        } else if ((op == 15) || (op == 16) || (op == 180)) {
             if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) && (!(nth(2, ins)).is_none())) {
                 errs
             } else {
@@ -3428,7 +3428,8 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
         (op == 169) ||
         (op == 170) ||
         (op == 173) ||
-        (op == 179)) {
+        (op == 179) ||
+        (op == 181)) {
         if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins))))) {
             errs

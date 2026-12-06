@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -22,6 +22,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -73,6 +81,24 @@ def xa_air_rt_pal_concat_rev(groups, acc):
 def xa_air_rt_pal_concat(groups):
     return reverse(xa_air_rt_pal_concat_rev(groups, None))
 
+# Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
+# local
+def xa_air_rt_pal_u64_bytes(v, k, acc):
+    if (k <= 0):
+        return reverse(acc)
+    else:
+        q = al_div(v, 256)
+        return xa_air_rt_pal_u64_bytes(q, (k - 1), cons((v - (q * 256)), acc))
+
+# Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes.
+# local
+def xa_air_rt_pal_u64s_bytes(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        bs = xa_air_rt_pal_u64_bytes(head(xs), 8, None)
+        return xa_air_rt_pal_u64s_bytes(tail(xs), xa_rev_prepend(bs, acc))
+
 # Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
 # futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 def xa_air_rt_pal_data():
@@ -101,6 +127,29 @@ def xa_air_rt_pal_data():
         [sym("data"), "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
         [sym("data"), "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
         [sym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+        [
+            sym("data"),
+            "rt_d_pow10_16",
+            "raw",
+            xa_air_rt_pal_u64s_bytes([
+                4607182418800017408,
+                4621819117588971520,
+                4636737291354636288,
+                4652007308841189376,
+                4666723172467343360,
+                4681608360884174848,
+                4696837146684686336,
+                4711630319722168320,
+                4726483295884279808,
+                4741671816366391296,
+                4756540486875873280,
+                4771362005757984768,
+                4786511204640096256,
+                4801453603149578240,
+                4816244402031689728,
+                4831355200913801216
+            ], None)
+        ],
         [sym("data"), "rt_d_lib_init_fail", "string", "alien_lib_init: initialization failed"],
         [
             sym("data"),

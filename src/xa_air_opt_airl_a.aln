@@ -2125,6 +2125,19 @@
         (t nil)))
     nil))
 
+;; Extracts an SSA var name from `(nth k args)` when the operand is `'var`, else nil. Used to record proven
+;; non-null pointer slots on return from verified FFI runtime calls.
+(def xa-air-opt-l-sbpos-nth-var-name (args k)
+  (let ((n (xa-list-len args)))
+    (if (fx< k n)
+      (let ((a (nth k args)))
+        (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'var)) (xa-air-v-op-arg1 a) nil))
+      nil)))
+
+;; Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
+(def xa-air-opt-l-sbpos-maybe-put (m v)
+  (if (null v) m (put m v t)))
+
 ;; Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
 (def xa-air-opt-l-sbpos-rt-nz-args (rtn args zero-m nz-m)
   (let* ((a1 (if (pairp (cdr args)) (nth 1 args) nil))
@@ -2146,6 +2159,12 @@
          (if (and (not (null a3)) (eq (xa-air-v-op-tag a3) 'var))
            (put m1 (xa-air-v-op-arg1 a3) t)
            m1)))
+      ;; `rt_ffi_scan_copy_json_str` / `rt_ffi_parse_i64_to` / `rt_ffi_parse_f64_to`: the first (`a1`) and fourth
+      ;; (`a4`, slot 3) user args are verified non-null pointer slots on normal return; propagate as nz facts.
+      ((or (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
+           (equal rtn "rt_ffi_parse_f64_to"))
+       (let ((m1 (put nz-m p1 t)))
+         (xa-air-opt-l-sbpos-maybe-put m1 (xa-air-opt-l-sbpos-nth-var-name args 4))))
       ((or (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_write_u8")
            (equal rtn "rt_ffi_read_i64") (equal rtn "rt_ffi_write_i64")
            (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64"))
@@ -2155,6 +2174,24 @@
            (put nz-m p1 t)
            nz-m)))
       (t nz-m))))
+
+;; True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word` and any
+;; instruction whose refinement facts already carry the "fix" bit (e.g. `call.rt` with a proven fix return
+;; or a prior `h.check fix` forwarded from AIR-H).
+(def xa-air-opt-l-sbpos-def-adds-fix-p (op ins)
+  (or (equal op "l.fix.word")
+      (xa-air-v-has-fact-p (xa-air-inst-facts ins) "fix")))
+
+;; Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
+;; so closed-world guard-elided `i64`/fixnum params participate in the `(l.gt (l.val.bits p) 0)` fold.
+(def xa-air-opt-l-sbpos-init-fix-v-params (params acc)
+  (if (null params)
+    acc
+    (let ((p (car params)))
+      (xa-air-opt-l-sbpos-init-fix-v-params (cdr params)
+        (if (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
+          (put acc (xa-air-v-param-name p) t)
+          acc)))))
 
 ;; Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
 (def xa-air-opt-l-sbpos-prescan-insts (insts i n has-cand zero-m vb-m a7-m fix-m gt0-m)
@@ -2269,7 +2306,9 @@
            (dsts (xa-air-inst-dsts ins))
            (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
            (args (xa-air-inst-args ins))
-           (attrs (xa-air-inst-attrs ins)))
+           (attrs (xa-air-inst-attrs ins))
+           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins))
+                    (put fix-v d0 t) fix-v)))
       (cond
         ((and (not (null d0)) (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
          (let* ((rtn (str (xa-air-v-op-arg1 (car args))))
@@ -2342,17 +2381,22 @@
           (xa-air-opt-l-sbpos-meet-preds (cdr ps) dst-b blocks out-m blkidx info
             (xa-air-opt-l-sbpos-meet acc es)))))))
 
+;; Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
+;; immutable parameter facts hold on every reachable block including handlers.
+(def xa-air-opt-l-sbpos-bot-init (init-fix-v)
+  (list nil (map) (map) (map) init-fix-v))
+
 ;; Runs one RPO fixpoint sweep, updating `in-m` and `out-m` and tracking whether any block's entry state changed.
-(def xa-air-opt-l-sbpos-solve-rpo (rpo blocks preds blkidx info in-m out-m chg)
+(def xa-air-opt-l-sbpos-solve-rpo (rpo blocks preds blkidx info init-bot in-m out-m chg)
   (if (null rpo)
     (list in-m out-m chg)
     (let* ((b (car rpo))
            (ps (get preds b))
            (st-in (cond
-                    ((or (fx= b 0) (eq ps 'handler) (null ps)) (xa-air-opt-l-sbpos-bot))
+                    ((or (fx= b 0) (eq ps 'handler) (null ps)) init-bot)
                     (t
                      (let ((m (xa-air-opt-l-sbpos-meet-preds ps b blocks out-m blkidx info 'top)))
-                       (if (eq m 'top) (xa-air-opt-l-sbpos-bot) m)))))
+                       (if (eq m 'top) init-bot m)))))
            (prev-in (get in-m b))
            (bchg (or (null prev-in) (not (xa-air-opt-l-sbpos-state-eq-p prev-in st-in))))
            (insts (xa-air-blk-insts (vec-ref blocks b)))
@@ -2361,19 +2405,19 @@
                          (nth 0 st-in) (nth 1 st-in) (nth 2 st-in) (nth 3 st-in) (nth 4 st-in)
                          (map) (map) (nth 1 info))
                        (get out-m b))))
-      (xa-air-opt-l-sbpos-solve-rpo (cdr rpo) blocks preds blkidx info
+      (xa-air-opt-l-sbpos-solve-rpo (cdr rpo) blocks preds blkidx info init-bot
         (if bchg (put in-m b st-in) in-m)
         (if bchg (put out-m b out-pair) out-m)
         (or chg bchg)))))
 
 ;; Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
-(def xa-air-opt-l-sbpos-fixpoint (iter max-iter rpo blocks preds blkidx info in-m out-m)
+(def xa-air-opt-l-sbpos-fixpoint (iter max-iter rpo blocks preds blkidx info init-bot in-m out-m)
   (if (fx>= iter max-iter)
     nil
-    (let ((r (xa-air-opt-l-sbpos-solve-rpo rpo blocks preds blkidx info in-m out-m nil)))
+    (let ((r (xa-air-opt-l-sbpos-solve-rpo rpo blocks preds blkidx info init-bot in-m out-m nil)))
       (if (not (nth 2 r))
         (nth 0 r)
-        (xa-air-opt-l-sbpos-fixpoint (fx+ iter 1) max-iter rpo blocks preds blkidx info (nth 0 r) (nth 1 r))))))
+        (xa-air-opt-l-sbpos-fixpoint (fx+ iter 1) max-iter rpo blocks preds blkidx info init-bot (nth 0 r) (nth 1 r))))))
 
 ;; True when `(signed-i64 v) > 0` is guaranteed by `pos-m`, `pos-v`, or `nz-v` + `fix-v`.
 (def xa-air-opt-l-sbpos-pos-proven-p (v pos-m pos-v nz-v fix-v vb-m)
@@ -2396,7 +2440,9 @@
            (args (xa-air-inst-args ins))
            (attrs (xa-air-inst-attrs ins))
            (zero-m (nth 1 info))
-           (vb-m (nth 2 info)))
+           (vb-m (nth 2 info))
+           (fix-v (if (and (not (null d0)) (xa-air-opt-l-sbpos-def-adds-fix-p op ins))
+                    (put fix-v d0 t) fix-v)))
       (cond
         ((and (not (null d0)) sb (equal op "l.eq")
               (let ((sbm (xa-air-opt-l-sbpos-var-imm args 2)))
@@ -2469,7 +2515,10 @@
           (let ((preds (xa-air-opt-gvn-preds rpo blocks blkidx (map))))
             (if (null preds)
               (cons blocks nil)
-              (let ((in-m (xa-air-opt-l-sbpos-fixpoint 0 8 rpo blocks preds blkidx info (map) (map))))
+              (let* ((init-fix-v (xa-air-opt-l-sbpos-init-fix-v-params
+                                   (xa-air-blk-params (vec-ref blocks 0)) (map)))
+                     (init-bot (xa-air-opt-l-sbpos-bot-init init-fix-v))
+                     (in-m (xa-air-opt-l-sbpos-fixpoint 0 8 rpo blocks preds blkidx info init-bot (map) (map))))
                 (if (null in-m)
                   (cons blocks nil)
                   (let ((blks-m (xa-air-opt-l-sbpos-rw-rpo rpo blocks in-m info (map) (map))))

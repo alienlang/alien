@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1509,6 +1509,119 @@ def xa_air_opt_st_ffi_cap_isolated_p():
         else None
     )
 
+# W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
+# returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
+# `nil` leaves that slot unproven (soundness negative).
+# local
+def xa_air_opt_st_w8a_fn_fix_map_p():
+    src = ("(air-module w8a_fix " + "(func mv_fix ((x i64)) -> (val val) " + "(block entry ((x i64)) (ret (i 1) (i 2)))) " + "(func mv_mix ((x i64)) -> (val val) " + "(block entry ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0)) " + "(block t0 () (ret (i 3) (i 4))) " + "(block f0 () (ret (i 5) nil))))")
+    p = xa_air_parse_str(src)
+    mod = (None if al_truthy(xa_air_err_p(p)) else tail(p))
+    funcs = (None if (mod is None) else xa_air_mod_funcs(mod))
+    fm = ({} if (funcs is None) else xa_air_opt_h_fn_slot_fix_build(funcs))
+    fix_bs = fm.get("mv_fix")
+    mix_bs = fm.get("mv_mix")
+    csrc = ("(air-module w8a_chain " + "(func f0 ((x i64)) -> (val val) (block e ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0b)) (block t0 () (ret (i 1) (i 2))) (block f0b () (tailcall (sym f1) x))) " + "(func f1 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f2) x))) " + "(func f2 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f3) x))) " + "(func f3 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f4) x))) " + "(func f4 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f5) x))) " + "(func f5 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f6) x))) " + "(func f6 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f7) x))) " + "(func f7 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f8) x))) " + "(func f8 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f9) x))) " + "(func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))")
+    cp = xa_air_parse_str(csrc)
+    cfm = (
+        None
+        if al_truthy(xa_air_err_p(cp))
+        else xa_air_opt_h_fn_slot_fix_build(xa_air_mod_funcs(tail(cp)))
+    )
+    f0_bs = ([True, True] if (cfm is None) else cfm.get("f0"))
+    return (
+        al_bool((not (fix_bs is None))) and
+        (
+            al_bool((not (mix_bs is None))) and
+            (
+                al_equal(fix_bs, [True, True]) and
+                (
+                    al_equal(mix_bs, [True, None]) and
+                    (al_bool((f0_bs is None)) or al_bool((not al_truthy(nth(1, f0_bs)))))
+                )
+            )
+        )
+    )
+
+# W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.
+# local
+def xa_air_opt_st_w8a_init_fix_v_p():
+    m = xa_air_opt_l_sbpos_init_fix_v_params(
+        [["p", sym("i64"), ["fix"]], ["q", sym("i64")], ["r", sym("val"), ["kind", "vec"]]],
+        {}
+    )
+    return (al_bool(al_num_eq(al_len(m), 1)) and al_bool(("p" in m)))
+
+# W8A regression: new FFI builtins (`rt_ffi_scan_copy_json_str`, `rt_ffi_parse_i64_to`,
+# `rt_ffi_parse_f64_to`) propagate nz facts on their pointer slots (slots 0 and 3).
+# local
+def xa_air_opt_st_w8a_rt_nz_args_p():
+    args = [
+        [sym("imm-sym"), "rt_ffi_scan_copy_json_str"],
+        [sym("var"), "p"],
+        [sym("var"), "i"],
+        [sym("var"), "n"],
+        [sym("var"), "dst"],
+        [sym("var"), "cap"],
+        [sym("var"), "pos"]
+    ]
+    m = xa_air_opt_l_sbpos_rt_nz_args("rt_ffi_scan_copy_json_str", args, {}, {})
+    args2 = [
+        [sym("imm-sym"), "rt_ffi_parse_i64_to"],
+        [sym("var"), "src"],
+        [sym("var"), "i"],
+        [sym("var"), "n"],
+        [sym("var"), "out"],
+        [sym("var"), "neg"]
+    ]
+    m2 = xa_air_opt_l_sbpos_rt_nz_args("rt_ffi_parse_i64_to", args2, {}, {})
+    args3 = [
+        [sym("imm-sym"), "rt_ffi_parse_f64_to"],
+        [sym("var"), "src"],
+        [sym("var"), "i"],
+        [sym("var"), "n"],
+        [sym("var"), "out"],
+        [sym("var"), "neg"]
+    ]
+    m3 = xa_air_opt_l_sbpos_rt_nz_args("rt_ffi_parse_f64_to", args3, {}, {})
+    return (
+        al_bool(("p" in m)) and
+        (
+            al_bool(("dst" in m)) and
+            (
+                al_bool(al_num_eq(al_len(m), 2)) and
+                (
+                    al_bool(("src" in m2)) and
+                    (
+                        al_bool(("out" in m2)) and
+                        (
+                            al_bool(al_num_eq(al_len(m2), 2)) and
+                            (al_bool(("src" in m3)) and (al_bool(("out" in m3)) and al_bool(al_num_eq(al_len(m3), 2))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# W8A regression: the `l.gt > 0` guard on a `(p i64)` param with `(facts fix)` folds to a b1 constant after
+# a gated FFI runtime call, because init-fix-v is now seeded from parameter facts.
+# local
+def xa_air_opt_st_w8a_sbpos_param_fold_p():
+    src = ("(air-module w8a_fold " + "(func f ((p i64 fix) (lo i64) (hi i64)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync) (caps ffi)) " + "(block entry ((p i64 fix) (lo i64) (hi i64)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (r0 val) (call.rt (sym rt_ffi_skip_json_ws) p lo hi) (cap ffi)) " + "(= (pb i64) (l.val.bits p)) (= (gt b1) (l.gt pb (i 0))) (br gt use cold)) " + "(block use () (ret (i 1))) (block cold () (ret (i 0)))))")
+    p = xa_air_parse_str(src)
+    r = (p if al_truthy(xa_air_err_p(p)) else xa_air_opt_l_mod(tail(p)))
+    fn = (None if al_truthy(xa_air_err_p(r)) else xa_air_opt_st_find_fn(tail(r), "f"))
+    return (
+        (
+            head(xa_air_verify_mod_opts(tail(r), True))
+            if al_num_eq(xa_air_opt_st_count_op(fn, "l.gt"), 0)
+            else None
+        )
+        if al_truthy(fn)
+        else None
+    )
+
 # Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 # local
 def xa_air_opt_st_ffi_mv_checks():
@@ -1536,7 +1649,11 @@ def xa_air_opt_st_ffi_mv_checks():
         xa_air_opt_st_check(xa_air_opt_st_mv_inline_p("val val", "(r val) (s val)", "", 0), "inline-two-results"),
         xa_air_opt_st_check(xa_air_opt_st_mv_inline_p("val val val", "(r val) (s val) (t0 val)", "", 0), "inline-three-results"),
         xa_air_opt_st_check(xa_air_opt_st_mv_inline_p("val val", "(r val) (s val)", "(attr ret-guard fix)", 1), "inline-ret-guard-kept"),
-        xa_air_opt_st_check(xa_air_opt_st_mv_inline_p("val val val", "(r val) (s val)", "", 1), "inline-arity-mismatch")
+        xa_air_opt_st_check(xa_air_opt_st_mv_inline_p("val val val", "(r val) (s val)", "", 1), "inline-arity-mismatch"),
+        xa_air_opt_st_check(xa_air_opt_st_w8a_fn_fix_map_p(), "w8a-fn-slot-fix-map"),
+        xa_air_opt_st_check(xa_air_opt_st_w8a_init_fix_v_p(), "w8a-init-fix-v-params"),
+        xa_air_opt_st_check(xa_air_opt_st_w8a_rt_nz_args_p(), "w8a-rt-nz-args-new-ffi"),
+        xa_air_opt_st_check(xa_air_opt_st_w8a_sbpos_param_fold_p(), "w8a-sbpos-param-fix-fold")
     ]
 
 # Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.

@@ -253,8 +253,8 @@
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 179) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..179: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 181) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..181: " (str op)))
         ((or (fx= op 177) (fx= op 178))
          (cond
            ((not (and (fx= alen 2) (xav-reg-ok-p (nth 1 ins))))
@@ -332,7 +332,7 @@
         ((fx= op 151)
          (if (and (fx= alen 4) (xav-reg-ok-p (nth 1 ins)) (xav-i32-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins)))
            nil (cat fn-name "@" (str idx) ": invalid movdqu-mx operand in op 151")))
-        ((or (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160) (fx= op 179))
+        ((or (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160) (fx= op 179) (fx= op 181))
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
            nil (cat fn-name "@" (str idx) ": invalid SSE/SHA-NI reg-reg operand in op " (str op))))
         ((or (fx= op 155) (fx= op 157))
@@ -381,6 +381,13 @@
        ((not (xav-amir-lrip-lbl-ok-p (nth 2 ins) local-lbls fn-entries code-lbls))
         (cat fn-name "@" (str idx) ": forbidden lea-rip of a label outside the user code and static data namespaces: "
              (str (nth 2 ins))))
+       (t nil)))
+    ((fx= op 180)
+     (cond
+       ((not (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-lbl-operand-ok-p (nth 2 ins))))
+        (cat fn-name "@" (str idx) ": invalid movdqu-xrip operand in op 180"))
+       ((not (xav-amir-static-obj-lbl-p (nth 2 ins) code-lbls))
+        (cat fn-name "@" (str idx) ": forbidden movdqu-xrip of a non-static-data label: " (str (nth 2 ins))))
        (t nil)))
     ;; ... nor read or write another function's internal code label rip-relative (16 / 17); mov-rrip reads only a
     ;; tagged value slot or a raw feature flag or profiling counter, and mov-ripr writes only a profiling counter
