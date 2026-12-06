@@ -1,4 +1,3 @@
-// Wasm host controller.
 import { AM, AmInvalid, decodeAmbp, decodeAmef, encodeEvBatch, trsInvert, utf8Len } from "./am_web_codec.mjs";
 import { TextMeasurer, watchMeasureEnv } from "./am_web_measure.mjs";
 import { AlienWebNativeRegistry, dispatchNative, installStandardServices } from "./am_web_native.mjs";
@@ -31,7 +30,7 @@ export class AlienWebHost {
   }
   call(name, ...a) {
     if (!this.x) throw HALT;
-    try { return this.x[name](...a); } catch (e) {
+    try { return (this.x[name] || this.x["am_wasm_" + name])(...a); } catch (e) {
       if (e === HALT) throw e;
       this.x = null;
       this.fault("trap: " + (e?.name || e), true);
@@ -43,24 +42,24 @@ export class AlienWebHost {
   }
   okOut(o, st = 0) { return o.status === st && o.ptr + o.len <= this.mem.buffer.byteLength; }
   span(o, st = 0) {
-    if (!this.okOut(o, st)) this.fault("bad AmWasmOut");
+    if (!this.okOut(o, st)) this.fault("out");
     return new Uint8Array(this.mem.buffer).slice(o.ptr, o.ptr + o.len);
   }
   write(kind, b) {
-    const p = this.call("am_wasm_buf_ptr", kind) >>> 0;
-    if (b.length > this.call("am_wasm_buf_cap", kind) >>> 0 || p + b.length > this.mem.buffer.byteLength) return false;
+    const p = this.call("buf_ptr", kind) >>> 0;
+    if (b.length > this.call("buf_cap", kind) >>> 0 || p + b.length > this.mem.buffer.byteLength) return false;
     new Uint8Array(this.mem.buffer).set(b, p);
     return true;
   }
   guard(fn) {
-    try { return fn(); } catch (e) { if (e !== HALT) try { this.fault("host: " + e); } catch { /* HALT */ } return -1; }
+    try { return fn(); } catch (e) { if (e !== HALT) try { this.fault("host: " + e); } catch {} return -1; }
   }
   start(bc) {
     return this.guard(() => {
-      if (this.call("am_wasm_init", this.profile, this.policy, this.tier)) this.fault("init");
-      this.outPtr = this.call("am_wasm_out_ptr") >>> 0;
-      this.instGen = this.call("am_wasm_instance_gen") >>> 0;
-      if (!this.write(0, bc) || this.call("am_wasm_load_bytecode", bc.length)) this.fault("load");
+      if (this.call("init", this.profile, this.policy, this.tier)) this.fault("init");
+      this.outPtr = this.call("out_ptr") >>> 0;
+      this.instGen = this.call("instance_gen") >>> 0;
+      if (!this.write(0, bc) || this.call("load_bytecode", bc.length)) this.fault("load");
       this.state = "READY";
       this.stopEnv = watchMeasureEnv(() => { this.envGen++; this.measurer.clear(); this.viewport(); }, { win: this.win, doc: this.doc });
       this.modal?.resume();
@@ -87,7 +86,7 @@ export class AlienWebHost {
     this.gestures.reset();
     this.stopEnv?.();
     this.rec.teardown();
-    if (x && !trapped) try { x.am_wasm_destroy(); } catch { /* discarded */ }
+    if (x && !trapped) try { x.am_wasm_destroy(); } catch {}
   }
   destroy() {
     if (this.state !== "DESTROYED") { this.state = "DESTROYED"; this.clear(); }
@@ -161,7 +160,7 @@ export class AlienWebHost {
     try {
       const amev = encodeEvBatch(0, ...this.applied, recs);
       if (!this.write(1, amev)) return -1;
-      const rc = this.pump(this.call("am_wasm_step", amev.length));
+      const rc = this.pump(this.call("step", amev.length));
       if (rc === 2) this.transact(permit);
       else if (rc < 0) this.onCoreError?.(rc);
       return rc;
@@ -170,29 +169,28 @@ export class AlienWebHost {
   pump(rc) {
     while (rc === 1) {
       const o = this.out();
-      if (o.flags !== 2) this.fault("measure out");
-      if (o.meta0 !== this.envGen) { this.call("am_wasm_abort", o.token, 1); this.viewport(); return 0; }
+      if (o.flags !== 2) this.fault("m");
+      if (o.meta0 !== this.envGen) { this.call("abort", o.token, 1); this.viewport(); return 0; }
       const m = this.measurer.measureAmmq(this.span(o, 1), this.envGen);
-      if (!this.write(2, m)) this.fault("ammr cap");
-      rc = this.call("am_wasm_provide_measures", o.token, m.length);
-      if (rc < 0 && this.call("am_wasm_turn_state") === 3) { this.call("am_wasm_abort", o.token, 1); return rc; }
+      if (!this.write(2, m)) this.fault("ammr");
+      rc = this.call("provide_measures", o.token, m.length);
+      if (rc < 0 && this.call("turn_state") === 3) { this.call("abort", o.token, 1); return rc; }
     }
     return rc;
   }
   transact(permit, recovery) {
     const o = this.out(), retry = () => (recovery ? false : this.recover());
-    if (o.flags !== 1) this.fault("patch out");
+    if (o.flags !== 1) this.fault("p");
     let prep;
     try { prep = prepare(decodeAmbp(this.span(o, 2), this.profile), this.rec.committed, this.ledger); } catch (e) {
       if (!(e instanceof AmInvalid)) throw e;
-      this.call("am_wasm_abort", o.token, 1);
-      if (this.breaker.hit()) this.fault("validation breaker");
-      if (!this.hasTree) this.fault("invalid first tree");
+      this.call("abort", o.token, 1);
+      if (this.breaker.hit() || !this.hasTree) this.fault("val");
       return retry();
     }
-    if (this.call("am_wasm_commit", o.token)) {
-      if (this.call("am_wasm_turn_state") !== 4) this.fault("commit state");
-      this.call("am_wasm_abort", o.token, 2);
+    if (this.call("commit", o.token)) {
+      if (this.call("turn_state") !== 4) this.fault("cm");
+      this.call("abort", o.token, 2);
       return retry();
     }
     const pre = this.ledger, { reset, viewEpoch, frameSeq } = prep.patch;
@@ -205,7 +203,7 @@ export class AlienWebHost {
       permit?.revoke();
       if (!this.preReset.length) this.preReset = pre;
       this.gestures.reset();
-      try { this.rec.teardown(); } catch { this.fault("teardown"); }
+      try { this.rec.teardown(); } catch { this.fault("td"); }
       return retry();
     }
     this.ledger = prep.nextLedger;
@@ -214,34 +212,34 @@ export class AlienWebHost {
       try {
         this.cancelQ = this.cancelQ.concat(buildCancelBatch(this.preReset, (i, k) => this.bound(i, k), viewEpoch));
         this.preReset = EMPTY_LEDGER;
-      } catch { /* snapshot and queue stay intact */ }
+      } catch {}
     }
     this.dispatch(recovery ? null : permit);
     return true;
   }
   recover() {
     for (let i = 0; i < 2; i++) {
-      if (!this.hasTree || this.call("am_wasm_emit_recovery_reset") !== 2) this.fault("recovery reset");
+      if (!this.hasTree || this.call("emit_recovery_reset") !== 2) this.fault("rec");
       if (this.transact(null, true)) return true;
     }
-    this.fault("recovery exhausted");
+    this.fault("rec2");
   }
   intake() {
-    let rc = this.call("am_wasm_read_effects"), o = this.out();
+    let rc = this.call("read_effects"), o = this.out();
     const empty = () => rc === 0 && this.okOut(o) && o.flags === 0 && o.len === 0;
     if (empty()) return;
-    if (rc || o.flags !== 4 || !this.okOut(o)) this.fault("read effects");
-    const key = `${this.instGen}:${o.meta0}:${this.call("am_wasm_committed_frame_seq")}`;
+    if (rc || o.flags !== 4 || !this.okOut(o)) this.fault("ef");
+    const key = `${this.instGen}:${o.meta0}:${this.call("committed_frame_seq")}`;
     if (!this.fifo.some((e) => e.key === key)) this.fifo.push({ key, bytes: this.span(o) });
     for (let i = 0; i < 3; i++) {
-      if (this.call("am_wasm_ack_effects") === 0) return;
-      rc = this.call("am_wasm_read_effects");
+      if (this.call("ack_effects") === 0) return;
+      rc = this.call("read_effects");
       o = this.out();
       if (empty()) return;
       if (rc || !this.okOut(o)) break;
     }
     this.fifo = [];
-    this.fault("effects ack unproven");
+    this.fault("ack");
   }
   dispatch(permit) {
     const fifo = this.fifo;
@@ -283,18 +281,16 @@ export async function boot() {
   } else if (navigator.serviceWorker) {
     const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./" }), sw = navigator.serviceWorker;
     sw.ready.then((r) => r.active.postMessage({ type: "ALIEN_PIN_GEN", gen: meta("alien-gen") }));
-    const banner = () => {
+    const bn = () => {
       if (!reg.waiting || doc.getElementById("aw-update")) return;
       const b = doc.createElement("button");
-      b.id = "aw-update";
-      b.textContent = "Update available. Reload";
+      b.id = "aw-update"; b.textContent = "Update available. Reload";
       Object.assign(b.style, { position: "fixed", bottom: "16px", left: "16px", zIndex: 9999 });
       b.onclick = () => { sw.oncontrollerchange = () => location.reload(); reg.waiting.postMessage({ type: "ALIEN_ACTIVATE_UPDATE" }); };
       doc.body.appendChild(b);
     };
-    banner();
-    reg.onupdatefound = () => reg.installing.addEventListener("statechange", banner);
+    bn(); reg.onupdatefound = () => reg.installing.addEventListener("statechange", bn);
   }
   return host;
 }
-if (meta("alien-wasm")) boot().catch((e) => console.error("alien boot", e));
+if (meta("alien-wasm")) boot().catch((e) => console.error(e));
