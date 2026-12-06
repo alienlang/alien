@@ -6,7 +6,7 @@
 // filter Switch + search TextInput + row-tap bump counter.
 //
 // This file is a source-only scaffold. It is NOT built by the Linux
-// prototype benchmark runner; see bench_build.sh for the Metro / Hermes
+// prototype benchmark runner; see bench_build.aln for the Metro / Hermes
 // bundle + device/emulator install path that produces real device numbers.
 
 import React, { useState, useCallback } from 'react';
