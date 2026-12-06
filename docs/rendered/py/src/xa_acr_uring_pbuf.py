@@ -1708,7 +1708,7 @@ def xa_acr_upb_accept_actor_routines():
                     [sym("=="), 1, 1],
                     [
                         sym("if"),
-                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 48], 0],
+                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 32], 0],
                         [sym("ret"), -1000]
                     ],
                     [
@@ -1727,7 +1727,7 @@ def xa_acr_upb_accept_actor_routines():
                             [
                                 sym("or"),
                                 [sym("=="), sym("r"), 0],
-                                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 48], 0]
+                                [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("slot")], 32], 0]
                             ],
                             [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("sb")], [sym("ret"), -1000]]
                         ],
@@ -2071,7 +2071,7 @@ def xa_acr_upb_accept_actor_routines():
                 ],
                 [
                     sym("if"),
-                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48], 0],
+                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32], 0],
                     [sym("ret"), -1]
                 ],
                 [
@@ -2080,13 +2080,14 @@ def xa_acr_upb_accept_actor_routines():
                     [sym("call-void"), "rt_spin_lock", sym("lk")],
                     [
                         sym("let"),
-                        [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                        [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
                         [
                             sym("if"),
                             [
                                 sym("and"),
                                 [sym("!="), sym("a"), 0],
-                                [sym("!="), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")], 0]
+                                [sym("!="), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")], 0],
+                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 0]
                             ],
                             [
                                 sym("if"),
@@ -2099,7 +2100,7 @@ def xa_acr_upb_accept_actor_routines():
                                         [sym("<"), sym("out"), 0],
                                         [
                                             sym("progn"),
-                                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
+                                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, 0],
                                             [sym("sys-void"), sym("munmap"), sym("a"), 266240]
                                         ]
                                     ]
@@ -2433,17 +2434,21 @@ def xa_acr_upb_accept_close_routines():
                     [[sym("ep"), sym("i64"), [sym("call"), "rt_acr_tcp_fd_slot_locked", sym("h")]]],
                     [
                         sym("if"),
-                        [sym("!="), sym("ep"), 0],
+                        [
+                            sym("and"),
+                            [sym("!="), sym("ep"), 0],
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 0]
+                        ],
                         [
                             sym("progn"),
                             [sym("call-void"), "rt_acr_upb_accept_detach_locked", sym("r"), sym("a")],
                             [
                                 sym("let"),
-                                [[sym("old"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                                [[sym("old"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
                                 [
                                     sym("if"),
                                     [sym("=="), sym("old"), 0],
-                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, sym("a")],
+                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, sym("a")],
                                     [
                                         sym("progn"),
                                         [
@@ -4831,9 +4836,13 @@ def xa_acr_upb_spill_routines():
                 [
                     sym("if"),
                     [
-                        sym("!="),
-                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071],
-                        [sym("+"), sym("fd"), 1]
+                        sym("or"),
+                        [
+                            sym("!="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071],
+                            [sym("+"), sym("fd"), 1]
+                        ],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 1]
                     ],
                     [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret")]]
                 ],
@@ -5044,30 +5053,32 @@ def xa_acr_upb_spill_routines():
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
                 sym("let"),
-                [[sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]],
+                [
+                    [sym("kind"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24]],
+                    [sym("p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32]]
+                ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 32, 0],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 40, 0],
                 [
                     sym("if"),
-                    [sym("u>"), sym("p"), 1],
-                    [
-                        sym("sys-void"),
-                        sym("munmap"),
-                        sym("p"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]
-                    ]
-                ],
-                [
-                    sym("let"),
-                    [[sym("a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48]]],
+                    [sym("=="), sym("kind"), 0],
                     [
                         sym("if"),
-                        [sym("!="), sym("a"), 0],
+                        [sym("!="), sym("p"), 0],
                         [
                             sym("progn"),
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
-                            [sym("call-void"), "rt_acr_upb_accept_clear_locked", 0, sym("a")],
-                            [sym("sys-void"), sym("munmap"), sym("a"), 266240]
+                            [sym("call-void"), "rt_acr_upb_accept_clear_locked", 0, sym("p")],
+                            [sym("sys-void"), sym("munmap"), sym("p"), 266240]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("p"), 1],
+                        [
+                            sym("sys-void"),
+                            sym("munmap"),
+                            sym("p"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0]
                         ]
                     ]
                 ]
