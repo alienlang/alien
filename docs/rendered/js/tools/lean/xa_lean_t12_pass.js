@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -489,10 +489,13 @@ function xalT12RwFieldType(ty, amap, tmap) {
   }
 }
 
-/** Rewrites fields for constructor checks, retaining their proofs only in the ADT model. */
+/**
+ * Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
+ * invariant entries and the constructor-argument-indexed entries.
+ */
 // local
-/** @param {unknown} fs @param {bigint} idx @param {((a0: unknown) => unknown)} accfn @param {ReadonlyMap<unknown, unknown>} amap @param {unknown} tmap @param {boolean} adt @param {readonly unknown[]} facc @param {readonly unknown[]} iacc @param {readonly unknown[]} cacc @returns {[boolean, unknown]} */
-function xalT12RwFields(fs, idx, accfn, amap, tmap, adt, facc, iacc, cacc) {
+/** @param {unknown} fs @param {bigint} idx @param {((a0: unknown) => unknown)} accfn @param {ReadonlyMap<unknown, unknown>} amap @param {unknown} tmap @param {readonly unknown[]} facc @param {readonly unknown[]} iacc @param {readonly unknown[]} cacc @returns {[boolean, unknown]} */
+function xalT12RwFields(fs, idx, accfn, amap, tmap, facc, iacc, cacc) {
   if ((!pairp(fs))) {
     return cons(true, [reverse(facc), reverse(iacc), reverse(cacc)]);
   } else {
@@ -502,22 +505,18 @@ function xalT12RwFields(fs, idx, accfn, amap, tmap, adt, facc, iacc, cacc) {
       (xalProperListLen(fld) === 2n) &&
       symbolp(head(fld)) &&
       (!(head(fld) === null))))) {
-      return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc);
+      return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, cons(fld, facc), iacc, cacc);
     } else {
       const r = xalT12RwFieldType(head(tail(fld)), amap, tmap);
       if ((al_at(r, 0n) === null)) {
         return xalT12Err(al_at(r, 1n));
       } else if ((al_at(r, 2n) === null)) {
-        return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, adt, cons(fld, facc), iacc, cacc);
+        return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, cons(fld, facc), iacc, cacc);
       } else {
-        const base = al_at(r, 1n);
-        const binder = al_at(r, 2n);
-        const preds = al_at(r, 3n);
-        const ty = (al_truthy(adt) ? xalT14RefType(base, binder, preds) : base);
-        const nf = [head(fld), ty];
-        const ent = cons(accfn(head(fld)), cons(binder, preds));
-        const cent = cons(idx, cons(binder, preds));
-        return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, adt, cons(nf, facc), cons(ent, iacc), cons(cent, cacc));
+        const nf = [head(fld), al_at(r, 1n)];
+        const ent = cons(accfn(head(fld)), cons(al_at(r, 2n), al_at(r, 3n)));
+        const cent = cons(idx, cons(al_at(r, 2n), al_at(r, 3n)));
+        return xalT12RwFields(tail(fs), al_wrap((idx + 1n)), accfn, amap, tmap, cons(nf, facc), cons(ent, iacc), cons(cent, cacc));
       }
     }
   }
@@ -538,7 +537,7 @@ function xalT12RwStruct(f, amap, tmap, srefs, crefs) {
     const fields = xalDefstructRawFieldsWith(tail(tail(f)), tmap, al_at(hdr, 2n));
     const r = xalT12RwFields(fields, 0n, ((fn) => {
       return xalStructOpSymGet(sn, fn);
-    }), xalT12AmapMinusTparams(amap, al_at(hdr, 1n)), tmap, null, null, null, null);
+    }), amap, tmap, null, null, null);
     if ((head(r) === null)) {
       return r;
     } else {
@@ -564,22 +563,6 @@ function xalT12RwStruct(f, amap, tmap, srefs, crefs) {
         );
       }
     }
-  }
-}
-
-/**
- * A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
- * `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
- */
-// local
-/** @param {ReadonlyMap<unknown, unknown>} amap @param {unknown} tps @returns {ReadonlyMap<unknown, unknown>} */
-function xalT12AmapMinusTparams(amap, tps) {
-  if ((!pairp(tps))) {
-    return amap;
-  } else if ((symbolp(head(tps)) && amap.has(head(tps)))) {
-    return xalT12AmapMinusTparams(mapDel(amap, head(tps)), tail(tps));
-  } else {
-    return xalT12AmapMinusTparams(amap, tail(tps));
   }
 }
 
@@ -611,7 +594,7 @@ function xalT12RwVariant(v, amap, tmap, crefs, acc) {
     const vn = head(v);
     const r = xalT12RwFields(tail(v), 0n, ((fn) => {
       return xalSymPerm((al_str(vn) + "-" + al_str(fn)));
-    }), amap, tmap, true, null, null, null);
+    }), amap, tmap, null, null, null);
     if ((head(r) === null)) {
       return r;
     } else {
@@ -646,8 +629,7 @@ function xalT12RwVariants(vs, amap, tmap, crefs, acc) {
 // local
 /** @param {unknown} f @param {ReadonlyMap<unknown, unknown>} amap @param {unknown} tmap @param {ReadonlyMap<unknown, unknown>} crefs @returns {[boolean, unknown]} */
 function xalT12RwData(f, amap, tmap, crefs) {
-  const hdr = (pairp(tail(f)) ? xalParseTypeHeader(head(tail(f))) : null);
-  const r = xalT12RwVariants(tail(tail(f)), xalT12AmapMinusTparams(amap, ((hdr === null) ? null : al_at(hdr, 1n))), tmap, crefs, null);
+  const r = xalT12RwVariants(tail(tail(f)), amap, tmap, crefs, null);
   if ((head(r) === null)) {
     return r;
   } else if (al_equal(tail(tail(r)), crefs)) {
@@ -1894,12 +1876,7 @@ function xalT12PassDefuns(forms, amap, tmap, srefs, crefs, decls, lvsigs, acc) {
       symbolp(head(tail(f))) &&
       amap.has(head(tail(f))) &&
       al_eq(head(amap.get(head(tail(f)))), sym("refine")))) {
-      const r = xalT12RwFieldType(head(tail(f)), amap, tmap);
-      if ((al_at(r, 0n) === null)) {
-        return xalT12Err(al_at(r, 1n));
-      } else {
-        return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), xalT14RefType(al_at(r, 1n), al_at(r, 2n), al_at(r, 3n))], acc));
-      }
+      return xalT12PassDefuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, acc);
     } else if (al_truthy(xalT12DefunFormP(f))) {
       const r = xalT12RwDefun(f, amap, tmap, srefs, crefs, decls, lvsigs);
       if ((head(r) === null)) {
@@ -2235,38 +2212,6 @@ function xalT12CheckBinders(forms, tmap, blocked) {
     } else {
       return msg;
     }
-  }
-}
-
-/**
- * Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
- * the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
- * the main pass reports them.
- */
-/** @param {unknown} forms @returns {ReadonlyMap<unknown, boolean>} */
-function xalT12CtorRefNames(forms) {
-  const tmap = xalT12AddAliasNames(forms, xalCollectTypeNamesLoop(forms, new Map()));
-  const ar = xalT12CollectAliases(forms, tmap, new Map());
-  if ((head(ar) === null)) {
-    return new Map();
-  } else {
-    const d1 = xalT12PassDecls(forms, xalT12ForwardAliases(forms, tail(ar), 8n), tmap, null, new Map(), new Map());
-    if ((head(d1) === null)) {
-      return new Map();
-    } else {
-      return xalT12KeysSet(mapKeys(al_at(tail(d1), 2n)), new Map());
-    }
-  }
-}
-
-/** Folds a key list into a name set. */
-// local
-/** @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, boolean>} acc @returns {ReadonlyMap<unknown, boolean>} */
-function xalT12KeysSet(ks, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    return xalT12KeysSet(tail(ks), mapPut(acc, head(ks), true));
   }
 }
 

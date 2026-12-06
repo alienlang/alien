@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 188 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -801,7 +801,7 @@ def xao_var_is_num_typed_p(s: str, int_vars: XaoSymAnyMap) -> bool:
 
 # Return true if a variable is statically known to hold a proper list.
 def xao_var_is_list_p(s: str, int_vars: XaoSymAnyMap) -> bool:
-    return xao_ivk_list_p(al_map_get_or(int_vars, s, None))
+    return al_eq(al_map_get_or(int_vars, s, None), sym("list"))
 
 # Return the final element of a non-empty proper list.
 def xao_last_elem[A](xs: list[A]) -> A:
@@ -1090,7 +1090,7 @@ def xao_total_expr_ctx_p(expr, shadow, int_vars, tctx):
             ivk = al_map_get_or(int_vars, expr, None)
             return (
                 al_eq(al_map_get_or(shadow, expr, None), True) or
-                (al_bool((not (ivk is None))) and al_bool((not al_truthy(xao_ivk_non_int_p(ivk)))))
+                (al_bool((not (ivk is None))) and al_bool((not al_eq(ivk, sym("non-int")))))
             )
         else:
             return True
@@ -1572,720 +1572,62 @@ def xao_exact_int_safe_law_p(rname) -> bool:
         )
     )
 
-# Unwrap nested `#(ty-in inner-ty inner-al)` scope wrappers so a substituted type argument resolves in its defining alias map.
+# Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
+# subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
+# narrows the scan to the numeric kind alone.
 # local
-def xao_unwrap_ty_env(ty, al):
-    if (vecp(ty) and al_num_eq(al_len(ty), 3) and al_eq(al_at(ty, 0), sym("ty-in"))):
-        return xao_unwrap_ty_env(al_at(ty, 1), al_at(ty, 2))
-    else:
-        return (ty, al)
-
-# Bind every type parameter of a generic ADT/struct declaration to an opaque `#(ty-unknown)` sentinel so
-# declaration type parameters shadow same-named aliases and never trust unchecked generic type arguments.
-# local
-def xao_bind_ty_unknown(tparams, acc):
-    if (tparams is None):
-        return acc
-    else:
-        return xao_bind_ty_unknown(tail(tparams), map_put(acc, head(tparams), [sym("ty-unknown")]))
-
-# Bind generic type parameter names to `(vec 'ty-in arg-ty arg-al)` entries for positional instantiation.
-# local
-def xao_bind_ty_subst(tparams, args, arg_al, acc):
-    if ((tparams is None) or (args is None)):
-        return acc
-    else:
-        return xao_bind_ty_subst(tail(tparams), tail(args), arg_al, map_put(acc, head(tparams), [sym("ty-in"), head(args), arg_al]))
-
-# Map `xao-subst-ty-vars` over a list of type argument expressions.
-# local
-def xao_subst_ty_list(xs, subst, depth: int, acc):
-    if (xs is None):
-        return reverse(acc)
-    else:
-        return xao_subst_ty_list(tail(xs), subst, depth, cons(xao_subst_ty_vars(head(xs), subst, depth), acc))
-
-# Substitute generic type parameters in a field or alias body type expression, preserving each argument's defining alias scope.
-# local
-def xao_subst_ty_vars(ty, subst, depth: int):
-    if ((subst is None) or (depth >= 24)):
-        return ty
-    elif (vecp(ty) and
-        (al_len(ty) >= 1) and
-        (al_eq(al_at(ty, 0), sym("ty-in")) or al_eq(al_at(ty, 0), sym("ty-unknown")))):
-        return ty
-    else:
-        base = xao_decl_type_base(ty, 0)
-        if al_truthy(xao_non_nil_sym_p(base)):
-            s = string_downcase(str(base))
-            if (s in subst):
-                return subst.get(s)
-            else:
-                return base
-        elif (pairp(base) and al_truthy(xao_proper_list_p(base))):
-            if al_eq(head(base), sym("quote")):
-                return base
-            else:
-                return cons(head(base), xao_subst_ty_list(tail(base), subst, al_wrap((depth + 1)), None))
-        else:
-            return base
-
-# Resolve a type expression through `#(ty-in ...)` wrappers, Wave-T12 refinements, and `(type ...)` aliases (plain and generic)
-# until reaching a non-alias head, returning `(values resolved-ty resolved-al)` or `(values nil al)` on cycle/overflow.
-# local
-def xao_resolve_type_head(ty, al, visiting, depth: int):
-    ty1, al1 = xao_unwrap_ty_env(ty, al)
-    base = xao_decl_type_base(ty1, 0)
-    if (depth >= 24):
-        return (None, al1)
-    elif al_truthy(xao_non_nil_sym_p(base)):
-        s = string_downcase(str(base))
-        if ((not (al1 is None)) and (not (s in visiting)) and (s in al1)):
-            entry = al1.get(s)
-            if (vecp(entry) and al_eq(al_at(entry, 0), sym("alias")) and (al_at(entry, 1) is None)):
-                eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else al1)
-                return xao_resolve_type_head(al_at(entry, 2), eal, map_put(visiting, s, True), al_wrap((depth + 1)))
-            else:
-                return (base, al1)
-        else:
-            return (base, al1)
-    elif (pairp(base) and
-        al_truthy(xao_proper_list_p(base)) and
-        al_truthy(xao_non_nil_sym_p(head(base)))):
-        hs = string_downcase(str(head(base)))
-        args = tail(base)
-        if ((not (al1 is None)) and (not (hs in visiting)) and (hs in al1)):
-            entry = al1.get(hs)
-            if (vecp(entry) and
-                al_eq(al_at(entry, 0), sym("alias")) and
-                (not (al_at(entry, 1) is None)) and
-                al_num_eq(xao_proper_list_len(args), xao_proper_list_len(al_at(entry, 1)))):
-                subst = xao_bind_ty_subst(al_at(entry, 1), args, al1, {})
-                eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else al1)
-                inst = xao_subst_ty_vars(al_at(entry, 2), subst, 0)
-                return xao_resolve_type_head(inst, eal, map_put(visiting, hs, True), al_wrap((depth + 1)))
-            else:
-                return (base, al1)
-        else:
-            return (base, al1)
-    else:
-        return (base, al1)
-
-# Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`.
-# local
-def xao_type_is_i64_p(ty, al) -> bool:
-    rty, _ral = xao_resolve_type_head(ty, al, {}, 0)
-    return xao_i64_type_p(rty)
-
-# True when 1..6 field types all resolve to `i64`: the compiler stores such a monomorphic struct's fields as raw 64-bit
-# integers, so a field read may exceed the fix61 range and must be treated as an exact `int`.
-def xao_raw_i64_ftys_p(ftys: list[Any], al) -> bool:
-    n = xao_proper_list_len(ftys)
-    return ((xao_all_i64_tys_p(ftys, al) if (n <= 6) else None) if (n >= 1) else None)
-
-# True when every type in the list resolves to `i64`.
-# local
-def xao_all_i64_tys_p(ftys: list[Any], al) -> bool:
-    if (ftys is None):
-        return True
-    elif al_truthy(xao_type_is_i64_p(head(ftys), al)):
-        return xao_all_i64_tys_p(tail(ftys), al)
-    else:
-        return None
-
-# One `int` type per field, the binder typing of a raw all-`i64` struct.
-# local
-def xao_int_ftys(ftys: list[Any], acc) -> list[Any]:
-    if (ftys is None):
-        return acc
-    else:
-        return xao_int_ftys(tail(ftys), cons(sym("int"), acc))
-
-# Recognize built-in non-exact-int, non-num primitive and container type names that cannot hold a BigInt directly.
-# local
-def xao_known_non_num_prim_p(s: str) -> bool:
-    return (
-        True
-        if al_equal(s, "str")
-        else (
-            True
-            if al_equal(s, "string")
-            else (
-                True
-                if al_equal(s, "bool")
-                else (
-                    True
-                    if al_equal(s, "boolean")
-                    else (
-                        True
-                        if al_equal(s, "sym")
-                        else (
-                            True
-                            if al_equal(s, "symbol")
-                            else (
-                                True
-                                if al_equal(s, "f64")
-                                else (
-                                    True
-                                    if al_equal(s, "float")
-                                    else (
-                                        True
-                                        if al_equal(s, "pid")
-                                        else (
-                                            True
-                                            if al_equal(s, "slice")
-                                            else (
-                                                True
-                                                if al_equal(s, "nil")
-                                                else (
-                                                    True
-                                                    if al_equal(s, "fn")
-                                                    else (
-                                                        True
-                                                        if al_equal(s, "function")
-                                                        else (
-                                                            True
-                                                            if al_equal(s, "vec")
-                                                            else (
-                                                                True
-                                                                if al_equal(s, "!vec")
-                                                                else (
-                                                                    True
-                                                                    if al_equal(s, "list")
-                                                                    else (
-                                                                        True
-                                                                        if al_equal(s, "pvec")
-                                                                        else (
-                                                                            True
-                                                                            if al_equal(s, "map")
-                                                                            else (
-                                                                                True
-                                                                                if al_equal(s, "!map")
-                                                                                else (
-                                                                                    True
-                                                                                    if al_equal(s, "pair")
-                                                                                    else (
-                                                                                        True
-                                                                                        if al_equal(s, "tuple")
-                                                                                        else (
-                                                                                            True
-                                                                                            if al_equal(s, "future")
-                                                                                            else al_or(xao_typed_vec_ctor_p(s), lambda: xao_uniq_typed_vec_ctor_p(s))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-
-# Scan members of an `(or ...)` union type for `int`/`num`/unknown taint, returning `'num`, `'exact-int`, or nil.
-# local
-def xao_union_taint_loop(ms, al, visiting, depth: int, has_exact: bool, has_other: bool):
-    if (ms is None):
-        if (not al_truthy(has_exact)):
-            return None
-        elif al_truthy(has_other):
-            return sym("num")
-        else:
-            return sym("exact-int")
-    else:
-        m = head(ms)
-        tk = xao_type_taint_kind(m, al, visiting, depth)
-        if al_eq(tk, sym("num")):
-            return sym("num")
-        elif al_eq(tk, sym("exact-int")):
-            return xao_union_taint_loop(tail(ms), al, visiting, depth, True, has_other)
-        else:
-            return xao_union_taint_loop(tail(ms), al, visiting, depth, has_exact, (has_other if al_truthy(has_other) else al_bool((not al_truthy(xao_type_is_i64_p(m, al))))))
-
-# Classify a type expression for fail-closed match-binder taint: `'exact-int` for `int`/`integer`, `'num` for `num`/`number`,
-# `any`, uninstantiated type params, or unknown/cyclic types, and nil only for proven fixnum or non-numeric types.
-# local
-def xao_type_taint_kind(ty, al, visiting, depth: int):
-    ty1, al1 = xao_unwrap_ty_env(ty, al)
-    base = xao_decl_type_base(ty1, 0)
-    if (base is None):
-        return None
-    elif (depth >= 24):
-        return sym("num")
-    elif al_truthy(xao_non_nil_sym_p(base)):
-        s = string_downcase(str(base))
-        if al_truthy(xao_exact_int_type_p(base)):
-            return sym("exact-int")
-        elif al_truthy(xao_num_type_p(base)):
-            return sym("num")
-        elif al_truthy(xao_i64_type_p(base)):
-            return None
-        elif (al_equal(s, "any") or al_equal(s, "val")):
-            return sym("num")
-        elif al_truthy(xao_known_non_num_prim_p(s)):
-            return None
-        elif ((not (al1 is None)) and (s in al1)):
-            if (s in visiting):
-                return sym("num")
-            else:
-                entry = al1.get(s)
-                if (vecp(entry) and al_eq(al_at(entry, 0), sym("alias")) and (al_at(entry, 1) is None)):
-                    eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else al1)
-                    return xao_type_taint_kind(al_at(entry, 2), eal, map_put(visiting, s, True), al_wrap((depth + 1)))
-                elif (vecp(entry) and al_eq(al_at(entry, 0), sym("nominal"))):
-                    return None
-                else:
-                    return sym("num")
-        else:
-            return sym("num")
-    elif (pairp(base) and
-        al_truthy(xao_proper_list_p(base)) and
-        al_truthy(xao_non_nil_sym_p(head(base)))):
-        hs = string_downcase(str(head(base)))
-        args = tail(base)
-        if al_equal(hs, "quote"):
-            return None
-        elif al_equal(hs, "?"):
-            if (al_truthy(xao_list_len_eq(args, 1)) and
-                (xao_type_taint_kind(head(args), al1, visiting, al_wrap((depth + 1))) is None)):
-                return None
-            else:
-                return sym("num")
-        elif al_equal(hs, "or"):
-            if (args is None):
-                return sym("num")
-            else:
-                return xao_union_taint_loop(args, al1, visiting, al_wrap((depth + 1)), None, None)
-        elif al_truthy(xao_known_non_num_prim_p(hs)):
-            return None
-        elif ((not (al1 is None)) and (hs in al1)):
-            if (hs in visiting):
-                return sym("num")
-            else:
-                entry = al1.get(hs)
-                if (vecp(entry) and
-                    al_eq(al_at(entry, 0), sym("alias")) and
-                    (not (al_at(entry, 1) is None)) and
-                    al_num_eq(xao_proper_list_len(args), xao_proper_list_len(al_at(entry, 1)))):
-                    subst = xao_bind_ty_subst(al_at(entry, 1), args, al1, {})
-                    eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else al1)
-                    inst = xao_subst_ty_vars(al_at(entry, 2), subst, 0)
-                    return xao_type_taint_kind(inst, eal, map_put(visiting, hs, True), al_wrap((depth + 1)))
-                elif (vecp(entry) and al_eq(al_at(entry, 0), sym("nominal"))):
-                    return None
-                else:
-                    return sym("num")
-        else:
-            return sym("num")
-    else:
-        return sym("num")
-
-# Infer the declared static type and its alias scope for a match scrutinee expression when known, else `(values nil aliases)`.
-# local
-def xao_expr_static_type(e, shadow, iv: XaoSymAnyMap, aliases):
-    if al_truthy(xao_int_lit_p(e)):
-        return ((sym("i64") if al_truthy(xao_fixnum_fits(e)) else sym("int")), aliases)
-    elif symbolp(e):
-        k = al_map_get_or(iv, e, None)
-        if (al_eq(k, sym("fix")) or al_eq(k, True)):
-            return (sym("i64"), aliases)
-        elif al_eq(k, sym("exact-int")):
-            return (sym("int"), aliases)
-        elif al_eq(k, sym("num")):
-            return (sym("num"), aliases)
-        else:
-            te = xao_ivk_type_env(k)
-            if (not (te is None)):
-                return (head(te), tail(te))
-            else:
-                return (None, aliases)
-    elif (al_truthy(xao_fix_result_p(e, shadow, iv)) and
-        (not al_truthy(xao_expr_has_nonfix_typed_p(e, iv)))):
-        return (sym("i64"), aliases)
-    else:
-        return (None, aliases)
-
-# Join two match-binder type-env entries for the same variable (across `or`-pattern alternatives or repeated binders),
-# always preferring the stricter fail-closed taint.
-# local
-def xao_pat_join_iv_entry(old, new):
-    if (old is None):
-        return new
-    elif (al_eq(old, sym("num")) or al_eq(new, sym("num"))):
-        return sym("num")
-    elif (al_eq(old, sym("exact-int")) or al_eq(new, sym("exact-int"))):
-        if ((al_eq(old, sym("exact-int")) and (al_eq(new, sym("exact-int")) or al_eq(new, sym("clear")))) or
-            (al_eq(new, sym("exact-int")) and (al_eq(old, sym("exact-int")) or al_eq(old, sym("clear"))))):
-            return sym("exact-int")
-        else:
-            return sym("num")
-    elif al_equal(old, new):
-        return old
-    else:
-        return sym("non-int")
-
-# Record a joined type-env entry for a pattern variable symbol in `acc`.
-# local
-def xao_pat_acc_put(acc, v: str, ent):
-    return map_put(acc, v, xao_pat_join_iv_entry(al_map_get_or(acc, v, None), ent))
-
-# Fail-closed helper marking every variable bound inside `pat` as `'num`.
-# local
-def xao_pat_taint_vars_loop(vs, acc):
-    if (vs is None):
-        return acc
-    else:
-        v = head(vs)
-        return xao_pat_taint_vars_loop(tail(vs), (xao_pat_acc_put(acc, v, sym("num")) if symbolp(v) else acc))
-
-# Mark every variable occurring in a subpattern as `'num` when constructor or arity resolution fails.
-# local
-def xao_pat_taint_all_vars(pat, acc):
-    return xao_pat_taint_vars_loop(xao_collect_match_subpat_vars(pat, None), acc)
-
-# Mark every variable occurring in a list of subpatterns as `'num`.
-# local
-def xao_pat_taint_all_list(pats, acc):
-    if (pats is None):
-        return acc
-    else:
-        return xao_pat_taint_all_list(tail(pats), xao_pat_taint_all_vars(head(pats), acc))
-
-# Compute the type-env entry for a bare pattern variable `v` given its expected type, top-level flag, and scrutinee kind.
-# local
-def xao_pat_var_entry(exp_ty, exp_al, is_top: bool, scrut_k):
-    if al_truthy(is_top):
-        if (al_eq(scrut_k, sym("num")) or al_eq(scrut_k, sym("exact-int"))):
-            if (exp_ty is None):
-                return scrut_k
-            else:
-                tk = xao_type_taint_kind(exp_ty, exp_al, {}, 0)
-                if al_eq(tk, sym("num")):
-                    return sym("num")
-                else:
-                    return scrut_k
-        elif (not (exp_ty is None)):
-            tk = xao_type_taint_kind(exp_ty, exp_al, {}, 0)
-            if (not (tk is None)):
-                return tk
-            elif al_truthy(xao_type_is_i64_p(exp_ty, exp_al)):
-                if (scrut_k is None):
-                    return sym("clear")
-                else:
-                    return sym("non-int")
-            else:
-                return xao_mk_non_int_iv(exp_ty, exp_al)
-        else:
-            if (scrut_k is None):
-                return sym("clear")
-            else:
-                return scrut_k
-    elif (exp_ty is None):
-        return sym("num")
-    else:
-        tk = xao_type_taint_kind(exp_ty, exp_al, {}, 0)
-        if (not (tk is None)):
-            return tk
-        elif al_truthy(xao_type_is_i64_p(exp_ty, exp_al)):
-            return sym("non-int")
-        else:
-            return xao_mk_non_int_iv(exp_ty, exp_al)
-
-# Walk every alternative of an `or`-pattern under the same expected type and join variable entries across branches.
-# local
-def xao_pat_walk_or(alts, exp_ty, exp_al, is_top: bool, scrut_k, ctors, aliases, acc):
-    if (alts is None):
-        return acc
-    else:
-        return xao_pat_walk_or(tail(alts), exp_ty, exp_al, is_top, scrut_k, ctors, aliases, xao_pat_walk(head(alts), exp_ty, exp_al, is_top, scrut_k, ctors, aliases, acc))
-
-# Walk a list of subpatterns that all share one expected element type (for `list` and homogeneous `vec` patterns).
-# local
-def xao_pat_walk_homog(pats, elem_ty, elem_al, ctors, aliases, acc):
-    if (pats is None):
-        return acc
-    else:
-        return xao_pat_walk_homog(tail(pats), elem_ty, elem_al, ctors, aliases, xao_pat_walk(head(pats), elem_ty, elem_al, None, None, ctors, aliases, acc))
-
-# Walk positional subpatterns against parallel field/tuple type expressions under `subst` and `field-al`.
-# local
-def xao_pat_walk_fields(pats, ftys, subst, field_al, ctors, aliases, acc):
-    if (pats is None):
-        return acc
-    else:
-        fty = (head(ftys) if (subst is None) else xao_subst_ty_vars(head(ftys), subst, 0))
-        return xao_pat_walk_fields(tail(pats), tail(ftys), subst, field_al, ctors, aliases, xao_pat_walk(head(pats), fty, field_al, None, None, ctors, aliases, acc))
-
-# Walk a struct or ADT variant constructor pattern `(Ctor p1 ... pn)`: only concrete field types checked by the
-# constructor at runtime can be fixnum-safe; declaration type parameters shadow aliases and map to `#(ty-unknown)`,
-# and a raw all-`i64` struct binds every field as an exact `int` (its 64-bit slots exceed fix61).
-# local
-def xao_pat_walk_ctor(hn: str, args, ctors, aliases, acc):
-    ci = (None if (ctors is None) else al_map_get_or(ctors, hn, None))
-    if ((ci is None) or
-        al_eq(ci, sym("ambiguous")) or
-        (not vecp(ci)) or
-        (not al_num_eq(xao_proper_list_len(args), xao_proper_list_len(al_at(ci, 2))))):
-        return xao_pat_taint_all_list(args, acc)
-    else:
-        tparams = al_at(ci, 1)
-        def_al = al_at(ci, 3)
-        ftys0 = al_at(ci, 2)
-        ftys = (
-            xao_int_ftys(ftys0, None)
-            if (al_eq(al_at(ci, 4), True) and
-                (tparams is None) and
-                al_truthy(xao_raw_i64_ftys_p(ftys0, def_al)))
-            else ftys0
-        )
-        subst = (None if (tparams is None) else xao_bind_ty_unknown(tparams, {}))
-        return xao_pat_walk_fields(args, ftys, subst, def_al, ctors, aliases, acc)
-
-# Walk a `match` or `recv-match` pattern propagating runtime-checked field types top-down and collecting per-binder entries.
-# List/pair/vec elements are not range-checked at runtime, so `cons`/`list`/`vec` subpatterns walk with unknown element type.
-# local
-def xao_pat_walk(pat, exp_ty, exp_al, is_top: bool, scrut_k, ctors, aliases, acc):
-    if ((pat is None) or
-        al_eq(pat, True) or
-        numberp(pat) or
-        stringp(pat) or
-        al_truthy(xao_fl_form_p(pat))):
-        return acc
-    elif symbolp(pat):
-        low = string_downcase(str(pat))
-        if (al_equal(low, "_") or (al_truthy(is_top) and al_equal(low, "else"))):
-            return acc
-        elif ((not (ctors is None)) and
-            (low in ctors) and
-            al_truthy((
-                lambda ci:
-                    (vecp(ci) and (al_bool((al_at(ci, 4) is None)) and al_bool((al_at(ci, 2) is None))))
-            )(ctors.get(low)))):
-            return acc
-        else:
-            return xao_pat_acc_put(acc, pat, xao_pat_var_entry(exp_ty, exp_al, is_top, scrut_k))
-    elif (not (pairp(pat) and al_truthy(xao_proper_list_p(pat)) and symbolp(head(pat)))):
-        return xao_pat_taint_all_vars(pat, acc)
-    else:
-        hn = string_downcase(str(head(pat)))
-        args = tail(pat)
-        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
-            return acc
-        elif al_equal(hn, "or"):
-            return xao_pat_walk_or(args, exp_ty, exp_al, is_top, scrut_k, ctors, aliases, acc)
-        elif al_equal(hn, "cons"):
-            if (not al_truthy(xao_list_len_eq(args, 2))):
-                return xao_pat_taint_all_list(args, acc)
-            else:
-                return xao_pat_walk_homog(args, None, None, ctors, aliases, acc)
-        elif (al_equal(hn, "list") or al_equal(hn, "vec")):
-            return xao_pat_walk_homog(args, None, None, ctors, aliases, acc)
-        else:
-            return xao_pat_walk_ctor(hn, args, ctors, aliases, acc)
-
-# Apply per-variable match-binder entries from `acc` onto `iv` (`'clear` drops any outer fact).
-# local
-def xao_apply_pat_entries(ks: list[Any], acc, iv: XaoSymAnyMap) -> XaoSymAnyMap:
-    if (ks is None):
-        return iv
-    else:
-        v = head(ks)
-        ent = acc.get(v)
-        return xao_apply_pat_entries(tail(ks), acc, (map_del(iv, v) if al_eq(ent, sym("clear")) else map_put(iv, v, ent)))
-
-# Update `iv` for one `match` or `recv-match` clause pattern using declared ADT/struct field types and fail-closed taint.
-def xao_match_clause_iv(pat, scrut, scrut_k, shadow, iv: XaoSymAnyMap, tctx) -> XaoSymAnyMap:
-    aliases = xao_tctx_caller_aliases(tctx)
-    ctors = xao_tctx_ctors(tctx)
-    scrut_ty, scrut_al = ((None, aliases) if (scrut is None) else xao_expr_static_type(scrut, shadow, iv, aliases))
-    acc = xao_pat_walk(pat, scrut_ty, scrut_al, True, scrut_k, ctors, aliases, {})
-    return xao_apply_pat_entries(map_keys(acc), acc, iv)
-
-# Push a list of expressions paired with a shared type environment `iv` onto the context-aware taint worklist.
-# local
-def xao_taint_push_list(xs, iv, stk):
-    if (xs is None):
-        return stk
-    else:
-        return xao_taint_push_list(tail(xs), iv, cons(cons(head(xs), iv), stk))
-
-# Push vector elements paired with `iv` onto the context-aware taint worklist.
-# local
-def xao_taint_push_vec(v, idx: int, iv, stk):
-    if (idx < 0):
-        return stk
-    else:
-        return xao_taint_push_vec(v, al_wrap((idx - 1)), iv, cons(cons(al_at(v, idx), iv), stk))
-
-# Push `let`/`par-let` binding RHSes paired with outer `iv` onto the context-aware taint worklist.
-# local
-def xao_taint_push_bind_rhses(bnds, iv, stk):
-    if (bnds is None):
-        return stk
-    else:
-        b = head(bnds)
-        return xao_taint_push_bind_rhses(tail(bnds), iv, (cons(cons(head(tail(b)), iv), stk) if (pairp(b) and pairp(tail(b))) else stk))
-
-# Push `match` or `recv-match` clause guards and bodies with each clause's pattern-bound `civ` onto the taint worklist.
-# local
-def xao_taint_push_match_clauses(clauses, scrut, scrut_k, recv: bool, shadow, iv0, tctx, stk):
-    if (clauses is None):
-        return stk
-    else:
-        cl = head(clauses)
-        if (not (pairp(cl) and al_truthy(xao_proper_list_p(cl)) and pairp(tail(cl)))):
-            return xao_taint_push_match_clauses(tail(clauses), scrut, scrut_k, recv, shadow, iv0, tctx, cons(cons(cl, iv0), stk))
-        elif (al_truthy(recv) and
-            pairp(head(cl)) and
-            symbolp(head(head(cl))) and
-            al_equal(string_downcase(str(head(head(cl)))), ":after")):
-            a0 = head(cl)
-            s1 = xao_taint_push_list(tail(cl), iv0, stk)
-            s2 = (cons(cons(head(tail(a0)), iv0), s1) if pairp(tail(a0)) else s1)
-            return xao_taint_push_match_clauses(tail(clauses), scrut, scrut_k, recv, shadow, iv0, tctx, s2)
-        else:
-            pat, has_g, guard, body, _wkw = xao_split_match_clause(cl)
-            civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, iv0, tctx)
-            civ1 = (xao_intvars_del_mut_syms(xao_collect_setq_vars(guard, None), civ) if al_truthy(has_g) else civ)
-            s1 = xao_taint_push_list(body, civ1, stk)
-            s2 = (cons(cons(guard, civ), s1) if al_truthy(has_g) else s1)
-            return xao_taint_push_match_clauses(tail(clauses), scrut, scrut_k, recv, shadow, iv0, tctx, s2)
-
-# Step `let*` bindings sequentially for the context-aware taint scan, pushing each RHS under its prefix `iv` and body under the final `iv`.
-# local
-def xao_taint_push_letstar(bnds, body, sh, iv, muts, tctx, stk):
-    if (bnds is None):
-        return xao_taint_push_list(body, iv, stk)
-    else:
-        b = head(bnds)
-        vs = xao_bind_var_sym(b)
-        sh1 = (sh if (vs is None) else map_put(sh, vs, True))
-        s1 = (cons(cons(head(tail(b)), iv), stk) if (pairp(b) and pairp(tail(b))) else stk)
-        iv0 = (
-            xao_intvars_del_mut_syms(xao_collect_setq_vars(head(tail(b)), None), iv)
-            if (pairp(b) and pairp(tail(b)))
-            else iv
-        )
-        iv1 = xao_intvars_del_mut_syms(muts, xao_bind_update_intvars_ctx(b, sh, iv0, tctx))
-        return xao_taint_push_letstar(tail(bnds), body, sh1, iv1, muts, tctx, s1)
-
-# Context- and scope-aware scan for any `int` or `num` value inside an expression, tracking match pattern binders and
-# inner `let`/`let*` rebindings so `(fx* (match b ((Wrap v) v)) 8)` fails closed while shadowed fixnum lets stay untainted.
-# local
-def xao_expr_has_kind_ctx_loop(stk: list[Any], shadow, tctx, num_only: bool) -> bool:
+def xao_expr_has_kind_loop(stk: list[Any], int_vars: XaoSymAnyMap, num_only: bool) -> bool:
     if (stk is None):
         return None
     else:
-        it = head(stk)
-        e = head(it)
-        iv = tail(it)
+        e = head(stk)
         rem = tail(stk)
-        if (pairp(e) and al_truthy(xao_proper_list_p(e)) and symbolp(head(e))):
-            hd = head(e)
-            if (al_eq(hd, sym("match")) and
-                (xao_proper_list_len(e) >= 2) and
-                al_truthy(xao_valid_match_clauses_p(tail(tail(e))))):
-                scrut = head(tail(e))
-                scrut_k = xao_scrutinee_pvar_kind_ctx(scrut, xao_expr_may_be_non_int_ctx_p(scrut, shadow, iv, tctx), shadow, iv, tctx)
-                iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(scrut, None), iv)
-                s1 = xao_taint_push_match_clauses(tail(tail(e)), scrut, scrut_k, None, shadow, iv0, tctx, rem)
-                return xao_expr_has_kind_ctx_loop(cons(cons(scrut, iv), s1), shadow, tctx, num_only)
-            elif (al_eq(hd, sym("recv-match")) and (xao_proper_list_len(e) >= 1)):
-                return xao_expr_has_kind_ctx_loop(xao_taint_push_match_clauses(tail(e), None, sym("num"), True, shadow, iv, tctx, rem), shadow, tctx, num_only)
-            elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let"))) and
-                (xao_proper_list_len(e) >= 3) and
-                al_truthy(xao_proper_list_p(head(tail(e)))) and
-                al_truthy(xao_valid_let_binds_with_p(head(tail(e)), None, tctx))):
-                bnds = head(tail(e))
-                body = tail(tail(e))
-                muts = xao_collect_setq_vars_list(body, xao_binds_rhs_setq_syms(bnds, None))
-                iv0 = xao_intvars_del_mut_syms(muts, iv)
-                _bsh, biv0 = xao_let_update_envs_ctx(bnds, shadow, iv0, shadow, iv0, tctx)
-                biv = xao_intvars_del_mut_syms(muts, biv0)
-                s1 = xao_taint_push_list(body, biv, rem)
-                s2 = xao_taint_push_bind_rhses(bnds, iv0, s1)
-                return xao_expr_has_kind_ctx_loop(s2, shadow, tctx, num_only)
-            elif (al_eq(hd, sym("let*")) and
-                (xao_proper_list_len(e) >= 3) and
-                al_truthy(xao_proper_list_p(head(tail(e)))) and
-                al_truthy(xao_valid_let_binds_with_p(head(tail(e)), None, tctx))):
-                bnds = head(tail(e))
-                body = tail(tail(e))
-                muts = xao_collect_setq_vars_list(body, xao_binds_rhs_setq_syms(bnds, None))
-                iv0 = xao_intvars_del_mut_syms(muts, iv)
-                return xao_expr_has_kind_ctx_loop(xao_taint_push_letstar(bnds, body, shadow, iv0, muts, tctx, rem), shadow, tctx, num_only)
-            else:
-                return xao_expr_has_kind_ctx_loop(cons(cons(head(e), iv), cons(cons(tail(e), iv), rem)), shadow, tctx, num_only)
-        elif pairp(e):
-            return xao_expr_has_kind_ctx_loop(cons(cons(head(e), iv), cons(cons(tail(e), iv), rem)), shadow, tctx, num_only)
+        if pairp(e):
+            return xao_expr_has_kind_loop(cons(head(e), cons(tail(e), rem)), int_vars, num_only)
         elif vecp(e):
-            return xao_expr_has_kind_ctx_loop(xao_taint_push_vec(e, al_wrap((al_len(e) - 1)), iv, rem), shadow, tctx, num_only)
+            return xao_expr_has_kind_loop(xao_push_vec_elems(e, al_wrap((al_len(e) - 1)), rem), int_vars, num_only)
         elif (symbolp(e) and
             (not (e is None)) and
-            al_truthy((xao_var_is_num_typed_p(e, iv) if al_truthy(num_only) else xao_var_is_nonfix_typed_p(e, iv)))):
+            al_truthy((
+                xao_var_is_num_typed_p(e, int_vars)
+                if al_truthy(num_only)
+                else xao_var_is_nonfix_typed_p(e, int_vars)
+            ))):
             return True
         else:
-            return xao_expr_has_kind_ctx_loop(rem, shadow, tctx, num_only)
-
-# Return true if an expression mentions any `int`/`num` value (including through nested match binders) under `shadow` and `tctx`.
-def xao_expr_has_nonfix_typed_ctx_p(e, shadow, int_vars: XaoSymAnyMap, tctx) -> bool:
-    return xao_expr_has_kind_ctx_loop([cons(e, int_vars)], shadow, tctx, None)
-
-# Return true if an expression mentions any `num` value (including through nested match binders) under `shadow` and `tctx`.
-def xao_expr_has_num_typed_ctx_p(e, shadow, int_vars: XaoSymAnyMap, tctx) -> bool:
-    return xao_expr_has_kind_ctx_loop([cons(e, int_vars)], shadow, tctx, True)
+            return xao_expr_has_kind_loop(rem, int_vars, num_only)
 
 # Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`.
 def xao_expr_has_nonfix_typed_p(e, int_vars: XaoSymAnyMap) -> bool:
-    return xao_expr_has_nonfix_typed_ctx_p(e, {}, int_vars, None)
+    return xao_expr_has_kind_loop([e], int_vars, None)
 
 # Return true if an expression mentions any value of declared static type `num`/`number`.
 def xao_expr_has_num_typed_p(e, int_vars: XaoSymAnyMap) -> bool:
-    return xao_expr_has_num_typed_ctx_p(e, {}, int_vars, None)
-
-# Context-aware taint kind an expression forces on a binder capturing its value, including nested match expressions.
-def xao_expr_taint_kind_ctx(e, shadow, int_vars: XaoSymAnyMap, tctx):
-    if (not al_truthy(xao_expr_has_nonfix_typed_ctx_p(e, shadow, int_vars, tctx))):
-        return None
-    elif ((not al_truthy(xao_expr_has_num_typed_ctx_p(e, shadow, int_vars, tctx))) and
-        al_truthy(xao_int_result_p(e, shadow, int_vars))):
-        return sym("exact-int")
-    else:
-        return sym("num")
+    return xao_expr_has_kind_loop([e], int_vars, True)
 
 # Strictest fail-closed kind an expression forces on a binder that captures its value, so the `int`/`num` facts
 # of the operands survive every binding form instead of decaying into a plain integer or non-int fact: nil when no
 # `int` or `num` value is involved, `'exact-int` when no `num` value is involved and the expression provably
 # produces an exact integer, and `'num` otherwise.
 def xao_expr_taint_kind(e, shadow, int_vars: XaoSymAnyMap):
-    return xao_expr_taint_kind_ctx(e, shadow, int_vars, None)
+    if (not al_truthy(xao_expr_has_nonfix_typed_p(e, int_vars))):
+        return None
+    elif ((not al_truthy(xao_expr_has_num_typed_p(e, int_vars))) and
+        al_truthy(xao_int_result_p(e, shadow, int_vars))):
+        return sym("exact-int")
+    else:
+        return sym("num")
 
-# Context-aware scrutinee kind forcing `int`/`num` taint (including from nested match expressions) before `'non-int`.
-def xao_scrutinee_pvar_kind_ctx(e, may_be_non_int: bool, shadow, int_vars: XaoSymAnyMap, tctx):
-    tk = xao_expr_taint_kind_ctx(e, shadow, int_vars, tctx)
+# Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
+# fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
+def xao_scrutinee_pvar_kind(e, may_be_non_int: bool, shadow, int_vars: XaoSymAnyMap):
+    tk = xao_expr_taint_kind(e, shadow, int_vars)
     if (not (tk is None)):
         return tk
     elif al_truthy(may_be_non_int):
         return sym("non-int")
     else:
         return None
-
-# Kind a scrutinee forces on every variable its match patterns bind: its `int`/`num` taint first (the strictest
-# fact), then `'non-int` when the scrutinee may be a non-integer, else no fact at all.
-def xao_scrutinee_pvar_kind(e, may_be_non_int: bool, shadow, int_vars: XaoSymAnyMap):
-    return xao_scrutinee_pvar_kind_ctx(e, may_be_non_int, shadow, int_vars, None)
 
 # Record one type-environment kind for a list of binder symbols.
 def xao_intvars_put_syms(syms: list[Any], k, iv: XaoSymAnyMap) -> XaoSymAnyMap:
@@ -2308,31 +1650,23 @@ def xao_intvars_bind_pat_vars(pvars: list[Any], k, iv: XaoSymAnyMap) -> XaoSymAn
     else:
         return xao_intvars_put_syms(pvars, k, iv)
 
-# Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-def xao_env_has_nonfix_typed_ctx_p(ks, env, shadow, int_vars: XaoSymAnyMap, tctx) -> bool:
-    if (ks is None):
-        return None
-    elif al_truthy(xao_expr_has_nonfix_typed_ctx_p(env.get(head(ks)), shadow, int_vars, tctx)):
-        return True
-    else:
-        return xao_env_has_nonfix_typed_ctx_p(tail(ks), env, shadow, int_vars, tctx)
-
 # Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value.
 def xao_env_has_nonfix_typed_p(ks, env, int_vars: XaoSymAnyMap) -> bool:
-    return xao_env_has_nonfix_typed_ctx_p(ks, env, {}, int_vars, None)
-
-# Context-aware T11 guard blocking non-exact-int-safe laws when any matched operand mentions an `int` or `num` value.
-def xao_law_exact_int_blocked_ctx_p(rname, ks, env, shadow, int_vars: XaoSymAnyMap, tctx) -> bool:
-    return (
-        xao_env_has_nonfix_typed_ctx_p(ks, env, shadow, int_vars, tctx)
-        if (not al_truthy(xao_exact_int_safe_law_p(rname)))
-        else None
-    )
+    if (ks is None):
+        return None
+    elif al_truthy(xao_expr_has_nonfix_typed_p(env.get(head(ks)), int_vars)):
+        return True
+    else:
+        return xao_env_has_nonfix_typed_p(tail(ks), env, int_vars)
 
 # Fail-closed T11 guard: a rewrite that is not certified sound over exact integers may not fire when any matched
 # operand mentions an `int` or `num` value, since neither carries the fix61 range those rewrites reason with.
 def xao_law_exact_int_blocked_p(rname, ks, env, int_vars: XaoSymAnyMap) -> bool:
-    return xao_law_exact_int_blocked_ctx_p(rname, ks, env, {}, int_vars, None)
+    return (
+        xao_env_has_nonfix_typed_p(ks, env, int_vars)
+        if (not al_truthy(xao_exact_int_safe_law_p(rname)))
+        else None
+    )
 
 # Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist.
 def xao_push_ni_exprs(xs, sh, iv, stk):
@@ -2370,8 +1704,9 @@ def xao_push_ni_case(clauses, sh, iv, stk, has_ca):
             ca = (has_ca if al_truthy(has_ca) else (al_eq(head(cl), sym("else")) or al_eq(head(cl), True)))
             return xao_push_ni_case(tail(clauses), sh, iv, cons([xao_last_elem(tail(cl)), sh, iv], stk), ca)
 
-# Push result-position match clause tails onto the non-int worklist, binding pattern vars with field-aware taint and types.
-def xao_push_ni_match(clauses, scrut, sh, iv, scrut_k, tctx, stk):
+# Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
+# scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
+def xao_push_ni_match(clauses, sh, iv, scrut_k, stk):
     if (clauses is None):
         return cons(True, stk)
     else:
@@ -2385,8 +1720,8 @@ def xao_push_ni_match(clauses, scrut, sh, iv, scrut_k, tctx, stk):
             else:
                 pvars = xao_collect_match_pat_vars(pat, None)
                 csh = xao_shadow_add_syms(pvars, sh)
-                civ = xao_match_clause_iv(pat, scrut, scrut_k, sh, iv, tctx)
-                return xao_push_ni_match(tail(clauses), scrut, sh, iv, scrut_k, tctx, cons([xao_last_elem(body), csh, civ], stk))
+                civ = xao_intvars_bind_pat_vars(pvars, scrut_k, iv)
+                return xao_push_ni_match(tail(clauses), sh, iv, scrut_k, cons([xao_last_elem(body), csh, civ], stk))
 
 # Propagate positional `'non-int` facts from `(values e1 ...)` into `bind`/`mv-let` binders, with declared `int`
 # and `num` binders taking their fail-closed kind and untyped binders inheriting their value's `int`/`num` taint.
@@ -2397,15 +1732,16 @@ def xao_bind_mv_values_loop(vars, vals, shadow, eval_iv, target_iv, tctx):
         v = head(vars)
         ps = xao_param_sym(v)
         pt = xao_param_type(v)
-        al = xao_tctx_caller_aliases(tctx)
-        dk = xao_declared_type_kind_al(pt, al)
+        dk = xao_declared_type_kind_al(pt, xao_tctx_aliases(tctx))
         has_val = pairp(vals)
-        tk = (xao_expr_taint_kind_ctx(head(vals), shadow, eval_iv, tctx) if al_truthy(has_val) else None)
+        tk = (xao_expr_taint_kind(head(vals), shadow, eval_iv) if al_truthy(has_val) else None)
         nvals = (tail(vals) if al_truthy(has_val) else None)
         if (ps is None):
             return xao_bind_mv_values_loop(tail(vars), nvals, shadow, eval_iv, target_iv, tctx)
         else:
-            iv1 = (map_put(target_iv, ps, dk) if (not (dk is None)) else (map_put(target_iv, ps, tk) if (not (tk is None)) else (map_put(target_iv, ps, xao_mk_non_int_iv(pt, al)) if al_truthy(xao_non_int_type_p(pt)) else (map_put(target_iv, ps, sym("non-int")) if (not al_truthy(has_val)) else (map_put(target_iv, ps, eval_iv.get(head(vals))) if (symbolp(head(vals)) and al_truthy(xao_ivk_non_int_p(al_map_get_or(eval_iv, head(vals), None)))) else (map_put(target_iv, ps, sym("non-int")) if al_truthy(xao_expr_may_be_non_int_ctx_p(head(vals), shadow, eval_iv, tctx)) else map_del(target_iv, ps)))))))
+            iv1 = (map_put(target_iv, ps, dk) if (not (dk is None)) else (map_put(target_iv, ps, tk) if (not (tk is None)) else (map_put(target_iv, ps, sym("non-int")) if (al_truthy(xao_non_int_type_p(pt)) or
+                (not al_truthy(has_val)) or
+                al_truthy(xao_expr_may_be_non_int_ctx_p(head(vals), shadow, eval_iv, tctx))) else map_del(target_iv, ps))))
             return xao_bind_mv_values_loop(tail(vars), nvals, shadow, eval_iv, iv1, tctx)
 
 # Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
@@ -2421,7 +1757,7 @@ def xao_bind_mv_single_loop(vars, rhs_ni: bool, rhs_tk, target_iv, aliases):
         if (ps is None):
             return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv, aliases)
         else:
-            iv1 = (map_put(target_iv, ps, dk) if (not (dk is None)) else (map_put(target_iv, ps, rhs_tk) if (not (rhs_tk is None)) else (map_put(target_iv, ps, xao_mk_non_int_iv(pt, aliases)) if al_truthy(xao_non_int_type_p(pt)) else (map_put(target_iv, ps, sym("non-int")) if al_truthy(rhs_ni) else map_del(target_iv, ps)))))
+            iv1 = (map_put(target_iv, ps, dk) if (not (dk is None)) else (map_put(target_iv, ps, rhs_tk) if (not (rhs_tk is None)) else (map_put(target_iv, ps, sym("non-int")) if (al_truthy(rhs_ni) or al_truthy(xao_non_int_type_p(pt))) else map_del(target_iv, ps))))
             return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1, aliases)
 
 # Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
@@ -2432,7 +1768,7 @@ def xao_bind_update_mv_intvars(vars, rhs, shadow, eval_iv, target_iv, tctx):
         (not (sym("values") in shadow))):
         return xao_bind_mv_values_loop(vars, tail(rhs), shadow, eval_iv, target_iv, tctx)
     else:
-        return xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind_ctx(rhs, shadow, eval_iv, tctx), target_iv, xao_tctx_caller_aliases(tctx))
+        return xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv, xao_tctx_aliases(tctx))
 
 # Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
 def xao_expr_may_be_non_int_loop_ctx(stk, tctx) -> bool:
@@ -2450,7 +1786,7 @@ def xao_expr_may_be_non_int_loop_ctx(stk, tctx) -> bool:
             return True
         elif symbolp(e):
             k = al_map_get_or(iv, e, None)
-            if (al_truthy(xao_ivk_non_int_p(k)) or al_truthy(xao_ivk_list_p(k)) or al_eq(k, sym("num"))):
+            if (al_eq(k, sym("non-int")) or al_eq(k, sym("list")) or al_eq(k, sym("num"))):
                 return True
             else:
                 return xao_expr_may_be_non_int_loop_ctx(rem, tctx)
@@ -2525,9 +1861,9 @@ def xao_expr_may_be_non_int_loop_ctx(stk, tctx) -> bool:
                     return True
             elif (al_eq(hd, sym("match")) and pairp(args) and pairp(tail(args))):
                 scrut = head(args)
-                scrut_k = xao_scrutinee_pvar_kind_ctx(scrut, xao_expr_may_be_non_int_ctx_p(scrut, sh, iv, tctx), sh, iv, tctx)
+                scrut_k = xao_scrutinee_pvar_kind(scrut, xao_expr_may_be_non_int_ctx_p(scrut, sh, iv, tctx), sh, iv)
                 iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(scrut, None), iv)
-                r = xao_push_ni_match(tail(args), scrut, sh, iv0, scrut_k, tctx, rem)
+                r = xao_push_ni_match(tail(args), sh, iv0, scrut_k, rem)
                 if al_truthy(head(r)):
                     return xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
                 else:
@@ -2559,7 +1895,7 @@ def xao_env_has_non_int_p(ks, env, shadow, int_vars: XaoSymAnyMap) -> bool:
 # Static-type guard for one law instance under type/effect context `tctx`. The T11 exact-int gate runs first: an
 # `int` or `num` operand carries no fix61 range, so every rewrite outside the exact-integer-safe set fails closed.
 def xao_law_type_ok_k_ctx_p(rname, env, res, shadow, int_vars: XaoSymAnyMap, k, tctx) -> bool:
-    if al_truthy(xao_law_exact_int_blocked_ctx_p(rname, map_keys(env), env, shadow, int_vars, tctx)):
+    if al_truthy(xao_law_exact_int_blocked_p(rname, map_keys(env), env, int_vars)):
         return None
     elif (al_truthy(xao_i64_law_p(rname)) and
         al_truthy(xao_env_has_non_int_ctx_p(map_keys(env), env, shadow, int_vars, tctx))):
@@ -2708,18 +2044,17 @@ def xao_bind_update_intvars_into_ctx(b, shadow, eval_iv, target_iv, tctx):
     else:
         has_rhs = (xao_list_len_eq(b, 2) if pairp(b) else None)
         bt = xao_bind_var_type(b)
-        al = xao_tctx_caller_aliases(tctx)
-        dk = xao_declared_type_kind_al(bt, al)
-        tk = (xao_expr_taint_kind_ctx(head(tail(b)), shadow, eval_iv, tctx) if al_truthy(has_rhs) else None)
+        dk = xao_declared_type_kind_al(bt, xao_tctx_aliases(tctx))
+        tk = (xao_expr_taint_kind(head(tail(b)), shadow, eval_iv) if al_truthy(has_rhs) else None)
         if (not (dk is None)):
             return map_put(target_iv, vs, dk)
         elif al_truthy(xao_non_int_type_p(bt)):
             if (al_truthy(has_rhs) and
                 al_truthy(xao_list_type_p(bt)) and
                 al_truthy(xao_list_result_p(head(tail(b)), shadow, eval_iv))):
-                return map_put(target_iv, vs, xao_mk_list_iv(bt, al))
+                return map_put(target_iv, vs, sym("list"))
             else:
-                return map_put(target_iv, vs, xao_mk_non_int_iv(bt, al))
+                return map_put(target_iv, vs, sym("non-int"))
         elif (not (tk is None)):
             return map_put(target_iv, vs, tk)
         elif (al_truthy(has_rhs) and al_truthy(xao_fix_result_p(head(tail(b)), shadow, eval_iv))):
@@ -2727,15 +2062,7 @@ def xao_bind_update_intvars_into_ctx(b, shadow, eval_iv, target_iv, tctx):
         elif (al_truthy(has_rhs) and al_truthy(xao_int_result_p(head(tail(b)), shadow, eval_iv))):
             return map_put(target_iv, vs, sym("int"))
         elif (al_truthy(has_rhs) and al_truthy(xao_list_result_p(head(tail(b)), shadow, eval_iv))):
-            if (symbolp(head(tail(b))) and
-                al_truthy(xao_ivk_list_p(al_map_get_or(eval_iv, head(tail(b)), None)))):
-                return map_put(target_iv, vs, eval_iv.get(head(tail(b))))
-            else:
-                return map_put(target_iv, vs, sym("list"))
-        elif (al_truthy(has_rhs) and
-            symbolp(head(tail(b))) and
-            al_truthy(xao_ivk_non_int_p(al_map_get_or(eval_iv, head(tail(b)), None)))):
-            return map_put(target_iv, vs, eval_iv.get(head(tail(b))))
+            return map_put(target_iv, vs, sym("list"))
         elif (al_truthy(has_rhs) and
             al_truthy(xao_expr_may_be_non_int_ctx_p(head(tail(b)), shadow, eval_iv, tctx))):
             return map_put(target_iv, vs, sym("non-int"))
@@ -2995,7 +2322,7 @@ def xao_vstep_lambda(from_, to, rule_name, dir, law_map, impure_fns, shadow, int
             muts = xao_collect_setq_vars_list(body1, None)
             piv = xao_intvars_del_mut_syms(
                 muts,
-                xao_intvars_update_binder_params_al(ps1, int_vars, xao_tctx_caller_aliases(tctx))
+                xao_intvars_update_binder_params_al(ps1, int_vars, xao_tctx_aliases(tctx))
             )
             d = xao_find_single_diff_prefix(body1, body2, piv, None)
             return (
@@ -3138,12 +2465,8 @@ def xao_vstep_match(hd, from_, to, rule_name, dir, law_map, impure_fns, shadow, 
                     if al_truthy(is_m)
                     else int_vars
                 )
-                scrut_k = (
-                    xao_scrutinee_pvar_kind_ctx(s1, scrut_ni, shadow, int_vars, tctx)
-                    if al_truthy(is_m)
-                    else sym("num")
-                )
-                civ = xao_match_clause_iv(head(c1), (s1 if al_truthy(is_m) else None), scrut_k, shadow, iv0, tctx)
+                scrut_k = (xao_scrutinee_pvar_kind(s1, scrut_ni, shadow, int_vars) if al_truthy(is_m) else sym("non-int"))
+                civ = xao_intvars_bind_pat_vars(pvars, scrut_k, iv0)
                 db = xao_find_single_diff_prefix(tail(c1), tail(c2), civ, None)
                 return (
                     (

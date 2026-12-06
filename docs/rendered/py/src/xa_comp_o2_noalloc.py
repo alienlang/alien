@@ -3253,7 +3253,7 @@ def xa_o2_pre_loop(stk, funs, globs, cspec, intop):
                                 else:
                                     return xa_o2_pre_loop(cons(cons(nth(1, args), lex), rem), funs, globs, cspec, intop)
                         elif al_equal(hn, "__xa_uniq"):
-                            if ((argc < 2) or (argc > 4)):
+                            if ((argc < 2) or (argc > 3)):
                                 raise RuntimeError("Malformed __xa_uniq form")
                             else:
                                 return xa_o2_pre_loop(cons(cons(nth(1, args), lex), rem), funs, globs, cspec, intop)

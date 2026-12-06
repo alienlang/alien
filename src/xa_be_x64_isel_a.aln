@@ -2360,6 +2360,41 @@
           (xa-be-x64-scrub-stage-slots argc fr)
           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))))
 
+;; Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
+;; (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
+;; only clean TC slots and clobbers r10 and RFLAGS.
+(def- xa-be-x64-emit-nursery-win (ro lmiss last-cc last-lbl st)
+  (->> st
+    (xa-be-x64-emit (list 70 10 16))
+    (xa-be-x64-emit (list 22 ro 10))
+    (xa-be-x64-emit (list 5 "b" lmiss))
+    (xa-be-x64-emit (list 70 10 65488))
+    (xa-be-x64-emit (list 22 ro 10))
+    (xa-be-x64-emit (list 5 "b" lmiss))
+    (xa-be-x64-emit (list 22 ro 13))
+    (xa-be-x64-emit (list 5 last-cc last-lbl))))
+
+;; Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
+;; (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
+;; through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+(def- xa-be-x64-emit-old-win (ro lno st)
+  (->> st
+    (xa-be-x64-emit (list 70 10 65488))
+    (xa-be-x64-emit (list 28 10 10))
+    (xa-be-x64-emit (list 5 "ne" lno))
+    (xa-be-x64-emit (list 70 10 65496))
+    (xa-be-x64-emit (list 28 10 10))
+    (xa-be-x64-emit (list 5 "ne" lno))
+    (xa-be-x64-emit (list 70 10 320))
+    (xa-be-x64-emit (list 28 10 10))
+    (xa-be-x64-emit (list 5 "ne" lno))
+    (xa-be-x64-emit (list 70 10 40))
+    (xa-be-x64-emit (list 22 ro 10))
+    (xa-be-x64-emit (list 5 "b" lno))
+    (xa-be-x64-emit (list 70 10 56))
+    (xa-be-x64-emit (list 22 ro 10))
+    (xa-be-x64-emit (list 5 "ae" lno))))
+
 ;; Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 ;; Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
 ;; `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
@@ -2375,14 +2410,7 @@
          (ldn (car ldn-r)))
     (->> (cdr ldn-r)
       (xa-be-x64-load-op-gpr op-obj 11 loc-map vmap fr nil data-map)
-      (xa-be-x64-emit (list 70 10 16))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "b" lno))
-      (xa-be-x64-emit (list 70 10 65488))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "b" lno))
-      (xa-be-x64-emit (list 22 11 13))
-      (xa-be-x64-emit (list 5 "ae" lno))
+      (xa-be-x64-emit-nursery-win 11 lno "ae" lno)
       (xa-be-x64-emit (list 4 rd 1))
       (xa-be-x64-emit (list 7 ldn))
       (xa-be-x64-emit (list 0 lno))
@@ -2405,38 +2433,39 @@
          (ldn (car ldn-r)))
     (->> (cdr ldn-r)
       (xa-be-x64-load-op-gpr op-obj 11 loc-map vmap fr nil data-map)
-      (xa-be-x64-emit (list 70 10 16))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "b" lold))
-      (xa-be-x64-emit (list 70 10 65488))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "b" lold))
-      (xa-be-x64-emit (list 22 11 13))
-      (xa-be-x64-emit (list 5 "ae" lold))
+      (xa-be-x64-emit-nursery-win 11 lold "ae" lold)
       (xa-be-x64-emit (list 4 rd 1))
       (xa-be-x64-emit (list 7 ldn))
       (xa-be-x64-emit (list 0 lold))
-      (xa-be-x64-emit (list 70 10 65488))
-      (xa-be-x64-emit (list 28 10 10))
-      (xa-be-x64-emit (list 5 "ne" lno))
-      (xa-be-x64-emit (list 70 10 65496))
-      (xa-be-x64-emit (list 28 10 10))
-      (xa-be-x64-emit (list 5 "ne" lno))
-      (xa-be-x64-emit (list 70 10 320))
-      (xa-be-x64-emit (list 28 10 10))
-      (xa-be-x64-emit (list 5 "ne" lno))
-      (xa-be-x64-emit (list 70 10 40))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "b" lno))
-      (xa-be-x64-emit (list 70 10 56))
-      (xa-be-x64-emit (list 22 11 10))
-      (xa-be-x64-emit (list 5 "ae" lno))
+      (xa-be-x64-emit-old-win 11 lno)
       (xa-be-x64-emit (list 4 rd 1))
       (xa-be-x64-emit (list 7 ldn))
       (xa-be-x64-emit (list 0 lno))
       (xa-be-x64-emit (list 4 rd 0))
       (xa-be-x64-emit (list 0 ldn))
       (xa-be-x64-store-gpr dloc rd))))
+
+;; Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
+;; `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
+;; `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
+;; edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
+;; needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
+;; r11); only r10, r11 and RFLAGS are clobbered.
+(def xa-be-x64-emit-wr-probe-br (vw-p op-obj wlbl nlbl w-fall-p loc-map vmap fr data-map st)
+  (let* ((g (if (eq (xa-air-v-op-tag op-obj) 'var)
+              (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-obj) loc-map vmap fr))
+              -1))
+         (ro (if (and (fx>= g 0) (not (fx= g 4)) (not (fx= g 10))) g 11))
+         (st0 (if (fx= ro 11) (xa-be-x64-load-op-gpr op-obj 11 loc-map vmap fr nil data-map st) st))
+         (lold-r (if vw-p (xa-be-x64-new-lbl ".Lvwo_" st0) (cons nlbl st0)))
+         (lold (car lold-r))
+         (st1 (if vw-p
+                (->> (cdr lold-r)
+                  (xa-be-x64-emit-nursery-win ro lold "b" wlbl)
+                  (xa-be-x64-emit (list 0 lold))
+                  (xa-be-x64-emit-old-win ro nlbl))
+                (xa-be-x64-emit-nursery-win ro nlbl "ae" nlbl (cdr lold-r)))))
+    (if w-fall-p st1 (xa-be-x64-emit (list 7 wlbl) st1))))
 
 (def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((rt-name (xa-air-v-callee-name args))

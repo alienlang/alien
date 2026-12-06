@@ -679,16 +679,7 @@ pub fn xal_unify_typelist(fts: Val, aks: Val, tps: Val, tp_env: Val, smap: Val, 
 
 /// Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`.
 pub fn xal_unify_type_term(ft: Val, arg_k: Val, tps: Val, tp_env: Val, smap: Val, dmap: Val) -> Val {
-    if al_truthy(&(xal_t14_ref_type_p(ft))) {
-        let rk = xal_t14_ref_kind(ft, tp_env, smap, dmap);
-        if rk.is_none() {
-            xal_unify_type_term(head(tail(ft)), arg_k, tps, tp_env, smap, dmap)
-        } else if al_truthy(&(xal_kind_boundary_ok_p(arg_k, xal_t14_value_kind(rk), true))) {
-            cons(true, tp_env)
-        } else {
-            cons(None, None)
-        }
-    } else if (symbolp(ft) && (!(member(ft, tps)).is_none())) {
+    if (symbolp(ft) && (!(member(ft, tps)).is_none())) {
         if tp_env.contains_key(ft) {
             if (tp_env.get(ft) == arg_k) {
                 cons(true, tp_env)
@@ -751,11 +742,6 @@ pub fn xal_typed_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Val, 
         cons(None, None)
     } else {
         let ft = head(ftypes);
-        let ref_ = if al_truthy(&(xal_t14_ref_type_p(ft))) {
-            xal_t14_ref_kind(ft, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
-        } else {
-            None
-        };
         let ek = if (symbolp(ft) && al_truthy(&(member(ft, tps))) && tp_env.contains_key(ft)) {
             tp_env.get(ft)
         } else {
@@ -768,7 +754,7 @@ pub fn xal_typed_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Val, 
             xal_let_ok_or(
                 xal_fail_cons,
                 (ur(xal_unify_type_term(ft, xal_strip_utd(head(ar)), tps, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))))(),
-                xal_typed_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xal_t14_pack(ref_, tail(ar)), astrs))
+                xal_typed_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
             )
         }
     }
@@ -782,11 +768,6 @@ pub fn xal_contract_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Va
         cons(None, None)
     } else {
         let ft = head(ftypes);
-        let ref_ = if al_truthy(&(xal_t14_ref_type_p(ft))) {
-            xal_t14_ref_kind(ft, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
-        } else {
-            None
-        };
         let ek = if (symbolp(ft) && al_truthy(&(member(ft, tps))) && tp_env.contains_key(ft)) {
             tp_env.get(ft)
         } else {
@@ -799,7 +780,7 @@ pub fn xal_contract_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Va
             xal_let_ok_or(
                 xal_fail_cons,
                 (ur(xal_unify_type_term(ft, xal_strip_utd(head(ar)), tps, tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))))(),
-                xal_contract_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(xal_t14_pack(ref_, tail(ar)), astrs))
+                xal_contract_infer_ctor_args(tail(args), tail(ftypes), tps, ur, vt, tsigs, tenv, cons(tail(ar), astrs))
             )
         }
     }
@@ -1182,13 +1163,11 @@ pub fn xal_typed_call_args(args: Val, param_kinds: Val, vt: Val, tsigs: Val, ten
     } else if (args.is_none() || param_kinds.is_none()) {
         cons(None, None)
     } else {
-        let storage = head(param_kinds);
-        let base = xal_t14_value_kind(storage);
-        let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, base);
-        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), base, true)))))) {
+        let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, head(param_kinds));
+        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), head(param_kinds), true)))))) {
             cons(None, None)
         } else {
-            xal_typed_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(xal_t14_pack(storage, tail(r)), acc))
+            xal_typed_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
         }
     }
 }
@@ -1806,7 +1785,8 @@ pub fn xal_filter_missing_unguarded(seen: Val, rem_ctors: Val, acc: Val) -> Val 
     }
 }
 
-/// Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated.
+/// Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
+/// binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
 pub fn xal_typed_match_subpats(pats: Val, ftypes: Val, tp_env: Val, vt: Val, tenv: Val, acc: Val) -> Val {
     if (pats.is_none() && ftypes.is_none()) {
         cons(true, vec![reverse(acc), vt])
@@ -1815,10 +1795,10 @@ pub fn xal_typed_match_subpats(pats: Val, ftypes: Val, tp_env: Val, vt: Val, ten
     } else {
         let smap = xal_tenv_smap(tenv);
         let dmap = xal_tenv_dmap(tenv);
-        let fk = xal_field_type_kind_in(head(ftypes), tp_env, smap, dmap);
+        let fk = xal_utd_kind(xal_field_type_kind_in(head(ftypes), tp_env, smap, dmap));
         xal_let_ok_or(
             xal_fail_cons,
-            (pinfo(xal_t14_subpat(head(pats), fk, vt, tenv)))(),
+            (pinfo(xal_typed_match_pat(head(pats), fk, vt, tenv, None, None)))(),
             {
                 let pstr = al_at(pinfo, 0);
                 let vt1 = al_at(pinfo, 1);

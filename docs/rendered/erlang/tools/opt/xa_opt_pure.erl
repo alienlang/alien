@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 232 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 214 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xao_pure_op_p/1, xao_sym_bang_p/1, xao_i64_type_p/1, xao_exact_int_type_p/1, xao_num_type_p/1, xao_int_type_p/1, xao_declared_type_kind/1, xao_declared_type_kind_al/2, xao_list_type_p/1, xao_bind_var_sym/1, xao_bind_var_type/1, xao_rest_kw_p/1, xao_non_int_type_p/1, xao_param_sym/1, xao_param_type/1, xao_shadow_add_params/2, xao_shadow_add_syms/2, xao_intvars_del_syms/2, xao_intvars_del_mut_syms/2, xao_intvars_mark_non_int_syms/2, xao_intvars_del_params/2, xao_mk_non_int_iv/2, xao_mk_list_iv/2, xao_ivk_non_int_p/1, xao_ivk_list_p/1, xao_ivk_type_env/1, xao_intvars_update_binder_params_loop/4, xao_intvars_update_binder_params/2, xao_intvars_update_binder_params_al/3, xao_collect_match_pat_vars/2, xao_collect_match_subpat_vars/2, xao_collect_match_pat_vars_list/2, xao_collect_setq_vars_loop/2, xao_push_vec_or_pair/2, xao_collect_setq_vars/2, xao_collect_setq_vars_list/2, xao_builtin_type_name_p/1, xao_type_fbip_base_p/1, xao_def_length_clash_p/4, xao_inline_refine_type_p/3, xao_builtin_type_ctor_p/1, xao_tctx_epset/1, xao_tctx_aliases/1, xao_aliases_without_tpset/2, xao_tctx_caller_aliases/1, xao_tctx_ctors/1, xao_make_tctx/2, xao_or_has_non_nil_loop/1, xao_or_has_non_nil_p/1, xao_lower_syms_loop/2, xao_push_targs_tag/3, xao_push_targs_ctx/6, xao_lift_targs_stk/2, xao_bind_alias_subst/4, xao_expand_alias_for_list_loop/4, xao_expand_alias_for_list_p/2, xao_reserved_type_alias_name_p/1, xao_type_expr_loop_eff_ctx/5, xao_type_expr_sym_step/11, xao_type_expr_app_step/11, xao_type_expr_loop_eff/4, xao_type_expr_loop/3, xao_type_expr_p_with_eff/4, xao_type_expr_p_with/3, xao_collect_type_aliases_loop/2, xao_str_list_to_set/2, xao_validate_type_aliases_loop/2, xao_collect_and_validate_aliases/2, xao_ret_mentions_result_loop/1, xao_ret_mentions_result_p/1, xao_ret_pred_head_p/1, xao_or_looks_like_pred_loop/2, xao_or_looks_like_pred_with_p/2, xao_or_looks_like_pred_p/1, xao_ret_is_pred_with_p/4, xao_ret_is_pred_p/3, xao_type_hdr_params_valid_loop/2, xao_type_hdr_valid_p/1, xao_type_hdr_name/1, xao_type_hdr_params/1, xao_type_hdr_tparams/1, xao_type_hdr_eparams/1, xao_split_ret_refinement_with_ctx/4, xao_split_ret_refinement_with_eff/3, xao_split_ret_refinement_with/2, xao_split_ret_base_type_with_eff/3, xao_split_ret_base_type_with/2, xao_split_ret_base_type/1, xao_user_struct_ret_p_with_eff/3, xao_user_struct_ret_p_with/2, xao_user_struct_ret_p/1, xao_prefix_has_ensures_p/1, xao_def_root_class/3, xao_opt_root_body/10, xao_prefix_ret_type/1, xao_split_param_info_loop/6, xao_split_param_info_al/5, xao_split_param_info/4, xao_defun_head_p/1, xao_split_contracts_loop/2, xao_cap_name_valid_p/1, xao_valid_cap_sym_p/1, xao_valid_cap_sym_with_p/2, xao_valid_cap_list_with_p/2, xao_valid_cap_list_p/1, xao_valid_cap_spec_with_p/2, xao_valid_cap_spec_p/1, xao_valid_fn_eff_spec_p/2, xao_cap_slot_p/1, xao_prefix_has_cap_p/2, xao_split_def_parts/1, xao_split_def_parts_with/2, xao_hdr_like_p/1, xao_def_body_keep_header/3, xao_binder_type_ok_with_p/2, xao_binder_type_ok_p/1, xao_valid_typed_binder_with_p/2, xao_valid_typed_binder_p/1, xao_valid_typed_binders_with_p/2, xao_valid_typed_binders_p/1, xao_valid_rest_param_with_p/4, xao_valid_def_param_with_p/3, xao_param_seen_add/2, xao_parse_params_loop/7, xao_parse_params_with/5, xao_parse_params/1, xao_valid_lambda_params_with_p/2, xao_split_lambda_parts_with/2, xao_split_lambda_parts/1, xao_valid_lambda_form_with_p/2, xao_valid_lambda_form_p/1, xao_push_bind_vals_sh/3, xao_extend_bind_shadow/2, xao_push_letstar_sh/4, xao_push_exprs_sh/3, xao_push_cond_clauses_sh/3, xao_push_case_clauses_sh/3, xao_nonzero_int_lit_p/1, xao_valid_let_bind_with_p/3, xao_valid_let_binds_with_p/3, xao_valid_let_binds_p/1, xao_valid_cond_clauses_p/1, xao_valid_case_clauses_p/1, xao_split_match_clause/1, xao_valid_match_clauses_p/1, xao_push_match_clauses_sh/3, xao_pure_expr_loop_ctx/3, xao_pure_expr_loop/2, xao_pure_expr_sh_ctx_p/4, xao_pure_expr_sh_p/3, xao_pure_expr_with_p/2, xao_pure_expr_p/1, xao_build_ctors_from_aliases/1, xao_scan_defuns_impure_pass_mod_a/5, xao_scan_defuns_impure_pass_mod/4, xao_scan_defuns_impure_pass_a/4, xao_scan_defuns_impure_pass/3, xao_find_impure_defuns_loop_a/4, xao_find_impure_defuns_with/2, xao_find_impure_defuns/1]).
+-export([xao_pure_op_p/1, xao_sym_bang_p/1, xao_i64_type_p/1, xao_exact_int_type_p/1, xao_num_type_p/1, xao_int_type_p/1, xao_declared_type_kind/1, xao_declared_type_kind_al/2, xao_list_type_p/1, xao_bind_var_sym/1, xao_bind_var_type/1, xao_rest_kw_p/1, xao_non_int_type_p/1, xao_param_sym/1, xao_param_type/1, xao_shadow_add_params/2, xao_shadow_add_syms/2, xao_intvars_del_syms/2, xao_intvars_del_mut_syms/2, xao_intvars_mark_non_int_syms/2, xao_intvars_del_params/2, xao_intvars_update_binder_params_loop/4, xao_intvars_update_binder_params/2, xao_intvars_update_binder_params_al/3, xao_collect_match_pat_vars/2, xao_collect_match_subpat_vars/2, xao_collect_match_pat_vars_list/2, xao_collect_setq_vars_loop/2, xao_push_vec_or_pair/2, xao_collect_setq_vars/2, xao_collect_setq_vars_list/2, xao_builtin_type_name_p/1, xao_type_fbip_base_p/1, xao_def_length_clash_p/4, xao_inline_refine_type_p/3, xao_builtin_type_ctor_p/1, xao_tctx_epset/1, xao_tctx_aliases/1, xao_make_tctx/2, xao_or_has_non_nil_loop/1, xao_or_has_non_nil_p/1, xao_lower_syms_loop/2, xao_push_targs_tag/3, xao_push_targs_ctx/6, xao_lift_targs_stk/2, xao_bind_alias_subst/4, xao_expand_alias_for_list_loop/4, xao_expand_alias_for_list_p/2, xao_reserved_type_alias_name_p/1, xao_type_expr_loop_eff_ctx/5, xao_type_expr_sym_step/11, xao_type_expr_app_step/11, xao_type_expr_loop_eff/4, xao_type_expr_loop/3, xao_type_expr_p_with_eff/4, xao_type_expr_p_with/3, xao_collect_type_aliases_loop/2, xao_str_list_to_set/2, xao_validate_type_aliases_loop/2, xao_collect_and_validate_aliases/2, xao_ret_mentions_result_loop/1, xao_ret_mentions_result_p/1, xao_ret_pred_head_p/1, xao_or_looks_like_pred_loop/2, xao_or_looks_like_pred_with_p/2, xao_or_looks_like_pred_p/1, xao_ret_is_pred_with_p/4, xao_ret_is_pred_p/3, xao_type_hdr_params_valid_loop/2, xao_type_hdr_valid_p/1, xao_type_hdr_name/1, xao_type_hdr_params/1, xao_type_hdr_tparams/1, xao_type_hdr_eparams/1, xao_split_ret_refinement_with_ctx/4, xao_split_ret_refinement_with_eff/3, xao_split_ret_refinement_with/2, xao_split_ret_base_type_with_eff/3, xao_split_ret_base_type_with/2, xao_split_ret_base_type/1, xao_user_struct_ret_p_with_eff/3, xao_user_struct_ret_p_with/2, xao_user_struct_ret_p/1, xao_prefix_has_ensures_p/1, xao_def_root_class/3, xao_opt_root_body/10, xao_prefix_ret_type/1, xao_split_param_info_loop/6, xao_split_param_info_al/5, xao_split_param_info/4, xao_defun_head_p/1, xao_split_contracts_loop/2, xao_cap_name_valid_p/1, xao_valid_cap_sym_p/1, xao_valid_cap_sym_with_p/2, xao_valid_cap_list_with_p/2, xao_valid_cap_list_p/1, xao_valid_cap_spec_with_p/2, xao_valid_cap_spec_p/1, xao_valid_fn_eff_spec_p/2, xao_cap_slot_p/1, xao_prefix_has_cap_p/2, xao_split_def_parts/1, xao_split_def_parts_with/2, xao_hdr_like_p/1, xao_def_body_keep_header/3, xao_binder_type_ok_with_p/2, xao_binder_type_ok_p/1, xao_valid_typed_binder_with_p/2, xao_valid_typed_binder_p/1, xao_valid_typed_binders_with_p/2, xao_valid_typed_binders_p/1, xao_valid_rest_param_with_p/4, xao_valid_def_param_with_p/3, xao_param_seen_add/2, xao_parse_params_loop/7, xao_parse_params_with/5, xao_parse_params/1, xao_valid_lambda_params_with_p/2, xao_split_lambda_parts_with/2, xao_split_lambda_parts/1, xao_valid_lambda_form_with_p/2, xao_valid_lambda_form_p/1, xao_push_bind_vals_sh/3, xao_extend_bind_shadow/2, xao_push_letstar_sh/4, xao_push_exprs_sh/3, xao_push_cond_clauses_sh/3, xao_push_case_clauses_sh/3, xao_nonzero_int_lit_p/1, xao_valid_let_bind_with_p/3, xao_valid_let_binds_with_p/3, xao_valid_let_binds_p/1, xao_valid_cond_clauses_p/1, xao_valid_case_clauses_p/1, xao_split_match_clause/1, xao_valid_match_clauses_p/1, xao_push_match_clauses_sh/3, xao_pure_expr_loop_ctx/3, xao_pure_expr_loop/2, xao_pure_expr_sh_ctx_p/4, xao_pure_expr_sh_p/3, xao_pure_expr_with_p/2, xao_pure_expr_p/1, xao_scan_defuns_impure_pass_mod_a/5, xao_scan_defuns_impure_pass_mod/4, xao_scan_defuns_impure_pass_a/4, xao_scan_defuns_impure_pass/3, xao_find_impure_defuns_loop_a/4, xao_find_impure_defuns_with/2, xao_find_impure_defuns/1]).
 
 %% Conservative pure (non-effectful) allowlist: ops with no side effects,
 %% I/O, actor, JIT, or mutation. Totality / trap-freedom is tracked separately
@@ -436,39 +436,6 @@ xao_intvars_del_params(Params, Iv) ->
             end
     end.
 
-%% Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution.
-xao_mk_non_int_iv(Ty, Aliases) ->
-    case (Ty =:= nil orelse Ty =:= []) of
-        true -> 'non-int';
-        false -> ['non-int' | al_cons(Ty, Aliases)]
-    end.
-
-%% Build a typed `'list` type-env entry carrying the declared list type and its defining alias map.
-xao_mk_list_iv(Ty, Aliases) ->
-    case (Ty =:= nil orelse Ty =:= []) of
-        true -> list;
-        false -> [list | al_cons(Ty, Aliases)]
-    end.
-
-%% Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`).
-% -spec xao_ivk_non_int_p(any()) -> boolean().
-xao_ivk_non_int_p(K) ->
-    ((K =:= 'non-int') orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= 'non-int'))).
-
-%% Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`).
-% -spec xao_ivk_list_p(any()) -> boolean().
-xao_ivk_list_p(K) ->
-    ((K =:= list) orelse ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= list))).
-
-%% Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped.
-xao_ivk_type_env(K) ->
-    case ((is_list(K) andalso K =/= []) andalso
-        ((al_car(K) =:= 'non-int') orelse (al_car(K) =:= list)) andalso
-        al_pairp(al_cdr(K))) of
-        true -> al_cdr(K);
-        false -> nil
-    end.
-
 %% Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 %% a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 % -spec xao_intvars_update_binder_params_loop(list(any()), xao_sym_any_map(), boolean(), any()) -> xao_sym_any_map().
@@ -493,7 +460,7 @@ xao_intvars_update_binder_params_loop(Params, Iv, AfterRest, Aliases) ->
                                     false -> case (not (Dk =:= nil orelse Dk =:= [])) of
                                         true -> al_put(Iv, Ps, Dk);
                                         false -> case al_truthy(xao_non_int_type_p(Pt)) of
-                                            true -> al_put(Iv, Ps, xao_mk_non_int_iv(Pt, Aliases));
+                                            true -> al_put(Iv, Ps, 'non-int');
                                             false -> maps:remove(Ps, Iv)
                                         end
                                     end
@@ -1248,10 +1215,10 @@ xao_builtin_type_ctor_p(S) ->
             end
     end.
 
-%% Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
+%% Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector.
 xao_tctx_epset(Tctx) ->
     case ((is_tuple(Tctx) andalso element(1, Tctx) =:= al_vec) andalso
-        (al_len(Tctx) >= 4) andalso
+        (al_len(Tctx) =:= 4) andalso
         (al_at(Tctx, 0) =:= tctx)) of
         true -> al_at(Tctx, 1);
         false -> case (is_list(Tctx) andalso Tctx =/= []) of
@@ -1263,7 +1230,7 @@ xao_tctx_epset(Tctx) ->
 %% Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map.
 xao_tctx_aliases(Tctx) ->
     case ((is_tuple(Tctx) andalso element(1, Tctx) =:= al_vec) andalso
-        (al_len(Tctx) >= 4) andalso
+        (al_len(Tctx) =:= 4) andalso
         (al_at(Tctx, 0) =:= tctx)) of
         true -> al_at(Tctx, 2);
         false -> case (is_list(Tctx) andalso Tctx =/= []) of
@@ -1272,51 +1239,14 @@ xao_tctx_aliases(Tctx) ->
         end
     end.
 
-%% Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise.
+%% Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise.
 % local
 xao_tctx_tpset(Tctx) ->
     case ((is_tuple(Tctx) andalso element(1, Tctx) =:= al_vec) andalso
-        (al_len(Tctx) >= 4) andalso
+        (al_len(Tctx) =:= 4) andalso
         (al_at(Tctx, 0) =:= tctx)) of
         true -> al_at(Tctx, 3);
         false -> nil
-    end.
-
-%% Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases.
-% local
-% -spec xao_del_str_keys_loop(list(any()), any()) -> any().
-xao_del_str_keys_loop(Ks, Al) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Al;
-        false -> xao_del_str_keys_loop(al_cdr(Ks), maps:remove(al_car(Ks), Al))
-    end.
-
-%% Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty).
-xao_aliases_without_tpset(Aliases, Tpset) ->
-    case ((Aliases =:= nil orelse Aliases =:= []) orelse
-        (Tpset =:= nil orelse Tpset =:= []) orelse
-        (al_len(Tpset) =:= 0)) of
-        true -> Aliases;
-        false -> xao_del_str_keys_loop(maps:keys(Tpset), Aliases)
-    end.
-
-%% Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out.
-xao_tctx_caller_aliases(Tctx) ->
-    xao_aliases_without_tpset(xao_tctx_aliases(Tctx), xao_tctx_tpset(Tctx)).
-
-%% Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent.
-xao_tctx_ctors(Tctx) ->
-    case ((is_tuple(Tctx) andalso element(1, Tctx) =:= al_vec) andalso
-        (al_len(Tctx) >= 5) andalso
-        (al_at(Tctx, 0) =:= tctx) andalso
-        (not al_null(al_at(Tctx, 4)))) of
-        true -> al_at(Tctx, 4);
-        false ->
-            Al = xao_tctx_aliases(Tctx),
-            case (Al =:= nil orelse Al =:= []) of
-                true -> #{};
-                false -> xao_build_ctors_from_aliases(Al)
-            end
     end.
 
 %% Build a compact `(epset . aliases)` type context pair (nil when both components are absent).
@@ -1337,14 +1267,6 @@ xao_make_tctx_full(Epset, Aliases, Tpset) ->
             true -> al_cons(Epset, Aliases);
             false -> al_vec([tctx, Epset, Aliases, Tpset])
         end
-    end.
-
-%% Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing.
-% local
-xao_make_tctx_full_ctors(Epset, Aliases, Tpset, Ctors) ->
-    case (Ctors =:= nil orelse Ctors =:= []) of
-        true -> xao_make_tctx_full(Epset, Aliases, Tpset);
-        false -> al_vec([tctx, Epset, Aliases, Tpset, Ctors])
     end.
 
 %% Iterative worklist checking that an `(or ...)` union contains at least one non-nil member after flattening nested `(or ...)`.
@@ -2586,10 +2508,7 @@ xao_project_exported_tdecls_loop(Ks, Al, HasExp, ExpMap, Acc) ->
                     Ent = maps:get(K, Al, nil),
                     E2 = case (al_at(Ent, 0) =:= alias) of
                         true -> al_vec([alias, al_at(Ent, 1), al_at(Ent, 2), Al]);
-                        false -> case (al_at(Ent, 0) =:= nominal) of
-                            true -> al_vec([nominal, al_at(Ent, 1), al_at(Ent, 2), al_at(Ent, 3), Al]);
-                            false -> Ent
-                        end
+                        false -> Ent
                     end,
                     xao_project_exported_tdecls_loop(al_cdr(Ks), Al, HasExp, ExpMap, al_put(Acc, K, E2))
             end
@@ -3236,7 +3155,7 @@ xao_split_param_info_loop(Params, Shadow, Iv, AllowBig, AfterRest, Aliases) ->
     false -> fix
 end);
                                         false -> case al_truthy(xao_non_int_type_p(Pt)) of
-                                            true -> al_put(Iv, Ps, xao_mk_non_int_iv(Pt, Aliases));
+                                            true -> al_put(Iv, Ps, 'non-int');
                                             false -> maps:remove(Ps, Iv)
                                         end
                                     end
@@ -4037,142 +3956,12 @@ xao_pure_expr_with_p(Expr, ImpureFns) ->
 xao_pure_expr_p(Expr) ->
     xao_pure_expr_loop_ctx([al_cons(Expr, #{})], nil, nil).
 
-%% Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified.
-% local
-% -spec xao_key_mod_prefix(string()) -> string().
-xao_key_mod_prefix(K) ->
-    Idx = xao_last_slash(K, al_wrap((al_len(K) - 1))),
-    case (Idx < 0) of
-        true -> "";
-        false -> al_sub(K, 0, al_wrap((Idx + 1)))
-    end.
-
-%% Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields.
-% local
-% -spec xao_extract_field_types(list(any()), any()) -> list(any()).
-xao_extract_field_types(Fields, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            Sp = al_car(Fields),
-            xao_extract_field_types(
-                al_cdr(Fields),
-                al_cons(case ((is_list(Sp) andalso Sp =/= []) andalso
-                    al_truthy(xao_list_len_eq(Sp, 2)) andalso
-                    is_atom(al_car(Sp))) of
-                    true -> al_car(al_cdr(Sp));
-                    false -> any
-                end, Acc)
-            )
-    end.
-
-%% Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed.
-% local
-% -spec xao_ctors_put(any(), string(), any()) -> any().
-xao_ctors_put(Ctors, Key, Info) ->
-    case (not maps:is_key(Key, Ctors)) of
-        true -> al_put(Ctors, Key, Info);
-        false ->
-            Prev = maps:get(Key, Ctors, nil),
-            case ((not (Prev =:= ambiguous)) andalso (Prev =:= Info)) of
-                true -> Ctors;
-                false -> al_put(Ctors, Key, ambiguous)
-            end
-    end.
-
-%% Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`.
-% local
-% -spec xao_ctors_add_variants(list(any()), string(), string(), any(), any(), any()) -> any().
-xao_ctors_add_variants(Vs, Pfx, Tname, Tparams, DefAl, Ctors) ->
-    case (Vs =:= nil orelse Vs =:= []) of
-        true -> Ctors;
-        false ->
-            V = al_car(Vs),
-            case al_truthy(xao_non_nil_sym_p(V)) of
-                true -> K = (Pfx ++ string:lowercase(al_str(V))),
-                xao_ctors_add_variants(
-                    al_cdr(Vs),
-                    Pfx,
-                    Tname,
-                    Tparams,
-                    DefAl,
-                    xao_ctors_put(Ctors, K, al_vec([Tname, Tparams, nil, DefAl, nil]))
-                );
-                false -> case ((is_list(V) andalso V =/= []) andalso
-                    al_truthy(xao_proper_list_p(V)) andalso
-                    al_truthy(xao_non_nil_sym_p(al_car(V)))) of
-                    true -> K_1 = (Pfx ++ string:lowercase(al_str(al_car(V)))),
-                    Ftys = xao_extract_field_types(al_cdr(V), nil),
-                    xao_ctors_add_variants(
-                        al_cdr(Vs),
-                        Pfx,
-                        Tname,
-                        Tparams,
-                        DefAl,
-                        xao_ctors_put(Ctors, K_1, al_vec([Tname, Tparams, Ftys, DefAl, nil]))
-                    );
-                    false -> xao_ctors_add_variants(al_cdr(Vs), Pfx, Tname, Tparams, DefAl, Ctors)
-                end
-            end
-    end.
-
-%% Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table.
-% local
-% -spec xao_ctors_add_entry(string(), any(), any(), any()) -> any().
-xao_ctors_add_entry(K, Ent, Aliases, Ctors) ->
-    case (not ((is_tuple(Ent) andalso element(1, Ent) =:= al_vec) andalso
-        (al_len(Ent) >= 4) andalso
-        (al_at(Ent, 0) =:= nominal))) of
-        true -> Ctors;
-        false ->
-            Tparams = al_at(Ent, 1),
-            Raw = al_at(Ent, 2),
-            Kind = al_at(Ent, 3),
-            DefAl = case ((al_len(Ent) > 4) andalso (not al_null(al_at(Ent, 4)))) of
-                true -> al_at(Ent, 4);
-                false -> Aliases
-            end,
-            case (Kind =:= struct) of
-                true ->
-                    Psets = xao_split_param_sets_loop(Tparams, #{}, #{}),
-                    Fields = xao_extract_struct_fields_with_aliases(Raw, al_car(Psets), DefAl),
-                    Ftys = xao_extract_field_types(Fields, nil),
-                    xao_ctors_put(Ctors, K, al_vec([K, Tparams, Ftys, DefAl, true]));
-                false -> xao_ctors_add_variants(Raw, xao_key_mod_prefix(K), K, Tparams, DefAl, Ctors)
-            end
-    end.
-
-%% Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing.
-% local
-% -spec xao_build_ctors_loop(list(any()), any(), any()) -> any().
-xao_build_ctors_loop(Ks, Aliases, Ctors) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Ctors;
-        false ->
-            K = al_car(Ks),
-            xao_build_ctors_loop(
-                al_cdr(Ks),
-                Aliases,
-                case is_list(K) of
-                    true -> xao_ctors_add_entry(K, maps:get(K, Aliases, nil), Aliases, Ctors);
-                    false -> Ctors
-                end
-            )
-    end.
-
-%% Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records.
-xao_build_ctors_from_aliases(Aliases) ->
-    case (Aliases =:= nil orelse Aliases =:= []) of
-        true -> #{};
-        false -> xao_build_ctors_loop(maps:keys(Aliases), Aliases, #{})
-    end.
-
-%% Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle.
+%% Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
 % local
 % -spec xao_tdecls_bundle_p(any()) -> boolean().
 xao_tdecls_bundle_p(Env) ->
     ((is_tuple(Env) andalso element(1, Env) =:= al_vec) andalso
-        (al_len(Env) >= 4) andalso
+        (al_len(Env) =:= 4) andalso
         (al_at(Env, 0) =:= tdecls)).
 
 %% Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
@@ -4200,18 +3989,10 @@ xao_env_taints(Env) ->
         false -> #{}
     end.
 
-%% Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent.
-% local
-xao_env_ctors(Env) ->
-    case (al_truthy(xao_tdecls_bundle_p(Env)) andalso (al_len(Env) >= 5)) of
-        true -> al_at(Env, 4);
-        false -> nil
-    end.
-
-%% Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle.
+%% Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
 % local
 xao_pack_tdecls(Al, Mt, Taints) ->
-    al_vec([tdecls, Al, Mt, Taints, xao_build_ctors_from_aliases(Al)]).
+    al_vec([tdecls, Al, Mt, Taints]).
 
 %% Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.
 % -spec xao_scan_defuns_impure_pass_mod_a(list(any()), any(), xao_sym_set(), boolean(), any()) -> {boolean(), xao_sym_set()}.

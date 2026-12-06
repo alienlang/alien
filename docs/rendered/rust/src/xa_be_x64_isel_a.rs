@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3147,6 +3147,45 @@ pub fn xa_be_x64_emit_call_clo(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr
     }
 }
 
+/// Nursery-window half of the inline TC-window probes: `ro >=u gs:[16]` (nursery-start) and `ro >=u gs:[65488]`
+/// (arena-base) else jump to `lmiss`, then `cmp ro, r13` (the pinned nursery end) taking `j<last-cc> last-lbl`. Reads
+/// only clean TC slots and clobbers r10 and RFLAGS.
+// local
+fn xa_be_x64_emit_nursery_win(ro: Val, lmiss: Val, last_cc: Val, last_lbl: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![70, 10, 16], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![22, ro, 10], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![5, "b", lmiss], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![70, 10, 65488], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![22, ro, 10], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![5, "b", lmiss], __th_6);
+    let __th_8 = xa_be_x64_emit(vec![22, ro, 13], __th_7);
+    xa_be_x64_emit(vec![5, last_cc, last_lbl], __th_8)
+}
+
+/// Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
+/// (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
+/// through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+// local
+fn xa_be_x64_emit_old_win(ro: Val, lno: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![70, 10, 65488], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![28, 10, 10], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![5, "ne", lno], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![70, 10, 65496], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![28, 10, 10], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![5, "ne", lno], __th_6);
+    let __th_8 = xa_be_x64_emit(vec![70, 10, 320], __th_7);
+    let __th_9 = xa_be_x64_emit(vec![28, 10, 10], __th_8);
+    let __th_10 = xa_be_x64_emit(vec![5, "ne", lno], __th_9);
+    let __th_11 = xa_be_x64_emit(vec![70, 10, 40], __th_10);
+    let __th_12 = xa_be_x64_emit(vec![22, ro, 10], __th_11);
+    let __th_13 = xa_be_x64_emit(vec![5, "b", lno], __th_12);
+    let __th_14 = xa_be_x64_emit(vec![70, 10, 56], __th_13);
+    let __th_15 = xa_be_x64_emit(vec![22, ro, 10], __th_14);
+    xa_be_x64_emit(vec![5, "ae", lno], __th_15)
+}
+
 /// Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 /// Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
 /// `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
@@ -3163,20 +3202,13 @@ fn xa_be_x64_emit_in_nursery(d0: Val, op_obj: Val, loc_map: Val, vmap: Val, fr: 
     let ldn = head(ldn_r);
     let __th_1 = tail(ldn_r);
     let __th_2 = xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, __th_1);
-    let __th_3 = xa_be_x64_emit(vec![70, 10, 16], __th_2);
-    let __th_4 = xa_be_x64_emit(vec![22, 11, 10], __th_3);
-    let __th_5 = xa_be_x64_emit(vec![5, "b", lno], __th_4);
-    let __th_6 = xa_be_x64_emit(vec![70, 10, 65488], __th_5);
-    let __th_7 = xa_be_x64_emit(vec![22, 11, 10], __th_6);
-    let __th_8 = xa_be_x64_emit(vec![5, "b", lno], __th_7);
-    let __th_9 = xa_be_x64_emit(vec![22, 11, 13], __th_8);
-    let __th_10 = xa_be_x64_emit(vec![5, "ae", lno], __th_9);
-    let __th_11 = xa_be_x64_emit(vec![4, rd, 1], __th_10);
-    let __th_12 = xa_be_x64_emit(vec![7, ldn], __th_11);
-    let __th_13 = xa_be_x64_emit(vec![0, lno], __th_12);
-    let __th_14 = xa_be_x64_emit(vec![4, rd, 0], __th_13);
-    let __th_15 = xa_be_x64_emit(vec![0, ldn], __th_14);
-    xa_be_x64_store_gpr(dloc, rd, __th_15)
+    let __th_3 = xa_be_x64_emit_nursery_win(11, lno, "ae", lno, __th_2);
+    let __th_4 = xa_be_x64_emit(vec![4, rd, 1], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![7, ldn], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![0, lno], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![4, rd, 0], __th_6);
+    let __th_8 = xa_be_x64_emit(vec![0, ldn], __th_7);
+    xa_be_x64_store_gpr(dloc, rd, __th_8)
 }
 
 /// Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
@@ -3195,38 +3227,54 @@ fn xa_be_x64_emit_vec_writable(d0: Val, op_obj: Val, loc_map: Val, vmap: Val, fr
     let ldn = head(ldn_r);
     let __th_1 = tail(ldn_r);
     let __th_2 = xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, __th_1);
-    let __th_3 = xa_be_x64_emit(vec![70, 10, 16], __th_2);
-    let __th_4 = xa_be_x64_emit(vec![22, 11, 10], __th_3);
-    let __th_5 = xa_be_x64_emit(vec![5, "b", lold], __th_4);
-    let __th_6 = xa_be_x64_emit(vec![70, 10, 65488], __th_5);
-    let __th_7 = xa_be_x64_emit(vec![22, 11, 10], __th_6);
-    let __th_8 = xa_be_x64_emit(vec![5, "b", lold], __th_7);
-    let __th_9 = xa_be_x64_emit(vec![22, 11, 13], __th_8);
-    let __th_10 = xa_be_x64_emit(vec![5, "ae", lold], __th_9);
-    let __th_11 = xa_be_x64_emit(vec![4, rd, 1], __th_10);
-    let __th_12 = xa_be_x64_emit(vec![7, ldn], __th_11);
-    let __th_13 = xa_be_x64_emit(vec![0, lold], __th_12);
-    let __th_14 = xa_be_x64_emit(vec![70, 10, 65488], __th_13);
-    let __th_15 = xa_be_x64_emit(vec![28, 10, 10], __th_14);
-    let __th_16 = xa_be_x64_emit(vec![5, "ne", lno], __th_15);
-    let __th_17 = xa_be_x64_emit(vec![70, 10, 65496], __th_16);
-    let __th_18 = xa_be_x64_emit(vec![28, 10, 10], __th_17);
-    let __th_19 = xa_be_x64_emit(vec![5, "ne", lno], __th_18);
-    let __th_20 = xa_be_x64_emit(vec![70, 10, 320], __th_19);
-    let __th_21 = xa_be_x64_emit(vec![28, 10, 10], __th_20);
-    let __th_22 = xa_be_x64_emit(vec![5, "ne", lno], __th_21);
-    let __th_23 = xa_be_x64_emit(vec![70, 10, 40], __th_22);
-    let __th_24 = xa_be_x64_emit(vec![22, 11, 10], __th_23);
-    let __th_25 = xa_be_x64_emit(vec![5, "b", lno], __th_24);
-    let __th_26 = xa_be_x64_emit(vec![70, 10, 56], __th_25);
-    let __th_27 = xa_be_x64_emit(vec![22, 11, 10], __th_26);
-    let __th_28 = xa_be_x64_emit(vec![5, "ae", lno], __th_27);
-    let __th_29 = xa_be_x64_emit(vec![4, rd, 1], __th_28);
-    let __th_30 = xa_be_x64_emit(vec![7, ldn], __th_29);
-    let __th_31 = xa_be_x64_emit(vec![0, lno], __th_30);
-    let __th_32 = xa_be_x64_emit(vec![4, rd, 0], __th_31);
-    let __th_33 = xa_be_x64_emit(vec![0, ldn], __th_32);
-    xa_be_x64_store_gpr(dloc, rd, __th_33)
+    let __th_3 = xa_be_x64_emit_nursery_win(11, lold, "ae", lold, __th_2);
+    let __th_4 = xa_be_x64_emit(vec![4, rd, 1], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![7, ldn], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![0, lold], __th_5);
+    let __th_7 = xa_be_x64_emit_old_win(11, lno, __th_6);
+    let __th_8 = xa_be_x64_emit(vec![4, rd, 1], __th_7);
+    let __th_9 = xa_be_x64_emit(vec![7, ldn], __th_8);
+    let __th_10 = xa_be_x64_emit(vec![0, lno], __th_9);
+    let __th_11 = xa_be_x64_emit(vec![4, rd, 0], __th_10);
+    let __th_12 = xa_be_x64_emit(vec![0, ldn], __th_11);
+    xa_be_x64_store_gpr(dloc, rd, __th_12)
+}
+
+/// Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
+/// `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
+/// `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
+/// edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
+/// needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
+/// r11); only r10, r11 and RFLAGS are clobbered.
+pub fn xa_be_x64_emit_wr_probe_br(vw_p: Val, op_obj: Val, wlbl: Val, nlbl: Val, w_fall_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let g = if al_eq(xa_air_v_op_tag(op_obj), sym("var")) {
+        xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_obj), loc_map, vmap, fr))
+    } else {
+        -1
+    };
+    let ro = (if ((g >= 0) && (!(g == 4)) && (!(g == 10))) { g } else { 11 });
+    let st0 = if (ro == 11) {
+        xa_be_x64_load_op_gpr(op_obj, 11, loc_map, vmap, fr, None, data_map, st)
+    } else {
+        st
+    };
+    let lold_r = (if al_truthy(&(vw_p)) { xa_be_x64_new_lbl(".Lvwo_", st0) } else { cons(nlbl, st0) });
+    let lold = head(lold_r);
+    let st1 = if al_truthy(&(vw_p)) {
+        {
+            let __th_1 = tail(lold_r);
+            let __th_2 = xa_be_x64_emit_nursery_win(ro, lold, "b", wlbl, __th_1);
+            let __th_3 = xa_be_x64_emit(vec![0, lold], __th_2);
+            xa_be_x64_emit_old_win(ro, nlbl, __th_3)
+        }
+    } else {
+        xa_be_x64_emit_nursery_win(ro, nlbl, "ae", nlbl, tail(lold_r))
+    };
+    if al_truthy(&(w_fall_p)) {
+        st1
+    } else {
+        xa_be_x64_emit(vec![7, wlbl], st1)
+    }
 }
 
 pub fn xa_be_x64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, data_map: Val, st: Val) -> Val {

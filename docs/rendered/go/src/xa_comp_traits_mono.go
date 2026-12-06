@@ -431,10 +431,8 @@ func xaTrDvField(owner any, i any, ctx any) any {
 
 // Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
 // variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
-// the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
-// (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
-func xaTrAdtFieldTy(e0 any, env any, ctx any) any {
-	e := func() any { if (pairp(e0) && alEqual(alHead(e0), alSym("__xa_uniq")) && alTruthy(xaGtypMfldSpec(alTail(e0)))) { return nth(2, e0) }; return e0 }()
+// the instantiation is unknown, which leaves the binding untyped exactly as before.
+func xaTrAdtFieldTy(e any, env any, ctx any) any {
 	v := xaTrVecrefVar(e)
 	i := func() any { if (v == nil) { return -1 }; return (nth(2, e) - 1) }()
 	if (i < 0) {
