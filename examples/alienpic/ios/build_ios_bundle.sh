@@ -17,7 +17,7 @@ mkdir -p "$OUT_DIR"
 echo "==> Compiling $APP_SRC -> $OUT_DIR/alienpic.ambc"
 "$ROOT/build/alien-run" --lib-dir "$ROOT/lib" "$ROOT/examples/mobile/emit_bytecode.aln" "$APP_SRC" "$OUT_DIR/alienpic.ambc"
 
-echo "==> Packaging AlienPic photo_0..11.jpg imagesets & 1024x1024 AppIcon"
+echo "==> Packaging AlienPic photo_0..59.jpg imagesets & 1024x1024 AppIcon"
 TMP_BIN="$(mktemp -d)"
 trap 'rm -rf "$TMP_BIN"' EXIT
 ASSETS_SRC="$ROOT/examples/alienpic/assets"
@@ -29,7 +29,7 @@ mkdir -p "$ICON_SET"
 cat > "$XC_DIR/Contents.json" <<'JSON'
 {"info":{"author":"xcode","version":1}}
 JSON
-for i in $(seq 0 11); do
+for i in $(seq 0 59); do
   IMG_SET="$XC_DIR/photo_${i}.imageset"
   mkdir -p "$IMG_SET"
   cp "$ASSETS_SRC/photo_${i}.jpg" "$IMG_SET/photo_${i}.jpg"
