@@ -1,0 +1,153 @@
+#!/usr/bin/env alien-run
+;;; bench/db/bench_dist_sql.aln -- Distributed SQL router scaling benchmark (1 -> 4 -> 8 shards)
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file bench/db/bench_dist_sql.aln --run xa-cli-main
+;;; For each shard count, 16 concurrent client actors drive lib/exp/db/acr_dist_sql.aln through partition-pruned point
+;;; SELECTs, single-shard point UPDATEs, cross-shard BEGIN..COMMIT 2PC transfers (durable fdatasync decision journal
+;;; in a mktemp -d scratch directory) and parallel scatter-gather GROUP BY aggregates. Every phase verifies an exact
+;;; checksum (read sum, update count, balance conservation, group counts) before its throughput is reported.
+
+(import result :as res)
+(import exp.sh :as shell)
+(import exp.db.types :as dbt)
+(import exp.db.acr_dist_sql :as ds)
+
+;; Accounts seeded per run.
+(def- ACCOUNTS () -> i64 2000)
+
+;; Concurrent client actors per phase.
+(def- CLIENTS () -> i64 16)
+
+;; Point SELECTs per client.
+(def- N-READS () -> i64 500)
+
+;; Point UPDATEs per client.
+(def- N-WRITES () -> i64 200)
+
+;; Cross-shard 2PC transfers per client.
+(def- N-XFERS () -> i64 25)
+
+;; Scatter-gather GROUP BY queries per client.
+(def- N-AGGS () -> i64 10)
+
+;; Keys are spread evenly over [0, 64000) so every shard owns the same number of accounts.
+(def- key-of ((i i64)) -> i64 (fx* (fxmod i (ACCOUNTS)) 32))
+
+;; Client report: operations done, failures and a phase checksum.
+(struct Done (ops i64) (fails i64) (sum i64))
+
+;; Integer cell (0 for NULL / other).
+(def- ival ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ 0)))
+
+;; Run in a session, returning (session . rows-or-nil-on-error) and counting failures through the flag.
+(def- q-rows ((s ds/DistSession) (q str)) -> (pair ds/DistSession (? (list (list dbt/DbVal)))) (!actors !io)
+  (let ((r (ds/dist-sql-exec s q))) (cons (car r) (match (cdr r) ((res/Ok x) (ds/distresult-rows x)) (_ nil)))))
+
+;; Run a statement that returns no rows; t on success.
+(def- run-ok ((s ds/DistSession) (q str)) -> (pair ds/DistSession bool) (!actors !io)
+  (let ((r (ds/dist-sql-exec s q))) (cons (car r) (match (cdr r) ((res/Ok _) t) (_ nil)))))
+
+;; Point reads: sum of balances read.
+(def- reads ((s ds/DistSession) (c i64) (i i64) (n i64) (sum i64) (fails i64)) -> Done (!actors !io)
+  (if (fx>= i n) (make-done n fails sum)
+    (let* ((r (q-rows s (cat "SELECT bal FROM acct WHERE id = " (str (key-of (fx+ (fx* c 7919) (fx* i 13)))))))
+           (rows (cdr r)) (ok (and (not (null rows)) (not (null (car rows))))))
+      (reads (car r) c (fx+ i 1) n (if ok (fx+ sum (ival (car (car rows)))) sum) (if ok fails (fx+ fails 1))))))
+
+;; Single-shard point updates bumping a per-row counter.
+(def- writes ((s ds/DistSession) (c i64) (i i64) (n i64) (fails i64)) -> Done (!actors !io)
+  (if (fx>= i n) (make-done n fails 0)
+    (let ((r (run-ok s (cat "UPDATE acct SET hits = hits + 1 WHERE id = " (str (key-of (fx+ (fx* c 131) i)))))))
+      (writes (car r) c (fx+ i 1) n (if (cdr r) fails (fx+ fails 1))))))
+
+;; Cross-shard transfers between accounts half the key space apart.
+(def- transfers ((s ds/DistSession) (c i64) (i i64) (n i64) (fails i64)) -> Done (!actors !io)
+  (if (fx>= i n) (make-done n fails 0)
+    (let* ((a (key-of (fx+ (fx* c 97) i))) (b (key-of (fx+ (fx+ (fx* c 97) i) (fx/ (ACCOUNTS) 2))))
+           (s1 (run-ok s "BEGIN")) (s2 (run-ok (car s1) (cat "UPDATE acct SET bal = bal - 1 WHERE id = " (str a))))
+           (s3 (run-ok (car s2) (cat "UPDATE acct SET bal = bal + 1 WHERE id = " (str b)))) (s4 (run-ok (car s3) "COMMIT")))
+      (transfers (car s4) c (fx+ i 1) n (if (and (cdr s1) (cdr s2) (cdr s3) (cdr s4)) fails (fx+ fails 1))))))
+
+;; Scatter-gather GROUP BY aggregates; checksum is the merged group count.
+(def- aggs ((s ds/DistSession) (i i64) (n i64) (sum i64) (fails i64)) -> Done (!actors !io)
+  (if (fx>= i n) (make-done n fails sum)
+    (let* ((r (q-rows s "SELECT region, COUNT(*), SUM(bal) FROM acct GROUP BY region")) (rows (cdr r)))
+      (aggs (car r) (fx+ i 1) n (if (null rows) sum (fx+ sum (group-count rows 0))) (if (null rows) (fx+ fails 1) fails)))))
+
+;; Sum of the COUNT column over groups.
+(def- group-count ((rows (list (list dbt/DbVal))) (acc i64)) -> i64
+  (if (null rows) acc (group-count (cdr rows) (fx+ acc (ival (nth 1 (car rows)))))))
+
+;; Client actor: run one phase and report.
+(def- client ((cl ds/DistSqlCluster) (phase sym) (c i64) (to (pid Done))) -> bool (!actors !io)
+  (match (ds/dist-sql-session cl)
+    ((res/Err _) (send to (make-done 0 1 0)))
+    ((res/Ok s)
+     (send to (cond ((eq phase 'read) (reads s c 0 (N-READS) 0 0))
+                    ((eq phase 'write) (writes s c 0 (N-WRITES) 0))
+                    ((eq phase 'xfer) (transfers s c 0 (N-XFERS) 0))
+                    (t (aggs s 0 (N-AGGS) 0 0)))))))
+
+;; Spawn the clients of one phase.
+(def- spawn-clients ((cl ds/DistSqlCluster) (phase sym) (i i64)) -> bool (!actors !io)
+  (or (fx>= i (CLIENTS)) (let ((_ (spawn client (list cl phase i (self))))) (spawn-clients cl phase (fx+ i 1)))))
+
+;; Collect n reports into (ops fails sum).
+(def- collect ((n i64) (ops i64) (fails i64) (sum i64)) -> (tuple i64 i64 i64) !actors
+  (if (fx<= n 0) (vec ops fails sum)
+    (recv-match ((Done o f s) (collect (fx- n 1) (fx+ ops o) (fx+ fails f) (fx+ sum s))) ((:after 600000) (vec ops (fx+ fails n) sum)))))
+
+;; Run one phase: (ops/s, fails, checksum).
+(def- phase ((cl ds/DistSqlCluster) (p sym)) -> (tuple i64 i64 i64) (!actors !io)
+  (let* ((t0 (sys-time-ns)) (_ (spawn-clients cl p 0)) (r (collect (CLIENTS) 0 0 0)) (ns (fx- (sys-time-ns) t0)))
+    (vec (if (fx> ns 0) (fx/ (fx* (at r 0) 1000000000) ns) 0) (at r 1) (at r 2))))
+
+;; VALUES tuples for accounts [i, j).
+(def- acct-values ((i i64) (j i64) (acc (list str))) -> str
+  (if (fx>= i j) (string-join (reverse acc) ", ")
+    (acct-values (fx+ i 1) j (cons (cat "(" (str (key-of i)) ", '" (nth (fxmod i 4) (list "e" "w" "n" "s")) "', 1000, 0)") acc))))
+
+;; Create and seed the table in batches of 250 rows.
+(def- seed ((cl ds/DistSqlCluster) (i i64)) -> bool (!actors !io)
+  (if (fx>= i (ACCOUNTS)) t
+    (and (match (ds/dist-sql-run cl (cat "INSERT INTO acct (id, region, bal, hits) VALUES " (acct-values i (fx+ i 250) nil))) ((res/Ok _) t) (_ nil))
+         (seed cl (fx+ i 250)))))
+
+;; Single integer from a scatter aggregate.
+(def- scalar ((cl ds/DistSqlCluster) (q str)) -> i64 (!actors !io)
+  (match (ds/dist-sql-run cl q) ((res/Ok r) (if (null (ds/distresult-rows r)) -1 (ival (car (car (ds/distresult-rows r)))))) (_ -1)))
+
+;; Pad s on the left to width w.
+(def- pad ((s str) (w i64)) -> str (if (fx>= (len s) w) s (pad (cat " " s) w)))
+
+;; Benchmark one shard count; returns t when every checksum held.
+(def- bench-n ((n i64) (dir str)) -> bool (!actors !io !fs !fs-ro !try)
+  (match (ds/dist-sql-start (ds/make-distsqlconfig n 0 64000 (cat dir "/j" (str n)) "" ""))
+    ((res/Err e) (let ((_ (print (cat "[FAIL] start " (str n) ": " e)))) nil))
+    ((res/Ok cl)
+     (let* ((_ (ds/dist-sql-run cl "CREATE TABLE acct (id INTEGER PRIMARY KEY, region TEXT, bal INTEGER, hits INTEGER)"))
+            (seeded (seed cl 0)) (rd (phase cl 'read)) (wr (phase cl 'write)) (xf (phase cl 'xfer)) (ag (phase cl 'agg))
+            (ok (and seeded (fx= (at rd 1) 0) (fx= (at rd 2) (fx* (fx* (CLIENTS) (N-READS)) 1000))
+                     (fx= (at wr 1) 0) (fx= (scalar cl "SELECT SUM(hits) FROM acct") (fx* (CLIENTS) (N-WRITES)))
+                     (fx= (at xf 1) 0) (fx= (scalar cl "SELECT SUM(bal) FROM acct") (fx* (ACCOUNTS) 1000))
+                     (fx= (at ag 1) 0) (fx= (at ag 2) (fx* (fx* (CLIENTS) (N-AGGS)) (ACCOUNTS)))))
+            (_ (print (cat (pad (str n) 6) " | " (pad (str (at rd 0)) 12) " | " (pad (str (at wr 0)) 13) " | "
+                           (pad (str (at xf 0)) 12) " | " (pad (str (at ag 0)) 13) " | " (if ok "PASS" "FAIL"))))
+            (_ (ds/dist-sql-stop cl)))
+       ok))))
+
+;; Run 1, 4 and 8 shards inside one scratch directory.
+(def- bench-all ((dir str)) -> i64 (!actors !io !fs !fs-ro !try)
+  (let* ((_ (print (cat "AlienDB distributed SQL scaling: " (str (CLIENTS)) " concurrent clients, " (str (ACCOUNTS)) " accounts")))
+         (_ (print "shards | point-read/s | 1-shard-upd/s |   2pc-xfer/s | scatter-agg/s | checksums"))
+         (_ (print "-------+--------------+---------------+--------------+---------------+----------"))
+         (a (bench-n 1 dir)) (b (bench-n 4 dir)) (c (bench-n 8 dir)))
+    (if (and a b c) 0 1)))
+
+;; Entry point: preflight mktemp/rm and keep the 2PC journals in a private scratch directory.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !try !exec)
+  (if (or (null (shell/sys-which "mktemp")) (null (shell/sys-which "rm")))
+    (let ((_ (print "[SKIP] bench_dist_sql: mktemp or rm not found"))) 0)
+    (let* ((r (xa-try (lambda () (shell/with-temp-dir "alien-dist-sql-bench" bench-all))))
+           (rc (if (eq (at r 0) 'ok) (at r 1) (let ((_ (print (at r 1)))) 1)))
+           (_ (print (if (fx= rc 0) "[PASS] bench_dist_sql: all checksums verified" "[FAIL] bench_dist_sql"))))
+      rc)))
