@@ -10,9 +10,13 @@
 (module exp.dw.storage
   (export
     dw-valid-table-name-p dw-valid-manifest-name-p dw-valid-stripe-name-p dw-valid-delvec-name-p
-    dw-parse-manifest-ver
-    dw-create-table! dw-open-table dw-open-table-version dw-open-manifest
-    dw-commit-append! dw-verify-table! dw-vacuum-offline!
+    dw-valid-lease-name-p dw-parse-manifest-ver dw-parse-lease-ver
+    DwReaderLease make-dwreaderlease dwreaderlease-ver dwreaderlease-fd dwreaderlease-path
+    dw-create-table! dw-open-table dw-open-table-version dw-open-manifest dw-open-head-manifest
+    dw-commit-append! dw-commit-append-codec! dw-commit-cdc-delta! dw-commit-cdc-compact!
+    dw-upgrade-lock-mode!
+    dw-acquire-reader-lease dw-release-reader-lease
+    dw-verify-table! dw-vacuum-offline! dw-vacuum-online! dw-cleanup-orphan-tmps!
     dw-break-lock! dw-break-create-lock!)
 
   (import result :as res)
@@ -111,6 +115,33 @@
   ;; True iff name matches ^d_[0-9]{1,18}_[0-9]{1,9}_[0-9a-f]{16}\.alndvd$.
   (def dw-valid-delvec-name-p ((name str)) -> bool
     (valid-data-name-p name "d_" ".alndvd"))
+
+  ;; Parse canonical snapshot version from reader lease filename ^l_(0|[1-9][0-9]{0,16})_[0-9a-f]{16}\.flock$, or -1.
+  (def dw-parse-lease-ver ((name str)) -> i64
+    (let ((n (len name)))
+      (if (or (fx< n 26) (fx> n 42)
+              (not (string-eq-at name 0 "l_"))
+              (not (equal (sub name (fx- n 6) n) ".flock")))
+        -1
+        (let ((u1 (find-us name 2))
+              (body-end (fx- n 6)))
+          (if (or (fx<= u1 2) (fx> (fx- u1 2) 17)
+                  (not (canonical-digits-p name 2 u1))
+                  (not (fx= (fx- body-end (fx+ u1 1)) 16))
+                  (not (all-hex-p name (fx+ u1 1) body-end)))
+            -1
+            (let ((v (parse-dec-loop name 2 u1 0)))
+              (if (fx> v (s/DW-MAX-VERSION)) -1 v)))))))
+
+  ;; True iff name matches canonical reader lease filename ^l_(0|[1-9][0-9]{0,16})_[0-9a-f]{16}\.flock$.
+  (def dw-valid-lease-name-p ((name str)) -> bool
+    (fx>= (dw-parse-lease-ver name) 0))
+
+  ;; Active online reader snapshot lease holding shared LOCK_SH on leases/l_<ver>_<hex>.flock.
+  (struct DwReaderLease
+    (ver i64)
+    (fd i64)
+    (path str))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Safe Low-Level File & Directory Primitives (M1 Buffered & M2 Durable fd-*)
@@ -417,6 +448,20 @@
                      ((res/Ok sts)
                       (res/Ok (c/dw-table-from-stripes sc sts))))))))))))))
 
+  ;; Fail-closed read-CURRENT-first open of head manifest metadata (zero stripe decoding!).
+  (def dw-open-head-manifest ((tdir str) (expected-mode i64)) -> (res/Result f/DwManifest s/DwErr) (!fs-ro !try)
+    (match (safe-read-file (pjoin tdir "TABLE_META"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tmbs)
+       (match (f/dw-table-meta-decode tmbs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok tm)
+          (if (not (fx= (f/dwtablemeta-lock-mode tm) expected-mode))
+            (res/Err (s/DwErrModeMismatch "TABLE_META lock_mode mismatch"))
+            (match (resolve-head-ver tdir)
+              ((res/Err e) (res/Err e))
+              ((res/Ok vmax) (dw-open-manifest tdir vmax)))))))))
+
   ;; Fail-closed read-CURRENT-first open of table head at tdir (never silent rollback!).
   (def dw-open-table ((tdir str) (expected-mode i64)) -> (res/Result c/DwTable s/DwErr) (!fs-ro !try)
     (match (resolve-head-ver tdir)
@@ -427,9 +472,9 @@
   ;; 6. Atomic Commit State Machine (STATE 0..4, Section 4.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Stage new stripes [i..n) with unique s_<ver>_<file_seq>_<rand16>.alndw names.
+  ;; Stage new stripes [i..n) with explicit codec (NONE/DEFLATE/LZ4) and unique s_<ver>_<seq>_<rand16>.alndw names.
   (def- stage-stripes-loop ((mode i64) (tdir str) (sc s/DwSchema) (new-ver i64)
-                            (sts (pvec c/DwStripe)) (want-deflate bool) (i i64) (n i64)
+                            (sts (pvec c/DwStripe)) (req-codec i64) (i i64) (n i64)
                             (acc (pvec str))) -> (res/Result (pvec str) s/DwErr) (!fs !io !try)
     (cond
       ((fx>= i n)
@@ -439,7 +484,7 @@
       ((fx> i (s/DW-MAX-FILE-SEQ))
        (res/Err (s/DwErrOverflow "per-commit file_seq exceeds 999,999,999")))
       (t
-       (match (f/dw-stripe-encode sc (pvec-ref sts i) want-deflate)
+       (match (f/dw-stripe-encode-codec sc (pvec-ref sts i) req-codec)
          ((res/Err e) (res/Err e))
          ((res/Ok sbs)
           ;; Read-back verify encoded stripe BEFORE staging to guarantee head can NEVER become unreadable!
@@ -450,17 +495,44 @@
                     (spath (pjoin (pjoin tdir "stripes") nm)))
                (match (write-file-mode mode spath sbs t)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok _) (stage-stripes-loop mode tdir sc new-ver sts want-deflate (fx+ i 1) n (pvec-push acc nm))))))))))))
+                 ((res/Ok _) (stage-stripes-loop mode tdir sc new-ver sts req-codec (fx+ i 1) n (pvec-push acc nm))))))))))))
+
+  ;; Stage new ALNDVD1 delete vectors [i..n) with unique d_<ver>_<seq>_<rand16>.alndvd names.
+  (def- stage-delvecs-loop ((mode i64) (tdir str) (sc s/DwSchema) (new-ver i64)
+                            (dvs (pvec (pvec f/DwDelEntry))) (i i64) (n i64)
+                            (acc (pvec str))) -> (res/Result (pvec str) s/DwErr) (!fs !io !try)
+    (cond
+      ((fx>= i n)
+       (if (fx= n 0)
+         (res/Ok acc)
+         (match (maybe-fsync-dir mode (pjoin tdir "deletes"))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (res/Ok acc)))))
+      ((fx> i (s/DW-MAX-FILE-SEQ))
+       (res/Err (s/DwErrOverflow "per-commit delvec file_seq exceeds 999,999,999")))
+      (t
+       (match (f/dw-delvec-encode (pvec-ref dvs i))
+         ((res/Err e) (res/Err e))
+         ((res/Ok dbs)
+          (match (f/dw-delvec-decode sc dbs)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (let* ((nm (cat "d_" (str new-ver) "_" (str i) "_" (rand16-hex (fx+ i 500)) ".alndvd"))
+                    (dpath (pjoin (pjoin tdir "deletes") nm)))
+               (match (write-file-mode mode dpath dbs t)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _) (stage-delvecs-loop mode tdir sc new-ver dvs (fx+ i 1) n (pvec-push acc nm))))))))))))
 
 ;; Append elements of b[i..n) onto pvec a.
 (def- append-str-pvec ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> (pvec str)
   (if (fx>= i n) a (append-str-pvec (pvec-push a (pvec-ref b i)) b (fx+ i 1) n)))
 
-;; Execute STATE 1..4 inside commit lock, publishing v_<N+1>.alndwc and updating advisory CURRENT.
-(def- commit-append-under-lock ((warehouse-dir str) (tdir str) (mode i64) (tm f/DwTableMeta)
-                                (expected-parent i64) (new-stripes (pvec c/DwStripe))
-                                (want-deflate bool)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
-  ;; STATE 0 init_synced fence for M2: check EVERY fsync-dir barrier before setting init_synced=1!
+;; Execute STATE 0..4 inside commit lock for NonCdc, CDC delta append, or CDC compact replace commits.
+(def- commit-full-under-lock ((warehouse-dir str) (tdir str) (mode i64) (tm f/DwTableMeta)
+                              (expected-parent i64) (new-stripes (pvec c/DwStripe))
+                              (new-delvecs (pvec (pvec f/DwDelEntry))) (req-codec i64)
+                              (commit-kind i64) (source-id i64) (incarnation i64)
+                              (last-tx-id i64) (replace-p bool)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
   (let* ((fence-res (if (and (fx= mode (f/LOCK-MODE-M2)) (fx= (f/dwtablemeta-init-synced tm) 0))
                       (match (maybe-fsync-dir mode warehouse-dir)
                         ((res/Err e) (res/Err e))
@@ -474,77 +546,194 @@
     (match fence-res
       ((res/Err e) (res/Err e))
       ((res/Ok _)
-       ;; STATE 1: Read CURRENT first, scan snapshots/, validate head v_N!
        (match (resolve-head-ver tdir)
          ((res/Err e) (res/Err e))
          ((res/Ok head-ver)
           (match (dw-open-manifest tdir head-ver)
             ((res/Err e) (res/Err e))
             ((res/Ok head-m)
-             (cond
-               ((and (fx>= expected-parent 0) (not (fx= head-ver expected-parent)))
-                (res/Err (s/DwErrConflict "optimistic concurrency conflict: expected_parent != head")))
-               ((fx>= head-ver (s/DW-MAX-VERSION))
-                (res/Err (s/DwErrOverflow "snapshot version exceeds 18-digit limit")))
-               ((fx> (pvec-len new-stripes) (s/DW-MAX-FILE-SEQ))
-                (res/Err (s/DwErrOverflow "planned file_seq exceeds 9-digit limit")))
-               (t
-                (let* ((next-ver (fx+ head-ver 1))
-                       (sc (f/dwmanifest-schema head-m))
-                       (next-mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str next-ver) ".alndwc"))))
-                  (if (not (null (sys-stat next-mpath)))
-                    (res/Err (s/DwErrCorrupt "next snapshot file already exists"))
-                    ;; STATE 2: Stage new stripes + temp manifest.
-                    (match (stage-stripes-loop mode tdir sc next-ver new-stripes want-deflate 0 (pvec-len new-stripes) (pvec-empty))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok added-names)
-                       (let* ((all-stripes (append-str-pvec (f/dwmanifest-stripes head-m) added-names 0 (pvec-len added-names)))
-                              (next-m (f/make-dwmanifest next-ver (fx/ (sys-time-ns) 1000)
-                                                         (f/COMMIT-NON-CDC)
-                                                         (f/dwmanifest-source-id head-m)
-                                                         (f/dwmanifest-incarnation head-m)
-                                                         (f/dwmanifest-last-tx-id head-m)
-                                                         sc all-stripes (f/dwmanifest-deletes head-m))))
-                         (match (f/dw-manifest-encode next-m)
+             (let* ((eff-src (if (fx= commit-kind (f/COMMIT-NON-CDC)) (f/dwmanifest-source-id head-m) source-id))
+                    (eff-inc (if (fx= commit-kind (f/COMMIT-NON-CDC)) (f/dwmanifest-incarnation head-m) incarnation))
+                    (eff-tx (if (fx= commit-kind (f/COMMIT-NON-CDC)) (f/dwmanifest-last-tx-id head-m) last-tx-id)))
+               (cond
+                 ((and (fx>= expected-parent 0) (not (fx= head-ver expected-parent)))
+                  (res/Err (s/DwErrConflict "optimistic concurrency conflict: expected_parent != head")))
+                 ((fx>= head-ver (s/DW-MAX-VERSION))
+                  (res/Err (s/DwErrOverflow "snapshot version exceeds 18-digit limit")))
+                 ((fx> (pvec-len new-stripes) (s/DW-MAX-FILE-SEQ))
+                  (res/Err (s/DwErrOverflow "planned file_seq exceeds 9-digit limit")))
+                 ((and (fx= commit-kind (f/COMMIT-DELTA))
+                       (or (not (fx= eff-src (f/dwmanifest-source-id head-m)))
+                           (not (fx= eff-inc (f/dwmanifest-incarnation head-m)))
+                           (fx< eff-tx (f/dwmanifest-last-tx-id head-m))))
+                  (res/Err (s/DwErrConflict "CDC delta lineage mismatch or non-monotonic tx_id")))
+                 (t
+                  (let* ((next-ver (fx+ head-ver 1))
+                         (sc (f/dwmanifest-schema head-m))
+                         (next-mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str next-ver) ".alndwc"))))
+                    (if (not (null (sys-stat next-mpath)))
+                      (res/Err (s/DwErrCorrupt "next snapshot file already exists"))
+                      (match (stage-stripes-loop mode tdir sc next-ver new-stripes req-codec 0 (pvec-len new-stripes) (pvec-empty))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok added-names)
+                         (match (stage-delvecs-loop mode tdir sc next-ver new-delvecs 0 (pvec-len new-delvecs) (pvec-empty))
                            ((res/Err e) (res/Err e))
-                           ((res/Ok mbs)
-                            ;; STATE 3 + STATE 4: atomic rename tmp -> v_<N+1>.alndwc + M2 fsync-dir("snapshots") + CURRENT hint!
-                            (let ((tmp-m (cat "v_" (str next-ver) "." (rand16-hex 9) ".tmp"))
-                                  (fin-m (cat "v_" (str next-ver) ".alndwc")))
-                              (match (atomic-publish-file mode (pjoin tdir "snapshots") tmp-m fin-m mbs)
+                           ((res/Ok added-dels)
+                            (let* ((all-stripes (if replace-p
+                                                  added-names
+                                                  (append-str-pvec (f/dwmanifest-stripes head-m) added-names 0 (pvec-len added-names))))
+                                   (all-dels (if replace-p
+                                               added-dels
+                                               (append-str-pvec (f/dwmanifest-deletes head-m) added-dels 0 (pvec-len added-dels))))
+                                   (next-m (f/make-dwmanifest next-ver (fx/ (sys-time-ns) 1000)
+                                                              commit-kind eff-src eff-inc eff-tx
+                                                              sc all-stripes all-dels)))
+                              (match (f/dw-manifest-encode next-m)
                                 ((res/Err e) (res/Err e))
-                                ((res/Ok _)
-                                 (let* ((cur-bs (f/dw-current-encode next-ver))
-                                        (_ (atomic-publish-file mode tdir (cat "CURRENT." (rand16-hex 11) ".tmp") "CURRENT" cur-bs)))
-                                   (res/Ok next-ver))))))))))))))))))))))
+                                ((res/Ok mbs)
+                                 (let ((tmp-m (cat "v_" (str next-ver) "." (rand16-hex 9) ".tmp"))
+                                       (fin-m (cat "v_" (str next-ver) ".alndwc")))
+                                   (match (atomic-publish-file mode (pjoin tdir "snapshots") tmp-m fin-m mbs)
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok _)
+                                      (let* ((cur-bs (f/dw-current-encode next-ver))
+                                             (_ (atomic-publish-file mode tdir (cat "CURRENT." (rand16-hex 11) ".tmp") "CURRENT" cur-bs)))
+                                        (res/Ok next-ver)))))))))))))))))))))))))
+
+;; Re-read and re-validate TABLE_META AFTER acquiring commit lock (closes C4 M1->M2 upgrade race!).
+(def- revalidate-meta-under-lock ((tdir str) (mode i64)) -> (res/Result f/DwTableMeta s/DwErr) (!fs-ro !try)
+  (match (safe-read-file (pjoin tdir "TABLE_META"))
+    ((res/Err e) (res/Err e))
+    ((res/Ok tmbs)
+     (match (f/dw-table-meta-decode tmbs)
+       ((res/Err e) (res/Err e))
+       ((res/Ok tm)
+        (if (not (fx= (f/dwtablemeta-lock-mode tm) mode))
+          (res/Err (s/DwErrModeMismatch "TABLE_META lock_mode changed before lock acquired"))
+          (res/Ok tm)))))))
+
+;; Acquire per-mode exclusive commit lock, re-validate TABLE_META under lock, and run commit-full-under-lock.
+(def- commit-with-lock ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
+                        (new-stripes (pvec c/DwStripe)) (new-delvecs (pvec (pvec f/DwDelEntry)))
+                        (req-codec i64) (commit-kind i64) (source-id i64) (incarnation i64)
+                        (last-tx-id i64) (replace-p bool)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+  (match (revalidate-meta-under-lock tdir mode)
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (if (fx= mode (f/LOCK-MODE-M2))
+       (match (acquire-flock (pjoin tdir ".commit.flock"))
+         ((res/Err e) (res/Err e))
+         ((res/Ok lfd)
+          (let* ((r (match (revalidate-meta-under-lock tdir mode)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tm)
+                       (commit-full-under-lock warehouse-dir tdir mode tm expected-parent
+                                               new-stripes new-delvecs req-codec commit-kind
+                                               source-id incarnation last-tx-id replace-p))))
+                 (_ (release-flock lfd)))
+            r)))
+       (let ((lfile (pjoin tdir ".commit.lock")))
+         (match (acquire-m1-lock lfile)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let* ((r (match (revalidate-meta-under-lock tdir mode)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tm)
+                         (commit-full-under-lock warehouse-dir tdir mode tm expected-parent
+                                                 new-stripes new-delvecs req-codec commit-kind
+                                                 source-id incarnation last-tx-id replace-p))))
+                   (_ (try-unlink lfile)))
+              r))))))))
+
+;; Atomically append new-stripes with explicit ALNDW1 codec (CODEC-NONE/CODEC-DEFLATE/CODEC-LZ4).
+(def dw-commit-append-codec! ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
+                              (new-stripes (pvec c/DwStripe)) (req-codec i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+  (commit-with-lock warehouse-dir tdir mode expected-parent new-stripes (pvec-empty) req-codec
+                    (f/COMMIT-NON-CDC) 0 0 0 nil))
 
 ;; Atomically append new-stripes to table at tdir (pass expected-parent = -1 to skip CAS check).
 (def dw-commit-append! ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
                         (new-stripes (pvec c/DwStripe)) (want-deflate bool)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
-  (match (safe-read-file (pjoin tdir "TABLE_META"))
-    ((res/Err e) (res/Err e))
-    ((res/Ok tmbs)
-      (match (f/dw-table-meta-decode tmbs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok tm)
-          (cond
-            ((not (fx= (f/dwtablemeta-lock-mode tm) mode))
-             (res/Err (s/DwErrModeMismatch "TABLE_META lock_mode mismatch on commit")))
-            ((fx= mode (f/LOCK-MODE-M2))
-             (match (acquire-flock (pjoin tdir ".commit.flock"))
-               ((res/Err e) (res/Err e))
-               ((res/Ok lfd)
-                (let* ((r (commit-append-under-lock warehouse-dir tdir mode tm expected-parent new-stripes want-deflate))
-                       (_ (release-flock lfd)))
-                  r))))
-            (t
-             (let ((lfile (pjoin tdir ".commit.lock")))
-               (match (acquire-m1-lock lfile)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok _)
-                  (let* ((r (commit-append-under-lock warehouse-dir tdir mode tm expected-parent new-stripes want-deflate))
-                         (_ (try-unlink lfile)))
-                    r)))))))))))
+  (dw-commit-append-codec! warehouse-dir tdir mode expected-parent new-stripes
+                           (if want-deflate (f/CODEC-DEFLATE) (f/CODEC-NONE))))
+
+;; Atomically commit CDC baseline or delta stripes + ALNDVD1 delete vectors (appends onto head manifest).
+(def dw-commit-cdc-delta! ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
+                           (new-stripes (pvec c/DwStripe)) (new-delvecs (pvec (pvec f/DwDelEntry)))
+                           (req-codec i64) (is-baseline bool) (source-id i64) (incarnation i64)
+                           (last-tx-id i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+  (commit-with-lock warehouse-dir tdir mode expected-parent new-stripes new-delvecs req-codec
+                    (if is-baseline (f/COMMIT-BASELINE) (f/COMMIT-DELTA))
+                    source-id incarnation last-tx-id is-baseline))
+
+;; Atomically commit a fully compacted CDC snapshot REPLACING previous stripes & clearing old delete vectors!
+(def dw-commit-cdc-compact! ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
+                             (compacted-stripes (pvec c/DwStripe)) (req-codec i64)
+                             (is-baseline bool) (source-id i64) (incarnation i64)
+                             (last-tx-id i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+  (commit-with-lock warehouse-dir tdir mode expected-parent compacted-stripes (pvec-empty) req-codec
+                    (if is-baseline (f/COMMIT-BASELINE) (f/COMMIT-DELTA))
+                    source-id incarnation last-tx-id t))
+
+;; Ensure directory `dir` exists, propagating non-EEXIST mkdir errors fail-closed.
+(def- ensure-dir-ok ((dir str)) -> (res/Result bool s/DwErr) (!fs !fs-ro !try)
+  (if (not (null (sys-stat dir)))
+    (res/Ok t)
+    (match (try-mkdir dir nil)
+      ((res/Ok _) (res/Ok t))
+      ((res/Err e) (if (not (null (sys-stat dir))) (res/Ok t) (res/Err e))))))
+
+;; Crash-safe fenced upgrade of a table from M1_LOCKDIR -> M2_FLOCK (Section 4.2).
+;; Acquires BOTH .commit.lock and .commit.flock, bumps mode_epoch, fsyncs TABLE_META + dirs, removes .commit.lock!
+(def dw-upgrade-lock-mode! ((warehouse-dir str) (tdir str)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
+  (let ((lfile (pjoin tdir ".commit.lock")))
+    (match (acquire-m1-lock lfile)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (acquire-flock (pjoin tdir ".commit.flock"))
+         ((res/Err e) (let ((_ (try-unlink lfile))) (res/Err e)))
+         ((res/Ok lfd)
+          (let* ((r
+                   (match (safe-read-file (pjoin tdir "TABLE_META"))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok tmbs)
+                      (match (f/dw-table-meta-decode tmbs)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tm)
+                         (cond
+                           ((fx= (f/dwtablemeta-lock-mode tm) (f/LOCK-MODE-M2))
+                            (res/Ok (f/dwtablemeta-mode-epoch tm)))
+                           ((not (fx= (f/dwtablemeta-lock-mode tm) (f/LOCK-MODE-M1)))
+                            (res/Err (s/DwErrModeMismatch "unexpected TABLE_META lock_mode")))
+                           (t
+                            (let* ((ldir (pjoin tdir "leases"))
+                                   (new-ep (fx+ (f/dwtablemeta-mode-epoch tm) 1))
+                                   (tm2 (f/dw-table-meta-encode (f/make-dwtablemeta (f/LOCK-MODE-M2) new-ep 1))))
+                              (match (ensure-dir-ok ldir)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok _)
+                                 (match (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "snapshots"))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok _)
+                                    (match (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "stripes"))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok _)
+                                       (match (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "deletes"))
+                                         ((res/Err e) (res/Err e))
+                                         ((res/Ok _)
+                                          (match (maybe-fsync-dir (f/LOCK-MODE-M2) ldir)
+                                            ((res/Err e) (res/Err e))
+                                            ((res/Ok _)
+                                             (match (maybe-fsync-dir (f/LOCK-MODE-M2) warehouse-dir)
+                                               ((res/Err e) (res/Err e))
+                                               ((res/Ok _)
+                                                (match (atomic-publish-file (f/LOCK-MODE-M2) tdir
+                                                         (cat "TABLE_META." (rand16-hex 19) ".tmp") "TABLE_META" tm2)
+                                                  ((res/Err e) (res/Err e))
+                                                  ((res/Ok _) (res/Ok new-ep)))))))))))))))))))))))
+                 (_u (try-unlink lfile))
+                 (_r (release-flock lfd)))
+            r)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Full Eager dw-verify-table! & Pre-Validated Offline Vacuum
@@ -721,4 +910,219 @@
            ((res/Ok m)
             (vacuum-expire-and-collect tdir (cdr entries) min-keep vmax
                                        (mark-refs (f/dwmanifest-stripes m) 0 (pvec-len (f/dwmanifest-stripes m)) srefs)
-                                       (mark-refs (f/dwmanifest-deletes m) 0 (pvec-len (f/dwmanifest-deletes m)) drefs))))))))))
+                                       (mark-refs (f/dwmanifest-deletes m) 0 (pvec-len (f/dwmanifest-deletes m)) drefs)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Online Reader-Lease Protocol, Online Vacuum & Orphan Temp Cleanup (M2a)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff filename ends with ".tmp" (abandoned crash-interrupted staging file).
+  (def- tmp-name-p ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx> n 4) (equal (sub nm (fx- n 4) n) ".tmp"))))
+
+  ;; Unlink all abandoned *.tmp files inside dir, returning count removed.
+  (def- sweep-tmps-loop ((dir str) (entries (list str)) (removed i64)) -> (res/Result i64 s/DwErr) (!fs !try)
+    (if (null entries)
+      (res/Ok removed)
+      (let ((nm (car entries)))
+        (if (tmp-name-p nm)
+          (if (not (try-unlink (pjoin dir nm)))
+            (res/Err (s/DwErrIo (cat "cleanup failed to unlink orphan tmp: " nm)))
+            (sweep-tmps-loop dir (cdr entries) (fx+ removed 1)))
+          (sweep-tmps-loop dir (cdr entries) removed)))))
+
+  ;; Sweep abandoned *.tmp staging files across stripes/, deletes/, snapshots/, and table root under commit lock.
+  (def dw-cleanup-orphan-tmps! ((tdir str) (mode i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (let ((dirs (list (pjoin tdir "stripes") (pjoin tdir "deletes") (pjoin tdir "snapshots") tdir)))
+      (match (revalidate-meta-under-lock tdir mode)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (if (fx= mode (f/LOCK-MODE-M2))
+           (match (acquire-flock (pjoin tdir ".commit.flock"))
+             ((res/Err e) (res/Err e))
+             ((res/Ok lfd)
+              (let* ((r (match (revalidate-meta-under-lock tdir mode)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _) (cleanup-dirs-loop mode dirs 0))))
+                     (_ (release-flock lfd)))
+                r)))
+           (let ((lfile (pjoin tdir ".commit.lock")))
+             (match (acquire-m1-lock lfile)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (let* ((r (match (revalidate-meta-under-lock tdir mode)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok _) (cleanup-dirs-loop mode dirs 0))))
+                       (_ (try-unlink lfile)))
+                  r)))))))))
+
+  ;; Sweep *.tmp files across a list of directories and fsync each directory in M2 mode.
+  (def- cleanup-dirs-loop ((mode i64) (dirs (list str)) (acc i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (if (null dirs)
+      (res/Ok acc)
+      (let ((d (car dirs)))
+        (match (safe-readdir d)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ents)
+           (match (sweep-tmps-loop d ents 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok k)
+              (match (if (fx> k 0) (maybe-fsync-dir mode d) (res/Ok t))
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (cleanup-dirs-loop mode (cdr dirs) (fx+ acc k)))))))))))
+
+  ;; Portable Alien fd-open bitmask constants (src/xa_air_rt_w1_fd.aln/rt_w1f_flags always ORs O_CLOEXEC):
+  ;; 0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW.
+  (def- fd-rdwr-nofollow () -> i64 66)
+  (def- fd-rdwr-creat-nofollow () -> i64 70)
+  (def- fd-rdwr-creat-excl-nofollow () -> i64 78)
+
+  ;; Retry creating unique lease file with O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (portable 78) up to rem attempts.
+  (def- open-unique-lease-file ((ldir str) (ver i64) (attempt i64) (rem i64))
+                               -> (res/Result (pair i64 str) s/DwErr) (!fs !io)
+    (if (fx<= rem 0)
+      (res/Err (s/DwErrIo "failed to allocate unique reader lease filename after retries"))
+      (let* ((lname (cat "l_" (str ver) "_" (rand16-hex (fx+ (fx* ver 31) attempt)) ".flock"))
+             (lpath (pjoin ldir lname))
+             (fd (fd-open lpath (fd-rdwr-creat-excl-nofollow) 420)))
+        (if (fx>= fd 0)
+          (res/Ok (cons fd lpath))
+          (open-unique-lease-file ldir ver (fx+ attempt 1) (fx- rem 1))))))
+
+  ;; Acquire a linearizable online reader lease pinning snapshot version `ver` via LOCK_SH on leases/l_<ver>_<hex>.flock.
+  ;; Serializes ONLY against dw-vacuum-online! via shared LOCK_SH on dedicated leases/.gate.flock (readers NEVER block
+  ;; each other AND NEVER stall behind concurrent commits on .commit.flock!).
+  (def dw-acquire-reader-lease ((tdir str) (ver i64)) -> (res/Result DwReaderLease s/DwErr) (!fs !fs-ro !io !try)
+    (if (or (fx< ver 0) (fx> ver (s/DW-MAX-VERSION)))
+      (res/Err (s/DwErrInvalidArg "invalid lease snapshot version"))
+      (let ((ldir (pjoin tdir "leases")))
+        (match (ensure-dir-ok ldir)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let ((gfd (fd-open (pjoin ldir ".gate.flock") (fd-rdwr-creat-nofollow) 420)))
+             (cond
+               ((fx< gfd 0) (res/Err (s/DwErrIo "failed to open leases/.gate.flock")))
+               ((fx< (fd-flock gfd 1) 0)
+                (let ((_c (fd-close gfd))) (res/Err (s/DwErrIo "failed LOCK_SH on leases/.gate.flock"))))
+               (t
+                (let* ((mpath (pjoin (pjoin tdir "snapshots") (cat "v_" (str ver) ".alndwc")))
+                       (lres
+                         (if (null (sys-stat mpath))
+                           (res/Err (s/DwErrNotFound (cat "snapshot version vanished before lease: v_" (str ver))))
+                           (match (open-unique-lease-file ldir ver 1 8)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok pr)
+                              (let ((fd (car pr)) (lpath (cdr pr)))
+                                (if (fx< (fd-flock fd 1) 0)
+                                  (let* ((_u (try-unlink lpath)) (_c (fd-close fd)))
+                                    (res/Err (s/DwErrIo (cat "failed LOCK_SH on reader lease: " lpath))))
+                                  (res/Ok (make-dwreaderlease ver fd lpath))))))))
+                       (_rg (release-flock gfd)))
+                  lres)))))))))
+
+  ;; Release an active online reader lease cleanly (unlink FIRST while still locked, then LOCK_UN + close).
+  (def dw-release-reader-lease ((lease DwReaderLease)) -> bool (!fs !try)
+    (let* ((_u (try-unlink (dwreaderlease-path lease)))
+           (_r (release-flock (dwreaderlease-fd lease))))
+      t))
+
+  ;; Scan leases/ under exclusive commit+gate locks: probe each l_<v>_<hex>.flock with non-blocking LOCK_EX|LOCK_NB (6).
+  ;; Active leases (LOCK_EX|LOCK_NB fails) clamp min-keep down to v; stale leases (succeeds) are unlinked safely!
+  (def- probe-leases-loop ((ldir str) (entries (list str)) (min-keep i64)) -> (res/Result i64 s/DwErr) (!fs !try)
+    (if (null entries)
+      (res/Ok min-keep)
+      (let* ((nm (car entries))
+             (lv (dw-parse-lease-ver nm)))
+        (if (fx< lv 0)
+          (probe-leases-loop ldir (cdr entries) min-keep)
+          (let* ((lpath (pjoin ldir nm))
+                 ;; Portable 66 = O_RDWR|O_NOFOLLOW|O_CLOEXEC (NO O_CREAT -> never recreates unlinked lease!).
+                 (fd (fd-open lpath (fd-rdwr-nofollow) 420)))
+            (if (fx< fd 0)
+              (probe-leases-loop ldir (cdr entries) min-keep)
+              (let ((rc (fd-flock fd 6)))
+                ;; 6 = LOCK_EX(2)|LOCK_NB(4): rc < 0 means active reader holds LOCK_SH -> MUST preserve >= lv!
+                (if (fx< rc 0)
+                  (let ((_c (fd-close fd)))
+                    (probe-leases-loop ldir (cdr entries) (if (fx< lv min-keep) lv min-keep)))
+                  (let* ((_u (try-unlink lpath))
+                         (_r (release-flock fd)))
+                    (probe-leases-loop ldir (cdr entries) min-keep))))))))))
+
+  ;; Execute online lease-aware vacuum body under exclusive M2 commit lock!
+  (def- vacuum-online-under-lock ((tdir str) (keep-versions i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (match (dw-verify-table! tdir)
+      ((res/Err e) (res/Err e))
+      ((res/Ok vmax)
+       (let* ((base-min (if (fx> (fx- vmax keep-versions) 0) (fx- vmax keep-versions) 0))
+              (ldir (pjoin tdir "leases"))
+              (l-ents-res (if (null (sys-stat ldir)) (res/Ok nil) (safe-readdir ldir))))
+         (match l-ents-res
+           ((res/Err e) (res/Err e))
+           ((res/Ok l-ents)
+            (match (probe-leases-loop ldir l-ents base-min)
+              ((res/Err e) (res/Err e))
+              ((res/Ok eff-min)
+               (match (safe-readdir (pjoin tdir "snapshots"))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok entries)
+                  (match (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "snapshots"))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (vacuum-expire-and-collect tdir entries eff-min vmax (make-map) (make-map))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok refs)
+                        (match (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "snapshots"))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (match (safe-readdir (pjoin tdir "stripes"))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok s-ents)
+                              (match (safe-readdir (pjoin tdir "deletes"))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok d-ents)
+                                 (let* ((r1 (sweep-unreferenced (pjoin tdir "stripes") s-ents (car refs) t 0))
+                                        (s1 (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "stripes"))))
+                                   (match r1
+                                     ((res/Err e) (res/Err e))
+                                     ((res/Ok n1)
+                                      (match s1
+                                        ((res/Err e) (res/Err e))
+                                        ((res/Ok _)
+                                         (let* ((r2 (sweep-unreferenced (pjoin tdir "deletes") d-ents (cdr refs) nil 0))
+                                                (s2 (maybe-fsync-dir (f/LOCK-MODE-M2) (pjoin tdir "deletes"))))
+                                           (match r2
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok n2)
+                                              (match s2
+                                                ((res/Err e) (res/Err e))
+                                                ((res/Ok _) (res/Ok (fx+ n1 n2))))))))))))))))))))))))))))))))
+
+  ;; Online reader-lease-safe vacuum (M2_FLOCK only, Section 4.2): acquires .commit.flock THEN leases/.gate.flock
+  ;; (fixed lock order, zero deadlock; readers NEVER stall behind commits!), re-validates TABLE_META under lock,
+  ;; respects every active LOCK_SH lease, cleans stale leases, and never deletes pinned snapshots!
+  (def dw-vacuum-online! ((tdir str) (keep-versions i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
+    (if (fx< keep-versions 0)
+      (res/Err (s/DwErrInvalidArg "keep-versions must be >= 0"))
+      (match (revalidate-meta-under-lock tdir (f/LOCK-MODE-M2))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (acquire-flock (pjoin tdir ".commit.flock"))
+           ((res/Err e) (res/Err e))
+           ((res/Ok lfd)
+            (let* ((r (match (revalidate-meta-under-lock tdir (f/LOCK-MODE-M2))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _)
+                         (let ((ldir (pjoin tdir "leases")))
+                           (match (ensure-dir-ok ldir)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok _)
+                              (match (acquire-flock (pjoin ldir ".gate.flock"))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok gfd)
+                                 (let* ((vr (vacuum-online-under-lock tdir keep-versions))
+                                        (_rg (release-flock gfd)))
+                                   vr)))))))))
+                   (_ (release-flock lfd)))
+              r))))))))
