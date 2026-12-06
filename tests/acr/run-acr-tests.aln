@@ -246,6 +246,13 @@
          (t66-default (equal t66-tier "default"))
          (t66-batch (equal t66-tier "accept"))
          (t66-mode (cond (t66-default nil) (t66-batch "1") (t "0")))
+         ;; t67 tiers: "O2 uring send" (every write through staged SEND ops), "O2 uring pool=0" (both pool caps 0)
+         ;; and "O2 epoll"; the fixture reports [SKIP] for staging checks when no ring runs.
+         (t67-tier (cond ((not (equal name "t67_acr_msg_mag_uring_send")) nil)
+                         ((equal tier "O2 uring send") "send")
+                         ((equal tier "O2 uring pool=0") "pool0")
+                         ((equal tier "O2 epoll") "epoll")
+                         (t nil)))
          (env (cond
                 (t56-p
                  (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
@@ -270,6 +277,13 @@
                                (cons "T66_REQUIRE_ACCEPT" (if (or t66-default t66-batch) "1" "0"))
                                (cons "T66_STRESS_RETIRE" (if t66-batch "1" "0"))
                                (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if t66-batch "1000000" "")))
+                         base-env))
+                (t67-tier
+                 (append (list (cons "ALIEN_ACR_IO_URING" (if (equal t67-tier "epoll") "0" "1"))
+                               (cons "ALIEN_ACR_URING_SEND_ALL" (if (equal t67-tier "epoll") "" "1"))
+                               (cons "ALIEN_ACR_URING_SEND_POOL_CAP" (if (equal t67-tier "pool0") "0" ""))
+                               (cons "ALIEN_ACR_MSG_POOL_CAP" (if (equal t67-tier "pool0") "0" ""))
+                               (cons "T67_POOL0" (if (equal t67-tier "pool0") "1" "")))
                          base-env))
                 (t60-ring
                  (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_PBUF" t60-ring)
@@ -402,6 +416,11 @@
                      (s4 (run-acr-matrix-cell (car s1) name "O2 uring pbuf=8" bin-o2 4 nil verbose (cdr s1)))
                      (x1 (run-acr-matrix-cell (car s4) name "O2 uring retire" bin-o2 1 nil verbose (cdr s4))))
                 (car (run-acr-matrix-cell (car x1) name "O2 uring retire" bin-o2 4 nil verbose (cdr x1)))))
+             ((equal name "t67_acr_msg_mag_uring_send")
+              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring send" bin-o2 1 nil verbose (cdr r)))
+                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring send" bin-o2 4 nil verbose (cdr u1)))
+                     (p4 (run-acr-matrix-cell (car u4) name "O2 uring pool=0" bin-o2 4 nil verbose (cdr u4))))
+                (car (run-acr-matrix-cell (car p4) name "O2 epoll" bin-o2 4 nil verbose (cdr p4)))))
              ((equal name "t65_acr_oldgen_pool_inline_poll")
               (let ((p4 (run-acr-matrix-cell (car r) name "O2 old-pool=0" bin-o2 4 nil verbose (cdr r))))
                 (car p4)))
@@ -805,6 +824,7 @@
                                  "t60_acr_uring_pbuf"
                                  "t65_acr_oldgen_pool_inline_poll"
                                  "t66_acr_uring_p2"
+                                 "t67_acr_msg_mag_uring_send"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"

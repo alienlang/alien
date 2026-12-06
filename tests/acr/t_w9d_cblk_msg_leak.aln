@@ -1,7 +1,7 @@
 ;;; tests/acr/t_w9d_cblk_msg_leak.aln -- Wave 9D regression: compact park-block reuse & byte-capped ACR message pool.
 ;;; Verifies three invariants:
-;;;   1) Idle message-pool trimming: after a 40,000 non-immediate self-message burst + drain + idle pause,
-;;;      rt_acr_msg_pool_trim_idle shrinks the active 16 MiB pool back to its 1 MiB warm floor;
+;;;   1) Idle message-pool trimming: after a 40,000 non-immediate self-message burst + drain + idle pause (the trim
+;;;      waits out a 250 ms activity hysteresis), rt_acr_msg_pool_trim_idle shrinks the 16 MiB pool to its 1 MiB warm floor;
 ;;;   2) 5,000-subscriber x 64-commit non-immediate CDC fanout (320,000 messages): exact delivery and bounded RSS
 ;;;      (modest growth across commits 1..64 is each actor's young-gen pages faulting in, not a +7.5 MB/commit cblk leak);
 ;;;   3) 60,000-idle-actor compactness after warm-up churn: post-churn idle actors reuse exact compact block classes
@@ -56,8 +56,18 @@
   (send parent 'woke)
   0)
 
+;; Idle in 100 ms steps until VmRSS falls at least 2 MiB below drain-kb or tries run out; returns the last VmRSS.
+;; The pool trims only after 250 ms without pool activity (idle hysteresis), so the first steps may see no change.
+(def- await-idle-trim ((drain-kb i64) (tries i64)) -> i64 (!io !fs-ro !actors)
+  (let* ((_nap (recv-timeout 100))
+         (r (read-vmrss-kb)))
+    (if (or (fx<= tries 0) (fx>= (fx- drain-kb r) 2048))
+      r
+      (await-idle-trim drain-kb (fx- tries 1)))))
+
 ;; Phase 1: warm the scheduler, send 40,000 non-immediate messages to self, drain them, wake a worker
-;; to enter idle reclaim, pause idle, and verify pool trimming down to the 1 MiB warm floor.
+;; to enter idle reclaim, idle until the hysteresis-gated trim runs (at most 2 s), and verify pool trimming down to
+;; the 1 MiB warm floor.
 (def- check-idle-msg-trim ((me pid)) -> bool (!io !fs-ro !actors)
   (let* ((n 40000)
          (_w0 (spawn wake-worker (list me)))
@@ -68,8 +78,7 @@
          (r-drain (read-vmrss-kb))
          (_w (spawn wake-worker (list me)))
          (_a (recv-req 5000 "worker-wake"))
-         (_idle (recv-timeout 250))
-         (r-idle (read-vmrss-kb))
+         (r-idle (await-idle-trim r-drain 20))
          (trimmed (fx- r-drain r-idle))
          (retained (fx- r-idle r0)))
     (assert-ok "burst checksum" (fx= sum (fx/ (fx* n (fx- n 1)) 2)))

@@ -1081,10 +1081,15 @@ srv_worker_idle_exit(Ss, W) ->
 %% After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 %% stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 %% swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+%% A negative deadline-ns is a fresh budget of -deadline-ns ms, so the usual prompt verdict reads no clock; the
+%% first stray message pins it to an absolute sys-time-ns deadline.
 % !caps: (!io !actors)
 % -spec srv_worker_verdict(pid(), integer()) -> boolean().
 srv_worker_verdict(Coord, DeadlineNs) ->
-    Rem = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
+    Rem = case (DeadlineNs < 0) of
+        true -> al_wrap((0 - DeadlineNs));
+        false -> al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000))
+    end,
     case (Rem =< 0) of
         true -> nil;
         false ->
@@ -1092,7 +1097,13 @@ srv_worker_verdict(Coord, DeadlineNs) ->
                 {h2wkpooled} -> true;
                 {h2wkstop} -> nil;
                 [down, P, _] when (P =:= Coord) -> nil;
-                _ -> srv_worker_verdict(Coord, DeadlineNs)
+                _ -> srv_worker_verdict(
+                    Coord,
+                    case (DeadlineNs < 0) of
+                        true -> al_wrap((sys_time_ns() + al_wrap((Rem * 1000000))));
+                        false -> DeadlineNs
+                    end
+                )
             after Rem ->
                 nil
             end
