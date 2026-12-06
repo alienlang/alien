@@ -53,7 +53,7 @@ In addition to the 7-language Mini-Alien core here, specialized suites under `be
 
 - **ACR Concurrency & HTTP/1.1 (6 languages)**: [`bench/acr/conc_bench/`](acr/conc_bench/)
 - **Alien-ML (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & GGUF `llama.cpp`)**: [`bench/ml/`](ml/)
-- **AlienDB (7 Databases, AlienGraph, SIMD Vector HNSW/BQ1/PQ8, BM25 FTS/JSONB, 16 MiB Pager & `pgbench`)**: [`bench/db/`](db/)
+- **AlienDB (7 Databases, AlienGraph, SIMD Vector HNSW/BQ1/PQ8, BM25 FTS/JSONB & 16 MiB Pager)**: [`bench/db/`](db/)
 - **AlienWeb (Core, 14-Stack & Extended HTTP/2, HTTP/3, CDC, Wasm RPC)**: [`bench/web/README.md`](web/README.md)
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**: [`bench/web/techempower/README.md`](web/techempower/README.md)
 - **AlienTouch (VM/AOT/Direct ARM64 & Live iOS 26.2 / Android 15 Iteration Captures)**: [`bench/touch/`](touch/)
