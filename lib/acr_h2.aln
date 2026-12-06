@@ -980,13 +980,14 @@
   ;; 10. Multiplexed HTTP/2 Server Coordinator & Listener
   ;; ---------------------------------------------------------------------------
 
-  ;; Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
-  ;; worker is free, so a stream's handler slot is released only once its response is queued.
+  ;; Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
+  ;; worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
   (def- (srv-worker-run !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd))
                              (coord (pid H2SrvCoordMsg)) (sid i64) (req H2ReqMap)) -> bool (!io !actors !e)
-    (let ((resp (funcall handler req)))
-      (send writer (H2WSendResp sid (acr-h2-resp-status resp) (acr-h2-resp-headers resp) (acr-h2-resp-body resp)))
-      (send coord (H2SrvWorkerDone sid (self)))
+    (let* ((resp (funcall handler req))
+           (body (acr-h2-resp-body resp)))
+      (send writer (H2WSendResp sid (acr-h2-resp-status resp) (acr-h2-resp-headers resp) body))
+      (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (acr-h2-req-body req) body)))
       t))
 
   ;; Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
@@ -1254,8 +1255,8 @@
       ((H2SrvCtlAck)
        (h2-srv-coord-loop
          (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) handler))
-      ((H2SrvWorkerDone sid w)
-       (h2-srv-coord-loop (srv-worker-done ss sid w) handler))
+      ((H2SrvWorkerDone sid w reuse)
+       (h2-srv-coord-loop (srv-worker-done ss sid w reuse) handler))
       ((list 'down p _) :when (has (h2srvstate-workers ss) p)
        (h2-srv-coord-loop (srv-worker-down ss p) handler))
       ((H2SrvWorkerIdleExit w)
