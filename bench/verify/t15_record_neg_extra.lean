@@ -2,7 +2,9 @@
 Wave-T15 EXPECTED-FAILURE fixture (docs/WAVE-T15-DESIGN.md section 6.1): a map carrying an extra key :x against the closed record (record (:host i64) (:port i64))
 must FAIL its record predicate. bench/verify/run_verify.aln runs this file and fails `make verify` if Lean
 ever ACCEPTS it. The model mirrors alien-lean's association-list map predicates (aMapHasB, aMapNoDup,
-aMapLenN) for the record (record (:host i64) (:port i64)) and its open variant.
+aMapLenN) for the record (record (:host i64) (:port i64)) and its open variant. The real prelude and the
+predicates alien-lean emits are gated separately: run_verify.aln requires `[PASS] t15-traits-records-lean4`
+from `alien-lean --self-test`, whose kernel negatives refute the same three values against live `aIsRec_<h>`.
 -/
 inductive V where
   | nil : V
