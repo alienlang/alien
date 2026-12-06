@@ -368,7 +368,7 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_f64_sqrt") ||
     al_equal(rtn, "rt_f64_box") ||
     al_equal(rtn, "rt_b_f64_vec_ref") ||
-    al_truthy(xaWordRtF64P(rtn)) ||
+    al_equal(xaWordRtKind(rtn), "f64") ||
     al_equal(rtn, "rt_b_f32_vec_ref") ||
     al_equal(rtn, "rt_b_f32_vec_sum") ||
     al_equal(rtn, "rt_b_f32_vec_dot") ||

@@ -965,8 +965,8 @@ def xal_builtin_arity_problem(hd, args):
             return xal_arity_error_text(str(hd), rng, n)
 
 # Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
-# ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
-# integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+# ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
+# definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 # local
 def xal_unmodeled_bytes_p(op: str) -> bool:
     return (
@@ -978,7 +978,7 @@ def xal_unmodeled_bytes_p(op: str) -> bool:
             else (
                 True
                 if al_eq(op, sym("strbuf-push-backref!"))
-                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) or al_equal(__xar_k, sym("vec-make")) else None))(op)
+                else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) or al_equal(__xar_k, sym("vec-make")) or al_equal(__xar_k, sym("f64->bits")) or al_equal(__xar_k, sym("bits->f64")) else None))(op)
             )
         )
     )

@@ -85,7 +85,10 @@ function xaAirH2lF64SiteP(op: unknown, args: unknown): unknown {
                         : (
                           al_equal(callee, "rt_b_f32_vec_ref")
                             ? true
-                            : al_or(stringEqAt(callee, 0n, "rt_b_f64"), () => xaWordRtF64P(callee))
+                            : al_or(
+                              stringEqAt(callee, 0n, "rt_b_f64"),
+                              () => (al_equal(callee, "rt_b_bits_to_f64") ? true : xaWordRtF64P(callee))
+                            )
                         )
                     );
                   })()
@@ -519,8 +522,9 @@ export function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown,
 }
 
 /**
- * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
- * `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
+ * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
+ * `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
+ * `f64-unbox-map` directly.
  */
 export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unknown, attrs: unknown, valtbl: unknown): unknown {
   if ((al_equal(op, "h.f64.unbox") &&
@@ -559,6 +563,8 @@ export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unkno
       return sym("f64-set");
     } else if (al_truthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0n, head(dsts))))) {
       return sym("f64-push");
+    } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, nth(0n, head(dsts))))) {
+      return sym("sqrt");
     } else if ((((!(xaAirH2lF64BinLop(cname) === null)) || (!(xaAirH2lF64CmpPred(cname) === null))) &&
       (xaListLen(args) === 3n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
@@ -624,6 +630,8 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
       } else if (al_truthy(xaAirH2lF64vRedP(cname, args, nth(0n, head(dsts)), valtbl))) {
         return true;
       } else if (al_truthy(xaAirH2lWordF64P(cname, args, valtbl))) {
+        return true;
+      } else if (al_truthy(xaAirH2lWordB2fP(cname, args, valtbl))) {
         return true;
       } else {
         return null;

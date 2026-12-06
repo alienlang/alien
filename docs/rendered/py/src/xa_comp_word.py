@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -85,6 +85,10 @@ def xa_word_builtin_info(name):
         return [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
     elif al_equal(name, "bytes-chacha20-poly1305-open"):
         return [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
+    elif al_equal(name, "f64->bits"):
+        return [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
+    elif al_equal(name, "bits->f64"):
+        return [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
     else:
         return None
 
@@ -134,7 +138,8 @@ def xa_word_aead4_p(hn):
 
 # Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 # f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
-# XXH64 low word, an int for XXH64.
+# XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
+# f64 (`bits->f64`).
 def xa_word_ret_type(hn, argc):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
         return "f64"
@@ -154,12 +159,17 @@ def xa_word_ret_type(hn, argc):
     elif (al_equal(argc, 4) and
         al_truthy(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))):
         return "str"
+    elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
+        return "int"
+    elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
+        return "f64"
     else:
         return 0
 
 # Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
 # offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
-# and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
+# and AEAD builtins take strings, the range hashes a string, two fixnum bounds and an exact integer seed, and
+# `bits->f64` an exact integer (`f64->bits` is typed with the other unary f64 builtins in xa_comp_types.aln).
 def xa_word_arg_type(hn, argc, idx):
     if (al_equal(argc, 2) and al_truthy(xa_word_f64load_p(hn))):
         if al_equal(idx, 0):
@@ -184,6 +194,8 @@ def xa_word_arg_type(hn, argc, idx):
             return 1
     elif (al_equal(argc, 4) and al_truthy(xa_word_aead4_p(hn))):
         return "str"
+    elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
+        return "int"
     else:
         return 0
 
@@ -191,10 +203,14 @@ def xa_word_arg_type(hn, argc, idx):
 def xa_word_rt_f64_p(rtn):
     return xa_str_in(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at")
 
+# Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
+def xa_word_rt_bits_p(rtn):
+    return xa_str_in(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64")
+
 # Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-# (XXH32 and the XXH64 low word always return a fixnum or raise).
+# (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
 def xa_word_rt_kind(rtn):
-    if al_truthy(xa_word_rt_f64_p(rtn)):
+    if (al_truthy(xa_word_rt_f64_p(rtn)) or al_equal(rtn, "rt_b_bits_to_f64")):
         return "f64"
     elif al_equal(rtn, "rt_b_f64_vec_make"):
         return "f64-vec"
@@ -273,21 +289,24 @@ def xa_word_rt_arity2_p(rtn):
         )
     )
 
-# Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
-# FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
-# and the AEAD hardware leaf entrypoints.
+# Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
+# casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
+# `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
 def xa_word_rt_arity1_p(rtn):
-    return xa_str_in(
-        rtn,
-        "rt_b_bytes_ascii_upcase",
-        "rt_b_bytes_ascii_downcase",
-        "rt_w1d_strbuf_writable",
-        "rt_w1d_vec_writable",
-        "rt_w1d_in_nursery",
-        "rt_aead_hw_probe",
-        "rt_aead_aes128_ecb_hw",
-        "rt_aead_aes128_gcm_hw",
-        "rt_aead_chacha20_avx2"
+    return al_or(
+        xa_word_rt_bits_p(rtn),
+        lambda: xa_str_in(
+            rtn,
+            "rt_b_bytes_ascii_upcase",
+            "rt_b_bytes_ascii_downcase",
+            "rt_w1d_strbuf_writable",
+            "rt_w1d_vec_writable",
+            "rt_w1d_in_nursery",
+            "rt_aead_hw_probe",
+            "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes128_gcm_hw",
+            "rt_aead_chacha20_avx2"
+        )
     )
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
@@ -310,17 +329,19 @@ def xa_word_abi_arity_ok_p(rtn, n):
         al_bool(al_num_eq(xa_be_a64_rt_fixed_arity_1(rtn), n))
     )
 
-# Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
-# appends arity 2; raises on any mismatch.
+# Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
+# appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 def xa_word_abi_selftest():
     if (al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_xxh32", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_xxh64", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_bytes_xxh64_low", 4)) and
         al_truthy(xa_word_abi_arity_ok_p("rt_b_strbuf_push_f64", 2)) and
-        al_truthy(xa_word_abi_arity_ok_p("rt_fbip_strbuf_push_f32", 2))):
+        al_truthy(xa_word_abi_arity_ok_p("rt_fbip_strbuf_push_f32", 2)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_f64_to_bits", 1)) and
+        al_truthy(xa_word_abi_arity_ok_p("rt_b_bits_to_f64", 1))):
         return True
     else:
-        raise RuntimeError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)")
+        raise RuntimeError("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
 
 # Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 def xa_word_push_rt_width(rtn):
@@ -991,4 +1012,139 @@ def xa_air_h2l_word_emit_f64(cname, args, orig_args, ak1, ak2, kmap, valtbl, blo
     fvr = xa_air_h2l_fresh_val(st9)
     st10 = xa_air_h2l_open_blk(jblk, [[head(fvr), "f64", None]], None, tail(fvr))
     return tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st10))
+
+# Selects the `rt_b_f64_to_bits` sites lowered inline (one tagged argument and a destination). The H-to-L
+# box-elision scan applies the same test, since such a site reads its operand from `f64-unbox-map` when the
+# producer's box was elided.
+def xa_air_h2l_word_f2b_p(cname, args, valtbl, dst):
+    return (
+        al_equal(cname, "rt_b_f64_to_bits") and
+        (
+            al_bool(al_num_eq(xa_list_len(args), 2)) and
+            (al_bool((not (dst is None))) and al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val"))
+        )
+    )
+
+# Lowers `(f64->bits x)` inline: the unboxed f64 (an elided box's value, a proven f64's payload or a checked box),
+# its raw bits by `l.bitcast`, tagged in place when the top four bits are clear. Anything but an f64 (the runtime
+# raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
+# call, which re-boxes an elided operand.
+def xa_air_h2l_word_emit_f2b(x_op, kf, dst, st):
+    uv = xa_air_h2l_lookup_unboxed_f64(x_op, st)
+    src = xa_air_h2l_st_src(st)
+    brs = xa_air_h2l_fresh_blk(st)
+    sblk = head(brs)
+    brj = xa_air_h2l_fresh_blk(tail(brs))
+    jblk = head(brj)
+    fr = xa_air_h2l_unbox_f64_chk(x_op, kf, sblk, src, tail(brj))
+    br = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.bitcast",
+        [[sym("imm-type"), "i64"], [sym("var"), head(fr)]],
+        tail(fr)
+    )
+    st1 = xa_air_h2l_word_fix_check("u64", head(br), None, sblk, src, tail(br))
+    shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3]], st1)
+    fwr = xa_air_h2l_emit_fresh_attrs(
+        "val",
+        "l.fix.word",
+        [[sym("var"), head(shr)]],
+        [["tag0", True]],
+        tail(shr)
+    )
+    st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fwr)], src), tail(fwr))
+    st3 = xa_air_h2l_open_blk(sblk, None, ["cold"], st2)
+    ar = (
+        cons(x_op, st3)
+        if (uv is None)
+        else (
+            lambda bx:
+                cons([sym("var"), head(bx)], tail(bx))
+        )(xa_air_h2l_box_f64_to(uv, None, None, None, st3))
+    )
+    cr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_b_f64_to_bits"], head(ar)], tail(ar))
+    st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(cr)], src), tail(cr))
+    return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st4)
+
+# Selects the `rt_b_bits_to_f64` sites lowered inline (one tagged argument). The H-to-L box-elision scan uses the
+# same test, since every such site joins an unboxed f64 under its (elidable) box.
+def xa_air_h2l_word_b2f_p(cname, args, valtbl):
+    return (
+        al_equal(cname, "rt_b_bits_to_f64") and
+        (
+            al_bool(al_num_eq(xa_list_len(args), 2)) and
+            al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")
+        )
+    )
+
+# The BigInt half of the inline `bits->f64`, from its own block: a two-limb BigInt with a non-negative sign (the
+# canonical form of every pattern from 2^60 up) is the pattern itself, one 64-bit load of its limbs; any other value
+# branches to `sblk`. Returns `(f64-var . state)`.
+def xa_air_h2l_word_b2f_big(x_op, w, sblk, src, st):
+    tg = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7]], st)
+    st1 = xa_air_h2l_word_guard("l.eq", [[sym("var"), head(tg)], [sym("imm-i"), 6]], sblk, src, tail(tg))
+    nl = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 10]], st1)
+    st2 = xa_air_h2l_word_guard("l.eq", [[sym("var"), head(nl)], [sym("imm-i"), 2]], sblk, src, tail(nl))
+    sg = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 2]], st2)
+    sh = xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), head(sg)], [sym("imm-i"), 63]], tail(sg))
+    st3 = xa_air_h2l_word_guard("l.eq", [[sym("var"), head(sh)], [sym("imm-i"), 0]], sblk, src, tail(sh))
+    lr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 18]], st3)
+    return xa_air_h2l_emit_fresh(
+        "f64",
+        "l.bitcast",
+        [[sym("imm-type"), "f64"], [sym("var"), head(lr)]],
+        tail(lr)
+    )
+
+# Lowers `(bits->f64 u)` inline: a non-negative fixnum (one test of its tag and sign bits; the sign alone when `kf`
+# proves a fixnum) untags to the pattern, a canonical BigInt (xa-air-h2l-word-b2f-big) loads it, and either bitcasts
+# to the unboxed f64 its box wraps (elided for an f64 consumer). A negative, oversized or non-integer value joins from
+# the cold `rt_b_bits_to_f64` call, which owns the exact range check and the errors.
+def xa_air_h2l_word_emit_b2f(x_op, kf, dst, facts, attrs, st):
+    src = xa_air_h2l_st_src(st)
+    brs = xa_air_h2l_fresh_blk(st)
+    sblk = head(brs)
+    brb = (cons(sblk, tail(brs)) if al_truthy(kf) else xa_air_h2l_fresh_blk(tail(brs)))
+    bblk = head(brb)
+    brj = xa_air_h2l_fresh_blk(tail(brb))
+    jblk = head(brj)
+    wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x_op], tail(brj))
+    sg = xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), head(wr)], [sym("imm-i"), 63]], tail(wr))
+    tr = (
+        cons(head(sg), tail(sg))
+        if al_truthy(kf)
+        else (
+            lambda tg:
+                xa_air_h2l_emit_fresh("i64", "l.or", [[sym("var"), head(tg)], [sym("var"), head(sg)]], tail(tg))
+        )(xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(sg)))
+    )
+    st1 = xa_air_h2l_word_guard("l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 0]], bblk, src, tail(tr))
+    rr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3]], st1)
+    fr = xa_air_h2l_emit_fresh(
+        "f64",
+        "l.bitcast",
+        [[sym("imm-type"), "f64"], [sym("var"), head(rr)]],
+        tail(rr)
+    )
+    st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fr)], src), tail(fr))
+    st3 = (
+        st2
+        if al_truthy(kf)
+        else (
+            lambda gr:
+                xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(gr)], src), tail(gr))
+        )(xa_air_h2l_word_b2f_big(x_op, head(wr), sblk, src, xa_air_h2l_open_blk(bblk, None, None, st2)))
+    )
+    st4 = xa_air_h2l_open_blk(sblk, None, ["cold"], st3)
+    svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_b_bits_to_f64"], x_op], st4)
+    uvr = xa_air_h2l_emit_fresh(
+        "f64",
+        "call.rt",
+        [[sym("imm-sym"), "rt_f64_unbox"], [sym("var"), head(svr)]],
+        tail(svr)
+    )
+    st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(uvr)], src), tail(uvr))
+    fvr = xa_air_h2l_fresh_val(st5)
+    st6 = xa_air_h2l_open_blk(jblk, [[head(fvr), "f64", None]], None, tail(fvr))
+    return tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st6))
 

@@ -34553,6 +34553,11 @@
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
           (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
      (xa-air-h2l-lower-rt-push-byte args valtbl blocks st0 kmap dst ak2))
+    ((xa-air-h2l-word-f2b-p cname args valtbl dst)
+     (xa-air-h2l-word-emit-f2b (nth 1 args) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64") dst st0))
+    ((xa-air-h2l-word-b2f-p cname args valtbl)
+     (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs
+       st0))
     ((xa-air-h2l-word-f64-p cname args valtbl)
      (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)
@@ -34705,6 +34710,7 @@
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((callee (str (xa-air-v-op-arg1 (car args)))))
              (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64")
+                 (equal callee "rt_b_bits_to_f64")
                  (xa-word-rt-f64-p callee))))))
 
 ;; Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
@@ -34985,8 +34991,9 @@
       (let ((pk (xa-air-h2l-mp-fix cands kind-map cset (map) (fx+ (fx* 3 (map-len cset)) 3))))
         (xa-air-h2l-mp-merge (map-keys pk) pk kind-map)))))
 
-;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
-;; `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
+;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
+;; `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
+;; `f64-unbox-map` directly.
 (def xa-air-h2l-is-f64-consumer-op-p (op args dsts attrs valtbl)
   (cond
     ((and (equal op "h.f64.unbox") (fx= (xa-list-len args) 1)
@@ -35016,6 +35023,8 @@
                (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
           'f64-set)
          ((xa-air-h2l-word-pushf-p cname args valtbl (nth 0 (car dsts))) 'f64-push)
+         ;; `f64->bits` reads its one f64 operand (argument 1) exactly as `f64sqrt` does.
+         ((xa-air-h2l-word-f2b-p cname args valtbl (nth 0 (car dsts))) 'sqrt)
          ((and (or (not (null (xa-air-h2l-f64-bin-lop cname)))
                    (not (null (xa-air-h2l-f64-cmp-pred cname))))
                (fx= (xa-list-len args) 3)
@@ -35059,6 +35068,7 @@
              ((xa-air-h2l-tvec-float-p (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl)) t)
              ((xa-air-h2l-f64v-red-p cname args (nth 0 (car dsts)) valtbl) t)
              ((xa-air-h2l-word-f64-p cname args valtbl) t)
+             ((xa-air-h2l-word-b2f-p cname args valtbl) t)
              (t nil))))
         (t nil)))))
 
@@ -46201,7 +46211,7 @@
                  ("bytes_aes128_ecb_block" 2)
                  ("bytes_aes128_gcm_seal" 4) ("bytes_aes128_gcm_open" 4)
                  ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
-                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2))
+                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1))
                m3)))
     m4))
 
@@ -54803,6 +54813,7 @@
 (def xa-air-rt-w1n-data ()
   (list
     '(data "rt_d_msg_f64_int" "string" "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n")
+    '(data "rt_d_msg_bits_f64" "string" "bits->f64 expects an integer from 0 to 18446744073709551615\n")
     '(data "rt_d_nan" "string" "nan")
     '(data "rt_d_inf" "string" "inf")
     '(data "rt_d_neg_inf" "string" "-inf")
@@ -56406,10 +56417,67 @@
             (let ((v i64 (load i64 (i64->ptr (- ws 5)) (+ 8 (* i 8)))))
               (tailcall "rt_i64_to_val" v))))))))
 
+;; Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+;; below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+;; pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+(def- xa-air-rt-w1n-bits-routines ()
+  '(
+    ;; f64->bits: anything but an f64 raises "expected an f64 value, got <type>".
+    (routine "rt_b_f64_to_bits" ((x val)) -> (val)
+      (attrs noguard)
+      (let ((w i64 (val->i64 x)))
+        (if (!= (and w 7) 5)
+          (progn (call-void "rt_err_not_f64" w) (ret (nil))))
+        (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216)
+          (progn (call-void "rt_err_not_f64" w) (ret (nil))))
+        (let ((u i64 (load i64 (i64->ptr (- w 5)) 8)))
+          (if (== (shr u 60) 0) (ret (fix-word (shl u 3))))
+          (tailcall "rt_w1d_alloc_big2" 1 u))))
+
+    ;; bits->f64: a non-negative fixnum is the pattern itself and a BigInt goes to rt_w1n_bits_f64_big; a negative
+    ;; fixnum raises the range error and any other value "Expected integer".
+    (routine "rt_b_bits_to_f64" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((w i64 (val->i64 x))
+             (tg i64 (and w 7)))
+        (if (== tg 0)
+          (progn
+            (if (< w 0) (tailcall "rt_w1n_err_bits_f64"))
+            (tailcall "rt_f64_box" (bits->f64 (sar w 3)))))
+        (if (== tg 6) (tailcall "rt_w1n_bits_f64_big" x))
+        (call-void "rt_err_not_num")
+        (ret (nil))))
+
+    ;; The BigInt half of bits->f64: zero limbs above the top one are ignored; a negative value or one wider than 64
+    ;; bits raises the range error.
+    (routine "rt_w1n_bits_f64_big" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((obj i64 (- (val->i64 x) 6))
+             (sign i64 (load i64 (i64->ptr obj) 8))
+             (nl i64 (load i64 (i64->ptr obj) 16))
+             (lp ptr (i64->ptr (+ obj 24))))
+        (while (> nl 0)
+          (if (!= (zext i64 (load i32 lp (* (- nl 1) 4))) 0)
+            (break)
+            (set! nl (- nl 1))))
+        (if (> nl 2) (tailcall "rt_w1n_err_bits_f64"))
+        (if (< sign 0)
+          (if (> nl 0) (tailcall "rt_w1n_err_bits_f64")))
+        (let* ((lo i64 (if (>= nl 1) (zext i64 (load i32 lp 0)) 0))
+               (hi i64 (if (>= nl 2) (zext i64 (load i32 lp 4)) 0)))
+          (tailcall "rt_f64_box" (bits->f64 (or lo (shl hi 32)))))))
+
+    ;; Range error of bits->f64 (below 0 or from 2^64 up).
+    (routine "rt_w1n_err_bits_f64" () -> (val)
+      (attrs noguard noreturn)
+      (call-void "rt_fatal_str" (data "rt_d_msg_bits_f64"))
+      (ret (nil)))))
+
 ;; Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
-;; the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+;; the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+;; canonical runtime order.
 (def- xa-air-rt-w1n-flt-routines ()
-  (->> (xa-air-rt-w1n-flt-part-10)
+  (->> (xa-append-fast (xa-air-rt-w1n-flt-part-10) (xa-air-rt-w1n-bits-routines))
     (xa-append-fast (xa-air-rt-w1n-flt-part-9))
     (xa-append-fast (xa-air-rt-w1n-flt-part-8))
     (xa-append-fast (xa-air-rt-w1n-flt-part-7))
@@ -99500,12 +99568,12 @@ JE U19 ^KEIELEME $17:BxUSF50XHN0XTRVQUNVP $18:BxUSF50XQJ1TGlETF9lST9kT9A !JE0 Vh
 
 ;; BEGIN GENERATED AIR-M4B RUNTIME num
 ;; Regenerate with make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.
-;; Templates for 137 of 137 num portable runtime routines (0 with an -O2 variant).
+;; Templates for 141 of 141 num portable runtime routines (0 with an -O2 variant).
 ;; Returns the x86-64 template table for the num portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-num ()
-  "rt_val_to_i64 rt_val_to_i64_checked rt_val_to_raw_i64 rt_i64_to_val rt_alloc_big rt_u64_to_val rt_add2 rt_w1n_add_slow rt_sub2 rt_w1n_sub_slow rt_mul2 rt_w1n_mul_slow rt_div2 rt_divmod_big rt_div_zero rt_w1n_div_big_fixnum rt_mod2 rt_w1n_mod_big_fixnum rt_b_lt rt_w1n_lt_slow rt_val_t rt_b_gt rt_w1n_gt_slow rt_b_le rt_w1n_le_slow rt_b_ge rt_w1n_ge_slow rt_b_num_eq rt_w1n_num_eq_slow rt_b_fx_add rt_w1n_fmt_bad rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_w1n_div_zero_val rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_number_to_string rt_d_w1n_i100_strs rt_w1n_fmt_u64 rt_w1n_fmt_big xbx_dr_ xbx_dr_8 rt_b_string_to_number rt_err_not_str rt_err_not_num rt_w1n_s2n_big rt_w1n_s2n_ws_fuel rt_w1n_sb_charge rt_d_ryu_pow10_u64 rt_neg rt_w1n_parse_fixnum_fast xbx_dr_96 rt_b_int rt_b_f64_to_int rt_d_ef_int rt_err_expects xstr_12 rt_b_f64_add rt_w1n_f64_add_slow rt_f64_box rt_f64_unbox rt_b_f64_sub rt_w1n_f64_sub_slow rt_b_f64_mul rt_w1n_f64_mul_slow rt_b_f64_div rt_w1n_f64_div_slow rt_b_f64_lt rt_w1n_f64_lt_slow rt_b_f64_gt rt_w1n_f64_gt_slow rt_b_f64_eq rt_w1n_f64_eq_slow rt_b_f64_vec_sum_u rt_err_not_f64v rt_w1d_sb_charge rt_w1d_f64_sum_chunk rt_has_avx2_fma rt_sb_stack_err xq_12 xq_13 rt_b_f64_vec_dot_u rt_prim_oob rt_w1d_f64_dot_chunk xq_16 xq_17 xq_18 rt_w1n_fmt_u64_d8 rt_w1n_fmt_neg8_slow rt_w1n_fmt_short_slow rt_d_digits100 xstr_28 rt_w1n_fmt_u64_long rt_w1n_fmt_u64_d16 rt_w1n_fmt_u64_d20 rt_w1n_fmt_d16_slow xstr_24 xstr_20 rt_w1n_fmt_d20_slow rt_str_alloc xstr_26 xstr_14 rt_w1n_scan_dec_exp rt_ryu_format rt_ryu rt_d_w1n_ryu_hot_inv rt_d_w1n_p5div rt_d_w1n_ryu_hot_pos rt_w1n_ryu_shorten xbx_dr_36 xbx_dr_37 xbx_dr_38 rt_ryu_ent_mv xbx_dr_35 rt_ryu_emit_digits xbx_dr_56 rt_err_f64_int rt_d_msg_f64_int rt_fatal_str xstr_2 rt_w1n_fatal_sb_mem rt_d_w1n_sb_mem rt_w1n_ws_prefix rt_sandbox_fuel_err rt_w1n_alloc_big_slow rt_alloc rt_w1n_alloc_big_raw rt_w1n_alloc_big_raw_slow rt_big_norm rt_to_big rt_val_to_i64_overflow rt_err_i64raw_ovf rt_big_cmp_abs rt_big_add_abs rt_big_sub_abs rt_f64_both rt_w1n_add_gen rt_w1n_sub_gen rt_w1n_add_big_signed rt_w1n_mul_gen rt_w1n_mul_fix rt_w1n_mul_big_fix rt_w1n_mul_big_small rt_w1n_mul_big64 rt_w1n_big_u64 rt_w1n_signed_u64 rt_cmp rt_w1n_cmp_slow rt_cmp_i rt_b_fx_sub_v rt_err_arity rt_d_zero_str rt_w1n_fmt_big_stack rt_w1n_fmt_big_digits xstr_36 xstr_9 xstr_55 rt_cstr_to_num xbx_dr_44 rt_w1n_f64_unbox_slow rt_b_f64p rt_b_f64_sqrt rt_f64_pow10 rt_d_f64_pow10 xbx_dr_13 rt_b_f64 rt_f64_parse_str rt_w1n_ryu_ent_cold xbx_dr_7 rt_d_ryu_csp rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_binv rt_d_ryu_p5 xbx_dr_12 xbx_dr_14 xbx_dr_15 xbx_dr_16 rt_w1n_ryu_shorten_long rt_ryu_shorten_slow rt_f64_to_str_raw rt_w1n_f64_str_special rt_w1n_f64_str_slow rt_d_neg_zero rt_d_pos_zero rt_d_neg_inf rt_d_inf rt_d_nan xstr_13 xstr_15 xstr_16 rt_b_f64_to_str rt_w1n_f64_str_big rt_el_core xbx_dr_28 xbx_dr_31 rt_el_scan rt_big_bitlen rt_big_shl rt_big_pow rt_f64_ldexp rt_f64_parse_exact rt_f64_parse_fast_raw rt_w1n_f64_parse_general xbx_dr_120 xbx_dr_121 xbx_dr_156 xbx_dr_157 rt_w1n_f64_parse_sb rt_vref_f64s rt_err_type rt_vref_i64s
+  "rt_val_to_i64 rt_val_to_i64_checked rt_val_to_raw_i64 rt_i64_to_val rt_alloc_big rt_u64_to_val rt_add2 rt_w1n_add_slow rt_sub2 rt_w1n_sub_slow rt_mul2 rt_w1n_mul_slow rt_div2 rt_divmod_big rt_div_zero rt_w1n_div_big_fixnum rt_mod2 rt_w1n_mod_big_fixnum rt_b_lt rt_w1n_lt_slow rt_val_t rt_b_gt rt_w1n_gt_slow rt_b_le rt_w1n_le_slow rt_b_ge rt_w1n_ge_slow rt_b_num_eq rt_w1n_num_eq_slow rt_b_fx_add rt_w1n_fmt_bad rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_w1n_div_zero_val rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_number_to_string rt_d_w1n_i100_strs rt_w1n_fmt_u64 rt_w1n_fmt_big xbx_dr_ xbx_dr_8 rt_b_string_to_number rt_err_not_str rt_err_not_num rt_w1n_s2n_big rt_w1n_s2n_ws_fuel rt_w1n_sb_charge rt_d_ryu_pow10_u64 rt_neg rt_w1n_parse_fixnum_fast xbx_dr_96 rt_b_int rt_b_f64_to_int rt_d_ef_int rt_err_expects xstr_12 rt_b_f64_add rt_w1n_f64_add_slow rt_f64_box rt_f64_unbox rt_b_f64_sub rt_w1n_f64_sub_slow rt_b_f64_mul rt_w1n_f64_mul_slow rt_b_f64_div rt_w1n_f64_div_slow rt_b_f64_lt rt_w1n_f64_lt_slow rt_b_f64_gt rt_w1n_f64_gt_slow rt_b_f64_eq rt_w1n_f64_eq_slow rt_b_f64_vec_sum_u rt_err_not_f64v rt_w1d_sb_charge rt_w1d_f64_sum_chunk rt_has_avx2_fma rt_sb_stack_err xq_12 xq_13 rt_b_f64_vec_dot_u rt_prim_oob rt_w1d_f64_dot_chunk xq_16 xq_17 xq_18 rt_w1n_fmt_u64_d8 rt_w1n_fmt_neg8_slow rt_w1n_fmt_short_slow rt_d_digits100 xstr_28 rt_w1n_fmt_u64_long rt_w1n_fmt_u64_d16 rt_w1n_fmt_u64_d20 rt_w1n_fmt_d16_slow xstr_24 xstr_20 rt_w1n_fmt_d20_slow rt_str_alloc xstr_26 xstr_14 rt_w1n_scan_dec_exp rt_ryu_format rt_ryu rt_d_w1n_ryu_hot_inv rt_d_w1n_p5div rt_d_w1n_ryu_hot_pos rt_w1n_ryu_shorten xbx_dr_36 xbx_dr_37 xbx_dr_38 rt_ryu_ent_mv xbx_dr_35 rt_ryu_emit_digits xbx_dr_56 rt_err_f64_int rt_d_msg_f64_int rt_fatal_str xstr_2 rt_w1n_fatal_sb_mem rt_d_w1n_sb_mem rt_w1n_ws_prefix rt_sandbox_fuel_err rt_w1n_alloc_big_slow rt_alloc rt_w1n_alloc_big_raw rt_w1n_alloc_big_raw_slow rt_big_norm rt_to_big rt_val_to_i64_overflow rt_err_i64raw_ovf rt_big_cmp_abs rt_big_add_abs rt_big_sub_abs rt_f64_both rt_w1n_add_gen rt_w1n_sub_gen rt_w1n_add_big_signed rt_w1n_mul_gen rt_w1n_mul_fix rt_w1n_mul_big_fix rt_w1n_mul_big_small rt_w1n_mul_big64 rt_w1n_big_u64 rt_w1n_signed_u64 rt_cmp rt_w1n_cmp_slow rt_cmp_i rt_b_fx_sub_v rt_err_arity rt_d_zero_str rt_w1n_fmt_big_stack rt_w1n_fmt_big_digits xstr_36 xstr_9 xstr_55 rt_cstr_to_num xbx_dr_44 rt_w1n_f64_unbox_slow rt_b_f64p rt_b_f64_sqrt rt_f64_pow10 rt_d_f64_pow10 xbx_dr_13 rt_b_f64 rt_f64_parse_str rt_w1n_ryu_ent_cold xbx_dr_7 rt_d_ryu_csp rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_binv rt_d_ryu_p5 xbx_dr_12 xbx_dr_14 xbx_dr_15 xbx_dr_16 rt_w1n_ryu_shorten_long rt_ryu_shorten_slow rt_f64_to_str_raw rt_w1n_f64_str_special rt_w1n_f64_str_slow rt_d_neg_zero rt_d_pos_zero rt_d_neg_inf rt_d_inf rt_d_nan xstr_13 xstr_15 xstr_16 rt_b_f64_to_str rt_w1n_f64_str_big rt_el_core xbx_dr_28 xbx_dr_31 rt_el_scan rt_big_bitlen rt_big_shl rt_big_pow rt_f64_ldexp rt_f64_parse_exact rt_f64_parse_fast_raw rt_w1n_f64_parse_general xbx_dr_120 xbx_dr_121 xbx_dr_156 xbx_dr_157 rt_w1n_f64_parse_sb rt_vref_f64s rt_err_type rt_vref_i64s rt_b_f64_to_bits rt_err_not_f64 rt_w1d_alloc_big2 rt_b_bits_to_f64 rt_w1n_err_bits_f64 rt_w1n_bits_f64_big rt_d_msg_bits_f64
 I1IS6j0gBjBSLWF8JGBSLWF8IFs6gkYUEUGSHTQJgDAAAAAAAAASJyeXDD lh0xEUC4AAAAAAAAAMM IlI+IlA8oeQdtgUO3z3E4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IlA8oeQdtgUO3/3E4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IlA8oeQdtgUO373E4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IlA8oeQdtgUO333E4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IlA8oeQdtgUO3T3E4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IlA8oeAdFkO VhUilrmATFkV Il4zItYXwz0i1hOSJyeXpD xAcZIlIBlAOAAAASL2F8MtYdojUis31w 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IlI+lh0xEUC4AAAAAAAAAMM AZ/xHQXKI14R7j6B1lBSLe0+IVC+AAAAI1D2AAAA1dg8PAxRDsOFFFz2pD IlI+IFM+DIPSPoCwAZvxHQXKI1oR7j6B1lBSLa0+IVC+AAAAI1D2AAAA1dg8PAhTDseEFFz2pD VhUilrWATh0gsDFSJOP6 y/QEFhOSJ+N6 lh0xEUC4AAAAAAAAAg0idBPSJyeXDD lx0icUC+BAAAMlD3PYI Nt4WDYWSP42w4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w Nt4WDYWSP42w4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD JlIzIdMAQgBAAgUiwhASJiHEINIyCUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAww IlIyIdP2lh0xEUC4AAAAAAAAAMM MlowItYXwz0i1hOTL2H4IlI7dlO VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAADD IlI+IdP2IFM4DUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAASJyeXDD 4GAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww Il4wMl49oD Il43Mlo9ItYXwz0i1hOSJyeXpD VhUilr2ATFkV Il43Mlo9ItYXwz0i1hOTL2H4IlI7dlO xAcZIlIBlAOAAAASL2F8IlI7dNM Il4xItYXwz0i1hOTL2H4IlI7dlO lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM lh0xEUC4AAAAAAAAAgUis31w INIwCUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31w IFc6DMPSli0gifAdFgUiRPPplh0xEUC4AAAAAAAAAgUis31w MtYXo3UADbWQJOA IdMw/////XGSHTQJgDAAAAAAAAASJyeXDD INIwCUGSHTQJgDAAAAAAAAww Il43ItYXwjUis3V6 MtYXY3UhbXHDIhLAAAAAAAA8/t+FIhLAAAAAAAA8/l0uAAAAAAAAAAITxgtZI9gbAj0idBPSJyeXpD
-=+A/ACBDBEBFBGBHBIBJBKBLBMBNBOBWBcBhBiBjBkBnB3ArBsBtB3B5B9B/BzA0AEABCDCECFCGCFAHCBAJCKCLC2AMCHANCJAOCPCLAQCRCSCTCUCVCWCNAPARAXCYCZCTAWAYAaAcAiAaCeArAeBdBsAdCeCiCyABBkClCmC6AnCqC1BsCxB3C4C5C6C7CEDFDGDJDKDLDMDNDODPDQDVDrCWDYD
+=+A/ACBDBEBFBGBHBIBJBKBLBMBNBOBWBcBhBiBjBkBnB3ArBsBtB3B5B9B/BzA0AEABCDCECFCGCFAHCBAJCKCLC2AMCHANCJAOCPCLAQCRCSCTCUCVCWCNAPARAXCYCZCTAWAYAaAcAiAaCeArAeBdBsAdCeCiCyABBkClCmC6AnCqC1BsCxB3C4C5C6C7CEDFDGDJDKDLDMDNDODPDQDVDrCWDYDZDcDeDdD
 AA U2 ^BA !AA0 xYf6 @BA
 CA U2 ^BA !CA0 +GAAAAQ6 @BA
 DA U7 ^EAFA !DA0 VhUilrGAINI7Ik0uAAAAAAAAAAPT58NfPk0u//////////AT58tfel0u//////////AT589fGlUi7n09bzUidB/vCAAAAg0xG/////P6 @EA #AA IlI7dlO @FA IF85DgUi4XGSHTQJgDAAAAAAAAASJyeXDD
@@ -99643,6 +99711,10 @@ VD U2 ^PD0A !VD0 VhUilrWATh0gsDBSJuPSJWH6IlI8IFM6EgUj4FA6 @0A Il43ItYdoj0idBPSJy
 rC U4 ^VDPD !rC0 It4dGUGSLSQJAFAAAg0g4LAdFkO @PD FFz2pD @VD
 WD U16 ^xAXDXBAB !WD0 VhUilrGAINI7IAk9GfwDFONAAAASNe0+oewDFuKAAAASLe0+IlYwIFY44DAAAg0g5j3DFeHAAAASB7/AIFM6Ig0gojASBj+AIVo95NASBYMSFaPe+gUOG3XOIVo91ZBSLe0Alh0xEUC4AAAAAAAAAgUis31wIN47FgUwmPASNaECM1IHHIfQPAxAIlI7dlO @AB oD @XB #MA oD @XD #MA oD @XD #MA oD @xA #MA
 YD U16 ^xAXDXBDA !YD0 VhUilrGAINI7IAk9GfwDFKMAAAASNe0+oewDFqJAAAASLe0+IlYwIFY44DAAAgUg5jJAAAQdnhUw+PASBjOCINI6IgUwoPASFafeDgUAGjUh2jnLIljx9lCSFafdWg0iHNQZIdMBlAOAAAAAAAAAIlI7dNMSLy39DgUis3V6 @DA oD @XB #MA oD @XD #MA oD @XD #MA oD @xA #MA
+ZD U8 ^aDbD !ZD0 VhUilrGAINI7IgUjHtPqHUHaIt4R7jUJ4DAAAgUPYDAAAUnOIt4fDgUi4jUwozDSFCcdZgUwnPASJifZIdMBlAOAAAAAAAAAIlI7dNMSJ6/vBAAAAgUis3V6 @bD oD @aD #MA oD @aD #MA
+cD U8 ^dDABeDxA !cD0 VhUilrGAINI7IgUi4j0ggfAdPg0g4bQdggUis3V6 @eD IV4/45CSB//Amh0DudMSJyeXpD @AB oD @xA #MA IlI7dlO @dD
+eD A21 ^dDAB !eD0 IN47Gg0iHhASL+EEIN4xYs+HP8BgAAAAA8wHACAAAAASNG1/AtIFXiUhSXXCINY6BgUhJ/n6INY+C8HPIVIw5VASFm8fqg0g5HQfEEDwrLwiHg0g5LQfEETyrPwiPRASBHOIIlAymh0DuBc6 @AB FFz2pD @dD FFz2pD @dD
+dD U3 ^fD7B $2:ilGdz1iPmZDNgUGewV2Y0NHIh5GIp5GdldWZyBiZy9WbgADI09GIxgDN0YzN0QDM3MzNwkTN1EjNxUjC !dD0 VhUilrGAINI7IgUj9A @8B IN4xCgO @7B #MA
 ")
 ;; END GENERATED AIR-M4B RUNTIME num
 
@@ -102949,7 +103021,7 @@ BF U2 ^ !BF0 xA8w
     ((not (null (xa-air-rt-simd-fact rtn))) (xa-air-rt-simd-fact rtn))
     ((or (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub")
          (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div") (equal rtn "rt_b_f64_sqrt")
-         (equal rtn "rt_f64_box") (equal rtn "rt_b_f64_vec_ref") (xa-word-rt-f64-p rtn) (equal rtn "rt_b_f32_vec_ref") (equal rtn "rt_b_f32_vec_sum")
+         (equal rtn "rt_f64_box") (equal rtn "rt_b_f64_vec_ref") (equal (xa-word-rt-kind rtn) "f64") (equal rtn "rt_b_f32_vec_ref") (equal rtn "rt_b_f32_vec_sum")
          (equal rtn "rt_b_f32_vec_dot") (equal rtn "rt_b_f64_vec_sum")
          (equal rtn "rt_b_f64_vec_dot") (equal rtn "rt_ffi_read_f64"))
      (list "kind" "f64"))
@@ -205608,7 +205680,7 @@ BF U2 ^ !BF0 xA8w
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
                   "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi"))) 1)
-         ((or (and (equal argc 1) (xa-str-in hn "f64sqrt" "f64->int" "f64->str"))
+         ((or (and (equal argc 1) (xa-str-in hn "f64sqrt" "f64->int" "f64->str" "f64->bits"))
               (and (equal argc 2) (xa-str-in hn "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="))) "f64")
          ((or (and (equal argc 1) (xa-str-in hn "f64-vec-len" "f64-vec-sum"))
               (and (equal argc 2) (xa-str-in hn "f64-vec-dot" "f64-vec-add" "f64-vec-mul"))) "f64-vec")
@@ -241026,9 +241098,10 @@ BF U2 ^ !BF0 xA8w
         (xa-append-fast (reverse (cons (list '__xa_mod_priv_meta (nth 1 f) authcounts) acc)) (cdr forms))
         (xa-mod-update-privmeta (cdr forms) authcounts (cons f acc))))))
 
-;; Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`, and
-;; `__xam_mac_mod` dispatchers, consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
-(def xa-umac-compile-ready (ready idx fns-acc disp-acc is-acc ids-acc privmap hasauth authcounts pre-mset mmod-acc)
+;; Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`,
+;; `__xam_mac_mod` and `__xam_mres_sym` (over the resolution data `mtbl`, see xa-umac-mres-table) dispatchers,
+;; consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
+(def xa-umac-compile-ready (ready idx fns-acc disp-acc is-acc ids-acc privmap hasauth authcounts pre-mset mmod-acc mtbl)
   (if (null ready)
     (let* ((is-fn (list 'def '__xam_is (list 'h)
                     (cons 'or (reverse is-acc))))
@@ -241042,8 +241115,16 @@ BF U2 ^ !BF0 xA8w
            (pmod-fn (list 'def '__xam_priv_mod (list 's)
                       (if (equal (len pstr) 0) nil (list '__xam_tbl_get pstr 's))))
            (mmod-fn (list 'def '__xam_mac_mod (list 'h)
-                      (if (equal (len mstr) 0) nil (list '__xam_tbl_get mstr 'h)))))
-      (cons (xa-append-fast (reverse fns-acc) (list is-fn disp-fn ids-fn pmod-fn mmod-fn)) authcounts))
+                      (if (equal (len mstr) 0) nil (list '__xam_tbl_get mstr 'h))))
+           (mres-fn (list 'def '__xam_mres_sym (list 'm 's)
+                      (if (equal (len (car mtbl)) 0)
+                        nil
+                        (list 'if (list 'fx< (list 'string-find (car mtbl) (list 'cat "\n" (list 'cat 'm (list 'cat "/" (list 'cat 's "\n"))))
+                                                   0)
+                                        0)
+                              nil
+                              (list '__xam_mres_find (list 'cat 'm (list 'cat "/" 's)) (list 'quote (cdr mtbl))))))))
+      (cons (xa-append-fast (reverse fns-acc) (list is-fn disp-fn ids-fn pmod-fn mmod-fn mres-fn)) authcounts))
     (let* ((mf (car ready))
            (mname (string-downcase (str (nth 1 mf))))
            (fn-sym (sym (cat "__xam_m" (str idx))))
@@ -241063,9 +241144,141 @@ BF U2 ^ !BF0 xA8w
            (ownm (if (and (not (null mhit)) (> (cdr mhit) 0)) ownm0 nil))
            (ac2 (if (null ownm) authcounts (xa-avl-put mkey (- (cdr mhit) 1) authcounts)))
            (nmmod (if (null ownm) mmod-acc (cons ownm (cons "\t" (cons mname (cons "\n" mmod-acc)))))))
-      (xa-umac-compile-ready (cdr ready) (+ idx 1) (cons fdef fns-acc) (cons dcl disp-acc) (cons icl is-acc) (cons idcl ids-acc) privmap hasauth ac2 pre-mset nmmod))))
+      (xa-umac-compile-ready (cdr ready) (+ idx 1) (cons fdef fns-acc) (cons dcl disp-acc) (cons icl is-acc) (cons idcl ids-acc) privmap hasauth ac2 pre-mset nmmod mtbl))))
 
-;; Return the embedded Stage-0 source string of the sandboxed CPS macro-expansion walker (`__xam_ev`, `__xam_co`, hygiene checks).
+;;; ---- Expansion-site resolution of module macro output ----
+;;; A module macro's output can name the module's own functions with symbols its definition-time hygiene cannot
+;;; qualify (quoted lists such as '(bump v 0), computed symbols). The sandbox walker resolves them where they are
+;;; produced: when a module macro is expanded inside its own module, each free name of its output that names one of the
+;;; module's functions becomes `<mod>/<name>` (`__xam_mr`, scope-aware, special-form heads and data kept), exactly as in
+;;; code written there, whatever the importing program defines (so a cached Tier-1 expansion of a library module and
+;;; the whole-program expansion agree). Hand-written code and the output of any other macro are never rewritten.
+
+;; `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+;; part or an XAO prelude mangling (`__xam_p<n>_...`).
+(def xa-mres-split (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (or (< sl 1) (equal (+ sl 1) (len nm)) (xa-mod-xam-mangled-p nm))
+      nil
+      (cons (sub nm 0 sl) (sub nm (+ sl 1) (len nm))))))
+
+;; Member part of a lowercase, possibly `<mod>/`-qualified, name.
+(def xa-mres-member (nm)
+  (let ((sl (xa-mod-last-slash nm 0 -1)))
+    (if (< sl 0) nm (sub nm (+ sl 1) (len nm)))))
+
+;; The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`.
+(def xa-mres-field-names (s fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fs (xa-mac-field-name (car fields))))
+      (xa-mres-field-names s (cdr fields)
+        (if (and (symbolp fs) (not (null fs)))
+          (let ((fnm (string-downcase (str fs))))
+            (cons (cat s (cat "-" fnm)) (cons (cat s (cat "-with-" fnm)) acc)))
+          acc)))))
+
+;; The accessor names `<v>-<field>` of a data variant's fields, onto `acc`.
+(def xa-mres-vfield-names (v fields acc)
+  (if (not (pairp fields))
+    acc
+    (let ((fs (xa-mac-field-name (car fields))))
+      (xa-mres-vfield-names v (cdr fields)
+        (if (and (symbolp fs) (not (null fs))) (cons (cat v (cat "-" (string-downcase (str fs)))) acc) acc)))))
+
+;; The constructor, predicate and accessor names of data variants, onto `acc`.
+(def xa-mres-variant-names (vars acc)
+  (if (not (pairp vars))
+    acc
+    (let* ((v (car vars))
+           (vs (if (pairp v) (car v) v))
+           (vn (if (and (symbolp vs) (not (null vs))) (xa-mres-member (string-downcase (str vs))) nil)))
+      (xa-mres-variant-names (cdr vars)
+        (cond
+          ((null vn) acc)
+          ((pairp v) (xa-mres-vfield-names vn (cdr v) (cons vn (cons (cat vn "-p") acc))))
+          (t (cons vn (cons (cat vn "-p") acc))))))))
+
+;; The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition, or
+;; the helpers a struct/defstruct or data declaration generates.
+(def xa-mres-form-names (hn f nm)
+  (cond
+    ((or (equal hn "struct") (equal hn "defstruct"))
+     (xa-mres-field-names nm (cdr (cdr f)) (list (cat "make-" nm) (cat nm "-p"))))
+    ((equal hn "data") (xa-mres-variant-names (cdr (cdr f)) (list (cat nm "-p"))))
+    (t (list nm))))
+
+;; Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names a table line cannot
+;; hold.
+(def xa-mres-put-all (names acc)
+  (cond
+    ((null names) acc)
+    ((or (and (>= (len (car names)) 8) (equal (sub (car names) 0 8) "__xa_mh_")) (>= (string-find (car names) "\n" 0) 0))
+     (xa-mres-put-all (cdr names) acc))
+    (t (xa-mres-put-all (cdr names) (xa-avl-put (car names) t acc)))))
+
+;; Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+;; definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+;; belongs to no module, so one module's generated definitions never shadow another module's functions.
+(def xa-mres-index (stk mods)
+  (if (null stk)
+    mods
+    (let* ((f (car stk))
+           (rem (cdr stk))
+           (hn (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+           (decl (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
+                     (equal hn "struct") (equal hn "defstruct") (equal hn "data")))
+           (hd (if decl (xa-def-hdr-name (nth 1 f)) nil))
+           (sp (if (and (symbolp hd) (not (null hd))) (xa-mres-split (string-downcase (str hd))) nil)))
+      (cond
+        ((and (equal hn "progn") (xa-proper-list-p f)) (xa-mres-index (xa-mod-push-any (cdr f) rem) mods))
+        ((null sp) (xa-mres-index rem mods))
+        (t
+         (let ((hit (xa-avl-get (car sp) mods)))
+           (xa-mres-index rem
+             (xa-avl-put (car sp) (xa-mres-put-all (xa-mres-form-names hn f (cdr sp)) (if (null hit) nil (cdr hit))) mods))))))))
+
+;; The set of modules owning a macro of `ready` (by its `<mod>/` name prefix; prelude and XAO-mangled macros have none).
+(def xa-mres-owners (ready pre-mset acc)
+  (if (null ready)
+    acc
+    (let* ((mname (string-downcase (str (nth 1 (car ready)))))
+           (own (if (or (and (not (null pre-mset)) (not (null (xa-avl-get mname pre-mset)))) (xa-mod-xam-mangled-p mname))
+                  nil
+                  (xa-mod-priv-of-fn mname))))
+      (xa-mres-owners (cdr ready) pre-mset
+        (if (or (null own) (equal (len own) 0) (xa-sb-has-p own acc)) acc (xa-avl-put own t acc))))))
+
+;; Prepend the table line of each name of `ks` onto the reversed string list `acc`.
+;; Prepend the table line and the `("<mod>/<name>" . <mod>/<name>)` entry of each name of `ks` onto `acc`, a pair of the
+;; reversed line strings and the entries.
+(def xa-mres-pack-names (m ks acc)
+  (if (null ks)
+    acc
+    (let ((q (cat m (cat "/" (car ks)))))
+      (xa-mres-pack-names m (cdr ks)
+        (cons (cons (car ks) (cons "/" (cons m (cons "\n" (car acc)))))
+              (cons (cons q (string-to-symbol q)) (cdr acc)))))))
+
+;; Pack the function names of each module of `ms` into `(table . entries)` (xa-umac-mres-table).
+(def xa-mres-pack (ms mods acc)
+  (if (null ms)
+    (cons (if (null (car acc)) "" (xa-join-rev (cons "\n" (car acc)))) (cdr acc))
+    (let ((hit (xa-avl-get (car ms) mods)))
+      (xa-mres-pack (cdr ms) mods (if (null hit) acc (xa-mres-pack-names (car ms) (xa-avl-keys-stk (list (cdr hit)) nil) acc))))))
+
+;; The resolution data `__xam_mres_sym` reads, `(table . entries)`: for each function name (xa-mres-index) of each module
+;; owning a ready macro, a "\n<mod>/<name>\n" table line (fast misses) and a `("<mod>/<name>" . <mod>/<name>)` entry
+;; (the qualified symbol, built here so no symbol constructor a user program may shadow runs in the sandbox);
+;; `("" . nil)` when there is none.
+(def xa-umac-mres-table (forms ready pre-mset)
+  (let ((owners (xa-mres-owners ready pre-mset nil)))
+    (if (null owners)
+      (cons "" nil)
+      (xa-mres-pack (xa-avl-keys-stk (list owners) nil) (xa-mres-index forms nil) (cons nil nil)))))
+
+;; Return the embedded Stage-0 source string of the sandboxed CPS macro-expansion walker (`__xam_ev`, `__xam_co`, hygiene
+;; checks) and of the expansion-site resolver of module macro output (`__xam_mres_out`, the work-stack `__xam_mr`).
 (def xa-umac-walker-src ()
   (xa-join-rev
     (->> nil
@@ -241079,7 +241292,7 @@ BF U2 ^ !BF0 xA8w
       (cons "(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n")
       (cons "(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n")
       (cons "(def __xam_ok_bi (sh) (and (fx> (len sh) 7) (equal (sub sh 0 7) \"__xa_b_\") (let ((bn (sub sh 7 (len sh)))) (and (fx< (string-find bn \"|\" 0) 0) (fx>= (string-find \"|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|shm-ring-attach|shm-ring-call|shm-ring-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|\" (cat \"|\" (cat bn \"|\")) 0) 0)))))\n")
-      (cons "(def __xam_tbl_get (tbl k) (let* ((pat (cat \"\\n\" (cat k \"\\t\"))) (pos (string-find tbl pat 0))) (if (fx< pos 0) nil (let* ((vs (fx+ pos (len pat))) (ve (string-find tbl \"\\n\" vs))) (if (fx< ve 0) nil (sub tbl vs ve))))))\n")
+      (cons "(def __xam_tbl_get (tbl k) (let* ((pat (cat \"\\n\" (cat k \"\\t\"))) (pos (string-find tbl pat 0))) (if (fx< pos 0) nil (let* ((vs (fx+ pos (string-find (cat pat \"\\n\") \"\\n\" 1))) (ve (string-find tbl \"\\n\" vs))) (if (fx< ve 0) nil (sub tbl vs ve))))))\n")
       (cons "(def __xam_sym_in_l (stk target) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) target) t (__xam_sym_in_l rem target))) ((pairp x) (__xam_sym_in_l (cons (car x) (cons (cdr x) rem)) target)) ((vecp x) (__xam_sym_in_l (__xam_push_vec x 0 (len x) rem) target)) (t (__xam_sym_in_l rem target))))))\n")
       (cons "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((let ((pm (__xam_priv_mod s))) (and (not (null pm)) (not (equal pm (__xam_mac_mod hn))) (null (__xam_sym_in_l (list args) s)))) (let ((pm (__xam_priv_mod s))) (error (cat \"Module error: symbol \" (cat (sub s (fx+ (len pm) 1) (len s)) (cat \" is not exported by module \" pm)))))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (__xam_ok_bi sh)))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) ((or (null x) (numberp x) (f64p x) (stringp x)) (__xam_chk_out_l rem args mid am hn gm)) (t (error (cat \"Macro output cannot contain a value with no source syntax: \" (format-sexp x))))))))\n")
       (cons "(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n")
@@ -241101,16 +241314,46 @@ BF U2 ^ !BF0 xA8w
       (cons "(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n")
       (cons "(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n")
       (cons "(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n")
-      (cons "(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (let ((aft (cdr args)) (blex (__xam_bind_ps (car args) lex))) (if (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) \"->\") (pairp (cdr aft))) (__xam_ev_list (cdr (cdr aft)) blex mid tot (cons (list 1 (list hd (car args) (car aft) (nth 1 aft))) kstk)) (__xam_ev_list aft blex mid tot (cons (list 1 (list hd (car args))) kstk)))) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n")
+      (cons "(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (__xam_mres_out (car cr) hn lex) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (let ((aft (cdr args)) (blex (__xam_bind_ps (car args) lex))) (if (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) \"->\") (pairp (cdr aft))) (__xam_ev_list (cdr (cdr aft)) blex mid tot (cons (list 1 (list hd (car args) (car aft) (nth 1 aft))) kstk)) (__xam_ev_list aft blex mid tot (cons (list 1 (list hd (car args))) kstk)))) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n")
       (cons "(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) ((fx= k 17) (__xam_qq_vec (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n")
-      (cons "(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n")
+      (cons "(def __xam_exp_top_mac (f step mid tot lex) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let* ((hn (string-downcase (str (car f)))) (cr (__xam_chk_out (__xam_call hn (cdr f) mid) (cdr f) mid hn (cdr tot)))) (__xam_exp_top_mac (__xam_mres_out (car cr) hn lex) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) lex)))) (list f mid tot)))\n")
       (cons "(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n")
       (cons "(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n")
       (cons "(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n")
       (cons "(def __xam_pred_head_p (p0) (and (pairp p0) (symbolp (car p0)) (let ((s (string-downcase (str (car p0))))) (or (equal s \"=\") (equal s \"<\") (equal s \">\") (equal s \"<=\") (equal s \">=\") (equal s \"fx=\") (equal s \"fx<\") (equal s \"fx>\") (equal s \"fx<=\") (equal s \"fx>=\") (equal s \"f64=\") (equal s \"f64<\") (equal s \"f64>\") (equal s \"f64<=\") (equal s \"f64>=\") (equal s \"and\") (equal s \"or\") (equal s \"not\") (equal s \"eq\") (equal s \"equal\") (equal s \"null\") (equal s \"pairp\") (equal s \"vecp\") (equal s \"pvecp\") (equal s \"mapp\") (equal s \"numberp\") (equal s \"stringp\") (equal s \"symbolp\") (equal s \"futurep\")))))\n")
       (cons "(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (and (symbolp t0) (not (null t0))) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"function\") (equal ts \"struct\") (equal ts \"?\") (equal ts \"tuple\")) nil) ((or (equal ts \"list\") (equal ts \"vec\") (equal ts \"pvec\") (equal ts \"!vec\") (equal ts \"map\") (equal ts \"!map\") (equal ts \"pair\") (equal ts \"future\")) (or (__xam_has_res_l (list p0)) (__xam_pred_head_p p0))) (t t))) t)) nil))\n")
       (cons "(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n")
-      (cons "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (equal hn \"impl\") (fx>= (__xam_len f 0) 2)) (let* ((r (__xam_top_loop (cdr (cdr f)) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (car r))) acc)))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n")
+      (cons "(def __xam_tl (todo mid tot acc own) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_tl rem mid tot acc own) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_tl rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc) own)) (__xam_tl rem mid tot (cons f acc) own)))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot (__xam_ctx own))) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_tl (append (cdr ef) rem) m1 t1 acc own) (__xam_tl (cons ef rem) m1 t1 acc own)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_tl (append (cdr f) rem) mid tot acc own)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_tl rem mid tot (cons f acc) own)) ((null (__xam_has_mac f)) (__xam_tl rem mid tot (cons f acc) own)) ((and (equal hn \"impl\") (fx>= (__xam_len f 0) 2)) (let* ((r (__xam_tl (cdr (cdr f)) mid tot nil own))) (__xam_tl rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (car r))) acc) own))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (__xam_ctx (__xam_def_ctx own (nth 1 f))))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_tl rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc) own))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (__xam_ctx own))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_tl rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc) own))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own2 (nth 1 f)) (inn (nth 2 f)) (r (__xam_tl (list inn) mid tot nil own2))) (__xam_tl rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own2 (car r) acc) own))) (t (let ((r (__xam_ev f (__xam_ctx own) 0 mid tot nil))) (__xam_tl rem (nth 1 r) (nth 2 r) (cons (car r) acc) own))))) (if (null (__xam_has_mac f)) (__xam_tl rem mid tot (cons f acc) own) (let ((r (__xam_ev f (__xam_ctx own) 0 mid tot nil))) (__xam_tl rem (nth 1 r) (nth 2 r) (cons (car r) acc) own)))))))\n")
+      (cons "(def __xam_top_loop (todo mid tot acc) (__xam_tl todo mid tot acc nil))\n")
+      (cons "(def __xam_lsl (s i acc) (let ((j (string-find s \"/\" i))) (if (fx< j 0) acc (__xam_lsl s (fx+ j 1) j))))\n")
+      (cons "(def __xam_def_ctx (own hdr) (if (not (null own)) own (let ((s (if (pairp hdr) (car hdr) hdr))) (if (or (null s) (null (symbolp s))) nil (let* ((nm (string-downcase (str s))) (i (__xam_lsl nm 0 -1))) (if (or (fx<= i 0) (fx= (string-find (cat nm \"/\") \"/\" (fx+ i 1)) (fx+ i 1)) (fx= (string-find nm \"__xam_\" 0) 0) (fx= (string-find nm \"__xa_mh_\" (fx+ i 1)) (fx+ i 1))) nil (sub nm 0 i)))))))\n")
+      (cons "(def __xam_ctx (m) (if (null m) (make-map) (map-put (make-map) 0 m)))\n")
+      (cons "(def __xam_mres_out (ex hn lex) (let ((m (if (map-has lex 0) (map-get lex 0) nil))) (if (and (not (null m)) (equal m (__xam_mac_mod hn))) (__xam_mr ex lex m) ex)))\n")
+      (cons "(def __xam_mres_find (k al) (cond ((null al) nil) ((equal (car (car al)) k) (cdr (car al))) (t (__xam_mres_find k (cdr al)))))\n")
+      (cons "(def __xam_mr_sym (s sc m) (if (null s) s (let ((nm (string-downcase (str s)))) (if (map-has sc nm) s (let ((q (__xam_mres_sym m nm))) (if (null q) s q))))))\n")
+      (cons "(def __xam_mr_opq (hn) (or (equal hn \"quote\") (equal hn \"__xa_vec_lit\") (equal hn \"unquote\") (equal hn \"unquote-splicing\") (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"impl\") (equal hn \"defmacro\") (equal hn \"module\") (equal hn \"import\") (equal hn \"export\") (equal hn \"export-c\") (equal hn \"extern-c\") (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\") (and (fx= (string-find hn \"__xa_\" 0) 0) (fx>= (string-find hn \"meta\" 0) 0))))\n")
+      (cons "(def __xam_mr_spf (hn) (or (equal hn \"if\") (equal hn \"and\") (equal hn \"or\") (equal hn \"progn\") (equal hn \"values\") (equal hn \"with-arena\") (equal hn \"catch-return\") (equal hn \"return-val\") (equal hn \"future\") (equal hn \"->>\") (equal hn \"__xa_while\") (equal hn \"__xa_setq\")))\n")
+      (cons "(def __xam_mr_ctr (hn) (or (equal hn \"requires\") (equal hn \"ensures\") (equal hn \"decreases\")))\n")
+      (cons "(def __xam_mr_revon (racc tl) (if (null racc) tl (__xam_mr_revon (cdr racc) (cons (car racc) tl))))\n")
+      (cons "(def __xam_mr_xr (rxs sc wk) (if (null rxs) wk (__xam_mr_xr (cdr rxs) sc (cons (list 0 (car rxs) sc) wk))))\n")
+      (cons "(def __xam_mr_xs (xs sc wk) (__xam_mr_xr (reverse xs) sc wk))\n")
+      (cons "(def __xam_mr_pop (n vs acc) (if (fx<= n 0) (cons acc vs) (__xam_mr_pop (fx- n 1) (cdr vs) (cons (car vs) acc))))\n")
+      (cons "(def __xam_mr_pr (rps psc wk) (if (null rps) wk (let ((p (car rps))) (__xam_mr_pr (cdr rps) psc (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (cons (list 1 (car p)) (cons (list 1 (nth 1 p)) (cons (list 0 (nth 2 p) psc) (cons (list 1 (cdr (cdr (cdr p)))) (cons (list 4) (cons (list 4) (cons (list 4) wk))))))) (cons (list 1 p) wk))))))\n")
+      (cons "(def __xam_mr_ps (ps psc wk) (if (fx< (__xam_len ps 0) 0) (cons (list 1 ps) wk) (__xam_mr_pr (reverse ps) psc (cons (list 2 (__xam_len ps 0) nil) wk))))\n")
+      (cons "(def __xam_mr_rt (rt psc wk) (if (__xam_ret_ref_p rt) (cons (list 1 (car rt)) (cons (list 0 (nth 1 rt) (map-put psc \"result\" t)) (cons (list 2 2 nil) wk))) (cons (list 1 rt) wk)))\n")
+      (cons "(def __xam_mr_cb (xs psc racc wk) (if (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (symbolp (car (car xs))) (fx>= (__xam_len (car xs) 0) 1) (__xam_mr_ctr (string-downcase (str (car (car xs)))))) (__xam_mr_cb (cdr xs) psc (cons (list 6 (car xs) (if (equal (string-downcase (str (car (car xs)))) \"ensures\") (map-put psc \"result\" t) psc)) racc) wk) (__xam_mr_revon racc (__xam_mr_xs xs psc wk))))\n")
+      (cons "(def __xam_mr_def (x sc wk) (if (fx< (__xam_len x 0) 3) (cons (list 1 x) wk) (let* ((ps (nth 2 x)) (psc (__xam_bind_ps ps sc)) (rest (cdr (cdr (cdr x)))) (hasr (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest))))) (aft (if hasr (cdr (cdr rest)) rest)) (hasc (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft)))) (tl (__xam_mr_cb (if hasc (cdr aft) aft) psc nil (cons (list 2 (__xam_len x 0) nil) wk))) (tl2 (if hasc (cons (list 1 (car aft)) tl) tl)) (tl3 (if hasr (cons (list 1 (car rest)) (__xam_mr_rt (nth 1 rest) psc tl2)) tl2))) (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (__xam_mr_ps ps psc tl3))))))\n")
+      (cons "(def __xam_mr_lam (x sc wk) (if (fx< (__xam_len x 0) 2) (cons (list 1 x) wk) (let* ((ps (nth 1 x)) (psc (__xam_bind_ps ps sc)) (aft (cdr (cdr x))) (hasr (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) \"->\") (pairp (cdr aft)))) (tl (__xam_mr_xs (if hasr (cdr (cdr aft)) aft) psc (cons (list 2 (__xam_len x 0) nil) wk))) (tl2 (if hasr (cons (list 1 (car aft)) (cons (list 1 (nth 1 aft)) tl)) tl))) (cons (list 1 (car x)) (__xam_mr_ps ps psc tl2)))))\n")
+      (cons "(def __xam_mr_bn (bs osc isstar nsc racc nb x wk) (if (null bs) (__xam_mr_revon racc (cons (list 2 nb nil) (__xam_mr_xs (cdr (cdr x)) nsc (cons (list 2 (__xam_len x 0) nil) wk)))) (let ((b (car bs))) (if (and (pairp b) (fx= (__xam_len b 0) 2)) (__xam_mr_bn (cdr bs) osc isstar (__xam_bind_one (car b) nsc) (cons (list 2 2 nil) (cons (list 0 (nth 1 b) (if isstar nsc osc)) (cons (list 1 (car b)) racc))) (fx+ nb 1) x wk) (__xam_mr_bn (cdr bs) osc isstar (__xam_bind_one b nsc) (cons (list 1 b) racc) (fx+ nb 1) x wk)))))\n")
+      (cons "(def __xam_mr_let (x isstar sc wk) (if (or (fx< (__xam_len x 0) 2) (fx< (__xam_len (nth 1 x) 0) 0)) (cons (list 1 x) wk) (__xam_mr_bn (nth 1 x) sc isstar sc (list (list 1 (car x))) 0 x wk)))\n")
+      (cons "(def __xam_mr_aft_p (pat) (and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))))\n")
+      (cons "(def __xam_mr_cl (cl sc mode wk) (cond ((fx< (__xam_len cl 0) 1) (cons (list 1 cl) wk)) ((fx= mode 0) (cons (list 5 cl sc) wk)) ((fx= mode 1) (cons (list 1 (car cl)) (__xam_mr_xs (cdr cl) sc (cons (list 2 (__xam_len cl 0) nil) wk)))) ((and (fx= mode 3) (__xam_mr_aft_p (car cl))) (cons (list 1 (car (car cl))) (cons (list 0 (nth 1 (car cl)) sc) (cons (list 1 (cdr (cdr (car cl)))) (cons (list 4) (cons (list 4) (__xam_mr_xs (cdr cl) sc (cons (list 2 (__xam_len cl 0) nil) wk)))))))) (t (cons (list 1 (car cl)) (__xam_mr_xs (cdr cl) (__xam_pat_lex (car cl) sc) (cons (list 2 (__xam_len cl 0) nil) wk))))))\n")
+      (cons "(def __xam_mr_clr (rcls sc mode wk) (if (null rcls) wk (__xam_mr_clr (cdr rcls) sc mode (__xam_mr_cl (car rcls) sc mode wk))))\n")
+      (cons "(def __xam_mr_form (x hn sc wk) (cond ((__xam_mr_opq hn) (cons (list 1 x) wk)) ((equal hn \"quasiquote\") (if (fx= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 3 (nth 1 x) 0 sc) (cons (list 2 2 nil) wk))) (cons (list 1 x) wk))) ((or (equal hn \"let\") (equal hn \"let*\") (equal hn \"par-let\")) (__xam_mr_let x (equal hn \"let*\") sc wk)) ((equal hn \"lambda\") (__xam_mr_lam x sc wk)) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (fx>= (__xam_len x 0) 3) (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (cons (list 0 (nth 2 x) sc) (__xam_mr_xs (cdr (cdr (cdr x))) (__xam_bind_ps (nth 1 x) sc) (cons (list 2 (__xam_len x 0) nil) wk))))) (cons (list 1 x) wk))) ((or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (__xam_mr_def x sc wk)) ((equal hn \"cond\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 0 (cons (list 2 (__xam_len x 0) nil) wk)))) ((or (equal hn \"case\") (equal hn \"match\")) (if (fx>= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 0 (nth 1 x) sc) (__xam_mr_clr (reverse (cdr (cdr x))) sc (if (equal hn \"case\") 1 2) (cons (list 2 (__xam_len x 0) nil) wk)))) (cons (list 1 x) wk))) ((equal hn \"recv-match\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 3 (cons (list 2 (__xam_len x 0) nil) wk)))) ((__xam_mr_spf hn) (cons (list 6 x sc) wk)) (t (cons (list 5 x sc) wk))))\n")
+      (cons "(def __xam_mr_ex (x sc m wk) (cond ((symbolp x) (cons (list 1 (__xam_mr_sym x sc m)) wk)) ((or (null (pairp x)) (fx< (__xam_len x 0) 0)) (cons (list 1 x) wk)) ((or (null (car x)) (null (symbolp (car x)))) (cons (list 5 x sc) wk)) (t (__xam_mr_form x (string-downcase (str (car x))) sc wk))))\n")
+      (cons "(def __xam_mr_qq (q d sc wk) (if (null (pairp q)) (cons (list 1 q) wk) (let* ((hd (car q)) (hn (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) \"\")) (one (and (pairp (cdr q)) (null (cdr (cdr q)))))) (cond ((and one (or (equal hn \"unquote\") (equal hn \"unquote-splicing\"))) (cons (list 1 hd) (cons (if (fx= d 0) (list 0 (nth 1 q) sc) (list 3 (nth 1 q) (fx- d 1) sc)) (cons (list 2 2 nil) wk)))) ((and one (equal hn \"quasiquote\")) (cons (list 1 hd) (cons (list 3 (nth 1 q) (fx+ d 1) sc) (cons (list 2 2 nil) wk)))) (t (cons (list 3 hd d sc) (cons (list 3 (cdr q) d sc) (cons (list 4) wk))))))))\n")
+      (cons "(def __xam_mr_run (wk vs m) (if (null wk) (car vs) (let* ((it (car wk)) (rem (cdr wk)) (k (car it))) (cond ((fx= k 0) (__xam_mr_run (__xam_mr_ex (nth 1 it) (nth 2 it) m rem) vs m)) ((fx= k 1) (__xam_mr_run rem (cons (nth 1 it) vs) m)) ((fx= k 2) (__xam_mr_run rem (__xam_mr_pop (nth 1 it) vs (nth 2 it)) m)) ((fx= k 3) (__xam_mr_run (__xam_mr_qq (nth 1 it) (nth 2 it) (nth 3 it) rem) vs m)) ((fx= k 4) (__xam_mr_run rem (cons (cons (car (cdr vs)) (car vs)) (cdr (cdr vs))) m)) ((fx= k 5) (__xam_mr_run (__xam_mr_xs (nth 1 it) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem)) vs m)) (t (__xam_mr_run (cons (list 1 (car (nth 1 it))) (__xam_mr_xs (cdr (nth 1 it)) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem))) vs m))))))\n")
+      (cons "(def __xam_mr (x sc m) (__xam_mr_run (list (list 0 x sc)) nil m))\n")
       (cons "(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n")
       (cons "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n")
       (cons "(def __xam_flat_l (stk out) (if (null stk) out (let ((x (car stk)) (rem (cdr stk))) (cond ((pairp x) (__xam_flat_l (cons (cdr x) (cons (car x) rem)) (cons 0 out))) ((vecp x) (__xam_flat_l (__xam_push_vec x 0 (len x) rem) (cons (fx+ (len x) 1) out))) (t (__xam_flat_l rem (cons (list x) out)))))))\n")
@@ -241595,7 +241838,8 @@ BF U2 ^ !BF0 xA8w
              (hasauth (nth 2 pm-info))
              (authcounts (if hasauth (nth 3 pm-info) nil))
              (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
-             (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil))
+             (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
+                        (xa-umac-mres-table forms ready pre-mset)))
              (mac-fns (car cr-macs))
              (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
              (walker (xa-std-parse-lisp (xa-umac-walker-src)))
@@ -242417,7 +242661,8 @@ BF U2 ^ !BF0 xA8w
                   (hasauth (nth 2 pm-info))
                   (authcounts (if hasauth (nth 3 pm-info) nil))
                   (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
-                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil))
+                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
+                        (xa-umac-mres-table forms ready pre-mset)))
                   (mac-fns (car cr-macs))
                   (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
                   (walker (xa-std-parse-lisp (xa-umac-walker-src)))
@@ -251693,9 +251938,9 @@ BF U2 ^ !BF0 xA8w
 ;;; their AIR-H -> AIR-L inline lowering. Covers the fixnum string word loads (`bytes-u16-at`, `bytes-u32-at`,
 ;;; `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`), the 64-bit loads (`bytes-i64-at`, `bytes-u64-at`), the
 ;;; strbuf integer and float appends (`strbuf-push-u16!` .. `-u64!`, `strbuf-push-f64!`, `strbuf-push-f32!`),
-;;; `fxmulhi` and the range hashes (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`). The compiler tables in
-;;; xa_comp_mac.aln, xa_comp_types.aln, xa_comp_o2*.aln, xa_air_opt_airh.aln and xa_air_lower.aln consult the
-;;; predicates here, so each builtin is described once.
+;;; `fxmulhi`, the range hashes (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`) and the IEEE-754 bit casts
+;;; (`f64->bits`, `bits->f64`). The compiler tables in xa_comp_mac.aln, xa_comp_types.aln, xa_comp_o2*.aln,
+;;; xa_air_opt_airh.aln and xa_air_lower.aln consult the predicates here, so each builtin is described once.
 ;;; Stage-0 compliant: def, let/let*, cond, ->>; zero non-tail direct self-recursion; xa- namespace.
 
 ;;; ----------------------------------------------------------------------------
@@ -251732,6 +251977,8 @@ BF U2 ^ !BF0 xA8w
     ((equal name "bytes-aes128-gcm-open") (list 4 "rt_b_bytes_aes128_gcm_open" "rt_clo_bytes_aes128_gcm_open"))
     ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
     ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
+    ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
+    ((equal name "bits->f64") (list 1 "rt_b_bits_to_f64" "rt_clo_bits_to_f64"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -251767,7 +252014,8 @@ BF U2 ^ !BF0 xA8w
 
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 ;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
-;; XXH64 low word, an int for XXH64.
+;; XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
+;; f64 (`bits->f64`).
 (def xa-word-ret-type (hn argc)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
@@ -251777,11 +252025,14 @@ BF U2 ^ !BF0 xA8w
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
     ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-chacha20-poly1305-seal")) "str")
+    ((and (equal argc 1) (equal hn "f64->bits")) "int")
+    ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
 ;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
-;; and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
+;; and AEAD builtins take strings, the range hashes a string, two fixnum bounds and an exact integer seed, and
+;; `bits->f64` an exact integer (`f64->bits` is typed with the other unary f64 builtins in xa_comp_types.aln).
 (def xa-word-arg-type (hn argc idx)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) (if (equal idx 0) "str" 1))
@@ -251790,17 +252041,22 @@ BF U2 ^ !BF0 xA8w
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (cond ((equal idx 0) "str") ((equal idx 3) "int") (t 1)))
     ((and (equal argc 4) (xa-word-aead4-p hn)) "str")
+    ((and (equal argc 1) (equal hn "bits->f64")) "int")
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
 (def xa-word-rt-f64-p (rtn)
   (xa-str-in rtn "rt_b_bytes_f64_at" "rt_b_bytes_f32_at" "rt_b_bytes_f64be_at"))
 
+;; Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
+(def xa-word-rt-bits-p (rtn)
+  (xa-str-in rtn "rt_b_f64_to_bits" "rt_b_bits_to_f64"))
+
 ;; Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-;; (XXH32 and the XXH64 low word always return a fixnum or raise).
+;; (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
 (def xa-word-rt-kind (rtn)
   (cond
-    ((xa-word-rt-f64-p rtn) "f64")
+    ((or (xa-word-rt-f64-p rtn) (equal rtn "rt_b_bits_to_f64")) "f64")
     ((equal rtn "rt_b_f64_vec_make") "f64-vec")
     ((equal rtn "rt_b_vec_make") "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
@@ -251837,13 +252093,14 @@ BF U2 ^ !BF0 xA8w
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
       (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")))
 
-;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
-;; FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
-;; and the AEAD hardware leaf entrypoints.
+;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
+;; casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
+;; `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
 (def xa-word-rt-arity1-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_w1d_strbuf_writable" "rt_w1d_vec_writable"
-             "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-             "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"))
+  (or (xa-word-rt-bits-p rtn)
+      (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_w1d_strbuf_writable"
+                 "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+                 "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2")))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 (def xa-word-rt-arity4-p (rtn)
@@ -251855,14 +252112,15 @@ BF U2 ^ !BF0 xA8w
 (def xa-word-abi-arity-ok-p (rtn n)
   (and (fx= (xa-be-x64-rt-fixed-arity-1 rtn) n) (fx= (xa-be-a64-rt-fixed-arity-1 rtn) n)))
 
-;; Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
-;; appends arity 2; raises on any mismatch.
+;; Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
+;; appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 (def xa-word-abi-selftest ()
   (if (and (xa-word-abi-arity-ok-p "rt_b_bytes_xxh32" 4) (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64" 4)
            (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64_low" 4) (xa-word-abi-arity-ok-p "rt_b_strbuf_push_f64" 2)
-           (xa-word-abi-arity-ok-p "rt_fbip_strbuf_push_f32" 2))
+           (xa-word-abi-arity-ok-p "rt_fbip_strbuf_push_f32" 2) (xa-word-abi-arity-ok-p "rt_b_f64_to_bits" 1)
+           (xa-word-abi-arity-ok-p "rt_b_bits_to_f64" 1))
     t
-    (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)")))
+    (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 
 ;; Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 (def xa-word-push-rt-width (rtn)
@@ -252295,6 +252553,94 @@ BF U2 ^ !BF0 xA8w
          (fvr (xa-air-h2l-fresh-val st9))
          (st10 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
     (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st10))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. IEEE-754 bit casts (`f64->bits`, `bits->f64`)
+;;; ----------------------------------------------------------------------------
+
+;; Selects the `rt_b_f64_to_bits` sites lowered inline (one tagged argument and a destination). The H-to-L
+;; box-elision scan applies the same test, since such a site reads its operand from `f64-unbox-map` when the
+;; producer's box was elided.
+(def xa-air-h2l-word-f2b-p (cname args valtbl dst)
+  (and (equal cname "rt_b_f64_to_bits") (fx= (xa-list-len args) 2) (not (null dst))
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; Lowers `(f64->bits x)` inline: the unboxed f64 (an elided box's value, a proven f64's payload or a checked box),
+;; its raw bits by `l.bitcast`, tagged in place when the top four bits are clear. Anything but an f64 (the runtime
+;; raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
+;; call, which re-boxes an elided operand.
+(def xa-air-h2l-word-emit-f2b (x-op kf dst st)
+  (let* ((uv (xa-air-h2l-lookup-unboxed-f64 x-op st))
+         (src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
+         (sblk (car brs))
+         (brj (xa-air-h2l-fresh-blk (cdr brs)))
+         (jblk (car brj))
+         (fr (xa-air-h2l-unbox-f64-chk x-op kf sblk src (cdr brj)))
+         (br (xa-air-h2l-emit-fresh "i64" "l.bitcast" (list (list 'imm-type "i64") (list 'var (car fr))) (cdr fr)))
+         (st1 (xa-air-h2l-word-fix-check "u64" (car br) nil sblk src (cdr br)))
+         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car br)) (list 'imm-i 3)) st1))
+         (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
+         (st3 (xa-air-h2l-open-blk sblk nil (list "cold") st2))
+         (ar (if (null uv) (cons x-op st3) (let ((bx (xa-air-h2l-box-f64-to uv nil nil nil st3))) (cons (list 'var (car bx)) (cdr bx)))))
+         (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64_to_bits") (car ar)) (cdr ar)))
+         (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
+    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))
+
+;; Selects the `rt_b_bits_to_f64` sites lowered inline (one tagged argument). The H-to-L box-elision scan uses the
+;; same test, since every such site joins an unboxed f64 under its (elidable) box.
+(def xa-air-h2l-word-b2f-p (cname args valtbl)
+  (and (equal cname "rt_b_bits_to_f64") (fx= (xa-list-len args) 2)
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; The BigInt half of the inline `bits->f64`, from its own block: a two-limb BigInt with a non-negative sign (the
+;; canonical form of every pattern from 2^60 up) is the pattern itself, one 64-bit load of its limbs; any other value
+;; branches to `sblk`. Returns `(f64-var . state)`.
+(def xa-air-h2l-word-b2f-big (x-op w sblk src st)
+  (let* ((tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var w) (list 'imm-i 7)) st))
+         (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car tg)) (list 'imm-i 6)) sblk src (cdr tg)))
+         (nl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 10)) st1))
+         (st2 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car nl)) (list 'imm-i 2)) sblk src (cdr nl)))
+         (sg (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 2)) st2))
+         (sh (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car sg)) (list 'imm-i 63)) (cdr sg)))
+         (st3 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car sh)) (list 'imm-i 0)) sblk src (cdr sh)))
+         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 18)) st3)))
+    (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var (car lr))) (cdr lr))))
+
+;; Lowers `(bits->f64 u)` inline: a non-negative fixnum (one test of its tag and sign bits; the sign alone when `kf`
+;; proves a fixnum) untags to the pattern, a canonical BigInt (xa-air-h2l-word-b2f-big) loads it, and either bitcasts
+;; to the unboxed f64 its box wraps (elided for an f64 consumer). A negative, oversized or non-integer value joins from
+;; the cold `rt_b_bits_to_f64` call, which owns the exact range check and the errors.
+(def xa-air-h2l-word-emit-b2f (x-op kf dst facts attrs st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
+         (sblk (car brs))
+         (brb (if kf (cons sblk (cdr brs)) (xa-air-h2l-fresh-blk (cdr brs))))
+         (bblk (car brb))
+         (brj (xa-air-h2l-fresh-blk (cdr brb)))
+         (jblk (car brj))
+         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) (cdr brj)))
+         (sg (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car wr)) (list 'imm-i 63)) (cdr wr)))
+         (tr (if kf
+               (cons (car sg) (cdr sg))
+               (let ((tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr sg))))
+                 (xa-air-h2l-emit-fresh "i64" "l.or" (list (list 'var (car tg)) (list 'var (car sg))) (cdr tg)))))
+         (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car tr)) (list 'imm-i 0)) bblk src (cdr tr)))
+         (rr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wr)) (list 'imm-i 3)) st1))
+         (fr (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var (car rr))) (cdr rr)))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fr)) src) (cdr fr)))
+         (st3 (if kf
+                st2
+                (let ((gr (xa-air-h2l-word-b2f-big x-op (car wr) sblk src (xa-air-h2l-open-blk bblk nil nil st2))))
+                  (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car gr)) src) (cdr gr)))))
+         (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
+         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_bits_to_f64") x-op) st4))
+         (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car svr))) (cdr svr)))
+         (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
+         (fvr (xa-air-h2l-fresh-val st5))
+         (st6 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
+    (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st6))))
 
 ;;; xa_comp_aead_x64.aln -- x86-64 hardware AEAD leaves (AES-NI + PCLMULQDQ + AVX2 ChaCha20)
 ;;; Emitted only when AEAD builtins are reachable (or in JIT mode), keeping stock hello_pure at exact 0 B diff.

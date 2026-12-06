@@ -2176,6 +2176,8 @@ export function xanReservedOpP(sym_2: unknown): unknown {
                     case sym("strbuf-push-f64!"):
                     case sym("strbuf-push-f32!"):
                     case sym("vec-make"):
+                    case sym("f64->bits"):
+                    case sym("bits->f64"):
                     {
                       return true;
                     }

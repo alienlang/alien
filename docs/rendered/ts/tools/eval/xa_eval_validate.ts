@@ -2568,7 +2568,7 @@ export function xaeMacExpExpr(expr: unknown, mmap: unknown, lex: unknown, step: 
           return xaeRaise("Macro expansion count limit exceeded");
         } else {
           const [ex, gm2] = xaeMacApply(mmap.get(hn), args, mid, menv, tail(tot));
-          return xaeMacExpExpr(ex, mmap, lex, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
+          return xaeMacExpExpr(xaeMresOut(ex, mmap.get(hn), lex), mmap, lex, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
         }
       } else {
         const [na, m1, t1] = xaeMacExpList(args, mmap, lex, mid, tot, menv, null);
@@ -2578,9 +2578,12 @@ export function xaeMacExpExpr(expr: unknown, mmap: unknown, lex: unknown, step: 
   }
 }
 
-/** Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits. */
+/**
+ * Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+ * output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacExpTopMac(f: unknown, mmap: unknown, step: unknown, mid: unknown, tot: unknown, menv: unknown): unknown {
+export function xaeMacExpTopMac(f: unknown, mmap: unknown, step: unknown, mid: unknown, tot: unknown, menv: unknown, lex: unknown): unknown {
   if ((pairp(f) && symbolp(head(f)) && mmap.has(stringDowncase(al_str(head(f)))))) {
     const hn = stringDowncase(al_str(head(f)));
     if ((!al_truthy(xaeProperListP(f)))) {
@@ -2591,7 +2594,7 @@ export function xaeMacExpTopMac(f: unknown, mmap: unknown, step: unknown, mid: u
       return xaeRaise("Macro expansion count limit exceeded");
     } else {
       const [ex, gm2] = xaeMacApply(mmap.get(hn), tail(f), mid, menv, tail(tot));
-      return xaeMacExpTopMac(ex, mmap, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
+      return xaeMacExpTopMac(xaeMresOut(ex, mmap.get(hn), lex), mmap, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv, lex);
     }
   } else {
     return [f, mid, tot];
@@ -2663,23 +2666,27 @@ export function xaeMacRetRefinementP(rawret: unknown): boolean {
  * has lowered it to an ordinary definition.
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacExpImplMembers(ms: unknown, mmap: unknown, mid: unknown, tot: unknown, menv: unknown, acc: unknown): unknown {
+export function xaeMacExpImplMembers(ms: unknown, mmap: unknown, mid: unknown, tot: unknown, menv: unknown, acc: unknown, own: unknown, cmap: unknown): unknown {
   if ((!pairp(ms))) {
     return [reverse(acc), mid, tot];
   } else {
     const m = head(ms);
     if ((pairp(m) && al_truthy(xaeImplDefHeadP(head(m))))) {
-      const [out, m1, t1] = xaeMacExpTopLoop([m], mmap, mid, tot, menv, null);
-      return xaeMacExpImplMembers(tail(ms), mmap, m1, t1, menv, xaeRevAppend(out, acc));
+      const [out, m1, t1] = xaeMacExpTopLoop([m], mmap, mid, tot, menv, null, own, cmap);
+      return xaeMacExpImplMembers(tail(ms), mmap, m1, t1, menv, xaeRevAppend(out, acc), own, cmap);
     } else {
-      return xaeMacExpImplMembers(tail(ms), mmap, mid, tot, menv, cons(m, acc));
+      return xaeMacExpImplMembers(tail(ms), mmap, mid, tot, menv, cons(m, acc), own, cmap);
     }
   }
 }
 
-/** Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws). */
+/**
+ * Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+ * `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+ * resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot: unknown, menv: unknown, acc: unknown): unknown {
+export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot: unknown, menv: unknown, acc: unknown, own: unknown, cmap: unknown): unknown {
   if ((todo === null)) {
     return [reverse(acc), mid, tot];
   } else {
@@ -2693,32 +2700,32 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
         return xaeRaise("Macro expansion cannot emit (import ...) declarations");
       } else if (al_equal(hn, "defmacro")) {
         if ((pairp(tail(f)) && symbolp(head(tail(f))) && mmap.has(stringDowncase(al_str(head(tail(f))))))) {
-          return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, acc);
+          return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, acc, own, cmap);
         } else if ((al_truthy(xaeMacUsesAny([f], mmap)) && (xaeProperListLenLoop(f, 0n) >= 4n))) {
           const mlex = xaeMacBindPs(nth(2n, f), new Map());
           const [nb, m1, t1] = xaeMacExpList(tail(tail(tail(f))), mmap, mlex, mid, tot, menv, null);
-          return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2n, f), nb))), acc));
+          return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), cons(nth(2n, f), nb))), acc), own, cmap);
         } else {
-          return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
+          return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap);
         }
       } else if (mmap.has(hn)) {
-        const [ef, m1, t1] = xaeMacExpTopMac(f, mmap, 0n, mid, tot, menv);
+        const [ef, m1, t1] = xaeMacExpTopMac(f, mmap, 0n, mid, tot, menv, xaeMresCtx(own, cmap));
         if ((pairp(ef) &&
           symbolp(head(ef)) &&
           al_equal(stringDowncase(al_str(head(ef))), "progn") &&
           al_truthy(xaeProperListP(ef)))) {
-          return xaeMacExpTopLoop(append(tail(ef), rem), mmap, m1, t1, menv, acc);
+          return xaeMacExpTopLoop(append(tail(ef), rem), mmap, m1, t1, menv, acc, own, cmap);
         } else {
-          return xaeMacExpTopLoop(cons(ef, rem), mmap, m1, t1, menv, acc);
+          return xaeMacExpTopLoop(cons(ef, rem), mmap, m1, t1, menv, acc, own, cmap);
         }
       } else if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
-        return xaeMacExpTopLoop(append(tail(f), rem), mmap, mid, tot, menv, acc);
+        return xaeMacExpTopLoop(append(tail(f), rem), mmap, mid, tot, menv, acc, own, cmap);
       } else if (((al_equal(hn, "impl") || al_equal(hn, "trait")) &&
         al_truthy(xaeProperListP(f)) &&
         pairp(tail(f)) &&
         al_truthy(xaeMacUsesAny([f], mmap)))) {
-        const [ms, m1, t1] = xaeMacExpImplMembers(tail(tail(f)), mmap, mid, tot, menv, null);
-        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc));
+        const [ms, m1, t1] = xaeMacExpImplMembers(tail(tail(f)), mmap, mid, tot, menv, null, own, cmap);
+        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(cons(head(f), cons(head(tail(f)), ms)), acc), own, cmap);
       } else if ((al_equal(hn, "struct") ||
         al_equal(hn, "defstruct") ||
         al_equal(hn, "data") ||
@@ -2728,20 +2735,20 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
         al_equal(hn, "export-c") ||
         al_equal(hn, "trait") ||
         al_equal(hn, "impl"))) {
-        return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
+        return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap);
       } else if ((!(al_truthy(xaeMacUsesAny([f], mmap))))) {
-        return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
+        return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap);
       } else if ((al_equal(hn, "__xa_mod_top") && (xaeProperListLenLoop(f, 0n) === 3n))) {
-        const own = head(tail(f));
+        const own2 = head(tail(f));
         const inn = nth(2n, f);
-        const [eout, m1, t1] = xaeMacExpTopLoop([inn], mmap, mid, tot, menv, null);
-        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, xaeMacWrapMtopOnto(own, eout, acc));
+        const [eout, m1, t1] = xaeMacExpTopLoop([inn], mmap, mid, tot, menv, null, own2, cmap);
+        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, xaeMacWrapMtopOnto(own2, eout, acc), own, cmap);
       } else if (((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem")) &&
         (xaeProperListLenLoop(f, 0n) === 5n))) {
-        const lex = xaeMacBindPs(nth(2n, f), new Map());
+        const lex = xaeMacBindPs(nth(2n, f), xaeMresCtx(own, cmap));
         const [e1, m1, t1] = xaeMacExpExpr(nth(3n, f), mmap, lex, 0n, mid, tot, menv);
         const [e2, m2, t2] = xaeMacExpExpr(nth(4n, f), mmap, lex, 0n, m1, t1, menv);
-        return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, cons([head(f), head(tail(f)), nth(2n, f), e1, e2], acc));
+        return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, cons([head(f), head(tail(f)), nth(2n, f), e1, e2], acc), own, cmap);
       } else if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
@@ -2750,7 +2757,7 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
         pairp(tail(tail(f))) &&
         pairp(tail(tail(tail(f)))))) {
         const ps = nth(2n, f);
-        const lex = xaeMacBindPs(ps, new Map());
+        const lex = xaeMacBindPs(ps, xaeMresCtx(xaeMresDefMod(own, head(tail(f))), cmap));
         const after = tail(tail(tail(f)));
         const hasRet = (
           pairp(after) &&
@@ -2778,13 +2785,13 @@ export function xaeMacExpTopLoop(todo: unknown, mmap: unknown, mid: unknown, tot
         const wcap = (al_truthy(hasCap) ? cons(head(after1), nb) : nb);
         const wret = (al_truthy(hasRet) ? cons(head(after), cons(nret, wcap)) : wcap);
         const nf = cons(head(f), cons(head(tail(f)), cons(nps, wret)));
-        return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, cons(nf, acc));
+        return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, cons(nf, acc), own, cmap);
       } else {
-        const [ef, m1, t1] = xaeMacExpExpr(f, mmap, new Map(), 0n, mid, tot, menv);
-        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(ef, acc));
+        const [ef, m1, t1] = xaeMacExpExpr(f, mmap, xaeMresCtx(own, cmap), 0n, mid, tot, menv);
+        return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, cons(ef, acc), own, cmap);
       }
     } else {
-      return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc));
+      return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, cons(f, acc), own, cmap);
     }
   }
 }
@@ -2997,7 +3004,7 @@ export function xaeMacRunWavesAcc(forms: unknown, startId: unknown, passNum: unk
     if ((al_len(mmap) === 0n)) {
       return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro");
     } else {
-      const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, cons(0n, xaeMacMgCollect([forms], new Map())), menv, null);
+      const [nforms, nid, _tot] = xaeMacExpTopLoop(forms, mmap, startId, cons(0n, xaeMacMgCollect([forms], new Map())), menv, null, null, xaeMresCands(forms));
       return xaeMacRunWavesAcc(nforms, nid, al_wrap((passNum + 1n)), seen2, unqual, privmap, hasauth, ac2);
     }
   }
