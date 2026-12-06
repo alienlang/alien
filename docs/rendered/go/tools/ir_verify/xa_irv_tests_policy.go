@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 9 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,10 +11,81 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alValues(xs ...any) []any { return xs }
 
 // Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`.
 // local
@@ -792,6 +863,122 @@ func xavPolNegCallCases() []any {
 			),
 			"quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit",
 		},
+		[]any{
+			"v1-neg-ubnd-post-call",
+			nil,
+			xavPolJtblDump(
+				"xfn_v1n25",
+				0,
+				[]any{
+					[]any{0, "xfn_v1n25"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 0},
+					[]any{4, 7, 7},
+					[]any{9, "rt_b_car"},
+					[]any{15, 11, "xjtbl_v1n25"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v1n25"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v1n25"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v1n25", "xjta_v1n25", "xjtd_v1n25"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v1-neg-escape-xchg-rbp",
+			nil,
+			xavPolDump(
+				"xfn_v1n26",
+				0,
+				[]any{
+					[]any{0, "xfn_v1n26"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{73, 7, 0, 5},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"frame-derived address escapes through a memory store",
+		},
+	}
+}
+
+// Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
+// and standalone `xav-amir-step-inst` call ubnd clearing.
+// local
+func xavRunRslotsUbndUnitTests(rtA []any) any {
+	a18 := xavRsPut(0, -160, alSym("alloc"))
+	a19 := xavRsPut(0, -168, alSym("alloc"))
+	f19 := xavRsPut(0, -168, alSym("fx"))
+	a37 := xavRsPut(0, -312, alSym("alloc"))
+	a38 := xavRsPut(0, -320, alSym("alloc"))
+	a39 := xavRsPut(0, -328, alSym("alloc"))
+	f39 := xavRsPut(0, -328, alSym("fx"))
+	c0 := xavRsPut(0, -16, alSym("custom"))
+	c39 := xavRsPut(0, -328, alSym("custom"))
+	stPre := xavAmirMkSt(
+		-16,
+		0,
+		3,
+		4096,
+		0,
+		1515543125,
+		0,
+		nil,
+		0,
+		0,
+		map[any]any{},
+		alPut(map[any]any{}, 0, 2),
+		1,
+	)
+	okc, stPost, _errc := xavAmirStepInst(
+	[]any{9, "rt_b_car"},
+	nil,
+	1515543125,
+	0,
+	0,
+	stPre,
+	"u_call",
+	0,
+	0,
+	nil,
+	map[any]any{},
+	rtA,
+	map[any]any{},
+)
+	if (!(alEq(xavRsGet(xavRslotsMerge(a18, 0), -160), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a19, 0), -168), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a19, f19), -168), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a19, a19), -168), alSym("alloc")) &&
+		alEq(xavRsGet(xavRslotsMerge(a37, 0), -312), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a38, 0), -320), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a39, 0), -328), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a39, f39), -328), true) &&
+		alEq(xavRsGet(xavRslotsMerge(a39, a39), -328), alSym("alloc")))) {
+		return alValues(nil, "rslots unit failed: slot 18/19/39 'alloc merge mismatch")
+	} else if (!(alEq(xavRsGet(c0, -16), alSym("custom")) &&
+		alTruthy(xavAmirRslotsHasGcP(c0, true, true, 1)) &&
+		(xavRsGet(xavRslotsMerge(f39, c39), -328) == nil) &&
+		(xavRsGet(xavRslotsDropFx(f19), -168) == nil))) {
+		return alValues(nil, "rslots unit failed: unknown tag overflow or drop-fx mismatch")
+	} else if (!(alTruthy(okc) && (alAt(stPost, 12) == 0) && (alLen(alAt(stPost, 11)) == 0))) {
+		return alValues(nil, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call")
+	} else {
+		return alValues(true, nil)
 	}
 }
 
@@ -844,19 +1031,24 @@ func xavRunPolNegLoop(cases []any, rtA []any, rtB []any, cnt int64) (any, any, a
 	}
 }
 
-// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives).
+// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	rtB := xavMakeRtTablesOpts(true)
 	negs := append(xavPolNegJtblCases(), xavPolNegCallCases())
-	okp, np, errp := xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0)
-	if (okp == nil) {
-		return nil, 0, 0, errp
+	oku, erru := xavRunRslotsUbndUnitTests(rtA)
+	if (oku == nil) {
+		return nil, 0, 0, erru
 	} else {
-		okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
-		if (okn == nil) {
-			return nil, np, nn, errn
+		okp, np, errp := xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0)
+		if (okp == nil) {
+			return nil, 0, 0, errp
 		} else {
-			return true, np, nn, nil
+			okn, nn, errn := xavRunPolNegLoop(negs, rtA, rtB, 0)
+			if (okn == nil) {
+				return nil, np, nn, errn
+			} else {
+				return true, np, nn, nil
+			}
 		}
 	}
 }
