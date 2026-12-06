@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`.
@@ -722,7 +723,8 @@ fn xav_run_rslots_ubnd_unit_tests(rt_a: Vec<Val>) -> Val {
         0,
         HashMap::new(),
         map_put(HashMap::new(), 0, 2),
-        1
+        1,
+        0
     );
     let (okc, st_post, _errc) = xav_amir_step_inst(
     vec![9, "rt_b_car"],
@@ -810,15 +812,1955 @@ fn xav_run_pol_neg_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i6
     }
 }
 
-/// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
+/// Build a multi-function MIR dump fixture from an explicit list of function entries.
+// local
+fn xav_pol_fns_dump(fents: Vec<Val>) -> Vec<Val> {
+    vec![sym("xa-air-mir-dump"), "v1pol", None, None, fents]
+}
+
+/// Positive V2 hardening regression fixtures (must pass both Tier A and Tier B --strict-unpriv).
+// local
+fn xav_pol_pos_v2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v2-pos-setcc-movzx-clears-llbl",
+            true,
+            xav_pol_dump("xfn_v2p7", 0, vec![
+                vec![0, "xfn_v2p7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![15, 11, "xstr_v2p7"],
+                vec![10, 7, 7],
+                vec![140, "e", 11],
+                vec![141, 11],
+                vec![3, 5, -16, 11],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "v2-pos-f64-to-str-raw-dead-rdi",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2p8a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2p8a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v2p8b"],
+                        vec![9, "rt_f64_to_str_raw"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec!["xfn_v2p8b", 0, 80, true, vec![vec![0, "xfn_v2p8b"], vec![4, 0, 7], vec![21]]]
+            ])
+        ],
+        vec![
+            "v2-pos-multi-jtbl-rebounded",
+            true,
+            xav_pol_jtbl_dump("xfn_v2p9", 0, vec![
+                vec![0, "xfn_v2p9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![31, 0, 3],
+                vec![15, 11, "xjtbl_v2p9a"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2p9a"],
+                vec![10, 0, 2],
+                vec![5, "ae", "xjtd_v2p9b"],
+                vec![15, 11, "xjtbl_v2p9b"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2p9b"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2p9b"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![
+                vec!["xjtbl_v2p9a", "xjta_v2p9a", "xjta_v2p9a", "xjtd_v2p9b", "xjtd_v2p9b"],
+                vec!["xjtbl_v2p9b", "xjta_v2p9b", "xjtd_v2p9b"]
+            ])
+        ],
+        vec![
+            "v2-pos-mv2-caller-reads-rdx",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2p10a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2p10a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v2p10b"],
+                        vec![1, 0, 2],
+                        vec![150, 224, 0],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v2p10b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2p10b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 0, 8],
+                        vec![4, 2, 16],
+                        vec![4, 11, 2],
+                        vec![71, 216, 11],
+                        vec![14, 11, 5, 16],
+                        vec![71, 224, 11],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ]
+    ]
+}
+
+/// Negative V2 jump-table & bounds hardening regressions.
+// local
+fn xav_pol_neg_v2_jtbl_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v2-neg-jtbl-clobber-ror64",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n1", 0, vec![
+                vec![0, "xfn_v2n1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![10, 0, 2],
+                vec![5, "ae", "xjtd_v2n1"],
+                vec![183, 0, 1],
+                vec![15, 11, "xjtbl_v2n1"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n1"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2n1"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v2n1", "xjta_v2n1", "xjtd_v2n1"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v2-neg-jtbl-clobber-movsx",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n2", 0, vec![
+                vec![0, "xfn_v2n2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![31, 0, 1],
+                vec![145, 8, 0, 0],
+                vec![15, 11, "xjtbl_v2n2"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n2"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2n2"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v2n2", "xjta_v2n2", "xjtd_v2n2"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v2-neg-jtbl-cmp-rr",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n3", 0, vec![
+                vec![0, "xfn_v2n3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 1, 2],
+                vec![22, 0, 1],
+                vec![5, "ae", "xjtd_v2n3"],
+                vec![15, 11, "xjtbl_v2n3"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n3"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2n3"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v2n3", "xjta_v2n3", "xjtd_v2n3"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v2-neg-jtbl-neg-cmp-imm",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n4", 0, vec![
+                vec![0, "xfn_v2n4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![10, 0, -1],
+                vec![5, "ae", "xjtd_v2n4"],
+                vec![15, 11, "xjtbl_v2n4"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n4"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2n4"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v2n4", "xjta_v2n4", "xjtd_v2n4"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v2-neg-jtbl-loop-widen",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n5", 0, vec![
+                vec![0, "xfn_v2n5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 0],
+                vec![0, 10],
+                vec![15, 11, "xjtbl_v2n5"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n5"],
+                vec![11, 0, 1],
+                vec![7, 10],
+                vec![0, "xjtd_v2n5"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![vec!["xjtbl_v2n5", "xjta_v2n5", "xjtd_v2n5"]]),
+            "not proven in [0, 2)"
+        ],
+        vec![
+            "v2-neg-jtbl-multi-stale",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n6", 0, vec![
+                vec![0, "xfn_v2n6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![31, 0, 3],
+                vec![15, 11, "xjtbl_v2n6a"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n6a"],
+                vec![15, 11, "xjtbl_v2n6b"],
+                vec![44, 11, 11, 0],
+                vec![60, 11],
+                vec![0, "xjta_v2n6b"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, "xjtd_v2n6b"],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![
+                vec!["xjtbl_v2n6a", "xjta_v2n6a", "xjta_v2n6a", "xjtd_v2n6b", "xjtd_v2n6b"],
+                vec!["xjtbl_v2n6b", "xjta_v2n6b", "xjtd_v2n6b"]
+            ]),
+            "exceeds table span 2"
+        ],
+        vec![
+            "v2-neg-jtbl-oob-load-no-jmp",
+            None,
+            xav_pol_dump("xfn_v2n7", 0, vec![
+                vec![0, "xfn_v2n7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![15, 11, "xjtbl_v2n7"],
+                vec![44, 0, 11, 7],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "missing jump-table metadata"
+        ],
+        vec![
+            "v2-neg-jtbl-quad-label",
+            None,
+            xav_pol_dump("xfn_v2n8", 0, vec![
+                vec![0, "xfn_v2n8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![47, "xjtbl_v2n8"]
+            ]),
+            "quad-label data word names a non-entry code label or forbidden runtime label"
+        ],
+        vec![
+            "v2-neg-float-imm-mov",
+            None,
+            xav_pol_dump("xfn_v2n9", 0, vec![
+                vec![0, "xfn_v2n9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 1.5],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "invalid mov-ri operand/imm64"
+        ]
+    ]
+}
+
+/// Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions.
+// local
+fn xav_pol_neg_v2_policy_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v2-neg-strict-syscall",
+            true,
+            xav_pol_dump("xfn_v2n10", 0, vec![
+                vec![0, "xfn_v2n10"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 39],
+                vec![53],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden raw syscall under --strict-unpriv"
+        ],
+        vec![
+            "v2-neg-strict-cross-xclo-lrip",
+            true,
+            xav_pol_dump("xfn_v2n11", 0, vec![
+                vec![0, "xfn_v2n11"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![15, 0, "std_xclo:write_file"],
+                vec![11, 0, 4],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file"
+        ],
+        vec![
+            "v2-neg-strict-bare-xclo-lrip",
+            true,
+            xav_pol_dump("xfn_v2n12", 0, vec![
+                vec![0, "xfn_v2n12"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![15, 0, "xclo:write_file"],
+                vec![11, 0, 4],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file"
+        ],
+        vec![
+            "v2-neg-strict-cross-xclo-quad",
+            true,
+            xav_pol_dump("xfn_v2n13", 0, vec![
+                vec![0, "xfn_v2n13"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![47, "std_xclo:write_file"]
+            ]),
+            "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file"
+        ],
+        vec![
+            "v2-neg-strict-cross-rrip",
+            true,
+            xav_pol_dump("xfn_v2n14", 0, vec![
+                vec![0, "xfn_v2n14"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![16, 0, "std_xq_1"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1"
+        ],
+        vec![
+            "v2-neg-tierA-sha256-shani",
+            None,
+            xav_pol_dump("xfn_v2n15", 0, vec![
+                vec![0, "xfn_v2n15"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 4096],
+                vec![4, 6, 8192],
+                vec![4, 2, 1],
+                vec![9, "rt_sha256_blocks_shani"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_sha256_blocks_shani"
+        ],
+        vec![
+            "v2-neg-tierA-acr-tcp-read-core",
+            None,
+            xav_pol_dump("xfn_v2n16", 0, vec![
+                vec![0, "xfn_v2n16"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 4096],
+                vec![9, "rt_acr_tcp_read_core"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_acr_tcp_read_core"
+        ],
+        vec![
+            "v2-neg-tierA-ffi-memcpy-raw",
+            None,
+            xav_pol_dump("xfn_v2n17", 0, vec![
+                vec![0, "xfn_v2n17"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 4096],
+                vec![4, 6, 8192],
+                vec![4, 2, 8],
+                vec![9, "rt_ffi_memcpy_raw"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_ffi_memcpy_raw"
+        ],
+        vec![
+            "v2-neg-rt-b-error-staged",
+            None,
+            xav_pol_dump("xfn_v2n18", 0, vec![
+                vec![0, "xfn_v2n18"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 999999],
+                vec![70, 6, 0],
+                vec![9, "rt_b_error"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "is not a counted frame pointer for rt_b_error"
+        ],
+        vec![
+            "v2-neg-staged-below-rsp",
+            None,
+            xav_pol_dump("xfn_v2n19", 0, vec![
+                vec![0, "xfn_v2n19"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1000],
+                vec![4, 7, 100],
+                vec![14, 6, 5, -8000],
+                vec![9, "rt_b_fx_sub_v"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "below allocated stack rsp for rt_b_fx_sub_v"
+        ],
+        vec![
+            "v2-neg-staged-raw-slot",
+            None,
+            xav_pol_dump("xfn_v2n20", 1, vec![
+                vec![0, "xfn_v2n20"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![4, 0, 1],
+                vec![3, 5, -16, 0],
+                vec![4, 7, 1],
+                vec![14, 6, 5, -16],
+                vec![9, "rt_b_fx_sub_v"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "contains raw/uninit slot for rt_b_fx_sub_v"
+        ],
+        vec![
+            "v2-neg-staged-zero-cnt-frame",
+            None,
+            xav_pol_dump("xfn_v2n21", 1, vec![
+                vec![0, "xfn_v2n21"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![142, 5, -16, 7],
+                vec![4, 7, 0],
+                vec![14, 6, 5, 8],
+                vec![9, "rt_b_vec"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "frame pointer passed in rsi to rt_b_vec"
+        ],
+        vec![
+            "v2-neg-nhr-catch-ret-r12",
+            None,
+            xav_pol_dump("xfn_v2n22", 0, vec![
+                vec![0, "xfn_v2n22"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1515870755],
+                vec![12, 4, 32],
+                vec![3, 5, -16, 12],
+                vec![3, 5, -24, 13],
+                vec![4, 12, 4096],
+                vec![4, 13, 8192],
+                vec![4, 7, 7],
+                vec![4, 2, 7],
+                vec![70, 9, 208],
+                vec![10, 9, 0],
+                vec![5, "e", "rt_unwind_return"],
+                vec![4, 11, 2],
+                vec![71, 216, 11],
+                vec![2, 10, 9, 16],
+                vec![71, 224, 10],
+                vec![2, 10, 9, 0],
+                vec![71, 208, 10],
+                vec![2, 5, 9, 8],
+                vec![2, 4, 9, 16],
+                vec![2, 11, 9, 24],
+                vec![1, 0, 7],
+                vec![60, 11]
+            ]),
+            "h.catch-ret unwind tail while r12/r13 borrowed"
+        ],
+        vec![
+            "v2-neg-user-call-tc-launder",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2n23a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2n23a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![70, 7, 0],
+                        vec![9, "xfn_v2n23b"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v2n23b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v2n23b"], vec![4, 0, 0], vec![3, 7, 320, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "thread-context pointer passed in rdi to xfn_v2n23b"
+        ],
+        vec![
+            "v2-neg-user-call-frame-launder",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2n24a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2n24a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![14, 7, 5, 8],
+                        vec![9, "xfn_v2n24b"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v2n24b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v2n24b"], vec![4, 0, 0], vec![3, 7, 0, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "frame pointer passed in rdi to xfn_v2n24b"
+        ],
+        vec![
+            "v2-neg-ret-tc-launder",
+            None,
+            xav_pol_fns_dump(vec![
+                vec!["xfn_v2n25a", 0, 80, true, vec![vec![0, "xfn_v2n25a"], vec![70, 0, 0], vec![21]]],
+                vec![
+                    "xfn_v2n25b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2n25b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v2n25a"],
+                        vec![4, 6, 0],
+                        vec![3, 0, 320, 6],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rax to <return>"
+        ],
+        vec![
+            "v2-neg-ret-mv-tc-launder",
+            None,
+            xav_pol_dump("xfn_v2n26", 0, vec![
+                vec![0, "xfn_v2n26"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 0, 7],
+                vec![70, 2, 0],
+                vec![4, 11, 2],
+                vec![71, 216, 11],
+                vec![14, 11, 5, 16],
+                vec![71, 224, 11],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "thread-context pointer passed in rdx to <mv-return>"
+        ],
+        vec![
+            "v2-neg-clob-dead-rdx-deref",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2n27a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2n27a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v2n27b"],
+                        vec![4, 6, 0],
+                        vec![3, 2, 320, 6],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v2n27b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v2n27b"], vec![70, 2, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "memory access through call-clobbered register rdx"
+        ],
+        vec![
+            "v2-neg-clob-dead-spill-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v2n28a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v2n28a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 16],
+                        vec![9, "xfn_v2n28b"],
+                        vec![3, 5, -16, 6],
+                        vec![2, 10, 5, -16],
+                        vec![4, 7, 0],
+                        vec![3, 10, 320, 7],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v2n28b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v2n28b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "memory access through call-clobbered register r10"
+        ]
+    ]
+}
+
+/// Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
+/// reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
+// local
+fn xav_pol_v3_chain(i: i64, n: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i < 0) {
+        acc
+    } else {
+        let nm = concat("xfn_v3c", i.to_string());
+        xav_pol_v3_chain(al_wrap((i - 1)), n, cons(
+            vec![
+                nm,
+                0,
+                80,
+                true,
+                if (i == al_wrap((n - 1))) {
+                    vec![vec![0, nm], vec![1, 0, 6], vec![21]]
+                } else {
+                    vec![
+                        vec![0, nm],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, concat("xfn_v3c", (al_wrap((i + 1))).to_string())],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                }
+            ],
+            acc
+        ))
+    }
+}
+
+/// Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded.
+// local
+fn xav_pol_pos_v3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v3-pos-tg-dead-unread",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3p1a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p1a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3p1h"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![4, 7, 7],
+                        vec![15, 11, "xfn_v3p1g"],
+                        vec![7, "rt_tail_guard"]
+                    ]
+                ],
+                vec!["xfn_v3p1h", 0, 80, true, vec![vec![0, "xfn_v3p1h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]],
+                vec!["xfn_v3p1g", 0, 80, true, vec![vec![0, "xfn_v3p1g"], vec![1, 0, 7], vec![21]]]
+            ])
+        ],
+        vec![
+            "v3-pos-tailjmp-dead-unread",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3p2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3p2h"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![4, 7, 7],
+                        vec![7, "xfn_v3p2g"]
+                    ]
+                ],
+                vec![
+                    "xfn_v3p2h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v3p2h"], vec![70, 6, 0], vec![70, 1, 0], vec![4, 0, 7], vec![21]]
+                ],
+                vec!["xfn_v3p2g", 0, 80, true, vec![vec![0, "xfn_v3p2g"], vec![1, 0, 7], vec![21]]]
+            ])
+        ],
+        vec![
+            "v3-pos-clo-arity-guarded",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3p3a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p3a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3p3h"],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3p3f"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec!["xfn_v3p3h", 0, 80, true, vec![vec![0, "xfn_v3p3h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]],
+                vec![
+                    "xfn_v3p3f",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3p3f"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![2, 10, 7, 12],
+                        vec![10, 10, 0],
+                        vec![5, "ne", "rt_type_err"],
+                        vec![1, 10, 7],
+                        vec![2, 0, 10, 4],
+                        vec![59, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "v3-pos-ffi-allowlisted",
+            None,
+            xav_pol_dump("xfn_v3p4", 0, vec![
+                vec![0, "xfn_v3p4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![9, "rt_ffi_null_ptr"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
+// local
+fn xav_pol_neg_v3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "v3-neg-arity-xxh64-rcx",
+            None,
+            xav_pol_dump("xfn_v3n1", 0, vec![
+                vec![0, "xfn_v3n1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![70, 1, 0],
+                vec![9, "rt_b_bytes_xxh64"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "thread-context pointer passed in rcx to rt_b_bytes_xxh64"
+        ],
+        vec![
+            "v3-neg-trap-leaf-rsp-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![70, 7, 0],
+                        vec![9, "xfn_v3n2b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n2b",
+                    1,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n2b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1],
+                        vec![12, 4, 8],
+                        vec![3, 5, -16, 7],
+                        vec![7, ".Lv3n2"],
+                        vec![0, ".Lv3n2"],
+                        vec![2, 0, 4, 0],
+                        vec![3, 0, 0, 0],
+                        vec![9, "rt_type_err"]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rdi to xfn_v3n2b"
+        ],
+        vec![
+            "v3-neg-long-chain-liveness",
+            None,
+            xav_pol_fns_dump(cons(
+                vec![
+                    "xfn_v3n3",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n3"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![70, 6, 0],
+                        vec![9, "xfn_v3c0"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                xav_pol_v3_chain(19, 20, None)
+            )),
+            "thread-context pointer passed in rsi to xfn_v3c0"
+        ],
+        vec![
+            "v3-neg-mvmin-indirect-tail",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n4a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n4a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 0],
+                        vec![9, "xfn_v3n4b"],
+                        vec![1, 0, 2],
+                        vec![150, 224, 0],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n4b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n4b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![10, 7, 0],
+                        vec![5, "e", ".Lv3n4"],
+                        vec![4, 0, 8],
+                        vec![4, 2, 16],
+                        vec![4, 11, 2],
+                        vec![71, 216, 11],
+                        vec![14, 11, 5, 16],
+                        vec![71, 224, 11],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21],
+                        vec![0, ".Lv3n4"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![2, 11, 7, 8],
+                        vec![60, 11]
+                    ]
+                ]
+            ]),
+            "call-clobbered register passed in rax to <return>"
+        ],
+        vec![
+            "v3-neg-mv-publish-then-call",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n5a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n5a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 0, 8],
+                        vec![4, 2, 16],
+                        vec![4, 11, 2],
+                        vec![71, 216, 11],
+                        vec![14, 11, 5, 16],
+                        vec![71, 224, 11],
+                        vec![9, "xfn_v3n5b"],
+                        vec![4, 0, 8],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec!["xfn_v3n5b", 0, 80, true, vec![vec![0, "xfn_v3n5b"], vec![4, 0, 7], vec![21]]]
+            ]),
+            "call-clobbered register returned via published MV return"
+        ],
+        vec![
+            "v3-neg-unwind-deliver-dead-rdi",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n6a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n6a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v3n6b"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![7, "rt_unwind_return"]
+                    ]
+                ],
+                vec!["xfn_v3n6b", 0, 80, true, vec![vec![0, "xfn_v3n6b"], vec![70, 7, 0], vec![4, 0, 7], vec![21]]]
+            ]),
+            "catch-return value rdi is a call-clobbered dead register"
+        ],
+        vec![
+            "v3-neg-handler-dead-rsi",
+            None,
+            xav_pol_dump("xfn_v3n7", 0, append(
+                vec![vec![0, "xfn_v3n7"], vec![18, 5], vec![1, 5, 4], vec![20, 0]],
+                append(
+                    xav_amir_catch_enter_seq(12, 9, 11),
+                    vec![
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![9, "rt_type_err"],
+                        vec![0, 12],
+                        vec![2, 0, 6, 0],
+                        vec![9, "rt_type_err"]
+                    ]
+                )
+            )),
+            "memory access through call-clobbered register rsi"
+        ],
+        vec![
+            "v3-neg-tg-forward-dead",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n8a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n8a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_v3n8h"],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![4, 7, 7],
+                        vec![15, 11, "xfn_v3n8g"],
+                        vec![7, "rt_tail_guard"]
+                    ]
+                ],
+                vec!["xfn_v3n8h", 0, 80, true, vec![vec![0, "xfn_v3n8h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]],
+                vec!["xfn_v3n8g", 0, 80, true, vec![vec![0, "xfn_v3n8g"], vec![1, 0, 6], vec![21]]]
+            ]),
+            "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g"
+        ],
+        vec![
+            "v3-neg-rep-movs-dead-rcx",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n9a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n9a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v3n9b"],
+                        vec![4, 6, 4096],
+                        vec![4, 7, 8192],
+                        vec![54],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec!["xfn_v3n9b", 0, 80, true, vec![vec![0, "xfn_v3n9b"], vec![4, 0, 7], vec![21]]]
+            ]),
+            "rep movs through call-clobbered rcx/rsi/rdi"
+        ],
+        vec![
+            "v3-neg-clob-partial-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n10a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n10a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 16],
+                        vec![9, "xfn_v3n10b"],
+                        vec![3, 5, -16, 6],
+                        vec![38, 0, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n10b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v3n10b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "v3-neg-clob-xchg-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n11a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n11a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 16],
+                        vec![9, "xfn_v3n11b"],
+                        vec![3, 5, -16, 6],
+                        vec![4, 0, 7],
+                        vec![73, 5, -16, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n11b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_v3n11b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "v3-neg-clo-arity-unguarded",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n12a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n12a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![70, 6, 0],
+                        vec![9, "xfn_v3n12f"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n12f",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n12f"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![2, 10, 7, 12],
+                        vec![10, 10, 0],
+                        vec![2, 0, 7, 4],
+                        vec![59, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rsi to xfn_v3n12f"
+        ],
+        vec![
+            "v3-neg-mv-count-overwritten",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_v3n13a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n13a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, "xfn_v3n13b"],
+                        vec![4, 6, 0],
+                        vec![3, 2, 320, 6],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_v3n13b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_v3n13b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 0, 8],
+                        vec![70, 2, 0],
+                        vec![4, 1, 16],
+                        vec![4, 8, 16],
+                        vec![150, 216, 4],
+                        vec![14, 11, 5, 16],
+                        vec![71, 224, 11],
+                        vec![150, 216, 1],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            "memory access through call-clobbered register rdx"
+        ],
+        vec![
+            "v3-neg-ffi-not-allowlisted",
+            None,
+            xav_pol_dump("xfn_v3n14", 0, vec![
+                vec![0, "xfn_v3n14"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![9, "rt_ffi_trap_msg"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_ffi_trap_msg"
+        ]
+    ]
+}
+
+/// Advance deterministic 31-bit LCG state for reproducible adversarial MIR fuzz generation.
+// local
+fn xav_fuzz_next(s: i64) -> i64 {
+    (al_wrap((al_wrap((s * 1103515245)) + 12345)) & 2147483647)
+}
+
+/// Pick an element from non-empty list `xs` indexed by `s mod (len xs)`.
+// local
+fn xav_fuzz_pick(xs: Vec<Val>, s: i64) -> Val {
+    nth(al_mod(s, xav_list_len(xs)), xs)
+}
+
+/// Family A generator: craft an unsound jump-table dispatch with randomized index reg, clobber op, or bad guard.
+// local
+fn xav_fuzz_gen_jtbl_neg(i: i64, s: i64) -> Vec<Val> {
+    let s1 = xav_fuzz_next(s);
+    let s2 = xav_fuzz_next(s1);
+    let ireg = xav_fuzz_pick(vec![0, 1, 2, 6, 7, 8, 9, 10], s);
+    let mode = al_mod(s1, 5);
+    let fname = concat("xfn_fza_", i.to_string());
+    let tlbl = concat("xjtbl_fza_", i.to_string());
+    let albl = concat("xjta_fza_", i.to_string());
+    let dlbl = concat("xjtd_fza_", i.to_string());
+    let span = al_wrap((2 + al_mod(s2, 4)));
+    let clob_ins = xav_fuzz_pick(vec![
+        vec![183, ireg, 1],
+        vec![145, 8, ireg, ireg],
+        vec![145, 32, ireg, ireg],
+        vec![140, "e", ireg],
+        vec![36, ireg, 1],
+        vec![34, ireg, 1],
+        vec![11, ireg, 1],
+        vec![12, ireg, 1],
+        vec![56, ireg, ireg],
+        vec![137, ireg, 3],
+        vec![138, ireg],
+        vec![61, ireg],
+        vec![62, ireg]
+    ], s2);
+    let bad_cc = xav_fuzz_pick(vec!["g", "ge", "l", "le", "ne", "s", "ns", "o", "no"], s2);
+    let guard_seq = {
+        match mode {
+            0 => {
+                vec![vec![10, ireg, span], vec![5, "ae", dlbl], clob_ins]
+            }
+            1 => {
+                vec![vec![10, ireg, span], vec![5, bad_cc, dlbl]]
+            }
+            2 => {
+                vec![vec![10, ireg, al_wrap((span + 1))], vec![5, "ae", dlbl]]
+            }
+            3 => {
+                vec![vec![10, ireg, -1], vec![5, "ae", dlbl]]
+            }
+            _ => {
+                vec![vec![13, ireg, al_wrap((span - 1))]]
+            }
+        }
+    };
+    let slots = xav_fuzz_mk_slots(span, albl, dlbl, None);
+    xav_pol_jtbl_dump(fname, 0, append(
+        vec![vec![0, fname], vec![18, 5], vec![1, 5, 4], vec![20, 0]],
+        guard_seq,
+        vec![
+            vec![15, 11, tlbl],
+            vec![44, 11, 11, ireg],
+            vec![60, 11],
+            vec![0, albl],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21],
+            vec![0, dlbl],
+            vec![4, 0, 15],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ]
+    ), vec![cons(tlbl, slots)])
+}
+
+/// Build a jump-table target list of length `span` alternating `albl` and `dlbl`.
+// local
+fn xav_fuzz_mk_slots(span: i64, albl: String, dlbl: String, acc: Vec<Val>) -> Vec<Val> {
+    if (span <= 0) {
+        acc
+    } else {
+        xav_fuzz_mk_slots(al_wrap((span - 1)), albl, dlbl, cons((if (span == 1) { dlbl } else { albl }), acc))
+    }
+}
+
+/// Family B generator: craft a forbidden Tier A internal or Tier B --strict-unpriv transfer/data-word bypass.
+// local
+fn xav_fuzz_gen_sym_neg(i: i64, s: i64) -> (bool, Vec<Val>) {
+    let s1 = xav_fuzz_next(s);
+    let strict_only = (al_mod(s, 2) == 1);
+    let fname = concat("xfn_fzb_", i.to_string());
+    let tier_a_bad = vec![
+        "rt_pal_mprotect",
+        "rt_gc_run",
+        "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
+        "rt_cstr_to_num",
+        "rt_acr_tcp_read_core",
+        "rt_acr_node_write_frame",
+        "rt_acr_recv_mbox_impl",
+        "rt_ffi_memcpy_raw",
+        "rt_ffi_cleanup_free_node",
+        "rt_w1s_mmap_anon",
+        "rt_w2s_install_jit"
+    ];
+    let tier_b_bad = vec![
+        "rt_ffi_read_u8",
+        "rt_b_write_file",
+        "rt_b_sys_exec",
+        "rt_b_par_run",
+        "rt_acr_spawn",
+        "std_xfn:print_line",
+        "o9a_xfn_evil"
+    ];
+    let tier_b_lrip = vec![
+        "rt_clo_write_file",
+        "rt_clo_sys_exec",
+        "std_xclo:write_file",
+        "xclo:ext_io",
+        "std_xfn:print_line",
+        "std_xjtbl_1"
+    ];
+    let op_mode = al_mod(s1, 4);
+    if al_truthy(&(strict_only)) {
+        cons(
+            true,
+            xav_pol_dump(fname, 0, {
+                match op_mode {
+                    0 => {
+                        vec![
+                            vec![0, fname],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![4, 0, 39],
+                            vec![53],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    }
+                    1 => {
+                        vec![
+                            vec![0, fname],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![9, xav_fuzz_pick(tier_b_bad, s1)],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    }
+                    2 => {
+                        vec![
+                            vec![0, fname],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![15, 0, xav_fuzz_pick(tier_b_lrip, s1)],
+                            vec![11, 0, 4],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    }
+                    _ => {
+                        vec![
+                            vec![0, fname],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21],
+                            vec![47, xav_fuzz_pick(tier_b_lrip, s1)]
+                        ]
+                    }
+                }
+            })
+        )
+    } else {
+        cons(
+            None,
+            xav_pol_dump(fname, 0, vec![
+                vec![0, fname],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![9, xav_fuzz_pick(tier_a_bad, s1)],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        )
+    }
+}
+
+/// Family C generator: craft an unsound staged-array call violating count, alignment, rsp, header, or raw-slot bounds.
+// local
+fn xav_fuzz_gen_staged_neg(i: i64, s: i64) -> Vec<Val> {
+    let s1 = xav_fuzz_next(s);
+    let fname = concat("xfn_fzc_", i.to_string());
+    let tgt = xav_fuzz_pick(vec![
+        "rt_b_vec",
+        "rt_b_list",
+        "rt_b_add",
+        "rt_b_apply",
+        "rt_b_funcall",
+        "rt_b_fx_sub_v",
+        "rt_b_error",
+        "rt_call_clo"
+    ], s);
+    let is_clo = (tgt == "rt_call_clo");
+    let creg = (if al_truthy(&(is_clo)) { 6 } else { 7 });
+    let breg = (if al_truthy(&(is_clo)) { 2 } else { 6 });
+    let mode = al_mod(s1, 6);
+    let setup = {
+        match mode {
+            0 => {
+                vec![vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![4, creg, 2], vec![14, breg, 5, -16]]
+            }
+            1 => {
+                vec![vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![4, creg, -1], vec![14, breg, 5, -16]]
+            }
+            2 => {
+                vec![
+                    vec![20, 1],
+                    vec![12, 4, 8],
+                    vec![142, 5, -16, 7],
+                    vec![4, creg, 2147483647],
+                    vec![14, breg, 5, -16]
+                ]
+            }
+            3 => {
+                vec![
+                    vec![20, 2],
+                    vec![12, 4, 16],
+                    vec![142, 5, -16, 7],
+                    vec![142, 5, -24, 7],
+                    vec![4, creg, 1],
+                    vec![14, breg, 5, -20]
+                ]
+            }
+            4 => {
+                vec![vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![4, creg, 1], vec![4, breg, 4096]]
+            }
+            _ => {
+                vec![vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 1], vec![4, creg, 1], vec![14, breg, 5, -16]]
+            }
+        }
+    };
+    xav_pol_dump(fname, 1, append(
+        vec![vec![0, fname], vec![18, 5], vec![1, 5, 4]],
+        setup,
+        vec![vec![9, tgt], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+    ))
+}
+
+/// Family D generator: craft a 2-function provenance or call-clobber smuggling attack.
+// local
+fn xav_fuzz_gen_prov_neg(i: i64, s: i64) -> Vec<Val> {
+    let s1 = xav_fuzz_next(s);
+    let fa = concat("xfn_fzd_a_", i.to_string());
+    let fb = concat("xfn_fzd_b_", i.to_string());
+    let areg = xav_fuzz_pick(vec![7, 6, 2, 1, 8, 9], s);
+    let mode = al_mod(s1, 4);
+    match mode {
+        0 => {
+            xav_pol_fns_dump(vec![
+                vec![
+                    fa,
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, fa],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![70, areg, 0],
+                        vec![9, fb],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    fb,
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, fb], vec![4, 0, 0], vec![3, areg, 320, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        }
+        1 => {
+            xav_pol_fns_dump(vec![
+                vec![
+                    fa,
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, fa],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![14, areg, 5, 8],
+                        vec![9, fb],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    fb,
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, fb], vec![4, 0, 0], vec![3, areg, 0, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        }
+        2 => {
+            xav_pol_fns_dump(vec![
+                vec![fa, 0, 80, true, vec![vec![0, fa], vec![70, 0, 0], vec![21]]],
+                vec![
+                    fb,
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, fb],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, fa],
+                        vec![4, 6, 0],
+                        vec![3, 0, 320, 6],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        }
+        _ => {
+            xav_pol_fns_dump(vec![
+                vec![
+                    fa,
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, fa],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![9, fb],
+                        vec![4, 11, 0],
+                        vec![3, areg, 320, 11],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![fb, 0, 80, true, vec![vec![0, fb], vec![70, areg, 0], vec![4, 0, 7], vec![21]]]
+            ])
+        }
+    }
+}
+
+/// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+// local
+fn xav_fuzz_gen_valid_pos(i: i64, s: i64) -> Vec<Val> {
+    let s1 = xav_fuzz_next(s);
+    let fname = concat("xfn_fze_", i.to_string());
+    let tlbl = concat("xjtbl_fze_", i.to_string());
+    let albl = concat("xjta_fze_", i.to_string());
+    let dlbl = concat("xjtd_fze_", i.to_string());
+    let ireg = xav_fuzz_pick(vec![0, 1, 2, 6, 7, 8, 9, 10], s);
+    let mode = al_mod(s1, 4);
+    match mode {
+        0 => {
+            let span = al_wrap((2 + al_mod(s, 5)));
+            xav_pol_jtbl_dump(fname, 0, vec![
+                vec![0, fname],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![10, ireg, span],
+                vec![5, "ae", dlbl],
+                vec![15, 11, tlbl],
+                vec![44, 11, 11, ireg],
+                vec![60, 11],
+                vec![0, albl],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, dlbl],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![cons(tlbl, xav_fuzz_mk_slots(span, albl, dlbl, None))])
+        }
+        1 => {
+            xav_pol_jtbl_dump(fname, 0, vec![
+                vec![0, fname],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![31, ireg, 3],
+                vec![15, 11, tlbl],
+                vec![44, 11, 11, ireg],
+                vec![60, 11],
+                vec![0, albl],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, dlbl],
+                vec![4, 0, 15],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ], vec![cons(tlbl, xav_fuzz_mk_slots(4, albl, dlbl, None))])
+        }
+        2 => {
+            xav_pol_dump(fname, 2, vec![
+                vec![0, fname],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![12, 4, 16],
+                vec![142, 5, -16, 7],
+                vec![142, 5, -24, 8],
+                vec![4, 7, 2],
+                vec![14, 6, 5, -24],
+                vec![9, "rt_b_vec"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        }
+        _ => {
+            xav_pol_dump(fname, 0, vec![
+                vec![0, fname],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![15, 11, "xstr_fze"],
+                vec![10, ireg, 7],
+                vec![140, "e", 11],
+                vec![141, 11],
+                vec![3, 5, -16, 11],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        }
+    }
+}
+
+/// Execute `n` deterministic fuzz seeds across Families A-E, failing closed on any unsound accept or false reject.
+// local
+fn xav_pol_fuzz_loop(i: i64, s: i64, rt_a: Vec<Val>, rt_b: Vec<Val>) -> (bool, i64, Option<String>) {
+    if (i >= 160) {
+        (true, i, None)
+    } else {
+        let s1 = xav_fuzz_next(s);
+        if (i < 40) {
+            let (ok, _m, _a, _f, _i) = xav_verify_air_form_rt(xav_fuzz_gen_jtbl_neg(i, s), rt_a);
+            if al_truthy(&(ok)) {
+                (None, i, concat("V2 fuzz Family A unexpectedly passed seed=", i.to_string()))
+            } else {
+                xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+            }
+        } else if (i < 80) {
+            let c = xav_fuzz_gen_sym_neg(i, s);
+            let (ok, _m, _a, _f, _i) = xav_verify_air_form_rt(tail(c), (if al_truthy(&(head(c))) { rt_b } else { rt_a }));
+            if al_truthy(&(ok)) {
+                (None, i, concat("V2 fuzz Family B unexpectedly passed seed=", i.to_string()))
+            } else {
+                xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+            }
+        } else if (i < 110) {
+            let (ok, _m, _a, _f, _i) = xav_verify_air_form_rt(xav_fuzz_gen_staged_neg(i, s), rt_a);
+            if al_truthy(&(ok)) {
+                (None, i, concat("V2 fuzz Family C unexpectedly passed seed=", i.to_string()))
+            } else {
+                xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+            }
+        } else if (i < 140) {
+            let (ok, _m, _a, _f, _i) = xav_verify_air_form_rt(xav_fuzz_gen_prov_neg(i, s), rt_a);
+            if al_truthy(&(ok)) {
+                (None, i, concat("V2 fuzz Family D unexpectedly passed seed=", i.to_string()))
+            } else {
+                xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+            }
+        } else {
+            let d = xav_fuzz_gen_valid_pos(i, s);
+            let (ok1, m1, _a1, _f1, _i1) = xav_verify_air_form_rt(d, rt_a);
+            if ok1.is_none() {
+                (None, i, concat("V2 fuzz Family E failed Tier A seed=", i.to_string(), " -> ", m1))
+            } else {
+                let (ok2, m2, _a2, _f2, _i2) = xav_verify_air_form_rt(d, rt_b);
+                if ok2.is_none() {
+                    (None, i, concat("V2 fuzz Family E failed Tier B seed=", i.to_string(), " -> ", m2))
+                } else {
+                    xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+                }
+            }
+        }
+    }
+}
+
+/// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
+/// the 160-seed adversarial fuzzer).
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     let rt_b = xav_make_rt_tables_opts(true);
-    let negs = append(xav_pol_neg_jtbl_cases(), xav_pol_neg_call_cases());
+    let poss = append(xav_pol_pos_cases(), append(xav_pol_pos_v2_cases(), xav_pol_pos_v3_cases()));
+    let negs = append(
+        xav_pol_neg_jtbl_cases(),
+        append(
+            xav_pol_neg_call_cases(),
+            append(xav_pol_neg_v2_jtbl_cases(), append(xav_pol_neg_v2_policy_cases(), xav_pol_neg_v3_cases()))
+        )
+    );
     let (oku, erru) = xav_run_rslots_ubnd_unit_tests(rt_a);
     if oku.is_none() {
         (None, 0, 0, erru)
     } else {
-        let (okp, np, errp) = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0);
+        let (okp, np, errp) = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0);
         if okp.is_none() {
             (None, 0, 0, errp)
         } else {
@@ -826,7 +2768,12 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
             if okn.is_none() {
                 (None, np, nn, errn)
             } else {
-                (true, np, nn, None)
+                let (okf, nf, errf) = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b);
+                if okf.is_none() {
+                    (None, np, al_wrap((nn + nf)), errf)
+                } else {
+                    (true, np, al_wrap((nn + nf)), None)
+                }
             }
         }
     }

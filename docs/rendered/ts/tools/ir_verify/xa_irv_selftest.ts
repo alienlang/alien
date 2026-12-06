@@ -115,9 +115,9 @@ function xavAirMirPosGroup01(): readonly unknown[] {
     xavAmirPos("air-mir-pos-zero-guard-copy", "xfn_apos10", 2n, true, [0n, "xfn_apos10"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 2n, 7n], [1n, 0n, 2n], [28n, 2n, 2n], [5n, "ne", 9n], [148n, 1n, 0n, 2n, 0n, 0n], [3n, 5n, -24n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-frame-copy-fixed", "xfn_frame_fixed", 1n, true, [0n, "xfn_frame_fixed"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [14n, 1n, 5n, -16n], [4n, 7n, 7n], [3n, 1n, 0n, 7n], [9n, "rt_b_cons"], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-frame-copy-overwritten", "xfn_frame_overwritten", 0n, true, [0n, "xfn_frame_overwritten"], [1n, 1n, 4n], [1n, 1n, 7n], [45n, 1n, 2n, 6n], [21n]),
-    xavAmirPos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0n, true, [0n, "xfn_frame_catch_enter"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-frame-catch-enter", "xfn_frame_catch_enter", 0n, true, [0n, "xfn_frame_catch_enter"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [4n, 0n, 7n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-tc-extra-args", "xfn_tc_extra_args", 0n, true, [0n, "xfn_tc_extra_args"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 0n], [3n, 11n, 520n, 7n], [97n, 2n, 11n, 520n], [70n, 11n, 0n], [14n, 1n, 11n, 512n], [3n, 1n, 16n, 7n], [2n, 6n, 11n, 528n], [1n, 8n, 11n], [76n, "e", 8n, 11n], [3n, 8n, 536n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0n, true, [0n, "xfn_catch_enter_sched"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [15n, 0n, 12n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-catch-enter-sched", "xfn_catch_enter_sched", 0n, true, [0n, "xfn_catch_enter_sched"], [18n, 5n], [1n, 5n, 4n], [20n, 3n], [18n, 3n], [18n, 14n], [18n, 15n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 10n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 10n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [15n, 0n, 12n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [4n, 0n, 7n], [7n, 13n], [0n, 12n], [7n, 13n], [0n, 13n], [2n, 3n, 5n, -16n], [2n, 14n, 5n, -24n], [2n, 15n, 5n, -32n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-frame-mv-marker", "xfn_frame_mv_marker", 0n, true, [0n, "xfn_frame_mv_marker"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 11n, 2n], [71n, 216n, 11n], [14n, 11n, 5n, 16n], [71n, 224n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-frame-mv-marker-unframed", "xfn_frame_mv_marker_unframed", 0n, true, [0n, "xfn_frame_mv_marker_unframed"], [4n, 11n, 2n], [71n, 216n, 11n], [14n, 11n, 4n, 8n], [71n, 224n, 11n], [21n]),
     xavAmirPos("air-mir-pos-r48-setcc-movzx-tc", "xfn_r48_pos_setcc_movzx_tc", 0n, true, [0n, "xfn_r48_pos_setcc_movzx_tc"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [10n, 7n, 0n], [140n, "e", 2n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
@@ -509,7 +509,7 @@ function xavAirMirPosGroup02(): readonly unknown[] {
 // local
 function xavAirMirPosGroup03(): readonly unknown[] {
   return [
-    xavAmirPos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1n, true, [0n, "xfn_r28_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 11n, 7n], [3n, 5n, -16n, 11n], [1n, 7n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]),
+    xavAmirPos("air-mir-pos-r28-handler-r11-rewritten", "xfn_r28_pos_2", 1n, true, [0n, "xfn_r28_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [142n, 5n, -16n, 7n], [70n, 1n, 208n], [10n, 1n, 0n], [5n, "e", 9n], [14n, 2n, 1n, 32n], [70n, 0n, 0n], [11n, 0n, 63392n], [22n, 2n, 0n], [5n, "ae", "rt_err_catch_depth"], [7n, 11n], [0n, 9n], [70n, 2n, 0n], [11n, 2n, 8704n], [0n, 11n], [3n, 2n, 0n, 1n], [3n, 2n, 8n, 5n], [3n, 2n, 16n, 4n], [15n, 0n, 12n], [3n, 2n, 24n, 0n], [71n, 208n, 2n], [4n, 7n, 7n], [9n, "rt_b_cons"], [70n, 11n, 208n], [2n, 11n, 11n, 0n], [71n, 208n, 11n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 11n, 7n], [3n, 5n, -16n, 11n], [1n, 7n, 0n], [4n, 6n, 7n], [9n, "rt_b_cons"], [9n, "rt_type_err"]),
     cons(
       "air-mir-pos-r28-jtbl-dispatch-arms",
       [
@@ -570,6 +570,7 @@ function xavAirMirPosGroup03(): readonly unknown[] {
               [4n, 2n, 0n],
               [4n, 1n, 7n],
               [9n, "rt_alloc_clo"],
+              [4n, 7n, 7n],
               [15n, 11n, "xfn_r31_pos_1b"],
               [1n, 10n, 11n],
               [14n, 9n, 10n, 0n],
@@ -755,7 +756,7 @@ function xavAirNegExpectedGroup01(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-jtbl-clobber-spoof",
-      "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"
+      "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88"
     ),
     cons(
       "air-mir-neg-fx-guard-self-fallthrough",
@@ -1791,7 +1792,7 @@ function xavAirNegExpectedGroup03(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r48-h3-handler-rbx-root",
-      "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
+      "xfn_r48_350@37: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"
     ),
     cons(
       "air-mir-neg-r48-h3-handler-ret-dirty",
@@ -2030,7 +2031,7 @@ function xavAirNegExpectedGroup04(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r34-h3-running-count-uaf",
-      "xfn_r34_408@37: read of a GC slot never written or left unscanned across a GC call"
+      "xfn_r34_408@38: read of a GC slot never written or left unscanned across a GC call"
     ),
     cons(
       "air-mir-neg-r34-h3-ret-record-installed",
@@ -2054,7 +2055,7 @@ function xavAirNegExpectedGroup04(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r34-h3-trap-throw-raw-root",
-      "xfn_r34_414@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+      "xfn_r34_414@36: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
     cons(
       "air-mir-neg-r34-h4-ctop32-null-record",
@@ -2239,7 +2240,7 @@ function xavAirNegExpectedGroup04(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r28-h1-handler-recurse-after-call",
-      "xfn_r28_461@37: forbidden indirect call-r to local code label"
+      "xfn_r28_461@38: forbidden indirect call-r to local code label"
     ),
     cons(
       "air-mir-neg-r28-h1-handler-r11-callr",

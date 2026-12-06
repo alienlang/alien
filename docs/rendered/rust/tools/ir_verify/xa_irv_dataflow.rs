@@ -1023,20 +1023,29 @@ pub fn xav_taint_gc_loop(slot: i64, end_slot: i64, rslots: XaiRslotsMap) -> XaiR
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, xav_rs_put(rslots, slot, true))
+        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, if al_eq(xav_rs_get(rslots, slot), sym("clob")) {
+            rslots
+        } else {
+            xav_rs_put(rslots, slot, true)
+        })
     }
 }
 
 /// Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-/// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+/// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+/// call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 pub fn xav_taint_store_loop(slot: i64, end_slot: i64, lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, if (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(xav_rs_get(rslots, slot), sym("uninit"))) {
-            rslots
-        } else {
-            xav_rs_put(rslots, slot, true)
+        xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, {
+            let tag = xav_rs_get(rslots, slot);
+            if (al_eq(tag, sym("clob")) ||
+                (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(tag, sym("uninit")))) {
+                rslots
+            } else {
+                xav_rs_put(rslots, slot, true)
+            }
         })
     }
 }
@@ -1053,15 +1062,18 @@ pub fn xav_taint_store_range(lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslot
 }
 
 /// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-/// slots already known to hold raw values stay raw.
+/// slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 pub fn xav_uninit_range_loop(off: Val, end: Val, rslots: Val, keep_raw: Val) -> Val {
     if (off < end) {
         rslots
     } else {
-        xav_uninit_range_loop(al_wrap((off - 8)), end, if (al_truthy(&(keep_raw)) && al_eq(xav_rs_get(rslots, off), true)) {
-            rslots
-        } else {
-            xav_rs_put(rslots, off, sym("uninit"))
+        xav_uninit_range_loop(al_wrap((off - 8)), end, {
+            let tag = xav_rs_get(rslots, off);
+            if (al_eq(tag, sym("clob")) || (al_truthy(&(keep_raw)) && al_eq(tag, true))) {
+                rslots
+            } else {
+                xav_rs_put(rslots, off, sym("uninit"))
+            }
         }, keep_raw)
     }
 }
