@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Wave-T18F1: `f64-vec` / `f32-vec` element reads lower to one SSE SIB load (`movsd` / `movss xmm, [b+i*s+d]`, x86-64
+;; MIR 196 / 197). Ten live `f64` accumulators over three vectors push the loads into `xmm8..xmm15`, eight vector
+;; parameters put bases into `r8`..`r15`; empty vectors run zero iterations, and an out-of-range read still traps.
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!try) (xa-try f))
+(def- f64-loop ((a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (f64-vec-len a)) (f64-loop a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i)))) acc))
+(def- f32-loop ((a f32-vec) (b f32-vec) (i i64) (acc f64)) -> f64
+  (if (fx< i (len a)) (f32-loop a b (fx+ i 1) (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i)))) acc))
+(def- wide ((a f64-vec) (b f64-vec) (c f64-vec) (i i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)
+            (s6 f64) (s7 f64) (s8 f64) (s9 f64)) -> f64
+  (if (fx>= i (f64-vec-len a))
+    (f64+ s0 (f64+ s1 (f64+ s2 (f64+ s3 (f64+ s4 (f64+ s5 (f64+ s6 (f64+ s7 (f64+ s8 s9)))))))))
+    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)) (z (f64-vec-ref c i)))
+      (wide a b c (fx+ i 1) (f64+ s0 x) (f64+ s1 y) (f64+ s2 z) (f64+ s3 (f64* x y)) (f64+ s4 (f64* y z))
+        (f64+ s5 (f64* x z)) (f64- s6 x) (f64- s7 y) (f64+ s8 (f64* x x)) (f64+ s9 (f64* z z))))))
+(def- wide32 ((a f32-vec) (b f32-vec) (i i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64)
+              (s7 f64) (s8 f64)) -> f64
+  (if (fx>= i (len a))
+    (f64+ s0 (f64+ s1 (f64+ s2 (f64+ s3 (f64+ s4 (f64+ s5 (f64+ s6 (f64+ s7 s8))))))))
+    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
+      (wide32 a b (fx+ i 1) (f64+ s0 x) (f64+ s1 y) (f64+ s2 (f64* x y)) (f64- s3 x) (f64- s4 y) (f64+ s5 (f64* x x))
+        (f64+ s6 (f64* y y)) (f64+ s7 (f64* 2.0 x)) (f64+ s8 (f64* 3.0 y))))))
+(def- many ((a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec) (e f64-vec) (f f64-vec) (g f64-vec) (h f64-vec) (i i64)
+            (s f64)) -> f64
+  (if (fx>= i (f64-vec-len a))
+    s
+    (many a b c d e f g h (fx+ i 1)
+      (f64+ s (f64+ (f64* (f64-vec-ref a i) (f64-vec-ref b i))
+                (f64+ (f64* (f64-vec-ref c i) (f64-vec-ref d i))
+                  (f64+ (f64* (f64-vec-ref e i) (f64-vec-ref f i)) (f64* (f64-vec-ref g i) (f64-vec-ref h i)))))))))
+(def- ramp-list ((i i64) (k f64) (acc list)) -> list
+  (if (fx< i 0) acc (ramp-list (fx- i 1) k (cons (f64* k (f64 i)) acc))))
+(def- ramp ((n i64) (k f64)) -> f64-vec (f64-vec-from-list (ramp-list (fx- n 1) k nil)))
+(def main () (!try)
+  (let ((a (ramp 37 0.5)) (b (ramp 37 1.25)) (c (ramp 37 -0.75))
+        (fa (f32-vec-from-list (list 1.5 2.0 -3.25 4.0 0.5 8.0 -1.0)))
+        (fb (f32-vec-from-list (list 2.0 4.0 1.0 -0.5 16.0 0.25 3.0))))
+    (list (f64-loop a b 0 0.0) (f32-loop fa fb 0 0.0)
+          (wide a b c 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+          (wide32 fa fb 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+          (many a b c a b c a b 0 0.0)
+          (f64-loop (f64-vec-from-list nil) (f64-vec-from-list nil) 0 0.0)
+          (f32-loop (f32-vec-from-list nil) (f32-vec-from-list nil) 0 0.0)
+          (try1 (lambda () (f64-vec-ref (hide a) 37)))
+          (try1 (lambda () (f32-vec-ref (hide fa) -8))))))

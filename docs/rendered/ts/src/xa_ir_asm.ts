@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2608,6 +2608,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 193n:
     case 194n:
     case 195n:
+    case 196n:
+    case 197n:
     {
       return null;
     }
@@ -2756,6 +2758,8 @@ export function xaPeepEflagsDeadP(xs: unknown, depth: unknown): unknown {
         case 187n:
         case 45n:
         case 188n:
+        case 196n:
+        case 197n:
         case 56n:
         case 70n:
         case 71n:
@@ -3756,6 +3760,8 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 42n:
     case 44n:
     case 187n:
+    case 196n:
+    case 197n:
     case 120n:
     case 148n:
     {
@@ -3904,6 +3910,11 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 148n:
     {
       return [1n, 3n];
+    }
+    case 196n:
+    case 197n:
+    {
+      return [3n];
     }
     case 41n:
     case 43n:
@@ -5504,6 +5515,14 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     {
       return xaGasXrDisp("  mov qword ptr ", nth(1n, ins), nth(2n, ins), 1n, xaIdxDisp(ins), xaRegName(nth(3n, ins)));
     }
+    case 196n:
+    {
+      return xaGasXidx("  movsd ", "qword ptr ", ins);
+    }
+    case 197n:
+    {
+      return xaGasXidx("  movss ", "dword ptr ", ins);
+    }
     case 191n:
     {
       if (pairp(tail(ins))) {
@@ -5849,6 +5868,12 @@ export function xaGasMr(pfx: unknown, base: unknown, disp: unknown, rname: unkno
 export function xaGasRxDisp(pfx: unknown, rname: unknown, mid: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown): unknown {
   const m = xaGasIdxmemDisp(base, idx, sc, disp);
   return xaCat5(pfx, rname, mid, m, "\n");
+}
+
+/** Render a scalar SSE SIB load `(196|197 xmm base idx disp sc)` as `movsd/movss xmmN, ptr [base + idx*2^sc + disp]`. */
+export function xaGasXidx(pfx: unknown, ptr: unknown, ins: unknown): unknown {
+  const m = xaGasIdxmemDisp(nth(2n, ins), nth(3n, ins), al_wrap((1n << (nth(5n, ins) & 63n))), nth(4n, ins));
+  return xaCat5(pfx, xaXmmName(nth(1n, ins)), (", " + ptr), m, "\n");
 }
 
 /** Render an indexed SIB register-to-memory store with optional displacement in GAS. */

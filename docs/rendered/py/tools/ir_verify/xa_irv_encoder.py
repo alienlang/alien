@@ -156,9 +156,13 @@ def xav_gen_sib_for_base(base: int, idxs: XaiIntList, acc: list[Any]) -> list[An
         __th_17 = cons([188, base, idx, 15], __th_16)
         __th_18 = cons([190, base, idx, 3, 0, 26], __th_17)
         __th_19 = cons([190, base, idx, 14, 0, 23], __th_18)
-        return xav_gen_sib_for_base(base, tail(idxs), __th_19)
+        __th_20 = cons([196, 0, base, idx, 0, 0], __th_19)
+        __th_21 = cons([196, 15, base, idx, 0, 3], __th_20)
+        __th_22 = cons([197, 8, base, idx, 0, 2], __th_21)
+        __th_23 = cons([197, 7, base, idx, 0, 1], __th_22)
+        return xav_gen_sib_for_base(base, tail(idxs), __th_23)
 
-# Sweep all SIB indexed load/store opcodes (40..45, 187, 188) across tricky bases and non-rsp indices.
+# Sweep all SIB indexed load/store opcodes (40..45, 187, 188, 190, 196, 197) across tricky bases and non-rsp indices.
 def xav_gen_sib_all(bases: XaiIntList, idxs: XaiIntList, acc: list[Any]) -> list[Any]:
     if (bases is None):
         return acc
@@ -334,21 +338,23 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
     __th_17 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_16)
     __th_18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_17)
     __th_19 = xav_gen_cross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
-    __th_20 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_19)
-    __th_21 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_20)
-    __th_22 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_21)
-    __th_23 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_22)
-    __th_24 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_23)
-    __th_25 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_24)
-    __th_26 = xav_gen_cross(163, [regs16, regs16], __th_25)
-    __th_27 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_26)
-    __th_28 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_27)
-    __th_29 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_28)
-    __th_30 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_29)
-    __th_31 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_30)
-    __th_32 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_31)
-    __th_33 = xav_gen_cross(177, [regs16], __th_32)
-    return xav_gen_cross(178, [regs16], __th_33)
+    __th_20 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_19)
+    __th_21 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_20)
+    __th_22 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_21)
+    __th_23 = xav_gen_rr_ops([152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_22)
+    __th_24 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_23)
+    __th_25 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_24)
+    __th_26 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_25)
+    __th_27 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_26)
+    __th_28 = xav_gen_cross(163, [regs16, regs16], __th_27)
+    __th_29 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_28)
+    __th_30 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_29)
+    __th_31 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_30)
+    __th_32 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_31)
+    __th_33 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_32)
+    __th_34 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_33)
+    __th_35 = xav_gen_cross(177, [regs16], __th_34)
+    return xav_gen_cross(178, [regs16], __th_35)
 
 # Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 # reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).

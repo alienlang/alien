@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 239 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -155,6 +155,8 @@ def xa_inst_size(ins, pos):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
     elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+        return al_wrap((xa_xidx_rex_len(ins) + al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), nth(4, ins))))))
     elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
         return 8
     elif al_equal(__xar_case_k, 48):
@@ -822,6 +824,10 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_idxop_disp_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 188):
         return xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 196):
+        return xa_enc_pfx_xidx_raw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+    elif al_equal(__xar_case_k, 197):
+        return xa_enc_pfx_xidx_raw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
     elif al_equal(__xar_case_k, 189):
         return xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 191):
@@ -1466,6 +1472,34 @@ def xa_enc_idxop_disp_raw(w, opc, r, base, idx, sc, disp, acc):
         else:
             d32 = xa_chk_i32(disp, "idxop-disp32")
             return cons(xa_pk_u32(d32), cons(xa_pk4(rex, opc, xa_modrm(2, rl, 4), sib), acc))
+
+# Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
+# register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+def xa_xidx_rex_len(ins):
+    if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8) or (nth(3, ins) >= 8)):
+        return 1
+    else:
+        return 0
+
+# Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
+# rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+def xa_enc_pfx_xidx_raw(pfx, xmm, base, idx, sc, disp, acc):
+    x = xa_chk_reg16(xmm, "pfx-xidx")
+    b = xa_chk_reg16(base, "pfx-xidx")
+    i = xa_chk_reg16(idx, "pfx-xidx")
+    _i = (raise_err("x86-64 SIB index cannot be rsp (reg 4)") if al_num_eq(i, 4) else i)
+    _sc = (sc if ((sc >= 0) and (sc <= 3)) else raise_err(("Invalid SIB scale log2: " + str(sc))))
+    rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b))
+    rl = xa_reg_lo(x)
+    bl = xa_reg_lo(b)
+    sib = al_wrap((al_wrap((al_wrap((_sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + bl))
+    a1 = (cons(xa_pk3(pfx, 15, 16), acc) if al_num_eq(rex, 64) else cons(xa_pk4(pfx, rex, 15, 16), acc))
+    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
+        return cons(xa_pk2(xa_modrm(0, rl, 4), sib), a1)
+    elif al_truthy(xa_i8_fits(disp)):
+        return cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), a1)
+    else:
+        return cons(xa_pk_u32(xa_chk_i32(disp, "xidx-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), a1))
 
 # Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
 def xa_enc_setcc_raw(cc, dst, acc):

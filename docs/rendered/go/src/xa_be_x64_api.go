@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -298,7 +298,7 @@ func xaBeX64ShSlotTouch(ins any, off any, groot any) any {
 		} else {
 			return nil
 		}
-	case 148, 40, 42, 44, 187, 120:
+	case 148, 40, 42, 44, 187, 196, 197, 120:
 		if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
 			return alSym("use")
 		} else {
@@ -2462,6 +2462,67 @@ func xaBeX64EmitRmw(e any, ctx any, st any) any {
 	}
 }
 
+// Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
+func xaBeX64PredSets(blks any, b any, nb any, bmap any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaBeX64PredSets(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			bmap,
+			xaBeX64PredAdd(b, xaAirOptBlkSuccs(xaAirVBlkAt(blks, b), bmap), acc),
+		)
+	}
+}
+
+// Record block `b` as a predecessor of every successor id in `ss`.
+func xaBeX64PredAdd(b any, ss any, acc any) any {
+	if (ss == nil) {
+		return acc
+	} else {
+		return xaBeX64PredAdd(
+			b,
+			alTail(ss),
+			alPut(acc, alHead(ss), alCons(b, func() any { if alHas(acc, alHead(ss)) { return alGet(acc, alHead(ss)) }; return nil }())),
+		)
+	}
+}
+
+// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
+// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
+// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+func xaBeX64FtAlignM(ord any, blks any, bmap any, alignM any) any {
+	return xaBeX64FtAlignLoop(
+		ord,
+		nil,
+		xaBeX64PredSets(blks, 0, xaAirVNblks(blks), bmap, map[any]any{}),
+		alignM,
+	)
+}
+
+// Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
+func xaBeX64FtAlignLoop(ord any, prev any, pc any, alignM any) any {
+	if (ord == nil) {
+		return alignM
+	} else {
+		bid := alHead(ord)
+		ps := func() any { if alHas(pc, bid) { return alGet(pc, bid) }; return nil }()
+		ft := ((!(prev == nil)) &&
+			pairp(ps) &&
+			(alTail(ps) == nil) &&
+			alEqual(alHead(ps), prev) &&
+			((alignM == nil) || (!(alHas(alignM, bid)))))
+		return xaBeX64FtAlignLoop(
+			alTail(ord),
+			bid,
+			pc,
+			func() any { if alTruthy(ft) { return alPut(func() any { if (alignM == nil) { return map[any]any{} }; return alignM }(), bid, alSym("ft")) }; return alignM }(),
+		)
+	}
+}
+
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 // `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, fnLblMap any, dataMap any, fnLbl any, entryAliases any, noguardP any, blkLblMap any, bmap any, useCntM any, bjoinM any, emitOrd any, target any, cloSelfVids any, cmod1 any, svM any, td any) any {
@@ -2512,7 +2573,7 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 		bmap,
 		useCntM,
 		bjoinM,
-		alTail(layout),
+		xaBeX64FtAlignM(alHead(layout), blks, bmap, alTail(layout)),
 		xaBeX64SavePlanMap(xaAirRaResSavePlan(raRes), map[any]any{}),
 		jtblBlkM,
 		td,

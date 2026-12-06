@@ -2391,7 +2391,39 @@
       (list 0 "xfn_p1c_689") (list 1 0 7) (list 189 0) (list 21))
     ;; 690. P1c: a fractional ALU field (23.5) never reaches the fixnum comparisons of op 190
     (xav-amir-neg "air-mir-neg-p1c-rmw-float-alu" "xfn_p1c_690" 0 t
-      (list 0 "xfn_p1c_690") (list 1 0 7) (list 190 7 0 1 0 23.5) (list 21))))
+      (list 0 "xfn_p1c_690") (list 1 0 7) (list 190 7 0 1 0 23.5) (list 21))
+    ;; 691..694. T18F1: the SSE SIB loads 196 / 197 never take an rsp index, a scale log2 outside 0..3, a missing
+    ;;      operand or a fractional scale.
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-rsp-index" "xfn_t18f1_691" 0 t
+      (list 0 "xfn_t18f1_691") (list 1 0 7) (list 196 0 7 4 0 0) (list 21))
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-scale" "xfn_t18f1_692" 0 t
+      (list 0 "xfn_t18f1_692") (list 1 0 7) (list 197 0 7 6 0 4) (list 21))
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-arity" "xfn_t18f1_693" 0 t
+      (list 0 "xfn_t18f1_693") (list 1 0 7) (list 196 0 7 6 0) (list 21))
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-float-scale" "xfn_t18f1_694" 0 t
+      (list 0 "xfn_t18f1_694") (list 1 0 7) (list 197 0 7 6 0 1.5) (list 21))
+    ;; 695..697. T18F1 Neon review HIGH-2: an SSE SIB load (196) never moves a handler code address (negative 464 with
+    ;;      op 196), a saved rbp read through the thread context's catch frame, or a jump-table word into an XMM register.
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-handler-xmm" "xfn_t18f1_695" 0 t
+      (list 0 "xfn_t18f1_695") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32)
+      (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0)
+      (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
+      (list 71 208 2) (list 70 1 208) (list 4 6 0) (list 196 15 1 6 24 0) (list 80 11 15)
+      (list 4 2 7) (list 4 1 7) (list 1 0 5) (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5)
+      (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg "air-mir-neg-t18f1-sse-sib-frame-xmm" "xfn_t18f1_696" 0 t
+      (list 0 "xfn_t18f1_696") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32)
+      (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0)
+      (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
+      (list 71 208 2) (list 70 1 208) (list 4 6 0) (list 196 15 1 6 8 0) (list 80 10 15)
+      (list 3 10 8 6) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 12) (list 9 "rt_type_err"))
+    (xav-amir-neg-jtbl "air-mir-neg-t18f1-sse-sib-jtbl-xmm" "xfn_t18f1_697" 0 t
+      '(("xjtbl_697" "xjta_697"))
+      (list 0 "xfn_t18f1_697") (list 18 5) (list 1 5 4) (list 20 0) (list 4 1 0) (list 15 10 "xjtbl_697")
+      (list 196 0 10 1 0 0) (list 80 11 0) (list 4 10 7) (list 1 0 5) (list 59 11) (list 4 1 0) (list 10 1 1)
+      (list 5 "ae" "rt_type_err") (list 15 10 "xjtbl_697") (list 44 11 10 1) (list 60 11) (list 0 "xjta_697") (list 4 0 7)
+      (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()

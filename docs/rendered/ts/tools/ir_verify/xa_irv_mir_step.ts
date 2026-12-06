@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 68 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 69 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -115,6 +115,31 @@ function xavAmirStepFpmFast(ins: readonly unknown[], prevIns: unknown, rsp: bigi
   }
 }
 
+/**
+ * True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+ * code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+ * no mark follows (op 95's XMM escape checks, for an unknown offset).
+ */
+export function xavAmirXidxTaintP(fpm: XaiFpMap, rsp: bigint, framed: boolean, b: bigint, i: bigint): boolean {
+  return (
+    (!(xavFpBaseEa(b, rsp, framed, fpm) === null))
+      ? true
+      : (
+        (!(xavFpBaseEa(i, rsp, framed, fpm) === null))
+          ? true
+          : (
+            (!(xavFpmTcProv(fpm, b) === null))
+              ? true
+              : (
+                (!(xavFpmTcProv(fpm, i) === null))
+                  ? true
+                  : al_or(xavAmirLlblRegP(fpm, b), () => xavAmirLlblRegP(fpm, i))
+              )
+          )
+      )
+  );
+}
+
 /** Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants! */
 export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, st: XaiAmirSt, fnName: string, idx: bigint, metaNgc: unknown, isJtblLast: boolean, l2b: XaiStrIntMap, rtTbls: readonly unknown[], codeLbls: XaiStrSet): unknown {
   const op = head(ins);
@@ -218,6 +243,9 @@ export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevV
     (al_truthy(xavAmirLlblRegP(fpm, base)) ||
       al_truthy(xavTcHandlerLoadP(xavFpmTcProv(fpm, base), disp, width))))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": local code label escapes into an XMM register")];
+  } else if ((((op === 196n) || (op === 197n)) &&
+    al_truthy(xavAmirXidxTaintP(fpm, rsp, framed, xavI2(ins), xavI3(ins))))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": frame, thread-context or code-label word escapes into an XMM register")];
   } else if ((al_truthy(isSibWr) && (!(be === null)))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": forbidden SIB store via " + xavRegName(base))];
   } else if ((al_truthy(isSibWr) && (!(xavFpBaseEa(xavI2(ins), rsp, framed, fpm) === null)))) {
@@ -2005,7 +2033,7 @@ function xavAmirPreStepErr(ins: readonly unknown[], op: bigint, st: XaiAmirSt, i
     } else {
       return "";
     }
-  } else if (((op === 187n) &&
+  } else if ((((op === 187n) || (op === 196n) || (op === 197n)) &&
     (!(lrip === null)) &&
     (al_truthy(xavAmirJtblLripP(lrip, xavI2(ins))) || al_truthy(xavAmirJtblLripP(lrip, xavI3(ins)))))) {
     return (fnName + "@" + al_str(idx) + ": unscaled SIB load from a jump table");
@@ -2964,7 +2992,7 @@ export function xavAmirJtblsShapeErr(jtbls: unknown, fnName: string): unknown {
 /**
  * AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
  * nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
- * instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+ * instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
  */
 export function xavAmirShapeErr(fents: unknown): unknown {
   if ((!pairp(fents))) {
@@ -2975,7 +3003,7 @@ export function xavAmirShapeErr(fents: unknown): unknown {
     const okEnt = (al_bool((flen === 5n)) || al_bool((flen === 6n)));
     const ngc = (al_truthy(okEnt) ? nth(1n, fe) : 0n);
     const e = ((!al_truthy(okEnt)) ? null : ((!(numberp(ngc) && (ngc >= 0n) && (ngc <= 2147483647n))) ? (al_str(nth(0n, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + al_str(ngc)) : (() => {
-      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 195n);
+      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 197n);
       if ((!(ie === null))) {
         return ie;
       } else if ((flen === 6n)) {
