@@ -1025,7 +1025,7 @@ xal_contract_term_control(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, 
             case (R_1 =:= nil orelse R_1 =:= []) of
                 true -> nil;
                 false -> case (al_truthy(xaln_tag_p(R_1, str)) andalso ((Hd =:= len) orelse (Hd =:= 'string-length'))) of
-                    true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").utf8ByteSize)"));
+                    true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
                     false -> case ((Hd =:= 'vec-len') andalso (al_car(R_1) =:= bvec)) of
                         true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
                         false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_1)))) orelse
@@ -1172,7 +1172,7 @@ xal_contract_term_core(Expr, Vt, Tsigs, Tenv, ExpectedK) ->
                     false -> al_cons(bool, "false")
                 end;
                 false -> case is_list(Expr) of
-                    true -> al_cons(str, xal_lean_str(Expr));
+                    true -> al_cons(str, xal_lean_bytes(Expr));
                     false -> case (not al_null(xal_t12_symlit_name(Expr))) of
                         true -> al_cons(xal_t12_symset_kind(Expr), ("(AVal.sym " ++ xal_lean_str(xal_t12_symlit_name(Expr)) ++ ")"));
                         false -> case is_atom(Expr) of

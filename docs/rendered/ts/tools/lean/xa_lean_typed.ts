@@ -1587,7 +1587,7 @@ export function xalTypedCaseOneKey(k: unknown, svar: unknown, sk: unknown): unkn
   } else if ((al_eq(sk, sym("int")) && numberp(k) && al_truthy(xalSafeConstForCmp(k, null)))) {
     return ("(" + svar + " = " + ((k < 0n) ? ("(" + al_str(k) + " : Int)") : ("(" + al_str(k) + " : Int)")) + ")");
   } else if ((al_eq(sk, sym("str")) && stringp(k))) {
-    return ("(" + svar + " = " + xalLeanStr(k) + ")");
+    return ("(" + svar + " = " + xalLeanBytes(k) + ")");
   } else if ((al_eq(sk, sym("bool")) && ((k === null) || al_eq(k, true)))) {
     return ("(" + svar + " = " + ((k === null) ? "false" : "true") + ")");
   } else {
@@ -1915,7 +1915,7 @@ export function xalTypedMatchPatCore(pat: unknown, expectedK: unknown, bindK: un
     }
   } else if (stringp(pat)) {
     if (al_equal(expectedK, sym("str"))) {
-      return cons(true, [xalLeanStr(pat), vt]);
+      return cons(true, [xalLeanBytesPat(pat), vt]);
     } else {
       return cons(null, null);
     }
@@ -1948,7 +1948,7 @@ export function xalTypedMatchPatCore(pat: unknown, expectedK: unknown, bindK: un
       } else if ((numberp(q) && al_equal(expectedK, sym("int")))) {
         return cons(true, [xalLeanInt(q), vt]);
       } else if ((stringp(q) && al_equal(expectedK, sym("str")))) {
-        return cons(true, [xalLeanStr(q), vt]);
+        return cons(true, [xalLeanBytesPat(q), vt]);
       } else {
         return cons(null, null);
       }
@@ -3685,7 +3685,7 @@ function xalTypedExprControl(hd: unknown, args: unknown, len_2: unknown, vt: unk
       return null;
     } else if ((al_truthy(xalnTagP(r, sym("str"))) &&
       (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
-      return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"));
+      return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
     } else if ((al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec")))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
     } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
@@ -3867,7 +3867,7 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
       return cons(sym("bool"), "false");
     }
   } else if (stringp(expr)) {
-    return cons(sym("str"), xalLeanStr(expr));
+    return cons(sym("str"), xalLeanBytes(expr));
   } else if ((!(xalT12SymlitName(expr) === null))) {
     return cons(xalT12SymsetKind(expr), ("(AVal.sym " + xalLeanStr(xalT12SymlitName(expr)) + ")"));
   } else if (symbolp(expr)) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 14 fns, 0 structs | 6 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -103,6 +103,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alInt(x any) int64 {
@@ -233,6 +243,7 @@ func xalPrintHelp() any {
 	print("  --file <in.aln>      Input pure Alien source file to translate")
 	print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
 	print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
+	print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
 	print("  --lean <path>        Explicit lean4 binary path for --self-test")
 	print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
 	print("  --stats              Print LEAN stats line")
@@ -299,6 +310,8 @@ func xalParseArgsLoop(args XalStrlist, opts map[string]any) XalRespair {
 			return xalTakeStr(a, rest, opts, "out")
 		} else if alEqual(a, "--module") {
 			return xalTakeStr(a, rest, opts, "module")
+		} else if alEqual(a, "--roots") {
+			return xalTakeStr(a, rest, opts, "roots")
 		} else if alEqual(a, "--lean") {
 			return xalTakeStr(a, rest, opts, "lean")
 		} else if alEqual(a, "--jobs") {
@@ -320,6 +333,36 @@ func xalFormatStats(dcnt any, pureOk any, lcnt any, ms any) any {
 	return alCat("LEAN defuns=", alStr(dcnt), " pure_ok=", func() any { if alTruthy(pureOk) { return "t" }; return "nil" }(), " lean_lines=", alStr(lcnt), " ms=", alStr(ms))
 }
 
+// Splits a `--roots` value at commas, dropping empty segments.
+// local
+func xalSplitCommas(s string, i int64, start int64, acc []string) []string {
+	if (i == alLen(s)) {
+		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
+	} else if (alAt(s, i) == 44) {
+		return xalSplitCommas(
+			s,
+			alWrap((i + 1)),
+			alWrap((i + 1)),
+			func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }(),
+		)
+	} else {
+		return xalSplitCommas(s, alWrap((i + 1)), start, acc)
+	}
+}
+
+// Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
+// local
+func xalParseLispForRoots(src string) XalRespair {
+	r := tryParseLisp(src)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return alCons(nil, alCat("parse error: ", alStr(alAt(r, 1))))
+	} else if alTruthy(xalHasF64P([]any{alAt(r, 1)})) {
+		return alCons(nil, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)")
+	} else {
+		return alCons(true, alAt(r, 1))
+	}
+}
+
 // Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 // !caps: (!io !fs)
 func xalRunExtractFile(opts map[string]any) int64 {
@@ -330,14 +373,25 @@ func xalRunExtractFile(opts map[string]any) int64 {
 		return xalErr(alCat("input file not found: ", inPath))
 	} else {
 		t0 := sysTimeNs()
-		pres := xalParseLispGuarded(readFile(inPath))
+		rootsS := alMapGetOr(opts, "roots", nil)
+		roots := func() any { if (rootsS == nil) { return nil }; return xalSplitCommas(rootsS, 0, 0, nil) }()
+		src := readFile(inPath)
+		pres := func() any {
+			if ((!(rootsS == nil)) && (roots == nil)) {
+				return alCons(nil, "--roots needs at least one name")
+			} else if (roots == nil) {
+				return xalParseLispGuarded(src)
+			} else {
+				return xalParseLispForRoots(src)
+			}
+		}()
 		if (alHead(pres) == nil) {
 			return xalErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
 		} else {
 			modName := alMapGetOr(opts, "module", "AlienExtracted")
 			outPath := alMapGetOr(opts, "out", nil)
 			wantStats := alMapGetOr(opts, "stats", nil)
-			ok, res, dcnt, lcnt := xalTranslateProgram(alTail(pres), modName)
+			ok, res, dcnt, lcnt := xalTranslateProgramRoots(alTail(pres), modName, nil, roots)
 			if (ok == nil) {
 				return xalErr(res)
 			} else {

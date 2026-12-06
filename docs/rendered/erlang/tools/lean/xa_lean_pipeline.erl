@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 200 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 209 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_translate_program_opts/3, xal_translate_program/2, xal_t9c_precheck_raw/1]).
+-export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
 
 %% Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps.
 xal_thread_bad_head_p(Hn) ->
@@ -912,8 +912,155 @@ xal_mnorm_needed_p(E, Pending) ->
         end
     end.
 
+%% Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form.
+% local
+xal_roots_def_name(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        al_pairp(al_cdr(F)) andalso
+        ((al_car(F) =:= def) orelse
+            (al_car(F) =:= 'def-') orelse
+            (al_car(F) =:= defun) orelse
+            (al_car(F) =:= 'defun-local'))) of
+        true ->
+            H = al_car(al_cdr(F)),
+            case is_atom(H) of
+                true -> H;
+                false -> case ((is_list(H) andalso H =/= []) andalso is_atom(al_car(H))) of
+                    true -> al_car(H);
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% Indexes the definitions of a flattened program by name.
+% local
+xal_roots_def_map(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            Nm = xal_roots_def_name(al_car(Forms)),
+            xal_roots_def_map(
+                al_cdr(Forms),
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Acc;
+                    false -> al_put(Acc, Nm, al_car(Forms))
+                end
+            )
+    end.
+
+%% Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
+% local
+xal_roots_matches(Root, Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            K = al_str(al_car(Keys)),
+            Hit = ((K =:= Root) orelse
+                ((al_len(K) > al_len(Root)) andalso
+                    (al_sub(K, al_wrap((al_len(K) - al_wrap((al_len(Root) + 1)))), al_len(K)) =:= ("/" ++ Root)))),
+            xal_roots_matches(
+                Root,
+                al_cdr(Keys),
+                case al_truthy(Hit) of
+                    true -> al_cons(al_car(Keys), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
+% local
+xal_roots_resolve_all(Roots, Keys, Acc) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Ms = xal_roots_matches(al_car(Roots), Keys, nil),
+            case (Ms =:= nil orelse Ms =:= []) of
+                true -> al_cons(nil, ("--roots: no definition named " ++ al_car(Roots)));
+                false -> case (not al_null(al_cdr(Ms))) of
+                    true -> al_cons(nil, ("--roots: ambiguous definition name " ++ al_car(Roots)));
+                    false -> xal_roots_resolve_all(al_cdr(Roots), Keys, al_cons(al_car(Ms), Acc))
+                end
+            end
+    end.
+
+%% Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+%% is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+% local
+xal_roots_close(Stk, Defs, Keep) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Keep;
+        false ->
+            X = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case (is_list(X) andalso X =/= []) of
+                true -> xal_roots_close([al_car(X) | al_cons(al_cdr(X), Rest)], Defs, Keep);
+                false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                    true -> xal_roots_close(xal_rev_append(lists:reverse(xal_vec_to_list(X)), Rest), Defs, Keep);
+                    false -> case (is_atom(X) andalso
+                        (not (X =:= nil orelse X =:= [])) andalso
+                        maps:is_key(X, Defs) andalso
+                        (not maps:is_key(X, Keep))) of
+                        true -> xal_roots_close(al_cons(maps:get(X, Defs, nil), Rest), Defs, al_put(Keep, X, true));
+                        false -> xal_roots_close(Rest, Defs, Keep)
+                    end
+                end
+            end
+    end.
+
+%% Keeps every non-definition form and exactly the definitions reachable from the roots, in source order.
+% local
+xal_roots_filter(Forms, Keep, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = xal_roots_def_name(al_car(Forms)),
+            xal_roots_filter(
+                al_cdr(Forms),
+                Keep,
+                case ((Nm =:= nil orelse Nm =:= []) orelse maps:is_key(Nm, Keep)) of
+                    true -> al_cons(al_car(Forms), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+%% unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+xal_roots_prune(Forms, Roots) ->
+    Defs = xal_roots_def_map(Forms, #{}),
+    xal_let_ok(
+        (resolved(xal_roots_resolve_all(Roots, maps:keys(Defs), nil)))(),
+        begin
+            Keep = xal_roots_close(
+                xal_list_map(fun(K) -> maps:get(K, Defs, nil) end, resolved),
+                Defs,
+                xal_roots_mark(resolved, #{})
+            ),
+            Kept = xal_roots_filter(Forms, Keep, nil),
+            case al_truthy(xal_has_non_utf8_p([Kept])) of
+                true -> al_cons(nil, xal_non_utf8_msg());
+                false -> al_cons(true, Kept)
+            end
+        end
+    ).
+
+%% Seeds the reachability set with the resolved roots themselves.
+% local
+xal_roots_mark(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> xal_roots_mark(al_cdr(Names), al_put(Acc, al_car(Names), true))
+    end.
+
 %% End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 xal_translate_program_opts(Forms0, ModName, UsePre) ->
+    xal_translate_program_roots(Forms0, ModName, UsePre, nil).
+
+%% Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+%% before the purity audit, so only the named definitions and their callees must have a Lean model.
+xal_translate_program_roots(Forms0, ModName, UsePre, Roots) ->
     xal_let_ok_or(
         fun xal_fail_mv4/1,
         (nforms(
@@ -921,7 +1068,12 @@ xal_translate_program_opts(Forms0, ModName, UsePre) ->
                 true -> xal_mnorm_eval(Forms0, nil);
                 false -> al_cons(true, Forms0)
             end
-        ))(a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), tforms(xal_t9c_desugar(mforms)), forms(xal_expand_thread_forms(tforms)), pinfo(xal_verify_purity_and_parse(forms))),
+        ))(a__pc(xal_t9c_precheck_raw(nforms)), mforms(xal_expand_modules(nforms)), tforms(xal_t9c_desugar(mforms)), forms1(xal_expand_thread_forms(tforms)), forms(
+            case (Roots =:= nil orelse Roots =:= []) of
+                true -> al_cons(true, forms1);
+                false -> xal_roots_prune(forms1, Roots)
+            end
+        ), pinfo(xal_verify_purity_and_parse(forms))),
         begin
             Parsed = al_cdr(pinfo),
             {values, Defuns, Tdecls, Laws, DefMap, Tenv, TopOther} = xal_collect_parsed_loop(Parsed, nil, nil, nil, nil, #{}, #{}, #{}, #{}, #{}),
@@ -4032,7 +4184,8 @@ xal_t9c_plain_ret_ty(Hn, Atys, Ctx) ->
                         (Hn =:= "fxor") orelse
                         (Hn =:= "fxxor") orelse
                         (Hn =:= "fxshl") orelse
-                        (Hn =:= "fxshr")) of
+                        (Hn =:= "fxshr") orelse
+                        (Hn =:= "fxmulhi")) of
                         true -> case ((al_at(Ctx, 6) =:= check) andalso (not al_truthy(xal_t9c_all_known_p(Atys)))) of
                             true -> nil;
                             false -> "i64"

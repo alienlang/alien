@@ -743,13 +743,13 @@ xal_pure_special_p(Op) ->
 %% string-append and map accept any count).
 xal_builtin_arity_range(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> al_cons(2, 2);
+        AlCase_1 when AlCase_1 =:= '/'; AlCase_1 =:= mod; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx*'; AlCase_1 =:= 'fx/'; AlCase_1 =:= fxmod; AlCase_1 =:= fxand; AlCase_1 =:= fxor; AlCase_1 =:= fxxor; AlCase_1 =:= fxshl; AlCase_1 =:= fxshr; AlCase_1 =:= fxmulhi; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= '='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'fx='; AlCase_1 =:= eq; AlCase_1 =:= equal; AlCase_1 =:= cons; AlCase_1 =:= nth; AlCase_1 =:= assoc; AlCase_1 =:= member; AlCase_1 =:= 'vec-ref'; AlCase_1 =:= 'i64-vec-make'; AlCase_1 =:= 'i64-vec-ref'; AlCase_1 =:= 'f32-vec-make'; AlCase_1 =:= 'f32-vec-ref'; AlCase_1 =:= 'f32-vec-add'; AlCase_1 =:= 'f32-vec-scale'; AlCase_1 =:= 'i32-vec-make'; AlCase_1 =:= 'i32-vec-ref'; AlCase_1 =:= 'i32-vec-add'; AlCase_1 =:= 'i32-vec-dot'; AlCase_1 =:= 'u8-vec-make'; AlCase_1 =:= 'u8-vec-ref'; AlCase_1 =:= 'map-get'; AlCase_1 =:= 'map-has'; AlCase_1 =:= 'map-del'; AlCase_1 =:= get; AlCase_1 =:= has; AlCase_1 =:= del; AlCase_1 =:= 'char-code-at'; AlCase_1 =:= byte; AlCase_1 =:= at; AlCase_1 =:= 'list-head-or' -> al_cons(2, 2);
         AlCase_2 when AlCase_2 =:= car; AlCase_2 =:= cdr; AlCase_2 =:= cadr; AlCase_2 =:= cddr; AlCase_2 =:= caar; AlCase_2 =:= cdar; AlCase_2 =:= reverse; AlCase_2 =:= length; AlCase_2 =:= null; AlCase_2 =:= 'not'; AlCase_2 =:= pairp; AlCase_2 =:= numberp; AlCase_2 =:= fixnump; AlCase_2 =:= symbolp; AlCase_2 =:= stringp; AlCase_2 =:= vecp; AlCase_2 =:= mapp; AlCase_2 =:= pidp; AlCase_2 =:= 'i64-vecp'; AlCase_2 =:= 'f64-vecp'; AlCase_2 =:= 'f32-vecp'; AlCase_2 =:= 'i32-vecp'; AlCase_2 =:= 'u8-vecp'; AlCase_2 =:= 'vec-len'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-len'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-len'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-len'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-len'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'map-len'; AlCase_2 =:= 'string-length'; AlCase_2 =:= 'symbol-to-string'; AlCase_2 =:= 'string-to-symbol'; AlCase_2 =:= sym; AlCase_2 =:= 'number-to-string'; AlCase_2 =:= str; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= int; AlCase_2 =:= len -> al_cons(1, 1);
         AlCase_3 when AlCase_3 =:= 'vec-set'; AlCase_3 =:= 'i64-vec-set'; AlCase_3 =:= 'f32-vec-set'; AlCase_3 =:= 'i32-vec-set'; AlCase_3 =:= 'u8-vec-set'; AlCase_3 =:= 'u8-vec-find'; AlCase_3 =:= 'map-put'; AlCase_3 =:= put; AlCase_3 =:= substring; AlCase_3 =:= sub; AlCase_3 =:= 'map-get-or'; AlCase_3 =:= 'get-or'; AlCase_3 =:= 'vec-get-or' -> al_cons(3, 3);
         'make-map' -> al_cons(0, 0);
         '-' -> al_cons(1, -1);
         'fx-' -> al_cons(1, 2);
-        _ -> nil
+        _ -> xal_bytes_builtin_arity(Op)
     end.
 
 %% Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
@@ -782,9 +782,9 @@ xal_builtin_arity_problem(Hd, Args) ->
             end
     end.
 
-%% Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-%% bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
-%% boxed vec-make fill have no AVal definition yet).
+%% Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
+%% ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
+%% integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 % local
 % -spec xal_unmodeled_bytes_p(atom()) -> boolean().
 xal_unmodeled_bytes_p(Op) ->
@@ -798,7 +798,7 @@ xal_unmodeled_bytes_p(Op) ->
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
                             case Op of
-                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make' -> true;
+                                AlCase_1 when AlCase_1 =:= 'bytes-f64-at'; AlCase_1 =:= 'bytes-f32-at'; AlCase_1 =:= 'bytes-f64be-at'; AlCase_1 =:= 'bytes-ascii-upcase'; AlCase_1 =:= 'bytes-ascii-downcase'; AlCase_1 =:= 'bytes-xxh32'; AlCase_1 =:= 'bytes-xxh64'; AlCase_1 =:= 'bytes-xxh64-low'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!'; AlCase_1 =:= 'vec-make' -> true;
                                 _ -> nil
                             end
                     end
@@ -823,6 +823,7 @@ xal_pure_builtin_p(Op) ->
         fxxor -> true;
         fxshl -> true;
         fxshr -> true;
+        fxmulhi -> true;
         '<' -> true;
         '>' -> true;
         '<=' -> true;
@@ -927,7 +928,7 @@ xal_pure_builtin_p(Op) ->
         int -> true;
         len -> true;
         at -> true;
-        _ -> nil
+        _ -> xal_bytes_builtin_p(Op)
     end.
 
 %% Recognizes the variadic `&rest` parameter delimiter symbol (case-insensitively).
@@ -1765,7 +1766,8 @@ xal_bang_base_p(S) ->
         (S =:= "f64-vec") orelse
         (S =:= "f32-vec") orelse
         (S =:= "i32-vec") orelse
-        (S =:= "u8-vec")).
+        (S =:= "u8-vec") orelse
+        (S =:= "strbuf")).
 
 %% Recognizes packed numeric vector base type names supporting length-indexed `(T N)` syntax.
 % local
@@ -1874,6 +1876,7 @@ xal_known_type_sym_p(Sym) ->
                 (S =:= "pid") orelse
                 (S =:= "any") orelse
                 (S =:= "val") orelse
+                (S =:= "strbuf") orelse
                 (S =:= "list") orelse
                 (S =:= "pair") orelse
                 (S =:= "fn") orelse

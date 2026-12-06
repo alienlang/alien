@@ -820,6 +820,8 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
                 "aIsI32Vec"
             } else if (s == "u8-vec") {
                 "aIsU8Vec"
+            } else if (s == "strbuf") {
+                "aIsStrbuf"
             } else if ((!smap.is_none()) && smap.contains_key(ty)) {
                 xal_struct_guard_pred(ty, smap.get(ty))
             } else if ((!dmap.is_none()) && dmap.contains_key(ty)) {
@@ -1171,7 +1173,7 @@ pub fn xal_builtin_unary(op: Val) -> Val {
     } else if __xar_case_k == sym("u8-vecp") {
         "aU8VecP"
     } else {
-        None
+        xal_bytes_builtin_unary(op)
     }
 }
 
@@ -1198,6 +1200,8 @@ pub fn xal_builtin_binary(op: Val) -> Val {
         "aFxShl"
     } else if __xar_case_k == sym("fxshr") {
         "aFxShr"
+    } else if __xar_case_k == sym("fxmulhi") {
+        "aFxMulHi"
     } else if __xar_case_k == sym("<") {
         "aLt"
     } else if __xar_case_k == sym(">") {
@@ -1277,7 +1281,7 @@ pub fn xal_builtin_binary(op: Val) -> Val {
     } else if __xar_case_k == sym("u8-vec-ref") {
         "aU8VecRef"
     } else {
-        None
+        xal_bytes_builtin_binary(op)
     }
 }
 
@@ -1494,7 +1498,7 @@ fn xal_emit_expr_primitives(hd: Val, args: Val, nf: Val, int_vars: Val, tenv: Va
     } else if (al_eq(hd, sym("string-append")) || al_eq(hd, sym("cat"))) {
         let es = xal_emit_expr_list(args, nf, int_vars, tenv, bvars, None);
         if es.is_none() {
-            "(AVal.str \"\")"
+            "(AVal.str [])"
         } else if tail(es).is_none() {
             head(es)
         } else {
@@ -1578,7 +1582,7 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
     } else if numberp(expr) {
         concat("(AVal.int ", xal_lean_int(expr), ")")
     } else if stringp(expr) {
-        concat("(AVal.str ", xal_lean_str(expr), ")")
+        concat("(AVal.str ", xal_lean_bytes(expr), ")")
     } else if symbolp(expr) {
         if ((!int_vars.is_none()) && al_truthy(&(member(expr, int_vars)))) {
             concat("(AVal.int ", xal_lean_var(expr), ")")
@@ -1627,6 +1631,8 @@ pub fn xal_fx_bin_int_fn(op: Val) -> Val {
         "aFxShlInt"
     } else if __xar_case_k == sym("fxshr") {
         "aFxShrInt"
+    } else if __xar_case_k == sym("fxmulhi") {
+        "aFxMulHiInt"
     } else {
         None
     }
@@ -2166,7 +2172,11 @@ pub fn xal_kind_lean_type_inner(k: Val, top_p: Val) -> Val {
     } else if (al_eq(k, sym("bool")) || al_eq(k, sym("tbool"))) {
         "Bool"
     } else if al_eq(k, sym("str")) {
-        "String"
+        if al_truthy(&(top_p)) {
+            "List UInt8"
+        } else {
+            "(List UInt8)"
+        }
     } else if al_eq(k, sym("aval")) {
         "AVal"
     } else if (al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))) {
@@ -2248,7 +2258,11 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             } else if (s == "bool") {
                 "Bool"
             } else if ((s == "str") || (s == "string")) {
-                "String"
+                if al_truthy(&(top_p)) {
+                    "List UInt8"
+                } else {
+                    "(List UInt8)"
+                }
             } else if ((s == "f64") || (s == "float")) {
                 "Float"
             } else if ((s == "i64-vec") || (s == "i32-vec") || (s == "u8-vec")) {

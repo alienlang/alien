@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 14 fns, 0 structs | 6 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xal_run_self_test_in/2, xal_run_self_test/1, xal_print_help/0, xal_default_opts/0, xal_take_str/4, xal_parse_jobs_str/1, xal_take_jobs/2, xal_parse_args_loop/2, xal_format_stats/4, xal_run_extract_file/1, xa_cli_main/0]).
@@ -108,6 +108,7 @@ xal_print_help() ->
     print("  --file <in.aln>      Input pure Alien source file to translate"),
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)"),
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)"),
+    print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)"),
     print("  --lean <path>        Explicit lean4 binary path for --self-test"),
     print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)"),
     print("  --stats              Print LEAN stats line"),
@@ -171,17 +172,20 @@ xal_parse_args_loop(Args, Opts) ->
                         true -> xal_take_str(A, Rest, Opts, "out");
                         false -> case (A =:= "--module") of
                             true -> xal_take_str(A, Rest, Opts, "module");
-                            false -> case (A =:= "--lean") of
-                                true -> xal_take_str(A, Rest, Opts, "lean");
-                                false -> case (A =:= "--jobs") of
-                                    true -> xal_take_jobs(Rest, Opts);
-                                    false -> case (A =:= "--stats") of
-                                        true -> xal_parse_args_loop(Rest, al_put(Opts, "stats", true));
-                                        false -> case (A =:= "--self-test") of
-                                            true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
-                                            false -> case (A =:= "--") of
-                                                true -> al_cons(true, Opts);
-                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                            false -> case (A =:= "--roots") of
+                                true -> xal_take_str(A, Rest, Opts, "roots");
+                                false -> case (A =:= "--lean") of
+                                    true -> xal_take_str(A, Rest, Opts, "lean");
+                                    false -> case (A =:= "--jobs") of
+                                        true -> xal_take_jobs(Rest, Opts);
+                                        false -> case (A =:= "--stats") of
+                                            true -> xal_parse_args_loop(Rest, al_put(Opts, "stats", true));
+                                            false -> case (A =:= "--self-test") of
+                                                true -> xal_parse_args_loop(Rest, al_put(Opts, "self-test", true));
+                                                false -> case (A =:= "--") of
+                                                    true -> al_cons(true, Opts);
+                                                    false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                end
                                             end
                                         end
                                     end
@@ -200,6 +204,42 @@ xal_format_stats(Dcnt, PureOk, Lcnt, Ms) ->
     false -> "nil"
 end ++ " lean_lines=" ++ al_str(Lcnt) ++ " ms=" ++ al_str(Ms)).
 
+%% Splits a `--roots` value at commas, dropping empty segments.
+% local
+% -spec xal_split_commas(string(), integer(), integer(), list(string())) -> list(string()).
+xal_split_commas(S, I, Start, Acc) ->
+    case (I =:= al_len(S)) of
+        true -> lists:reverse(case (I > Start) of
+    true -> al_cons(al_sub(S, Start, I), Acc);
+    false -> Acc
+end);
+        false -> case (al_at(S, I) =:= 44) of
+            true -> xal_split_commas(
+                S,
+                al_wrap((I + 1)),
+                al_wrap((I + 1)),
+                case (I > Start) of
+                    true -> al_cons(al_sub(S, Start, I), Acc);
+                    false -> Acc
+                end
+            );
+            false -> xal_split_commas(S, al_wrap((I + 1)), Start, Acc)
+        end
+    end.
+
+%% Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
+% local
+% -spec xal_parse_lisp_for_roots(string()) -> xal_respair().
+xal_parse_lisp_for_roots(Src) ->
+    R = al_try_parse_lisp(Src),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> al_cons(nil, ("parse error: " ++ al_str(al_at(R, 1))));
+        false -> case al_truthy(xal_has_f64_p([al_at(R, 1)])) of
+            true -> al_cons(nil, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+            false -> al_cons(true, al_at(R, 1))
+        end
+    end.
+
 %% Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 % !caps: (!io !fs)
 % -spec xal_run_extract_file(#{string() => any()}) -> integer().
@@ -210,14 +250,26 @@ xal_run_extract_file(Opts) ->
         false -> case (not al_truthy(xal_regular_file_p(InPath))) of
             true -> xal_err(("input file not found: " ++ InPath));
             false -> T0 = sys_time_ns(),
-            Pres = xal_parse_lisp_guarded(read_file(InPath)),
+            RootsS = al_map_get_or(Opts, "roots", nil),
+            Roots = case (RootsS =:= nil orelse RootsS =:= []) of
+                true -> nil;
+                false -> xal_split_commas(RootsS, 0, 0, nil)
+            end,
+            Src = read_file(InPath),
+            Pres = case ((not (RootsS =:= nil orelse RootsS =:= [])) andalso (Roots =:= nil orelse Roots =:= [])) of
+                true -> al_cons(nil, "--roots needs at least one name");
+                false -> case (Roots =:= nil orelse Roots =:= []) of
+                    true -> xal_parse_lisp_guarded(Src);
+                    false -> xal_parse_lisp_for_roots(Src)
+                end
+            end,
             case al_null(al_car(Pres)) of
                 true -> xal_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
                 false ->
                     ModName = al_map_get_or(Opts, "module", "AlienExtracted"),
                     OutPath = al_map_get_or(Opts, "out", nil),
                     WantStats = al_map_get_or(Opts, "stats", nil),
-                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program(al_cdr(Pres), ModName),
+                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(al_cdr(Pres), ModName, nil, Roots),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> xal_err(Res);
                         false ->
@@ -308,6 +360,9 @@ al_map_get_or(M, K, D) when is_map(M) ->
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
 
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
+
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
     Len = length(L),
@@ -320,6 +375,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
