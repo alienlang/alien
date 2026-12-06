@@ -496,6 +496,7 @@ typedef void (*AlienKernelGridFn)(uint32_t bx_start, uint32_t bx_end,
 #include "rt_device_abi.h"
 
 #define RT_XFORM_MAX_FNS 24
+#define RT_VIT_MAX_FNS 48
 
 typedef struct {
     void *dl_handle;
@@ -715,6 +716,11 @@ typedef struct {
     CUfunction l3_fn[16], sv_fn[13];
     bool sv_force_l3;
     void (*serve_prior_teardown)(void *st);
+    /* Fused ViT-B/16 kernel pack (rt_cuda_vit_fused.h), unloaded by a chained late teardown. */
+    CUmodule vit_mod;
+    CUfunction vit_fn[RT_VIT_MAX_FNS];
+    void (*vit_prior_teardown)(void *st);
+    void *vit_gemm; /* VIT_GEMM tuned cuBLASLt descriptor cache (rt_cuda_vit_fused.h) */
     /* CR5-W1: block-tiled column reduction kernels (rt_cuda_colred.h RT_COLRED_FN_*). */
     CUmodule colred_mod;
     CUfunction fn_colred[5]; /* RT_COLRED_NFN */
