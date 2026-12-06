@@ -406,6 +406,22 @@ function xaireCallRtNumStr(rname: string, vals: XaaeAnyList, st: XaaeState): unk
           )
         );
       }
+      case "rt_b_list_to_vec":
+      {
+        return xaireReqArity(
+          1n,
+          "rt_b_list_to_vec",
+          vals,
+          xaireOkStar(
+            (elems(xaireFlattenApplyTail(nth(0n, vals), dgen, mem, null)))(),
+            (
+              (xaireListLen(elems) > 33554432n)
+                ? xaireTrap("bounds", "rt_b_list_to_vec: vector size out of range")
+                : [true, [xaireWrapArena(xaireListToVec(elems), astk)]]
+            )
+          )
+        );
+      }
       case "rt_b_vec_len":
       case "rt_b_length":
       {

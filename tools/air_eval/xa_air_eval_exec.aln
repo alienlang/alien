@@ -134,6 +134,12 @@
        (xaire-req-arity 2 "rt_b_vec_make" vals
          (xaire-ok* ((dn (xaire-deref-mem (nth 0 vals) dgen mem)))
            (xaire-packed-apply "rt_b_vec_make" vec-make (list dn (nth 1 vals)) astk mem))))
+      ("rt_b_list_to_vec"
+       (xaire-req-arity 1 "rt_b_list_to_vec" vals
+         (xaire-ok* ((elems (xaire-flatten-apply-tail (nth 0 vals) dgen mem nil)))
+           (if (fx> (xaire-list-len elems) 33554432)
+             (xaire-trap "bounds" "rt_b_list_to_vec: vector size out of range")
+             (values t (list (xaire-wrap-arena (xaire-list-to-vec elems) astk)))))))
       (("rt_b_vec_len" "rt_b_length")
        (xaire-req-arity 1 rname vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))

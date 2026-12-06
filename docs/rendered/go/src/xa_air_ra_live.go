@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -168,6 +168,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alNarrow[T any](x any) T {
@@ -3987,6 +3988,381 @@ func xaAirRaRngBuild(rord any, blks any, liveIn any, liveOut any, blkSpans any) 
 	return alCons(alHead(r), xaAirRaSortCar(alTail(r)))
 }
 
+// Opens runs in `rh` for every vreg of `vids` at `hi`, initializing `emax` (`rh[nv+v]`) if not yet higher.
+// local
+// !unique: rh: !i64-vec, -> !i64-vec
+func xaAirRaRngdOpenVids(vids any, hi int64, nv int64, rh []int64) []int64 {
+	if (vids == nil) {
+		return rh
+	} else {
+		v := alHead(vids)
+		if (alVecRef(rh, v) >= 0) {
+			return xaAirRaRngdOpenVids(alTail(vids), hi, nv, rh)
+		} else {
+			var rh1 []int64 = i64VecSet(rh, v, hi) // !unique
+			ek := alWrap((nv + v))
+			return xaAirRaRngdOpenVids(
+				alTail(vids),
+				hi,
+				nv,
+				func() any { if (alVecRef(rh1, ek) < hi) { return i64VecSet(rh1, ek, hi) }; return rh1 }(),
+			)
+		}
+	}
+}
+
+// Closes live-in vregs `a` at `bs` (entry boundary, skipping `params` already closed by `xa-air-ra-rngd-params`).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdCloseIns(a any, bs int64, params any, nv int64, nxt any, ctx any, rh []int64, rr []any) any {
+	if (a == nil) {
+		return xaAirRaRngdBlks(nxt, nv, ctx, rh, rr)
+	} else {
+		v := alHead(a)
+		if ((!(params == nil)) && alTruthy(xaAirRaMemqInt(v, params))) {
+			return xaAirRaRngdCloseIns(alTail(a), bs, params, nv, nxt, ctx, rh, rr)
+		} else {
+			oh := alVecRef(rh, v)
+			if (oh >= 0) {
+				return xaAirRaRngdCloseIns(
+					alTail(a),
+					bs,
+					params,
+					nv,
+					nxt,
+					ctx,
+					i64VecSet(rh, v, -1),
+					vecSet(rr, v, xaAirRaRngAdd(bs, oh, alVecRef(rr, v))),
+				)
+			} else {
+				rs := alVecRef(rr, v)
+				if (pairp(rs) && (alHead(alHead(rs)) <= bs) && (bs <= alTail(alHead(rs)))) {
+					return xaAirRaRngdCloseIns(alTail(a), bs, params, nv, nxt, ctx, rh, rr)
+				} else {
+					ek := alWrap((nv + v))
+					return xaAirRaRngdCloseIns(
+						alTail(a),
+						bs,
+						params,
+						nv,
+						nxt,
+						ctx,
+						func() any { if (alVecRef(rh, ek) < bs) { return i64VecSet(rh, ek, bs) }; return rh }(),
+						vecSet(rr, v, xaAirRaRngAdd(bs, bs, rs)),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Merges sorted live-in `a` and predecessor live-out `b` at block boundary `bs` (previous block ends at `hi = bs - 1`).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdBoundary(a any, b any, bs int64, hi int64, params any, nv int64, nxt any, ctx any, rh []int64, rr []any) any {
+	if (a == nil) {
+		return xaAirRaRngdBlks(nxt, nv, ctx, xaAirRaRngdOpenVids(b, hi, nv, rh), rr)
+	} else if (b == nil) {
+		return xaAirRaRngdCloseIns(a, bs, params, nv, nxt, ctx, rh, rr)
+	} else if (alHead(a) == alHead(b)) {
+		v := alHead(a)
+		if ((!(params == nil)) && alTruthy(xaAirRaMemqInt(v, params)) && (alVecRef(rh, v) < 0)) {
+			var rh1 []int64 = i64VecSet(rh, v, hi) // !unique
+			ek := alWrap((nv + v))
+			return xaAirRaRngdBoundary(
+				alTail(a),
+				alTail(b),
+				bs,
+				hi,
+				params,
+				nv,
+				nxt,
+				ctx,
+				func() any { if (alVecRef(rh1, ek) < hi) { return i64VecSet(rh1, ek, hi) }; return rh1 }(),
+				rr,
+			)
+		} else {
+			return xaAirRaRngdBoundary(alTail(a), alTail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+		}
+	} else if (alHead(a) < alHead(b)) {
+		v := alHead(a)
+		if ((!(params == nil)) && alTruthy(xaAirRaMemqInt(v, params))) {
+			return xaAirRaRngdBoundary(alTail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+		} else {
+			oh := alVecRef(rh, v)
+			if (oh >= 0) {
+				return xaAirRaRngdBoundary(
+					alTail(a),
+					b,
+					bs,
+					hi,
+					params,
+					nv,
+					nxt,
+					ctx,
+					i64VecSet(rh, v, -1),
+					vecSet(rr, v, xaAirRaRngAdd(bs, oh, alVecRef(rr, v))),
+				)
+			} else {
+				rs := alVecRef(rr, v)
+				if (pairp(rs) && (alHead(alHead(rs)) <= bs) && (bs <= alTail(alHead(rs)))) {
+					return xaAirRaRngdBoundary(alTail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+				} else {
+					ek := alWrap((nv + v))
+					return xaAirRaRngdBoundary(
+						alTail(a),
+						b,
+						bs,
+						hi,
+						params,
+						nv,
+						nxt,
+						ctx,
+						func() any { if (alVecRef(rh, ek) < bs) { return i64VecSet(rh, ek, bs) }; return rh }(),
+						vecSet(rr, v, xaAirRaRngAdd(bs, bs, rs)),
+					)
+				}
+			}
+		}
+	} else {
+		v := alHead(b)
+		if (alVecRef(rh, v) >= 0) {
+			return xaAirRaRngdBoundary(a, alTail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+		} else {
+			var rh1 []int64 = i64VecSet(rh, v, hi) // !unique
+			ek := alWrap((nv + v))
+			return xaAirRaRngdBoundary(
+				a,
+				alTail(b),
+				bs,
+				hi,
+				params,
+				nv,
+				nxt,
+				ctx,
+				func() any { if (alVecRef(rh1, ek) < hi) { return i64VecSet(rh1, ek, hi) }; return rh1 }(),
+				rr,
+			)
+		}
+	}
+}
+
+// Dispatches to entry close-ins or inter-block boundary after closing block parameters.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdAfterParams(nv int64, bctx any, ctx any, rh []int64, rr []any) any {
+	bs := alVecRef(bctx, 0)
+	params := alVecRef(bctx, 1)
+	nxt := alVecRef(bctx, 2)
+	ins := alVecRef(alVecRef(ctx, 1), alVecRef(bctx, 3))
+	if (nxt == nil) {
+		return xaAirRaRngdCloseIns(ins, bs, params, nv, nxt, ctx, rh, rr)
+	} else {
+		return xaAirRaRngdBoundary(
+			ins,
+			alVecRef(alVecRef(ctx, 2), alHead(nxt)),
+			bs,
+			alWrap((bs - 1)),
+			params,
+			nv,
+			nxt,
+			ctx,
+			rh,
+			rr,
+		)
+	}
+}
+
+// Closes block parameters `ps` at `[bs, bs+1]` in `rh`/`rr` and continues to the block boundary.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdParams(ps any, bs int64, nv int64, bctx any, ctx any, rh []int64, rr []any) any {
+	if (ps == nil) {
+		return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr)
+	} else {
+		v := alHead(ps)
+		oh := alVecRef(rh, v)
+		if (oh >= 0) {
+			return xaAirRaRngdParams(
+				alTail(ps),
+				bs,
+				nv,
+				bctx,
+				ctx,
+				i64VecSet(rh, v, -1),
+				vecSet(rr, v, xaAirRaRngAdd(bs, oh, alVecRef(rr, v))),
+			)
+		} else {
+			rs := alVecRef(rr, v)
+			hi0 := alWrap((bs + 1))
+			if (pairp(rs) && (alHead(alHead(rs)) <= bs) && (hi0 <= alTail(alHead(rs)))) {
+				return xaAirRaRngdParams(alTail(ps), bs, nv, bctx, ctx, rh, rr)
+			} else {
+				ek := alWrap((nv + v))
+				return xaAirRaRngdParams(
+					alTail(ps),
+					bs,
+					nv,
+					bctx,
+					ctx,
+					func() any { if (alVecRef(rh, ek) < hi0) { return i64VecSet(rh, ek, hi0) }; return rh }(),
+					vecSet(rr, v, xaAirRaRngAdd(bs, hi0, rs)),
+				)
+			}
+		}
+	}
+}
+
+// Walks one block's instructions backward, updating `rh` and `rr` directly in place (zero HAMT or local-map churn).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdInsts(minsts []any, i int64, defs any, uses any, ipos int64, nv int64, bctx any, ctx any, rh []int64, rr []any) any {
+	if pairp(defs) {
+		d := alHead(defs)
+		vid := alVecRef(d, 1)
+		p := func() any { if alEq(alVecRef(d, 2), alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
+		oh := alVecRef(rh, vid)
+		if (oh >= 0) {
+			return xaAirRaRngdInsts(
+				minsts,
+				i,
+				alTail(defs),
+				uses,
+				ipos,
+				nv,
+				bctx,
+				ctx,
+				i64VecSet(rh, vid, -1),
+				vecSet(rr, vid, xaAirRaRngAdd(p, oh, alVecRef(rr, vid))),
+			)
+		} else {
+			rs := alVecRef(rr, vid)
+			if (pairp(rs) && (alHead(alHead(rs)) <= p) && (p <= alTail(alHead(rs)))) {
+				return xaAirRaRngdInsts(minsts, i, alTail(defs), uses, ipos, nv, bctx, ctx, rh, rr)
+			} else {
+				ek := alWrap((nv + vid))
+				return xaAirRaRngdInsts(
+					minsts,
+					i,
+					alTail(defs),
+					uses,
+					ipos,
+					nv,
+					bctx,
+					ctx,
+					func() any { if (alVecRef(rh, ek) < p) { return i64VecSet(rh, ek, p) }; return rh }(),
+					vecSet(rr, vid, xaAirRaRngAdd(p, p, rs)),
+				)
+			}
+		}
+	} else if pairp(uses) {
+		vid := alVecRef(alHead(uses), 1)
+		if (alVecRef(rh, vid) >= 0) {
+			return xaAirRaRngdInsts(minsts, i, nil, alTail(uses), ipos, nv, bctx, ctx, rh, rr)
+		} else {
+			var rh1 []int64 = i64VecSet(rh, vid, ipos) // !unique
+			ek := alWrap((nv + vid))
+			return xaAirRaRngdInsts(
+				minsts,
+				i,
+				nil,
+				alTail(uses),
+				ipos,
+				nv,
+				bctx,
+				ctx,
+				func() any { if (alVecRef(rh1, ek) < ipos) { return i64VecSet(rh1, ek, ipos) }; return rh1 }(),
+				rr,
+			)
+		}
+	} else if (i <= 0) {
+		params := alVecRef(bctx, 1)
+		if (params == nil) {
+			return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr)
+		} else {
+			return xaAirRaRngdParams(params, alVecRef(bctx, 0), nv, bctx, ctx, rh, rr)
+		}
+	} else {
+		j := alWrap((i - 1))
+		mi := alVecRef(minsts, j)
+		return xaAirRaRngdInsts(
+			minsts,
+			j,
+			alVecRef(mi, 2),
+			alVecRef(mi, 1),
+			alWrap((ipos - 2)),
+			nv,
+			bctx,
+			ctx,
+			rh,
+			rr,
+		)
+	}
+}
+
+// Walks reversed block order `rord` threading in-place `rh` (`!i64-vec`) and `rr` (`!vec`); returns `(vec 'dense nv rh rr)`.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+func xaAirRaRngdBlks(rord any, nv int64, ctx any, rh []int64, rr []any) any {
+	if (rord == nil) {
+		return []any{alSym("dense"), nv, rh, rr}
+	} else {
+		bid := alHead(rord)
+		nxt := alTail(rord)
+		bs := alHead(alGet(alVecRef(ctx, 3), bid))
+		blk := alVecRef(alVecRef(ctx, 0), bid)
+		minsts := alVecRef(blk, 4)
+		n := alLen(minsts)
+		params := alVecRef(blk, 3)
+		bctx := []any{bs, params, nxt, bid}
+		if (n > 0) {
+			return xaAirRaRngdInsts(
+				minsts,
+				n,
+				nil,
+				nil,
+				alWrap((bs + alWrap((2 * alWrap((n + 1)))))),
+				nv,
+				bctx,
+				ctx,
+				rh,
+				rr,
+			)
+		} else if (params == nil) {
+			return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr)
+		} else {
+			return xaAirRaRngdParams(params, bs, nv, bctx, ctx, rh, rr)
+		}
+	}
+}
+
+// Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`.
+func xaAirRaRngdBuild(rord any, blks any, liveIn any, liveOut any, blkSpans any, nv any) any {
+	b0 := alHead(rord)
+	ctx := []any{blks, liveIn, liveOut, blkSpans}
+	var rh0 []int64 = xaAirRaRngdOpenVids(
+		alVecRef(liveOut, b0),
+		alWrap((alTail(alGet(blkSpans, b0)) - 1)),
+		nv,
+		i64VecMake(alWrap((2 * nv)), -1),
+	) // !unique
+	return alCons(xaAirRaRngdBlks(rord, nv, ctx, rh0, alApply(vec, xaAirRaLxNils(nv, nil))), nil)
+}
+
+// Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1).
+func xaAirRaRngJoinDense(dr any, vid any) any {
+	nv := alVecRef(dr, 1)
+	rh := alVecRef(dr, 2)
+	em := alVecRef(rh, alWrap((nv + vid)))
+	if (em < 0) {
+		return nil
+	} else {
+		oh := alVecRef(rh, vid)
+		rs := alVecRef(alVecRef(dr, 3), vid)
+		return alCons(func() any { if (oh >= 0) { return xaAirRaRngAdd(0, oh, rs) }; return rs }(), em)
+	}
+}
+
 // Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
 func xaAirRaRngUnion(a any, b any, acc any) any {
 	if ((a == nil) && (b == nil)) {
@@ -4574,7 +4950,6 @@ func xaAirRaIvBuildListLoop(vregs []any, i int64, n int64, spans any, arenaM any
 		vr := alVecRef(vregs, i)
 		vid := alVecRef(vr, 0)
 		rep := alVecRef(vr, 2)
-		rent := func() any { if (rng == nil) { return nil }; return alGet(rng, vid) }()
 		lP := alAnd(zipP, func() any { return (pairp(le) && (alHead(alHead(le)) == vid)) })
 		locs := func() any {
 			if alTruthy(lP) {
@@ -4585,7 +4960,15 @@ func xaAirRaIvBuildListLoop(vregs []any, i int64, n int64, spans any, arenaM any
 				return alGet(le, vid)
 			}
 		}()
-		rj := func() any { if (rng == nil) { return nil }; return xaAirRaRngJoin(rent, locs) }()
+		rj := func() any {
+			if (rng == nil) {
+				return nil
+			} else if vecp(rng) {
+				return xaAirRaRngJoinDense(rng, vid)
+			} else {
+				return xaAirRaRngJoin(alGet(rng, vid), locs)
+			}
+		}()
 		rr := func() any { if (rj == nil) { return nil }; return alHead(rj) }()
 		sph := func() any { if (rng == nil) { return alGet(spans, vid) }; return nil }()
 		s := func() any {
@@ -4772,6 +5155,7 @@ func xaAirRaBuildIntervalsCore(mfn any, order any, liveIn any, liveOut any, sing
 // When `has-arena-p` is nil, skips the whole-function arena-CFG scan.
 func xaAirRaBuildIntervalsTgtOpt(mfn any, order any, liveIn any, liveOut any, singleBlkP any, target any, hasArenaP any) any {
 	vregs := alVecRef(mfn, 2)
+	nv := alLen(vregs)
 	blks := alVecRef(mfn, 3)
 	acfg := func() any {
 		if (!alTruthy(hasArenaP)) {
@@ -4823,7 +5207,18 @@ func xaAirRaBuildIntervalsTgtOpt(mfn any, order any, liveIn any, liveOut any, si
 	aeList := alVecRef(wres, 8)
 	fclobList := alVecRef(wres, 9)
 	blkSpans := alVecRef(wres, 10)
-	rngs := func() any { if alTruthy(singleBlkP) { return nil }; return xaAirRaRngBuild(reverse(order), blks, liveIn, liveOut, blkSpans) }()
+	rngs := func() any {
+		if alTruthy(singleBlkP) {
+			return nil
+		} else if ((!(target == nil)) &&
+			(nv > 0) &&
+			(nv <= 4000) &&
+			alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, nv))) {
+			return xaAirRaRngdBuild(reverse(order), blks, liveIn, liveOut, blkSpans, nv)
+		} else {
+			return xaAirRaRngBuild(reverse(order), blks, liveIn, liveOut, blkSpans)
+		}
+	}()
 	rng := func() any { if alTruthy(singleBlkP) { return nil }; return alHead(rngs) }()
 	segs := func() any { if alTruthy(singleBlkP) { return nil }; return alTail(rngs) }()
 	spans1 := func() any {
@@ -4849,8 +5244,7 @@ func xaAirRaBuildIntervalsTgtOpt(mfn any, order any, liveIn any, liveOut any, si
 	fixedEv := xaAirRaSortCar(reverse(alVecRef(wres, 1)))
 	tiedEv := xaAirRaSortCar(reverse(alVecRef(wres, 2)))
 	tied2Ev := xaAirRaSortCar(reverse(alVecRef(wres, 17)))
-	croots := xaAirRaCcRoots(alVecRef(wres, 11), alVecRef(wres, 15), alVecRef(wres, 14), alLen(vregs))
-	nv := alLen(vregs)
+	croots := xaAirRaCcRoots(alVecRef(wres, 11), alVecRef(wres, 15), alVecRef(wres, 14), nv)
 	hasArena := (alLen(arenaM) > 0)
 	hasMs := (alLen(mustSpillM) > 0)
 	ivs0 := xaAirRaIvBuildListLoop(

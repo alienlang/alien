@@ -236,6 +236,18 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                     xaire_packed_apply("rt_b_vec_make", 'vec-make', [dn, al_nth(1, Vals)], astk, mem)
                 )
             );
+            "rt_b_list_to_vec" -> xaire_req_arity(
+                1,
+                "rt_b_list_to_vec",
+                Vals,
+                xaire_ok_star_(
+                    (elems(xaire_flatten_apply_tail(al_nth(0, Vals), dgen, mem, nil)))(),
+                    case (xaire_list_len(elems) > 33554432) of
+                        true -> xaire_trap("bounds", "rt_b_list_to_vec: vector size out of range");
+                        false -> {values, true, [xaire_wrap_arena(xaire_list_to_vec(elems), astk)]}
+                    end
+                )
+            );
             AlCase_4 when AlCase_4 =:= "rt_b_vec_len"; AlCase_4 =:= "rt_b_length" -> xaire_req_arity(
                 1,
                 Rname,

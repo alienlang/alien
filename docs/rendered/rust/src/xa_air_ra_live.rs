@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2809,6 +2809,227 @@ pub fn xa_air_ra_rng_build(rord: Val, blks: Val, live_in: Val, live_out: Val, bl
     cons(head(r), xa_air_ra_sort_car(tail(r)))
 }
 
+/// Opens runs in `rh` for every vreg of `vids` at `hi`, initializing `emax` (`rh[nv+v]`) if not yet higher.
+// local
+// !unique: rh: !i64-vec, -> !i64-vec
+fn xa_air_ra_rngd_open_vids(vids: Val, hi: i64, nv: i64, rh: Vec<i64>) -> Vec<i64> {
+    if vids.is_none() {
+        rh
+    } else {
+        let v = head(vids);
+        if (al_vec_ref(rh, v) >= 0) {
+            xa_air_ra_rngd_open_vids(tail(vids), hi, nv, rh)
+        } else {
+            let rh1: Vec<i64> = i64_vec_set(rh, v, hi); // !unique
+            let ek = al_wrap((nv + v));
+            xa_air_ra_rngd_open_vids(tail(vids), hi, nv, (if (al_vec_ref(rh1, ek) < hi) { i64_vec_set(rh1, ek, hi) } else { rh1 }))
+        }
+    }
+}
+
+/// Closes live-in vregs `a` at `bs` (entry boundary, skipping `params` already closed by `xa-air-ra-rngd-params`).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_close_ins(a: Val, bs: i64, params: Val, nv: i64, nxt: Val, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    if a.is_none() {
+        xa_air_ra_rngd_blks(nxt, nv, ctx, rh, rr)
+    } else {
+        let v = head(a);
+        if ((!params.is_none()) && al_truthy(&(xa_air_ra_memq_int(v, params)))) {
+            xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, rh, rr)
+        } else {
+            let oh = al_vec_ref(rh, v);
+            if (oh >= 0) {
+                xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+            } else {
+                let rs = al_vec_ref(rr, v);
+                if (pairp(rs) && (head(head(rs)) <= bs) && (bs <= tail(head(rs)))) {
+                    xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, rh, rr)
+                } else {
+                    let ek = al_wrap((nv + v));
+                    xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, (if (al_vec_ref(rh, ek) < bs) { i64_vec_set(rh, ek, bs) } else { rh }), vec_set(rr, v, xa_air_ra_rng_add(bs, bs, rs)))
+                }
+            }
+        }
+    }
+}
+
+/// Merges sorted live-in `a` and predecessor live-out `b` at block boundary `bs` (previous block ends at `hi = bs - 1`).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_boundary(a: Val, b: Val, bs: i64, hi: i64, params: Val, nv: i64, nxt: Val, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    if a.is_none() {
+        xa_air_ra_rngd_blks(nxt, nv, ctx, xa_air_ra_rngd_open_vids(b, hi, nv, rh), rr)
+    } else if b.is_none() {
+        xa_air_ra_rngd_close_ins(a, bs, params, nv, nxt, ctx, rh, rr)
+    } else if (head(a) == head(b)) {
+        let v = head(a);
+        if ((!params.is_none()) && al_truthy(&(xa_air_ra_memq_int(v, params))) && (al_vec_ref(rh, v) < 0)) {
+            let rh1: Vec<i64> = i64_vec_set(rh, v, hi); // !unique
+            let ek = al_wrap((nv + v));
+            xa_air_ra_rngd_boundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, (if (al_vec_ref(rh1, ek) < hi) { i64_vec_set(rh1, ek, hi) } else { rh1 }), rr)
+        } else {
+            xa_air_ra_rngd_boundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+        }
+    } else if (head(a) < head(b)) {
+        let v = head(a);
+        if ((!params.is_none()) && al_truthy(&(xa_air_ra_memq_int(v, params)))) {
+            xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+        } else {
+            let oh = al_vec_ref(rh, v);
+            if (oh >= 0) {
+                xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+            } else {
+                let rs = al_vec_ref(rr, v);
+                if (pairp(rs) && (head(head(rs)) <= bs) && (bs <= tail(head(rs)))) {
+                    xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+                } else {
+                    let ek = al_wrap((nv + v));
+                    xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, (if (al_vec_ref(rh, ek) < bs) { i64_vec_set(rh, ek, bs) } else { rh }), vec_set(rr, v, xa_air_ra_rng_add(bs, bs, rs)))
+                }
+            }
+        }
+    } else {
+        let v = head(b);
+        if (al_vec_ref(rh, v) >= 0) {
+            xa_air_ra_rngd_boundary(a, tail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+        } else {
+            let rh1: Vec<i64> = i64_vec_set(rh, v, hi); // !unique
+            let ek = al_wrap((nv + v));
+            xa_air_ra_rngd_boundary(a, tail(b), bs, hi, params, nv, nxt, ctx, (if (al_vec_ref(rh1, ek) < hi) { i64_vec_set(rh1, ek, hi) } else { rh1 }), rr)
+        }
+    }
+}
+
+/// Dispatches to entry close-ins or inter-block boundary after closing block parameters.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_after_params(nv: i64, bctx: Val, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    let bs = bctx[0];
+    let params = bctx[1];
+    let nxt = bctx[2];
+    let ins = al_vec_ref(ctx[1], bctx[3]);
+    if nxt.is_none() {
+        xa_air_ra_rngd_close_ins(ins, bs, params, nv, nxt, ctx, rh, rr)
+    } else {
+        xa_air_ra_rngd_boundary(ins, al_vec_ref(ctx[2], head(nxt)), bs, al_wrap((bs - 1)), params, nv, nxt, ctx, rh, rr)
+    }
+}
+
+/// Closes block parameters `ps` at `[bs, bs+1]` in `rh`/`rr` and continues to the block boundary.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_params(ps: Val, bs: i64, nv: i64, bctx: Val, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    if ps.is_none() {
+        xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+    } else {
+        let v = head(ps);
+        let oh = al_vec_ref(rh, v);
+        if (oh >= 0) {
+            xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+        } else {
+            let rs = al_vec_ref(rr, v);
+            let hi0 = al_wrap((bs + 1));
+            if (pairp(rs) && (head(head(rs)) <= bs) && (hi0 <= tail(head(rs)))) {
+                xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, rh, rr)
+            } else {
+                let ek = al_wrap((nv + v));
+                xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, (if (al_vec_ref(rh, ek) < hi0) { i64_vec_set(rh, ek, hi0) } else { rh }), vec_set(rr, v, xa_air_ra_rng_add(bs, hi0, rs)))
+            }
+        }
+    }
+}
+
+/// Walks one block's instructions backward, updating `rh` and `rr` directly in place (zero HAMT or local-map churn).
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_insts(minsts: Vec<Val>, i: i64, defs: Val, uses: Val, ipos: i64, nv: i64, bctx: Val, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    if pairp(defs) {
+        let d = head(defs);
+        let vid = d[1];
+        let p = (if al_eq(d[2], sym("early")) { ipos } else { al_wrap((ipos + 1)) });
+        let oh = al_vec_ref(rh, vid);
+        if (oh >= 0) {
+            xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, i64_vec_set(rh, vid, -1), vec_set(rr, vid, xa_air_ra_rng_add(p, oh, al_vec_ref(rr, vid))))
+        } else {
+            let rs = al_vec_ref(rr, vid);
+            if (pairp(rs) && (head(head(rs)) <= p) && (p <= tail(head(rs)))) {
+                xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, rh, rr)
+            } else {
+                let ek = al_wrap((nv + vid));
+                xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, (if (al_vec_ref(rh, ek) < p) { i64_vec_set(rh, ek, p) } else { rh }), vec_set(rr, vid, xa_air_ra_rng_add(p, p, rs)))
+            }
+        }
+    } else if pairp(uses) {
+        let vid = head(uses)[1];
+        if (al_vec_ref(rh, vid) >= 0) {
+            xa_air_ra_rngd_insts(minsts, i, None, tail(uses), ipos, nv, bctx, ctx, rh, rr)
+        } else {
+            let rh1: Vec<i64> = i64_vec_set(rh, vid, ipos); // !unique
+            let ek = al_wrap((nv + vid));
+            xa_air_ra_rngd_insts(minsts, i, None, tail(uses), ipos, nv, bctx, ctx, (if (al_vec_ref(rh1, ek) < ipos) { i64_vec_set(rh1, ek, ipos) } else { rh1 }), rr)
+        }
+    } else if (i <= 0) {
+        let params = bctx[1];
+        if params.is_none() {
+            xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+        } else {
+            xa_air_ra_rngd_params(params, bctx[0], nv, bctx, ctx, rh, rr)
+        }
+    } else {
+        let j = al_wrap((i - 1));
+        let mi = al_vec_ref(minsts, j);
+        xa_air_ra_rngd_insts(minsts, j, mi[2], mi[1], al_wrap((ipos - 2)), nv, bctx, ctx, rh, rr)
+    }
+}
+
+/// Walks reversed block order `rord` threading in-place `rh` (`!i64-vec`) and `rr` (`!vec`); returns `(vec 'dense nv rh rr)`.
+// local
+// !unique: rh: !i64-vec, rr: !vec
+fn xa_air_ra_rngd_blks(rord: Val, nv: i64, ctx: Val, rh: Vec<i64>, rr: Vec<Val>) -> Val {
+    if rord.is_none() {
+        vec![sym("dense"), nv, rh, rr]
+    } else {
+        let bid = head(rord);
+        let nxt = tail(rord);
+        let bs = head(ctx[3].get(bid));
+        let blk = al_vec_ref(ctx[0], bid);
+        let minsts = blk[4];
+        let n = minsts.len();
+        let params = blk[3];
+        let bctx = vec![bs, params, nxt, bid];
+        if (n > 0) {
+            xa_air_ra_rngd_insts(minsts, n, None, None, al_wrap((bs + al_wrap((2 * al_wrap((n + 1)))))), nv, bctx, ctx, rh, rr)
+        } else if params.is_none() {
+            xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+        } else {
+            xa_air_ra_rngd_params(params, bs, nv, bctx, ctx, rh, rr)
+        }
+    }
+}
+
+/// Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`.
+pub fn xa_air_ra_rngd_build(rord: Val, blks: Val, live_in: Val, live_out: Val, blk_spans: Val, nv: Val) -> Val {
+    let b0 = head(rord);
+    let ctx = vec![blks, live_in, live_out, blk_spans];
+    let rh0: Vec<i64> = xa_air_ra_rngd_open_vids(al_vec_ref(live_out, b0), al_wrap((tail(blk_spans.get(b0)) - 1)), nv, vec![-1; (al_wrap((2 * nv))) as usize]); // !unique
+    cons(xa_air_ra_rngd_blks(rord, nv, ctx, rh0, apply(vec, xa_air_ra_lx_nils(nv, None))), None)
+}
+
+/// Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1).
+pub fn xa_air_ra_rng_join_dense(dr: Val, vid: Val) -> Val {
+    let nv = dr[1];
+    let rh = dr[2];
+    let em = al_vec_ref(rh, al_wrap((nv + vid)));
+    if (em < 0) {
+        None
+    } else {
+        let oh = al_vec_ref(rh, vid);
+        let rs = al_vec_ref(dr[3], vid);
+        cons((if (oh >= 0) { xa_air_ra_rng_add(0, oh, rs) } else { rs }), em)
+    }
+}
+
 /// Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
 pub fn xa_air_ra_rng_union(a: Val, b: Val, acc: Val) -> Val {
     if (a.is_none() && b.is_none()) {
@@ -3316,10 +3537,9 @@ fn xa_air_ra_iv_build_list_loop(vregs: Vec<Val>, i: i64, n: i64, spans: Val, are
         let vr = al_vec_ref(vregs, i);
         let vid = vr[0];
         let rep = vr[2];
-        let rent = (if rng.is_none() { None } else { rng.get(vid) });
         let l_p = (if al_truthy(&(zip_p)) { (pairp(le) && (head(head(le)) == vid)) } else { None });
         let locs = (if al_truthy(&(l_p)) { xa_air_ra_lseg_take(le, vid, None) } else { (if al_truthy(&(zip_p)) { None } else { le.get(vid) }) });
-        let rj = (if rng.is_none() { None } else { xa_air_ra_rng_join(rent, locs) });
+        let rj = (if rng.is_none() { None } else { (if vecp(rng) { xa_air_ra_rng_join_dense(rng, vid) } else { xa_air_ra_rng_join(rng.get(vid), locs) }) });
         let rr = (if rj.is_none() { None } else { head(rj) });
         let sph = (if rng.is_none() { spans.get(vid) } else { None });
         let s = (if pairp(rr) { head(head(rr)) } else { (if sph.is_none() { -1 } else { head(sph) }) });
@@ -3402,6 +3622,7 @@ pub fn xa_air_ra_build_intervals_core(mfn: Val, order: Val, live_in: Val, live_o
 /// When `has-arena-p` is nil, skips the whole-function arena-CFG scan.
 pub fn xa_air_ra_build_intervals_tgt_opt(mfn: Val, order: Val, live_in: Val, live_out: Val, single_blk_p: Val, target: Val, has_arena_p: Val) -> Val {
     let vregs = mfn[2];
+    let nv = vregs.len();
     let blks = mfn[3];
     let acfg = (if (!al_truthy(&(has_arena_p))) { cons(HashMap::new(), HashMap::new()) } else { (if al_truthy(&(single_blk_p)) { {
         let minsts0 = blks[0][4];
@@ -3427,11 +3648,10 @@ pub fn xa_air_ra_build_intervals_tgt_opt(mfn: Val, order: Val, live_in: Val, liv
     let ae_list = wres[8];
     let fclob_list = wres[9];
     let blk_spans = wres[10];
-    let rngs = if al_truthy(&(single_blk_p)) {
-        None
-    } else {
-        xa_air_ra_rng_build(reverse(order), blks, live_in, live_out, blk_spans)
-    };
+    let rngs = (if al_truthy(&(single_blk_p)) { None } else { (if ((!target.is_none()) &&
+        (nv > 0) &&
+        (nv <= 4000) &&
+        al_truthy(&(xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, nv)))) { xa_air_ra_rngd_build(reverse(order), blks, live_in, live_out, blk_spans, nv) } else { xa_air_ra_rng_build(reverse(order), blks, live_in, live_out, blk_spans) }) });
     let rng = (if al_truthy(&(single_blk_p)) { None } else { head(rngs) });
     let segs = (if al_truthy(&(single_blk_p)) { None } else { tail(rngs) });
     let spans1 = if al_truthy(&(single_blk_p)) {
@@ -3459,8 +3679,7 @@ pub fn xa_air_ra_build_intervals_tgt_opt(mfn: Val, order: Val, live_in: Val, liv
     let fixed_ev = xa_air_ra_sort_car(reverse(wres[1]));
     let tied_ev = xa_air_ra_sort_car(reverse(wres[2]));
     let tied2_ev = xa_air_ra_sort_car(reverse(wres[17]));
-    let croots = xa_air_ra_cc_roots(wres[11], wres[15], wres[14], vregs.len());
-    let nv = vregs.len();
+    let croots = xa_air_ra_cc_roots(wres[11], wres[15], wres[14], nv);
     let has_arena = (arena_m.len() > 0);
     let has_ms = (must_spill_m.len() > 0);
     let ivs0 = xa_air_ra_iv_build_list_loop(vregs, 0, nv, spans1, arena_m, must_spill_m, xpc, rng, has_arena, has_ms, (!target.is_none()), xq, true, fixed_ev, tied_ev, head(ecp), tail(ecp), croots, segs, tied2_ev, None);

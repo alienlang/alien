@@ -628,7 +628,7 @@
 ;; Exact fixed arity for `rt_b_*` helpers (high char buckets 'l'..'x', mirroring `xa-be-x64-rt-fixed-arity-b-hi`).
 (def- xav-amir-rt-arity-b-hi ((nm str) (c5 i64)) -> i64
   (case c5
-    (108 (cond ((or (equal nm "rt_b_len") (equal nm "rt_b_length")) 1)
+    (108 (cond ((or (equal nm "rt_b_len") (equal nm "rt_b_length") (equal nm "rt_b_list_to_vec")) 1)
                ((or (equal nm "rt_b_lt") (equal nm "rt_b_le")) 2) (t -1)))
     (109 (cond
            ((equal nm "rt_b_make_map") 0)

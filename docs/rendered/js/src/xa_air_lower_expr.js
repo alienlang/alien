@@ -505,6 +505,18 @@ function xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, 
         al_truthy(xaAirLApplySpreadP(args, env, fnSigs)))) {
         return xaAirLEval(cons(stringToSymbol("__xa_b_funcall"), xaAirLApplySpreadArgs(args, null)), env, inTail, wantMv, kstk, st);
       } else if ((al_eq(tag, sym("prim-call-rt")) &&
+        al_equal(nth(0n, data), "rt_b_apply") &&
+        (argc === 2n) &&
+        al_truthy(xaAirLApplyVecP("apply", args, env, st)))) {
+        return xaAirLEvalArgs(
+          tail(args),
+          env,
+          sym("prim-call-rt"),
+          ["rt_b_list_to_vec", null, inTail, wantMv],
+          kstk,
+          st
+        );
+      } else if ((al_eq(tag, sym("prim-call-rt")) &&
         al_equal(hn, "apply") &&
         al_truthy(inTail) &&
         pairp(args) &&

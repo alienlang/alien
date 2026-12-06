@@ -250,6 +250,7 @@
       (equal cname "rt_b_vec_set")
       (equal cname "rt_b_vec")
       (equal cname "rt_b_vec_make")
+      (equal cname "rt_b_list_to_vec")
       (equal cname "rt_b_f64_vec_make")
       (equal cname "rt_str_append2")
       (equal cname "rt_b_string_append")

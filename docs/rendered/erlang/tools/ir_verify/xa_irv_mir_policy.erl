@@ -1183,7 +1183,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
 % -spec xav_amir_rt_arity_b_hi(string(), integer()) -> integer().
 xav_amir_rt_arity_b_hi(Nm, C5) ->
     case C5 of
-        108 -> case ((Nm =:= "rt_b_len") orelse (Nm =:= "rt_b_length")) of
+        108 -> case ((Nm =:= "rt_b_len") orelse (Nm =:= "rt_b_length") orelse (Nm =:= "rt_b_list_to_vec")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_lt") orelse (Nm =:= "rt_b_le")) of
                 true -> 2;

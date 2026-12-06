@@ -1213,7 +1213,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
 def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
     __xar_case_k = c5
     if al_equal(__xar_case_k, 108):
-        if (al_equal(nm, "rt_b_len") or al_equal(nm, "rt_b_length")):
+        if (al_equal(nm, "rt_b_len") or al_equal(nm, "rt_b_length") or al_equal(nm, "rt_b_list_to_vec")):
             return 1
         elif (al_equal(nm, "rt_b_lt") or al_equal(nm, "rt_b_le")):
             return 2

@@ -1431,7 +1431,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
 fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
     match c5 {
         108 => {
-            if ((nm == "rt_b_len") || (nm == "rt_b_length")) {
+            if ((nm == "rt_b_len") || (nm == "rt_b_length") || (nm == "rt_b_list_to_vec")) {
                 1
             } else if ((nm == "rt_b_lt") || (nm == "rt_b_le")) {
                 2
