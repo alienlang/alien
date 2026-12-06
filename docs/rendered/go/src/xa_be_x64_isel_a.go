@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4333,5 +4333,26 @@ func xaBeX64EmitCallExt(dsts any, args any, locMap any, vmap any, fr any, valtbl
 			return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4)
 		}
 	}
+}
+
+// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+// xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+// returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+// commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+func xaBeX64EmitFminmax(opstr any, d0Xloc any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	return xaBeX64EmitXmmBinopEx(
+		func() any { if alEqual(opstr, "l.fmin") { return 184 }; return 185 }(),
+		d0Xloc,
+		nth(0, args),
+		nth(1, args),
+		locMap,
+		vmap,
+		fr,
+		dataMap,
+		st,
+		"f64",
+		nil,
+		nil,
+	)
 }
 

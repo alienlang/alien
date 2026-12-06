@@ -1404,6 +1404,8 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc3Word(524288000, a1, a2, a3, a4)
 	case alSym("fcmp-d"):
 		return xaBeA64Dproc2Word(509616128, 0, a1, a2)
+	case alSym("fcsel-d"):
+		return xaBeA64U32((xaBeA64Dproc2Word(509611008, a1, a2, a3) | alWrap(alShl(xaBeA64CcCode(a4), 12))))
 	case alSym("fmov-dd"):
 		return xaBeA64Dproc2Word(509624320, a1, a2, 0)
 	case alSym("fmov-dx"):

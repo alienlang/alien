@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4081,9 +4081,51 @@ func xaAirLRccAnyF64P(ptys any) any {
 	}
 }
 
-// First pass over the original definitions: parameter representations of live candidates with at most six
-// parameters, and the raw-return seed set (single `f64` return guard, one result, a body the lowering supports).
-// Returns `(ptys-map . rset)`.
+// Raw `f64` parameter budget of the target: the FP argument registers every raw position must fit in, since raw
+// values never travel in the GC-scanned TC extra-argument area (xmm0..xmm5 on Windows x64, xmm0..xmm7 on x86-64
+// SysV, d0..d7 on AArch64; wasm32 passes every parameter natively). GPR (`val`) positions past the register limit
+// still use that area, so the total parameter count is not limited.
+func xaAirLRccFpCap(cmod any) any {
+	if alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))) {
+		return 6
+	} else {
+		return 8
+	}
+}
+
+// Keeps the first `k` raw "f64" positions of a representation list and demotes the later ones to "val".
+func xaAirLRccCapPtys(ptys any, k any, acc any) any {
+	if (ptys == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ptys), "f64") {
+		return xaAirLRccCapPtys(
+			alTail(ptys),
+			alWrap((k - 1)),
+			alCons(func() any { if (k > 0) { return "f64" }; return "val" }(), acc),
+		)
+	} else {
+		return xaAirLRccCapPtys(alTail(ptys), k, alCons(alHead(ptys), acc))
+	}
+}
+
+// Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+func xaAirLRccCapMap(ks any, pm any, k any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		np := xaAirLRccCapPtys(xaSbGetVal(alHead(ks), pm), k, nil)
+		return xaAirLRccCapMap(
+			alTail(ks),
+			pm,
+			k,
+			func() any { if alTruthy(xaAirLRccAnyF64P(np)) { return xaSbPut(alHead(ks), np, acc) }; return acc }(),
+		)
+	}
+}
+
+// First pass over the original definitions: parameter representations of live candidates (any parameter count; the
+// FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
+// return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
 func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 	if (defs == nil) {
 		return alCons(pm, rset)
@@ -4096,7 +4138,7 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 				return alAnd(
 					xaSbHasP(nm, alVecRef(ctx, 0)),
 					func() any {
-						return ((!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 3))))) && (xaListLen(nth(1, d)) <= 6))
+						return (!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 3)))))
 					},
 				)
 			},
@@ -4144,7 +4186,8 @@ func xaAirLRccHead(e any) any {
 }
 
 // 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
-// (`f64sqrt`, `f64->str`), else 0 (user functions shadow builtins).
+// (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
+// builtins).
 func xaAirLRccF64OpClass(hn any, fnSigs any) any {
 	if alTruthy(xaSbHasP(hn, fnSigs)) {
 		return 0
@@ -4156,7 +4199,11 @@ func xaAirLRccF64OpClass(hn any, fnSigs any) any {
 		alEqual(hn, "f64>") ||
 		alEqual(hn, "f64=")) {
 		return 2
-	} else if (alEqual(hn, "f64sqrt") || alEqual(hn, "f64->str")) {
+	} else if (alEqual(hn, "f64sqrt") ||
+		alEqual(hn, "f64->str") ||
+		alEqual(hn, "f64->int") ||
+		alEqual(hn, "int") ||
+		alEqual(hn, "f64->bits")) {
 		return 1
 	} else {
 		return 0
@@ -4512,8 +4559,9 @@ func xaAirLRccParamFix(defs any, pm any, rset any, fpars any, fnSigs any, iters 
 	}
 }
 
-// Proven-f64 parameter name sets of every function in `pm`.
-func xaAirLRccFpars(defs any, pm any, acc any) any {
+// Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
+// xa-air-l-rcc-let-fpar finds.
+func xaAirLRccFpars(defs any, pm any, fnSigs any, acc any) any {
 	if (defs == nil) {
 		return acc
 	} else {
@@ -4523,8 +4571,124 @@ func xaAirLRccFpars(defs any, pm any, acc any) any {
 		return xaAirLRccFpars(
 			alTail(defs),
 			pm,
-			func() any { if (ptys == nil) { return acc }; return xaSbPut(nm, xaAirLRccFpar(nth(9, d), ptys, map[any]any{}), acc) }(),
+			fnSigs,
+			func() any {
+				if (ptys == nil) {
+					return acc
+				} else {
+					return xaSbPut(
+						nm,
+						xaAirLRccLetFpar(nth(4, d), xaAirLRccFpar(nth(9, d), ptys, map[any]any{}), fnSigs, 4),
+						acc,
+					)
+				}
+			}(),
 		)
+	}
+}
+
+// `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
+// name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
+// such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
+// something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+func xaAirLRccLetFpar(body any, fpar any, fnSigs any, iters int64) any {
+	r := xaAirLRccLetScan([]any{body}, fpar, fnSigs, map[any]any{}, map[any]any{})
+	nf := xaAirLRccLetMerge(mapKeys(alHead(r)), alTail(r), fpar)
+	if ((iters <= 0) || (alLen(nf) == alLen(fpar))) {
+		return nf
+	} else {
+		return xaAirLRccLetFpar(body, nf, fnSigs, alWrap((iters - 1)))
+	}
+}
+
+// Adds the names of `ks` absent from `bad` to `fpar`.
+func xaAirLRccLetMerge(ks any, bad any, fpar any) any {
+	if (ks == nil) {
+		return fpar
+	} else if alTruthy(xaSbHasP(alHead(ks), bad)) {
+		return xaAirLRccLetMerge(alTail(ks), bad, fpar)
+	} else {
+		return xaAirLRccLetMerge(alTail(ks), bad, xaSbPut(alHead(ks), true, fpar))
+	}
+}
+
+// Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
+// not (`bad`); returns `(good . bad)`.
+func xaAirLRccLetScan(stk any, fpar any, fnSigs any, good any, bad any) any {
+	if (stk == nil) {
+		return alCons(good, bad)
+	} else {
+		e := alHead(stk)
+		hn := func() any { if (pairp(e) && symbolp(alHead(e))) { return alStr(alHead(e)) }; return "" }()
+		if (!pairp(e)) {
+			return xaAirLRccLetScan(alTail(stk), fpar, fnSigs, good, bad)
+		} else if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaAirLRccLetScan(alTail(stk), fpar, fnSigs, good, bad)
+		} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) &&
+			pairp(alTail(e)) &&
+			alTruthy(xaAirProperListP(alHead(alTail(e))))) {
+			r := xaAirLRccLetBinds(alHead(alTail(e)), fpar, fnSigs, good, bad, alTail(alTail(e)), alTail(stk))
+			return xaAirLRccLetScan(nth(2, r), fpar, fnSigs, nth(0, r), nth(1, r))
+		} else {
+			return xaAirLRccLetScan(xaAirLRccPushAll(e, alTail(stk)), fpar, fnSigs, good, bad)
+		}
+	}
+}
+
+// Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
+// onto `stk`; returns `(good bad stk)`.
+func xaAirLRccLetBinds(bs any, fpar any, fnSigs any, good any, bad any, body any, stk any) any {
+	if (!pairp(bs)) {
+		return []any{good, bad, xaAirLRccPushAll(body, stk)}
+	} else {
+		b := alHead(bs)
+		v := func() any {
+			if symbolp(b) {
+				return b
+			} else if (pairp(b) && pairp(alHead(b))) {
+				return alHead(alHead(b))
+			} else if pairp(b) {
+				return alHead(b)
+			} else {
+				return nil
+			}
+		}()
+		nm := func() any { if symbolp(v) { return alStr(v) }; return nil }()
+		init := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
+		ok := alAnd(
+			(!(nm == nil)),
+			func() any {
+				return alAnd(
+					pairp(b),
+					func() any {
+						return alAnd(
+							pairp(alTail(b)),
+							func() any {
+								return xaAirLRccKnownF64TailsP([]any{init}, fpar, fnSigs)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirLRccLetBinds(
+			alTail(bs),
+			fpar,
+			fnSigs,
+			func() any { if (alTruthy(ok) && (!(nm == nil))) { return xaSbPut(nm, true, good) }; return good }(),
+			func() any { if ((!alTruthy(ok)) && (!(nm == nil))) { return xaSbPut(nm, true, bad) }; return bad }(),
+			body,
+			func() any { if pairp(b) { return xaAirLRccPushAll(alTail(b), stk) }; return stk }(),
+		)
+	}
+}
+
+// Pushes every element of a (possibly improper) list onto `stk`.
+func xaAirLRccPushAll(xs any, stk any) any {
+	if pairp(xs) {
+		return xaAirLRccPushAll(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return stk
 	}
 }
 
@@ -4570,11 +4734,12 @@ func xaAirLRccArities(defs any, acc any) any {
 	}
 }
 
-// Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`) and return
-// the updated signature table.
-func xaAirLRccApply(defs any, ctx any, fnSigs any) any {
+// Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`, at most
+// `fcap` raw parameters per function) and return the updated signature table.
+func xaAirLRccApply(defs any, ctx any, fcap any, fnSigs any) any {
 	sr := xaAirLRccSeed(defs, ctx, map[any]any{}, map[any]any{})
-	pm0 := alHead(sr)
+	pmu := alHead(sr)
+	pm0 := xaAirLRccCapMap(mapKeys(pmu), pmu, fcap, map[any]any{})
 	rset0 := alTail(sr)
 	rset := func() any {
 		if (alLen(rset0) == 0) {
@@ -4595,7 +4760,7 @@ func xaAirLRccApply(defs any, ctx any, fnSigs any) any {
 				defs,
 				pm0,
 				rset,
-				xaAirLRccFpars(defs, pm0, map[any]any{}),
+				xaAirLRccFpars(defs, pmu, fnSigs, map[any]any{}),
 				fnSigs,
 				alWrap((alLen(pm0) + 8)),
 			)
@@ -4718,7 +4883,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 			}
 			sr := func() any { if (alTail(fx_2) == nil) { return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{}) }; return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{}) }()
 			return []any{
-				xaAirLRccApply(defs, alHead(sr), fnSigs),
+				xaAirLRccApply(defs, alHead(sr), xaAirLRccFpCap(cmod), fnSigs),
 				xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, tfn, nil),
 			}
 		}

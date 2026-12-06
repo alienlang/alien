@@ -1711,6 +1711,8 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "l.fsub") orelse
         (Op =:= "l.fmul") orelse
         (Op =:= "l.fdiv") orelse
+        (Op =:= "l.fmin") orelse
+        (Op =:= "l.fmax") orelse
         (Op =:= "l.fcmp") orelse
         (Op =:= "l.cvt.i64.f64") orelse
         (Op =:= "l.cvt.f64.i64") orelse
@@ -3221,7 +3223,12 @@ xa_be_x64_mir_l_constraints(Op, C2) ->
             true -> 8;
             false -> 0
         end;
-        102 -> case ((Op =:= "l.fadd") orelse (Op =:= "l.fsub") orelse (Op =:= "l.fmul") orelse (Op =:= "l.fdiv")) of
+        102 -> case ((Op =:= "l.fadd") orelse
+            (Op =:= "l.fsub") orelse
+            (Op =:= "l.fmul") orelse
+            (Op =:= "l.fdiv") orelse
+            (Op =:= "l.fmin") orelse
+            (Op =:= "l.fmax")) of
             true -> 8;
             false -> 0
         end;

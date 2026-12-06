@@ -2758,7 +2758,13 @@ def xa_air_opt_l_sbpos_safe_op_p(op):
                                                 al_equal(op, "l.fgt") or
                                                 (
                                                     al_equal(op, "l.fge") or
-                                                    (al_equal(op, "l.fne") or (al_equal(op, "l.f64.to.i64") or al_equal(op, "l.f64.bits")))
+                                                    (
+                                                        al_equal(op, "l.fne") or
+                                                        (
+                                                            al_equal(op, "l.f64.to.i64") or
+                                                            (al_equal(op, "l.f64.bits") or (al_equal(op, "l.fmin") or al_equal(op, "l.fmax")))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

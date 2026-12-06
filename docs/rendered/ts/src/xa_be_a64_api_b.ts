@@ -889,6 +889,7 @@ export function xaBeA64CcswReadsFlagsP(ins: unknown): unknown {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }

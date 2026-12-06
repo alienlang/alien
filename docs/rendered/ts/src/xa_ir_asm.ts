@@ -284,6 +284,10 @@ export function xaOpIdM2(op: string): bigint {
     return 81n;
   } else if (al_equal(op, "mulsd-xx")) {
     return 88n;
+  } else if (al_equal(op, "minsd-xx")) {
+    return 184n;
+  } else if (al_equal(op, "maxsd-xx")) {
+    return 185n;
   } else if (al_equal(op, "mulpd-xx")) {
     return 100n;
   } else if (al_equal(op, "movsd-xx")) {
@@ -2590,6 +2594,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
     {
       return null;
     }
@@ -3974,6 +3980,8 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 179n:
     case 180n:
     case 181n:
+    case 184n:
+    case 185n:
     {
       return null;
     }
@@ -5719,6 +5727,14 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 181n:
     {
       return xaGasXx("  pcmpgtb ", nth(1n, ins), nth(2n, ins));
+    }
+    case 184n:
+    {
+      return xaGasXx("  minsd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 185n:
+    {
+      return xaGasXx("  maxsd ", nth(1n, ins), nth(2n, ins));
     }
     case 186n:
     {

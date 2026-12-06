@@ -989,8 +989,8 @@
 ;; Floating-point ops handled by xct-eval-float.
 (def xct-float-op-p ((op str)) -> bool
   (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-      (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp") (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64")
-      (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")))
+      (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fcmp")
+      (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")))
 
 ;; Data-flow-only unary ops handled by xct-eval-unop.
 (def xct-unop-p ((op str)) -> bool
