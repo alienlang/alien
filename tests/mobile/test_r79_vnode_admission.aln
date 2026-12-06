@@ -15,6 +15,12 @@
 ;;; R79-5 a non-container kind with children is INVALID (pure mounted it and dropped the children);
 ;;; R79-6 a SCROLL_VIEW or LAZY_LIST jump needs a target >= 0 and a u32 seq (pure clamped or wrapped them), and
 ;;;       a lazy or scroll spec on any other kind is INVALID (pure ignored it).
+;;; R80-H1 (cases 35..58) the C view builds the whole tree (children first, each node's strings right before its
+;;;       am_rt_mk_vnode) before layout runs, and a lazy row when lay_lists renders it, so the first construction
+;;;       error in that order wins over every layout error at any depth. Pure layout admitted each node only when
+;;;       it planned it and deferred non-UTF-8 strings: a LAZY_LIST spec, AM_VIEW_NATIVE or row placement error,
+;;;       a later sibling's INVALID or an OVERFLOW masked AM_ERR_UTF8, an OVERFLOW masked a later INVALID, and
+;;;       the host measurer saw non-UTF-8 text. The UI_V1 cases (37, 38, 42, 55) replay under AM_PROFILE_UI_V1.
 ;;; Every case replays the frames of tests/mobile/test_r79_vnode_admission.c through the production kernels and
 ;;; must reproduce the C engine's status and AMBP hex byte for byte. Build with `--lib-dir lib --strict-types
 ;;; --caps io` and run `--call main` (exit 0 and a PASS line).
@@ -36,21 +42,20 @@
                 (cons (bytes-byte (byte digits (fxand b 15)))
                       (cons (bytes-byte (byte digits (fxshr b 4))) acc))))))
 
-;; Wrap by Unicode scalar count exactly like the C harness's AMMR answers.
+;; Wrap by Unicode scalar count exactly like the C harness's AMMR answers. The C host only ever measures UTF-8
+;; (am_rt_mk_str rejects anything else first), so non-UTF-8 text answers an out-of-range width: the frame then
+;; fails with AM_ERR_OVERFLOW instead of the C core's AM_ERR_UTF8 (case 43).
 (def- measure-text ((txt str) (font-id i64) (weight i64) (font i64) (width-hint i64)) -> (pair i64 i64)
   (let* ((n (cod/utf8-codepoints txt))
          (cell (/ font 2))
          (w (* n cell))
          (line-h (/ (* font 5) 4)))
-    (if (or (= cell 0) (<= w width-hint))
-      (cons w line-h)
-      (let* ((cols (if (< width-hint cell) 1 (/ width-hint cell)))
-             (lines (/ (+ n (- cols 1)) cols)))
-        (cons width-hint (* lines line-h))))))
-
-;; Every row is an empty BOX, as in the C harness.
-(def- render-row ((list-id i64) (idx i64)) -> (res/Result ui/VNode i64)
-  (res/Ok (ui/v-box 0 (ui/default-style) nil)))
+    (cond
+      ((not (cod/utf8-valid? txt)) (cons (+ (p/AM-Q4-COORD-MAX) 1) line-h))
+      ((or (= cell 0) (<= w width-hint)) (cons w line-h))
+      (t (let* ((cols (if (< width-hint cell) 1 (/ width-hint cell)))
+                (lines (/ (+ n (- cols 1)) cols)))
+           (cons width-hint (* lines line-h)))))))
 
 ;; Fixed-size default style (q4).
 (def- fixed ((w i64) (h i64)) -> ui/Style
@@ -162,19 +167,131 @@
                         (list (ui/make-propstr (p/AM-PROP-TEXT) "a") (ui/make-propstr (p/AM-PROP-TEXT) (bytes-byte 255)))
                         nil nil (res/None) (res/None))))))
 
+;; A fixed 160 x 40 pt TEXT holding text t (possibly not UTF-8) and the given children.
+(def- text-kids ((t str) (kids (list ui/VNode))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-TEXT) 1 (fixed 2560 640) nil (list (ui/make-propstr (p/AM-PROP-TEXT) t))
+                 nil kids (res/None) (res/None)))
+
+;; A valid subtree whose layout overflows: an auto-width BOX padded 1 q4 unit left of a full-range BOX; scalars
+;; ps go on the outer BOX.
+(def- overflow-box ((ps (list ui/PropI32))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-BOX) 1 (ui/style-with-pad (fixed -1 640) 0 0 0 16) ps nil nil
+                 (list (ui/make-vnode (p/AM-VIEW-BOX) 2 (fixed (p/AM-Q4-COORD-MAX) 640) nil nil nil nil
+                                      (res/None) (res/None)))
+                 (res/None) (res/None)))
+
+;; A fixed 320 x 160 pt VSTACK with the given scalar and string props and children.
+(def- vstack-p ((ps (list ui/PropI32)) (ss (list ui/PropStr)) (kids (list ui/VNode))) -> ui/VNode
+  (ui/make-vnode (p/AM-VIEW-VSTACK) 1 (fixed 5120 2560) ps ss nil kids (res/None) (res/None)))
+
+;; A non-UTF-8 A11Y_LABEL.
+(def- bad-label () -> (list ui/PropStr)
+  (list (ui/make-propstr (p/AM-PROP-A11Y-LABEL) (bytes-byte 255))))
+
+;; A repeated BG_RGBA (INVALID).
+(def- dup-bg () -> (list ui/PropI32)
+  (list (pi (p/AM-PROP-BG-RGBA) 1) (pi (p/AM-PROP-BG-RGBA) 2)))
+
+;; A Z_INDEX outside i32 (INVALID).
+(def- wide-z () -> (list ui/PropI32)
+  (list (pi (p/AM-PROP-Z-INDEX) 2147483648)))
+
+;; A VSTACK whose non-UTF-8 label waits for its one child, a BOX with a repeated BG_RGBA (INVALID first).
+(def- label-over-dup () -> ui/VNode
+  (vstack-p nil (bad-label) (list (box 1 (dup-bg)))))
+
+;; A VSTACK of a BOX with an out-of-range Z_INDEX (INVALID) and then a non-UTF-8 TEXT.
+(def- wide-z-then-bad-text () -> ui/VNode
+  (vstack-p nil nil (list (box 1 (wide-z)) (text-kids (bytes-byte 255) nil))))
+
+;; Row idx the C harness's app_row renders for list 7 in case c (an empty BOX unless an R80 row case): in cases
+;; 57 and 58 row 0 fails layout (OVERFLOW) or lay_fill (a LAZY_LIST in a row) and row 1 is a non-UTF-8 TEXT.
+(def- case-row ((c i64) (idx i64)) -> ui/VNode
+  (cond
+    ((and (or (= c 57) (= c 58)) (= idx 1)) (text-kids (bytes-byte 255) nil))
+    ((= c 57) (overflow-box nil))
+    ((= c 58) (ui/make-vnode (p/AM-VIEW-LAZY-LIST) 0 (ui/default-style) nil nil nil nil
+                             (res/Some (ui/make-lazyspec 8 0 640 0 0 0 0)) (res/None)))
+    ((= c 41) (ui/make-vnode (p/AM-VIEW-LAZY-LIST) 0 (ui/default-style) nil (bad-label) nil nil
+                             (res/Some (ui/make-lazyspec 8 0 640 0 0 0 0)) (res/None)))
+    ((= c 42) (ui/make-vnode (p/AM-VIEW-NATIVE) 0 (ui/default-style) nil
+                             (list (ui/make-propstr (p/AM-PROP-A11Y-LABEL) (bytes-byte 255))
+                                   (ui/make-propstr (p/AM-PROP-NATIVE-KIND) "map"))
+                             nil nil (res/None) (res/None)))
+    ((= c 52) (label-over-dup))
+    ((= c 53) (wide-z-then-bad-text))
+    (t (ui/v-box 0 (ui/default-style) nil))))
+
+;; n auto-sized BOXes nested around inner.
+(def- wrap-boxes ((n i64) (inner ui/VNode)) -> ui/VNode
+  (if (<= n 0)
+    inner
+    (wrap-boxes (- n 1) (ui/make-vnode (p/AM-VIEW-BOX) 1 (ui/default-style) nil nil nil (list inner)
+                                       (res/None) (res/None)))))
+
+;; Cases 35..45 (R80-H1): a non-UTF-8 string beats its own node's or a later node's INVALID, a row placement
+;; error and an OVERFLOW (35..43); an earlier child's INVALID beats its parent's non-UTF-8 string (44, 45).
+(def- case-root-r80a ((c i64)) -> ui/VNode
+  (let ((ll (p/AM-VIEW-LAZY-LIST))
+        (nat (p/AM-VIEW-NATIVE)))
+    (cond
+      ((= c 35) (ui/make-vnode ll 1 (fixed 5120 2560) nil (bad-label) nil nil
+                               (res/Some (ui/make-lazyspec 0 0 640 0 0 0 0)) (res/None)))
+      ((= c 36) (ui/make-vnode ll 1 (fixed 5120 2560) nil (bad-label) nil nil (res/None) (res/None)))
+      ((= c 37) (ui/make-vnode nat 1 (fixed 5120 2560) nil (bad-label) nil nil (res/None) (res/None)))
+      ((= c 38) (ui/make-vnode nat 1 (fixed 5120 2560) nil
+                               (list (ui/make-propstr (p/AM-PROP-NATIVE-KIND) (bytes-byte 255)))
+                               nil (list (box 2 nil)) (res/None) (res/None)))
+      ((= c 39) (vstack-p nil nil (list (text-kids (bytes-byte 255) nil) (box 1 (dup-bg)))))
+      ((= c 40) (text-kids (bytes-byte 255) (list (overflow-box nil))))
+      ((or (= c 41) (= c 42))
+       (ui/make-vnode ll 1 (fixed 5120 2560) nil nil nil nil (res/Some (ui/make-lazyspec 7 1 640 0 0 0 0))
+                      (res/None)))
+      ((= c 43) (ui/make-vnode (p/AM-VIEW-TEXT) 1 (ui/default-style) nil
+                               (list (ui/make-propstr (p/AM-PROP-TEXT) (bytes-byte 255))) nil nil
+                               (res/None) (res/None)))
+      ((= c 44) (label-over-dup))
+      (t (wide-z-then-bad-text)))))
+
+;; Cases 46..58 (R80-H1): construction beats layout at any depth and inside lazy rows; case 56 pins that
+;; overflow-box alone really fails layout, and every row is built and filled before any is laid out (57, 58).
+(def- case-root-r80b ((c i64)) -> ui/VNode
+  (cond
+    ((= c 46) (vstack-p nil (bad-label) (list (box 1 (wide-z)))))
+    ((= c 47) (vstack-p (wide-z) nil (list (text-kids (bytes-byte 255) nil))))
+    ((= c 48) (vstack-p nil nil (list (overflow-box nil) (text-kids (bytes-byte 255) nil))))
+    ((= c 49) (vstack-p nil nil (list (overflow-box nil) (box 1 (dup-bg)))))
+    ((= c 50) (vstack-p nil nil (list (overflow-box nil) (box 1 (wide-z)))))
+    ((= c 51) (overflow-box (wide-z)))
+    ((or (= c 52) (= c 53)) (case-root-r80a 41))
+    ((or (= c 57) (= c 58))
+     (ui/make-vnode (p/AM-VIEW-LAZY-LIST) 1 (fixed 5120 2560) nil nil nil nil
+                    (res/Some (ui/make-lazyspec 7 2 640 0 0 0 0)) (res/None)))
+    ((= c 54) (wrap-boxes 300 (text-kids (bytes-byte 255) nil)))
+    ((= c 55) (ui/make-vnode (p/AM-VIEW-NATIVE) 1 (fixed 5120 2560) nil
+                             (list (ui/make-propstr (p/AM-PROP-NATIVE-KIND) "map")) nil nil (res/None) (res/None)))
+    (t (overflow-box nil))))
+
 ;; The main root of case c at frame.
 (def- case-root ((c i64) (frame i64)) -> ui/VNode
   (cond
     ((<= c 12) (case-root-a c frame))
     ((<= c 25) (case-root-b c frame))
-    (t (case-root-c c))))
+    ((<= c 34) (case-root-c c))
+    ((<= c 45) (case-root-r80a c))
+    (t (case-root-r80b c))))
+
+;; The profile case c replays under: the R80 AM_VIEW_NATIVE cases need AM_PROFILE_UI_V1.
+(def- case-profile ((c i64)) -> i64
+  (if (or (= c 37) (= c 38) (= c 42) (= c 55)) (p/AM-PROFILE-UI-V1) (p/AM-PROFILE-LEGACY-V1)))
 
 ;; Frames per case: the multi-frame cases check what an incremental frame emits after a commit.
 (def- frames-in-case ((c i64)) -> i64
   (cond ((= c 7) 3) ((or (= c 15) (= c 18)) 2) (t 1)))
 
-;; Layout state from the last committed root, as the differential replay builds it.
-(def- context ((snap rec/TreeSnapshot)) -> lay/LayoutCtx
+;; Layout state from the last committed root, as the differential replay builds it, under case c's profile;
+;; rows render case-row c.
+(def- context ((c i64) (snap rec/TreeSnapshot)) -> lay/LayoutCtx
   (let* ((reset (= (rec/treesnapshot-view-epoch snap) 0))
          (scrolls (match (rec/treesnapshot-root snap)
                     ((res/None) nil)
@@ -185,16 +302,19 @@
                         (list (lay/make-scrollviewstate (rec/mountednode-key rn)
                                                         (lay/scrollviewinfo-restore-scroll-y-q4 si)
                                                         (lay/scrollviewinfo-jump-seq si)))))))))
-    (lay/make-layoutctx 32 reset measure-text (res/Some render-row) nil scrolls)))
+    (lay/make-layoutctx 32 reset measure-text
+                        (res/Some (lambda ((lid i64) (idx i64)) -> (res/Result ui/VNode i64) (res/Ok (case-row c idx))))
+                        nil scrolls (case-profile c))))
 
-;; Lay out and reconcile one frame of case c on a 400 x 200 pt viewport at 2x.
+;; Lay out and reconcile one frame of case c on a 400 x 200 pt viewport at 2x under the case's profile.
 (def- run-frame ((c i64) (frame i64) (snap rec/TreeSnapshot)) -> (res/Result rec/ReconcileOutput i64)
-  (let ((ctx (context snap)))
+  (let ((ctx (context c snap))
+        (profile (case-profile c)))
     (match (lay/layout-tree (case-root c frame) 6400 3200 ctx)
       ((res/Err e) (res/Err e))
       ((res/Ok ln)
-       (rec/reconcile-trees snap (res/Some ln) nil (lay/layoutctx-is-full-reset ctx)
-                            (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil)))))
+       (rec/reconcile-trees-profile profile snap (res/Some ln) nil (lay/layoutctx-is-full-reset ctx)
+                                    (if (= (rec/treesnapshot-view-epoch snap) 0) 1 2) (+ frame 1) nil)))))
 
 ;; "<status> <AMBP hex>" lines of every frame of case c, keeping the last committed snapshot on an error.
 (def- case-lines ((c i64) (frame i64) (snap rec/TreeSnapshot) (acc (list str))) -> (list str)
@@ -253,6 +373,15 @@
     (list "-1 ")
     (list "-24 ")))
 
+;; C engine output for the R80-H1 cases 35..58.
+(def- expected-r80 () -> (list (list str))
+  (list
+    (list "-24 ") (list "-24 ") (list "-24 ") (list "-24 ") (list "-24 ") (list "-24 ") (list "-24 ") (list "-24 ")
+    (list "-24 ") (list "-1 ") (list "-1 ") (list "-1 ") (list "-24 ") (list "-24 ") (list "-1 ") (list "-1 ")
+    (list "-1 ") (list "-1 ") (list "-1 ") (list "-24 ")
+    (list "0 414d42500100010001000000010000000500000001010000000c0201000000030009010000006c0003006d61700c01000000000000000000000000190000800c0000")
+    (list "-2 ") (list "-24 ") (list "-1 ")))
+
 ;; Compare one case's frames against the C lines, printing every mismatch; returns the mismatch count.
 (def- check-frames ((c i64) (frame i64) (got (list str)) (want (list str))) -> i64 !io
   (cond
@@ -271,9 +400,9 @@
     (+ (check-frames c 0 (case-lines c 0 (rec/empty-tree-snapshot) nil) (car want))
        (check-cases (+ c 1) (cdr want)))))
 
-;; Runs all 35 cases; exits non-zero on any C/Alien mismatch.
+;; Runs all 59 cases; exits non-zero on any C/Alien mismatch.
 (def main () -> i64 !io
-  (let ((fails (check-cases 0 (append (expected-a) (expected-b)))))
+  (let ((fails (check-cases 0 (append (expected-a) (append (expected-b) (expected-r80))))))
     (if (= fails 0)
-      (progn (print "[PASS] R79 exp.mobile VNode admission == C core (35 cases, byte-identical)") 0)
+      (progn (print "[PASS] R79 exp.mobile VNode admission == C core (59 cases, byte-identical)") 0)
       (error (cat "FAIL R79: " (str fails) " frame(s) differ from the C core")))))

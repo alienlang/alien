@@ -50,7 +50,7 @@
 ;; Emit AMBC + AOT C11 fixture and verify under UBSan-trap, Valgrind, and Release.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw)
   (let* ((args (cdr (sys-argv)))
-         (dir (if (null args) "/tmp/alien-r79-const-str" (car args))))
+         (dir (if (null args) "build/r79-const-str" (car args))))
     (progn
       (sh/exec-cmd (list "mkdir" "-p" dir) "")
       (let* ((src (fixture-src))

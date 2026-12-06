@@ -829,7 +829,7 @@
                            (lctx (lay/make-layoutctx (batchacc-scale-q4 b1) force-rst
                                                      (appspec-measure-fn spec) rrow-opt
                                                      (rt-to-layout-lists (batchacc-list-states b1) nil)
-                                                     (batchacc-scroll-states b1)))
+                                                     (batchacc-scroll-states b1) (appruntime-profile rt)))
                            (vp-w (batchacc-vp-w-q4 b1))
                            (vp-h (batchacc-vp-h-q4 b1)))
                       (match (layout-view-root vt vp-w vp-h lctx)
@@ -838,12 +838,12 @@
                          (match (layout-pres-entries (appruntime-profile rt) (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
                            ((res/Err e) (res/Err e))
                            ((res/Ok lpres)
-                            (match (rec/reconcile-trees-profile (appruntime-profile rt)
-                                                                (appruntime-committed-snapshot rt)
-                                                                lroot lpres force-rst
-                                                                (appruntime-next-view-epoch rt)
-                                                                (batchacc-mgen b1)
-                                                                (batchacc-text-edits b1))
+                            (match (rec/reconcile-admitted-trees-profile (appruntime-profile rt)
+                                                                         (appruntime-committed-snapshot rt)
+                                                                         lroot lpres force-rst
+                                                                         (appruntime-next-view-epoch rt)
+                                                                         (batchacc-mgen b1)
+                                                                         (batchacc-text-edits b1))
                               ((res/Err e) (res/Err e))
                               ((res/Ok rout)
                                (let ((eff-recs (reverse (batchacc-emitted-effects b1))))
