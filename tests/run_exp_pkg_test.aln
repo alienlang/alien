@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -110,6 +110,11 @@
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   sqlite   exp.sqlite pure SQLite 3 database and WAL reader: zero-caps strict compile, the fixture suite
+;;;            (tests/exp_sqlite_test.aln, fixtures from tests/data/sqlite via --file-arg) in every mode and AArch64 -O2
+;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/exp_sqlite_oracle_test.aln: a Python sqlite3
+;;;            corpus generated once, then checked in every mode and on AArch64; [SKIP] without python3 sqlite3) and the
+;;;            mutation-fuzz, cycle/bomb and C SQLite head-to-head gates (tests/exp_sqlite_scale_test.aln, -O1/-O2).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1817,6 +1822,92 @@
     (run-modes repo-dir alien "exp_image_scale resize, normalize, and PNM scale gate" "tests/exp_image_scale_test.aln"
       (list "--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (list 'o2))))
 
+;; The --file-arg list of the exp.sqlite fixtures, in the order the suites expect.
+(def sqlite-fixture-args () -> (list str)
+  (list "--file-arg" "tests/data/sqlite/fixture.db" "--file-arg" "tests/data/sqlite/wal.db"
+        "--file-arg" "tests/data/sqlite/wal.db-wal" "--file-arg" "tests/data/sqlite/utf16be.db"
+        "--file-arg" "tests/data/sqlite/regress.db"))
+
+;; Builds file per mode (extra compile flags such as --caps none) and runs fn in it with the fixtures, requiring marker.
+(def run-sqlite-modes ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (extra (list str)) (fn str)
+                       (marker str) (modes (list sym)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes) tally
+    (let* ((mode (car modes)) (opts (mode-flags mode))
+           (bin (sh/path-join tmp-dir (cat "sqlite_" fn "_" (str mode))))
+           (built (run-marker-check repo-dir (cat label " build " (mode-label mode))
+                    (append (list alien (car opts)) (append extra (list "--strict-types" "--lib-dir" "lib" "--file" file "--bin" bin)))
+                    nil nil tally))
+           (ran (if (sh/file-p bin)
+                  (run-marker-check repo-dir (cat label " " (mode-label mode))
+                    (append (cons bin (cdr opts)) (cons "--call" (cons fn (sqlite-fixture-args)))) nil marker built)
+                  built)))
+      (run-sqlite-modes repo-dir alien tmp-dir label file extra fn marker (cdr modes) ran))))
+
+;; Builds the fixture suite for AArch64 and runs it under qemu-aarch64 when available.
+(def run-sqlite-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu) (progn (print "[SKIP] exp_sqlite aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "sqlite_suite_a64"))
+             (t1 (run-marker-check repo-dir "exp_sqlite build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                         "tests/exp_sqlite_test.aln" "--bin" bin) nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_sqlite aarch64 -O2 (qemu-aarch64)" (append (list qemu bin "--call" "main") (sqlite-fixture-args))
+            nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Checks a generated oracle corpus in dir with a binary built for each mode (and AArch64 under qemu).
+(def run-sqlite-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes)
+    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "sqlite_oracle_a64")))
+      (if (null qemu) (progn (print "[SKIP] exp_sqlite oracle aarch64 -O2: qemu-aarch64 not found") tally)
+        (let ((t1 (run-marker-check repo-dir "exp_sqlite oracle build aarch64 -O2"
+                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_sqlite_oracle_test.aln"
+                          "--bin" bin) nil nil tally)))
+          (if (sh/file-p bin)
+            (run-marker-check repo-dir "exp_sqlite C SQLite oracle aarch64 -O2 (qemu-aarch64)"
+              (list qemu bin "--call" "check" "--args" (cat "(\"" dir "\")")) nil "SQLITE_ORACLE_OK" t1)
+            t1))))
+    (let* ((mode (car modes)) (opts (mode-flags mode)) (bin (sh/path-join tmp-dir (cat "sqlite_oracle_" (str mode))))
+           (built (run-marker-check repo-dir (cat "exp_sqlite oracle build " (mode-label mode))
+                    (list alien (car opts) "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_sqlite_oracle_test.aln" "--bin" bin) nil nil tally))
+           (ran (if (sh/file-p bin)
+                  (run-marker-check repo-dir (cat "exp_sqlite C SQLite oracle (bit-exact) " (mode-label mode))
+                    (append (cons bin (cdr opts)) (list "--call" "check" "--args" (cat "(\"" dir "\")"))) nil "SQLITE_ORACLE_OK" built)
+                  built)))
+      (run-sqlite-oracle-checks repo-dir alien tmp-dir dir (cdr modes) ran))))
+
+;; Generates the oracle corpus once with Python's sqlite3, then checks it in every mode; [SKIP] lines pass through.
+(def run-sqlite-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "sqlite_oracle_gen")) (dir (sh/path-join tmp-dir "sqlite_corpus"))
+         (built (sh/exec-in-dir repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_sqlite_oracle_test.aln"
+                                                   "--bin" bin) "")))
+    (if (not (sh/file-p bin))
+      (progn (print "[FAIL] exp_sqlite oracle generator build") (print (s/rstrip-nl (cat (at built 1) (at built 2))))
+             (cons (car tally) (fx+ (cdr tally) 1)))
+      (let* ((g (sh/exec-in-dir repo-dir nil (list bin "--call" "generate" "--args" (cat "(\"" dir "\")")) ""))
+             (out (cat (at g 1) (at g 2))))
+        (cond ((s/contains out "[SKIP]") (progn (print-skips (skip-lines out)) tally))
+              ((and (fx= (at g 0) 0) (s/contains out "SQLITE_ORACLE_GEN_OK"))
+               (progn (print "[PASS] exp_sqlite oracle corpus generated with Python sqlite3")
+                      (run-sqlite-oracle-checks repo-dir alien tmp-dir dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+              (t (progn (print "[FAIL] exp_sqlite oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Section sqlite: zero-caps strict compile, the fixture suite in every mode and on AArch64, the bit-exact C SQLite
+;; oracle and the fuzz, bomb and head-to-head scale gates.
+(def run-sqlite ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.sqlite compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/sqlite.aln"
+        "--bin" (sh/path-join tmp-dir "sqlite_core")) nil nil)
+    (run-sqlite-modes repo-dir alien tmp-dir "exp_sqlite --strict-types --caps none" "tests/exp_sqlite_test.aln"
+      (list "--caps" "none") "main" "ALL_TESTS_PASSED" (all-modes))
+    (run-sqlite-a64 repo-dir alien tmp-dir)
+    (run-sqlite-oracle repo-dir alien tmp-dir)
+    (run-sqlite-modes repo-dir alien tmp-dir "exp_sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/exp_sqlite_scale_test.aln"
+      nil "main" "SQLITE_SCALE_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1868,8 +1959,9 @@
          (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45))
          (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
-         (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48)))
-    (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
+         (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48))
+         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
+    (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -1877,7 +1969,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image"))
+        "png" "jpeg" "image" "sqlite"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -1901,7 +1993,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
