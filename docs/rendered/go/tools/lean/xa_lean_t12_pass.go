@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -300,8 +300,6 @@ func xalT12ResolveRefine(ty any, amap map[any]any, tmap any, active map[any]bool
 		own := alTail(alTail(ty))
 		if alHas(active, base) {
 			return xalT12Err(alCat("Type error: cyclic refinement type alias involving ", alStr(base)))
-		} else if alEq(base, binder) {
-			return xalT12Err(alCat("Type error: refinement type alias ", alStr(base), " refines itself; its base may not be its own name"))
 		} else if (alHas(amap, base) && alEq(alHead(alGet(amap, base)), alSym("refine"))) {
 			inner := xalT12ResolveRefine(
 				alTail(alGet(amap, base)),
@@ -379,6 +377,30 @@ func xalT12RwType(ty any, subject any, amap map[any]any, tmap any, srefs map[any
 				alSym("ok"),
 				alHead(alTail(r)),
 				xalT12Conj(xalT12SubstList(alTail(alTail(r)), alHead(alTail(alTail(al))), subject, nil)),
+			}
+		}
+	} else if (pairp(ty) &&
+		alTruthy(xalProperListP(ty)) &&
+		(xalProperListLen(ty) == 2) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "?") &&
+		(!(xalT12LookupAlias(alHead(alTail(ty)), amap, tmap) == nil)) &&
+		alEq(alHead(xalT12LookupAlias(alHead(alTail(ty)), amap, tmap)), alSym("refine"))) {
+		inner := alHead(alTail(ty))
+		ial := xalT12LookupAlias(inner, amap, tmap)
+		r := xalT12ResolveRefine(alTail(ial), amap, tmap, alPut(map[any]any{}, inner, true), 32)
+		if (alHead(r) == nil) {
+			return []any{nil, alTail(r)}
+		} else {
+			return []any{
+				alSym("ok"),
+				[]any{alSym("?"), alHead(alTail(r))},
+				[]any{
+					alSym("if"),
+					[]any{alSym("null"), subject},
+					true,
+					xalT12Conj(xalT12SubstList(alTail(alTail(r)), alHead(alTail(alTail(ial))), subject, nil)),
+				},
 			}
 		}
 	} else if (!(xalT12SymsetKind(ty) == nil)) {
@@ -468,6 +490,33 @@ func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 			return []any{nil, alTail(r)}
 		} else {
 			return []any{alSym("ok"), alHead(alTail(r)), alHead(alTail(alTail(al))), alTail(alTail(r))}
+		}
+	} else if (pairp(ty) &&
+		alTruthy(xalProperListP(ty)) &&
+		(xalProperListLen(ty) == 2) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "?") &&
+		(!(xalT12LookupAlias(alHead(alTail(ty)), amap, tmap) == nil)) &&
+		alEq(alHead(xalT12LookupAlias(alHead(alTail(ty)), amap, tmap)), alSym("refine"))) {
+		inner := alHead(alTail(ty))
+		ial := xalT12LookupAlias(inner, amap, tmap)
+		r := xalT12ResolveRefine(alTail(ial), amap, tmap, alPut(map[any]any{}, inner, true), 32)
+		if (alHead(r) == nil) {
+			return []any{nil, alTail(r)}
+		} else {
+			return []any{
+				alSym("ok"),
+				[]any{alSym("?"), alHead(alTail(r))},
+				alHead(alTail(alTail(ial))),
+				[]any{
+					[]any{
+						alSym("if"),
+						[]any{alSym("null"), alHead(alTail(alTail(ial)))},
+						true,
+						xalT12Conj(alTail(alTail(r))),
+					},
+				},
+			}
 		}
 	} else if (!(xalT12SymsetKind(ty) == nil)) {
 		return []any{
@@ -1182,11 +1231,14 @@ func xalT12FirstUncovered(members any, seen map[string]bool) *string {
 	}
 }
 
-// Checks one `case` whose scrutinee is a symbol-kinded parameter: a closed union must be covered
-// by its arms or by a catch-all, and a plain `sym` scrutinee always needs a catch-all.
+// Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
+// or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
+// stays open under a catch-all while enforcing exact coverage without one.
 // local
-func xalT12CheckOneCase(e any, members any, closed bool) *string {
-	r := xalT12CaseArms(alTail(alTail(e)), members, closed, map[any]any{}, nil)
+func xalT12CheckOneCase(e any, members any, closed bool, inf bool) *string {
+	hasdef := xalT12CaseHasDefaultP(alTail(alTail(e)))
+	strictKeys := alAnd(closed, func() any { return (!(alTruthy(hasdef) && alTruthy(inf))) })
+	r := xalT12CaseArms(alTail(alTail(e)), members, strictKeys, map[any]any{}, nil)
 	if (alHead(r) == nil) {
 		return alTail(r)
 	} else if alTruthy(alTail(alTail(r))) {
@@ -1203,23 +1255,236 @@ func xalT12CheckOneCase(e any, members any, closed bool) *string {
 	}
 }
 
-// Validates every `case` in a body whose scrutinee is a parameter of symbol or closed-union kind.
+// True when any clause of a `case` form is a `t`/`else` catch-all.
 // local
-func xalT12CheckCases(nodes []any, symof map[any]any) *string {
-	if (nodes == nil) {
+func xalT12CaseHasDefaultP(cls any) bool {
+	if (!pairp(cls)) {
+		return nil
+	} else if (pairp(alHead(cls)) &&
+		(alEq(alHead(alHead(cls)), true) || alEq(alHead(alHead(cls)), alSym("else")))) {
+		return true
+	} else {
+		return xalT12CaseHasDefaultP(alTail(cls))
+	}
+}
+
+// Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity.
+// local
+func xalT12NarrowSymof(condE any, pol bool, symof map[any]any) map[any]any {
+	if (!(pairp(condE) && alTruthy(xalProperListP(condE)) && symbolp(alHead(condE)))) {
+		return symof
+	} else {
+		hd := alHead(condE)
+		args := alTail(condE)
+		n := xalProperListLen(alTail(condE))
+		if (alEq(hd, alSym("not")) && (n == 1)) {
+			return xalT12NarrowSymof(alHead(args), (!alTruthy(pol)), symof)
+		} else if (alEq(hd, alSym("and")) && alTruthy(pol)) {
+			return xalT12NarrowSymofList(args, true, symof)
+		} else if (alEq(hd, alSym("or")) && (!alTruthy(pol))) {
+			return xalT12NarrowSymofList(args, nil, symof)
+		} else if ((alEq(hd, alSym("eq")) || alEq(hd, alSym("equal"))) && (n == 2)) {
+			a := nth(0, args)
+			b := nth(1, args)
+			an := xalT12SymlitName(a)
+			bn := xalT12SymlitName(b)
+			v := func() any {
+				if (symbolp(a) && (!(bn == nil))) {
+					return a
+				} else if (symbolp(b) && (!(an == nil))) {
+					return b
+				} else {
+					return nil
+				}
+			}()
+			nm := func() any { if (an == nil) { return bn }; return an }()
+			if ((v == nil) || (nm == nil) || (!(alHas(symof, v)))) {
+				return symof
+			} else {
+				ent := alGet(symof, v)
+				if (alAt(ent, 0) == nil) {
+					if alTruthy(pol) {
+						return alPut(symof, v, []any{true, []any{nm}, true})
+					} else {
+						return symof
+					}
+				} else {
+					ms := alAt(ent, 1)
+					if alTruthy(pol) {
+						if alTruthy(xalT12MemberP(nm, ms)) {
+							return alPut(symof, v, []any{true, []any{nm}, true})
+						} else {
+							return symof
+						}
+					} else {
+						rest := xalT12DropMember(nm, ms, nil)
+						if (rest == nil) {
+							return symof
+						} else {
+							return alPut(symof, v, []any{true, rest, true})
+						}
+					}
+				}
+			}
+		} else {
+			return symof
+		}
+	}
+}
+
+// Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts.
+// local
+func xalT12NarrowSymofList(cs any, pol bool, symof map[any]any) map[any]any {
+	if (!pairp(cs)) {
+		return symof
+	} else {
+		return xalT12NarrowSymofList(alTail(cs), pol, xalT12NarrowSymof(alHead(cs), pol, symof))
+	}
+}
+
+// Walks an expression list validating every `case` with flow-sensitive `symof` narrowing.
+// local
+func xalT12CheckCasesList(es any, symof map[any]any) *string {
+	if (!pairp(es)) {
 		return nil
 	} else {
-		e := alHead(nodes)
-		if (!(alTruthy(xalT12CaseFormP(e)) && symbolp(alHead(alTail(e))) && alHas(symof, alHead(alTail(e))))) {
-			return xalT12CheckCases(alTail(nodes), symof)
+		m := xalT12CheckCasesExpr(alHead(es), symof)
+		if (m == nil) {
+			return xalT12CheckCasesList(alTail(es), symof)
 		} else {
-			ent := alGet(symof, alHead(alTail(e)))
-			msg := xalT12CheckOneCase(e, alTail(ent), alHead(ent))
-			if (msg == nil) {
-				return xalT12CheckCases(alTail(nodes), symof)
+			return m
+		}
+	}
+}
+
+// Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses.
+// local
+func xalT12CheckCasesCond(cls any, symof map[any]any) *string {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		cl := alHead(cls)
+		if (!pairp(cl)) {
+			return xalT12CheckCasesCond(alTail(cls), symof)
+		} else {
+			test := alHead(cl)
+			m1 := xalT12CheckCasesExpr(test, symof)
+			if (!(m1 == nil)) {
+				return m1
 			} else {
-				return msg
+				m2 := xalT12CheckCasesList(alTail(cl), xalT12NarrowSymof(test, true, symof))
+				if (!(m2 == nil)) {
+					return m2
+				} else {
+					return xalT12CheckCasesCond(alTail(cls), xalT12NarrowSymof(test, nil, symof))
+				}
 			}
+		}
+	}
+}
+
+// Walks `case` clause bodies without descending into datum key lists.
+// local
+func xalT12CheckCasesCls(cls any, symof map[any]any) *string {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && pairp(alTail(cl))) {
+			m := xalT12CheckCasesList(alTail(cl), symof)
+			if (m == nil) {
+				return xalT12CheckCasesCls(alTail(cls), symof)
+			} else {
+				return m
+			}
+		} else {
+			return xalT12CheckCasesCls(alTail(cls), symof)
+		}
+	}
+}
+
+// Walks `match` clause guards and bodies, skipping patterns.
+// local
+func xalT12CheckCasesMatch(cls any, symof map[any]any) *string {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		sr := xalSplitMatchClause(alHead(cls))
+		if (alAt(sr, 0) == nil) {
+			return xalT12CheckCasesMatch(alTail(cls), symof)
+		} else {
+			m1 := func() any { if alTruthy(alAt(sr, 2)) { return xalT12CheckCasesExpr(alAt(sr, 3), symof) }; return nil }()
+			if (!(m1 == nil)) {
+				return m1
+			} else {
+				m2 := xalT12CheckCasesList(alAt(sr, 4), symof)
+				if (m2 == nil) {
+					return xalT12CheckCasesMatch(alTail(cls), symof)
+				} else {
+					return m2
+				}
+			}
+		}
+	}
+}
+
+// Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`.
+// local
+func xalT12CheckCasesExpr(e any, symof map[any]any) *string {
+	if (!(pairp(e) && alTruthy(xalProperListP(e)))) {
+		return nil
+	} else {
+		hd := alHead(e)
+		args := alTail(e)
+		if (!symbolp(hd)) {
+			return xalT12CheckCasesList(e, symof)
+		} else if alEq(hd, alSym("quote")) {
+			return nil
+		} else if (alEq(hd, alSym("if")) && (xalProperListLen(args) >= 2)) {
+			c := nth(0, args)
+			m1 := xalT12CheckCasesExpr(c, symof)
+			if (!(m1 == nil)) {
+				return m1
+			} else {
+				m2 := xalT12CheckCasesExpr(nth(1, args), xalT12NarrowSymof(c, true, symof))
+				if (!(m2 == nil)) {
+					return m2
+				} else if (xalProperListLen(args) >= 3) {
+					return xalT12CheckCasesExpr(nth(2, args), xalT12NarrowSymof(c, nil, symof))
+				} else {
+					return nil
+				}
+			}
+		} else if alEq(hd, alSym("cond")) {
+			return xalT12CheckCasesCond(args, symof)
+		} else if alTruthy(xalT12CaseFormP(e)) {
+			m1 := xalT12CheckCasesExpr(alHead(alTail(e)), symof)
+			if (!(m1 == nil)) {
+				return m1
+			} else {
+				m2 := func() any {
+					if (symbolp(alHead(alTail(e))) && alHas(symof, alHead(alTail(e)))) {
+						ent := alGet(symof, alHead(alTail(e)))
+						return xalT12CheckOneCase(e, alAt(ent, 1), alAt(ent, 0), alAt(ent, 2))
+					} else {
+						return nil
+					}
+				}()
+				if (!(m2 == nil)) {
+					return m2
+				} else {
+					return xalT12CheckCasesCls(alTail(alTail(e)), symof)
+				}
+			}
+		} else if alTruthy(xalT12MatchFormP(e)) {
+			m1 := xalT12CheckCasesExpr(alHead(alTail(e)), symof)
+			if (m1 == nil) {
+				return xalT12CheckCasesMatch(alTail(alTail(e)), symof)
+			} else {
+				return m1
+			}
+		} else {
+			return xalT12CheckCasesList(args, symof)
 		}
 	}
 }
@@ -1336,22 +1601,22 @@ func xalT12TypeEnv(names any, types any, acc map[any]any) map[any]any {
 	}
 }
 
-// Resolves one parameter's symbol-kind entry: `(t . members)` for a closed singleton symbol
-// union, `(nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+// Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
+// union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
 // local
 func xalT12SymEntry(ty any, amap map[any]any, tmap any) any {
 	al := xalT12LookupAlias(ty, amap, tmap)
 	eff := func() any { if ((!(al == nil)) && alEq(alHead(al), alSym("symset"))) { return alTail(al) }; return ty }()
 	k := xalT12SymsetKind(eff)
 	if (!(k == nil)) {
-		return alCons(true, xalT12SymsetMembers(k))
+		return []any{true, xalT12SymsetMembers(k), nil}
 	} else if (symbolp(ty) &&
 		(!(ty == nil)) &&
 		alTruthy(func() any {
 			s := xalUnbangTypeStr(ty)
 			return (alEqual(s, "sym") || alEqual(s, "symbol"))
 		}())) {
-		return alCons(nil, nil)
+		return []any{nil, nil, nil}
 	} else {
 		return nil
 	}
@@ -1398,11 +1663,11 @@ func xalT12ContractForms(kw AlSym, xs any, acc []any) []any {
 	}
 }
 
-// Runs the three body audits of one function: `case` well-formedness over symbol scrutinees,
+// Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
 // the raw positional write guard, and static call-site length agreement.
 // local
-func xalT12BodyAudits(nodes []any, symof map[any]any, tyof map[any]any, decls map[any]bool, lvsigs map[any]any, tparams any, denv map[any]any) *string {
-	m1 := xalT12CheckCases(nodes, symof)
+func xalT12BodyAudits(bforms any, nodes []any, symof map[any]any, tyof map[any]any, decls map[any]bool, lvsigs map[any]any, tparams any, denv map[any]any) *string {
+	m1 := xalT12CheckCasesList(bforms, symof)
 	if (!(m1 == nil)) {
 		return m1
 	} else {
@@ -1505,7 +1770,7 @@ func xalT12RwDefunIn(f any, hr any, praw any, tparams any, hasret bool, rawret a
 		tyof := xalT12ScopeEnv(xalT12TypeEnv(names, types, map[any]any{}), counts, als, 4)
 		denv := xalT12ScopeEnv(xalT12DeclEnv(names, types, map[any]any{}), counts, als, 4)
 		symof := xalT12ScopeEnv(xalT12SymEnv(names, types, amap, tmap, map[any]any{}), counts, als, 4)
-		audit := xalT12BodyAudits(nodes, symof, tyof, decls, lvsigs, tparams, denv)
+		audit := xalT12BodyAudits(bforms, nodes, symof, tyof, decls, lvsigs, tparams, denv)
 		ctor := func() any { if (audit == nil) { return xalT12CollectCtorEns(nodes, crefs, pset, nil) }; return alCons(true, nil) }()
 		if (!(audit == nil)) {
 			return xalT12Err(audit)
@@ -1924,8 +2189,8 @@ func xalT12ScopeEnvLoop(env map[any]any, als map[any]any, counts map[any]int64, 
 	}
 }
 
-// Names a refinement binder may not shadow: every declared type, struct and ADT name plus every
-// data variant name.  Builtin operations are tested separately, from the operator tables.
+// Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
+// `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
 // local
 func xalT12CollectBlocked(forms any, acc map[any]bool) map[any]bool {
 	if (!pairp(forms)) {
@@ -1934,10 +2199,7 @@ func xalT12CollectBlocked(forms any, acc map[any]bool) map[any]bool {
 		f := alHead(forms)
 		hn := xalT12HeadName(f)
 		if (!((xalProperListLen(f) >= 2) &&
-			(alEqual(hn, "type") ||
-				alEqual(hn, "struct") ||
-				alEqual(hn, "defstruct") ||
-				alEqual(hn, "data")))) {
+			(alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")))) {
 			return xalT12CollectBlocked(alTail(forms), acc)
 		} else {
 			hdr := xalParseTypeHeader(alHead(alTail(f)))

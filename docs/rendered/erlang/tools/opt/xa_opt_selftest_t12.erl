@@ -577,6 +577,16 @@ xao_st_test_t12_binder_shadow(Laws) ->
             "(type P (P p (> p 0))) (def h ((x i64)) -> i64 (fx* (fx+ x 1) 8))",
             [[type, p, [p, p, ['>', p, 0]]], [def, h, [[x, i64]], '->', i64, ['fx*', ['fx+', x, 1], 8]]],
             Laws
+        ),
+        xao_st_check_prog(
+            "t14-refine-per-decl-binder-scoping",
+            "(type P (i64 p (>= p 1))) (type Q (i64 p (<= p 10))) (def h ((x P) (y Q)) -> i64 (fx* (fx+ x 1) 8))",
+            [
+                [type, p, [i64, p, ['>=', p, 1]]],
+                [type, q, [i64, p, ['<=', p, 10]]],
+                [def, h, [[x, p], [y, q]], '->', i64, [fxshl, ['fx+', x, 1], 3]]
+            ],
+            Laws
         )
     ).
 
