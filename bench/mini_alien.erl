@@ -87,22 +87,12 @@ read_file_bin(Path) ->
 %%%   {bi, Sym}        -> first-class builtin reference
 %%%===================================================================
 
--define(IS_WS(C),
-    (C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
-     C =:= $\r orelse C =:= $\v orelse C =:= $\f)
-).
-
--define(IS_DELIM(C),
-    (C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
-     C =:= $\r orelse C =:= $\v orelse C =:= $\f orelse
-     C =:= $( orelse C =:= $) orelse C =:= $; orelse
-     C =:= $" orelse C =:= $')
-).
-
 parse_all(Src) ->
     parse_loop(Src, 0, Src, [], 0, []).
 
-parse_loop(<<C, Rest/binary>>, Pos, Src, Acc, QC, Stack) when ?IS_WS(C) ->
+parse_loop(<<C, Rest/binary>>, Pos, Src, Acc, QC, Stack)
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     parse_loop(Rest, Pos + 1, Src, Acc, QC, Stack);
 parse_loop(<<$;, Rest/binary>>, Pos, Src, Acc, QC, Stack) ->
     skip_comment(Rest, Pos + 1, Src, Acc, QC, Stack);
@@ -159,7 +149,9 @@ push_val(Val, QC, Acc) ->
     push_val([<<"quote">>, Val], QC - 1, Acc).
 
 %% Dispatch delimiter byte C immediately after emitting atom Val (zero backtracking!).
-emit_and_delim(Val, C, Rest, Pos, Src, Acc, QC, Stack) when ?IS_WS(C) ->
+emit_and_delim(Val, C, Rest, Pos, Src, Acc, QC, Stack)
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     parse_loop(Rest, Pos + 1, Src, push_val(Val, QC, Acc), 0, Stack);
 emit_and_delim(Val, $), Rest, Pos, Src, Acc, QC, [{list, PAcc, PQC} | PStack]) ->
     ListVal = finish_list(push_val(Val, QC, Acc)),
@@ -219,13 +211,17 @@ scan_uint(<<C, Rest/binary>>, Pos, Start, IntAcc, Src, Acc, QC, Stack)
   when C >= $0, C =< $9 ->
     scan_uint(Rest, Pos + 1, Start, IntAcc * 10 + (C - $0), Src, Acc, QC, Stack);
 scan_uint(<<C, Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack)
-  when ?IS_WS(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     parse_loop(Rest, Pos + 1, Src, push_val(IntAcc, QC, Acc), 0, Stack);
 scan_uint(<<$), Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, [{list, PAcc, PQC} | PStack]) ->
     ListVal = finish_list(push_val(IntAcc, QC, Acc)),
     parse_loop(Rest, Pos + 1, Src, push_val(ListVal, PQC, PAcc), 0, PStack);
 scan_uint(<<C, Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack)
-  when ?IS_DELIM(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f orelse
+       C =:= $( orelse C =:= $) orelse C =:= $; orelse
+       C =:= $" orelse C =:= $' ->
     emit_and_delim(IntAcc, C, Rest, Pos, Src, Acc, QC, Stack);
 scan_uint(<<>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack) ->
     parse_loop(<<>>, Pos, Src, push_val(IntAcc, QC, Acc), 0, Stack);
@@ -239,13 +235,17 @@ scan_neg_int(<<C, Rest/binary>>, Pos, Start, IntAcc, Src, Acc, QC, Stack)
   when C >= $0, C =< $9 ->
     scan_neg_int(Rest, Pos + 1, Start, IntAcc * 10 + (C - $0), Src, Acc, QC, Stack);
 scan_neg_int(<<C, Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack)
-  when ?IS_WS(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     parse_loop(Rest, Pos + 1, Src, push_val(-IntAcc, QC, Acc), 0, Stack);
 scan_neg_int(<<$), Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, [{list, PAcc, PQC} | PStack]) ->
     ListVal = finish_list(push_val(-IntAcc, QC, Acc)),
     parse_loop(Rest, Pos + 1, Src, push_val(ListVal, PQC, PAcc), 0, PStack);
 scan_neg_int(<<C, Rest/binary>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack)
-  when ?IS_DELIM(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f orelse
+       C =:= $( orelse C =:= $) orelse C =:= $; orelse
+       C =:= $" orelse C =:= $' ->
     emit_and_delim(-IntAcc, C, Rest, Pos, Src, Acc, QC, Stack);
 scan_neg_int(<<>>, Pos, _Start, IntAcc, Src, Acc, QC, Stack) ->
     parse_loop(<<>>, Pos, Src, push_val(-IntAcc, QC, Acc), 0, Stack);
@@ -256,7 +256,8 @@ scan_neg_int(<<_, Rest/binary>>, Pos, Start, _IntAcc, Src, Acc, QC, Stack) ->
     scan_sym_lower(Rest, Pos + 1, Start, Src, Acc, QC, Stack).
 
 scan_sym_lower(<<C, Rest/binary>>, Pos, Start, Src, Acc, QC, Stack)
-  when ?IS_WS(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     Val = slice_sym_lower(Src, Start, Pos - Start),
     parse_loop(Rest, Pos + 1, Src, push_val(Val, QC, Acc), 0, Stack);
 scan_sym_lower(<<$), Rest/binary>>, Pos, Start, Src, Acc, QC, [{list, PAcc, PQC} | PStack]) ->
@@ -264,7 +265,10 @@ scan_sym_lower(<<$), Rest/binary>>, Pos, Start, Src, Acc, QC, [{list, PAcc, PQC}
     ListVal = finish_list(push_val(Val, QC, Acc)),
     parse_loop(Rest, Pos + 1, Src, push_val(ListVal, PQC, PAcc), 0, PStack);
 scan_sym_lower(<<C, Rest/binary>>, Pos, Start, Src, Acc, QC, Stack)
-  when ?IS_DELIM(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f orelse
+       C =:= $( orelse C =:= $) orelse C =:= $; orelse
+       C =:= $" orelse C =:= $' ->
     Val = slice_sym_lower(Src, Start, Pos - Start),
     emit_and_delim(Val, C, Rest, Pos, Src, Acc, QC, Stack);
 scan_sym_lower(<<>>, Pos, Start, Src, Acc, QC, Stack) ->
@@ -277,7 +281,8 @@ scan_sym_lower(<<_, Rest/binary>>, Pos, Start, Src, Acc, QC, Stack) ->
     scan_sym_lower(Rest, Pos + 1, Start, Src, Acc, QC, Stack).
 
 scan_sym_upper(<<C, Rest/binary>>, Pos, Start, Src, Acc, QC, Stack)
-  when ?IS_WS(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f ->
     Val = slice_sym_upper(Src, Start, Pos - Start),
     parse_loop(Rest, Pos + 1, Src, push_val(Val, QC, Acc), 0, Stack);
 scan_sym_upper(<<$), Rest/binary>>, Pos, Start, Src, Acc, QC, [{list, PAcc, PQC} | PStack]) ->
@@ -285,7 +290,10 @@ scan_sym_upper(<<$), Rest/binary>>, Pos, Start, Src, Acc, QC, [{list, PAcc, PQC}
     ListVal = finish_list(push_val(Val, QC, Acc)),
     parse_loop(Rest, Pos + 1, Src, push_val(ListVal, PQC, PAcc), 0, PStack);
 scan_sym_upper(<<C, Rest/binary>>, Pos, Start, Src, Acc, QC, Stack)
-  when ?IS_DELIM(C) ->
+  when C =:= $\s orelse C =:= $\t orelse C =:= $\n orelse
+       C =:= $\r orelse C =:= $\v orelse C =:= $\f orelse
+       C =:= $( orelse C =:= $) orelse C =:= $; orelse
+       C =:= $" orelse C =:= $' ->
     Val = slice_sym_upper(Src, Start, Pos - Start),
     emit_and_delim(Val, C, Rest, Pos, Src, Acc, QC, Stack);
 scan_sym_upper(<<>>, Pos, Start, Src, Acc, QC, Stack) ->
