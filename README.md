@@ -764,12 +764,12 @@ On `W=4` workers (median of 5 runs, zero external packages, verified identical c
 
 ### Alien-ML vs. PyTorch
 
-Head-to-head CPU op, fusion, graph-compile, and training benchmarks comparing Alien-ML against PyTorch MKL; note that Alien-ML `peak_bytes` measures the daemon tensor-pool peak while PyTorch reports full-process RSS ([raw data](bench/ml/results.json), [runner](bench/ml/run_bench.aln), [Alien-ML User Guide](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) for quantized inference charts and tables):
+Head-to-head CPU op, fusion, graph-compile, and training benchmarks comparing Alien-ML against PyTorch MKL ([raw data](bench/ml/results.json), [runner](bench/ml/run_bench.aln), [Alien-ML User Guide](docs/ML-GUIDE.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) for quantized inference charts and tables):
 
 ![Alien-ML vs. PyTorch (CPU)](docs/assets/bench-ml.svg)
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`), runs the MiniGPT training step **1.80x faster** (`4.40` vs `7.92 ms`), runs fused RMSNorm+GELU **3.50x faster** (`0.024` vs `0.083 ms`), and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 ### Verifiability & Token Efficiency

@@ -1812,10 +1812,10 @@
         (cat "`" lo " ms`")
         (cat "`" lo "`" (u-ndash) "`" hi " ms`"))))
 
-  ;; Builds the JSON-grounded lead-in prefix for ML_BENCH_SUMMARY without fabricating absent metadata.
-  (def- build-ml-summary-prefix (cpu threads iters zero-leaks)
+  ;; Builds the JSON-grounded lead-in prefix for ML summaries from host, threads, optional count-part, and zero-leaks.
+  (def- build-ml-summary-prefix (cpu threads count-part zero-leaks)
     (let* ((d3 (if zero-leaks (list "`0` leaked handles") nil))
-           (d2 (if (not (null iters)) (cons (cat "median of `" (str iters) "` runs") d3) d3))
+           (d2 (if (and (stringp count-part) (fx> (len count-part) 0)) (cons count-part d3) d3))
            (d1 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") d2) d2)))
       (cond
         ((and (fx> (len cpu) 0) (not (null d1)))
@@ -1833,16 +1833,16 @@
        (al-fe pt-fe "fused_rmsnorm_gelu_block" "eager_median_ms")
        (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
        (al-g-gf pt-g-gf "gemm_f32_256" "gflops")
-       (al-g-ms pt-g-ms "gemm_f32_256" "median_ms"))
+       (al-g-ms pt-g-ms "gemm_f32_256" "median_ms")
+       (al-gb-ms pt-gb-ms "gemm_f32_256" "batch_median_ms")
+       (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-step pt-step "minigpt_step_small" "median_ms"))
       (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
              (threads (get-ml-meta-int-opt ml "threads"))
              (iters (get-ml-meta-int-opt ml "iters"))
              (pt-ver (get-ml-meta-str ml "pytorch_version" ""))
              (pt-lbl (if (fx> (len pt-ver) 0) (cat "PyTorch `" pt-ver "`") "PyTorch"))
              (zero-leaks (ml-zero-leaks-p ml))
-             (al-gb-ms (get-ml-train-f64 ml "alien" "gemm_f32_256" "batch_median_ms"))
-             (al-kv (get-ml-train-f64 ml "alien" "gpt2_kv_decode" "kv_ms_per_tok"))
-             (al-step (get-ml-train-f64 ml "alien" "minigpt_step_small" "median_ms"))
              (c-tally (ml-p2-tally-loop (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)) 0 0 0 0 nil))
              (c-valid-n (at c-tally 0))
              (c-win-n (at c-tally 1))
@@ -1857,6 +1857,20 @@
                                " faster** than " pt-lbl " (" (ml-fmt-ms-range (lmap car c-win-pairs))
                                " vs " (ml-fmt-ms-range (lmap cdr c-win-pairs)) ")"))
                         nil))
+             (cl-step (if (and (conc-beats-p pt-step al-step) (f64-ge (f64/ pt-step al-step) 1.05))
+                        (cat "runs the MiniGPT training step **" (ml-fmt-x2 (f64/ pt-step al-step))
+                             " faster** (`" (ml-fmt-ms-num al-step) "` vs `" (ml-fmt-ms-num pt-step) " ms`)")
+                        nil))
+             (ff-wins (and (conc-beats-p pt-ff al-ff) (f64-ge (f64/ pt-ff al-ff) 1.05)))
+             (fe-wins (and (conc-beats-p pt-fe al-fe) (f64-ge (f64/ pt-fe al-fe) 1.05)))
+             (cl-fuse (cond
+                        (ff-wins
+                         (cat "runs fused RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-ff al-ff)) " faster** (`"
+                              (ml-fmt-ms-num al-ff) "` vs `" (ml-fmt-ms-num pt-ff) " ms`)"))
+                        (fe-wins
+                         (cat "runs unfused eager RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-fe al-fe)) " faster** (`"
+                              (ml-fmt-ms-num al-fe) "` vs `" (ml-fmt-ms-num pt-fe) " ms`)"))
+                        (t nil)))
              (gemm-fast (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms) (f64-ge (f64/ pt-g-ms al-g-ms) 1.05)))
              (gemm-par (and (pos-f64-p al-g-ms) (pos-f64-p pt-g-ms)
                             (f64-le al-g-ms (f64* pt-g-ms 1.05))
@@ -1864,49 +1878,44 @@
              (gemm-gf-tag (if (and (pos-f64-p al-g-gf) (pos-f64-p pt-g-gf))
                             (cat " (`" (fmt0 al-g-gf) "` vs `" (fmt0 pt-g-gf) " GF/s`)")
                             (cat " (`" (ml-fmt-ms-num al-g-ms) "` vs `" (ml-fmt-ms-num pt-g-ms) " ms`)")))
-             (gemm-note (cond
-                          (gemm-fast
-                           (cat " and runs `256x256` single GEMM **" (ml-fmt-x2 (f64/ pt-g-ms al-g-ms))
-                                " faster**" gemm-gf-tag))
-                          (gemm-par (cat " with `256x256` single GEMM parity" gemm-gf-tag))
-                          (t "")))
-             (fe-wins (and (conc-beats-p pt-fe al-fe) (f64-ge (f64/ pt-fe al-fe) 1.05)))
-             (ff-wins (and (conc-beats-p pt-ff al-ff) (f64-ge (f64/ pt-ff al-ff) 1.05)))
-             (cl-ops
-               (cond
-                 (fe-wins
-                  (cat "runs unfused eager RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-fe al-fe)) " faster** (`"
-                       (ml-fmt-ms-num al-fe) "` vs `" (ml-fmt-ms-num pt-fe) " ms`)" gemm-note))
-                 (ff-wins
-                  (cat "runs fused RMSNorm+GELU **" (ml-fmt-x2 (f64/ pt-ff al-ff)) " faster** (`"
-                       (ml-fmt-ms-num al-ff) "` vs `" (ml-fmt-ms-num pt-ff) " ms`)" gemm-note))
-                 (gemm-fast
-                  (cat "runs `256x256` single GEMM **" (ml-fmt-x2 (f64/ pt-g-ms al-g-ms))
-                       " faster**" gemm-gf-tag))
-                 (gemm-par (cat "matches " pt-lbl " on `256x256` single GEMM" gemm-gf-tag))
-                 (t nil)))
-             (train-clauses (keep-some (list cl-comp cl-ops)))
-             (has-any (or (pos-f64-p al-c1) (pos-f64-p al-cm) (pos-f64-p al-fc)
-                          (pos-f64-p al-fe) (pos-f64-p al-ff) (pos-f64-p al-g-ms)
-                          (pos-f64-p al-gb-ms) (pos-f64-p al-kv) (pos-f64-p al-step)))
-             (prefix (build-ml-summary-prefix cpu threads iters zero-leaks)))
+             (cl-gemm (cond
+                        (gemm-fast
+                         (cat "runs `256x256` single GEMM **" (ml-fmt-x2 (f64/ pt-g-ms al-g-ms))
+                              " faster**" gemm-gf-tag))
+                        (gemm-par (cat "matches " pt-lbl " on `256x256` single GEMM" gemm-gf-tag))
+                        (t nil)))
+             (train-clauses (keep-some (list cl-comp cl-step cl-fuse cl-gemm)))
+             (all-vals (list al-c1 pt-c1 al-cm pt-cm al-fc pt-fc al-fe pt-fe al-ff pt-ff
+                             al-g-ms pt-g-ms al-gb-ms pt-gb-ms al-kv pt-kv al-step pt-step
+                             al-g-gf pt-g-gf))
+             (has-any (not (null (conc-max-pos all-vals))))
+             (count-part (if (not (null iters)) (cat "median of `" (str iters) "` runs") nil))
+             (prefix (build-ml-summary-prefix cpu threads count-part zero-leaks)))
         (cond
           ((not has-any)
            "ML benchmark summary is unavailable (run `bench/ml` to populate).")
           ((null train-clauses)
-           (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart and table for full per-workload numbers."))
+           (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart above for full per-workload numbers."))
           (t (cat prefix "Alien-ML " (ml-join-clauses train-clauses) "."))))))
 
   ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
   (def build-ml-infer-summary (ml)
     (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
            (threads (get-ml-meta-int-opt ml "threads"))
-           (iters (get-ml-meta-int-opt ml "iters"))
+           (trials (get-ml-inf-trials ml))
            (zero-leaks (ml-zero-leaks-p ml))
-           (b-fp32 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "fp32") "linear_bytes")))
-           (b-q4 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "q4_g32") "linear_bytes")))
-           (tps-fp32 (valid-pos-float (jget-raw (get-ml-inf-mode ml "fp32") "decode_tok_per_sec")))
-           (tps-q4 (valid-pos-float (jget-raw (get-ml-inf-mode ml "q4_g32") "decode_tok_per_sec")))
+           (m-fp32 (get-ml-inf-mode ml "fp32"))
+           (m-q8 (get-ml-inf-mode ml "q8_0"))
+           (m-vnni (get-ml-inf-mode ml "q8_vnni"))
+           (m-q4 (get-ml-inf-mode ml "q4_g32"))
+           (b-fp32 (valid-nonneg-int (jget-raw m-fp32 "linear_bytes")))
+           (b-q8 (valid-nonneg-int (jget-raw m-q8 "linear_bytes")))
+           (b-vnni (valid-nonneg-int (jget-raw m-vnni "linear_bytes")))
+           (b-q4 (valid-nonneg-int (jget-raw m-q4 "linear_bytes")))
+           (tps-fp32 (valid-pos-float (jget-raw m-fp32 "decode_tok_per_sec")))
+           (tps-q8 (valid-pos-float (jget-raw m-q8 "decode_tok_per_sec")))
+           (tps-vnni (valid-pos-float (jget-raw m-vnni "decode_tok_per_sec")))
+           (tps-q4 (valid-pos-float (jget-raw m-q4 "decode_tok_per_sec")))
            (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
            (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
            (fk-ind (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
@@ -1927,14 +1936,16 @@
                    (cat "speeds up CoW fork rollouts by **" (ml-fmt-x2 (f64/ fk-ind fk-frk))
                         "** (`" (fmt2 fk-frk) "` vs `" (fmt2 fk-ind) " ms`)")
                    nil))))
-           (has-any (or (pos-int-p b-fp32) (pos-int-p b-q4) (pos-f64-p tps-fp32)
-                        (pos-f64-p tps-q4) (pos-f64-p rc-cold) (pos-f64-p fk-ind)))
-           (prefix (build-ml-summary-prefix cpu threads iters zero-leaks)))
+           (has-any (or (not (null (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4
+                                                       rc-cold rc-warm fk-ind fk-frk))))
+                        (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
+           (count-part (if (not (null trials)) (cat "median of `" (str trials) "` trials per mode") nil))
+           (prefix (build-ml-summary-prefix cpu threads count-part zero-leaks)))
       (cond
         ((not has-any)
          "ML quantized inference summary is unavailable (run `bench/ml` with `--with-infer` to populate).")
         ((null inf-parts)
-         (cat prefix "Alien-ML quantized inference settings ran with no speedups over the FP32 and uncached baselines; see the table above for full numbers."))
+         (cat prefix "Alien-ML quantized inference settings ran with no speedups over the FP32 and uncached baselines; see the chart and table above for full numbers."))
         (t (cat prefix
                 (if (fx> (len prefix) 0) "in " "In ")
                 "quantized inference (Alien-only settings), Alien-ML "
