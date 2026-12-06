@@ -1545,17 +1545,13 @@ func xaFilterExportNames(names any, eset any, acc any) any {
 	}
 }
 
-// Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
-// leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
-// template instances, never names a host or sandbox may resolve.
+// Determine the list of externally visible exported function names (explicit exports, or all non-private functions).
 func xaExportNamesFor(mod any) any {
 	exps := xaCmodXcmexports(mod)
-	names := func() any { if ((exps == nil) == nil) { return xaFilterExportNames(xaCmodXcmfunord(mod), xaBuildNameSet(exps, nil), nil) }; return xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), nil) }()
-	tgx := xaTgxMarked(mod)
-	if (tgx == nil) {
-		return names
+	if ((exps == nil) == nil) {
+		return xaFilterExportNames(xaCmodXcmfunord(mod), xaBuildNameSet(exps, nil), nil)
 	} else {
-		return xaTgxDropNames(names, xaTgxUnion(tgx, nil), nil)
+		return xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), nil)
 	}
 }
 

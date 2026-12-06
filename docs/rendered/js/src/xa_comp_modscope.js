@@ -1129,7 +1129,7 @@ function xaCompileXao7AirX64Xme(forms, objid, extforms) {
 }
 
 /** The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion. */
-/** @caps (!jit !try) */
+/** @caps !jit */
 function xaXaoIfaceWithXme(forms0, extforms) {
   const _shape = (
     ((extforms === null) || (pairp(extforms) && (tail(extforms) === null)))
@@ -1143,7 +1143,7 @@ function xaXaoIfaceWithXme(forms0, extforms) {
 }
 
 /** The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion. */
-/** @caps (!jit !try) */
+/** @caps !jit */
 function xaXaoIfaceXme(forms0) {
   return xaXaoIfaceCore(forms0, null, null, true, true);
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 224 fns, 0 structs | 47 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1930,8 +1930,7 @@ function xalXifImplMethodsP(ms) {
 }
 
 /**
- * Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, __xa_mod_meta,
- * Wave-T9C trait/impl, or Wave-T14 __xa_tgen_meta (`xal-tgen-valid-p`) / __xa_tgen_none / __xa_tgen_retry form.
+ * Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
  * A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
  * 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
  * reaching the compiler's own interface validation.
@@ -2128,24 +2127,6 @@ function xalXifValidMetaP(m) {
                                               )
                                               : null
                                           )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              );
-                            } else if (al_equal(h, "__xa_tgen_meta")) {
-                              return (al_truthy(stringEqAt(m, 0n, "(__xa_tgen_meta ")) ? xalTgenValidP(f) : null);
-                            } else if (al_equal(h, "__xa_tgen_retry")) {
-                              return (al_equal(m, "(__xa_tgen_retry)") && al_bool((xalListLen(f) === 1n)));
-                            } else if (al_equal(h, "__xa_tgen_none")) {
-                              return (
-                                al_truthy(stringEqAt(m, 0n, "(__xa_tgen_none "))
-                                  ? (
-                                    (xalListLen(f) === 3n)
-                                      ? (
-                                        al_truthy(xalTgenNameP(nth(1n, f)))
-                                          ? (stringp(nth(2n, f)) && al_bool((al_len(nth(2n, f)) > 0n)))
                                           : null
                                       )
                                       : null
@@ -3305,10 +3286,7 @@ function xalXifRefinePlan(idx, mode, pins, imap, ictx, sums, origPaths, paths, h
           al_truthy(rec)
             ? al_or(
               xalXifSdNeedsRefineP(idx, rec, ictx),
-              () => al_or(
-                (al_truthy(hasIface) ? al_bool((al_len(al_at(sum_2, 6n)) > 0n)) : null),
-                () => xalXifTgenRetryP(al_at(rec, 1n))
-              )
+              () => (al_truthy(hasIface) ? al_bool((al_len(al_at(sum_2, 6n)) > 0n)) : null)
             )
             : null
         )
@@ -3353,21 +3331,6 @@ function xalXifRefinePlan(idx, mode, pins, imap, ictx, sums, origPaths, paths, h
         ), cons(cons(idx, cons(sym("miss"), xp)), plan));
       }
     }
-  }
-}
-
-/**
- * Whether a unit's interface carries the Wave-T14 `(__xa_tgen_retry)` marker: its templates could not expand without
- * sibling metas, so its interface is re-derived with them like any other sibling-dependent unit.
- */
-/** @param {XalStrlist} metas @returns {boolean} */
-function xalXifTgenRetryP(metas) {
-  if ((metas === null)) {
-    return null;
-  } else if (al_truthy(stringEqAt(head(metas), 0n, "(__xa_tgen_retry"))) {
-    return true;
-  } else {
-    return xalXifTgenRetryP(tail(metas));
   }
 }
 
@@ -3519,9 +3482,6 @@ function xalXifMetaDupKey(m) {
     const nm = xalXifMetaName(m);
     if ((nm === null)) {
       return null;
-    } else if ((al_truthy(stringEqAt(m, 0n, "(__xa_tgen_meta")) ||
-      al_truthy(stringEqAt(m, 0n, "(__xa_tgen_none")))) {
-      return cons("tgen", nm);
     } else {
       return cons((al_truthy(stringEqAt(m, 0n, "(__xa_mod_meta")) ? "mod" : "typ"), nm);
     }
@@ -3535,8 +3495,6 @@ function xalXifDupKindMsg(kind) {
     return "Link error: duplicate module ";
   } else if (al_equal(kind, "impl")) {
     return "Link error: duplicate impl of trait ";
-  } else if (al_equal(kind, "tgen")) {
-    return "Link error: duplicate constrained generic template ";
   } else {
     return "Link error: duplicate struct/data type ";
   }
@@ -4246,16 +4204,12 @@ function xalXifMetaItems(idxs, imap, acc) {
   }
 }
 
-/**
- * Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
- * reservations and the Wave-T14 __xa_tgen_retry marker.
- */
+/** Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations. */
 /** @param {XalStrlist} metas @param {XalStrlist} acc @returns {XalStrlist} */
 function xalXifMetaItemsOne(metas, acc) {
   if ((metas === null)) {
     return acc;
-  } else if ((al_truthy(stringEqAt(head(metas), 0n, "(__xa_data_base")) ||
-    al_truthy(stringEqAt(head(metas), 0n, "(__xa_tgen_retry")))) {
+  } else if (al_truthy(stringEqAt(head(metas), 0n, "(__xa_data_base"))) {
     return xalXifMetaItemsOne(tail(metas), acc);
   } else {
     return xalXifMetaItemsOne(tail(metas), cons(("(xif-meta " + head(metas) + ")\n"), acc));
@@ -4498,9 +4452,8 @@ function xalXifNamesBin(names, acc) {
 
 /**
  * Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
- * the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
- * names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
- * declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+ * the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+ * names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
  * helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
  * those names are added here or the direct dispatch would reach an undeclared symbol.
  */
@@ -4519,35 +4472,13 @@ function xalXifModsFor(self, cbin, pbin, ibin, ictx) {
   );
   const snames = xalSortStrList(mapKeys(al_at(r2, 1n)));
   const seed = xalXifClosureSeed(snames, al_at(ictx, 2n), mapKeys(al_at(r2, 0n)), al_at(ictx, 0n), null);
-  const tg = xalTgenExtend(
-    self,
-    ictx,
-    xalXifMetaClosure(seed, self, ictx, al_at(r2, 0n)),
-    al_at(r2, 1n),
-    new Map(),
-    0n,
-    xalTgenBinNames(pbin, 0n, al_len(pbin), new Map())
-  );
-  const mods = al_at(tg, 0n);
-  const snames2 = xalSortStrList(mapKeys(al_at(tg, 1n)));
+  const mods = xalXifMetaClosure(seed, self, ictx, al_at(r2, 0n));
   const impls = xalSortStrList(mapKeys(xalXifImplNames(xalXifModsMetas(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null), al_at(ictx, 2n), new Map())));
-  const xnames = xalSortStrList(mapKeys(xalXifUnionKeys(impls, al_at(tg, 2n))));
   return [
     mods,
-    ((impls === null) ? snames2 : xalSortStrList(append(impls, snames2))),
-    ((xnames === null) ? "" : xalXifNamesBin(xnames, null)),
-    xalTgenLinkMap(al_at(tg, 3n), new Map())
+    ((impls === null) ? snames : xalSortStrList(append(impls, snames))),
+    ((impls === null) ? "" : xalXifNamesBin(impls, null))
   ];
-}
-
-/** A name set holding a list's names and a set's keys. */
-/** @param {XalStrlist} xs @param {XalStrset} set_2 @returns {XalStrset} */
-function xalXifUnionKeys(xs, set_2) {
-  if ((xs === null)) {
-    return set_2;
-  } else {
-    return xalXifUnionKeys(tail(xs), mapPut(set_2, head(xs), true));
-  }
 }
 
 /** Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2. */

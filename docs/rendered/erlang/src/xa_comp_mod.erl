@@ -1343,19 +1343,12 @@ xa_filter_export_names(Names, Eset, Acc) ->
             end
     end.
 
-%% Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
-%% leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
-%% template instances, never names a host or sandbox may resolve.
+%% Determine the list of externally visible exported function names (explicit exports, or all non-private functions).
 xa_export_names_for(Mod) ->
     Exps = xa_cmod_xcmexports(Mod),
-    Names = case al_null((Exps =:= nil orelse Exps =:= [])) of
+    case al_null((Exps =:= nil orelse Exps =:= [])) of
         true -> xa_filter_export_names(xa_cmod_xcmfunord(Mod), xa_build_name_set(Exps, nil), nil);
         false -> xa_shake_collect_pub(xa_cmod_xcmfunord(Mod), xa_cmod_xcmlocals(Mod), nil)
-    end,
-    Tgx = xa_tgx_marked(Mod),
-    case (Tgx =:= nil orelse Tgx =:= []) of
-        true -> Names;
-        false -> xa_tgx_drop_names(Names, xa_tgx_union(Tgx, nil), nil)
     end.
 
 %% Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
