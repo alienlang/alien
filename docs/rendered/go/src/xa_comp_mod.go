@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1113 fns, 0 structs | 123 effectful]
+// [Alien pure view (go) | 1114 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -17784,10 +17784,18 @@ func xaAirM4bTrampolineIr() any {
 	return xaAirM4bTrampolineIrOpts(nil)
 }
 
-// Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
-// image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
+// Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 func xaQsMinCells() any {
-	return 1024
+	return 128
+}
+
+// Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+func xaQsPrefaultP(imgs any, n any) any {
+	if (imgs == nil) {
+		return (n >= 65536)
+	} else {
+		return xaQsPrefaultP(alTail(imgs), alWrap((n + nth(2, alHead(imgs)))))
+	}
 }
 
 // True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
@@ -18287,7 +18295,7 @@ func xaAirM4bCompileInitProgramQs(cmod any, topFn any, sst any) any {
 		st1 := alAt(ir, 1)
 		epr := xaCmodInternStr("ALIEN_NO_PREFAULT=", alAt(st1, 0))
 		qmod1 := alTail(epr)
-		preIr := xaQsPrefaultIr(xaObjSym("xstr_", alHead(epr), qmod1))
+		preIr := func() any { if alTruthy(xaQsPrefaultP(alAt(ir, 0), 0)) { return xaQsPrefaultIr(xaObjSym("xstr_", alHead(epr), qmod1)) }; return nil }()
 		eager := xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, nil)
 		ipr := xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr)
 		sst2 := xaStreamAddIr(xaQsRoutinesIr(), 4194304, alTail(ipr))

@@ -1286,8 +1286,31 @@
         (xat-sl-selfcheck-caps)
         (xat-sl-selfcheck-scan)))))
 
+;; Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+;; the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+;; quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+(def xat-phase0-init-prefix-budget () 1572864)
+
+;; Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+;; ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+;; other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+(def xat-phase0-init-prefix (comp) (!fs-ro !exec)
+  (if (or (not (xat-stat-exists comp)) (not (equal (cadr (sys-exec (list "uname" "-sm") "")) "Linux x86_64\n")))
+    -1
+    (let* ((res (sys-exec (list comp "--gc-stats" "--call" "xa-qs-min-cells") ""))
+           (ab (xat-extract-int-after (nth 2 res) "ALLOC_BYTES=")))
+      (cond
+        ((or (not (fx= (car res) 0)) (fx< ab 0))
+         (cat "probe `" comp " --gc-stats --call xa-qs-min-cells` failed (rc " (str (car res)) "): "
+              (xat-trunc (xat-trim (nth 2 res)) 200)))
+        ((fx> ab (xat-phase0-init-prefix-budget))
+         (cat "compiler init prefix " (str ab) " B exceeds the " (str (xat-phase0-init-prefix-budget))
+              " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod.aln)"))
+        (t ab)))))
+
 ;; Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
-;; collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, and module-list parity.
+;; collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+;; compiler init-prefix budget.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec)
   (let* ((t0 (sys-time-ns))
          (dir (get cfg "dir"))
@@ -1369,6 +1392,9 @@
                                       nil
                                       (xat-phase0-size-lint root)))
                           (sl-ms (xat-ms-since t-sl))
+                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err size-err)
+                                nil
+                                (xat-phase0-init-prefix comp)))
                           (ms (xat-ms-since t0)))
                      (cond
                        ((not (null dups))
@@ -1393,6 +1419,7 @@
                        (rg-err (cat "Phase 0 regress corpus lint: " rg-err))
                        (ml-err (cat "Phase 0 compiler module-list parity: " ml-err))
                        (size-err (cat "Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " size-err))
+                       ((stringp ip) (cat "Phase 0 init-prefix budget (docs/internals.md): " ip))
                        ((fx< fcnt 8)
                         (cat "Phase 0 tools scan found only " (str fcnt)
                              " tools/*.aln files (expected >= 8) in " tools-dir))
@@ -1405,6 +1432,8 @@
                                                 "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
                                                 (str fcnt) " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, "
+                                                (if (fx< ip 0) "init prefix skipped (Linux x86-64 compiler only), "
+                                                  (cat "init prefix " (str ip) " B <= " (str (xat-phase0-init-prefix-budget)) " B, "))
                                                 (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
                                                   "module lists in sync + size ratchet OK ("
                                                   "module lists + size ratchet skipped (scratch --dir without a Makefile) (")
