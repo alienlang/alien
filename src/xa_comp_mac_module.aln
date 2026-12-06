@@ -76,7 +76,7 @@
                    (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))))
           (t
            (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))
-      (xa-mod-rw-type rawret fntps env))))
+      (xa-mod-rw-type-lex rawret fntps env (xa-avl-put "result" t lex)))))
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
 (def xa-mod-rw-struct-fields (fields tpset env acc)
@@ -87,7 +87,9 @@
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xa-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (cdr (cdr sp)))) acc))
+           (cons (cons (car sp) (cons (xa-mod-rw-type-lex (nth 1 sp) tpset env (xa-mod-field-lex sp))
+                                  (xa-mod-rw-field-tail sp env)))
+             acc))
          (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
@@ -298,7 +300,7 @@
 (def xa-mod-rw-trait-msig (rest lex env)
   (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xa-mod-rw-type (nth 1 rest) (xa-nth-safe 11 env) env))
+    (let* ((nret (xa-mod-rw-type-lex (nth 1 rest) (xa-nth-safe 11 env) env (xa-avl-put "result" t lex)))
            (tail (cdr (cdr rest)))
            (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
            (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
@@ -2121,8 +2123,10 @@
         (list (xa-ta-rw-type t0 submap sdmap tamap tlim) (xa-ta-rw-expr-eval p0 submap sdmap tamap tlim nil))))
     (xa-ta-rw-type rawret submap sdmap tamap tlim)))
 
-;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
-;; an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+;; for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+;; generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+;; Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
 (def xa-ta-rw-struct-fields (fields submap sdmap tamap tlim acc)
   (cond
     ((null fields) (reverse acc))
@@ -2130,8 +2134,13 @@
     (t
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
-         (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
-           (cons (cons (car sp) (cons (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim) (cdr (cdr sp)))) acc))
+         (let ((nt (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim))
+               (tl (cdr (cdr sp))))
+           (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
+             (cons (if (pairp tl)
+                     (cons (car sp) (cons nt (cons (xa-ta-rw-expr-eval (car tl) submap sdmap tamap tlim nil) (cdr tl))))
+                     (cons (car sp) (cons nt tl)))
+                   acc)))
          (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim (cons sp acc)))))))
 
 ;; Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
@@ -2398,3 +2407,63 @@
 ;; holds no module data list.
 (def xa-cmod-prereg-quote-dm (data-map mod)
   (if (null data-map) mod (xa-cmod-prereg-quote-keys (map-keys data-map) data-map mod)))
+
+;; Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+;; call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+(def xa-mod-rspec-shape-p (texpr)
+  (and (pairp texpr) (symbolp (car texpr)) (pairp (cdr texpr)) (symbolp (nth 1 texpr))
+    (pairp (cdr (cdr texpr))) (xa-proper-list-p texpr) (xa-ref-preds-shape-p (cdr (cdr texpr)))))
+
+;; Qualifies a refinement spec annotation written inside lexical scope `lex`: the base as a type, and every predicate
+;; as an EXPRESSION with `lex` and the binder in scope, so a predicate that calls a module function names that
+;; function's qualified symbol while a parameter or local of the same name stays the local (an empty scope rewrote
+;; `(def f ((lim i64) (y (i64 p (< p lim))))) ...)` to read the helper `m/lim`). A spec-shaped annotation that is not
+;; a refinement (a type application) is qualified as a plain type, exactly as before.
+(def xa-mod-rw-rtype (texpr tpset env lex)
+  (if (equal (xa-mod-rspec-kind texpr tpset env) 2)
+    (cons (xa-mod-rw-type-eval (car texpr) tpset env nil)
+      (cons (nth 1 texpr) (xa-mod-rw-exprs (cdr (cdr texpr)) (xa-avl-put (xa-ref-low (nth 1 texpr)) t lex) env)))
+    (xa-mod-rw-type-eval texpr tpset env nil)))
+
+;; `xa-ref-spec-kind` of a spec-shaped module annotation, classified against every type the module sees: its own
+;; and unqualified imported types, the top-level types and an alias-qualified head, so `(Box2 Elem (vec Elem))` over
+;; a top-level or `:as`-imported two-parameter `Box2` stays a type application rather than a refinement of `Box2`.
+;; A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
+;; read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
+;; into a type application that qualified the binder or left the module helper unbound.
+(def xa-mod-rspec-kind (texpr tpset env)
+  (let ((ar (xa-mod-type-arity (car texpr) env))
+        (top (xa-nth-safe 12 env)))
+    (if (and (numberp ar) (> ar 0))
+      0
+      (let ((m (xa-mod-merge-arities (xa-avl-keys-stk (list top) nil) top (xa-mod-all-types-env env))))
+        (xa-ref-spec-kind texpr (if (equal ar 0) (xa-avl-put (xa-ref-low (car texpr)) 0 m) m) tpset)))))
+
+;; Adds each type arity of `src` that the module map `acc` does not already carry.
+(def xa-mod-merge-arities (ks src acc)
+  (cond
+    ((null ks) acc)
+    ((not (null (xa-avl-get (car ks) acc))) (xa-mod-merge-arities (cdr ks) src acc))
+    (t (xa-mod-merge-arities (cdr ks) src (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) acc)))))
+
+;; Lexical scope a field type's refinement predicates see: the field's own name, which the generated constructor,
+;; accessor and updater contracts all bind.
+(def xa-mod-field-lex (sp)
+  (if (and (symbolp (car sp)) (not (null (car sp)))) (xa-avl-put (xa-ref-low (car sp)) t nil) nil))
+
+;; Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+;; binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+(def xa-mod-rw-field-tail (sp env)
+  (let ((tl (cdr (cdr sp))))
+    (if (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (symbolp (car sp)) (not (null (car sp))))
+      (list (xa-mod-rw-expr (car tl) (xa-mod-field-lex sp) env))
+      tl)))
+
+;; `xa-mtp-type` for a macro-template annotation inside template scope `sc`: a refinement spec keeps its binder and
+;; has every predicate rewritten as template code with `sc` and the binder in scope, so a predicate calling a module
+;; helper is qualified like any other template call instead of staying a bare, unbound name.
+(def xa-mtp-rtype (texpr tpset mlex env sc)
+  (if (and (xa-mod-rspec-shape-p texpr) (equal (xa-mod-rspec-kind texpr tpset env) 2))
+    (cons (xa-mtp-type (car texpr) tpset mlex env)
+      (cons (nth 1 texpr) (xa-mtp-list (cdr (cdr texpr)) (xa-mtp-bind (nth 1 texpr) sc) mlex env tpset)))
+    (xa-mtp-type texpr tpset mlex env)))
