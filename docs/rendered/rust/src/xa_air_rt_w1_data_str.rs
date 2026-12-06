@@ -5346,8 +5346,8 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("sp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("ws"), 11]]],
-                    vec![sym("gp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("wg"), 11]]],
+                    vec![sym("sa"), sym("i64"), vec![sym("+"), sym("ws"), 11]],
+                    vec![sym("ga"), sym("i64"), vec![sym("+"), sym("wg"), 11]],
                     vec![sym("ng"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("wg")], 3]],
                     vec![
                         sym("umax"),
@@ -5362,7 +5362,10 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
                     vec![
                         sym("k"),
                         sym("i64"),
-                        vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 0]]
+                        vec![
+                            sym("f64->i64"),
+                            vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], sym("b"), 8, 0]
+                        ]
                     ],
                     vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]],
                     vec![sym("go"), sym("i64"), 1]
@@ -5372,11 +5375,21 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
                     vec![
                         sym("and"),
                         vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("wk")], 3], 0],
-                        vec![sym("=="), vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 8]], 0],
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("f64->i64"),
+                                vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], sym("b"), 8, 8]
+                            ],
+                            0
+                        ],
                         vec![sym(">="), sym("k"), 1],
                         vec![
                             sym(">="),
-                            vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 16]],
+                            vec![
+                                sym("f64->i64"),
+                                vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], sym("b"), 8, 16]
+                            ],
                             sym("k")
                         ],
                         vec![sym("<"), sym("k"), 2147483648]
@@ -5406,7 +5419,7 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
                             vec![
                                 sym("uf"),
                                 sym("f64"),
-                                vec![sym("loadx"), sym("f64"), sym("sp"), vec![sym("-"), sym("b"), 1], 8, 0]
+                                vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], vec![sym("-"), sym("b"), 1], 8, 0]
                             ],
                             vec![sym("u"), sym("i64"), vec![sym("f64->i64"), sym("uf")]]
                         ],
@@ -5436,7 +5449,11 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
                                         vec![
                                             sym("cnt"),
                                             sym("i64"),
-                                            vec![sym("sext"), sym("i64"), vec![sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4, 0]]
+                                            vec![
+                                                sym("sext"),
+                                                sym("i64"),
+                                                vec![sym("loadx"), sym("i32"), vec![sym("i64->ptr"), sym("ga")], sym("base"), 4, 0]
+                                            ]
                                         ],
                                         vec![sym("i"), sym("i64"), 0]
                                     ],
@@ -5465,7 +5482,7 @@ fn xa_air_rt_w1d_beam_search_a() -> Val {
                                                         vec![
                                                             sym("loadx"),
                                                             sym("i32"),
-                                                            sym("gp"),
+                                                            vec![sym("i64->ptr"), sym("ga")],
                                                             vec![sym("+"), vec![sym("+"), sym("base"), 1], sym("i")],
                                                             4,
                                                             0
@@ -5726,15 +5743,11 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 4096]],
-                    vec![sym("ids"), sym("ptr"), vec![sym("alloca"), 2048]],
-                    vec![sym("sp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("ws"), 11]]],
-                    vec![sym("gp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("wg"), 11]]],
-                    vec![
-                        sym("st"),
-                        sym("ptr"),
-                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("ws"), 11], vec![sym("shl"), sym("sl"), 3]]]
-                    ],
+                    vec![sym("buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 4096]]],
+                    vec![sym("ids"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 2048]]],
+                    vec![sym("sa"), sym("i64"), vec![sym("+"), sym("ws"), 11]],
+                    vec![sym("ga"), sym("i64"), vec![sym("+"), sym("wg"), 11]],
+                    vec![sym("st"), sym("i64"), vec![sym("+"), sym("sa"), vec![sym("shl"), sym("sl"), 3]]],
                     vec![
                         sym("g32"),
                         sym("i64"),
@@ -5744,22 +5757,25 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                             vec![
                                 sym("trunc"),
                                 sym("i32"),
-                                vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), vec![sym("-"), sym("sl"), 1], 8, 0]]
+                                vec![
+                                    sym("f64->i64"),
+                                    vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], vec![sym("-"), sym("sl"), 1], 8, 0]
+                                ]
                             ]
                         ]
                     ],
                     vec![
                         sym("k"),
                         sym("i64"),
-                        vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 0]]
+                        vec![
+                            sym("f64->i64"),
+                            vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], sym("b"), 8, 0]
+                        ]
                     ],
                     vec![
-                        sym("rp"),
-                        sym("ptr"),
-                        vec![
-                            sym("i64->ptr"),
-                            vec![sym("+"), vec![sym("+"), sym("ws"), 11], vec![sym("shl"), vec![sym("+"), sym("b"), 4], 3]]
-                        ]
+                        sym("ra"),
+                        sym("i64"),
+                        vec![sym("+"), sym("sa"), vec![sym("shl"), vec![sym("+"), sym("b"), 4], 3]]
                     ],
                     vec![sym("ng"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("wg")], 3]],
                     vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]],
@@ -5769,7 +5785,7 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                     vec![
                         sym("uf"),
                         sym("f64"),
-                        vec![sym("loadx"), sym("f64"), sym("sp"), vec![sym("-"), sym("b"), 1], 8, 0]
+                        vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], vec![sym("-"), sym("b"), 1], 8, 0]
                     ],
                     vec![sym("go"), sym("i64"), 1]
                 ],
@@ -5777,7 +5793,10 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                 vec![
                     sym("set!"),
                     sym("rn"),
-                    vec![sym("f64->i64"), vec![sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 24]]
+                    vec![
+                        sym("f64->i64"),
+                        vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("sa")], sym("b"), 8, 24]
+                    ]
                 ],
                 vec![
                     sym("if"),
@@ -5790,11 +5809,15 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                     vec![
                         sym("storex"),
                         sym("f64"),
-                        sym("rp"),
+                        vec![sym("i64->ptr"), sym("ra")],
                         sym("j"),
                         16,
                         8,
-                        vec![sym("fsub"), vec![sym("f"), -1.0], vec![sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16, 8]]
+                        vec![
+                            sym("fsub"),
+                            vec![sym("f"), -1.0],
+                            vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("ra")], sym("j"), 16, 8]
+                        ]
                     ],
                     vec![sym("set!"), sym("j"), vec![sym("+"), sym("j"), 1]]
                 ],
@@ -5826,7 +5849,11 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                 vec![
                                     sym("cnt"),
                                     sym("i64"),
-                                    vec![sym("sext"), sym("i64"), vec![sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4, 0]]
+                                    vec![
+                                        sym("sext"),
+                                        sym("i64"),
+                                        vec![sym("loadx"), sym("i32"), vec![sym("i64->ptr"), sym("ga")], sym("base"), 4, 0]
+                                    ]
                                 ],
                                 vec![sym("w"), sym("i64"), 0]
                             ],
@@ -5855,15 +5882,11 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                 vec![
                                     sym("call"),
                                     "rt_w1d_pool_stamp",
-                                    vec![
-                                        sym("+"),
-                                        vec![sym("ptr->i64"), sym("gp")],
-                                        vec![sym("shl"), vec![sym("+"), sym("base"), 1], 2]
-                                    ],
+                                    vec![sym("+"), sym("ga"), vec![sym("shl"), vec![sym("+"), sym("base"), 1], 2]],
                                     sym("cnt"),
-                                    vec![sym("ptr->i64"), sym("st")],
+                                    sym("st"),
                                     sym("g32"),
-                                    vec![sym("ptr->i64"), sym("ids")],
+                                    sym("ids"),
                                     sym("xmax")
                                 ]
                             ],
@@ -5885,10 +5908,10 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                         vec![sym("+"), sym("wf"), 11],
                                         sym("rs"),
                                         sym("rs"),
-                                        vec![sym("ptr->i64"), sym("ids")],
+                                        sym("ids"),
                                         0,
                                         sym("w"),
-                                        vec![sym("ptr->i64"), sym("buf")]
+                                        sym("buf")
                                     ],
                                     vec![
                                         sym("set!"),
@@ -5896,12 +5919,12 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                         vec![
                                             sym("call"),
                                             "rt_w1d_pool_merge",
-                                            vec![sym("ptr->i64"), sym("rp")],
+                                            sym("ra"),
                                             sym("k"),
                                             sym("rn"),
                                             sym("cur"),
-                                            vec![sym("ptr->i64"), sym("buf")],
-                                            vec![sym("ptr->i64"), sym("ids")],
+                                            sym("buf"),
+                                            sym("ids"),
                                             sym("w")
                                         ]
                                     ],
@@ -5914,7 +5937,11 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                 vec![
                                     sym("and"),
                                     vec![sym("<"), sym("cur"), sym("rn")],
-                                    vec![sym("f<"), vec![sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16, 8], vec![sym("f"), 0.0]]
+                                    vec![
+                                        sym("f<"),
+                                        vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("ra")], sym("cur"), 16, 8],
+                                        vec![sym("f"), 0.0]
+                                    ]
                                 ],
                                 vec![sym("set!"), sym("cur"), vec![sym("+"), sym("cur"), 1]]
                             ],
@@ -5924,11 +5951,15 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                                 vec![sym("set!"), sym("go"), 0],
                                 vec![
                                     sym("progn"),
-                                    vec![sym("set!"), sym("uf"), vec![sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16, 8]],
+                                    vec![
+                                        sym("set!"),
+                                        sym("uf"),
+                                        vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("ra")], sym("cur"), 16, 8]
+                                    ],
                                     vec![
                                         sym("storex"),
                                         sym("f64"),
-                                        sym("rp"),
+                                        vec![sym("i64->ptr"), sym("ra")],
                                         sym("cur"),
                                         16,
                                         8,
@@ -5947,18 +5978,46 @@ fn xa_air_rt_w1d_beam_search_b() -> Val {
                     vec![
                         sym("storex"),
                         sym("f64"),
-                        sym("rp"),
+                        vec![sym("i64->ptr"), sym("ra")],
                         sym("j"),
                         16,
                         8,
-                        vec![sym("fsub"), vec![sym("f"), -1.0], vec![sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16, 8]]
+                        vec![
+                            sym("fsub"),
+                            vec![sym("f"), -1.0],
+                            vec![sym("loadx"), sym("f64"), vec![sym("i64->ptr"), sym("ra")], sym("j"), 16, 8]
+                        ]
                     ],
                     vec![sym("set!"), sym("j"), vec![sym("+"), sym("j"), 1]]
                 ],
-                vec![sym("call-void"), "rt_w1d_pairs_reverse", vec![sym("ptr->i64"), sym("rp")], sym("rn")],
-                vec![sym("storex"), sym("f64"), sym("sp"), sym("b"), 8, 8, vec![sym("f"), 0.0]],
-                vec![sym("storex"), sym("f64"), sym("sp"), sym("b"), 8, 24, vec![sym("i64->f64"), sym("rn")]],
-                vec![sym("storex"), sym("f64"), sym("sp"), vec![sym("-"), sym("b"), 1], 8, 0, vec![sym("f"), -1.0]],
+                vec![sym("call-void"), "rt_w1d_pairs_reverse", sym("ra"), sym("rn")],
+                vec![
+                    sym("storex"),
+                    sym("f64"),
+                    vec![sym("i64->ptr"), sym("sa")],
+                    sym("b"),
+                    8,
+                    8,
+                    vec![sym("f"), 0.0]
+                ],
+                vec![
+                    sym("storex"),
+                    sym("f64"),
+                    vec![sym("i64->ptr"), sym("sa")],
+                    sym("b"),
+                    8,
+                    24,
+                    vec![sym("i64->f64"), sym("rn")]
+                ],
+                vec![
+                    sym("storex"),
+                    sym("f64"),
+                    vec![sym("i64->ptr"), sym("sa")],
+                    vec![sym("-"), sym("b"), 1],
+                    8,
+                    0,
+                    vec![sym("f"), -1.0]
+                ],
                 vec![sym("ret"), 1]
             ]
         ],
