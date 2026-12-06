@@ -904,10 +904,10 @@ theorem fxToBytes_exact (a : Field51) (h : BoundedField a) :
 
 /-! ### Byte packing (`fp-store`) -/
 
-theorem xor_shift_eq_add {x n : Nat} (h : x < 2 ^ n) (y : Nat) : x ^^^ (y <<< n) = 2 ^ n * y + x := by
+theorem or_shift_eq_add {x n : Nat} (h : x < 2 ^ n) (y : Nat) : x ||| (y <<< n) = 2 ^ n * y + x := by
   apply Nat.eq_of_testBit_eq
   intro j
-  rw [Nat.testBit_xor, Nat.testBit_shiftLeft, Nat.testBit_two_pow_mul_add _ h]
+  rw [Nat.testBit_or, Nat.testBit_shiftLeft, Nat.testBit_two_pow_mul_add _ h]
   by_cases hj : j < n
   · simp [hj, Nat.not_le_of_lt hj]
   · have hnj : n ≤ j := Nat.le_of_not_lt hj
@@ -918,8 +918,8 @@ theorem xor_shift_eq_add {x n : Nat} (h : x < 2 ^ n) (y : Nat) : x ^^^ (y <<< n)
 /-- The five little-endian words `fp-store` appends: four `u56` and one `u32` (each append keeps only the low
     bits of its word, which is the `%` here). -/
 def storeWords (v : Field51) : List Nat :=
-  [(v.v0 ^^^ (v.v1 <<< 51)) % 2 ^ 56, ((v.v1 >>> 5) ^^^ (v.v2 <<< 46)) % 2 ^ 56,
-   ((v.v2 >>> 10) ^^^ (v.v3 <<< 41)) % 2 ^ 56, ((v.v3 >>> 15) ^^^ (v.v4 <<< 36)) % 2 ^ 56,
+  [(v.v0 ||| (v.v1 <<< 51)) % 2 ^ 56, ((v.v1 >>> 5) ||| (v.v2 <<< 46)) % 2 ^ 56,
+   ((v.v2 >>> 10) ||| (v.v3 <<< 41)) % 2 ^ 56, ((v.v3 >>> 15) ||| (v.v4 <<< 36)) % 2 ^ 56,
    (v.v4 >>> 20) % 2 ^ 32]
 
 /-- The little-endian integer value of the 32-byte string built from the words. -/
@@ -931,8 +931,8 @@ theorem fp_store_val (v : Field51) (h0 : v.v0 < R) (h1 : v.v1 < R) (h2 : v.v2 < 
     (h4 : v.v4 < R) : wordsVal (storeWords v) = fieldVal v := by
   unfold R at *
   simp only [storeWords, wordsVal, fieldVal, R, Nat.shiftRight_eq_div_pow]
-  rw [xor_shift_eq_add h0, xor_shift_eq_add (by omega), xor_shift_eq_add (by omega),
-    xor_shift_eq_add (by omega)]
+  rw [or_shift_eq_add h0, or_shift_eq_add (by omega), or_shift_eq_add (by omega),
+    or_shift_eq_add (by omega)]
   omega
 
 /-- The full encoder: the 32-byte output of `fp-to-bytes` is the little-endian encoding of `a mod p`. -/
@@ -946,11 +946,11 @@ theorem fp_to_bytes_encodes (a : Field51) (h : BoundedField a) :
 /-- `fp-store` word on fixnums: `fxshl` wraps modulo 2^61, but the `u56` append keeps the low 56 bits only,
     which agree with the exact shift. -/
 theorem store_word_faithful (x y n : Nat) (hx : x < 2 ^ 60) :
-    toU (fxXor (x : Int) (fxShl (y : Int) n)) % 2 ^ 56 = (x ^^^ (y <<< n)) % 2 ^ 56 := by
-  unfold fxXor fromU fxShl
+    toU (fxOr (x : Int) (fxShl (y : Int) n)) % 2 ^ 56 = (x ||| (y <<< n)) % 2 ^ 56 := by
+  unfold fxOr fromU fxShl
   rw [toU_fxWrap, toU_natMod, toU_nat x (by omega), toU_fxWrap,
     show (y : Int) * 2 ^ n = ((y * 2 ^ n : Nat) : Int) by rw [Int.natCast_mul, Int.natCast_pow]; rfl,
-    toU_natMod, Nat.mod_mod_of_dvd _ (by decide), Nat.xor_mod_two_pow, Nat.xor_mod_two_pow,
+    toU_natMod, Nat.mod_mod_of_dvd _ (by decide), Nat.or_mod_two_pow, Nat.or_mod_two_pow,
     Nat.mod_mod_of_dvd _ (by decide), Nat.shiftLeft_eq]
 
 /-! ## Constant-time selection (`fp-select`, `fp-mask`) -/
@@ -1533,7 +1533,7 @@ end Field25519Proofs
 #print axioms Field25519Proofs.fp_to_bytes_lt_p
 #print axioms Field25519Proofs.fp_to_bytes_canonical_limbs
 #print axioms Field25519Proofs.fxToBytes_exact
-#print axioms Field25519Proofs.xor_shift_eq_add
+#print axioms Field25519Proofs.or_shift_eq_add
 #print axioms Field25519Proofs.fp_store_val
 #print axioms Field25519Proofs.fp_to_bytes_encodes
 #print axioms Field25519Proofs.store_word_faithful
