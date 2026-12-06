@@ -1,0 +1,253 @@
+;;; TechEmpower-style HTTP/1.1 over a volatile, single-writer AlienDB MVCC store.
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.store :as db)
+(import exp.db.types :as dt)
+(import exp.json :as json)
+(import exp.web.html :as html)
+(import exp.web.router :as wr)
+(import exp.web.server :as srv)
+(import exp.web.types :as wt)
+
+;; Connection actors have at most one outstanding World operation.
+(data Reply (WorldRow (id i64) (value i64)) (WorldRows (packed str)) (WriteFailed))
+(data Command (WorldRequest (route i64) (n i64) (reply (pid Reply))))
+
+;; Both tables use dense, fixed primary keys; column 1 holds the payload.
+(def- schema ((tid i64) (name str) (col str) (kind sym)) -> dt/TableSchema
+  (dt/make-tableschema tid name 1 "id"
+    (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef col kind nil "")) nil 'off))
+
+;; Stage one row without publishing a new snapshot.
+(def- stage ((tx db/DbTxn) (tid i64) (id i64) (value dt/DbVal)) -> (res/Result db/DbTxn dt/DbErr)
+  (db/db-txn-put tx tid (dt/make-dbrow id (vec (dt/DbInt id) value))))
+
+;; Use the same deterministic, nonconstant seed as the other arms.
+(def- seed-world ((tx db/DbTxn) (id i64)) -> db/DbTxn
+  (if (fx> id 10000) tx
+    (match (stage tx 1 id (dt/DbInt (fx+ (fxmod (fx* id 73) 10000) 1)))
+      ((res/Ok next) (seed-world next (fx+ id 1)))
+      ((res/Err _) (error "World seed failed")))))
+
+;; Insert the standard Fortune fixture in primary-key order.
+(def- seed-fortunes ((tx db/DbTxn) (id i64) (messages (list str))) -> db/DbTxn
+  (if (null messages) tx
+    (match (stage tx 2 id (dt/DbText (car messages)))
+      ((res/Ok next) (seed-fortunes next (fx+ id 1) (cdr messages)))
+      ((res/Err _) (error "Fortune seed failed")))))
+
+;; Register both tables and publish all seed rows in one commit.
+(def- seed () -> db/DbEngine
+  (match (db/db-exec-txn (db/db-empty-engine "te-bench-demo-db" 10012)
+           (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+             (match (db/db-txn-create-table tx (schema 1 "World" "randomNumber" 'i64))
+               ((res/Err e) (res/Err e))
+               ((res/Ok w)
+                (match (db/db-txn-create-table w (schema 2 "Fortune" "message" 'text))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok f)
+                   (res/Ok (cons (seed-fortunes (seed-world f 1) 1
+                     (list "fortune: No such file or directory"
+                           "A computer scientist is someone who fixes things that aren't broken."
+                           "After enough decimal points, nobody gives a damn."
+                           "A bad random number generator: 1, 1, 1, 1, 1, 4.33e+67, 1, 1, 1"
+                           "A computer program does what you tell it to do, not what you want it to do."
+                           "Emacs is a nice operating system, but I prefer UNIX. — Tom Christaensen"
+                           "Any program that runs right is obsolete."
+                           "A list is only as strong as its weakest link. — Donald Knuth"
+                           "Feature: A bug with seniority."
+                           "Computers make very fast, very accurate mistakes."
+                           "<script>alert(\"This should not be displayed in a browser alert box.\");</script>"
+                           "フレームワークのベンチマーク")) t))))))))
+    ((res/Ok out) (at out 0))
+    ((res/Err _) (error "Database seed failed"))))
+
+;; Advance the Park–Miller PRNG; its product fits in a fixnum.
+(def- next-rng ((s i64)) -> i64
+  (fxmod (fx* s 48271) 2147483647))
+
+;; Scale a 31-bit sample into the World key domain.
+(def- world-id ((s i64)) -> i64
+  (fx+ 1 (fxshr (fx* s 10000) 31)))
+
+;; Read through the current MVCC root's primary-key index.
+(def- world-value ((rows (map i64 dt/DbRow)) (id i64)) -> i64
+  (match (get rows id)
+    ((dt/DbRow _ columns)
+     (match (at columns 1) ((dt/DbInt n) n) (_ (error "Invalid World value"))))
+    (_ (error "Missing World row"))))
+
+;; Pack each pair into two u16s for one flat actor reply, not a graph of cons cells.
+(def- pack-row! ((sb !strbuf) (id i64) (value i64)) -> !strbuf
+  (strbuf-push-u32! sb (fxor id (fxshl value 16))))
+
+;; Read all N samples from one immutable snapshot, preserving request order.
+(def- sample ((rows (map i64 dt/DbRow)) (n i64) (rng i64) (sb !strbuf)) -> (pair i64 str)
+  (if (fx= n 0) (cons rng (strbuf-to-str sb))
+    (let* ((s (next-rng rng)) (id (world-id s)))
+      (sample rows (fx- n 1) s (pack-row! sb id (world-value rows id))))))
+
+;; Stage only fixed-schema World overwrites. PKs and all other tables are unchanged.
+(def- stage-rows ((rows (map i64 dt/DbRow)) (n i64) (rng i64) (ops (list db/TxnOp)) (sb !strbuf))
+  -> (tuple (map i64 dt/DbRow) (list db/TxnOp) i64 str)
+  (if (fx= n 0) (vec rows ops rng (strbuf-to-str sb))
+    (let* ((s (next-rng rng)) (id (world-id s)) (s2 (next-rng s)) (v (world-id s2))
+           (old (get rows id))
+           (pk (dt/dbrow-pk old))
+           (row (dt/make-dbrow pk (vec (dt/DbInt pk) (dt/DbInt v)))))
+      (stage-rows (put rows pk row) (fx- n 1) s2 (cons (db/TxnPut 1 pk row) ops) (pack-row! sb pk v)))))
+
+;; Build one staging root for the whole batch. The World schema has no secondary indexes;
+;; keep its PK order and clear snapshot-scoped column projections before the ordinary commit.
+(def- stage-updates ((tx db/DbTxn) (n i64) (rng i64))
+  -> (res/Result (pair db/DbTxn (pair i64 str)) dt/DbErr)
+  (let* ((snap (db/dbtxn-staging-snap tx)) (tables (db/dbsnap-tables snap)) (td (get tables 1))
+         (batch (stage-rows (db/tabledata-rows td) n rng nil (strbuf-new (fx* n 4))))
+         (table (db/make-tabledata (db/tabledata-schema td) (at batch 0) (db/tabledata-hash-idxs td)
+                  (db/tabledata-ord-idxs td) (db/tabledata-pk-ord td) (map) 2 nil))
+         (staged (db/make-dbsnap (db/dbsnap-db-uuid snap) (db/dbsnap-tx-id snap) (db/dbsnap-lsn snap)
+                   (put tables 1 table) (db/dbsnap-name-to-id snap))))
+    (res/Ok (cons (db/make-dbtxn (db/dbtxn-base-snap tx) staged (at batch 1) nil nil 0 0)
+                  (cons (at batch 2) (at batch 3))))))
+
+;; Reuse the primary-key map across reads until the next committed version.
+(def- world-table ((eng db/DbEngine)) -> (map i64 dt/DbRow)
+  (db/tabledata-rows (get (db/dbsnap-tables (db/dbengine-snap eng)) 1)))
+
+;; Serialize database operations without serializing HTTP or JSON encoding.
+(def- db-loop ((eng db/DbEngine) (rows (map i64 dt/DbRow)) (rng i64)) -> bool !actors
+  (recv-match
+    ((WorldRequest route n reply)
+     (cond
+       ((fx= route 2)
+        (let* ((s (next-rng rng)) (id (world-id s)))
+          (send reply (WorldRow id (world-value rows id)))
+          (db-loop eng rows s)))
+       ((fx= route 3)
+        (let ((out (sample rows n rng (strbuf-new (fx* n 4)))))
+          (send reply (WorldRows (cdr out)))
+          (db-loop eng rows (car out))))
+       (t
+        (match (db/db-exec-txn eng (lambda ((tx db/DbTxn)) (stage-updates tx n rng)))
+          ((res/Err _)
+           (send reply (WriteFailed))
+           (db-loop eng rows rng))
+          ((res/Ok out)
+           (let ((next (at out 0)) (batch (at out 1)))
+             (send reply (WorldRows (cdr batch)))
+             (db-loop next (world-table next) (car batch))))))))))
+
+;; Compare UTF-8 bytes without locale folding or normalization.
+(def- byte-less ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx= i (len a)) (fx< i (len b)))
+    ((fx= i (len b)) nil)
+    ((fx= (byte a i) (byte b i)) (byte-less a b (fx+ i 1)))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; Insert one Fortune into the sorted request-local list by UTF-8 byte order.
+(def- insert-fortune ((entry (pair i64 str)) (xs (list (pair i64 str))) (before (list (pair i64 str))))
+  -> (list (pair i64 str))
+  (if (or (null xs) (byte-less (cdr entry) (cdr (car xs)) 0))
+    (append (reverse before) (cons entry xs))
+    (insert-fortune entry (cdr xs) (cons (car xs) before))))
+
+;; Fetch all immutable Fortune rows from a committed snapshot and sort on every request.
+(def- sort-fortunes ((rows (list dt/DbRow)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null rows) acc
+    (let* ((row (car rows))
+           (message (match (at (dt/dbrow-vals row) 1) ((dt/DbText s) s) (_ (error "Invalid Fortune row")))))
+      (sort-fortunes (cdr rows) (insert-fortune (cons (dt/dbrow-pk row) message) acc nil)))))
+
+;; All markup is literal. The only untrusted field goes through AlienWeb's text escaper.
+(def- fortune-html! ((rows (list (pair i64 str))) (sb !strbuf)) -> !strbuf
+  (if (null rows) (strbuf-push-str! sb "</table></body></html>")
+    (let* ((row (car rows))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "<tr><td>") (car row)))
+           ((s2 !strbuf) (html/strbuf-push-html-text! (strbuf-push-str! s1 "</td><td>") (cdr row))))
+      (fortune-html! (cdr rows) (strbuf-push-str! s2 "</td></tr>")))))
+
+;; Emit one compact World object without temporary numeric strings.
+(def- row-json! ((sb !strbuf) (id i64) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"id\":") id))
+         ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! s1 ",\"randomNumber\":") v)))
+    (strbuf-push-byte! s2 125)))
+
+;; Stream the row array into one allocation sized for the request's row count.
+(def- rows-json! ((sb !strbuf) (rows str) (i i64)) -> !strbuf
+  (let* ((word (bytes-u32-at rows i))
+         ((next !strbuf) (row-json! sb (fxand word 65535) (fxshr word 16)))
+         (j (fx+ i 4)))
+    (if (fx= j (len rows)) (strbuf-push-byte! next 93)
+      (rows-json! (strbuf-push-byte! next 44) rows j))))
+
+;; Treat missing, malformed or non-positive counts as one and clamp at 500.
+(def- count-loop ((s str) (i i64) (n i64)) -> i64
+  (if (fx= i (len s)) (if (fx= n 0) 1 n)
+    (let* ((encoded (and (fx= (byte s i) 37) (fx<= (fx+ i 3) (len s)) (fx= (byte s (fx+ i 1)) 51)))
+           (d (fx- (byte s (if encoded (fx+ i 2) i)) 48)))
+      (if (or (fx< d 0) (fx> d 9)) 1
+        (let ((v (fx+ (fx* n 10) d))) (count-loop s (fx+ i (if encoded 3 1)) (if (fx> v 500) 500 v)))))))
+
+;; Scan the first queries parameter using AlienWeb's raw-query lookup.
+(def- count-for ((req wt/WebReq)) -> i64
+  (let ((s (wt/req-query-get req "queries")))
+    (if (null s) 1 (count-loop s 0 0))))
+
+;; Route IDs distinguish single-row JSON from the two array operations.
+(def- routes () -> wr/Router
+  (match (wr/router-build (list (wr/make-routespec "GET" "/json" 1) (wr/make-routespec "GET" "/db" 2)
+                              (wr/make-routespec "GET" "/queries" 3) (wr/make-routespec "GET" "/fortunes" 4)
+                              (wr/make-routespec "GET" "/updates" 5)))
+    ((res/Ok r) r)
+    ((res/Err e) (error e))))
+
+;; JSON bodies already encoded by the endpoint are passed through unchanged.
+(def- body-response ((headers (list (pair str str))) (body str)) -> wt/WebResp
+  (wt/make-webresp 200 headers nil (wt/RespBytes body) nil))
+
+;; Request one database operation and serialize its result on the HTTP actor.
+(def- world-response ((owner (pid Command)) (route i64) (n i64) (headers (list (pair str str))))
+  -> wt/WebResp !actors
+  (let (((reply (pid Reply)) (self)))
+    (send owner (WorldRequest route n reply))
+    (recv-match
+      ((WorldRow id v) (body-response headers (strbuf-to-str (row-json! (strbuf-new 34) id v))))
+      ((WorldRows rows)
+       (body-response headers (strbuf-to-str (rows-json! (strbuf-push-byte! (strbuf-new (fx+ 1 (fx* n 34))) 91) rows 0))))
+      ((WriteFailed) (wt/resp-text 500 "Update failed")))))
+
+;; Dispatch requests while keeping the immutable Fortune snapshot local to the HTTP actor.
+(def- handle ((r wr/Router) (owner (pid Command)) (f db/DbSnap) (headers (list (pair str str))) (req wt/WebReq))
+  -> wt/WebResp !actors
+  (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+    ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+    ((wr/RouteHit m)
+     (let ((route (wr/routematch-id m)))
+       (cond
+         ((fx= route 1) (body-response headers (cat "{\"message\":" (json/quote-str "Hello, World!") "}")))
+         ((fx= route 4)
+          (let* ((rows (sort-fortunes (db/db-snap-all-rows f 2) (list (cons 0 "Additional fortune added at request time."))))
+                 ((sb !strbuf) (strbuf-push-str! (strbuf-new 1200)
+                        "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>")))
+            (wt/resp-raw-html-unsafe 200 (strbuf-to-str (fortune-html! rows sb)))))
+         (t (world-response owner route (if (fx= route 2) 1 (count-for req)) headers)))))))
+
+;; Start four acceptors after seeding, and preserve only the Fortune table in their captured snapshot.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((eng (seed))
+         (snap (db/dbengine-snap eng))
+         (fortunes (db/make-dbsnap (db/dbsnap-db-uuid snap) (db/dbsnap-tx-id snap) (db/dbsnap-lsn snap)
+                     (del (db/dbsnap-tables snap) 1) (del (db/dbsnap-name-to-id snap) "World")))
+         (rng (fx+ 1 (fxand (net/acr-monotonic-ns) 1073741823)))
+         ((owner (pid Command)) (spawn (lambda () (db-loop eng (world-table eng) rng)) nil))
+         (r (routes))
+         (headers (list (cons "content-type" "application/json")))
+         (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
+    (match (srv/web-server-start-opts 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (handle r owner fortunes headers req)) opts)
+      ((res/Err e) (print e) 1)
+      ((res/Ok server)
+       (print (cat "READY " (str (srv/web-server-port server))))
+       (recv-match ('stop 0))))))
