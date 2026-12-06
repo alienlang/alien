@@ -244,13 +244,13 @@
   (if (sh/file-p "build/xa_cli_all.aln")
     "build/xa_cli_all.aln"
     (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
-           (parts (list "tools/alien_cli/xa_cli_core.aln"
-                        "tools/alien_cli/xa_cli_daemon_jit.aln"
-                        "tools/alien_cli/xa_cli_compile.aln"
-                        "tools/alien_cli/xa_cli_bundle.aln"
-                        "tools/alien_cli/xa_cli_verify.aln"
-                        "tools/xa_cli.aln"))
-           (_w (write-file out (string-join (map read-file parts) "\n"))))
+           (src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_verify.aln") "\n"
+                     (read-file "tools/xa_cli.aln")))
+           (_w (write-file out src)))
       out)))
 
 ;; Check 2: real multi-MB compiler .o builds on fixed-size build/xa_cli_all.aln for both x86-64-linux and aarch64-linux.
