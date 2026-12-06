@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 17 structs | 52 effectful]
+# [Alien pure view (python) | 122 fns, 17 structs | 52 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -677,6 +677,30 @@ def acr_observer__allowed_origin_p(origin: str, http_port: int) -> bool:
             )
         )
 
+# Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
+# DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
+# local
+def acr_observer__loopback_host_p(host0: str) -> bool:
+    host = string_downcase(host0)
+    n = al_len(host)
+    c = (9 if al_truthy(string_eq_at(host, 0, "127.0.0.1")) else (9 if al_truthy(string_eq_at(host, 0, "localhost")) else (5 if al_truthy(string_eq_at(host, 0, "[::1]")) else -1)))
+    return (
+        al_bool(al_num_eq(n, 0)) or
+        (
+            al_bool((c >= 0)) and
+            (
+                al_bool(al_num_eq(n, c)) or
+                (
+                    al_bool(al_num_eq(al_at(host, c), 58)) and
+                    (
+                        al_bool((acr_observer__parse_pos_i64(al_sub(host, al_wrap((c + 1)), n)) <= 65535)) and
+                        al_bool((acr_observer__parse_pos_i64(al_sub(host, al_wrap((c + 1)), n)) > 0))
+                    )
+                )
+            )
+        )
+    )
+
 # Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 # local
 def acr_observer__parse_pid_parts(p: AcrObserver__ObsTargetPid) -> tuple[int, int]:
@@ -1245,48 +1269,55 @@ def acr_observer__target_still_tracked_p(st: AcrObserver__ObsState, target: AcrO
         )
     )
 
-# Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+# Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+# target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+# a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
 # local
 # !caps: !actors
 def acr_observer__ensure_monitored(mon: dict[AcrObserver__ObsTargetPid, int], target: AcrObserver__ObsTargetPid, my_node: int) -> dict[AcrObserver__ObsTargetPid, int]:
     if (target in mon):
-        return mon
+        if (mon.get(target) < 0):
+            return map_put(mon, target, 0)
+        else:
+            return mon
     elif al_truthy(acr_observer__is_remote_pid_p(target, my_node)):
         mref = monitor(target)
         return map_put(mon, target, (al_wrap((mref + 0)) if numberp(mref) else 0))
     else:
-        sup.link(target)
+        monitor(target)
         return map_put(mon, target, 0)
 
-# Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+# Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+# it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
 # local
 # !caps: !actors
 def acr_observer__unwatch_target(mon: dict[AcrObserver__ObsTargetPid, int], target: AcrObserver__ObsTargetPid) -> dict[AcrObserver__ObsTargetPid, int]:
     if (not (target in mon)):
         return mon
+    elif (mon.get(target) <= 0):
+        return map_put(mon, target, -1)
     else:
-        mref = mon.get(target)
-        if (mref > 0):
-            acr_observer____acr_rt_demonitor(mref)
-        else:
-            sup.unlink(target)
+        acr_observer____acr_rt_demonitor(mon.get(target))
         return map_del(mon, target)
 
-# Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+# Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
 # local
 # !caps: !actors
 def acr_observer__unwatch_all_loop(ks: list[AcrObserver__ObsTargetPid], mon: dict[AcrObserver__ObsTargetPid, int]) -> bool:
     if (ks is None):
         return True
     else:
-        k = head(ks)
-        if (k in mon):
-            mref = mon.get(k)
-            if (mref > 0):
-                acr_observer____acr_rt_demonitor(mref)
-            else:
-                sup.unlink(k)
+        if ((head(ks) in mon) and (mon.get(head(ks)) > 0)):
+            acr_observer____acr_rt_demonitor(mon.get(head(ks)))
         return acr_observer__unwatch_all_loop(tail(ks), mon)
+
+# Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
+# local
+def acr_observer__active_watch_count(ks: list[AcrObserver__ObsTargetPid], mon: dict[AcrObserver__ObsTargetPid, int], acc: int) -> int:
+    if (ks is None):
+        return acc
+    else:
+        return acr_observer__active_watch_count(tail(ks), mon, (al_wrap((acc + 1)) if (mon.get(head(ks)) >= 0) else acc))
 
 # Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
 # local
@@ -1296,7 +1327,7 @@ def acr_observer__handle_down_notice(st: AcrObserver__ObsState, dead_pid: AcrObs
     rstr = acr_observer__reason_to_str(reason)
     is_crash = (al_bool((not al_eq(reason, sym("normal")))) and al_bool((not al_eq(reason, sym("shutdown")))))
     mon0 = acr_observer__obsstate_monitored(st)
-    mon1 = (acr_observer__unwatch_target(mon0, dead_pid) if (dead_pid in mon0) else mon0)
+    mon1 = (map_del(mon0, dead_pid) if (dead_pid in mon0) else mon0)
     subs0 = acr_observer__obsstate_ws_subs(st)
     sub_key = acr_observer__as_ws_sub_key(dead_pid)
     subs1 = (map_del(subs0, sub_key) if (sub_key in subs0) else subs0)
@@ -1864,7 +1895,7 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
                     acr_observer__obsstate_dead_q_len(st),
                     acr_observer__obsstate_sup_dead_count(st),
                     acr_observer__obsstate_sup_dead_q_len(st),
-                    al_len(acr_observer__obsstate_monitored(st))
+                    acr_observer__active_watch_count(map_keys(acr_observer__obsstate_monitored(st)), acr_observer__obsstate_monitored(st), 0)
                 )
             ))
             return acr_observer__obs_engine_loop(st)
@@ -1946,7 +1977,7 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, True))
             return sym("shutdown")
 
-# Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
+# Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
 # local
 # !caps: (!io !actors !try)
 def acr_observer__obs_engine_entry(starter: Pid[AcrObserver__ObsReadyMsg], start_ns: int, opts: AcrObserver__ObsOpts) -> str:
@@ -2256,7 +2287,9 @@ def acr_observer__obs_http_dispatch[V, W](engine: Pid[AcrObserver__ObsCmd], opts
     method = acr_observer__req_str(req, sym(":method"))
     path = acr_observer__req_str(req, sym(":path"))
     query = acr_observer__req_str(req, sym(":query"))
-    if (al_equal(method, "GET") and al_equal(path, "/")):
+    if (not al_truthy(acr_observer__loopback_host_p(acr_observer__req_header(req, "host")))):
+        return acr_observer__http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
+    elif (al_equal(method, "GET") and al_equal(path, "/")):
         return acr_observer__http_html_resp(200, html_body)
     elif (al_equal(method, "GET") and al_equal(path, "/api/summary")):
         ref = acr_observer__next_rpc_ref()
