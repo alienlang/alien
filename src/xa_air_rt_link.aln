@@ -113,6 +113,7 @@
     (xa-sb-put "rt_aead_hw_probe" (list "rt_aead_hw_probe" nil 1))
     (xa-sb-put "rt_aead_aes128_ecb_hw" (list "rt_aead_aes128_ecb_hw" nil 1))
     (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
+    (xa-sb-put "rt_aead_aes256_gcm_hw" (list "rt_aead_aes256_gcm_hw" nil 1))
     (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
     (xa-sb-put "rt_ffi_bmi2_probe" (list "rt_ffi_bmi2_probe" nil 1))
     (xa-sb-put "rt_ffi_leb128_dec_bmi2" (list "rt_ffi_leb128_dec_bmi2" nil 5))
@@ -121,6 +122,14 @@
 ;; True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 (def xa-air-rt-target-x64-sysv-p (target)
   (and (stringp target) (string-eq-at target 0 "x86-64") (not (xa-air-rt-target-windows-p target))))
+
+;; True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
+;; AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
+(def xa-air-rt-target-a64-hw-aead-p (target)
+  (let ((ch (xa-air-rt-target-chain target)))
+    (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
+      (null (xa-air-rt-in-list-p "windows" ch))
+      (not (xa-air-rt-target-apple-p target)))))
 
 ;; True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
 (def xa-air-rt-target-x64-sysv-bmi2-p (target)
@@ -159,7 +168,10 @@
        (xa-append-fast dlist routines)))
     (t
      (let* ((f0 (xa-air-rt-full-merged-forms))
-            (f1 (if (xa-air-rt-target-x64-sysv-p target) f0 (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs)))))
+            (f1 (cond
+                  ((xa-air-rt-target-x64-sysv-p target) f0)
+                  ((xa-air-rt-target-a64-hw-aead-p target) (xa-append-fast f0 (xa-air-rt-w1d-aead-a64-stubs)))
+                  (t (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs))))))
        (if (xa-air-rt-target-x64-sysv-bmi2-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -350,6 +362,7 @@
                  ("bytes_xxh32" 4) ("bytes_xxh64" 4) ("bytes_xxh64_low" 4)
                  ("bytes_aes128_ecb_block" 2)
                  ("bytes_aes128_gcm_seal" 4) ("bytes_aes128_gcm_open" 4)
+                 ("bytes_aes256_gcm_seal" 4) ("bytes_aes256_gcm_open" 4)
                  ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
                  ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1))
                m3)))
@@ -1252,7 +1265,7 @@
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-                       "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"
+                       "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
@@ -1437,6 +1450,7 @@
                       (equal (cdr (xa-sb-get "rt_aead_hw_probe" lmap)) (list "rt_aead_hw_probe" nil 1))
                       (equal (cdr (xa-sb-get "rt_aead_aes128_ecb_hw" lmap)) (list "rt_aead_aes128_ecb_hw" nil 1))
                       (equal (cdr (xa-sb-get "rt_aead_aes128_gcm_hw" lmap)) (list "rt_aead_aes128_gcm_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes256_gcm_hw" lmap)) (list "rt_aead_aes256_gcm_hw" nil 1))
                       (equal (cdr (xa-sb-get "rt_aead_chacha20_avx2" lmap)) (list "rt_aead_chacha20_avx2" nil 1)))
                e1
                (cons "full fn-lbl-map check failed" e1)))

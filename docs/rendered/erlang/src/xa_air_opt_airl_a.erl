@@ -4679,7 +4679,9 @@ xa_air_opt_l_sbpos_safe_op_p(Op) ->
                                             (Op =:= "l.fge") orelse
                                             (Op =:= "l.fne") orelse
                                             (Op =:= "l.f64.to.i64") orelse
-                                            (Op =:= "l.f64.bits"));
+                                            (Op =:= "l.f64.bits") orelse
+                                            (Op =:= "l.fmin") orelse
+                                            (Op =:= "l.fmax"));
                                         false -> case (C2 =:= 103) of
                                             true -> ((Op =:= "l.gt") orelse (Op =:= "l.ge"));
                                             false -> case (C2 =:= 105) of

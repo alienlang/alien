@@ -45,17 +45,57 @@
           (evict-pick (cdr ks) frames (car ks))
           (evict-pick (cdr ks) frames best)))))
 
+  ;; True for a frame in an evictable state (free or reclaimed; nothing ever leaves those states but eviction).
+  (def- evictable-p ((fr (map str any))) -> bool
+    (let ((s (get fr "state"))) (or (equal s "free") (equal s "reclaimed"))))
+
+  ;; Prepends the reverse of acc onto xs.
+  (def- rev-onto ((acc (list i64)) (xs (list i64))) -> (list i64)
+    (if (null acc) xs (rev-onto (cdr acc) (cons (car acc) xs))))
+
+  ;; Inserts n into the ascending list xs (no duplicates).
+  (def- evq-ins ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (rev-onto acc (list n)))
+          ((fx= (car xs) n) (rev-onto acc xs))
+          ((fx> (car xs) n) (rev-onto acc (cons n xs)))
+          (t (evq-ins (cdr xs) n (cons (car xs) acc)))))
+
+  ;; Records that frame fid became evictable. `evq` holds `(0 n...)`, the ascending numbers of every evictable frame,
+  ;; so eviction takes the oldest one without sorting the frame table (a state without `evq` keeps the full scan).
+  (def- evq-add ((st (map str any)) (fid str)) -> (map str any)
+    (let ((q (get-or st "evq" nil)))
+      (if (pairp q) (put st "evq" (cons 0 (evq-ins (cdr q) (frame-num fid) nil))) st)))
+
+  ;; Records each frame id of fids as evictable.
+  (def- evq-add-all ((st (map str any)) (fids (list str))) -> (map str any)
+    (if (null fids) st (evq-add-all (evq-add st (car fids)) (cdr fids))))
+
+  ;; Evicts the oldest evictable frame from a full table: the head of `evq` when it names one; otherwise (no queue, or
+  ;; an empty or stale one) the ordered full scan. If that scan finds a victim `evq` missed, `evq` is dropped so later
+  ;; evictions keep scanning; when nothing is evictable, `evq` is kept. Returns `#(frames-without-victim st)`, or
+  ;; `#(nil st)` when no frame is evictable.
+  (def- evict-oldest ((st (map str any)) (frames (map str any))) -> (vec any)
+    (let* ((q (get-or st "evq" nil))
+           (fid (if (and (pairp q) (pairp (cdr q))) (cat "f" (str (car (cdr q)))) ""))
+           (fr (if (equal fid "") nil (get-or frames fid nil))))
+      (if (and (not (null fr)) (evictable-p fr))
+        (vec (del frames fid) (put st "evq" (cons 0 (cdr (cdr q)))))
+        (let ((victim (evict-pick (map-keys frames) frames "")))
+          (if (equal victim "")
+            (vec nil st)
+            (vec (del frames victim) (if (pairp q) (put st "evq" nil) st)))))))
+
   ;; Allocate `n` frames for the caller; nil when the table is full of live frames.
   (def- alloc-loop ((st (map str any)) (p y/Principal) (n i64) (label str) (data str) (pinned bool) (acc (list str))) -> (? (vec any))
     (if (fx= n 0) (vec st (apply vec (reverse acc)))
       (let* ((frames (get st "frames"))
-             (room (if (fx< (map-len frames) (r/ref-limit st "frames")) frames
-                     (let ((victim (evict-pick (map-keys frames) frames ""))) (if (equal victim "") nil (del frames victim)))))
+             (ev (if (fx< (map-len frames) (r/ref-limit st "frames")) (vec frames st) (evict-oldest st frames)))
+             (room (at ev 0))
              (num (get st "next_frame")))
         (if (or (null room) (fx>= num (y/os-ctr-max))) nil
           (let* ((fid (cat "f" (str num)))
                  (fr (map "id" fid "owner" (y/principal-dom p) "state" "owned" "moves" 0 "data" data "label" label "pinned" pinned))
-                 (st1 (put (put st "frames" (put room fid fr)) "next_frame" (fx+ num 1))))
+                 (st1 (put (put (at ev 1) "frames" (put room fid fr)) "next_frame" (fx+ num 1))))
             (alloc-loop st1 p (fx- n 1) label data pinned (cons (y/os-handle-id fid 0) acc)))))))
 
   ;; Validate allocation arguments: "" when acceptable.
@@ -87,7 +127,7 @@
   (def ipc-unmap ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let ((chk (if (r/ref-arity-p args 1) (ipc-handle-check st p (r/ref-arg-str args 0)) (vec nil (y/os-err "ERR_ARG" "release handle")))))
       (if (not (at chk 0)) (vec st nil (at chk 1))
-        (vec (put-frame st (put (put (at chk 1) "state" "free") "data" "")) t t))))
+        (vec (evq-add (put-frame st (put (put (at chk 1) "state" "free") "data" "")) (get (at chk 1) "id")) t t))))
 
   ;; frame_read handle.
   (def ipc-frame-read ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
@@ -231,7 +271,7 @@
                    (let* ((st1 (put-frame st0 (put (put (put fr "owner" (get x "dst")) "state" "queued") "moves" (fx+ (get fr "moves") 1))))
                           (q (enqueue st1 (get x "chan") (get fr "id") (get x "dst"))))
                      (y/os-ok (r/ref-audit (at q 0) (cat "IPC COMMIT " (get x "xfer"))) (map "outcome" "committed" "seq" (at q 1))))
-                   (let ((st1 (put-frame st0 (put (put (put fr "owner" "kernel") "state" "reclaimed") "data" ""))))
+                   (let ((st1 (evq-add (put-frame st0 (put (put (put fr "owner" "kernel") "state" "reclaimed") "data" "")) (get fr "id"))))
                      (y/os-ok (r/ref-push-effect (r/ref-audit st1 (cat "IPC QUARANTINE " (get x "xfer")))
                                                  "ipc_quarantine" (list "xfer" (get x "xfer") "frame" (get fr "id") "reason" (y/os-err-code e)))
                               (map "outcome" "quarantined" "error" e)))))))))
@@ -248,12 +288,12 @@
   (def- reclaim ((fr (map str any))) -> (map str any)
     (put (put (put fr "owner" "kernel") "state" "reclaimed") "data" ""))
 
-  ;; Reclaim frames held by or queued for `dom` and frames it staged.
-  (def- crash-frames ((ks (list str)) (frames (map str any)) (xfers (map str any)) (dom str)) -> (map str any)
-    (if (null ks) frames
+  ;; Reclaim frames held by or queued for `dom` and frames it staged: `#(frames reclaimed-ids)`.
+  (def- crash-frames ((ks (list str)) (frames (map str any)) (xfers (map str any)) (dom str) (hits (list str))) -> (vec any)
+    (if (null ks) (vec frames hits)
       (let* ((fr (get frames (car ks))) (s (get fr "state"))
              (hit (and (equal (get fr "owner") dom) (or (equal s "owned") (equal s "queued") (equal s "staged")))))
-        (crash-frames (cdr ks) (if hit (put frames (car ks) (reclaim fr)) frames) xfers dom))))
+        (crash-frames (cdr ks) (if hit (put frames (car ks) (reclaim fr)) frames) xfers dom (if hit (cons (car ks) hits) hits)))))
 
   ;; Drop reservations sent by `dom` (their frames were reclaimed).
   (def- crash-xfers ((ks (list str)) (xs (map str any)) (dom str)) -> (map str any)
@@ -271,7 +311,7 @@
 
   ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
   (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
-    (let* ((frames (crash-frames (map-keys (get st "frames")) (get st "frames") (get st "xfers") dom))
+    (let* ((fr (crash-frames (map-keys (get st "frames")) (get st "frames") (get st "xfers") dom nil))
            (xfers (crash-xfers (map-keys (get st "xfers")) (get st "xfers") dom))
            (queues (crash-queues (map-keys (get st "queues")) (get st "queues") dom)))
-      (put (put (put st "frames" frames) "xfers" xfers) "queues" queues))))
+      (evq-add-all (put (put (put st "frames" (at fr 0)) "xfers" xfers) "queues" queues) (at fr 1)))))

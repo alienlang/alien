@@ -1,6 +1,7 @@
 ;;; lib/acr_tls_asn1.aln -- Macro-free ASN.1/DER, PEM and X.509 v3 support for lib/acr_tls.aln
 ;;; RFC 6125 hostname/IP matching, base64/PEM decoding, SEC1/PKCS8 EC keys, DER TLV reading, X.509 certificate,
 ;;; SAN, NameConstraints, basicConstraints, EKU and keyUsage parsing and the path validation helpers.
+;;; ML-DSA-44/65/87 (FIPS 204) SPKI, signature algorithms and PKCS #8 keys come from exp.x509_pqc.
 ;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
 
 (module acr_tls_asn1
@@ -16,6 +17,8 @@
     tls-extract-leaf-cert tls-extract-cert-chain X509Extensions)
   (import acr_net)
   (import acr_tls_crypto)
+  (import result :as r)
+  (import exp.x509_pqc :as pqc)
 
   ;; ============================================================
   ;; 1. RFC 6125 hostname and IP matching, base64 and PEM
@@ -377,6 +380,7 @@
            (key (if (null oid) nil (der-read-tlv der (nth 3 alg) (nth 2 seq)))))
       (cond
         ((or (null key) (not (fx= (nth 0 key) 4))) nil)
+        ((fx> (x509-mldsa-alg-level der alg) 0) (parse-pkcs8-mldsa der))
         ((and (der-tlv-oid-is der oid (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))
               (fx= (nth 3 oid) (nth 2 alg)))
          (let ((inner (der-read-tlv der (nth 1 key) (nth 2 key))))
@@ -391,6 +395,14 @@
              nil)))
         (t nil))))
 
+  ;; Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+  ;; nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+  (def- parse-pkcs8-mldsa ((der str)) -> (? (pair sym str))
+    (match (pqc/mldsa-pkcs8-decode der)
+      ((r/Ok k) (if (fx= (len (pqc/mldsaprivkey-seed k)) 32)
+                  (cons (pqc/mldsa-kind (pqc/mldsaprivkey-level k)) (pqc/mldsaprivkey-seed k)) nil))
+      ((r/Err _) nil)))
+
   ;; Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
   (def- pem-block ((pem str) (label str)) -> (? str)
     (let* ((begin (cat "-----BEGIN " label "-----")) (finish (cat "-----END " label "-----"))
@@ -400,7 +412,8 @@
           (if (fx< stop 0) nil (base64-decode-loop (sub pem body stop) 0 0 0 nil nil))))))
 
   ;; Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-  ;; (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+  ;; (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+  ;; (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
   (def pem-parse-ec-key ((pem str)) -> (? (pair sym str))
     (let ((sec1 (pem-block pem "EC PRIVATE KEY")))
       (if (not (null sec1))
@@ -511,12 +524,24 @@
     (and (fx= (nth 0 tlv) 6)
          (equal (sub buf (nth 1 tlv) (nth 2 tlv)) value)))
 
-  ;; Map supported X.509 signature OIDs to internal names.
+  ;; ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+  ;; parameters, else 0.
+  (def- x509-mldsa-alg-level ((buf str) (alg (list i64))) -> i64
+    (let ((v (sub buf (nth 1 alg) (nth 2 alg))))
+      (cond
+        ((not (fx= (len v) 11)) 0)
+        ((equal v (sub (pqc/mldsa-alg-id-der 44) 2 13)) 44)
+        ((equal v (sub (pqc/mldsa-alg-id-der 65) 2 13)) 65)
+        ((equal v (sub (pqc/mldsa-alg-id-der 87) 2 13)) 87)
+        (t 0))))
+
+  ;; Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA).
   (def- x509-signature-kind ((buf str) (alg (list i64))) -> (? sym)
-    (let ((oid (der-read-tlv buf (nth 1 alg) (nth 2 alg))))
+    (let ((oid (der-read-tlv buf (nth 1 alg) (nth 2 alg))) (lvl (x509-mldsa-alg-level buf alg)))
       (if (null oid) nil
         (let ((v (sub buf (nth 1 oid) (nth 2 oid))))
-          (cond ((equal v (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))) 'ed25519)
+          (cond ((fx> lvl 0) (pqc/mldsa-kind lvl))
+                ((equal v (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))) 'ed25519)
                 ((equal v (cat (bytes-byte 42) (bytes-byte 134) (bytes-byte 72) (bytes-byte 206)
                                (bytes-byte 61) (bytes-byte 4) (bytes-byte 3) (bytes-byte 2))) 'ecdsa-sha256)
                 ((equal v (cat (bytes-byte 42) (bytes-byte 134) (bytes-byte 72) (bytes-byte 134)
@@ -542,7 +567,7 @@
                    (fx= (fxand (byte buf (fx+ start 1)) 128) 0))) nil
         (der-small-uint-loop buf start end 0))))
 
-  ;; Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
+  ;; Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo.
   (def- x509-parse-spki ((buf str) (spki (list i64))) -> (? X509PublicKey)
     (let* ((alg (der-read-tlv buf (nth 1 spki) (nth 2 spki)))
            (bits (if (null alg) nil (der-read-tlv buf (nth 3 alg) (nth 2 spki)))))
@@ -551,10 +576,13 @@
               (not (fx= (byte buf (nth 1 bits)) 0))
               (not (fx= (nth 3 bits) (nth 2 spki)))) nil
         (let* ((oid (der-read-tlv buf (nth 1 alg) (nth 2 alg)))
-               (key (sub buf (fx+ (nth 1 bits) 1) (nth 2 bits))))
+               (key (sub buf (fx+ (nth 1 bits) 1) (nth 2 bits)))
+               (lvl (x509-mldsa-alg-level buf alg)))
           (if (null oid) nil
             (let ((ov (sub buf (nth 1 oid) (nth 2 oid))))
               (cond
+                ((fx> lvl 0)
+                 (if (fx= (len key) (pqc/mldsa-pk-len lvl)) (make-x509publickey (pqc/mldsa-kind lvl) key 0) nil))
                 ((equal ov (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112)))
                  (if (and (fx= (len key) 32) (fx= (nth 3 oid) (nth 2 alg)))
                    (make-x509publickey 'ed25519 key 0) nil))

@@ -73,6 +73,10 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [4n, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"];
   } else if (al_equal(name, "bytes-aes128-gcm-open")) {
     return [4n, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"];
+  } else if (al_equal(name, "bytes-aes256-gcm-seal")) {
+    return [4n, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"];
+  } else if (al_equal(name, "bytes-aes256-gcm-open")) {
+    return [4n, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
     return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
   } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
@@ -136,6 +140,8 @@ export function xaWordAead4P(hn: unknown): unknown {
     hn,
     "bytes-aes128-gcm-seal",
     "bytes-aes128-gcm-open",
+    "bytes-aes256-gcm-seal",
+    "bytes-aes256-gcm-open",
     "bytes-chacha20-poly1305-seal",
     "bytes-chacha20-poly1305-open"
   );
@@ -165,7 +171,7 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
       return 1n;
     }
   } else if ((al_equal(argc, 4n) &&
-    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "f64->bits"))) {
     return "int";
@@ -244,6 +250,7 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_ascii_downcase",
     "rt_b_bytes_aes128_ecb_block",
     "rt_b_bytes_aes128_gcm_seal",
+    "rt_b_bytes_aes256_gcm_seal",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_strbuf_to_str",
     "rt_fbip_strbuf_to_str"
@@ -323,6 +330,7 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
       "rt_aead_hw_probe",
       "rt_aead_aes128_ecb_hw",
       "rt_aead_aes128_gcm_hw",
+      "rt_aead_aes256_gcm_hw",
       "rt_aead_chacha20_avx2"
     )
   );
@@ -369,6 +377,7 @@ export function xaWordRtArity1P(rtn: unknown): unknown {
       "rt_aead_hw_probe",
       "rt_aead_aes128_ecb_hw",
       "rt_aead_aes128_gcm_hw",
+      "rt_aead_aes256_gcm_hw",
       "rt_aead_chacha20_avx2"
     )
   );
@@ -383,6 +392,8 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_bytes_xxh64_low",
     "rt_b_bytes_aes128_gcm_seal",
     "rt_b_bytes_aes128_gcm_open",
+    "rt_b_bytes_aes256_gcm_seal",
+    "rt_b_bytes_aes256_gcm_open",
     "rt_b_bytes_chacha20_poly1305_seal",
     "rt_b_bytes_chacha20_poly1305_open"
   );

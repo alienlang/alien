@@ -1,6 +1,7 @@
 ;;; tests/acr/t34_acr_tls_mtls_aesgcm.aln -- AES-128-GCM, RFC 6979 ECDSA-P256, EC keys, ALPN and mTLS
 ;;; (a) NIST SP 800-38D AES-128-GCM vectors, tamper/AAD/nonce rejection, counter and partial blocks
-;;; (b) RFC 6979 ECDSA-P256 vectors, sign/verify round trips, scalar range and SEC 1 / PKCS #8 key parsing
+;;; (b) RFC 6979 ECDSA-P256 vectors, sign/verify round trips, scalar range and SEC 1 / PKCS #8 key parsing,
+;;;     plus OpenSSL-generated edge-scalar vectors for the constant-time fixed-limb signer
 ;;; (c) Pure-Alien client <-> server over AES-128-GCM with a CA-issued P-256 server certificate, ALPN and
 ;;;     mutual TLS (valid client passes; missing, untrusted, wrong-purpose clients fail closed)
 ;;; (d) Live OpenSSL 3.x interop in both roles (AES-128-GCM, P-256, ALPN, mTLS), skipped without openssl
@@ -294,6 +295,56 @@
       (assert-ok "certificate is not a key" (null (tls/acr-tls-parse-ec-key (pem "CERTIFICATE" good)))))
     (print "  RFC 6979 vectors, round trips, scalar range, SEC1/PKCS8 parsing: PASS") t))
 
+;; One RFC 6979 vector produced independently by OpenSSL 3.5 (`dgst -sha256 -sign -sigopt nonce-type:1`): the
+;; message is "t34 ct <name>"; the exact DER signature and SEC1 public key must match, and the signature verifies.
+(def- ct-vector ((name str) (d-hex str) (sig-hex str) (pub-hex str)) -> bool
+  (let* ((d (hex d-hex)) (msg (cat "t34 ct " name))
+         (pub (need (cat "ct pub " name) (tls/ecdsa-p256-public-key d)))
+         (sig (need (cat "ct sign " name) (tls/ecdsa-p256-sign d msg))))
+    (assert-ok (cat "ct public key " name) (equal pub (hex pub-hex)))
+    (assert-ok (cat "ct RFC 6979 DER " name) (equal sig (hex sig-hex)))
+    (assert-ok (cat "ct verify " name) (tls/ecdsa-p256-verify pub msg sig))))
+
+;; Fixed-limb constant-time P-256 signing regression: scalars with long zero prefixes, a lone top bit, every
+;; nibble value and values next to n run the same fixed 64-window ladder and must reproduce OpenSSL's RFC 6979
+;; output byte for byte (a skipped leading-zero window or a wrong mod-n reduction changes the bytes).
+(def- test-ecdsa-ct () -> bool !io
+  (print "[ECDSA-P256 constant-time fixed-limb signing]")
+  (ct-vector "one" "0000000000000000000000000000000000000000000000000000000000000001"
+    (cat "304502200CFAA95E1794AD8D3AA1CA8E5D27EBD40CF8DE2CA18503B0D1A6C8F70AB8347"
+         "7022100B1AF3C730B7519B7ADB70981555978CA965313034BEEE3AC0D3F9B07A0C197BB")
+    (cat "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C29"
+         "64FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5"))
+  (ct-vector "nm1" "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550"
+    (cat "304502205F1E9C424A539E5959E47D99FAF8E47959D506D81FD87BE3D87D7E7B0AB0C6D"
+         "D022100DA19E0727CD707A2E64555B29AD2F1838383176F680845CC5BAC2C2947F54827")
+    (cat "046B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C29"
+         "6B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A"))
+  (ct-vector "top" "8000000000000000000000000000000000000000000000000000000000000000"
+    (cat "304402206FF977AE0310DDC387BE4C0B46FBDE06EE3DF6A8634162A1AB02F0D385DCD6"
+         "D5022006B57114FA41C2B0CAAAD5ECB19886CC8FB3013FD2B2DBD1A01AD407C73AC6A3")
+    (cat "0477B20A912E6B23135066E911891524BC4EFE3560E3E92350B52DEC8F375F2B5"
+         "4A3DC291825CEA3F7F7B10BFCDD038A72DF623DA1E850E0F1CAA801FCD6CC67FF"))
+  (ct-vector "small" "0000000000000000000000000000000000000000000000000000000100000001"
+    (cat "304502202F9A03A04136F22014E5CFA1B4F97ED9629073C31050F943EA72733EEE438EB"
+         "B022100CEA35C2AE1D6EE7CD2160040E43A76236888B0DF1D01C4F280FE8E89D11C118E")
+    (cat "04E35798220CEDC02A608548C24AA7358F830895E4FCCC3AC216FC51FF8101E6E"
+         "4700F948E1F433A2DF3E4B396768A3299F0570BEDC523E6EFAAD2B99852C392C3"))
+  (ct-vector "nibbles" "0123456789ABCDEFFEDCBA9876543210F0E1D2C3B4A5968778695A4B3C2D1E0F"
+    (cat "3045022009BE31F0B9A3EF95B373FBD680B5C349E396C8923FDD049C37F7AA505A97932"
+         "60221008B8B90A83D1AE0F76582B565DD072DD29625674BC622C11EE3E38472348E353F")
+    (cat "049D2DBCDE0267166BDDE8A93EC3F1CB17D307ACB3D35CD1E0923D67A38F068F4"
+         "AC7C145D38658D1271BC74C8267C2BDCCD76F24B7ABC857B1C1C8FC9E3E41A383"))
+  (ct-vector "nm2p" "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E83F3B9CAC2FC632551"
+    (cat "3044022018125CAC465C05EDA627BB6CEEF47F282F29340BE1BC6C26166F8504E2D724"
+         "28022030A955A17A1473D402B3A4C7534E0E032E03D3848A48885C773136373BF05E0D")
+    (cat "040FA822BC2811AAA58492592E326E25DE29493BAAAD651F7E90E75CB48E14DB6"
+         "3400BB5160A2457F390B52B434C20E774CB4E59B0AF017D0A1BEEDBABA0B9D118"))
+  (assert-ok "ct d = n + 1 rejected"
+    (null (tls/ecdsa-p256-public-key (hex "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632552"))))
+  (assert-ok "ct 33-byte d rejected" (null (tls/ecdsa-p256-sign (cat (hex "00") (rfc6979-d)) "x")))
+  (print "  OpenSSL RFC 6979 edge-scalar vectors (d = 1, n-1, 2^255, short, all nibbles): PASS") t)
+
 ;; ============================================================================
 ;; (c) Pure-Alien TLS 1.3: AES-128-GCM, P-256, ALPN and mTLS
 ;; ============================================================================
@@ -514,6 +565,11 @@
     (sys-exec (list "/bin/sh" "-c" (cat "cat > " dir "/sig.der")) sig)
     (sh-ok "openssl dgst verifies RFC 6979 signature"
       (cat "openssl dgst -sha256 -verify " dir "/srv.pub -signature " dir "/sig.der " dir "/msg.bin >/dev/null"))
+    ;; Deterministic ECDSA (nonce-type:1) needs OpenSSL 3.2 or newer; older 3.x releases report a skip.
+    (if (fx= (car (sys-exec (list "/bin/sh" "-c" (cat "openssl dgst -sha256 -sign " dir "/srv.key -sigopt nonce-type:1 -out "
+                                                       dir "/dsig.der " dir "/msg.bin 2>/dev/null")) "")) 0)
+      (assert-ok "RFC 6979 signature equals OpenSSL nonce-type:1" (equal sig (read-file (cat dir "/dsig.der"))))
+      (print "[SKIP] t34 OpenSSL RFC 6979 byte parity: openssl nonce-type:1 (3.2+) not supported"))
     (assert-ok "OpenSSL signature verifies here"
       (progn
         (sh-ok "openssl sign" (cat "openssl dgst -sha256 -sign " dir "/srv.key -out " dir "/osig.der " dir "/msg.bin"))
@@ -662,6 +718,7 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !exec)
   (test-aes-gcm)
   (test-ecdsa)
+  (test-ecdsa-ct)
   (test-pure-tls)
   (let ((available (sys-exec (list "/bin/sh" "-c"
                      "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp && openssl version | grep -q '^OpenSSL 3'") "")))

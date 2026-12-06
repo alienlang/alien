@@ -1,0 +1,469 @@
+;;; src/xa_be_a64_peep.aln -- AArch64 AIR-L Backend Kit: post-RA peephole, no-heap-regs (NHR) call facts, f64 constants
+;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
+;;; pure Stage-0, xa-be-a64- namespace. Three independent pieces live here so the large isel/term/prog shards stay
+;;; below the file cap:
+;;;   1. f64 constant materialization (`movi` zero, one-insn `fmov #imm8`, data-pool `adrp`+`ldr d`).
+;;;   2. NHR analysis: module functions that never allocate, never touch `hp`/`hl`/`fp`/TC/arena state and only call
+;;;      NHR functions or audited runtime leaves; a direct call to one is not a GC safepoint, so callers drop counted
+;;;      GC frames, root staging and nil-initialized GC slots around it.
+;;;   3. Post-RA IR peepholes run on the final AArch64 IR list (cset sinking before the main peephole; dead/self
+;;;      moves, frame store->reload forwarding and flag-dead `cmp #0; b.eq/b.ne` -> `cbz`/`cbnz` after it).
+
+;;; ============================================================================
+;;; 1. f64 Constant Materialization
+;;; ============================================================================
+
+;; Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
+;; (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
+(def xa-be-a64-fmov-imm8 (bits)
+  (let* ((cs (xa-be-a64-u64-chunks bits))
+         (w3 (nth 3 cs)))
+    (if (not (and (fx= (nth 0 cs) 0) (fx= (nth 1 cs) 0) (fx= (nth 2 cs) 0)))
+      -1
+      (let* ((b (fxand (fxshr w3 13) 1))
+             (mid (fxand (fxshr w3 6) 255))
+             (nb (fxand (fxshr w3 14) 1)))
+        (if (and (fx= mid (if (fx= b 1) 255 0)) (fx= nb (fx- 1 b)))
+          (fxor (fxshl (fxshr w3 15) 7)
+            (fxor (fxshl b 6) (fxor (fxshl (fxand (fxshr w3 4) 3) 4) (fxand w3 15))))
+          -1)))))
+
+;; Decode the raw IEEE-754 bit pattern of an `imm-f` AIR operand payload (special names, `#x` hex, or decimal).
+(def xa-be-a64-imm-f-bits (a1)
+  (let ((spbits (xa-be-a64-float-special-bits a1)))
+    (cond
+      ((not (null spbits)) spbits)
+      ((xa-air-hex-imm-p a1) (xa-be-a64-parse-hex-i64 a1))
+      (t (xa-be-a64-f64-to-bits (f64 a1))))))
+
+;; Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
+;; `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+(def xa-be-a64-emit-f64-bits-fpr (bits freg tmp st)
+  (let ((imm8 (xa-be-a64-fmov-imm8 bits)))
+    (cond
+      ((equal bits 0) (xa-be-a64-emit (list 'v-movi0 freg) st))
+      ((fx>= imm8 0) (xa-be-a64-emit (list 'fmov-di freg imm8) st))
+      ((fx>= (xa-list-len (xa-be-a64-emit-imm64-onto tmp bits nil)) 3)
+       (let* ((lp (xa-be-a64-new-data-lbl "xba_dfk_" st))
+              (lbl (car lp))
+              (st1 (cdr lp))
+              (cm1 (->> (nth 2 st1)
+                     (xa-cmod-emit-data (list 50))
+                     (xa-cmod-emit-data (list 0 lbl))
+                     (xa-cmod-emit-data (list 46 bits)))))
+         (->> (list (nth 0 st1) (nth 1 st1) cm1)
+           (xa-be-a64-emit (list 'adr-lbl tmp lbl))
+           (xa-be-a64-emit-load-off 'd freg tmp 0 17))))
+      (t
+       (->> st
+         (xa-be-a64-emit-imm64 tmp bits)
+         (xa-be-a64-emit (list 'fmov-dx freg tmp)))))))
+
+;; Load a constant AIR operand into FPR `freg`: `imm-f` payloads use `xa-be-a64-emit-f64-bits-fpr`, every other constant
+;; keeps the GPR staging through `tmp` + `fmov`.
+(def xa-be-a64-load-const-fpr (op freg tmp data-map st)
+  (if (eq (xa-air-v-op-tag op) 'imm-f)
+    (xa-be-a64-emit-f64-bits-fpr (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op)) freg tmp st)
+    (->> st
+      (xa-be-a64-load-const-reg op tmp nil data-map)
+      (xa-be-a64-emit (list 'fmov-dx freg tmp)))))
+
+;; True when `l.bitcast` of constant `op` into f64 location `xloc` can use the FPR constant forms: the destination is an
+;; FPR and the operand is raw integer bits (`imm-i`) or an `imm-f` literal.
+(def xa-be-a64-f64-imm-to-fpr-p (xloc op)
+  (let ((tag (xa-air-v-op-tag op))
+        (a1 (xa-air-v-op-arg1 op)))
+    (and (fx>= (xa-be-a64-op-fpr-id xloc) 0)
+         (or (and (eq tag 'imm-i) (numberp a1) (not (f64p a1)))
+             (eq tag 'imm-f)))))
+
+;; Materialize the constant f64 operand `op` straight into the FPR named by `xloc` (staging through `x16` if needed).
+(def xa-be-a64-emit-f64-imm-to-fpr (xloc op st)
+  (let* ((a1 (xa-air-v-op-arg1 op))
+         (bits (if (eq (xa-air-v-op-tag op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
+    (xa-be-a64-emit-f64-bits-fpr bits (xa-be-a64-op-fpr-id xloc) 16 st)))
+
+;;; ============================================================================
+;;; 2. No-Heap-Regs (NHR) Call Facts
+;;; ============================================================================
+
+;; Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
+;; variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+(def xa-be-a64-rt-nhr-p (callee)
+  (and (stringp callee)
+       (xa-be-a64-rt-nogc-p callee)
+       (not (string-eq-at callee 0 "rt_arena_"))
+       (not (xa-be-a64-rt-variadic-p callee))
+       (not (equal callee "rt_rem_slot"))
+       (not (equal callee "rt_b_recv_stash_put"))
+       (not (equal callee "rt_ffi_memset"))
+       (not (equal callee "rt_fatal_str"))
+       (not (equal callee "rt_w1d_in_nursery"))
+       (not (equal callee "rt_w1d_vec_writable"))
+       (not (equal callee "rt_w1d_strbuf_writable"))
+       (not (equal callee "rt_b_fx_add"))
+       (not (equal callee "rt_b_fx_sub"))
+       (not (equal callee "rt_b_fx_mul"))
+       (not (equal callee "rt_b_fx_div"))
+       (not (equal callee "rt_b_fx_mod"))))
+
+;; True for AIR-L `l.*` opcodes that may appear in NHR code (rejects allocation, GC polls, write barriers, syscalls,
+;; frame/heap/limit register access, thread-context slots and any `l.arena*` op).
+(def xa-be-a64-nhr-l-op-ok-p (op)
+  (not (or (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.gc.poll") (equal op "l.sys")
+           (equal op "l.store.wb") (equal op "l.fp.get")
+           (equal op "l.hp.get") (equal op "l.hp.set") (equal op "l.hl.get") (equal op "l.hl.set")
+           (equal op "l.tc.load") (equal op "l.tc.store")
+           (string-eq-at op 0 "l.arena"))))
+
+;; Classify one call for NHR analysis: `deps` (t = none yet, list = module callees) or nil when the call is not provable.
+(def xa-be-a64-nhr-call-deps (op args attrs deps)
+  (let ((callee (xa-air-v-callee-name args)))
+    (cond
+      ((or (null callee) (and (pairp attrs) (xa-air-v-has-attr-p attrs "safepoint"))) nil)
+      ((xa-air-v-call-op-p op) (cons callee (if (eq deps t) nil deps)))
+      ((xa-be-a64-rt-nhr-p callee) deps)
+      (t nil))))
+
+;; Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+(def xa-be-a64-nhr-inst-deps (insts i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (d1 (cond
+                 ((or (xa-air-v-call-op-p op) (equal op "call.rt"))
+                  (xa-be-a64-nhr-call-deps op (xa-air-inst-args ins) (xa-air-inst-attrs ins) deps))
+                 ((or (equal op "h.const") (equal op "h.refine")) deps)
+                 ((string-eq-at op 0 "v.") deps)
+                 ((and (string-eq-at op 0 "l.") (xa-be-a64-nhr-l-op-ok-p op)) deps)
+                 (t nil))))
+      (xa-be-a64-nhr-inst-deps insts (fx+ i 1) n d1))))
+
+;; Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+(def xa-be-a64-nhr-blk-deps (blocks i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (tm (xa-air-blk-term blk))
+           (op (str (xa-air-term-op tm)))
+           (args (xa-air-term-args tm))
+           (d1 (cond
+                 ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") nil)
+                 ((or (xa-air-v-call-op-p op) (equal op "tailcall.rt"))
+                  (xa-be-a64-nhr-call-deps op args (xa-air-term-attrs tm) deps))
+                 ((or (equal op "ret") (equal op "jump") (equal op "br")
+                      (equal op "switch") (equal op "unreachable")) deps)
+                 ((and (equal op "trap") (pairp args) (not (equal (str (xa-air-v-op-arg1 (car args))) "user"))) deps)
+                 (t nil))))
+      (xa-be-a64-nhr-blk-deps blocks (fx+ i 1) n
+        (xa-be-a64-nhr-inst-deps (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk)) d1)))))
+
+;; Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+(def xa-be-a64-nhr-fn-deps (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (xa-be-a64-nhr-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+
+;; Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+(def xa-be-a64-nhr-init (funcs candidates edges)
+  (if (null funcs)
+    (cons candidates edges)
+    (let* ((fn (car funcs))
+           (nm (xa-air-fn-name fn))
+           (deps (xa-be-a64-nhr-fn-deps fn)))
+      (xa-be-a64-nhr-init (cdr funcs)
+        (if deps (put candidates nm t) candidates)
+        (if (pairp deps) (cons (cons nm deps) edges) edges)))))
+
+;; Prove transitive NHR over `funcs` (closed recursive cycles survive, calls leaving the set are pruned); returns the
+;; name map or nil when no function qualifies.
+(def xa-be-a64-compute-nhr-fns (funcs)
+  (let* ((init (xa-be-a64-nhr-init funcs (map) nil))
+         (m (xa-be-a64-sv-fixpoint (cdr init) (car init))))
+    (if (fx= (map-len m) 0) nil m)))
+
+;; True when every callee in `deps` is `self-nm` (self-recursion is the only call-graph edge a local check can close).
+(def xa-be-a64-nhr-all-self-p (deps self-nm)
+  (cond
+    ((null deps) t)
+    ((equal (car deps) self-nm) (xa-be-a64-nhr-all-self-p (cdr deps) self-nm))
+    (t nil)))
+
+;; Single-function NHR check used without module facts: leaf, NHR-runtime-only, or purely self-recursive functions.
+(def xa-be-a64-fn-local-nhr-p (air-fn)
+  (let ((deps (xa-be-a64-nhr-fn-deps air-fn)))
+    (cond
+      ((null deps) nil)
+      ((eq deps t) t)
+      (t (xa-be-a64-nhr-all-self-p deps (xa-air-fn-name air-fn))))))
+
+;; Resolve the NHR callee map for compiling `air-fn`: nil when disabled (fast RA, sandbox), a module map as given, or for
+;; `'local` the singleton self map when the function passes the local check.
+(def xa-be-a64-nhr-resolve (nhr air-fn cmod fast-ra-p)
+  (cond
+    ((or (null nhr) fast-ra-p (xa-cmod-sandbox-p cmod)) nil)
+    ((eq nhr 'local)
+     (if (xa-be-a64-fn-local-nhr-p air-fn) (put (map) (xa-air-fn-name air-fn) t) nil))
+    (t nhr)))
+
+;; Module NHR map for user code compiled into `cmod` (nil for sandboxed modules, which keep every call a safepoint).
+(def xa-be-a64-user-nhr-fns (funcs cmod)
+  (if (xa-cmod-sandbox-p cmod) nil (xa-be-a64-compute-nhr-fns funcs)))
+
+;; Append no-heap-regs facts `nhr` as element 8 of each packed worker task list in vector `tasks` (unchanged when nil).
+(def xa-be-a64-par-tasks-add-nhr (tasks i n nhr)
+  (if (or (null nhr) (fx>= i n))
+    tasks
+    (xa-be-a64-par-tasks-add-nhr (put tasks i (xa-append-fast (vec-ref tasks i) (list nhr))) (fx+ i 1) n nhr)))
+
+;; Clear the safepoint bit of a direct `call`/`call.u` MIR instruction whose callee is in `nhr-m` (no GC can run in the
+;; callee, so live roots need no GC-visible home across it); every other instruction is returned unchanged.
+(def xa-be-a64-nhr-demote-call (mi ins op c0 nhr-m)
+  (if (or (null nhr-m) (not (fx= c0 99))
+          (fx= (fxand (xa-air-ra-minst-flags mi) 1) 0)
+          (not (or (equal op "call") (equal op "call.u"))))
+    mi
+    (let ((attrs (xa-air-inst-attrs ins))
+          (callee (xa-air-v-callee-name (xa-air-inst-args ins))))
+      (if (and (not (null callee)) (has nhr-m callee)
+               (not (and (pairp attrs) (xa-air-v-has-attr-p attrs "safepoint"))))
+        (put mi 4 (fx- (xa-air-ra-minst-flags mi) 1))
+        mi))))
+
+;;; ============================================================================
+;;; 3. Post-RA Peepholes
+;;; ============================================================================
+
+;; True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+(def xa-be-a64-peep-cset-neutral-p (ins r)
+  (case (car ins)
+    ((movz movn movk adr-ldr-x adr-lbl adr-lbl-add) (not (equal (nth 1 ins) r)))
+    (mov-rr (and (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))))
+    (else nil)))
+
+;; Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+(def xa-be-a64-peep-cset-sink-scan (xs r fuel mids-rev)
+  (cond
+    ((null xs) nil)
+    ((let ((ins (car xs)))
+       (and (eq (car ins) 'cmp-i) (equal (nth 1 ins) r) (equal (nth 2 ins) 0)))
+     (if (null mids-rev) nil (cons mids-rev xs)))
+    ((fx<= fuel 0) nil)
+    ((xa-be-a64-peep-cset-neutral-p (car xs) r)
+     (xa-be-a64-peep-cset-sink-scan (cdr xs) r (fx- fuel 1) (cons (car xs) mids-rev)))
+    (t nil)))
+
+;; Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+(def xa-be-a64-peep-pre-loop (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (and (eq (car ins) 'cset) (pairp (cdr xs)))
+        (let ((m (xa-be-a64-peep-cset-sink-scan (cdr xs) (nth 1 ins) 4 nil)))
+          (if (null m)
+            (xa-be-a64-peep-pre-loop (cdr xs) (cons ins acc))
+            (xa-be-a64-peep-pre-loop (cdr m) (cons ins (xa-append-fast (car m) acc)))))
+        (xa-be-a64-peep-pre-loop (cdr xs) (cons ins acc))))))
+
+;; True when `xs` contains an instruction with opcode `op` (zero-alloc prescan).
+(def xa-be-a64-peep-has-op-p (xs op)
+  (cond
+    ((null xs) nil)
+    ((eq (car (car xs)) op) t)
+    (t (xa-be-a64-peep-has-op-p (cdr xs) op))))
+
+;; Pre-peephole pass: sinks `cset` next to its `cmp-i #0` so the backward fusion folds `cset; cmp; csel/b.cc` (bool
+;; boxing of `fcmp` results). Returns `ir` itself when it contains no `cset`.
+(def xa-be-a64-peep-pre (ir)
+  (if (xa-be-a64-peep-has-op-p ir 'cset) (xa-be-a64-peep-pre-loop ir nil) ir))
+
+;; True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+(def xa-be-a64-peep-frame-base-p (b)
+  (or (equal b 29) (equal b 31)))
+
+;; Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+(def xa-be-a64-peep-st-ld-rep (ins ins1)
+  (let ((op (car ins))
+        (op1 (car ins1)))
+    (if (and (or (eq op 'str-x) (eq op 'stur-x))
+             (or (eq op1 'ldr-x) (eq op1 'ldur-x))
+             (xa-be-a64-peep-frame-base-p (nth 2 ins))
+             (equal (nth 2 ins) (nth 2 ins1))
+             (equal (nth 3 ins) (nth 3 ins1))
+             (numberp (nth 1 ins)) (numberp (nth 1 ins1))
+             (fx< (nth 1 ins) 29) (fx< (nth 1 ins1) 29))
+      (if (fx= (nth 1 ins) (nth 1 ins1)) 'drop (list 'mov-rr (nth 1 ins1) (nth 1 ins)))
+      nil)))
+
+;; True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+(def xa-be-a64-peep-dead-mov-p (ins ins1)
+  (let ((d (nth 1 ins))
+        (s (nth 2 ins)))
+    (and (numberp d) (numberp s) (fx< d 29) (fx< s 31)
+         (xa-be-a64-peep-kills-gpr-p ins1 d))))
+
+;; Rewrite `cmp-i r 0; b.eq/b.ne L` to `cbz/cbnz r L` (flags must be dead on fallthrough and at `L`), or return nil.
+(def xa-be-a64-peep-cmp0-br (ins ins1 rest flag-m)
+  (if (and (eq (car ins) 'cmp-i) (equal (nth 2 ins) 0)
+           (numberp (nth 1 ins)) (fx< (nth 1 ins) 31)
+           (eq (car ins1) 'bcond)
+           (or (equal (nth 1 ins1) "eq") (equal (nth 1 ins1) "ne"))
+           (xa-be-a64-peep-flags-dead-both-p rest (nth 2 ins1) flag-m))
+    (list (if (equal (nth 1 ins1) "eq") 'cbz 'cbnz) (nth 1 ins) (nth 2 ins1))
+    nil))
+
+;; Forward post-RA rewrite loop over the final IR (self/dead moves, frame reload forwarding, cbz/cbnz fusion).
+(def xa-be-a64-peep-post-loop (xs flag-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (rest (cdr xs))
+           (ins1 (if (pairp rest) (car rest) nil)))
+      (cond
+        ((and (eq op 'mov-rr) (equal (nth 1 ins) (nth 2 ins)))
+         (xa-be-a64-peep-post-loop rest flag-m acc))
+        ((and (eq op 'mov-rr) (pairp ins1) (xa-be-a64-peep-dead-mov-p ins ins1))
+         (xa-be-a64-peep-post-loop rest flag-m acc))
+        ((null ins1) (xa-be-a64-peep-post-loop rest flag-m (cons ins acc)))
+        ((or (eq op 'str-x) (eq op 'stur-x))
+         (let ((rep (xa-be-a64-peep-st-ld-rep ins ins1)))
+           (cond
+             ((null rep) (xa-be-a64-peep-post-loop rest flag-m (cons ins acc)))
+             ((eq rep 'drop) (xa-be-a64-peep-post-loop (cdr rest) flag-m (cons ins acc)))
+             (t (xa-be-a64-peep-post-loop (cdr rest) flag-m (cons rep (cons ins acc)))))))
+        ((and (eq op 'cmp-i) (not (null flag-m)))
+         (let ((fz (xa-be-a64-peep-cmp0-br ins ins1 (cdr rest) flag-m)))
+           (if (null fz)
+             (xa-be-a64-peep-post-loop rest flag-m (cons ins acc))
+             (xa-be-a64-peep-post-loop (cdr rest) flag-m (cons fz acc)))))
+        (t (xa-be-a64-peep-post-loop rest flag-m (cons ins acc)))))))
+
+;; True when `xs` holds any `cmp-i r 0` immediately followed by `b.eq`/`b.ne` (gates the label-info pass).
+(def xa-be-a64-peep-has-cmp0-br-p (xs)
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((let ((ins (car xs))
+           (ins1 (car (cdr xs))))
+       (and (eq (car ins) 'cmp-i) (equal (nth 2 ins) 0) (eq (car ins1) 'bcond)
+            (or (equal (nth 1 ins1) "eq") (equal (nth 1 ins1) "ne"))))
+     t)
+    (t (xa-be-a64-peep-has-cmp0-br-p (cdr xs)))))
+
+;; True when `xs` holds a self move, a dead move, or an adjacent frame store/reload pair (zero-alloc prescan).
+(def xa-be-a64-peep-has-mov-st-p (xs)
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((let* ((ins (car xs))
+            (ins1 (car (cdr xs)))
+            (op (car ins)))
+       (cond
+         ((eq op 'mov-rr) (or (equal (nth 1 ins) (nth 2 ins)) (xa-be-a64-peep-dead-mov-p ins ins1)))
+         ((or (eq op 'str-x) (eq op 'stur-x)) (not (null (xa-be-a64-peep-st-ld-rep ins ins1))))
+         (t nil)))
+     t)
+    (t (xa-be-a64-peep-has-mov-st-p (cdr xs)))))
+
+;; Post-RA AArch64 peephole on a finished function IR list, run before LDP/STP pairing so new adjacencies pair:
+;; drops `mov xA, xA` and dead moves, forwards `str xR,[fp/sp,#o]; ldr xR2,[fp/sp,#o]` and fuses flag-dead
+;; `cmp xR, #0; b.eq/b.ne` into `cbz`/`cbnz`. Returns `ir` itself when nothing applies.
+(def xa-be-a64-peep-post (ir)
+  (let ((br-p (xa-be-a64-peep-has-cmp0-br-p ir)))
+    (if (and (not br-p) (not (xa-be-a64-peep-has-mov-st-p ir)))
+      ir
+      (let ((flag-m (if br-p (nth 1 (xa-be-a64-peep-label-info ir (map) (map) (map))) nil)))
+        (xa-be-a64-peep-post-loop ir flag-m nil)))))
+
+;;; ============================================================================
+;;; 4. Selftest (`--call xa-be-a64-p9-peep-selftest`, also run by `xa-be-a64-selftest`)
+;;; ============================================================================
+
+;; AIR-L fixture for the NHR analysis: a leaf, a self-recursive fn, a caller of the leaf, an `hp` reader and its caller.
+(def xa-be-a64-nhr-st-src ()
+  "(air-module nhr_st (attrs privileged)
+    (func leaf ((a i64)) -> (i64) (attrs (effects) (caps))
+      (block entry ((a i64)) (= (r i64) (l.add a (i 1))) (ret r)))
+    (func rec ((a i64)) -> (i64) (attrs (effects trap) (caps))
+      (block entry ((a i64)) (= (r i64) (call (sym rec) a)) (ret r)))
+    (func mid ((a i64)) -> (i64) (attrs (effects trap) (caps))
+      (block entry ((a i64)) (= (r i64) (call (sym leaf) a)) (ret r)))
+    (func hpr ((a i64)) -> (i64) (attrs (effects hp) (caps) noguard)
+      (block entry ((a i64)) (= (h i64) (l.hp.get)) (ret h)))
+    (func up ((a i64)) -> (i64) (attrs (effects trap hp) (caps))
+      (block entry ((a i64)) (= (r i64) (call (sym hpr) a)) (ret r))))")
+
+;; NHR analysis checks: transitive membership, pruning through an `hp` reader, and the local self-recursion check.
+(def xa-be-a64-nhr-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-a64-nhr-st-src)))
+         (funcs (if (car pr) (xa-air-mod-funcs (cdr pr)) nil))
+         (m (xa-be-a64-compute-nhr-fns funcs))
+         (by-name (xa-be-a64-nhr-st-find funcs "rec"))
+         (mid-fn (xa-be-a64-nhr-st-find funcs "mid")))
+    (and (not (null m))
+         (has m "leaf") (has m "rec") (has m "mid")
+         (not (has m "hpr")) (not (has m "up"))
+         (xa-be-a64-fn-local-nhr-p by-name)
+         (not (xa-be-a64-fn-local-nhr-p mid-fn))
+         (xa-be-a64-rt-nhr-p "rt_b_len")
+         (not (xa-be-a64-rt-nhr-p "rt_arena_enter"))
+         (not (xa-be-a64-rt-nhr-p "rt_w1d_in_nursery"))
+         (not (xa-be-a64-rt-nhr-p "rt_alloc")))))
+
+;; Find the AIR function named `nm` in `funcs` (nil when absent).
+(def xa-be-a64-nhr-st-find (funcs nm)
+  (cond
+    ((null funcs) nil)
+    ((equal (str (xa-air-fn-name (car funcs))) nm) (car funcs))
+    (t (xa-be-a64-nhr-st-find (cdr funcs) nm))))
+
+;; f64 constant checks: VFP imm8 encodability (incl. the 2^-3..31 range edges) and the exact `fmov-di` encoding.
+(def xa-be-a64-fconst-selftest ()
+  (and (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 1))) 112)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 3))) 8)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 -2.5))) 132)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 0.125))) 64)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 31))) 63)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 32))) -1)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 0.0625))) -1)
+       (fx= (xa-be-a64-fmov-imm8 0) -1)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 0.1))) -1)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-f64-to-bits (f64 "inf"))) -1)
+       (fx= (xa-be-a64-fmov-imm8 (xa-be-a64-u64-to-i64 9223372036854775808)) -1)
+       (equal (xa-be-a64-inst-word (list 'fmov-di 1 112) 0 nil) 510529537)
+       (equal (xa-be-a64-inst-word (list 'fmov-di 31 132) 0 nil) 510693407)))
+
+;; Post-RA peephole checks: self/dead moves, frame reload forwarding (and non-frame refusal), cbz/cbnz fusion only with
+;; dead flags on both paths, and `cset` sinking that stops at labels and `r` writers.
+(def xa-be-a64-post-peep-selftest ()
+  (and (equal (xa-be-a64-peep-post '((mov-rr 3 3) (ret))) '((ret)))
+       (equal (xa-be-a64-peep-post '((mov-rr 4 5) (movz 4 1 0) (ret))) '((movz 4 1 0) (ret)))
+       (equal (xa-be-a64-peep-post '((mov-rr 4 5) (add-i 4 4 1) (ret))) '((mov-rr 4 5) (add-i 4 4 1) (ret)))
+       (equal (xa-be-a64-peep-post '((stur-x 5 29 -24) (ldur-x 5 29 -24) (ret))) '((stur-x 5 29 -24) (ret)))
+       (equal (xa-be-a64-peep-post '((str-x 5 31 16) (ldr-x 6 31 16) (ret))) '((str-x 5 31 16) (mov-rr 6 5) (ret)))
+       (equal (xa-be-a64-peep-post '((stur-x 5 0 8) (ldur-x 6 0 8) (ret))) '((stur-x 5 0 8) (ldur-x 6 0 8) (ret)))
+       (equal (xa-be-a64-peep-post '((stur-x 5 29 -8) (ldur-x 6 29 -16) (ret))) '((stur-x 5 29 -8) (ldur-x 6 29 -16) (ret)))
+       (equal (xa-be-a64-peep-post '((cmp-i 3 0) (bcond "eq" 7) (movz 0 1 0) (ret) (lbl 7) (movz 0 2 0) (ret)))
+              '((cbz 3 7) (movz 0 1 0) (ret) (lbl 7) (movz 0 2 0) (ret)))
+       (equal (xa-be-a64-peep-post '((cmp-i 3 0) (bcond "ne" 7) (ret) (lbl 7) (movz 0 2 0) (ret)))
+              '((cbnz 3 7) (ret) (lbl 7) (movz 0 2 0) (ret)))
+       (equal (xa-be-a64-peep-post '((cmp-i 3 0) (bcond "eq" 7) (ret) (lbl 7) (cset 0 "eq") (ret)))
+              '((cmp-i 3 0) (bcond "eq" 7) (ret) (lbl 7) (cset 0 "eq") (ret)))
+       (equal (xa-be-a64-peep-post '((cmp-i 3 0) (bcond "ne" 7) (cset 0 "eq") (ret) (lbl 7) (ret)))
+              '((cmp-i 3 0) (bcond "ne" 7) (cset 0 "eq") (ret) (lbl 7) (ret)))
+       (equal (xa-be-a64-peep-post '((cmp-i 3 0) (bcond "lt" 7) (ret) (lbl 7) (ret)))
+              '((cmp-i 3 0) (bcond "lt" 7) (ret) (lbl 7) (ret)))
+       (equal (xa-be-a64-peep-pre '((fcmp-d 0 1) (cset 0 "mi") (adr-ldr-x 1 "rt_val_t") (movz 2 7 0) (cmp-i 0 0)
+                                    (csel 0 1 2 "ne")))
+              '((fcmp-d 0 1) (adr-ldr-x 1 "rt_val_t") (movz 2 7 0) (cset 0 "mi") (cmp-i 0 0) (csel 0 1 2 "ne")))
+       (equal (xa-be-a64-peep-pre '((cset 0 "mi") (lbl 9) (movz 2 7 0) (cmp-i 0 0)))
+              '((cset 0 "mi") (lbl 9) (movz 2 7 0) (cmp-i 0 0)))
+       (equal (xa-be-a64-peep-pre '((cset 0 "mi") (movz 0 7 0) (cmp-i 0 0)))
+              '((cset 0 "mi") (movz 0 7 0) (cmp-i 0 0)))))
+
+;; Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
+(def xa-be-a64-p9-peep-selftest ()
+  (cond
+    ((not (xa-be-a64-fconst-selftest)) (error "a64 P9 f64 constant selftest failed"))
+    ((not (xa-be-a64-post-peep-selftest)) (error "a64 P9 post-RA peephole selftest failed"))
+    ((not (xa-be-a64-nhr-selftest)) (error "a64 P9 NHR selftest failed"))
+    (t t)))

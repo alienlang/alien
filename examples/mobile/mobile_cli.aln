@@ -1,12 +1,13 @@
 #!/usr/bin/env alien-run
 (import exp.mobile.bc_emit :as bc)
 (import exp.mobile.aot_c11 :as aot)
+(import exp.mobile.aot_arm64 :as arm64)
 (import exp.mobile.dev_server :as ds)
 (import exp.sh :as sh)
 (import exp.str :as s)
 
 (type MobileOpts (map str str))
-(struct MobileWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str))
+(struct MobileWatch (pipe i64) (path str) (key str) (managed bool) (once bool) (web-dir str) (android-out str) (ws-dir str))
 (struct MobileEdit (ambc str) (detected i64) (compile-us i64) (mtime-lag i64))
 
 ;; Keep each subcommand's option namespace closed and reject duplicate flags.
@@ -23,8 +24,8 @@
 ;; Report malformed invocations without starting compilers or touching the output.
 (def- usage ((rc i64)) -> i64 !io
   (print "Usage (from repository root):")
-  (print "  mobile_cli.aln dev APP.aln [--port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
-  (print "  mobile_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release]")
+  (print "  mobile_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
+  (print "  mobile_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|android-arm64|android-apk --out DIR [--release] [--direct-arm64]")
   (print "  mobile_cli.aln test [--quick] [--out SCRATCH_DIR]")
   rc)
 
@@ -103,27 +104,43 @@
     ((bc/BcOk data) data)
     ((bc/BcErr code msg) (progn (fail (cat "AMBC (" (str code) "): " msg)) nil))))
 
+;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
+(def- build-direct-arm64 ((src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((macho (equal target "ios-arm64"))
+         (obj (cat dir "/direct-" target ".o"))
+         (tgt (if macho (arm64/TgtIosArm64) (arm64/TgtAndroidArm64)))
+         (r (arm64/aot-arm64-compile-src src "am_aot" tgt (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
+    (if (arm64/aot-arm64-err? r)
+      (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r)))
+      (progn
+        (write-file obj (arm64/aot-arm64-ok-bytes r))
+        (if (or (not release) (audit obj macho))
+          (publish obj (cat out "/" target ".o"))
+          1)))))
+
 ;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
-(def- build-aot ((src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cc (sh/which "clang"))
-         (macho (equal target "ios-arm64"))
-         (android (equal target "android-arm64"))
-         (c (cat dir "/app.c"))
-         (obj (cat dir "/app.o")))
-    (if (null cc) (progn (print-err "[SKIP] AOT C11 object: clang not found") 1)
-      (match (aot/aot-compile-src src "am_aot")
-        ((aot/AotErr code msg) (fail (cat "AOT (" (str code) "): " msg)))
-        ((aot/AotOk data)
-         (write-file c data)
-         (if (and (run (append (list cc "-ffreestanding") (cflags release)
-                         (cond
-                           (macho (list "--target=arm64-apple-ios17.0"))
-                           (android (list "--target=aarch64-linux-android29" "-fPIC")))
-                         (list "-c" c "-o" obj)))
-                  (or (not release) (audit obj macho)))
-           (if (equal target "aot-c11") (publish c (cat out "/app.c"))
-             (publish obj (cat out "/" target ".o")))
-           1))))))
+(def- build-aot ((src str) (target str) (release bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (and direct (or (equal target "ios-arm64") (equal target "android-arm64")))
+    (build-direct-arm64 src target release dir out)
+    (let* ((cc (sh/which "clang"))
+           (macho (equal target "ios-arm64"))
+           (android (equal target "android-arm64"))
+           (c (cat dir "/app.c"))
+           (obj (cat dir "/app.o")))
+      (if (null cc) (progn (print-err "[SKIP] AOT C11 object: clang not found") 1)
+        (match (aot/aot-compile-src src "am_aot")
+          ((aot/AotErr code msg) (fail (cat "AOT (" (str code) "): " msg)))
+          ((aot/AotOk data)
+           (write-file c data)
+           (if (and (run (append (list cc "-ffreestanding") (cflags release)
+                           (cond
+                             (macho (list "--target=arm64-apple-ios17.0"))
+                             (android (list "--target=aarch64-linux-android29" "-fPIC")))
+                           (list "-c" c "-o" obj)))
+                    (or (not release) (audit obj macho)))
+             (if (equal target "aot-c11") (publish c (cat out "/app.c"))
+               (publish obj (cat out "/" target ".o")))
+             1)))))))
 
 ;; Enumerate only Java translation units in the two existing adapter source directories.
 (def- java-files ((dir str) (entries (list str))) -> (list str)
@@ -250,7 +267,7 @@
                    (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
 
 ;; Route checked source through the requested builder in a private temporary workspace.
-(def- build-app ((source str) (target str) (out str) (release bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- build-app ((source str) (target str) (out str) (release bool) (direct bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p source)) (fail (cat "not a regular file: " source)))
     ((not (sh/mkdir-p out)) (fail (cat "cannot create directory: " out)))
@@ -263,7 +280,7 @@
               (if (null data) 1
                 (progn (write-file staged data) (publish staged (cat out "/app.ambc"))))))
            ((equal target "android-apk") (build-apk src release dir out))
-           (t (build-aot src target release dir out)))))))))
+           (t (build-aot src target release direct dir out)))))))))
 
 ;; Decode only fixed-size lowercase hex from the private binary adapter pipe.
 (def- nibble ((b i64)) -> i64
@@ -317,11 +334,16 @@
          (lag (s/parse-int-strict stamp)))
     (if (null data) nil (make-MobileEdit data detected elapsed (if (numberp lag) lag -1)))))
 
-;; Fan out a compiled AMBC payload simultaneously to optional Web/Wasm (--web-dir)
-;; and Android (--android-out adb|PATH) targets alongside the native HMAC peer.
+;; Fan out a compiled AMBC payload simultaneously to optional WebSocket (--ws-port),
+;; Web/Wasm directory (--web-dir), and Android (--android-out adb|PATH) targets.
 (def- fanout-targets ((watch MobileWatch) (seq i64) (ambc str) (compile-us i64)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((wdir (mobilewatch-web-dir watch))
          (aout (mobilewatch-android-out watch))
+         (wsdir (mobilewatch-ws-dir watch))
+         (ws-ok (if (equal wsdir "")
+                  nil
+                  (and (sh/write-atomic (cat wsdir "/ws_pub.ambc") ambc 420)
+                       (sh/write-atomic (cat wsdir "/ws_pub.seq") (str seq) 420))))
          (w-ok (if (equal wdir "")
                  nil
                  (and (sh/mkdir-p wdir)
@@ -338,7 +360,7 @@
                       (and (= (at (sh/exec-cmd (list adb "push" tmp "/data/local/tmp/alien_hot.ambc") "") 0) 0)
                            (= (at (sh/exec-cmd (list adb "shell" "am" "broadcast" "-a" "com.alien.mobile.HOT_RELOAD") "") 0) 0)))))
                  (t (sh/write-atomic aout ambc 420)))))
-    (cat "native" (cat (if w-ok "+web" "") (if a-ok "+android" "")))))
+    (cat "native" (cat (if ws-ok "+ws" "") (cat (if w-ok "+web" "") (if a-ok "+android" ""))))))
 
 ;; Report end-to-end latency only after the authenticated host acknowledgment.
 (def- report-patch ((seq i64) (edit MobileEdit) (targets str)) -> i64 !io
@@ -407,7 +429,26 @@
               (managed (numberp peer))
               (wdir (get-or opts "--web-dir" ""))
               (aout (get-or opts "--android-out" ""))
-              (watch (make-MobileWatch proc path key managed (has opts "--once") wdir aout))
+              (ws-port-str (get-or opts "--ws-port" ""))
+              (ws-bin (cat dir "/ws_bridge"))
+              (ws-ready (cat dir "/ws_ready.txt"))
+              (ws-peer
+                (cond
+                  ((equal ws-port-str "") nil)
+                  ((and (sh/exec-p "./build/alien")
+                        (sh/write-atomic (cat dir "/ws_pub.ambc") ambc 420)
+                        (sh/write-atomic (cat dir "/ws_pub.seq") "0" 420)
+                        (run (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                   "--file" "examples/mobile/dev_ws_bridge.aln" "--out-elf" ws-bin)))
+                   (let* ((p (proc-spawn (list ws-bin "--call" "main" "--" ws-port-str (cat dir "/ws_pub.ambc")
+                                               (cat dir "/ws_pub.seq") ws-ready)))
+                          (info (proc-read-line p)))
+                     (if (and (stringp info) (> (len info) 0))
+                       (progn (print (cat "ws://127.0.0.1:" info "/__alien_dev/ws (alien-dev-v1)")) p)
+                       p)))
+                  (t nil)))
+              (wsdir (if (numberp ws-peer) dir ""))
+              (watch (make-MobileWatch proc path key managed (has opts "--once") wdir aout wsdir))
               (_init-fanout (fanout-targets watch 0 ambc 0))
               (result (xa-try (lambda ()
                         (if (and managed (progn (proc-write proc "r") (not (equal (proc-read-line proc) "ready"))))
@@ -415,6 +456,9 @@
                           (progn (print (cat "watching " path " on 127.0.0.1:" port))
                                  (watch-loop watch src 1 nil)))))))
          (proc-write proc nil)
+         (if (numberp ws-peer)
+           (progn (sh/write-atomic (cat dir "/ws_pub.seq") "QUIT" 420) (proc-wait ws-peer))
+           nil)
          (if (and managed (equal host "")) (proc-wait peer) nil)
          (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))
 
@@ -456,18 +500,21 @@
 
 ;; Validate target and output before reading the input program.
 (def- build-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--target" "--out") (list "--release") (map))))
+  (let ((opts (options args (list "--target" "--out") (list "--release" "--direct-arm64") (map))))
     (if (null opts) (usage 2)
       (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
         (if (and (not (equal out "")) (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk")))
-          (build-app path target out (has opts "--release")) (usage 2))))))
+          (build-app path target out (has opts "--release") (has opts "--direct-arm64")) (usage 2))))))
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
+  (let ((opts (options args (list "--port" "--ws-port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
     (if (null opts) (usage 2)
-      (let ((p (s/parse-int-strict (get-or opts "--port" "0"))))
-        (if (and (numberp p) (>= p 0) (<= p 65535) (not (and (has opts "--host-bin") (has opts "--key"))))
+      (let ((p (s/parse-int-strict (get-or opts "--port" "0")))
+            (wp (s/parse-int-strict (get-or opts "--ws-port" "0"))))
+        (if (and (numberp p) (>= p 0) (<= p 65535)
+                 (numberp wp) (>= wp 0) (<= wp 65535)
+                 (not (and (has opts "--host-bin") (has opts "--key"))))
           (dev path opts p) (usage 2))))))
 
 ;; One opt-in entrypoint; never load the mobile profile into the stock compiler CLI.

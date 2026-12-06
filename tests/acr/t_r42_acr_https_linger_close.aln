@@ -46,9 +46,8 @@
 
 ;; Handler: /big answers 2 MiB at once, /big-stream streams 2 MiB through the connection's TLS gate in 64 KiB
 ;; chunks, anything else answers "x".
-(def- (linger-handler v w) ((req0 (map sym v))) -> (map sym w) (!io !actors)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path)))
+(def- linger-handler ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let ((path (get req ':path)))
     (cond
       ((equal path "/big") (http/acr-http-text 200 (big-body)))
       ((equal path "/big-stream")
@@ -58,7 +57,7 @@
       (t (http/acr-http-text 200 "x")))))
 
 ;; Write k copies of chunk to stream st.
-(def- (stream-chunks v) ((st (map sym v)) (chunk str) (k i64)) -> bool (!io !actors)
+(def- stream-chunks ((st http/HttpStreamHandle) (chunk str) (k i64)) -> bool (!io !actors)
   (if (fx<= k 0) t (progn (http/acr-http-stream-chunk st chunk) (stream-chunks st chunk (fx- k 1)))))
 
 ;; A GET request carrying the given Connection header.
@@ -214,9 +213,8 @@
 ;; Run every probe against one HTTPS and one plain HTTP server.
 (def- run-probes ((pin str) (cert str) (seed str)) -> i64 (!io !fs-ro !actors !dyn)
   (let* ((opts (map ':max-keep-alive-requests 2 ':max-body-bytes 1024 ':write-timeout-ms 15000 ':accept-poll-ms 50))
-         (hs (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (linger-handler req))
-               cert seed opts))
-         (ps (http/acr-http-start 0 (lambda ((req (map sym str))) -> (map sym str) (linger-handler req)) opts))
+         (hs (http/acr-https-serve-opts 0 linger-handler cert seed opts))
+         (ps (http/acr-http-start 0 linger-handler opts))
          (hp (http/acr-http-port hs))
          (pp (http/acr-http-port ps))
          ;; Warm both servers (and the reactor shards they use) before taking the descriptor baseline.

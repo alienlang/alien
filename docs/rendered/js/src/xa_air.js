@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -926,7 +926,8 @@ function xaTgtLookup(rawName) {
       ];
     } else if ((al_equal(s, "aarch64-apple-darwin") ||
       al_equal(s, "arm64-apple-darwin") ||
-      al_equal(s, "arm64-macos"))) {
+      al_equal(s, "arm64-macos") ||
+      al_equal(s, "aarch64-darwin"))) {
       return [
         "aarch64-apple-darwin",
         "aarch64",
@@ -960,6 +961,7 @@ function xaTgtLookup(rawName) {
         ["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
       ];
     } else if ((al_equal(s, "aarch64-linux-android") ||
+      al_equal(s, "aarch64-android") ||
       al_equal(s, "arm64-android") ||
       al_equal(s, "android-arm64"))) {
       return [
@@ -1739,6 +1741,10 @@ function xaAirOpInfoLFl(op) {
     return ["l", "op", 3n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fcmp")) {
     return ["l", "op", 2n, 3n, 0n, 0n];
+  } else if (al_equal(op, "l.fmin")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "l.fmax")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "l.fence")) {
     return ["l", "op", 0n, 1n, 128n, 24n];
   } else if (al_equal(op, "l.fp.get")) {
@@ -3703,5 +3709,82 @@ function xaAirLIdentData(pfx, kind, src, payload, st) {
     const st1 = xaAirLStSetData(st, ntbl, ndata, al_wrap((did + 1n)));
     return cons(lbl, st1);
   }
+}
+
+/**
+ * Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+ * omit safepoint flags and avoid forcing counted GC frames.
+ */
+function xaAirFfiNogcP(nm) {
+  return (
+    al_equal(nm, "rt_ffi_find_json_special") ||
+    (
+      al_equal(nm, "rt_ffi_skip_json_ws") ||
+      (
+        al_equal(nm, "rt_ffi_span_eq") ||
+        (
+          al_equal(nm, "rt_ffi_memeq") ||
+          (
+            al_equal(nm, "rt_ffi_copy_at") ||
+            (
+              al_equal(nm, "rt_ffi_memcpy") ||
+              (
+                al_equal(nm, "rt_ffi_memset") ||
+                (
+                  al_equal(nm, "rt_ffi_read_u8") ||
+                  (
+                    al_equal(nm, "rt_ffi_write_u8") ||
+                    (
+                      al_equal(nm, "rt_ffi_read_i64_fx") ||
+                      (
+                        al_equal(nm, "rt_ffi_read_i32") ||
+                        (
+                          al_equal(nm, "rt_ffi_read_u32") ||
+                          (
+                            al_equal(nm, "rt_ffi_write_i32") ||
+                            (
+                              al_equal(nm, "rt_ffi_write_i64") ||
+                              (
+                                al_equal(nm, "rt_ffi_write_f64") ||
+                                (
+                                  al_equal(nm, "rt_ffi_scan_copy_json_str") ||
+                                  (
+                                    al_equal(nm, "rt_ffi_parse_i64_to") ||
+                                    (
+                                      al_equal(nm, "rt_ffi_parse_f64_to") ||
+                                      (
+                                        al_equal(nm, "rt_ffi_read_leb128_to") ||
+                                        (
+                                          al_equal(nm, "rt_ffi_read_zigzag_to") ||
+                                          (
+                                            al_equal(nm, "rt_ffi_read_zigzag_array") ||
+                                            (
+                                              al_equal(nm, "rt_ffi_write_leb128") ||
+                                              (
+                                                al_equal(nm, "rt_ffi_write_zigzag") ||
+                                                (al_equal(nm, "rt_ffi_write_zigzag_from") || al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 

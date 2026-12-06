@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 105 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 108 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -226,6 +226,14 @@ pub fn xcb_decide(cc0: String, src: Val) -> i64 {
             nth(1, src)
         } else if (cc == "ne") {
             al_wrap((1 - nth(1, src)))
+        } else {
+            -1
+        }
+    } else if (k == "no-ovf") {
+        if (cc == "o") {
+            0
+        } else if (cc == "no") {
+            1
         } else {
             -1
         }
@@ -652,7 +660,8 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let dec = xcb_decide(nth(1, ins), al_at(fl, 1));
         let old = xcb_reg(st, d);
         let bit = (if (dec < 0) { xct_mk(fs, 0, 0, None, None, None, None) } else { xct_const(dec) });
-        (c, xcb_set(st, d, xct_mk(
+        let vn = xcb_fresh(idx);
+        let st1 = xcb_set_vn(st, d, xct_mk(
             al_or(xct_s(old), || xct_s(bit)),
             (xct_kz(old) & 65280),
             (xct_ko(old) & 65280),
@@ -660,7 +669,13 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             None,
             None,
             None
-        )), 0, None)
+        ), vn);
+        (c, vec![
+            al_at(st1, 0),
+            al_at(st1, 1),
+            al_at(st1, 2),
+            map_put(al_at(st1, 3), concat("lb", d.to_string()), cons(vn, bit))
+        ], 0, None)
     }
 }
 
@@ -692,11 +707,22 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let sum_2 = xct_addsub(xct_addsub(xcb_reg(st, nth(2, ins)), ixv, None), xct_const(nth(5, ins)), None);
         (c, xcb_set(st, nth(1, ins), xct_with_rs(sum_2, xct_rs_union(xct_rs(xcb_reg(st, nth(2, ins))), xct_rs(sum_2)), xct_so(sum_2))), 0, None)
     } else if (op == 141) {
-        (c, xcb_set(st, nth(1, ins), xct_zext(xcb_reg(st, nth(1, ins)), 8)), 0, None)
+        (c, xcb_set(st, nth(1, ins), xcb_movzx8(st, nth(1, ins))), 0, None)
     } else if (op == 145) {
         (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, (nth(1, ins) <= 32), None, None)), 0, None)
     } else {
         (c, xcb_set(st, nth(1, ins), xct_data(vec![xcb_reg(st, nth(2, ins))])), 0, None)
+    }
+}
+
+/// movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
+/// the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
+pub fn xcb_movzx8(st: Val, d: i64) -> Val {
+    let e = (al_at(st, 3)).get(concat("lb", d.to_string()));
+    if (pairp(e) && (!(xcb_vn(st, d)).is_none()) && (head(e) == xcb_vn(st, d))) {
+        xct_zext(tail(e), 1)
+    } else {
+        xct_zext(xcb_reg(st, d), 8)
     }
 }
 
@@ -729,7 +755,11 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if (op == 52) {
         (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, true, None, None)), 0, None)
     } else if (op == 77) {
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), al_or(al_at(xcb_flags(st), 0), || xct_s(xcb_reg(st, nth(2, ins)))), None), 0, None)
+        let a = xcb_reg(st, nth(2, ins));
+        let imm = nth(3, ins);
+        let no_ovf = (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None });
+        let res = (if (imm == 8) { xct_shl_k(a, 3) } else { xct_mul(a, xct_const(imm)) });
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { None })), 0, None)
     } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)
@@ -1009,7 +1039,9 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             169,
             170,
             175,
-            176
+            176,
+            184,
+            185
         ]
     )
 }
@@ -1137,12 +1169,14 @@ pub fn xcb_rebase(m: XctAmap, delta: i64, floor: Val) -> XctAmap {
     )
 }
 
-/// Call a module MIR function (direct call or tail jump) from state st with the callee entry rsp at caller offset
-/// entry-off: (values c caller-state-after-or-nil).
+/// Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
+/// offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
+/// (rsp = 4 on x86-64, sp = 31 on AArch64).
 pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p: bool, idx: i64) -> Val {
+    let spk = al_map_get_or(c, "spreg", 4);
     let cregs = xcb_rebase(al_at(st, 0), al_wrap((0 - entry_off)), None);
     let cst = vec![
-        map_put(cregs, 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![true, None, None],
         HashMap::new(),
         HashMap::new()
@@ -1151,8 +1185,8 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
     if ex.is_none() {
         (c2, None)
     } else {
-        let back = xcb_rebase(al_at(ex, 0), entry_off, (if al_truthy(&(tail_p)) { None } else { xcb_sp(st) }));
-        let regs = (if al_truthy(&(tail_p)) { back } else { map_put(back, 4, xcb_reg(st, 4)) });
+        let back = xcb_rebase(al_at(ex, 0), entry_off, (if al_truthy(&(tail_p)) { None } else { xct_so(xcb_reg(st, spk)) }));
+        let regs = (if al_truthy(&(tail_p)) { back } else { map_put(back, spk, xcb_reg(st, spk)) });
         (c2, xcb_after_call(c2, vec![regs, vec![true, None, None], al_at(st, 2), HashMap::new()]))
     }
 }
@@ -1306,7 +1340,8 @@ pub fn xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, st: Val, ins: Val, idx: i64, de
     }
 }
 
-/// Jump-table targets of the current function as instruction indices (nil when any is unresolved).
+/// Jump-table targets (local label names, numeric labels or digit strings) of the current function as instruction
+/// indices ('bad when any is unresolved).
 pub fn xcb_jtbl_idxs(c: XaiCfgMap) -> Val {
     let tgts = xav_list_fold(
         (|acc: Vec<Val>, jt| -> Vec<Val> {
@@ -1317,7 +1352,7 @@ pub fn xcb_jtbl_idxs(c: XaiCfgMap) -> Val {
     );
     xav_list_fold(
         (|acc, tg| -> Val {
-            let k = (if numberp(tg) { tg } else { (if (stringp(tg) && (tg.len() > 0) && al_truthy(&(xav_all_digits_p(tg, 0, tg.len())))) { xcb_digits(tg, 0, 0) } else { None }) });
+            let k = (if numberp(tg) { tg } else { (if (stringp(tg) && c.get("lmap").contains_key(tg)) { tg } else { (if (stringp(tg) && (tg.len() > 0) && al_truthy(&(xav_all_digits_p(tg, 0, tg.len())))) { xcb_digits(tg, 0, 0) } else { None }) }) });
             if (al_eq(acc, sym("bad")) || k.is_none() || (!c.get("lmap").contains_key(k))) {
                 sym("bad")
             } else {
@@ -1519,12 +1554,21 @@ pub fn xcb_walk(c: XaiCfgMap, st: Val, i: i64, start: i64) -> XaiCfgMap {
     let iv = c.get("iv");
     if (i >= iv.len()) {
         xct_viol(c, concat("[B] ", c.get("fnname"), ": control falls off the end of the function"))
-    } else if ((i > start) && numberp(nth(0, al_at(iv, i))) && (nth(0, al_at(iv, i)) == 0)) {
+    } else if ((i > start) && al_truthy(&(xcb_lbl_p(al_at(iv, i))))) {
         xcb_propagate(c, i, st)
     } else if ((i == start) && (xav_list_len(map_keys(al_at(st, 3))) == 0)) {
-        xcb_walk(c, vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), xcb_entry_vns(start, 0, HashMap::new())], i, start)
+        xcb_walk(c, vec![
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), HashMap::new())
+        ], i, start)
     } else {
-        let (c2, st2, ctl, tgt) = xcb_step(c, st, al_at(iv, i), i);
+        let (c2, st2, ctl, tgt) = if (c.get("arch") == "a64") {
+    xca_step(c, st, al_at(iv, i), i)
+} else {
+    xcb_step(c, st, al_at(iv, i), i)
+};
         if (ctl == 0) {
             xcb_walk(c2, st2, al_wrap((i + 1)), start)
         } else if (ctl == 1) {
@@ -1537,13 +1581,18 @@ pub fn xcb_walk(c: XaiCfgMap, st: Val, i: i64, start: i64) -> XaiCfgMap {
     }
 }
 
-/// Block-entry value numbers: every register gets a value number unique to this block execution.
-pub fn xcb_entry_vns(start: i64, r: i64, m: XctAmap) -> XctAmap {
-    if (r >= 32) {
+/// Block-entry value numbers: every register key below n gets a value number unique to this block execution.
+pub fn xcb_entry_vns(start: i64, r: i64, n: i64, m: XctAmap) -> XctAmap {
+    if (r >= n) {
         m
     } else {
-        xcb_entry_vns(start, al_wrap((r + 1)), map_put(m, r, concat("e", start.to_string(), "r", r.to_string())))
+        xcb_entry_vns(start, al_wrap((r + 1)), n, map_put(m, r, concat("e", start.to_string(), "r", r.to_string())))
     }
+}
+
+/// True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
+pub fn xcb_lbl_p(ins: Val) -> bool {
+    (pairp(ins) && ((numberp(head(ins)) && (head(ins) == 0)) || al_eq(head(ins), sym("lbl"))))
 }
 
 /// Drain the worklist (bounded; failing to converge is a violation).
@@ -1579,7 +1628,7 @@ pub fn xcb_check_pass(c: XaiCfgMap) -> XaiCfgMap {
 pub fn xcb_index_labels(iv: Val, i: i64, m: XctAmap) -> XctAmap {
     if (i >= iv.len()) {
         m
-    } else if (pairp(al_at(iv, i)) && numberp(nth(0, al_at(iv, i))) && (nth(0, al_at(iv, i)) == 0)) {
+    } else if al_truthy(&(xcb_lbl_p(al_at(iv, i)))) {
         xcb_index_labels(iv, al_wrap((i + 1)), map_put(m, nth(1, al_at(iv, i)), i))
     } else {
         xcb_index_labels(iv, al_wrap((i + 1)), m)
@@ -1735,8 +1784,9 @@ pub fn xcb_index_mir(mir: Vec<Val>, lnames: Vec<Val>, m: XaiCfgMap, nm: XaiCfgMa
 }
 
 /// Level B entry point over a dump's MIR list: (values ok-p message violations). lmod (may be nil) supplies the
-/// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars.
-pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
+/// AIR-L function names and parameter facts; without it want names a MIR label and parameters are scalars. arch is
+/// "x64" (six register arguments) or "a64" (AArch64 MIR, eight register arguments x0..x7).
+pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_tbls: Vec<Val>, arch: String) -> Val {
     let (okf, fns, lnames, errf) = xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None);
     let (mfns, mnames, labels) = xcb_index_mir(mir, (if al_truthy(&(okf)) { lnames } else { None }), HashMap::new(), HashMap::new(), None);
     let (by_air, rerr) = if (al_truthy(&(okf)) && (!lnames.is_none()) && (!mfns.contains_key(want))) {
@@ -1775,11 +1825,11 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
         (None, concat("AIR-L/MIR function count mismatch (", xav_list_len(lnames).to_string(), " vs ", xav_list_len(labels).to_string(), "): cannot map ", want, " to its MIR label"), None)
     } else if al_truthy(&(xav_list_any_p(
         (|i| -> bool {
-            (i >= 6)
+            (i >= (if (arch == "a64") { 8 } else { 6 }))
         }),
         idxs
     ))) {
-        (None, concat(want, ": secret parameter index >= 6 (stack-passed arguments are not modeled at Level B)"), None)
+        (None, concat(want, ": secret parameter index >= ", (if (arch == "a64") { "8" } else { "6" }), " (stack-passed arguments are not modeled at Level B)"), None)
     } else if al_truthy(&(xav_list_any_p(
         (|i| -> bool {
             (i >= xav_list_len(kinds))
@@ -1788,10 +1838,19 @@ pub fn xcb_check_mir(lmod: Val, mir: Vec<Val>, want: String, idxs: Vec<Val>, ovr
     ))) {
         (None, concat(want, ": secret parameter index out of range"), None)
     } else {
-        let c0 = map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new());
+        let c0 = xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", HashMap::new()), arch);
         let (c1, avs) = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None);
-        let viols = reverse((xcb_rounds(c1, lbl, xcb_entry_state(avs), 0)).get("viol"));
+        let viols = reverse((xcb_rounds(c1, lbl, (if (arch == "a64") { xca_entry_state(avs) } else { xcb_entry_state(avs) }), 0)).get("viol"));
         (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols)
+    }
+}
+
+/// Record the target architecture in a Level B context: AArch64 keys sp as register 31 and V0..V31 as 32..63.
+pub fn xcb_arch_ctx(c: XaiCfgMap, arch: String) -> XaiCfgMap {
+    if (arch == "a64") {
+        map_put(map_put(map_put(c, "arch", "a64"), "spreg", 31), "nregs", 64)
+    } else {
+        map_put(c, "arch", "x64")
     }
 }
 
@@ -1859,23 +1918,26 @@ pub fn xcb_read_dump(path: String) -> Val {
     }
 }
 
-/// Split a dump form into (values ok lmod mir err): an (xa-air-mir-dump ...) or a bare (air-module ...).
+/// Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
+/// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
 pub fn xcb_split_dump(form: Val) -> Val {
     if (!pairp(form)) {
-        (None, None, None, "dump root must be a list")
+        (None, None, None, "dump root must be a list", "x64")
     } else if (xav_air_id(head(form)) == "air-module") {
-        (true, form, None, None)
+        (true, form, None, None, "x64")
     } else if ((xav_air_id(head(form)) == "xa-air-mir-dump") && (xav_list_len(form) == 5)) {
-        (true, nth(3, form), nth(4, form), None)
+        (true, nth(3, form), nth(4, form), None, "x64")
+    } else if ((xav_air_id(head(form)) == "xa-air-a64-mir-dump") && (xav_list_len(form) == 5)) {
+        (true, nth(3, form), nth(4, form), None, "a64")
     } else {
-        (None, None, None, "unknown dump head (expected xa-air-mir-dump or air-module)")
+        (None, None, None, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
     }
 }
 
 /// Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
 pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, declass: Vec<Val>, rt_tbls: Vec<Val>) -> Val {
     let (oks, fname, idxs, ovr, serr) = xct_parse_spec(spec);
-    let (okd, lmod, mir, derr) = xcb_split_dump(form);
+    let (okd, lmod, mir, derr, arch) = xcb_split_dump(form);
     if oks.is_none() {
         (None, vec![serr])
     } else if okd.is_none() {
@@ -1889,7 +1951,7 @@ pub fn xcb_check_form(form: Val, spec: String, tag: String, level: String, decla
     (true, "skipped", None, fname)
 };
         let (okb, msgb, vb) = if ((!(level == "a")) && (!mir.is_none())) {
-    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls)
+    xcb_check_mir(lmod, mir, fname, idxs, ovr, declass, rt_tbls, arch)
 } else {
     (true, "skipped", None)
 };
@@ -1967,29 +2029,49 @@ pub fn xcb_run_dump(path: String, specs: Vec<Val>, tag: String, level: String, d
 }
 
 /// CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+/// With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 // !caps: (!io !fs-ro !exec !try)
-pub fn xcb_run_file(comp: String, src: String, td: String, specs: Vec<Val>, level: String, declass: Vec<Val>) -> Val {
+pub fn xcb_run_file(comp: String, src: String, td: String, specs: Vec<Val>, level: String, declass: Vec<Val>, a64_p: bool) -> Val {
     let rt_tbls = xav_make_rt_tables();
-    let p1 = xav_path_join(td, "ct_o1.airdump");
-    let p2 = xav_path_join(td, "ct_o2.airdump");
+    let pre = (if al_truthy(&(a64_p)) { "a64-" } else { "" });
+    let t1 = concat(pre, "O1");
+    let t2 = concat(pre, "O2");
+    let p1 = xav_path_join(td, concat(pre, "ct_o1.airdump"));
+    let p2 = xav_path_join(td, concat(pre, "ct_o2.airdump"));
     let (ok1, m1) = xav_run_cmd(
-    vec![comp, "--call", "xa-dump-air-mir-to", "--aln-file-arg", src, "--arg", p1],
-    "dump-air -O1"
+    vec![
+        comp,
+        "--call",
+        (if al_truthy(&(a64_p)) { "xa-dump-air-a64-mir-to" } else { "xa-dump-air-mir-to" }),
+        "--aln-file-arg",
+        src,
+        "--arg",
+        p1
+    ],
+    concat("dump-air ", t1)
 );
     if ok1.is_none() {
-        print(concat("CT-CHECK FAIL [O1] ", m1));
+        print(concat("CT-CHECK FAIL [", t1, "] ", m1));
         None
     } else {
         let (ok2, m2) = xav_run_cmd(
-    vec![comp, "--call", "xa-dump-air-mir-o2-to", "--aln-file-arg", src, "--arg", p2],
-    "dump-air -O2"
+    vec![
+        comp,
+        "--call",
+        (if al_truthy(&(a64_p)) { "xa-dump-air-a64-mir-o2-to" } else { "xa-dump-air-mir-o2-to" }),
+        "--aln-file-arg",
+        src,
+        "--arg",
+        p2
+    ],
+    concat("dump-air ", t2)
 );
         if ok2.is_none() {
-            print(concat("CT-CHECK FAIL [O2] ", m2));
+            print(concat("CT-CHECK FAIL [", t2, "] ", m2));
             None
         } else {
-            let r1 = xcb_run_dump(p1, specs, "O1", level, declass, rt_tbls);
-            let r2 = xcb_run_dump(p2, specs, "O2", level, declass, rt_tbls);
+            let r1 = xcb_run_dump(p1, specs, t1, level, declass, rt_tbls);
+            let r2 = xcb_run_dump(p2, specs, t2, level, declass, rt_tbls);
             (if al_truthy(&(r1)) { r2 } else { None })
         }
     }

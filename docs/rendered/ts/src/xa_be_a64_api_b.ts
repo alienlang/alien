@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -889,6 +889,7 @@ export function xaBeA64CcswReadsFlagsP(ins: unknown): unknown {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }
@@ -2611,8 +2612,13 @@ function xaBeA64FnHasVolP(blks: unknown, i: unknown, n: unknown): unknown {
  * allocator does neither.
  */
 export function xaBeA64RaRemat(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown): unknown {
+  return xaBeA64RaRematNhr(airFn0, fastRaP, checkP, target, fnLblMap, null);
+}
+
+/** `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls. */
+export function xaBeA64RaRematNhr(airFn0: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown): unknown {
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
-  const mir0 = xaBeA64BuildMirWithScan(airFn, target, fnLblMap);
+  const mir0 = xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM);
   const ra0 = (
     al_truthy(fastRaP)
       ? xaAirRaAllocateFastOpts(nth(0n, mir0), target, checkP)
@@ -2622,7 +2628,7 @@ export function xaBeA64RaRemat(airFn0: unknown, fastRaP: unknown, checkP: unknow
   if ((fn1 === null)) {
     return [airFn, mir0, ra0];
   } else {
-    const mir1 = xaBeA64BuildMirWithScan(fn1, target, fnLblMap);
+    const mir1 = xaBeA64BuildMirWithScanNhr(fn1, target, fnLblMap, nhrM);
     const ra1 = xaAirRaAllocateOpts(nth(0n, mir1), target, checkP);
     if (al_truthy(xaAirRaRematBetterP(ra0, ra1))) {
       return [fn1, mir1, ra1];
@@ -2658,12 +2664,28 @@ export function xaBeA64RematSelftest(): unknown {
   return [xaBeA64RematStLoop(srcs, xaAirRaTargetX64(), xaAirRaTargetA64()), "remat", xaListLen(srcs)];
 }
 
-/**
- * Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
- * RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
- */
+/** Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and an optional module `sv-m`. */
 export function xaBeA64CompileFnWithTgtSv(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown): unknown {
-  const rm = xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap);
+  return xaBeA64CompileFnWithTgtSvNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null);
+}
+
+/**
+ * `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
+ * `xa-be-a64-nhr-resolve`); runtime stubs tagged `a64-aead-hw` take their hand-written AESE/PMULL leaf body.
+ */
+export function xaBeA64CompileFnWithTgtSvNhr(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown): unknown {
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else {
+    return xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr);
+  }
+}
+
+/** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr`. */
+// local
+function xaBeA64CompileAirFnSv(airLFn0: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, svM: unknown, nhr: unknown): unknown {
+  const rm = xaBeA64RaRematNhr(airLFn0, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP));
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);
   const mfn = nth(0n, mirRes);
@@ -2707,7 +2729,7 @@ export function xaBeA64CompileFnWithTgtSv(airLFn0: unknown, fnLblMap: unknown, d
         : em0
     );
     const safeSlotMin = (al_truthy(hasFp) ? 0n : ((xaBeA64FrAllocaBase(fr) < 0n) ? xaBeA64FrTmp3(fr) : -1000000000n));
-    const irPeep = xaBeA64PeepholeCoreSv(head(em), safeSlotMin, hasSw, callUseM, svM);
+    const irPeep = xaBeA64PeepholeCoreSv(xaBeA64PeepPre(head(em)), safeSlotMin, hasSw, callUseM, svM);
     const irTco = xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM);
     const irRcs = xaBeA64RemapCalleeSaved(irTco, fr, cloSelfVids, hasFp, callUseM);
     const irDss = xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp);
@@ -2717,7 +2739,7 @@ export function xaBeA64CompileFnWithTgtSv(airLFn0: unknown, fnLblMap: unknown, d
     const irScm = xaBeA64PeepSinkColdMov(head(swRes));
     const irThr = xaBeA64PeepThreadJmpsLate(irScm);
     const hasVol = xaBeA64FnHasVolP(blks, 0n, nblks);
-    const irPair = xaBeA64PeepPairLdstEx(irThr, null, hasVol);
+    const irPair = xaBeA64PeepPairLdstEx(xaBeA64PeepPost(irThr), null, hasVol);
     const irList = xaBeA64PeepFinalReloads(irPair, safeSlotMin, null);
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
@@ -2908,10 +2930,15 @@ export function xaBeA64CompileModPar(funcs: unknown, fnLblMap: unknown, dataMap:
 
 /** Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`. */
 export function xaBeA64CompileFnsPackedLoopSv(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, sst: unknown, svM: unknown): unknown {
+  return xaBeA64CompileFnsPackedLoopNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, target, sst, svM, null);
+}
+
+/** `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`). */
+export function xaBeA64CompileFnsPackedLoopNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, sst: unknown, svM: unknown, nhr: unknown): unknown {
   if ((funcs === null)) {
     return xaAirOk([xaBeA64StreamFinishChunk(sst), cmod]);
   } else {
-    const res = xaBeA64CompileFnWithTgtSv(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM);
+    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr);
     if (al_truthy(xaAirErrP(res))) {
       return res;
     } else {
@@ -2919,7 +2946,7 @@ export function xaBeA64CompileFnsPackedLoopSv(funcs: unknown, fnLblMap: unknown,
       const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
       const sst1 = xaBeA64StreamAddFnIr(fnIr, 0n, sst);
-      return xaBeA64CompileFnsPackedLoopSv(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, sst1, svM);
+      return xaBeA64CompileFnsPackedLoopNhr(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, sst1, svM, nhr);
     }
   }
 }
@@ -2939,8 +2966,9 @@ export function xaBeA64ParCompilePackedChunk(task: unknown): unknown {
   const fastRaP = nth(5n, task);
   const checkP = nth(6n, task);
   const svM = ((xaListLen(task) > 7n) ? nth(7n, task) : null);
+  const nhr = ((xaListLen(task) > 8n) ? nth(8n, task) : null);
   const m0 = xaBeA64CmodChunkInit(cmod, baseId);
-  return xaBeA64CompileFnsPackedLoopSv(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, checkP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM);
+  return xaBeA64CompileFnsPackedLoopNhr(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, checkP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM, nhr);
 }
 
 /** Merge parallel-assembled packed code chunks and intern tables in deterministic worker order. */
@@ -2972,10 +3000,15 @@ export function xaBeA64ParMergePackedRes(resVec: unknown, idx: unknown, nchunks:
 
 /** Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`. */
 export function xaBeA64CompileModPackedPar(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown): unknown {
+  return xaBeA64CompileModPackedParNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, null);
+}
+
+/** `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code). */
+export function xaBeA64CompileModPackedParNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, nhr: unknown): unknown {
   const nfuncs = xaListLen(funcs);
   const svM = xaBeA64ComputeSvLbls(funcs, fnLblMap);
   if ((nfuncs < 32n)) {
-    const r = xaBeA64CompileFnsPackedLoopSv(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM);
+    const r = xaBeA64CompileFnsPackedLoopNhr(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM, nhr);
     if (al_truthy(xaAirErrP(r))) {
       return r;
     } else {
@@ -2987,7 +3020,12 @@ export function xaBeA64CompileModPackedPar(funcs: unknown, fnLblMap: unknown, da
     const r = al_mod(nfuncs, nworkers);
     const id0 = xaCmodXcmid(cmod);
     const idStep = 10000000n;
-    const tasks = xaBeA64ParSplitTasksSv(funcs, 0n, nworkers, q, r, id0, idStep, cmod, fnLblMap, dataMap, fastRaP, checkP, svM, null);
+    const tasks = xaBeA64ParTasksAddNhr(
+      xaBeA64ParSplitTasksSv(funcs, 0n, nworkers, q, r, id0, idStep, cmod, fnLblMap, dataMap, fastRaP, checkP, svM, null),
+      0n,
+      nworkers,
+      nhr
+    );
     const resVec = pmapVec(xaBeA64ParCompilePackedChunk, tasks);
     const newId = (id0 + ((nworkers + 1n) * idStep));
     return xaBeA64ParMergePackedRes(resVec, 0n, nworkers, cmod, newId, null, xaCmodXcmsyms(cmod), xaCmodXcmsymord(cmod), xaCmodXcmstrs(cmod), xaCmodXcmstrord(cmod), xaCmodXcmbigs(cmod), xaCmodXcmbigord(cmod), xaCmodXcmquos(cmod), xaCmodXcmdata(cmod));
@@ -3688,7 +3726,7 @@ export function xaBeA64ParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, fu
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaBeA64DedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    const res = xaBeA64CompileFnWithTgtSv(afn4, fnLblMap, dataMap, mod, null, null, target, svM);
+    const res = xaBeA64CompileFnWithTgtSvNhr(afn4, fnLblMap, dataMap, mod, null, null, target, svM, sym("local"));
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {

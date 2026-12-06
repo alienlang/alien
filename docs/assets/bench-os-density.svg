@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="671" viewBox="0 0 1000 671" role="img" aria-labelledby="title desc">
+<title id="title">AlienOS density, RPC and fault recovery</title>
+<desc id="desc">Pinned workload medians. Actor, hardware, process and shared-address-space tiers are explicitly distinguished.</desc>
+<style>svg{--bg:#fff;--fg:#172431;--soft:#475569;--line:#cbd5e1;--band:#eef2f6;--brand:#0e6865}@media(prefers-color-scheme:dark){svg{--bg:#111820;--fg:#e8eef3;--soft:#b2c2d0;--line:#3b4a59;--band:#1c2935;--brand:#6ee7db}}text{font:14px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:24px}.soft{fill:var(--soft);font-size:12px}.heading{fill:var(--brand);font-weight:700;font-size:16px}.number{font:14px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}</style>
+<rect class="box" x="1" y="1" width="998" height="669" rx="12"/>
+<text class="title" x="28" y="38">AlienOS: density, RPC and fault recovery</text>
+<text class="soft" x="28" y="58">Linux x86-64 | CPUs 44,45,46,47 | 7 rotating rounds, medians</text>
+<text class="heading" x="28" y="92">1,000 endpoints: launch, full ping sweep and live footprint</text>
+<text class="mode" x="527" y="115">Mode</text>
+<text class="number" x="672" y="115">Launch ms</text>
+<text class="number" x="762" y="115">Sweep ms</text>
+<text class="number" x="851" y="115">PSS MiB</text>
+<text class="number" x="957" y="115">RSS MiB</text>
+<rect class="band" x="18" y="124" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="141">AlienOS L2 / ACR | ACR capability scope (Verified-MIR SIP prototype)</text>
+<text class="mode" x="527" y="141">batched</text>
+<text class="number" x="672" y="141">1.18</text>
+<text class="number" x="762" y="141">1.08</text>
+<text class="number" x="851" y="141">2.34</text>
+<text class="number" x="957" y="141">2.34</text>
+<text class="name" x="28" y="166">AlienOS L1 / KVM | Hardware MMU CR3</text>
+<text class="mode" x="527" y="166">serial</text>
+<text class="number" x="672" y="166">140.22</text>
+<text class="number" x="762" y="166">0.90</text>
+<text class="number" x="851" y="166">23.77</text>
+<text class="number" x="957" y="166">24.99</text>
+<rect class="band" x="18" y="174" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="191">Linux | Linux OS Process</text>
+<text class="mode" x="527" y="191">batched</text>
+<text class="number" x="672" y="191">139.24</text>
+<text class="number" x="762" y="191">5.34</text>
+<text class="number" x="851" y="191">6.60</text>
+<text class="number" x="957" y="191">11.96</text>
+<text class="name" x="28" y="216">Go | Shared-AS Goroutine</text>
+<text class="mode" x="527" y="216">batched</text>
+<text class="number" x="672" y="216">1.49</text>
+<text class="number" x="762" y="216">0.47</text>
+<text class="number" x="851" y="216">5.08</text>
+<text class="number" x="957" y="216">5.09</text>
+<rect class="band" x="18" y="224" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="241">C pthreads | Shared-AS Thread</text>
+<text class="mode" x="527" y="241">batched</text>
+<text class="number" x="672" y="241">26.16</text>
+<text class="number" x="762" y="241">15.32</text>
+<text class="number" x="851" y="241">8.44</text>
+<text class="number" x="957" y="241">9.94</text>
+<text class="heading" x="28" y="268">50,000 four-stage RPCs: one request in flight</text>
+<text class="number" x="657" y="291">p50 µs</text>
+<text class="number" x="747" y="291">p99 µs</text>
+<text class="number" x="957" y="291">Requests/s</text>
+<rect class="band" x="18" y="300" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="317">AlienOS L2 / ACR | ACR capability scope (Verified-MIR SIP prototype)</text>
+<text class="number" x="657" y="317">0.33</text>
+<text class="number" x="747" y="317">0.42</text>
+<text class="number" x="957" y="317">2660366.35</text>
+<text class="name" x="28" y="342">AlienOS L1 / KVM | Hardware MMU CR3</text>
+<text class="number" x="657" y="342">3.67</text>
+<text class="number" x="747" y="342">4.18</text>
+<text class="number" x="957" y="342">262929.17</text>
+<rect class="band" x="18" y="350" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="367">Linux | Linux OS Process</text>
+<text class="number" x="657" y="367">31.86</text>
+<text class="number" x="747" y="367">41.27</text>
+<text class="number" x="957" y="367">31963.88</text>
+<text class="name" x="28" y="392">Go | Shared-AS Goroutine</text>
+<text class="number" x="657" y="392">0.62</text>
+<text class="number" x="747" y="392">4.29</text>
+<text class="number" x="957" y="392">1218770.26</text>
+<rect class="band" x="18" y="400" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="417">C pthreads | Shared-AS Thread</text>
+<text class="number" x="657" y="417">34.76</text>
+<text class="number" x="747" y="417">45.09</text>
+<text class="number" x="957" y="417">28037.96</text>
+<text class="heading" x="28" y="444">100 faults: recover and health-check with 900 healthy peers</text>
+<text class="number" x="957" y="467">Recovery ms</text>
+<rect class="band" x="18" y="476" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="493">AlienOS L2 / ACR | ACR capability scope (Verified-MIR SIP prototype)</text>
+<text class="number" x="957" y="493">1.14</text>
+<text class="name" x="28" y="518">AlienOS L1 / KVM | Hardware MMU CR3</text>
+<text class="number" x="957" y="518">1.97</text>
+<rect class="band" x="18" y="526" width="964" height="24" rx="3"/>
+<text class="name" x="28" y="543">Linux | Linux OS Process</text>
+<text class="number" x="957" y="543">30.79</text>
+<text class="soft" x="28" y="594">Batched sweeps offer 1,000 requests before draining replies. Serial sweeps use one request in flight.</text>
+<text class="soft" x="28" y="613">Linux PSS/RSS exclude VmPTE and kernel stacks; KVM PSS/RSS include guest page tables, not host kernel memory.</text>
+<text class="soft" x="28" y="632">ACR verifies pure RPC payload MIR only; actor capability checks do not certify an end-to-end Verified-MIR SIP.</text>
+<text class="soft" x="28" y="651">KVM uses one vCPU. Resident guest backing is already part of VMM PSS/RSS.</text>
+</svg>

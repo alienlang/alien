@@ -3575,6 +3575,8 @@ export function xaBeX64LowerInstOpLf(ins: unknown, ipos: unknown, airFn: unknown
     }
   } else if (al_equal(opstr, "l.fcmp")) {
     return xaBeX64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+  } else if ((al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax"))) {
+    return xaBeX64EmitFminmax(opstr, d0Xloc, args, locMap, vmap, fr, dataMap, st);
   } else if (al_equal(opstr, "l.fence")) {
     return xaBeX64EmitFence(ins, args, fr, st);
   } else {

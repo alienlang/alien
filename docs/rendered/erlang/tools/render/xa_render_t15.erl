@@ -1326,7 +1326,11 @@ xar_t15_want_subst(Ty, Vars, Bs) ->
     case is_atom(Ty) of
         true -> K = xar_t15_bind_key(Ty),
         case maps:is_key(K, Vars) of
-            true -> maps:get(K, Bs, nil);
+            true ->
+                case is_map(Bs) of
+                    true -> maps:get(K, Bs, nil);
+                    false -> nil
+                end;
             false -> Ty
         end;
         false -> case al_truthy(xar_t15_record_p(Ty)) of
@@ -1354,6 +1358,14 @@ xar_t15_walk_args(Xs, Fs, Vars, Bs, St, Whole, Want, I, Ea, Ta) ->
                 false -> xar_t15_ctor_want(xar_t15_head(Whole), al_cdr(Whole), Want, I)
             end,
             {values, E, Ty} = xar_t15_expr(al_car(Xs), RawWant, St),
+            Bs1 = case al_truthy(Formal) of
+                true -> xar_t15_match(Formal, Ty, Vars, Bs, St);
+                false -> Bs
+            end,
+            Bs2 = case is_map(Bs1) of
+                true -> Bs1;
+                false -> Bs
+            end,
             xar_t15_walk_args(
                 al_cdr(Xs),
                 case (is_list(Fs) andalso Fs =/= []) of
@@ -1361,10 +1373,7 @@ xar_t15_walk_args(Xs, Fs, Vars, Bs, St, Whole, Want, I, Ea, Ta) ->
                     false -> nil
                 end,
                 Vars,
-                case al_truthy(Formal) of
-                    true -> xar_t15_match(Formal, Ty, Vars, Bs, St);
-                    false -> Bs
-                end,
+                Bs2,
                 St,
                 Whole,
                 Want,

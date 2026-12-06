@@ -2945,7 +2945,13 @@ export function xaAirOptLSbposSafeOpP(op: unknown): unknown {
                         al_equal(op, "l.fgt") ||
                         (
                           al_equal(op, "l.fge") ||
-                          (al_equal(op, "l.fne") || (al_equal(op, "l.f64.to.i64") || al_equal(op, "l.f64.bits")))
+                          (
+                            al_equal(op, "l.fne") ||
+                            (
+                              al_equal(op, "l.f64.to.i64") ||
+                              (al_equal(op, "l.f64.bits") || (al_equal(op, "l.fmin") || al_equal(op, "l.fmax")))
+                            )
+                          )
                         )
                       )
                     )

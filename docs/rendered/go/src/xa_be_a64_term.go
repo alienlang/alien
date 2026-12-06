@@ -3755,7 +3755,7 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid tst-bm operand at #", alStr(idx)), errs)
 			}
-		case alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"):
+		case alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("fcsel-d"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(3, ins))) &&
@@ -4000,6 +4000,15 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 			return errs
 		} else {
 			return alCons(alCat("invalid NEON movi operand at #", alStr(idx)), errs)
+		}
+	case alSym("fmov-di"):
+		if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
+			alTruthy(xaBeA64ChkFxP(nth(2, ins))) &&
+			(nth(2, ins) >= 0) &&
+			(nth(2, ins) <= 255)) {
+			return errs
+		} else {
+			return alCons(alCat("invalid fmov immediate operand at #", alStr(idx)), errs)
 		}
 	default:
 		return alCons(alCat("unknown A64 mnemonic at #", alStr(idx), ": ", alStr(op)), errs)

@@ -876,6 +876,8 @@
     (fsqrt-d (xa-be-a64-dproc2-word 509722624 a1 a2 0))
     (fmadd-d (xa-be-a64-dproc3-word 524288000 a1 a2 a3 a4))
     (fcmp-d (xa-be-a64-dproc2-word 509616128 0 a1 a2))
+    ;; fcsel Dd, Dn, Dm, cond (0x1E600C00): Dd = cond ? Dn : Dm, reading the NZCV of a preceding fcmp.
+    (fcsel-d (xa-be-a64-u32 (fxor (xa-be-a64-dproc2-word 509611008 a1 a2 a3) (fxshl (xa-be-a64-cc-code a4) 12))))
     (fmov-dd (xa-be-a64-dproc2-word 509624320 a1 a2 0))
     (fmov-dx (xa-be-a64-dproc2-word 2657550336 a1 a2 0))
     (fmov-xd (xa-be-a64-dproc2-word 2657484800 a1 a2 0))
@@ -923,9 +925,11 @@
        (fxor 236985344 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON and arrangement"))))
        a2 a3 a4))
     (v-eor
-     (xa-be-a64-dproc2-word
-       (fxor 773856256 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON eor arrangement"))))
-       a2 a3 a4))
+     (if (numberp a1)
+       (xa-be-a64-dproc2-word 1847598080 a1 a2 a3)
+       (xa-be-a64-dproc2-word
+         (fxor 773856256 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON eor arrangement"))))
+         a2 a3 a4)))
     ;; (v-mov vd vn): full 128-bit register copy (ORR Vd.16B, Vn.16B, Vn.16B).
     (v-mov (xa-be-a64-dproc2-word 1319115776 a1 a2 a2))
     ;; (v-fcvtl vd vn) / (v-fcvtl2 vd vn): f32 lanes 0-1 / 2-3 -> f64x2; (v-sxtl vd vn): i32 lanes 0-1 -> i64x2.
@@ -963,6 +967,9 @@
     (v-smov-s (xa-be-a64-v-copy-word 1308634112 32 a1 a2 a3))
     ;; (v-movi0 vd): MOVI Vd.2D, #0.
     (v-movi0 (xa-be-a64-u32 (fxor 1862329344 (xa-be-a64-chk-reg31 a1 "rd"))))
+    ;; (fmov-di dd imm8): FMOV Dd, #imm (scalar double, 8-bit VFP-expanded immediate).
+    (fmov-di (xa-be-a64-u32 (fxor 509612032 (fxor (fxshl (xa-be-a64-chk-u a2 255 "fmov imm8") 13)
+                                                  (xa-be-a64-chk-reg31 a1 "rd")))))
     ;; (ldr-rq qt xn xm s) / (str-rq qt xn xm s): 128-bit register-offset load/store, LSL #4 when s = 1.
     (ldr-rq (xa-be-a64-ldst-reg-word 1021339648 a1 a2 a3 a4))
     (str-rq (xa-be-a64-ldst-reg-word 1017145344 a1 a2 a3 a4))
@@ -997,6 +1004,18 @@
     (v-sha256h2 (xa-be-a64-dproc2-word 1577078784 a1 a2 a3))
     (v-sha256su0 (xa-be-a64-dproc2-word 1579689984 a1 a2 0))
     (v-sha256su1 (xa-be-a64-dproc2-word 1577082880 a1 a2 a3))
+    ;; ARMv8 Crypto Extensions for the AEAD leaves: (v-aese vd vn) / (v-aesmc vd vn) on 16B, (v-pmull vd vn vm) /
+    ;; (v-pmull2 vd vn vm) 64x64 -> 128-bit carry-less multiply of the low / high D lanes.
+    (v-aese (xa-be-a64-dproc2-word 1311262720 a1 a2 0))
+    (v-aesmc (xa-be-a64-dproc2-word 1311270912 a1 a2 0))
+    (v-pmull (xa-be-a64-dproc2-word 249618432 a1 a2 a3))
+    (v-pmull2 (xa-be-a64-dproc2-word 1323360256 a1 a2 a3))
+    ;; (v-ext vd vn vm imm4): EXT Vd.16B byte extract; (v-rbit vd vn): RBIT Vd.16B;
+    ;; (v-zip1-d vd vn vm): ZIP1 Vd.2D (= {Vn.D[0], Vm.D[0]}); (v-ins-s vd wn idx): INS Vd.S[idx], Wn.
+    (v-ext (xa-be-a64-dproc2-word (fxor 1845493760 (fxshl (xa-be-a64-chk-u a4 15 "ext imm4") 11)) a1 a2 a3))
+    (v-rbit (xa-be-a64-dproc2-word 1851807744 a1 a2 0))
+    (v-zip1-d (xa-be-a64-dproc2-word 1321220096 a1 a2 a3))
+    (v-ins-s (xa-be-a64-v-copy-word 1308630016 32 a1 a2 a3))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)

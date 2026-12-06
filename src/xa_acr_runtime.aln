@@ -282,6 +282,9 @@
     (label "acr_old_pool_bytes") (quad-data 0)
     (label "acr_old_pool_hits") (quad-data 0)
     (label "acr_old_pool_misses") (quad-data 0)
+    ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
+    ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct.
+    (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
     (label "acr_vdso_clock_fn") (quad-data 0)
     (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
@@ -329,7 +332,7 @@
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
     "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
-    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -484,6 +487,9 @@
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
     (data "acr_d_env_old_pool_cap" "raw" "ALIEN_ACR_OLD_POOL_CAP=")
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
+    (data "acr_d_env_wake_stats" "raw" "ALIEN_ACR_WAKE_STATS=")
+    (data "acr_d_wake_stat_names" "raw"
+      "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
     (data "acr_d_vdso_sym_a64" "raw" "__kernel_clock_gettime")
@@ -1971,6 +1977,7 @@
     (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
     (list "rt_acr_old_bucket" (list "i64") (list "i64"))
     (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_pool_cap" nil (list "i64"))
     (list "rt_acr_old_alloc" (list "i64") (list "i64"))
     (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
@@ -1984,11 +1991,23 @@
     (list "rt_acr_now_ns" nil (list "i64"))
     (list "rt_acr_sys_time_ns" nil (list "val"))))
 
+;; Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+(def- xa-acr-rt-expected-sigs-wake ()
+  (list
+    (list "rt_acr_rebase_range" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_count_range" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_rebase_pairs" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_park_heap_direct" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_wake_stats_probe" nil (list "i64"))
+    (list "rt_acr_wake_stat" (list "i64") nil)
+    (list "rt_acr_wake_stat_fb" nil nil)
+    (list "rt_acr_wake_stat_ok" (list "i64" "i64" "i64" "i64" "i64") nil)))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
   (xa-append-fast
     (xa-append-fast
-      (xa-acr-rt-expected-sigs-w9b)
+      (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
       (list
       (list "rt_acr_parse_env_u64" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_parse_sim_seed" nil (list "i64"))

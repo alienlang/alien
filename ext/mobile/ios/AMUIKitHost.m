@@ -150,6 +150,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) BOOL hasBgRgba;
 @property(nonatomic) int32_t imageFit;
 @property(nonatomic) BOOL hasImageFit;
+@property(nonatomic) BOOL chromeTinted;
 @end
 @implementation AMUIKitNode
 @end
@@ -530,10 +531,14 @@ static BOOL chromeOwnsBackground(NSString *role) {
 static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor);
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
-  if ([n.chromeRole isEqualToString:@"chrome:tab_active"]) {
-    tintIOSDescendants(n.view, UIColor.systemBlueColor, YES);
-  } else if ([n.chromeRole isEqualToString:@"chrome:chip_active"]) {
-    tintIOSDescendants(n.view, UIColor.whiteColor, YES);
+  if (!n.chromeTinted) {
+    if ([n.chromeRole isEqualToString:@"chrome:tab_active"]) {
+      tintIOSDescendants(n.view, UIColor.systemBlueColor, YES);
+      n.chromeTinted = YES;
+    } else if ([n.chromeRole isEqualToString:@"chrome:chip_active"]) {
+      tintIOSDescendants(n.view, UIColor.whiteColor, YES);
+      n.chromeTinted = YES;
+    }
   }
   if (!n.blurView)
     return;
@@ -578,18 +583,26 @@ static void tintIOSDescendants(UIView *v, UIColor *c, BOOL setTextColor) {
 
 static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
   n.chromeRole = role;
+  n.chromeTinted = NO;
   UIView *v = n.view;
   if ([role isEqualToString:@"chrome:root"]) {
     v.clipsToBounds = NO;
     if (n.hasBgRgba) {
       BOOL dark = rgbaIsDark(n.lastBgRgba);
       UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+      BOOL styleChanged = (vc.overrideUserInterfaceStyle != st);
       vc.overrideUserInterfaceStyle = st;
-      if (vc.view.window) vc.view.window.overrideUserInterfaceStyle = st;
       /* Native iOS grouped canvas: pure OLED black in dark, systemGroupedBackground in light. */
       vc.view.backgroundColor = dark ? UIColor.blackColor : UIColor.systemGroupedBackgroundColor;
       v.backgroundColor = vc.view.backgroundColor;
       [vc setNeedsStatusBarAppearanceUpdate];
+      if (styleChanged && vc.nodes) {
+        for (AMUIKitNode *other in vc.nodes.allValues) {
+          if (other != n && [other.chromeRole isEqualToString:@"chrome:card"]) {
+            applyChromeRole(vc, other, other.chromeRole);
+          }
+        }
+      }
     }
   } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
     v.clipsToBounds = NO;

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -320,7 +320,7 @@ pub fn xan_t9c_sop_fields(nstr: Val, nm: Val, fs: Val, acc: Val) -> Val {
 /// freshly constructed record resolves at the type the compiler gives it.
 pub fn xan_t9c_sop_struct(nm: Val, fs: Val, acc: Val) -> Val {
     let nstr = xan_t9c_lc(nm);
-    xan_t9c_sop_fields(nstr, nm, fs, map_put(map_put(acc, concat("make-", nstr), nm), concat(nstr, "-p"), sym("bool")))
+    xan_t9c_sop_fields(nstr, nm, fs, xan_t9c_put_sym_keys(xan_struct_make_syms(nm), nm, map_put(acc, concat(nstr, "-p"), sym("bool"))))
 }
 
 /// Result types of the constructor, predicate and accessors of one data variant.
@@ -2529,6 +2529,19 @@ pub fn xan_t9c_ftypeof(e: Val, env: Val, gt: Val) -> Val {
     }
 }
 
+/// Homogeneous list literals supply the element type for a generic parameter `(list T)`.
+pub fn xan_t9c_list_elements(xs: Val, ty: Val, env: Val, gt: Val) -> Val {
+    if xs.is_none() {
+        vec![sym("list"), ty]
+    } else if (!pairp(xs)) {
+        None
+    } else if (!(ty == xan_t9c_ftypeof(head(xs), env, gt))) {
+        None
+    } else {
+        xan_t9c_list_elements(tail(xs), ty, env, gt)
+    }
+}
+
 /// Return type of a call: trait methods and generics resolve through their records, known functions through their
 /// declared return type or signature, container reads through their receiver, and total builtins through a table.
 pub fn xan_t9c_ftypeof_call(e: Val, env: Val, gt: Val) -> Val {
@@ -2563,6 +2576,13 @@ pub fn xan_t9c_ftypeof_call(e: Val, env: Val, gt: Val) -> Val {
         xan_t9c_sig_ret(xan_t9c_gt_smap(gt).get(hlc), tail(e), env, gt)
     } else if xan_t9c_gt_rmap(gt).contains_key(hlc) {
         xan_t9c_gt_rmap(gt).get(hlc)
+    } else if (al_eq(hd, sym("list")) && pairp(tail(e))) {
+        let ty = xan_t9c_ftypeof(head(tail(e)), env, gt);
+        if al_truthy(&(ty)) {
+            xan_t9c_list_elements(tail(tail(e)), ty, env, gt)
+        } else {
+            None
+        }
     } else if al_truthy(&(xan_t9c_bool_op_p(hlc))) {
         sym("bool")
     } else if al_truthy(&(xan_t9c_int_op_p(hlc))) {
@@ -2779,6 +2799,26 @@ pub fn xan_t9c_solve(g: Val, args: Val, env: Val, gt: Val) -> Val {
     }
 }
 
+/// A map's annotation can solve a type argument without making a map a supported trait receiver.
+pub fn xan_t9c_param_evidence_p(ty: Val, mts: Val) -> Val {
+    al_or(
+        xan_t9c_env_type_p(ty, mts),
+        || if (xan_t9c_ty_head(ty) == "map") {
+            if (xan_proper_list_len(ty) == 3) {
+                if al_truthy(&(xan_t9c_env_type_p(nth(1, ty), mts))) {
+                    xan_t9c_env_type_p(nth(2, ty), mts)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    )
+}
+
 /// Type environment of a typed or refined parameter list, holding the modelled types and the containers of
 /// modelled types resolution can read an element back out of.
 pub fn xan_t9c_param_env(ps: Val, env: Val, mts: Val) -> Val {
@@ -2787,7 +2827,7 @@ pub fn xan_t9c_param_env(ps: Val, env: Val, mts: Val) -> Val {
     } else {
         let p = head(ps);
         let pty = xan_t9c_param_type(p);
-        xan_t9c_param_env(tail(ps), (if ((!pty.is_none()) && al_truthy(&(xan_t9c_env_type_p(pty, mts)))) { map_put(env, xan_t9c_lc(head(p)), pty) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }), mts)
+        xan_t9c_param_env(tail(ps), (if ((!pty.is_none()) && al_truthy(&(xan_t9c_param_evidence_p(pty, mts)))) { map_put(env, xan_t9c_lc(head(p)), pty) } else { (if (pairp(p) && symbolp(head(p))) { map_del(env, xan_t9c_lc(head(p))) } else { (if symbolp(p) { map_del(env, xan_t9c_lc(p)) } else { env }) }) }), mts)
     }
 }
 
@@ -3171,6 +3211,17 @@ pub fn xan_t9c_tvs_of(e: Val, tvenv: Val, gt: Val) -> Val {
             } else {
                 xan_t9c_tvs_gen_ret(al_at(sig, 1), tail(e), rtvs, tvenv, gt, None)
             }
+        } else if ((!tvenv.contains_key(hlc)) &&
+            xan_t9c_gt_rmap(gt).contains_key(hlc) &&
+            al_truthy(&({
+                let rty = xan_t9c_gt_rmap(gt).get(hlc);
+                ((!rty.is_none()) && (!al_truthy(&(xan_t9c_dynamic_ann_p(rty)))))
+            }))) {
+            None
+        } else if (((hlc == "get") || (hlc == "map-get")) &&
+            (!tvenv.contains_key(hlc)) &&
+            (!xan_t9c_gt_rmap(gt).contains_key(hlc))) {
+            None
         } else if (al_truthy(&(xan_t9c_poly_scalar_builtin_p(hlc))) &&
             (!tvenv.contains_key(hlc)) &&
             (!xan_t9c_gt_rmap(gt).contains_key(hlc))) {
@@ -3184,10 +3235,7 @@ pub fn xan_t9c_tvs_of(e: Val, tvenv: Val, gt: Val) -> Val {
 /// Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
 /// caller type variable.
 pub fn xan_t9c_poly_scalar_builtin_p(hlc: Val) -> Val {
-    (
-        (hlc == "len") ||
-        ((hlc == "null") || ((hlc == "not") || ((hlc == "equal") || ((hlc == "eq") || (hlc == "str")))))
-    )
+    al_or(xat9_length_p(hlc), || al_or(xat9_predicate_p(hlc), || (hlc == "str")))
 }
 
 /// True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
@@ -3223,8 +3271,8 @@ pub fn xan_t9c_tvs_bounds(ptvs: Val, g_cmap: Val, acc: Val) -> Val {
 }
 
 /// Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
-/// at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
-/// declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+/// at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+/// at a concrete (non-`any`) parameter that mentions no callee type variable.
 pub fn xan_t9c_check_gen_args(ps: Val, args: Val, g: Val, tvenv: Val, cmap: Val, gt: Val, ctx: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         cons(true, None)
@@ -3232,7 +3280,18 @@ pub fn xan_t9c_check_gen_args(ps: Val, args: Val, g: Val, tvenv: Val, cmap: Val,
         let pty = xan_t9c_param_type(head(ps));
         let ptvs = xan_t9c_ty_tvs(pty, al_at(g, 2), None);
         if ptvs.is_none() {
-            xan_t9c_check_gen_args(tail(ps), tail(args), g, tvenv, cmap, gt, ctx)
+            let epty = xat9_expand_ann(pty, al_at(gt, 11), HashMap::new());
+            if ((!pty.is_none()) &&
+                (!al_truthy(&(xan_t9c_dynamic_ann_p(epty)))) &&
+                (!(xan_t9c_tvs_of(head(args), tvenv, gt)).is_none()) &&
+                (!(al_truthy(&(xan_t9c_arg_mixed_ok_p(epty, head(args), tvenv, gt)))))) {
+                xan_err_cat(
+                    "Unconstrained call to constrained generic ",
+                    concat((al_at(g, 1)).to_string(), concat(" (caller type variable at concrete parameter) in ", ctx))
+                )
+            } else {
+                xan_t9c_check_gen_args(tail(ps), tail(args), g, tvenv, cmap, gt, ctx)
+            }
         } else {
             let arg_tvs = xan_t9c_tvs_of(head(args), tvenv, gt);
             let g_cmap = xan_t9c_cmap(al_at(g, 2), al_at(g, 3), HashMap::new());
@@ -3432,12 +3491,32 @@ pub fn xan_t9c_rw_trait_call(e: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, c
 
 /// Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 /// the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
-/// the compiler's own check copy demands.
+/// the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+/// arguments carrying a caller type variable.
 pub fn xan_t9c_check_recv_args(ps: Val, args: Val, tvlc: Val, rty: Val, trlc: Val, env: Val, tvenv: Val, cmap: Val, gt: Val, what: Val) -> Val {
     if (ps.is_none() || args.is_none()) {
         cons(true, None)
     } else if (!(symbolp(xan_t9c_param_type(head(ps))) && (xan_t9c_lc(xan_t9c_param_type(head(ps))) == tvlc))) {
-        xan_t9c_check_recv_args(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+        let pty = xan_t9c_param_type(head(ps));
+        let arg_tvs = xan_t9c_tvs_of(head(args), tvenv, gt);
+        if ((!pty.is_none()) && (!(xan_t9c_ty_tvs(pty, vec![string_to_symbol(tvlc)], None)).is_none())) {
+            if (!(al_truthy(&(xan_t9c_tvs_have_trait_p(arg_tvs, trlc, cmap))))) {
+                xan_err_cat("Unconstrained trait method call: ", what)
+            } else {
+                xan_t9c_check_recv_args(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+            }
+        } else if ((!pty.is_none()) &&
+            al_truthy(&({
+                let epty = xat9_expand_ann(pty, al_at(gt, 11), HashMap::new());
+                (
+                    (!al_truthy(&(xan_t9c_dynamic_ann_p(epty)))) &&
+                    ((!arg_tvs.is_none()) && (!(al_truthy(&(xan_t9c_arg_mixed_ok_p(epty, head(args), tvenv, gt))))))
+                )
+            }))) {
+            xan_err_cat("Unconstrained trait method call (caller type variable at concrete parameter): ", what)
+        } else {
+            xan_t9c_check_recv_args(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what)
+        }
     } else if (!(al_truthy(&(xan_t9c_tvs_have_trait_p(xan_t9c_tvs_of(head(args), tvenv, gt), trlc, cmap))))) {
         xan_err_cat("Unconstrained trait method call: ", what)
     } else if (!(al_truthy(&({
@@ -3693,7 +3772,9 @@ pub fn xan_t9c_mask_gt(gt: Val, hdr: Val) -> Val {
             al_at(gt, 6),
             al_at(gt, 7),
             xan_t9c_mask_mts(tail(hdr), xan_t9c_gt_mts(gt)),
-            al_at(gt, 9)
+            al_at(gt, 9),
+            al_at(gt, 10),
+            al_at(gt, 11)
         ]
     }
 }
@@ -3723,7 +3804,7 @@ pub fn xan_t9c_emit_loop(forms: Val, gt: Val, acc: Val) -> Val {
             al_truthy(&(xan_t9c_constrained_hdr_p(head(tail(f)))))) {
             let g = xan_t9c_gt_gmap(gt).get(xan_t9c_lc(xan_t9c_hdr_name(head(tail(f)))));
             xan_let_ok(
-                (is(xan_t9c_emit_insts(g, xan_t9c_gt_imap(gt).get(xan_t9c_lc(al_at(g, 1))), gt, None)))(),
+                (_raw(xan_t9c_check_generic_raw(g, gt)))(is(xan_t9c_emit_insts(g, xan_t9c_gt_imap(gt).get(xan_t9c_lc(al_at(g, 1))), gt, None))),
                 xan_t9c_emit_loop(tail(forms), gt, xan_rev_append(is, acc))
             )
         } else if (al_truthy(&(xan_def_head_p(head(f)))) &&
@@ -3887,11 +3968,30 @@ pub fn xan_t9c_desugar(forms0: Val) -> Val {
                                             im(xan_t9c_build_imap(map_keys(gmap), gmap, impltypes, HashMap::new(), xan_t9c_rmap_sops(map_keys(sops), sops, xan_t9c_rmap_impls(map_keys(implmeth), implmeth, xan_t9c_rmap_defs(map_keys(defret), defret, HashMap::new()))), 0, mts))
                                         ),
                                         {
-                                            let gt = vec![traits, mmap, implset, implmeth, impltypes, gmap, tail(im), head(im), mts, smap];
-                                            xan_let_ok(
-                                                (main(xan_t9c_emit_loop(forms, gt, None)))(gen(xan_t9c_emit_geninsts(geninsts, gt, None))),
-                                                cons(true, xan_append_fast(gen, main))
-                                            )
+                                            let tsigs = xat9_signatures(forms, HashMap::new());
+                                            let aerr = xat9_alias_error(tsigs);
+                                            if al_truthy(&(aerr)) {
+                                                cons(None, aerr)
+                                            } else {
+                                                let gt = vec![
+                                                    traits,
+                                                    mmap,
+                                                    implset,
+                                                    implmeth,
+                                                    impltypes,
+                                                    gmap,
+                                                    tail(im),
+                                                    head(im),
+                                                    mts,
+                                                    smap,
+                                                    xan_t9c_pmap(forms, HashMap::new()),
+                                                    tsigs
+                                                ];
+                                                xan_let_ok(
+                                                    (main(xan_t9c_emit_loop(forms, gt, None)))(gen(xan_t9c_emit_geninsts(geninsts, gt, None))),
+                                                    cons(true, xan_append_fast(gen, main))
+                                                )
+                                            }
                                         }
                                     )
                                 }

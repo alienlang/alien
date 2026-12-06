@@ -1933,8 +1933,10 @@ export function xaBeX64MmioSelftest(): unknown {
     (xaBeX64ChkOneInst([186n, 1n], 0n, null) === null) &&
     (xaBeX64ChkOneInst([186n, 2n], 0n, null) === null) &&
     (!(xaBeX64ChkOneInst([186n, 3n], 0n, null) === null)) &&
-    (!(xaBeX64ChkOneInst([184n, 0n, 1n], 0n, null) === null)) &&
-    (!(xaBeX64ChkOneInst([185n, 0n, 1n], 0n, null) === null)))) {
+    (xaBeX64ChkOneInst([184n, 0n, 1n], 0n, null) === null) &&
+    (xaBeX64ChkOneInst([185n, 8n, 1n], 0n, null) === null) &&
+    (xaInstSize([184n, 0n, 1n], 0n) === 4n) &&
+    (xaInstSize([185n, 8n, 1n], 0n) === 5n))) {
     return true;
   } else {
     throw new Error("x64 selftest: MMIO volatile load/store and op 186 fence regression");
