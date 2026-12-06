@@ -8811,9 +8811,9 @@
         (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
         (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
 
-;; Entry point qualifying module-scoped type references in a surface type annotation.
+;; Entry point qualifying module-scoped type references in a surface type annotation (refinement specs too).
 (def xa-mod-rw-type (texpr tpset env)
-  (xa-mod-rw-type-eval texpr tpset env nil))
+  (if (xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env) (xa-mod-rw-type-eval texpr tpset env nil)))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
@@ -10178,7 +10178,7 @@
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xa-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (cdr (cdr sp)))) acc))
+           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (xa-mod-rw-field-tail sp env))) acc))
          (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
@@ -12477,3 +12477,26 @@
 ;; holds no module data list.
 (def xa-cmod-prereg-quote-dm (data-map mod)
   (if (null data-map) mod (xa-cmod-prereg-quote-keys (map-keys data-map) data-map mod)))
+;; Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+;; call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+(def xa-mod-rspec-shape-p (texpr)
+  (and (pairp texpr) (symbolp (car texpr)) (pairp (cdr texpr)) (symbolp (nth 1 texpr))
+    (pairp (cdr (cdr texpr))) (xa-proper-list-p texpr) (xa-ref-preds-shape-p (cdr (cdr texpr)))))
+
+;; Qualifies a refinement spec annotation: the base as a type, and every predicate as an EXPRESSION with the binder
+;; in scope, so a predicate that calls a module function names that function's qualified symbol instead of a bare
+;; name no definition carries after module expansion. A spec-shaped annotation that is not a refinement (a type
+;; application) is qualified as a plain type, exactly as before.
+(def xa-mod-rw-rtype (texpr tpset env)
+  (if (equal (xa-ref-spec-kind texpr (xa-mod-all-types-env env) tpset) 2)
+    (cons (xa-mod-rw-type-eval (car texpr) tpset env nil)
+      (cons (nth 1 texpr) (xa-mod-rw-exprs (cdr (cdr texpr)) (xa-avl-put (xa-ref-low (nth 1 texpr)) t nil) env)))
+    (xa-mod-rw-type-eval texpr tpset env nil)))
+
+;; Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+;; binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+(def xa-mod-rw-field-tail (sp env)
+  (let ((tl (cdr (cdr sp))))
+    (if (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (symbolp (car sp)) (not (null (car sp))))
+      (list (xa-mod-rw-expr (car tl) (xa-avl-put (xa-ref-low (car sp)) t nil) env))
+      tl)))
