@@ -137,9 +137,9 @@
 ;;;         pyarrow; Python from ALIEN_PYTHON_BIN or PATH).
 ;;;   fft      exp.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
-;;;   stats    exp.stats / exp.optim strict pure suites, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   stats    exp.stats / exp.optim strict pure suites (R83 tail/scale regressions included), AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
-;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
+;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/exp_binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      exp.bpe, exp.bpe_pretok and exp.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
 ;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
 ;;;   audio    exp.wav, exp.flac, exp.flac_enc and exp.audio: zero-caps strict compile, the pure suite
@@ -2221,6 +2221,9 @@
     (run-modes repo-dir alien "exp_stats numerical review regressions" "tests/exp_stats_numeric_review_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_stats_numeric_review" "tests/exp_stats_numeric_review_test.aln")
+    (run-modes repo-dir alien "exp_stats R83 tail and scale regressions" "tests/exp_stats_r83_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "STATS_R83_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_stats_r83" "tests/exp_stats_r83_regress_test.aln")
     (run-stats-oracle repo-dir alien tmp-dir)))
 
 ;; Runs the pure tree and clustering checks on x86-64 and AArch64.
@@ -2290,6 +2293,12 @@
     (run-modes repo-dir alien "exp_binfmt_hostile --strict-types --caps io,try" "tests/exp_binfmt_hostile_test.aln"
       (list "--strict-types" "--caps" "io,try") "BINFMT_HOSTILE_OK" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "exp_binfmt_hostile" "tests/exp_binfmt_hostile_test.aln" "io,try")
+    (run-modes repo-dir alien "exp_binfmt R83 symbol-name budget" "tests/exp_binfmt_r83_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "BINFMT_R83_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_binfmt_r83" "tests/exp_binfmt_r83_regress_test.aln")
+    (run-modes repo-dir alien "exp_binfmt R83 20,000 DWARF lookups over 100,001 nested ranges in < 1 s"
+      "tests/exp_binfmt_r83_lookup_time.aln" (list "--strict-types" "--caps" "io") "BINFMT_R83_LOOKUP_OK" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_binfmt_r83_lookup" "tests/exp_binfmt_r83_lookup_time.aln" "io")
     (run-binfmt-oracle-mode repo-dir alien 'o1)
     (run-binfmt-oracle-mode repo-dir alien 'o2)
     (run-binfmt-oracle-mode repo-dir alien 'o1gc)
