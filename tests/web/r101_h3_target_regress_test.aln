@@ -1,0 +1,98 @@
+;;; tests/web/r101_h3_target_regress_test.aln -- R101 regression: HTTP/3 admits only the request targets HTTP/1.1 does
+;;; The HTTP/1.1 server answers a request target with a malformed percent-encoding ("%" not followed by two hex digits,
+;;; RFC 3986 2.1) or a byte outside visible ASCII with 400, but the HTTP/3 server only rejected whitespace and control
+;;; bytes, so "/%zz" or "/a?b=%4" reached the same handler over HTTP/3 with 200. h3-admit-request now applies the same
+;;; target rule to the path and the query.
+;;; Run with (-O1 and -O2):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/r101_h3_target_regress_test.aln \
+;;;     --run xa-cli-main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_h3 :as h3)
+(import exp.web.types :as wt)
+(import exp.web.server :as srv)
+(import exp.web.h3_server :as h3s)
+
+;; Abort on the first failing check so a broken path can never print PASS.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "r101_h3_target_regress_test FAIL: " label))))
+
+;; Require a live resource before the next protocol step.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "r101_h3_target_regress_test FAIL: " label)) val))
+
+;; HTTP/3 request for path p and raw query q (authority 127.0.0.1, no body).
+(def- mk-req ((p str) (q str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH3) "GET" p q "127.0.0.1" nil #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Admission status of path p and query q under the default configuration.
+(def- admit ((p str) (q str)) -> i64 (h3s/h3-admit-request (h3s/h3-default-cfg) (mk-req p q) nil))
+
+;; Pure admission units: malformed percent-encoding and non-visible bytes in the path or query are 400.
+(def- test-units () -> i64
+  (progn
+    (check "plain path" (fx= (admit "/ok" "") 0))
+    (check "well-formed escapes" (fx= (admit "/a%2Fb%2f%41" "x=%7e&y=%C3%A9") 0))
+    (check "asterisk form" (fx= (admit "*" "") 0))
+    (check "path %zz" (fx= (admit "/%zz" "") 400))
+    (check "path %4 at end" (fx= (admit "/%4" "") 400))
+    (check "path bare %" (fx= (admit "/a%" "") 400))
+    (check "path %g0" (fx= (admit "/%g0" "") 400))
+    (check "query %zz" (fx= (admit "/ok" "a=%zz") 400))
+    (check "query %4 at end" (fx= (admit "/ok" "a=%4") 400))
+    (check "path DEL" (fx= (admit (cat "/a" (bytes-byte 127) "b") "") 400))
+    (check "path obs-text" (fx= (admit (cat "/caf" (bytes-byte 195) (bytes-byte 169)) "") 400))
+    (check "query obs-text" (fx= (admit "/ok" (cat "a=" (bytes-byte 200))) 400))
+    12))
+
+;; Echo the path as text.
+(def- serve ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 (wt/webreq-path req)))
+
+;; Status code of an HTTP/1.1 GET of target t (-1 when no status line arrives).
+(def- h1-status ((port i64) (t0 str)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) -1
+      (let* ((w (net/acr-tcp-write-opt fd (cat "GET " t0 " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                  2000))
+             (s (if (null w) nil (net/acr-tcp-read-opt fd 64 2000))))
+        (net/acr-tcp-close fd)
+        (if (or (null s) (fx< (len s) 12)) -1 (int (sub s 9 12)))))))
+
+;; Status code of an HTTP/3 GET of target t (-1 on a stream error).
+(def- h3-status ((cl h3/H3Client) (t0 str)) -> i64 (!io !actors)
+  (let ((r (h3s/h3-client-get cl t0 10000))) (if (null r) -1 (h3/h3response-status r))))
+
+;; Every target of ts gets status want on both transports.
+(def- both ((port i64) (cl h3/H3Client) (ts (list str)) (want i64)) -> i64 (!io !actors)
+  (if (null ts) 0
+    (let ((a (h1-status port (car ts)))
+          (b (h3-status cl (car ts))))
+      (check (cat "target " (car ts) " h1=" (str a) " h3=" (str b) " want " (str want)) (and (fx= a want) (fx= b want)))
+      (fx+ 1 (both port cl (cdr ts) want)))))
+
+;; Live parity: the same targets get the same verdict over HTTP/1.1 and HTTP/3.
+(def- run-live () -> i64 (!io !actors !fs-ro !try)
+  (let ((h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (serve req env))))
+    (match (srv/web-server-start 0 h)
+      ((res/Err e) (error (cat "r101_h3_target_regress_test FAIL: h1 start: " e)))
+      ((res/Ok w)
+       (match (h3s/h3-server-start (h3s/h3-default-cfg) h)
+         ((res/Err e) (error (cat "r101_h3_target_regress_test FAIL: h3 start: " e)))
+         ((res/Ok s)
+          (let* ((cl (need "h3 connect"
+                       (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+                 (port (srv/web-server-port w))
+                 (good (both port cl (list "/ok" "/a%2Fb" "/q?x=%41") 200))
+                 (bad (both port cl (list "/%zz" "/%4" "/a%" "/q?x=%zz" "/q?x=%4") 400)))
+            (h3s/h3-client-close cl)
+            (h3s/h3-server-stop s)
+            (srv/web-server-stop w)
+            (fx+ good bad))))))))
+
+;; Run units and the live parity phase, then print the PASS summary.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((u (test-units))
+         (n (run-live)))
+    (print (cat "PASS r101_h3_target_regress_test: units=" (str u) " live-targets=" (str n)))
+    0))
