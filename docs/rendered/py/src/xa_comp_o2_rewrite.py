@@ -1855,48 +1855,51 @@ def xa_o2_f64abi_gpr_bi_p(hn, args, argc, kenv, tenv, ftypes, stypes, funs, fn, 
         )
     elif al_equal(argc, 2):
         return al_or(
-            xa_str_in(
-                hn,
-                "fx+",
-                "fx-",
-                "fx*",
-                "fx/",
-                "fxmod",
-                "fxand",
-                "fxor",
-                "fxxor",
-                "fxshl",
-                "fxshr",
-                "fx<",
-                "fx>",
-                "fx<=",
-                "fx>=",
-                "fx=",
-                "eq",
-                "u8-vec-ref",
-                "i32-vec-ref",
-                "char-code-at",
-                "byte"
-            ),
+            xa_word_pure2_p(hn),
             lambda: al_or(
-                (
-                    (
-                        lambda at:
-                            xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
-                    )(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn))
-                    if al_equal(hn, "vec-ref")
-                    else None
+                xa_str_in(
+                    hn,
+                    "fx+",
+                    "fx-",
+                    "fx*",
+                    "fx/",
+                    "fxmod",
+                    "fxand",
+                    "fxor",
+                    "fxxor",
+                    "fxshl",
+                    "fxshr",
+                    "fx<",
+                    "fx>",
+                    "fx<=",
+                    "fx>=",
+                    "fx=",
+                    "eq",
+                    "u8-vec-ref",
+                    "i32-vec-ref",
+                    "char-code-at",
+                    "byte"
                 ),
-                lambda: (
+                lambda: al_or(
                     (
-                        lambda at:
-                            al_or(
-                                xa_str_in(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
-                                lambda: xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
-                            )
-                    )(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn))
-                    if al_equal(hn, "at")
-                    else None
+                        (
+                            lambda at:
+                                xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
+                        )(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn))
+                        if al_equal(hn, "vec-ref")
+                        else None
+                    ),
+                    lambda: (
+                        (
+                            lambda at:
+                                al_or(
+                                    xa_str_in(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
+                                    lambda: xa_o2_f64abi_nonraw_vec_p(at, stypes, hasraw)
+                                )
+                        )(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn))
+                        if al_equal(hn, "at")
+                        else None
+                    )
                 )
             )
         )

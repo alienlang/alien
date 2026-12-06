@@ -1491,7 +1491,7 @@ func xanPureBuiltinP(op any) any {
 	}
 }
 
-// Reserve the native byte primitives without treating them as proved or exempting their range checks.
+// Reserve the native byte and word primitives without treating them as proved or exempting their range checks.
 func xanReservedOpP(sym any) any {
 	return alOr(
 		xanSpecialHeadP(sym),
@@ -1502,7 +1502,25 @@ func xanReservedOpP(sym any) any {
 					return alOr(
 						xanImpureOpP(sym),
 						func() any {
-							return (alEq(sym, alSym("bytes-find-non-ascii")) || alEq(sym, alSym("u8-vec-copy-str")))
+							return alOr(
+								alEq(sym, alSym("bytes-find-non-ascii")),
+								func() any {
+									return alOr(
+										alEq(sym, alSym("u8-vec-copy-str")),
+										func() any {
+											return func() any {
+												__xar_case_k := sym
+												switch __xar_case_k {
+												case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"):
+													return true
+												default:
+													return nil
+												}
+											}()
+										},
+									)
+								},
+							)
 						},
 					)
 				},

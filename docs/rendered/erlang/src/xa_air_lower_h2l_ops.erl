@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 80 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_emit_str_word/10, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_arg_fix_p/7, xa_air_h2l_inst_slow/11]).
+-export([xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/2, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/6, xa_air_h2l_emit_list_field/4, xa_air_h2l_lower_car_cdr/8, xa_air_h2l_emit_at_fast/6, xa_air_h2l_emit_subtag_guard/5, xa_air_h2l_emit_fix_guard/4, xa_air_h2l_guard/5, xa_air_h2l_emit_const_len/3, xa_air_h2l_emit_tvec_len/6, xa_air_h2l_arg_kind_p/6, xa_air_h2l_tlen_subtag/1, xa_air_h2l_arg_tlen_kind/5, xa_air_h2l_emit_nth/4, xa_air_h2l_nth_steps/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_numberp/3, xa_air_h2l_emit_vec_len/5, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/9, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_eqv_imm_bits/3, xa_air_h2l_short_str_const/4, xa_air_h2l_ascii_p/3, xa_air_h2l_str_word/6, xa_air_h2l_emit_equal_str/4, xa_air_h2l_equal_str_words/8, xa_air_h2l_emit_skip_ws/6, xa_air_h2l_emit_map_get_raw/4, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_arg_fix_p/7, xa_air_h2l_inst_slow/11]).
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 xa_air_h2l_resolve_var(Vn, Subst, Steps) ->
@@ -1091,107 +1091,6 @@ xa_air_h2l_emit_str_byte(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ds
         Dst,
         St
     ).
-
-%% Share tag and index guards between byte reads and unaligned little-endian u32 reads.
-xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty, Rtn, Dst, St) ->
-    Src = xa_air_h2l_st_src(St),
-    HasConstK = (not (ConstK =:= nil orelse ConstK =:= [])),
-    IdxKnown = case IsI64Idx of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case KnownFixIdx of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasConstK end
-    end,
-    Brf = xa_air_h2l_fresh_blk(St),
-    Fblk = al_car(Brf),
-    Brs = xa_air_h2l_fresh_blk(al_cdr(Brf)),
-    Sblk = al_car(Brs),
-    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
-    Jblk = al_car(Brj),
-    St1 = al_cdr(Brj),
-    St4 = case (al_truthy(KnownStr) andalso al_truthy(IdxKnown)) of
-        true -> St1;
-        false -> case al_truthy(KnownStr) of
-            true -> Brl = xa_air_h2l_fresh_blk(St1),
-            Lblk = al_car(Brl),
-            Wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], al_cdr(Brl)),
-            Itr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wir)], ['imm-i', 7]], al_cdr(Wir)),
-            Ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Itr)], ['imm-i', 0]], al_cdr(Itr)),
-            S0 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ifr), Lblk, nil, Sblk, nil, Src), al_cdr(Ifr)),
-            xa_air_h2l_open_blk(Lblk, nil, nil, S0);
-            false -> Brl_1 = xa_air_h2l_fresh_blk(St1),
-            Lblk_1 = al_car(Brl_1),
-            Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [SOp], al_cdr(Brl_1)),
-            Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
-            I2r = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 2]], al_cdr(Tgr)),
-            S0_1 = case al_truthy(IdxKnown) of
-                true -> xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(I2r), Lblk_1, nil, Sblk, nil, Src), al_cdr(I2r));
-                false ->
-                    Brix = xa_air_h2l_fresh_blk(al_cdr(I2r)),
-                    Ixblk = al_car(Brix),
-                    S0a = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(I2r), Ixblk, nil, Sblk, nil, Src), al_cdr(Brix)),
-                    S0b = xa_air_h2l_open_blk(Ixblk, nil, nil, S0a),
-                    Wir_1 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], S0b),
-                    Itr_1 = xa_air_h2l_emit_fresh("i64", "l.and", [[var, al_car(Wir_1)], ['imm-i', 7]], al_cdr(Wir_1)),
-                    Ifr_1 = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Itr_1)], ['imm-i', 0]], al_cdr(Itr_1)),
-                    xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ifr_1), Lblk_1, nil, Sblk, nil, Src), al_cdr(Ifr_1))
-            end,
-            xa_air_h2l_open_blk(Lblk_1, nil, nil, S0_1)
-        end
-    end,
-    Uir = case al_truthy(HasConstK) of
-        true -> al_cons(['imm-i', ConstK], St4);
-        false -> case al_truthy(IsI64Idx) of
-            true -> al_cons(IdxOp, St4);
-            false -> Wir_2 = xa_air_h2l_emit_fresh("i64", "l.val.bits", [IdxOp], St4),
-            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, al_car(Wir_2)], ['imm-i', 3]], al_cdr(Wir_2)),
-            al_cons([var, al_car(Sr)], al_cdr(Sr))
-        end
-    end,
-    UiOp = al_car(Uir),
-    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SOp, ['imm-i', 6]], al_cdr(Uir)),
-    Bndr = case (Ty =:= "i8") of
-        true -> xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr));
-        false ->
-            First = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, al_car(Lr)]], al_cdr(Lr)),
-            More = xa_air_h2l_fresh_blk(al_cdr(First)),
-            Sb = begin
-                _Th1 = al_cdr(More),
-                _Th2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(First), al_car(More), nil, Sblk, nil, Src), _Th1),
-                xa_air_h2l_open_blk(al_car(More), nil, nil, _Th2)
-            end,
-            Last = xa_air_h2l_emit_fresh("i64", "l.add", [UiOp, ['imm-i', 3]], Sb),
-            xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Last)], [var, al_car(Lr)]], al_cdr(Last))
-    end,
-    St5 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Bndr), Fblk, nil, Sblk, nil, Src), al_cdr(Bndr)),
-    St6 = xa_air_h2l_open_blk(Fblk, nil, nil, St5),
-    B8r = case al_truthy(HasConstK) of
-        true -> xa_air_h2l_emit_fresh(Ty, "l.load", [['imm-type', Ty], SOp, ['imm-i', (14 + ConstK)]], St6);
-        false ->
-            xa_air_h2l_emit_fresh(
-                Ty,
-                "l.loadx",
-                [['imm-type', Ty], SOp, UiOp, ['imm-i', 1], ['imm-i', 14]],
-                St6
-            )
-    end,
-    Zr = xa_air_h2l_emit_fresh("i64", "l.zext", [['imm-type', "i64"], [var, al_car(B8r)]], al_cdr(B8r)),
-    Shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Zr)], ['imm-i', 3]], al_cdr(Zr)),
-    Fwr = xa_air_h2l_emit_fresh_attrs(
-        "val",
-        "l.fix.word",
-        [[var, al_car(Shr)]],
-        [["tag0", true]],
-        al_cdr(Shr)
-    ),
-    St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
-    St8 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St7),
-    Boxr = case al_truthy(IsI64Idx) of
-        true -> xa_air_h2l_box_i64_idx(IdxOp, St8);
-        false -> al_cons(IdxOp, St8)
-    end,
-    Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], SOp, al_car(Boxr)], al_cdr(Boxr)),
-    St9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr)], Src), al_cdr(Svr)),
-    xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St9).
 
 %% Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
 %% rt_equal_bool treats equal words as equal for these kinds and differing words (any tag) as unequal.
@@ -2686,19 +2585,6 @@ xa_air_h2l_lower_rt_push_byte(Args, Valtbl, Blocks, St0, Kmap, Dst, Ak2) ->
     end,
     xa_air_h2l_emit_strbuf_push_byte(Args, Kf, Dst, St0).
 
-%% Fold a proven nonnegative index before lowering a four-byte string read.
-% local
-xa_air_h2l_lower_rt_u32_at(Args, Valtbl, Blocks, St0, Dst, Ak2, Cname) ->
-    Idx = al_nth(2, Args),
-    C = xa_air_h2l_const_fixnum(Idx, Valtbl, Blocks),
-    Ck = xa_air_h2l_const_nonneg_idx(Idx, nil, C, 268435450),
-    Kf = case (Ak2 =:= "fix") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_air_h2l_op_known_fix_p(Idx, Valtbl, Blocks)
-    end,
-    xa_air_h2l_emit_str_word(al_nth(1, Args), Idx, nil, true, Kf, Ck, "i32", Cname, Dst, St0).
-
 %% Resolve string and fixnum kind facts before entering the inline whitespace scan.
 % local
 xa_air_h2l_lower_rt_skip_ws(OrigArgs, Args, Valtbl, Blocks, St0, Kmap, Dst, Ak1, Ak2) ->
@@ -2968,12 +2854,8 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                         (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
                                         (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
                                         true -> xa_air_h2l_lower_rt_push_byte(Args, Valtbl, Blocks, St0, Kmap, Dst, Ak2);
-                                        false -> case ((Cname =:= "rt_b_bytes_u32_at") andalso
-                                            (xa_list_len(Args) =:= 3) andalso
-                                            (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                                            (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val") andalso
-                                            al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "string"))) of
-                                            true -> xa_air_h2l_lower_rt_u32_at(Args, Valtbl, Blocks, St0, Dst, Ak2, Cname);
+                                        false -> case al_truthy(xa_air_h2l_word_p(Cname, Args, OrigArgs, Ak1, Kmap, Valtbl, Dst)) of
+                                            true -> xa_air_h2l_word_emit(Cname, Args, OrigArgs, Ak1, Ak2, Kmap, Valtbl, Blocks, Dst, St0);
                                             false -> case ((Cname =:= "rt_b_bytes_skip_ws") andalso
                                                 (xa_list_len(Args) =:= 3) andalso
                                                 (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso

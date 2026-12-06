@@ -1174,7 +1174,20 @@ def xa_gtyp_apcv_fast_bi(hn, argc, arg_vals, state):
                 t0 = nth(0, arg_vals)
                 t1 = nth(1, arg_vals)
                 if (((t0 is None) or al_equal(t0, "i64")) and ((t1 is None) or al_equal(t1, "i64"))):
-                    if al_truthy(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr")):
+                    if al_truthy(xa_str_in(
+                        hn,
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "fxmulhi"
+                    )):
                         return "i64"
                     elif al_truthy(xa_str_in(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=")):
                         return "bool"

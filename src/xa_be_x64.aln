@@ -240,6 +240,7 @@
   (cond
     ((fx< (len rt-name) 6) nil)
     ((equal rt-name "rt_w1d_in_nursery") t)
+    ((xa-word-rt-nogc-p rt-name) t)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
      (case (char-code-at rt-name 5)
        (98 (or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_bytes_u32_at")

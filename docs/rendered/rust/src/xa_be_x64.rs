@@ -405,6 +405,8 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
         None
     } else if (rt_name == "rt_w1d_in_nursery") {
         true
+    } else if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+        true
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
         match al_at(rt_name, 5) {
             98 => {

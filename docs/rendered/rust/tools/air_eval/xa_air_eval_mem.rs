@@ -2988,6 +2988,18 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64" => {
             cons(2, strbuf_push_i64_bang)
         }
+        "rt_b_strbuf_push_u16" | "rt_fbip_strbuf_push_u16" => {
+            cons(2, strbuf_push_u16_bang)
+        }
+        "rt_b_strbuf_push_u32" | "rt_fbip_strbuf_push_u32" => {
+            cons(2, strbuf_push_u32_bang)
+        }
+        "rt_b_strbuf_push_u56" | "rt_fbip_strbuf_push_u56" => {
+            cons(2, strbuf_push_u56_bang)
+        }
+        "rt_b_strbuf_push_u64" | "rt_fbip_strbuf_push_u64" => {
+            cons(2, strbuf_push_u64_bang)
+        }
         "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear" => {
             cons(1, strbuf_clear_bang)
         }
@@ -3213,6 +3225,18 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-u32-at" | "rt_b_bytes_u32_at" => {
             vec!["rt_b_bytes_u32_at", 2, sym("u32-at"), 4]
         }
+        "bytes-u16-at" | "rt_b_bytes_u16_at" => {
+            vec!["rt_b_bytes_u16_at", 2, sym("u16-at"), 2]
+        }
+        "bytes-u56-at" | "rt_b_bytes_u56_at" => {
+            vec!["rt_b_bytes_u56_at", 2, sym("u56-at"), 7]
+        }
+        "bytes-u16be-at" | "rt_b_bytes_u16be_at" => {
+            vec!["rt_b_bytes_u16be_at", 2, sym("u16be-at"), 2]
+        }
+        "bytes-u32be-at" | "rt_b_bytes_u32be_at" => {
+            vec!["rt_b_bytes_u32be_at", 2, sym("u32be-at"), 4]
+        }
         "bytes-u64-at" | "rt_b_bytes_u64_at" => {
             vec!["rt_b_bytes_u64_at", 2, sym("u64-at"), 8]
         }
@@ -3336,6 +3360,14 @@ pub fn xaire_byte_indexed(op: Symbol, width: Val, text: String, args: XaaeAnyLis
                 bytes_u32_at(text, i)
             } else if __xar_case_k == sym("u64-at") {
                 bytes_u64_at(text, i)
+            } else if __xar_case_k == sym("u16-at") {
+                bytes_u16_at(text, i)
+            } else if __xar_case_k == sym("u56-at") {
+                bytes_u56_at(text, i)
+            } else if __xar_case_k == sym("u16be-at") {
+                bytes_u16be_at(text, i)
+            } else if __xar_case_k == sym("u32be-at") {
+                bytes_u32be_at(text, i)
             } else {
                 bytes_i64_at(text, i)
             }
@@ -4245,7 +4277,7 @@ pub fn xaire_rt_fx(op: String, vals: XaaeAnyList, dgen: XaaeGenSet) -> Val {
             } else if ((b == 0) && ((op == "fx/") || (op == "fxmod"))) {
                 (None, vec![sym("trap"), "div0", "Division by zero\n"])
             } else {
-                (true, vec![(if (op == "fx+") { al_wrap((a + b)) } else { (if (op == "fx-") { al_wrap((a - b)) } else { (if (op == "fx*") { al_wrap((a * b)) } else { (if (op == "fx/") { al_wrap(al_div(a, b)) } else { (if (op == "fxmod") { al_mod(a, b) } else { (if (op == "fx<") { (a < b) } else { (if (op == "fx>") { (a > b) } else { (if (op == "fx<=") { (a <= b) } else { (if (op == "fx>=") { (a >= b) } else { (if (op == "fx=") { (a == b) } else { (if (op == "fxand") { (a & b) } else { (if (op == "fxor") { (a | b) } else { (if (op == "fxxor") { (a ^ b) } else { (if (op == "fxshl") { al_wrap((a << (b & 63))) } else { (a >> (b & 63)) }) }) }) }) }) }) }) }) }) }) }) }) }) })])
+                (true, vec![(if (op == "fx+") { al_wrap((a + b)) } else { (if (op == "fx-") { al_wrap((a - b)) } else { (if (op == "fx*") { al_wrap((a * b)) } else { (if (op == "fx/") { al_wrap(al_div(a, b)) } else { (if (op == "fxmod") { al_mod(a, b) } else { (if (op == "fx<") { (a < b) } else { (if (op == "fx>") { (a > b) } else { (if (op == "fx<=") { (a <= b) } else { (if (op == "fx>=") { (a >= b) } else { (if (op == "fx=") { (a == b) } else { (if (op == "fxand") { (a & b) } else { (if (op == "fxor") { (a | b) } else { (if (op == "fxxor") { (a ^ b) } else { (if (op == "fxshl") { al_wrap((a << (b & 63))) } else { (if (op == "fxmulhi") { fxmulhi(a, b) } else { (a >> (b & 63)) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })])
             }
         }
     }
@@ -4283,6 +4315,8 @@ pub fn xaire_rt_fx_name(rname: String) -> Val {
         "fxshl"
     } else if (rname == "rt_b_fxshr") {
         "fxshr"
+    } else if (rname == "rt_b_fxmulhi") {
+        "fxmulhi"
     } else {
         None
     }

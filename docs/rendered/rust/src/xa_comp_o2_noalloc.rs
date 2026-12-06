@@ -96,30 +96,33 @@ pub fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
     if (hn == "vec-ref") {
         (nth(1, args) == 0)
     } else {
-        xa_str_in(
-            hn,
-            "eq",
-            "fx+",
-            "fx-",
-            "fx*",
-            "fx/",
-            "fxmod",
-            "fx<",
-            "fx>",
-            "fx<=",
-            "fx>=",
-            "fx=",
-            "fxand",
-            "fxor",
-            "fxxor",
-            "fxshl",
-            "fxshr",
-            "char-code-at",
-            "byte",
-            "bytes-skip-ws",
-            "bytes-scan-atom",
-            "i32-vec-ref",
-            "u8-vec-ref"
+        al_or(
+            xa_word_pure2_p(hn),
+            || xa_str_in(
+                hn,
+                "eq",
+                "fx+",
+                "fx-",
+                "fx*",
+                "fx/",
+                "fxmod",
+                "fx<",
+                "fx>",
+                "fx<=",
+                "fx>=",
+                "fx=",
+                "fxand",
+                "fxor",
+                "fxxor",
+                "fxshl",
+                "fxshr",
+                "char-code-at",
+                "byte",
+                "bytes-skip-ws",
+                "bytes-scan-atom",
+                "i32-vec-ref",
+                "u8-vec-ref"
+            )
         )
     }
 }

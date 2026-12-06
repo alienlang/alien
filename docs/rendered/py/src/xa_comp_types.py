@@ -1344,7 +1344,10 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
 def xa_strbuf_update_p(hn, argc):
     return al_or(
         (
-            xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+            al_or(
+                xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
+                lambda: xa_word_push_p(hn)
+            )
             if al_equal(argc, 2)
             else None
         ),
@@ -1379,7 +1382,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                         "fxor",
                         "fxxor",
                         "fxshl",
-                        "fxshr"
+                        "fxshr",
+                        "fxmulhi"
                     )))):
                 return 1
             elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hn, "f64sqrt", "f64->int", "f64->str"))) or
@@ -1450,7 +1454,10 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                 elif (al_equal(idx, 1) and al_truthy(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!"))):
                     return "str"
                 else:
-                    return 1
+                    if al_truthy(xa_word_push_p(hn)):
+                        return "int"
+                    else:
+                        return 1
             elif ((al_equal(argc, 4) and al_equal(hn, "bytes-find-byte-in")) or
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))):

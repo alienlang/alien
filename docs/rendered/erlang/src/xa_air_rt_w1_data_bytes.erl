@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_bytes_routines/0]).
 
@@ -419,6 +419,259 @@ xa_air_rt_w1d_bytes_part_02() ->
                     ]
                 ]
             ]
+        ]
+    ].
+
+%% Fixnum word loads and integer appends: little-endian u16/u56 and big-endian u16/u32 string loads, and the
+%% low 2, 4, 7 or 8 bytes of an exact integer appended to a strbuf with strbuf-push-byte! ownership semantics.
+% local
+xa_air_rt_w1d_bytes_word() ->
+    [
+        [
+            routine,
+            "rt_b_bytes_u16_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 2]]], [tailcall, "rt_prim_oob_val"]],
+                    [ret, ['fix-word', [shl, [zext, i64, [load, i16, ['i64->ptr', ['+', ws, o]], 14]], 3]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_u56_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 7]]], [tailcall, "rt_prim_oob_val"]],
+                    [ret, ['fix-word', [shl, [shr, [load, i64, ['i64->ptr', ['+', ws, o]], 13], 8], 3]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_u16be_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 2]]], [tailcall, "rt_prim_oob_val"]],
+                    [
+                        ret,
+                        [
+                            'fix-word',
+                            [shl, ['and', [zext, i64, [bswap32, [load, i32, ['i64->ptr', ['+', ws, o]], 12]]], 65535], 3]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_u32be_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 4]]], [tailcall, "rt_prim_oob_val"]],
+                    [ret, ['fix-word', [shl, [zext, i64, [bswap32, [load, i32, ['i64->ptr', ['+', ws, o]], 14]]], 3]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_word_commit",
+            [[out, val], [v, i64], [k, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[p, ptr, ['i64->ptr', ['val->i64', out]]]],
+                [
+                    'if',
+                    ['==', k, 8],
+                    [store, i64, p, ['+', n, 19], v],
+                    [
+                        'if',
+                        ['==', k, 7],
+                        [
+                            progn,
+                            [store, i32, p, ['+', n, 19], [trunc, i32, v]],
+                            [store, i32, p, ['+', n, 22], [trunc, i32, [shr, v, 24]]]
+                        ],
+                        [
+                            'if',
+                            ['==', k, 4],
+                            [store, i32, p, ['+', n, 19], [trunc, i32, v]],
+                            [store, i16, p, ['+', n, 19], [trunc, i16, v]]
+                        ]
+                    ]
+                ],
+                [store, i64, p, 3, ['+', n, k]],
+                [ret, out]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_push_word",
+            [[sb, val], [x, val], [k, i64], [unique, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[v, i64, [call, "rt_w1d_val_to_low_u64", x]]],
+                [
+                    'let-mv',
+                    [[out, val], [n, i64]],
+                    [call, "rt_w1d_strbuf_reserve", sb, k, unique],
+                    [tailcall, "rt_w1d_strbuf_word_commit", out, v, k, n]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_push_word_fbip",
+            [[sb, val], [x, val], [k, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wx, i64, ['val->i64', x]], [ws, i64, ['val->i64', sb]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wx, 7], 0], ['!=', ['and', ws, 7], 5], ['==', ['tc-load', sandbox], 2]],
+                    [tailcall, "rt_w1d_strbuf_push_word", sb, x, k, 1]
+                ],
+                [
+                    'let',
+                    [[p, ptr, ['i64->ptr', ws]]],
+                    [
+                        'if',
+                        ['!=', ['and', [load, i64, p, -5], 248], 208],
+                        [tailcall, "rt_w1d_strbuf_push_word", sb, x, k, 1]
+                    ],
+                    [
+                        'let',
+                        [[n, i64, [load, i64, p, 3]]],
+                        [
+                            'if',
+                            ['or', ['u>', ['+', n, k], [load, i64, p, 11]], ['==', [call, "rt_w1d_strbuf_writable", sb], 0]],
+                            [tailcall, "rt_w1d_strbuf_push_word", sb, x, k, 1]
+                        ],
+                        [tailcall, "rt_w1d_strbuf_word_commit", sb, [sar, wx, 3], k, n]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_u16",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word", sb, x, 2, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_u16",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word_fbip", sb, x, 2]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_u32",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word", sb, x, 4, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_u32",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word_fbip", sb, x, 4]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_u56",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word", sb, x, 7, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_u56",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word_fbip", sb, x, 7]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_u64",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word", sb, x, 8, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_u64",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_word_fbip", sb, x, 8]
         ]
     ].
 
@@ -3322,6 +3575,7 @@ xa_air_rt_w1d_bytes_routines() ->
         [
             xa_air_rt_w1d_bytes_part_01(),
             xa_air_rt_w1d_bytes_part_02(),
+            xa_air_rt_w1d_bytes_word(),
             xa_air_rt_w1d_bytes_part_03(),
             xa_air_rt_w1d_bytes_part_04(),
             xa_air_rt_w1d_bytes_part_05(),
