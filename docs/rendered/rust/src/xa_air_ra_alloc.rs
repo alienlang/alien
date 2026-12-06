@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1008,12 +1008,15 @@ pub fn xa_air_ra_alloc_slot(act_heap: Val, free_heap: Val, next_idx: Val, s: Val
 
 /// Linear scan records register locations immediately and queues spills for a separate, start-ordered slot pass.
 /// An eviction spills the occupant's whole interval, including its history before the current scan position.
-/// State: `(vec loc-map active spills wst used)`; only a weighted eviction materializes the lazy spill weights.
+/// State: `(vec loc-map active spills wst used pmax)`; only a weighted eviction materializes the lazy spill weights, and
+/// `pmax[i]` is the latest end of the occupants dropped from register i's list (xa-air-ra-lx-relocate).
 pub fn xa_air_ra_ls_spill_iv(iv: Val, st: Val) -> Val {
-    vec![st[0], st[1], cons(iv, st[2]), st[3], st[4]]
+    vec![st[0], st[1], cons(iv, st[2]), st[3], st[4], st[5]]
 }
 
-/// Assigns a register to `iv`, spilling the one non-fixed interfering occupant when necessary.
+/// Assigns a register to `iv`, spilling the one interfering occupant when necessary. An occupant's fixed register is
+/// only a preference (constraint lowering moves a spilled vreg into the register its fixed operands name), so a fixed
+/// hint never shields a cold value from eviction.
 pub fn xa_air_ra_lx_evict_and_take(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
     let s = iv[2];
     let occ = al_vec_ref(st[1], i);
@@ -1024,13 +1027,9 @@ pub fn xa_air_ra_lx_evict_and_take(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -
         None
     } else {
         let other = tail(tail(ent));
-        if (!other[6].is_none()) {
-            None
-        } else {
-            let active = map_put(st[1], i, xa_air_ra_occ_drop(occ, ent, None));
-            let evicted = vec![map_del(st[0], other[0]), active, st[2], st[3], st[4]];
-            xa_air_ra_ls_spill_iv(other, xa_air_ra_lx_assign(iv, rs, i, nm, evicted))
-        }
+        let active = map_put(st[1], i, xa_air_ra_occ_drop(occ, ent, None));
+        let evicted = vec![map_del(st[0], other[0]), active, st[2], st[3], st[4], st[5]];
+        xa_air_ra_ls_spill_iv(other, xa_air_ra_lx_assign(iv, rs, i, nm, evicted))
     }
 }
 
@@ -1067,57 +1066,6 @@ pub fn xa_air_ra_lx_spill_homes(st: Val, allow_gc_p: Val) -> Val {
     }
 }
 
-/// Builds a map from block ID to RPO position index for back-edge detection.
-pub fn xa_air_ra_ord_pos_loop(ord: Val, idx: Val, m: Val) -> Val {
-    if ord.is_none() {
-        m
-    } else {
-        xa_air_ra_ord_pos_loop(tail(ord), al_wrap((idx + 1)), map_put(m, head(ord), idx))
-    }
-}
-
-/// Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors.
-pub fn xa_air_ra_be_succs_loop(succs: Val, src_pos: Val, ord_pos: Val, be_acc: Val, hdr_m: Val) -> Val {
-    if succs.is_none() {
-        cons(be_acc, hdr_m)
-    } else {
-        let sbid = head(succs);
-        let spos = ord_pos.get(sbid);
-        if ((!spos.is_none()) && (spos <= src_pos)) {
-            xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, cons(cons(spos, src_pos), be_acc), map_put(hdr_m, sbid, true))
-        } else {
-            xa_air_ra_be_succs_loop(tail(succs), src_pos, ord_pos, be_acc, hdr_m)
-        }
-    }
-}
-
-/// Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`.
-pub fn xa_air_ra_collect_backedges(ord: Val, blks: Val, ord_pos: Val, be_acc: Val, hdr_m: Val) -> Val {
-    if ord.is_none() {
-        cons(be_acc, hdr_m)
-    } else {
-        let bid = head(ord);
-        let blk = al_vec_ref(blks, bid);
-        let src_pos = ord_pos.get(bid);
-        let sr = xa_air_ra_be_succs_loop(blk[5], src_pos, ord_pos, be_acc, hdr_m);
-        xa_air_ra_collect_backedges(tail(ord), blks, ord_pos, head(sr), tail(sr))
-    }
-}
-
-/// Counts enclosing back-edge spans containing RPO index `pos` (clamped at depth 2).
-pub fn xa_air_ra_loop_depth(pos: Val, backedges: Val, depth: Val) -> Val {
-    if (backedges.is_none() || (depth >= 2)) {
-        depth
-    } else {
-        let be = head(backedges);
-        if ((head(be) <= pos) && (pos <= tail(be))) {
-            xa_air_ra_loop_depth(pos, tail(backedges), al_wrap((depth + 1)))
-        } else {
-            xa_air_ra_loop_depth(pos, tail(backedges), depth)
-        }
-    }
-}
-
 /// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 pub fn xa_air_ra_w_add(vid: Val, delta: Val, wm: Val) -> Val {
     let cur = wm.get(vid);
@@ -1142,13 +1090,18 @@ pub fn xa_air_ra_w_vids(vids: Val, delta: Val, wm: Val) -> Val {
     }
 }
 
-/// Adds `delta` spill weight for source and destination vregs of edge-copy pairs.
+/// Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
+/// passed back unchanged) emits no move and adds nothing.
 pub fn xa_air_ra_w_ec_pairs(pairs: Val, delta: Val, wm: Val) -> Val {
     if pairs.is_none() {
         wm
     } else {
         let p = head(pairs);
-        xa_air_ra_w_ec_pairs(tail(pairs), delta, xa_air_ra_w_add(head(p), delta, xa_air_ra_w_add(tail(p), delta, wm)))
+        xa_air_ra_w_ec_pairs(tail(pairs), delta, if (head(p) == tail(p)) {
+            wm
+        } else {
+            xa_air_ra_w_add(head(p), delta, xa_air_ra_w_add(tail(p), delta, wm))
+        })
     }
 }
 
@@ -1174,43 +1127,42 @@ pub fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
     }
 }
 
-/// Loop-depth weight of block `blk` at RPO index `pos`: 1 when cold, else 8 / 128 / 2048 at depth 0 / 1 / 2+.
-pub fn xa_air_ra_w_blk_bw(blk: Val, pos: Val, backedges: Val) -> Val {
+/// Spill weight of one operand of block `bid` (natural-loop depths `dv`, nil without loops): 1 in a cold block, else
+/// 10^(min(d, 4) + 1) at depth d, so a reload or store inside a loop costs ten times one outside it.
+pub fn xa_air_ra_w_blk_bw(blk: Val, bid: Val, dv: Val) -> Val {
     if al_truthy(&(blk[2])) {
         1
-    } else if backedges.is_none() {
-        8
     } else {
-        let d = xa_air_ra_loop_depth(pos, backedges, 0);
-        if (d == 0) {
-            8
+        let d = (if dv.is_none() { 0 } else { al_vec_ref(dv, bid) });
+        if (d <= 0) {
+            10
         } else if (d == 1) {
-            128
+            100
+        } else if (d == 2) {
+            1000
+        } else if (d == 3) {
+            10000
         } else {
-            2048
+            100000
         }
     }
 }
 
-/// Accumulates loop-depth-weighted spill costs for all vregs across `order`.
-pub fn xa_air_ra_w_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m: Val, wm: Val) -> Val {
+/// Accumulates loop-depth-weighted spill costs for all vregs across `order`: every operand, block parameter (its
+/// incoming move) and edge-copy end costs its block's weight.
+pub fn xa_air_ra_w_blks(ord: Val, blks: Val, dv: Val, wm: Val) -> Val {
     if ord.is_none() {
         wm
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        let bw = xa_air_ra_w_blk_bw(blk, ord_pos.get(bid), backedges);
-        let params = blk[3];
-        let wm0 = if (pairp(params) && hdr_m.contains_key(bid)) {
-            xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm)
-        } else {
-            xa_air_ra_w_vids(params, bw, wm)
-        };
+        let bw = xa_air_ra_w_blk_bw(blk, bid, dv);
         let minsts = blk[4];
-        let __th_1 = wm0;
-        let __th_2 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, __th_1);
-        let __th_3 = xa_air_ra_w_ecs(blk[6], bw, __th_2);
-        xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, __th_3)
+        let __th_1 = wm;
+        let __th_2 = xa_air_ra_w_vids(blk[3], bw, __th_1);
+        let __th_3 = xa_air_ra_w_insts(minsts, 0, minsts.len(), bw, __th_2);
+        let __th_4 = xa_air_ra_w_ecs(blk[6], bw, __th_3);
+        xa_air_ra_w_blks(tail(ord), blks, dv, __th_4)
     }
 }
 
@@ -1253,7 +1205,7 @@ fn xa_air_ra_wv_vids(vids: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
     }
 }
 
-/// Dense twin of xa-air-ra-w-ec-pairs.
+/// Dense twin of xa-air-ra-w-ec-pairs (self-copies add nothing).
 // local
 // !unique: wm: !i64-vec, -> !i64-vec
 fn xa_air_ra_wv_ec_pairs(pairs: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
@@ -1261,7 +1213,11 @@ fn xa_air_ra_wv_ec_pairs(pairs: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
         wm
     } else {
         let p = head(pairs);
-        xa_air_ra_wv_ec_pairs(tail(pairs), delta, xa_air_ra_wv_add(head(p), delta, xa_air_ra_wv_add(tail(p), delta, wm)))
+        xa_air_ra_wv_ec_pairs(tail(pairs), delta, if (head(p) == tail(p)) {
+            wm
+        } else {
+            xa_air_ra_wv_add(head(p), delta, xa_air_ra_wv_add(tail(p), delta, wm))
+        })
     }
 }
 
@@ -1291,16 +1247,15 @@ fn xa_air_ra_wv_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Vec<i64>) -> Vec
 /// Dense twin of xa-air-ra-w-blks: the same sums (accumulation order is irrelevant) without a map update per operand.
 // local
 // !unique: wm: !i64-vec, -> !i64-vec
-fn xa_air_ra_wv_blks(ord: Val, blks: Val, ord_pos: Val, backedges: Val, hdr_m: Val, wm: Vec<i64>) -> Vec<i64> {
+fn xa_air_ra_wv_blks(ord: Val, blks: Val, dv: Val, wm: Vec<i64>) -> Vec<i64> {
     if ord.is_none() {
         wm
     } else {
         let bid = head(ord);
         let blk = al_vec_ref(blks, bid);
-        let bw = xa_air_ra_w_blk_bw(blk, ord_pos.get(bid), backedges);
-        let params = blk[3];
+        let bw = xa_air_ra_w_blk_bw(blk, bid, dv);
         let minsts = blk[4];
-        xa_air_ra_wv_blks(tail(ord), blks, ord_pos, backedges, hdr_m, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, minsts.len(), bw, xa_air_ra_wv_vids(params, (if (pairp(params) && hdr_m.contains_key(bid)) { al_wrap((2 * bw)) } else { bw }), wm))))
+        xa_air_ra_wv_blks(tail(ord), blks, dv, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, minsts.len(), bw, xa_air_ra_wv_vids(blk[3], bw, wm))))
     }
 }
 
@@ -1323,16 +1278,15 @@ pub fn xa_air_ra_w_dense_len(vregs: Val, i: Val, n: Val, hi: Val) -> Val {
     }
 }
 
-/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction: a dense vid-indexed vector
-/// when the vreg ids of `vregs` allow it (the normal case), else a map.
+/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
+/// xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
 pub fn xa_air_ra_compute_weights(order: Val, blks: Val, vregs: Val) -> Val {
-    let ord_pos = xa_air_ra_ord_pos_loop(order, 0, HashMap::new());
-    let ber = xa_air_ra_collect_backedges(order, blks, ord_pos, None, HashMap::new());
+    let dv = xa_air_ra_loop_depths(order, blks);
     let n = (if vecp(vregs) { xa_air_ra_w_dense_len(vregs, 0, vregs.len(), 0) } else { -1 });
     if (n < 0) {
-        xa_air_ra_w_blks(order, blks, ord_pos, head(ber), tail(ber), HashMap::new())
+        xa_air_ra_w_blks(order, blks, dv, HashMap::new())
     } else {
-        xa_air_ra_wv_blks(order, blks, ord_pos, head(ber), tail(ber), vec![0; (n) as usize])
+        xa_air_ra_wv_blks(order, blks, dv, vec![0; (n) as usize])
     }
 }
 
@@ -1357,46 +1311,163 @@ pub fn xa_air_ra_iv_weight(vid: Val, weight_m: Val) -> Val {
     }
 }
 
-/// Computes the smoothed spill-density `weight * 1024 / (16 + max(0, e - s))` (with block weights
-/// 1/8/128/2048 for cold/depth0/depth1/depth2+) for linear-scan eviction decisions.
-pub fn xa_air_ra_iv_density(iv: Val, weight_m: Val) -> Val {
-    if weight_m.is_none() {
-        0
+/// Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
+/// occupants (expired ones dropped, their latest end kept in `pmax`; an unreferenced interval occupies nothing).
+pub fn xa_air_ra_lx_assign(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
+    let s = iv[2];
+    let active = st[1];
+    let occ = al_vec_ref(active, i);
+    let pm = st[5];
+    let dm = (if (s < 0) { -1 } else { xa_air_ra_occ_dropped_max(occ, s, -1) });
+    let ar1 = if (s < 0) {
+        active
     } else {
-        let w = xa_air_ra_iv_weight(iv[0], weight_m);
-        if (w <= 0) {
-            0
+        map_put(active, i, cons(cons(iv[3], cons(rs, iv)), xa_air_ra_occ_live(occ, s, None)))
+    };
+    vec![
+        map_put(st[0], iv[0], nm),
+        ar1,
+        st[2],
+        st[3],
+        (st[4] | al_wrap((1 << (i & 63)))),
+        (if (dm > al_vec_ref(pm, i)) { map_put(pm, i, dm) } else { pm })
+    ]
+}
+
+/// Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
+pub fn xa_air_ra_occ_dropped_max(occ: Val, s: Val, m: Val) -> Val {
+    if occ.is_none() {
+        m
+    } else if (head(head(occ)) < s) {
+        xa_air_ra_occ_dropped_max(tail(occ), s, xa_air_ra_max2(m, head(head(occ))))
+    } else {
+        xa_air_ra_occ_dropped_max(tail(occ), s, m)
+    }
+}
+
+/// True when no occupant left in `occ` (expired ones included) has live ranges meeting `rs`.
+pub fn xa_air_ra_lx_fits_all_p(occ: Val, rs: Val) -> Val {
+    if occ.is_none() {
+        true
+    } else if al_truthy(&(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))) {
+        None
+    } else {
+        xa_air_ra_lx_fits_all_p(tail(occ), rs)
+    }
+}
+
+/// First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
+/// whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
+/// none.
+pub fn xa_air_ra_lx_reloc_pick(cands: Val, q: Val, v: Val, vrs: Val, vcm: Val, active: Val, pm: Val, used: Val, used_only: Val) -> Val {
+    if cands.is_none() {
+        -1
+    } else {
+        let r = head(cands);
+        if ((!(r == q)) &&
+            ((vcm & al_wrap((1 << (r & 63)))) == 0) &&
+            ((!al_truthy(&(used_only))) || (!((used & al_wrap((1 << (r & 63)))) == 0))) &&
+            (al_vec_ref(pm, r) < v[2]) &&
+            al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(active, r), vrs)))) {
+            r
         } else {
-            let s = iv[2];
-            let e = iv[3];
-            let span = (if (e > s) { al_wrap((16 + al_wrap((e - s)))) } else { 16 });
-            al_wrap(al_div(al_wrap((w * 1024)), span))
+            xa_air_ra_lx_reloc_pick(tail(cands), q, v, vrs, vcm, active, pm, used, used_only)
         }
     }
 }
 
-/// Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
-/// occupants (expired ones dropped; an unreferenced interval occupies nothing).
-pub fn xa_air_ra_lx_assign(iv: Val, rs: Val, i: Val, nm: Val, st: Val) -> Val {
-    let s = iv[2];
-    let active = st[1];
-    let ar1 = if (s < 0) {
-        active
-    } else {
-        map_put(active, i, cons(cons(iv[3], cons(rs, iv)), xa_air_ra_occ_live(al_vec_ref(active, i), s, None)))
-    };
-    vec![map_put(st[0], iv[0], nm), ar1, st[2], st[3], (st[4] | al_wrap((1 << (i & 63))))]
-}
-
-/// Density of the sole non-fixed conflict `ent` when spilling it is worthwhile, or -1 when
-/// `ent` is nil, 'many, fixed, or too valuable to evict.
-pub fn xa_air_ra_evict_one_w(ent: Val, e: Val, iv_w: Val, weight_m: Val) -> Val {
-    if ((!pairp(ent)) || (!tail(tail(ent))[6].is_none())) {
+/// Register the sole occupant `ent` of register `q` may move to (a used one first), or -1. A `val` of a raw-copied class
+/// (xa-air-ra-lx-raw-copied) never moves into a root register, where its raw members could no longer share it.
+pub fn xa_air_ra_lx_reloc_target(ent: Val, q: Val, cx: Val, st: Val) -> Val {
+    let v = tail(tail(ent));
+    let code = xa_air_ra_lx_cand_code(v, cx[3]);
+    if (code.is_none() || (v[2] < 0)) {
         -1
     } else {
-        let oend = head(ent);
-        let ow = xa_air_ra_iv_density(tail(tail(ent)), weight_m);
-        if (((oend > e) && (ow <= iv_w)) || (al_wrap((ow * 2)) < iv_w)) {
+        let vc = al_vec_ref(cx[6], code);
+        let vrs = head(tail(ent));
+        let vcm = if ((code == 1) && cx[13].contains_key(xa_air_ra_iv_class(v))) {
+            (xa_air_ra_lx_clob_mask(v, cx) | cx[7][0])
+        } else {
+            xa_air_ra_lx_clob_mask(v, cx)
+        };
+        let r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, st[1], st[5], st[4], true);
+        if (r >= 0) {
+            r
+        } else {
+            xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, st[1], st[5], st[4], None)
+        }
+    }
+}
+
+/// Moves the occupant `ent` from register `q` to register `r`, then binds `iv` (ranges `rs`) to `q`.
+pub fn xa_air_ra_lx_move_and_take(iv: Val, rs: Val, q: Val, ent: Val, r: Val, cx: Val, st: Val) -> Val {
+    let v = tail(tail(ent));
+    let names = cx[4];
+    let active = st[1];
+    let a1 = map_put(map_put(active, q, xa_air_ra_occ_drop(al_vec_ref(active, q), ent, None)), r, cons(ent, al_vec_ref(active, r)));
+    xa_air_ra_lx_assign(iv, rs, q, al_vec_ref(names, q), vec![
+        map_put(st[0], v[0], al_vec_ref(names, r)),
+        a1,
+        st[2],
+        st[3],
+        (st[4] | al_wrap((1 << (r & 63)))),
+        st[5]
+    ])
+}
+
+/// Relocation for `iv` (ranges `rs`, start `s`, clobber mask `cm`) over its candidate registers `cands`: the first one
+/// whose only conflicting occupant can move to another register (xa-air-ra-lx-reloc-target); returns the state with the
+/// occupant moved and `iv` placed there, or nil when no occupant can move.
+pub fn xa_air_ra_lx_relocate(iv: Val, rs: Val, s: Val, cm: Val, cands: Val, cx: Val, st: Val) -> Val {
+    if cands.is_none() {
+        None
+    } else {
+        let q = head(cands);
+        let ent = if ((cm & al_wrap((1 << (q & 63)))) == 0) {
+            xa_air_ra_lx_conflict(al_vec_ref(st[1], q), rs, s, None)
+        } else {
+            None
+        };
+        let r = (if pairp(ent) { xa_air_ra_lx_reloc_target(ent, q, cx, st) } else { -1 });
+        if (r >= 0) {
+            xa_air_ra_lx_move_and_take(iv, rs, q, ent, r, cx, st)
+        } else {
+            xa_air_ra_lx_relocate(iv, rs, s, cm, tail(cands), cx, st)
+        }
+    }
+}
+
+/// Smoothed spill density `w * 1024 / (16 + max(0, e - s))` of a spill cost `w` (operand weights 1 in a cold block,
+/// else 10^(min(depth, 4) + 1), xa-air-ra-w-blk-bw) over the positions [s, e]: the cost per register-time unit.
+pub fn xa_air_ra_density(w: i64, s: i64, e: i64) -> i64 {
+    if (w <= 0) {
+        0
+    } else {
+        al_wrap(al_div(al_wrap((w * 1024)), (if (e > s) { al_wrap((16 + al_wrap((e - s)))) } else { 16 })))
+    }
+}
+
+/// Spill density of interval `iv` (spill cost `w`) over its whole span.
+pub fn xa_air_ra_iv_density(iv: Val, w: i64) -> i64 {
+    xa_air_ra_density(w, iv[2], iv[3])
+}
+
+/// Density of the sole conflict `ent` (for ranking) when spilling it is worthwhile for the interval being allocated
+/// (start `s`, end `e`, density `iv-d`, spill cost `iv-w`), or -1 when `ent` is nil, 'many or too valuable. The occupant's
+/// whole spill cost counts against the register time it frees from `s` on (its past is no gain): that density must be
+/// no higher (strictly lower when it ends first). Its cost may exceed the interval's at most twice over: eviction pays
+/// off only while other values fill the freed time, and the cap stops a short temporary from spilling a value used all
+/// over a dispatch or a loop.
+pub fn xa_air_ra_evict_one_w(ent: Val, s: Val, e: Val, iv_d: Val, iv_w: Val, weight_m: Val) -> Val {
+    if (!pairp(ent)) {
+        -1
+    } else {
+        let other = tail(tail(ent));
+        let w = xa_air_ra_iv_weight(other[0], weight_m);
+        let ow = xa_air_ra_density(w, s, head(ent));
+        if ((((head(ent) > e) && (ow <= iv_d)) || (al_wrap((ow * 2)) < iv_d)) &&
+            (w <= al_wrap((iv_w * 2)))) {
             ow
         } else {
             -1
@@ -1405,9 +1476,9 @@ pub fn xa_air_ra_evict_one_w(ent: Val, e: Val, iv_w: Val, weight_m: Val) -> Val 
 }
 
 /// Spill-density eviction heuristic: among unclobbered candidate registers where the interval conflicts with exactly one
-/// non-fixed occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties); -1
-/// when none qualifies.
-pub fn xa_air_ra_lx_find_evict(cands: Val, active: Val, rs: Val, s: Val, cm: Val, e: Val, iv_w: Val, weight_m: Val, best: Val, best_w: Val, best_end: Val) -> Val {
+/// occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties); -1 when none
+/// qualifies.
+pub fn xa_air_ra_lx_find_evict(cands: Val, active: Val, rs: Val, s: Val, cm: Val, e: Val, iv_d: Val, iv_w: Val, weight_m: Val, best: Val, best_w: Val, best_end: Val) -> Val {
     if cands.is_none() {
         best
     } else {
@@ -1417,11 +1488,11 @@ pub fn xa_air_ra_lx_find_evict(cands: Val, active: Val, rs: Val, s: Val, cm: Val
         } else {
             None
         };
-        let ow = xa_air_ra_evict_one_w(ent, e, iv_w, weight_m);
+        let ow = xa_air_ra_evict_one_w(ent, s, e, iv_d, iv_w, weight_m);
         if ((ow >= 0) && ((best < 0) || (ow < best_w) || ((ow == best_w) && (head(ent) > best_end)))) {
-            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, i, ow, head(ent))
+            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, i, ow, head(ent))
         } else {
-            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_w, weight_m, best, best_w, best_end)
+            xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, best, best_w, best_end)
         }
     }
 }
@@ -1615,10 +1686,12 @@ pub fn xa_air_ra_lx_partner_best(ps: Val, all: Val, eligible: Val, active: Val, 
 }
 
 /// Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
-/// caller-mask softv)`: the register numbering of `target`, the clobber structure's call/default-safepoint vector, its
-/// explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its clobber
-/// mask) and its soft fixed-operand uses by register index (nil when none).
-pub fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, masks_p: Val) -> Val {
+/// caller-mask softv rp raw-copied)`: the register numbering of `target`, the clobber structure's call/default-safepoint
+/// vector, its explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its
+/// clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
+/// `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
+/// `ivs` with a raw member (xa-air-ra-lx-raw-copied).
+pub fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, masks_p: Val, rp: Val, ivs: Val) -> Val {
     let names = xa_air_ra_tgt_reg_names(target);
     let idx_m = xa_air_ra_tgt_reg_idx_map(target);
     let exp_m = clob_map[2];
@@ -1643,8 +1716,26 @@ pub fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_r
             None
         } else {
             xa_air_ra_lx_soft_vec(0, names.len(), names, soft_m, None)
-        }
+        },
+        rp,
+        xa_air_ra_lx_raw_copied(ivs, HashMap::new())
     ]
+}
+
+/// Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
+/// a member shares its class's register only while the class stays out of the root registers, which raws never use.
+pub fn xa_air_ra_lx_raw_copied(ivs: Val, m: Val) -> Val {
+    if ivs.is_none() {
+        m
+    } else {
+        let iv = head(ivs);
+        let r = xa_air_ra_iv_croot(iv);
+        xa_air_ra_lx_raw_copied(tail(ivs), if ((!r.is_none()) && al_eq(xa_air_ra_rep_kind(iv[1]), sym("raw-int"))) {
+            map_put(m, r, true)
+        } else {
+            m
+        })
+    }
 }
 
 /// Adds the register bit of every numbered register in `regs` at each of its explicit clobber positions (`exp-m`:
@@ -1726,7 +1817,8 @@ pub fn xa_air_ra_lx_span_mask(iv: Val, clob_map: Val, names: Val, i: Val, acc: V
 
 /// Candidate pool number of an interval (nil: spill), indexing the target's pool vectors: 0 val crossing, 1 val, 2/3
 /// raw crossing (without/with the root registers), 4/5 raw (without/with the root registers), 6 fp crossing, 7 fp,
-/// 8 simd; must-spill intervals and SIMD values crossing a call or safepoint get none. Raw values crossing a call or
+/// 8 simd (pool 9, pool 1 with the root registers first, serves a `val` under scratch pressure, xa-air-ra-ls-step);
+/// must-spill intervals and SIMD values crossing a call or safepoint get none. Raw values crossing a call or
 /// safepoint never use scratch or fp; `allow-raw-root-p` (no safepoints, no staging) unlocks the root registers.
 pub fn xa_air_ra_lx_cand_code(iv: Val, allow_raw_root_p: Val) -> Val {
     if al_truthy(&(iv[9])) {
@@ -1800,56 +1892,252 @@ pub fn xa_air_ra_lx_evict_or_spill(iv: Val, rs: Val, ev: Val, cx: Val, st: Val) 
 }
 
 /// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, edge-copy partners, entry-parameter
-/// preferences, free registers and density eviction, in that order.
+/// preferences, free registers and density eviction, in that order. A `val` live where the integer values outnumber the
+/// registers raws may use inside a loop (xa-air-ra-raw-hot-p) takes pool 9 (root registers first) and accepts only root
+/// registers from its hints, leaving the caller-saved registers to the raws; any other `val` of a raw-copied class
+/// (xa-air-ra-lx-raw-copied) accepts only caller-saved hints, so a root register never spreads to it along an edge copy.
 pub fn xa_air_ra_ls_step(iv: Val, cx: Val, st: Val) -> Val {
     let s = iv[2];
-    let code = xa_air_ra_lx_cand_code(iv, cx[3]);
+    let code0 = xa_air_ra_lx_cand_code(iv, cx[3]);
+    let rp = cx[12];
+    let val_p = (numberp(code0) && ((code0 == 1) && (s >= 0)));
+    let hot = if al_truthy(&(val_p)) {
+        (if (!rp.is_none()) { xa_air_ra_raw_hot_p(rp, xa_air_ra_iv_ranges(iv)) } else { None })
+    } else {
+        None
+    };
+    let code = (if al_truthy(&(hot)) { 9 } else { code0 });
     let cands = (if code.is_none() { None } else { al_vec_ref(cx[6], code) });
+    let pm = cx[7];
     if cands.is_none() {
         xa_air_ra_ls_spill_iv(iv, st)
     } else if (s < 0) {
         xa_air_ra_lx_assign(iv, None, head(cands), al_vec_ref(cx[4], head(cands)), st)
+    } else if al_truthy(&(hot)) {
+        xa_air_ra_lx_step_live(iv, s, cands, pm[0], cx, st)
+    } else if (al_truthy(&(val_p)) && cx[13].contains_key(xa_air_ra_iv_class(iv))) {
+        xa_air_ra_lx_step_live(iv, s, cands, xa_air_ra_bm_andnot(pm[1], pm[0]), cx, st)
     } else {
-        xa_air_ra_lx_step_live(iv, s, cands, al_vec_ref(cx[7], code), cx, st)
+        xa_air_ra_lx_step_live(iv, s, cands, al_vec_ref(pm, code), cx, st)
     }
 }
 
-/// ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first.
+/// Adds 1 at the start and -1 past the end of each range of `rs` to the difference vector `dv` (ends past it dropped).
+// local
+// !unique: dv: !i64-vec, -> !i64-vec
+fn xa_air_ra_rp_diff_rs(rs: Val, dv: Vec<i64>) -> Vec<i64> {
+    if rs.is_none() {
+        dv
+    } else {
+        let lo = head(head(rs));
+        let hi1 = al_wrap((tail(head(rs)) + 1));
+        let n = dv.len();
+        let d1: Vec<i64> = if ((lo >= 0) && (lo < n)) {
+            i64_vec_set(dv, lo, al_wrap((al_vec_ref(dv, lo) + 1)))
+        } else {
+            dv
+        }; // !unique
+        xa_air_ra_rp_diff_rs(tail(rs), if ((hi1 >= 0) && (hi1 < n)) {
+            i64_vec_set(d1, hi1, al_wrap((al_vec_ref(d1, hi1) - 1)))
+        } else {
+            d1
+        })
+    }
+}
+
+/// True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
+/// (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
+/// safepoint.
+pub fn xa_air_ra_rp_scratch_iv_p(iv: Val) -> Val {
+    if (iv[2] >= 0) {
+        if iv[9].is_none() {
+            if xa_air_ra_iv_croot(iv).is_none() {
+                {
+                    let rk = xa_air_ra_rep_kind(iv[1]);
+                    (al_eq(rk, sym("raw-int")) || (al_eq(rk, sym("val")) && (iv[4].is_none() && iv[5].is_none())))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Difference vector of the live ranges of the intervals of `ivs` competing for the scratch registers.
+// local
+// !unique: dv: !i64-vec, -> !i64-vec
+fn xa_air_ra_rp_diff(ivs: Val, dv: Vec<i64>) -> Vec<i64> {
+    if ivs.is_none() {
+        dv
+    } else {
+        let iv = head(ivs);
+        xa_air_ra_rp_diff(tail(ivs), if al_truthy(&(xa_air_ra_rp_scratch_iv_p(iv))) {
+            xa_air_ra_rp_diff_rs(xa_air_ra_iv_ranges(iv), dv)
+        } else {
+            dv
+        })
+    }
+}
+
+/// Adds 1 at `lo` and -1 at `hi` of the difference vector `lm` (positions past it dropped).
+// local
+// !unique: lm: !i64-vec, -> !i64-vec
+fn xa_air_ra_rp_mark(lo: i64, hi: i64, lm: Vec<i64>) -> Vec<i64> {
+    let n = lm.len();
+    let l1: Vec<i64> = if ((lo >= 0) && (lo < n)) {
+        i64_vec_set(lm, lo, al_wrap((al_vec_ref(lm, lo) + 1)))
+    } else {
+        lm
+    }; // !unique
+    if ((hi >= 0) && (hi < n)) {
+        i64_vec_set(l1, hi, al_wrap((al_vec_ref(l1, hi) - 1)))
+    } else {
+        l1
+    }
+}
+
+/// Difference vector of the positions of the blocks of `ord` (spans `spans`) that lie inside a loop (depths `dv`).
+// local
+// !unique: lm: !i64-vec, -> !i64-vec
+fn xa_air_ra_rp_loop_marks(ord: Val, dv: Val, spans: Val, lm: Vec<i64>) -> Vec<i64> {
+    if ord.is_none() {
+        lm
+    } else {
+        let b = head(ord);
+        let sp = spans.get(b);
+        xa_air_ra_rp_loop_marks(tail(ord), dv, spans, if (sp.is_none() || (al_vec_ref(dv, b) < 1)) {
+            lm
+        } else {
+            xa_air_ra_rp_mark(head(sp), tail(sp), lm)
+        })
+    }
+}
+
+/// Replaces the difference vector `dv` in place by the prefix counts of the positions inside a loop (difference vector
+/// `lm`) where at least `thr` competing intervals are live.
+// local
+// !unique: dv: !i64-vec, -> !i64-vec
+fn xa_air_ra_rp_prefix(dv: Vec<i64>, lm: Val, p: i64, n: i64, cur: i64, lc: i64, acc: i64, thr: i64) -> Vec<i64> {
+    if (p >= n) {
+        dv
+    } else {
+        let c = al_wrap((cur + al_vec_ref(dv, p)));
+        let l = al_wrap((lc + al_vec_ref(lm, p)));
+        let a = (if ((c >= thr) && (l > 0)) { al_wrap((acc + 1)) } else { acc });
+        xa_air_ra_rp_prefix(i64_vec_set(dv, p, a), lm, al_wrap((p + 1)), n, c, l, a, thr)
+    }
+}
+
+/// Largest interval end of `ivs` (at least `m`).
+pub fn xa_air_ra_rp_max_end(ivs: Val, m: Val) -> Val {
+    if ivs.is_none() {
+        m
+    } else {
+        xa_air_ra_rp_max_end(tail(ivs), xa_air_ra_max2(m, head(ivs)[3]))
+    }
+}
+
+/// Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
+/// `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
+/// when no position does, `thr` is not positive or the function is empty.
+pub fn xa_air_ra_raw_pressure(ivs: Val, thr: Val, ord: Val, dv: Val, spans: Val) -> Val {
+    let maxp = xa_air_ra_rp_max_end(ivs, -1);
+    if ((thr <= 0) || (maxp < 0)) {
+        None
+    } else {
+        let n = al_wrap((maxp + 1));
+        let lm = xa_air_ra_rp_loop_marks(ord, dv, spans, vec![0; (n) as usize]);
+        let pre = xa_air_ra_rp_prefix(xa_air_ra_rp_diff(ivs, vec![0; (n) as usize]), lm, 0, n, 0, 0, 0, thr);
+        if (al_vec_ref(pre, maxp) == 0) {
+            None
+        } else {
+            pre
+        }
+    }
+}
+
+/// True when one of the ascending ranges `rs` holds a scratch-pressure position of the prefix counts `pre`.
+pub fn xa_air_ra_raw_hot_p(pre: Val, rs: Val) -> Val {
+    if rs.is_none() {
+        None
+    } else if al_truthy(&({
+        let n = pre.len();
+        let lo = head(head(rs));
+        let hi = xa_air_ra_min2(tail(head(rs)), al_wrap((n - 1)));
+        (
+            (lo >= 0) &&
+            (
+                (lo <= hi) &&
+                (al_wrap((al_vec_ref(pre, hi) - (if (lo > 0) { al_vec_ref(pre, al_wrap((lo - 1))) } else { 0 }))) > 0)
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_air_ra_raw_hot_p(pre, tail(rs))
+    }
+}
+
+/// Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
+/// `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
+/// raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
+/// cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
+pub fn xa_air_ra_lx_raw_pressure(ivs: Val, target: Val, allow_raw_root_p: Val, order: Val, blks: Val, spans: Val) -> Val {
+    if (al_truthy(&(allow_raw_root_p)) || spans.is_none()) {
+        None
+    } else {
+        let dv = xa_air_ra_loop_depths(order, blks);
+        if dv.is_none() {
+            None
+        } else {
+            xa_air_ra_raw_pressure(ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
+        }
+    }
+}
+
+/// ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first, then (its
+/// register taken) a free candidate, an occupant relocation or an eviction.
 pub fn xa_air_ra_lx_step_live(iv: Val, s: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
-    let e = iv[3];
     let rs = xa_air_ra_iv_ranges(iv);
     let cm = xa_air_ra_lx_clob_mask(iv, cx);
     let active = st[1];
     let names = cx[4];
     let fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], cmask);
-    if ((fi >= 0) && ((cm & al_wrap((1 << (fi & 63)))) == 0)) {
-        if al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, fi), rs, s))) {
-            xa_air_ra_lx_assign(iv, rs, fi, al_vec_ref(names, fi), st)
-        } else {
-            let alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
-            if (alt >= 0) {
-                xa_air_ra_lx_assign(iv, rs, alt, al_vec_ref(names, alt), st)
-            } else {
-                let wm = xa_air_ra_lx_weights(st);
-                let st1 = xa_air_ra_lx_with_weights(st, wm);
-                let iv_w = xa_air_ra_iv_density(iv, wm);
-                let fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None);
-                let ev = if (xa_air_ra_evict_one_w(fconf, e, iv_w, wm) >= 0) {
-                    fi
-                } else {
-                    xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_w, wm, -1, 0, -1)
-                };
-                xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st1)
-            }
-        }
+    if (!((fi >= 0) && ((cm & al_wrap((1 << (fi & 63)))) == 0))) {
+        xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st)
+    } else if al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, fi), rs, s))) {
+        xa_air_ra_lx_assign(iv, rs, fi, al_vec_ref(names, fi), st)
     } else {
-        xa_air_ra_lx_step_hints(iv, s, e, rs, cm, cands, cmask, cx, st)
+        let alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
+        let rl = (if (alt >= 0) { None } else { xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st) });
+        if (alt >= 0) {
+            xa_air_ra_lx_assign(iv, rs, alt, al_vec_ref(names, alt), st)
+        } else if (!rl.is_none()) {
+            rl
+        } else {
+            let wm = xa_air_ra_lx_weights(st);
+            let st1 = xa_air_ra_lx_with_weights(st, wm);
+            let e = iv[3];
+            let iv_w = xa_air_ra_iv_weight(iv[0], wm);
+            let iv_d = xa_air_ra_iv_density(iv, iv_w);
+            let fconf = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, None);
+            let ev = if (xa_air_ra_evict_one_w(fconf, s, e, iv_d, iv_w, wm) >= 0) {
+                fi
+            } else {
+                xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_d, iv_w, wm, -1, 0, -1)
+            };
+            xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st1)
+        }
     }
 }
 
 /// Hint tiers after the fixed hint: the tied source's register (a pure copy may also share it), then the secondary tie's
 /// (x86-64 commutative ops), then xa-air-ra-lx-step-rest.
-pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
+pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, rs: Val, cm: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
     let active = st[1];
     let loc_map = st[0];
     let names = cx[4];
@@ -1873,14 +2161,14 @@ pub fn xa_air_ra_lx_step_hints(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands:
             al_truthy(&(xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s)))) {
             xa_air_ra_lx_assign(iv, rs, t2i, al_vec_ref(names, t2i), st)
         } else {
-            xa_air_ra_lx_step_rest(iv, s, e, rs, cm, cands, cmask, cx, st)
+            xa_air_ra_lx_step_rest(iv, s, rs, cm, cands, cmask, cx, st)
         }
     }
 }
 
 /// Hint tiers after the ties: an edge-copy partner's register, the entry-parameter preference, then a free candidate,
-/// else density eviction or a spill.
-pub fn xa_air_ra_lx_step_rest(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
+/// else an occupant relocation, density eviction or a spill.
+pub fn xa_air_ra_lx_step_rest(iv: Val, s: Val, rs: Val, cm: Val, cands: Val, cmask: Val, cx: Val, st: Val) -> Val {
     let active = st[1];
     let names = cx[4];
     let idx_m = cx[5];
@@ -1895,13 +2183,16 @@ pub fn xa_air_ra_lx_step_rest(iv: Val, s: Val, e: Val, rs: Val, cm: Val, cands: 
             xa_air_ra_lx_assign(iv, rs, pf, al_vec_ref(names, pf), st)
         } else {
             let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0]);
+            let rl = (if (r >= 0) { None } else { xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st) });
             if (r >= 0) {
                 xa_air_ra_lx_assign(iv, rs, r, al_vec_ref(names, r), st)
+            } else if (!rl.is_none()) {
+                rl
             } else {
                 let wm = xa_air_ra_lx_weights(st);
                 let st1 = xa_air_ra_lx_with_weights(st, wm);
-                let iv_w = xa_air_ra_iv_density(iv, wm);
-                let ev = xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_w, wm, -1, 0, -1);
+                let iv_w = xa_air_ra_iv_weight(iv[0], wm);
+                let ev = xa_air_ra_lx_find_evict(cands, active, rs, s, cm, iv[3], xa_air_ra_iv_density(iv, iv_w), iv_w, wm, -1, 0, -1);
                 xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st1)
             }
         }
@@ -1919,12 +2210,14 @@ pub fn xa_air_ra_ls_loop(sorted_ivs: Val, cx: Val, st: Val) -> Val {
 
 /// Initial linear-scan state for `target` (one empty occupancy list per numbered register) with weight slot `wst`.
 pub fn xa_air_ra_lx_init_st(target: Val, wst: Val) -> Val {
+    let n = xa_air_ra_tgt_reg_names(target).len();
     vec![
         HashMap::new(),
-        xa_air_list_to_vec(xa_air_ra_lx_nils(xa_air_ra_tgt_reg_names(target).len(), None)),
+        xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)),
         None,
         wst,
-        0
+        0,
+        xa_air_list_to_vec(xa_air_ra_pa_rep(-1, n, None))
     ]
 }
 
@@ -3348,7 +3641,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
         );
         let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
-        let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true), xa_air_ra_lx_init_st(target, None));
+        let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, None, sorted_ivs), xa_air_ra_lx_init_st(target, None));
         let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
         xa_air_ra_finalize_frame_and_res_used(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], true, need_moves_p, st[4])
     } else {
@@ -3372,7 +3665,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
                 )
             );
             let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
-            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, mfn[3], mfn[2]]));
+            let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs), xa_air_ra_lx_init_st(target, vec![sym("lazy"), order, mfn[3], mfn[2]]));
             let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
             xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
         }
