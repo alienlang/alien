@@ -655,7 +655,13 @@ function xcaStepCmp(c, st, ins, idx) {
   } else if (al_truthy(xavStrStartsWithP(s, "tst"))) {
     return [c, xcbSetFlags(st, fs, xcaLogicSrc((al_truthy(same) ? a : xctAnd(a, b)))), 0n, null];
   } else {
-    return [c, xcbSetFlagsX(st, fs, xcbCmpSrc(a, b, same), ((va === null) ? null : cons(va, xctNn(b)))), 0n, null];
+    return [c, xcbSetFlagsXk(
+      st,
+      fs,
+      xcbCmpSrc(a, b, same),
+      ((va === null) ? null : cons(va, xctNn(b))),
+      xcbSmallK(b)
+    ), 0n, null];
   }
 }
 
@@ -1217,12 +1223,15 @@ function xcaPureTailP(c, i, n) {
 
 /** Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail). */
 /** @param {XaiCfgMap} c @param {bigint} idx @param {bigint} dec */
-function xcaCondOut(c, st, idx, dec, tgt) {
+function xcaCondOut(c, sts, idx, dec, tgt) {
   const local = al_bool((c.get("lmap") ?? null).has(tgt));
+  const st = head(sts);
   if ((dec === 0n)) {
     return [c, st, 0n, null];
+  } else if ((al_truthy(local) && (dec === 1n))) {
+    return [c, tail(sts), 2n, ((c.get("lmap") ?? null).get(tgt) ?? null)];
   } else if (al_truthy(local)) {
-    return [c, st, ((dec === 1n) ? 2n : 1n), ((c.get("lmap") ?? null).get(tgt) ?? null)];
+    return [xcbPropagate(c, ((c.get("lmap") ?? null).get(tgt) ?? null), tail(sts)), st, 0n, null];
   } else if ((stringp(tgt) && al_equal(xctRtKind(tgt), "abort"))) {
     return [c, st, ((dec === 1n) ? 3n : 0n), null];
   } else if (stringp(tgt)) {
@@ -1284,8 +1293,8 @@ function xcaStepCond(c, st, ins, idx) {
     c,
     (xcbWhere(c, idx) + ": " + al_str(op) + " on secret register x" + al_str(nth(1n, ins)) + " (secret branch)")
   )));
-  const st1 = (al_truthy(bc) ? xcbFallFacts(st, xcaCc(nth(1n, ins)), fl) : st);
-  return xcaCondOut(c1, st1, idx, dec, tgt);
+  const sts = (al_truthy(bc) ? xcbEdgeStates(st, xcaCc(nth(1n, ins)), fl) : cons(st, st));
+  return xcaCondOut(c1, sts, idx, dec, tgt);
 }
 
 /**

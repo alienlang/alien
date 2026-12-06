@@ -239,7 +239,7 @@ func xaBeA64RtVariadicP(rtName string) bool {
 
 // Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 func xaBeA64RtNogcP(rtName string) bool {
-	if alTruthy(xaWordRtNogcP(rtName)) {
+	if (alTruthy(xaWordRtNogcP(rtName)) || alTruthy(xaAirFfiNogcP(rtName))) {
 		return true
 	} else {
 		__xar_case_k := alLen(rtName)
