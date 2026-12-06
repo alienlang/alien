@@ -528,7 +528,11 @@
                      (run-a64-lib-case-flags t77 acr-comp alien-cli qemu "t47_acr_grpc_h2_tls" "4" 180 verbose
                        (list "--strict-types"))
                      (record-skip t77 "t47_acr_grpc_h2_tls [aarch64]: build/alien CLI not found")))
-              (t79 (run-a64-case t78 acr-comp qemu work-dir "t_r13_acr_switch_par" "O1" o1 nil w4 120 verbose))
+              (t78i (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t78 acr-comp alien-cli qemu "t_r16_acr_grpc_handler_isolation" "4" 180 verbose
+                        (list "--strict-types"))
+                      (record-skip t78 "t_r16_acr_grpc_handler_isolation [aarch64]: build/alien CLI not found")))
+              (t79 (run-a64-case t78i acr-comp qemu work-dir "t_r13_acr_switch_par" "O1" o1 nil w4 120 verbose))
               (t80 (run-a64-case t79 acr-comp qemu work-dir "t_r13_acr_switch_par" "O2" o2
                      (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w1) 120 verbose))
               (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))

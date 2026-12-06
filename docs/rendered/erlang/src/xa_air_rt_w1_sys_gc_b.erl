@@ -2941,17 +2941,28 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                     [k0, i64, ['+', ['+', live_k, [call, "rt_w1s_req_room", req]], 4096]],
                     [semi, i64, ['tc-load', 'semi-size']],
                     [k1, i64, ['+', ['if', ['u>', semi, k0], semi, k0], yz]],
-                    [pg_m, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]],
-                    [pg_n, i64, ['if', ['==', ['arch-id'], 1], -16384, -4096]],
-                    [keep0, i64, ['and', ['+', k1, pg_m], pg_n]],
+                    [
+                        keep0,
+                        i64,
+                        ['if', ['==', ['arch-id'], 1], ['and', ['+', k1, 16383], -16384], ['and', ['+', k1, 4095], -4096]]
+                    ],
                     [min_raw, i64, ['+', live_o, req]],
-                    [min_k, i64, ['and', ['+', min_raw, pg_m], pg_n]],
+                    [
+                        min_k,
+                        i64,
+                        [
+                            'if',
+                            ['==', ['arch-id'], 1],
+                            ['and', ['+', min_raw, 16383], -16384],
+                            ['and', ['+', min_raw, 4095], -4096]
+                        ]
+                    ],
                     [
                         cap_raw,
                         i64,
                         ['if', ['u>', 4294967296, ['+', yz, 16384]], ['-', 4294967296, ['+', yz, 16384]], 4294967296]
                     ],
-                    [cap0, i64, ['and', cap_raw, pg_n]],
+                    [cap0, i64, ['if', ['==', ['arch-id'], 1], ['and', cap_raw, -16384], ['and', cap_raw, -4096]]],
                     [cap, i64, ['if', ['u>', min_k, cap0], min_k, cap0]],
                     [keep1, i64, ['if', ['u<', keep0, cap], keep0, cap]],
                     [keep, i64, ['if', ['u<', keep1, min_k], min_k, keep1]]

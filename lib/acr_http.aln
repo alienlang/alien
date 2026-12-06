@@ -2207,11 +2207,11 @@
   ;; Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
   ;; already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
   ;; keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
-  (def- (https-conn-actor v w !e) ((cfd i64) (cert-der str) (priv-seed str)
+  (def- (https-conn-actor v w !e) ((cfd i64) (tcfg (? tls/TLSServerCfg))
                                    (handler (fn ((map sym v)) (map sym w) !e))
                                    (cfg (map sym i64)) (reaper (pid HttpsReaperMsg)))
                                   -> sym (!io !fs-ro !actors !e)
-    (let ((conn (tls/acr-tls-accept-fd cfd cert-der priv-seed (get cfg ':handshake-timeout-ms))))
+    (let ((conn (if (null tcfg) nil (tls/acr-tls-accept-fd-opts cfd tcfg (get cfg ':handshake-timeout-ms)))))
       (if (null conn)
         (progn
           (net/acr-tcp-close cfd)
@@ -2254,7 +2254,7 @@
 
   ;; Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
   ;; so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
-  (def- (https-reaper-loop v w !e) ((cert-der str) (priv-seed str)
+  (def- (https-reaper-loop v w !e) ((tcfg (? tls/TLSServerCfg))
                                     (handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
                                     (reaper-self (pid HttpsReaperMsg))
                                     (active (map (pid HttpConnMsg) i64))) -> sym (!io !fs-ro !actors !e)
@@ -2262,13 +2262,13 @@
       (cond
         ((and (pairp msg) (eq (car msg) 'accept-fd))
          (let* ((cfd (nth 1 msg))
-                (cpid (spawn (lambda () (https-conn-actor cfd cert-der priv-seed handler cfg reaper-self)) nil)))
+                (cpid (spawn (lambda () (https-conn-actor cfd tcfg handler cfg reaper-self)) nil)))
            (monitor cpid)
-           (https-reaper-loop cert-der priv-seed handler cfg reaper-self (put active cpid cfd))))
+           (https-reaper-loop tcfg handler cfg reaper-self (put active cpid cfd))))
         ((and (pairp msg) (eq (car msg) 'closed))
          (let* ((cpid (nth 1 msg))
                 (next-active (if (has active cpid) (del active cpid) active)))
-           (https-reaper-loop cert-der priv-seed handler cfg reaper-self next-active)))
+           (https-reaper-loop tcfg handler cfg reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'down))
          (let ((cpid (nth 1 msg))
                (reason (nth 2 msg)))
@@ -2277,19 +2277,19 @@
                (if (not (eq reason 'normal))
                  (net/acr-tcp-close (get active cpid))
                  nil)
-               (https-reaper-loop cert-der priv-seed handler cfg reaper-self (del active cpid)))
-             (https-reaper-loop cert-der priv-seed handler cfg reaper-self active))))
+               (https-reaper-loop tcfg handler cfg reaper-self (del active cpid)))
+             (https-reaper-loop tcfg handler cfg reaper-self active))))
         ((and (pairp msg) (eq (car msg) 'drain))
          (let ((next-active (reaper-drain active (nth 1 msg) nil (+ (sys-time-ns) 3000000000) nil)))
            (send (nth 2 msg) (list 'reaper-drained reaper-self))
-           (https-reaper-loop cert-der priv-seed handler cfg reaper-self next-active)))
+           (https-reaper-loop tcfg handler cfg reaper-self next-active)))
         ((and (pairp msg) (eq (car msg) 'stop))
          (reaper-kill-all active (map-keys active))
          (https-reaper-await-downs active (+ (sys-time-ns) 2000000000))
          (send (nth 1 msg) (list 'reaper-stopped reaper-self))
          'stopped)
         (t
-         (https-reaper-loop cert-der priv-seed handler cfg reaper-self active)))))
+         (https-reaper-loop tcfg handler cfg reaper-self active)))))
 
   ;; Supervised TCP accept loop handing each accepted socket to the HTTPS reaper. Only the raw accept
   ;; happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
@@ -2322,7 +2322,8 @@
                          ':max-keep-alive-requests (opt-i64 opts ':max-keep-alive-requests 1000)
                          ':handshake-timeout-ms (opt-i64 opts ':handshake-timeout-ms rd-tmo)))
                (poll-ms (opt-i64 opts ':accept-poll-ms 200))
-               (reaper (spawn (lambda () (https-reaper-loop cert-der priv-seed handler cfg (self) (map))) nil))
+               (tcfg (tls/acr-tls-server-cfg-opts cert-der priv-seed (map)))
+               (reaper (spawn (lambda () (https-reaper-loop tcfg handler cfg (self) (map))) nil))
                (specs (list (sup/acr-child-spec 'https-listener
                               (lambda () (https-accept-loop-actor lfd reaper poll-ms)))))
                (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
