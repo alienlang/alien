@@ -2,10 +2,11 @@
 -module(alien_mod).
 -export([xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
 
-%% Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+%% Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 %% or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 %% fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-%% T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
+%% T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
+%% T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
 % !caps: (!io !try)
 xan_run_self_test() ->
     T0 = sys_time_ns(),
@@ -35,6 +36,7 @@ xan_run_self_test() ->
     P24 = xan_st_t9b_eff_data_and_len_vecs(),
     P25 = xan_st_t9c_traits_constrained_generics(),
     P26 = xan_st_t11_int_num_modtraits_v2(),
+    P27 = xan_st_t12_sym_polyvec_refine(),
     Ok = case al_truthy(P1) of
         true ->
             case al_truthy(P2) of
@@ -83,7 +85,11 @@ xan_run_self_test() ->
                                                                                                                                                                                         true ->
                                                                                                                                                                                             case al_truthy(P24) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(P25) of true -> P26; false -> nil end;
+                                                                                                                                                                                                    case al_truthy(P25) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case al_truthy(P26) of true -> P27; false -> nil end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                             end;
                                                                                                                                                                                         false -> nil

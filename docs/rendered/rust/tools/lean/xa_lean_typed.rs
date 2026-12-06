@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -387,6 +387,26 @@ pub fn xal_vec_from_list_safe_p(kind: Val, lexpr: Val, maxcap: Val, vt: Val) -> 
     )
 }
 
+/// Is `isym < len(w)` known for some vector `w` proven to have the same length as `vexpr`?  This is
+/// what discharges a symbolic length index: the entry precondition `(= (len b) (len a))` puts `a`
+/// and `b` in the equal-length graph, so a bound proved against `a` also bounds `b`.
+// local
+fn xal_vt_lt_vlen_via_eq_p(vt: Val, isym: Val, vexpr: Val) -> Val {
+    xal_t12_lt_vlen_peer_p(xal_vt_get_list_k(vt, 5), vt, isym, vexpr)
+}
+
+/// Scans the recorded `< length` facts for one whose vector shares a proven length with `vexpr`.
+pub fn xal_t12_lt_vlen_peer_p(pairs: Val, vt: Val, isym: Val, vexpr: Val) -> Val {
+    if pairs.is_none() {
+        None
+    } else if (al_eq(head(head(pairs)), isym) &&
+        al_truthy(&(xal_vec_same_len_p(tail(head(pairs)), vexpr, vt)))) {
+        true
+    } else {
+        xal_t12_lt_vlen_peer_p(tail(pairs), vt, isym, vexpr)
+    }
+}
+
 /// Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
 pub fn xal_vec_idx_safe_p(vexpr: Val, iexpr: Val, vt: Val) -> Val {
     let ib = xal_expr_ibound(iexpr, vt);
@@ -401,7 +421,10 @@ pub fn xal_vec_idx_safe_p(vexpr: Val, iexpr: Val, vt: Val) -> Val {
             if (head(ib) >= 0) {
                 al_or(
                     (if (!vsym.is_none()) { xal_vt_is_lt_vlen_p(vt, iexpr, vsym) } else { None }),
-                    || (if (!lsym.is_none()) { xal_vt_is_lt_vlen_p(vt, iexpr, lsym) } else { None })
+                    || al_or(
+                        (if (!lsym.is_none()) { xal_vt_is_lt_vlen_p(vt, iexpr, lsym) } else { None }),
+                        || (if (!vsym.is_none()) { xal_vt_lt_vlen_via_eq_p(vt, iexpr, vsym) } else { None })
+                    )
                 )
             } else {
                 None
@@ -806,7 +829,8 @@ pub fn xal_utd_int_p(k: Val) -> Val {
 }
 
 /// May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
-/// unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+/// unvalidated value of the expected (non-bool) kind, a truthiness-only bool where the receiver re-taints it, or a
+/// closed symbol union into a closed symbol union, whose membership the receiver proves (xal-t12-symset-flow-ok-p).
 pub fn xal_kind_boundary_ok_p(actual: Val, expected: Val, allow_tbool: Val) -> Val {
     if (actual == expected) {
         true
@@ -817,16 +841,20 @@ pub fn xal_kind_boundary_ok_p(actual: Val, expected: Val, allow_tbool: Val) -> V
             } else {
                 None
             },
-            || if al_truthy(&(allow_tbool)) {
-                (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool")))
-            } else {
-                None
-            }
+            || al_or(
+                if al_truthy(&(allow_tbool)) {
+                    (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool")))
+                } else {
+                    None
+                },
+                || xal_t12_symset_flow_ok_p(xal_strip_utd(actual), expected)
+            )
         )
     }
 }
 
-/// Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise.
+/// Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
+/// closed symbol unions; nil otherwise.
 pub fn xal_kind_join(a: Val, b: Val) -> Val {
     if (a == b) {
         a
@@ -834,6 +862,8 @@ pub fn xal_kind_join(a: Val, b: Val) -> Val {
         a
     } else if (al_truthy(&(xal_utd_p(b))) && (tail(b) == a)) {
         b
+    } else if (al_truthy(&(xal_t12_symset_kind_p(a))) && al_truthy(&(xal_t12_symset_kind_p(b)))) {
+        xal_t12_symset_join(a, b)
     } else {
         None
     }
@@ -1494,7 +1524,9 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
 
 /// Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
 pub fn xal_typed_case_one_key(k: Val, svar: Val, sk: Val) -> Val {
-    if (al_eq(sk, sym("int")) && numberp(k) && al_truthy(&(xal_safe_const_for_cmp(k, None)))) {
+    if (al_truthy(&(xal_t12_symish_p(sk))) && al_truthy(&(xal_t12_sym_ok_p(k)))) {
+        concat("(", svar, " = (AVal.sym ", xal_lean_str(k.to_string()), "))")
+    } else if (al_eq(sk, sym("int")) && numberp(k) && al_truthy(&(xal_safe_const_for_cmp(k, None)))) {
         concat("(", svar, " = ", if (k < 0) {
             concat("(", k.to_string(), " : Int)")
         } else {
@@ -1594,13 +1626,17 @@ pub fn xal_typed_case(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val, 
             None
         } else {
             let sk = head(rs);
-            if (!(al_eq(sk, sym("int")) || al_eq(sk, sym("str")) || al_eq(sk, sym("bool")))) {
+            if (!(al_eq(sk, sym("int")) ||
+                al_eq(sk, sym("str")) ||
+                al_eq(sk, sym("bool")) ||
+                al_truthy(&(xal_t12_symish_p(sk))))) {
                 None
             } else {
                 let use_let = (!(symbolp(scrut) && vt.contains_key(scrut)));
                 let svar = (if al_truthy(&(use_let)) { "__xal_tc" } else { tail(rs) });
                 let sref = (if al_truthy(&(use_let)) { None } else { scrut });
-                let res = xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k);
+                let cls2 = (if symbolp(scrut) { xal_t12_case_exhaustive_else(clauses, sk) } else { clauses });
+                let res = xal_typed_case_clauses(cls2, svar, sref, sk, vt, tsigs, tenv, expected_k);
                 if res.is_none() {
                     None
                 } else if al_truthy(&(use_let)) {
@@ -3690,6 +3726,8 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
         cons(sym("bool"), "false")
     } else if stringp(expr) {
         cons(sym("str"), xal_lean_str(expr))
+    } else if (!xal_t12_symlit_name(expr).is_none()) {
+        cons(xal_t12_symset_kind(expr), concat("(AVal.sym ", xal_lean_str(xal_t12_symlit_name(expr)), ")"))
     } else if symbolp(expr) {
         let k = vt.get(expr);
         if (!k.is_none()) {

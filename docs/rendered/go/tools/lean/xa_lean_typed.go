@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -578,6 +578,26 @@ func xalVecFromListSafeP(kind any, lexpr any, maxcap any, vt any) any {
 	)
 }
 
+// Is `isym < len(w)` known for some vector `w` proven to have the same length as `vexpr`?  This is
+// what discharges a symbolic length index: the entry precondition `(= (len b) (len a))` puts `a`
+// and `b` in the equal-length graph, so a bound proved against `a` also bounds `b`.
+// local
+func xalVtLtVlenViaEqP(vt any, isym any, vexpr any) any {
+	return xalT12LtVlenPeerP(xalVtGetListK(vt, 5), vt, isym, vexpr)
+}
+
+// Scans the recorded `< length` facts for one whose vector shares a proven length with `vexpr`.
+func xalT12LtVlenPeerP(pairs any, vt any, isym any, vexpr any) any {
+	if (pairs == nil) {
+		return nil
+	} else if (alEq(alHead(alHead(pairs)), isym) &&
+		alTruthy(xalVecSameLenP(alTail(alHead(pairs)), vexpr, vt))) {
+		return true
+	} else {
+		return xalT12LtVlenPeerP(alTail(pairs), vt, isym, vexpr)
+	}
+}
+
 // Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
 func xalVecIdxSafeP(vexpr any, iexpr any, vt any) any {
 	ib := xalExprIbound(iexpr, vt)
@@ -597,7 +617,12 @@ func xalVecIdxSafeP(vexpr any, iexpr any, vt any) any {
 						return alOr(
 							alAnd((!(vsym == nil)), func() any { return xalVtIsLtVlenP(vt, iexpr, vsym) }),
 							func() any {
-								return alAnd((!(lsym == nil)), func() any { return xalVtIsLtVlenP(vt, iexpr, lsym) })
+								return alOr(
+									alAnd((!(lsym == nil)), func() any { return xalVtIsLtVlenP(vt, iexpr, lsym) }),
+									func() any {
+										return alAnd((!(vsym == nil)), func() any { return xalVtLtVlenViaEqP(vt, iexpr, vsym) })
+									},
+								)
 							},
 						)
 					},
@@ -995,7 +1020,8 @@ func xalUtdIntP(k any) any {
 }
 
 // May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
-// unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+// unvalidated value of the expected (non-bool) kind, a truthiness-only bool where the receiver re-taints it, or a
+// closed symbol union into a closed symbol union, whose membership the receiver proves (xal-t12-symset-flow-ok-p).
 func xalKindBoundaryOkP(actual any, expected any, allowTbool any) any {
 	return alOr(
 		alEqual(actual, expected),
@@ -1008,10 +1034,15 @@ func xalKindBoundaryOkP(actual any, expected any, allowTbool any) any {
 					},
 				),
 				func() any {
-					return alAnd(
-						allowTbool,
+					return alOr(
+						alAnd(
+							allowTbool,
+							func() any {
+								return (alEq(actual, alSym("tbool")) && alEq(expected, alSym("bool")))
+							},
+						),
 						func() any {
-							return (alEq(actual, alSym("tbool")) && alEq(expected, alSym("bool")))
+							return xalT12SymsetFlowOkP(xalStripUtd(actual), expected)
 						},
 					)
 				},
@@ -1020,7 +1051,8 @@ func xalKindBoundaryOkP(actual any, expected any, allowTbool any) any {
 	)
 }
 
-// Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise.
+// Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
+// closed symbol unions; nil otherwise.
 func xalKindJoin(a any, b any) any {
 	if alEqual(a, b) {
 		return a
@@ -1028,6 +1060,8 @@ func xalKindJoin(a any, b any) any {
 		return a
 	} else if (alTruthy(xalUtdP(b)) && alEqual(alTail(b), a)) {
 		return b
+	} else if (alTruthy(xalT12SymsetKindP(a)) && alTruthy(xalT12SymsetKindP(b))) {
+		return xalT12SymsetJoin(a, b)
 	} else {
 		return nil
 	}
@@ -1747,7 +1781,9 @@ func xalTypedCond(clauses any, vt any, tsigs any, tenv any, expectedK any) any {
 
 // Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
 func xalTypedCaseOneKey(k any, svar any, sk any) any {
-	if (alEq(sk, alSym("int")) && numberp(k) && alTruthy(xalSafeConstForCmp(k, nil))) {
+	if (alTruthy(xalT12SymishP(sk)) && alTruthy(xalT12SymOkP(k))) {
+		return alCat("(", svar, " = (AVal.sym ", xalLeanStr(alStr(k)), "))")
+	} else if (alEq(sk, alSym("int")) && numberp(k) && alTruthy(xalSafeConstForCmp(k, nil))) {
 		return alCat("(", svar, " = ", func() any { if (k < 0) { return alCat("(", alStr(k), " : Int)") }; return alCat("(", alStr(k), " : Int)") }(), ")")
 	} else if (alEq(sk, alSym("str")) && stringp(k)) {
 		return alCat("(", svar, " = ", xalLeanStr(k), ")")
@@ -1836,13 +1872,17 @@ func xalTypedCase(scrut any, clauses any, vt any, tsigs any, tenv any, expectedK
 			return nil
 		} else {
 			sk := alHead(rs)
-			if (!(alEq(sk, alSym("int")) || alEq(sk, alSym("str")) || alEq(sk, alSym("bool")))) {
+			if (!(alEq(sk, alSym("int")) ||
+				alEq(sk, alSym("str")) ||
+				alEq(sk, alSym("bool")) ||
+				alTruthy(xalT12SymishP(sk)))) {
 				return nil
 			} else {
 				useLet := (!(symbolp(scrut) && alHas(vt, scrut)))
 				svar := func() any { if alTruthy(useLet) { return "__xal_tc" }; return alTail(rs) }()
 				sref := func() any { if alTruthy(useLet) { return nil }; return scrut }()
-				res := xalTypedCaseClauses(clauses, svar, sref, sk, vt, tsigs, tenv, expectedK)
+				cls2 := func() any { if symbolp(scrut) { return xalT12CaseExhaustiveElse(clauses, sk) }; return clauses }()
+				res := xalTypedCaseClauses(cls2, svar, sref, sk, vt, tsigs, tenv, expectedK)
 				if (res == nil) {
 					return nil
 				} else if alTruthy(useLet) {
@@ -4166,6 +4206,8 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 		return alCons(alSym("bool"), "false")
 	} else if stringp(expr) {
 		return alCons(alSym("str"), xalLeanStr(expr))
+	} else if (!(xalT12SymlitName(expr) == nil)) {
+		return alCons(xalT12SymsetKind(expr), alCat("(AVal.sym ", xalLeanStr(xalT12SymlitName(expr)), ")"))
 	} else if symbolp(expr) {
 		k := alGet(vt, expr)
 		if (!(k == nil)) {

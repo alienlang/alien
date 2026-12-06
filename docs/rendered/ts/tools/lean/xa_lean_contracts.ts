@@ -1146,6 +1146,8 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
     return cons(sym("bool"), "false");
   } else if (stringp(expr)) {
     return cons(sym("str"), xalLeanStr(expr));
+  } else if ((!(xalT12SymlitName(expr) === null))) {
+    return cons(xalT12SymsetKind(expr), ("(AVal.sym " + xalLeanStr(xalT12SymlitName(expr)) + ")"));
   } else if (symbolp(expr)) {
     const k = vt.get(expr);
     if ((!(k === null))) {
@@ -1396,7 +1398,10 @@ export function xalContractProp(expr: unknown, vt: unknown, tsigs: unknown, tenv
           (!(r1 === null)) &&
           al_truthy((
             (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal")))
-              ? (al_equal(head(r0), head(r1)) ? xalComparisonKindP(hd, head(r0), tenv) : null)
+              ? al_or(
+                xalT12SymCmpOkP(head(r0), head(r1)),
+                () => (al_equal(head(r0), head(r1)) ? xalComparisonKindP(hd, head(r0), tenv) : null)
+              )
               : xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))
           )))) {
           const isFx = xalFxCmpOpP(hd);
@@ -1694,7 +1699,7 @@ export function xalTryEmitSpecTheorem(lname: unknown, nm: unknown, params: unkno
         const proofTac = (
           al_truthy(isRec)
             ? ("  fun_induction " + callRhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
-            : ("  " + xalFmtTryUnfolds(unfoldCallees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | grind (splits := 32)\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
+            : ("  " + xalFmtTryUnfolds(unfoldCallees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n" + "    | grind (splits := 32)\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
         );
         return ("set_option linter.unusedSimpArgs false in\n" + "theorem " + lname + "_spec" + sigBinders + " :\n" + "    let " + letBinder + " := " + callRhs + "\n" + "    " + ensProp + " := by\n" + proofTac + "#print axioms " + lname + "_spec\n\n");
       }

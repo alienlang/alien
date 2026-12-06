@@ -726,6 +726,10 @@
     ((eq expr t) (cons 'bool "true"))
     ((null expr) (cons 'bool "false"))
     ((stringp expr) (cons 'str (xal-lean-str expr)))
+    ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
+    ((not (null (xal-t12-symlit-name expr)))
+     (cons (xal-t12-symset-kind expr)
+           (cat "(AVal.sym " (xal-lean-str (xal-t12-symlit-name expr)) ")")))
     ((symbolp expr)
      (let ((k (get vt expr)))
        (if (not (null k))
@@ -898,8 +902,9 @@
                          r0a)))
               (if (and (not (null r0)) (not (null r1))
                        (if (or (eq hd 'eq) (eq hd 'equal))
-                         (and (equal (car r0) (car r1))
-                              (xal-comparison-kind-p hd (car r0) tenv))
+                         (or (xal-t12-sym-cmp-ok-p (car r0) (car r1))
+                             (and (equal (car r0) (car r1))
+                                  (xal-comparison-kind-p hd (car r0) tenv)))
                          (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))))
                 (let* ((is-fx (xal-fx-cmp-op-p hd))
                        (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (cdr r0)))
@@ -1124,6 +1129,11 @@
                                      "    first\n"
                                      "    | rfl\n"
                                      "    | omega\n"
+                                     ;; Unfold the fixnum-wrap constants before `omega`: a goal over
+                                     ;; `aFxWrap` of literals is closed arithmetic that `omega`
+                                     ;; cannot see through while `aFxModVal` stays opaque.
+                                     "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n"
+                                     "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n"
                                      "    | grind (splits := 32)\n"
                                      "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n"
                                      "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n"))))

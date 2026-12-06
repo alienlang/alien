@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a type variable and a length variable mix in one header, so `(vec a N)` is polymorphic in
+;; both its element type and its length.
+(def (zip a N) ((xs (vec a N)) (ys (vec a N))) -> (vec a N) xs)
+(def main () -> i64 (vec-ref (zip (vec 1 2 3) (vec 4 5 6)) 2))

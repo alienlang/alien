@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1278,11 +1278,13 @@ func xafCollectScopeTypes(items any, owner any, acc any) any {
 				)
 			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) &&
 				pairp(alTail(xs))) {
-				sname := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
+				hdrNd := xafItemNode(alHead(alTail(xs)))
+				sname := xafTypeHdrName(hdrNd)
+				tag := func() any { if (alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)) && pairp(alTail(alAt(hdrNd, 1)))) { return alSym("nominal-param") }; return alSym("nominal") }()
 				return xafCollectScopeTypes(
 					alTail(items),
 					owner,
-					func() any { if ((sname == nil) || alHas(acc, sname)) { return acc }; return alPut(acc, sname, alSym("nominal")) }(),
+					func() any { if ((sname == nil) || alHas(acc, sname)) { return acc }; return alPut(acc, sname, tag) }(),
 				)
 			} else {
 				return xafCollectScopeTypes(alTail(items), owner, acc)
@@ -1999,6 +2001,276 @@ func xafPushTypeItems(items any, tmap any, tps any, topP any, stk any) any {
 	}
 }
 
+// Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+func xafNominalEntryP(ent any) any {
+	return (alEq(ent, alSym("nominal")) || alEq(ent, alSym("nominal-param")))
+}
+
+// Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+func xafIsSingletonTypeP(nd any) any {
+	k := alAt(nd, 0)
+	if alEq(k, alSym("quote")) {
+		return alAnd(alEqual(alAt(nd, 1), "'"), func() any { return xafIsSymNode(xafItemNode(alAt(nd, 2))) })
+	} else if alEq(k, alSym("list")) {
+		items := alAt(nd, 1)
+		return alAnd(
+			pairp(items),
+			func() any {
+				return alAnd(
+					pairp(alTail(items)),
+					func() any {
+						return alAnd(
+							(alTail(alTail(items)) == nil),
+							func() any {
+								return alAnd(
+									alEqual(xafSymLow(xafItemNode(alHead(items))), "quote"),
+									func() any {
+										return xafIsSymNode(xafItemNode(alHead(alTail(items))))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Check whether any item in a union type arm list is a singleton symbol literal type.
+func xafItemsHaveSingletonTypeP(items [][]any) bool {
+	return xafAnyP(
+		items,
+		func(it any) any {
+			return xafIsSingletonTypeP(xafItemNode(it))
+		},
+	)
+}
+
+// Recognize built-in non-parameterized atomic base types valid as refinement bases.
+func xafIsAtomicBaseTypeP(s any) any {
+	return (alEqual(s, "i64") ||
+		alEqual(s, "int") ||
+		alEqual(s, "fixnum") ||
+		alEqual(s, "f64") ||
+		alEqual(s, "float") ||
+		alEqual(s, "num") ||
+		alEqual(s, "number") ||
+		alEqual(s, "str") ||
+		alEqual(s, "string") ||
+		alEqual(s, "bool") ||
+		alEqual(s, "boolean") ||
+		alEqual(s, "sym") ||
+		alEqual(s, "symbol") ||
+		alEqual(s, "bytes") ||
+		alEqual(s, "slice") ||
+		alEqual(s, "any"))
+}
+
+// Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+func xafIsTypeCtorHeadP(s any) any {
+	return (alEqual(s, "?") ||
+		alEqual(s, "list") ||
+		alEqual(s, "vec") ||
+		alEqual(s, "vector") ||
+		alEqual(s, "pvec") ||
+		alEqual(s, "map") ||
+		alEqual(s, "pair") ||
+		alEqual(s, "tuple") ||
+		alEqual(s, "future") ||
+		alEqual(s, "fn") ||
+		alEqual(s, "function") ||
+		alEqual(s, "values") ||
+		alEqual(s, "pid") ||
+		alEqual(s, "chan") ||
+		alEqual(s, "f64-vec") ||
+		alEqual(s, "i64-vec") ||
+		alEqual(s, "f32-vec") ||
+		alEqual(s, "i32-vec") ||
+		alEqual(s, "u8-vec"))
+}
+
+// Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+func xafIsRefinementBaseSymP(s any, tmap any) any {
+	return alAnd(
+		(!(s == nil)),
+		func() any {
+			return alAnd(
+				(alLen(s) > 0),
+				func() any {
+					return alAnd(
+						(!(alAt(s, 0) == 58)),
+						func() any {
+							return alAnd(
+								(!(alAt(s, 0) == 33)),
+								func() any {
+									return alAnd(
+										(!(alEqual(s, "or") ||
+											alTruthy(xafIsTypeCtorHeadP(s)) ||
+											alEqual(s, "quote") ||
+											alEqual(s, "quasiquote") ||
+											alEqual(s, "unquote") ||
+											alEqual(s, "unquote-splicing") ||
+											alEqual(s, "struct") ||
+											alEqual(s, "defstruct") ||
+											alEqual(s, "data") ||
+											alEqual(s, "type") ||
+											alEqual(s, "module") ||
+											alEqual(s, "import") ||
+											alEqual(s, "trait") ||
+											alEqual(s, "impl") ||
+											alEqual(s, "->") ||
+											alEqual(s, "nil") ||
+											alEqual(s, "t") ||
+											alEqual(s, "_"))),
+										func() any {
+											return func() any {
+												if ((!(tmap == nil)) && alHas(tmap, s)) {
+													ent := alGet(tmap, s)
+													if alEq(ent, alSym("nominal")) {
+														return true
+													} else if alEq(ent, alSym("nominal-param")) {
+														return nil
+													} else {
+														return (alLen(alAt(ent, 0)) == 0)
+													}
+												} else {
+													return true
+												}
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+// non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+// heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+func xafIsRefinementTypeP(nd any, tmap any) any {
+	return alAnd(
+		alEq(alAt(nd, 0), alSym("list")),
+		func() any {
+			return func() any {
+				items := alAt(nd, 1)
+				return alAnd(
+					pairp(items),
+					func() any {
+						return alAnd(
+							pairp(alTail(items)),
+							func() any {
+								return alAnd(
+									pairp(alTail(alTail(items))),
+									func() any {
+										return func() any {
+											base := xafItemNode(alHead(items))
+											binder := xafItemNode(alHead(alTail(items)))
+											preds := alTail(alTail(items))
+											return alAnd(
+												xafIsSymNode(base),
+												func() any {
+													return func() any {
+														bs := alAt(base, 2)
+														return alAnd(
+															xafIsRefinementBaseSymP(bs, tmap),
+															func() any {
+																return alAnd(
+																	xafIsSymNode(binder),
+																	func() any {
+																		return func() any {
+																			bnm := alAt(binder, 2)
+																			return alAnd(
+																				(!(alEqual(bnm, "nil"))),
+																				func() any {
+																					return alAnd(
+																						(!alTruthy(xafIsKwSymP(binder))),
+																						func() any {
+																							return alAnd(
+																								xafAllP(
+																									preds,
+																									func(it any) any {
+																										pnd := xafItemNode(it)
+																										return (alEq(alAt(pnd, 0), alSym("list")) && pairp(alAt(pnd, 1)))
+																									},
+																								),
+																								func() any {
+																									return alOr(
+																										xafIsAtomicBaseTypeP(bs),
+																										func() any {
+																											return alOr(
+																												((!(tmap == nil)) && alHas(tmap, bs)),
+																												func() any {
+																													return alAnd(
+																														xafItemsMentionSym(preds, bnm),
+																														func() any {
+																															return xafAllP(
+																																preds,
+																																func(it any) any {
+																																	ph := xafListHeadLow(xafItemNode(it))
+																																	return ((ph == nil) || (!alTruthy(xafIsTypeCtorHeadP(ph))))
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		}()
+																	},
+																)
+															},
+														)
+													}()
+												},
+											)
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+}
+
+// Check whether an untouched single-line CST node extends past the given column budget.
+func xafNodeOverColP(nd any, src any, limit any) any {
+	st := xafNodeStart(nd)
+	return alAnd(
+		(st >= 0),
+		func() any {
+			return alAnd(
+				(!(src == nil)),
+				func() any {
+					return func() any {
+						en := xafNodeEnd(nd)
+						col := xafNodeCol(nd)
+						nl := bytesFindByte(src, st, 10)
+						return (((nl < 0) || (nl >= en)) && (alWrap((col + alWrap((en - st)))) > limit))
+					}()
+				},
+			)
+		},
+	)
+}
+
 // Return true when a parameterized type alias body can expose a type argument at top-level position.
 func xafTypeAliasArgTopP(ebody any, etps any, ntmap any) any {
 	if alTruthy(xafIsSymNode(ebody)) {
@@ -2011,7 +2283,7 @@ func xafTypeAliasArgTopP(ebody any, etps any, ntmap any) any {
 			hs := alAt(hd, 2)
 			return (alEqual(hs, "or") ||
 				((!alTruthy(xafIsBuiltinTypeNameP(hs))) &&
-					(!((!(ntmap == nil)) && alEq(alGet(ntmap, hs), alSym("nominal"))))))
+					(!((!(ntmap == nil)) && alTruthy(xafNominalEntryP(alGet(ntmap, hs)))))))
 		}
 	} else {
 		return nil
@@ -2049,7 +2321,7 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, evars any, see
 				return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 			} else if ((!(tmap == nil)) && alHas(tmap, s)) {
 				ent := alGet(tmap, s)
-				if (alEq(ent, alSym("nominal")) || (alLen(alAt(ent, 0)) > 0)) {
+				if (alTruthy(xafNominalEntryP(ent)) || (alLen(alAt(ent, 0)) > 0)) {
 					return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
 				} else {
 					eowner := alAt(ent, 2)
@@ -2091,11 +2363,19 @@ func xafNodeHasBangTypeLoop(stk any, allTmaps any, hasExtImp any, evars any, see
 					hs := alAt(hdNd, 2)
 					if alTruthy(xafBangTypeSymP(hs)) {
 						return true
-					} else if (alEqual(hs, "struct") || alEqual(hs, "fn") || alEqual(hs, "function")) {
+					} else if (alEqual(hs, "struct") || alEqual(hs, "fn") || alEqual(hs, "function") || alEqual(hs, "quote")) {
 						return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen)
+					} else if alTruthy(xafIsRefinementTypeP(nd, tmap)) {
+						return xafNodeHasBangTypeLoop(
+							alCons([]any{hdNd, tmap, tps, topP}, rem),
+							allTmaps,
+							hasExtImp,
+							evars,
+							seen,
+						)
 					} else if ((!((!(tps == nil)) && alHas(tps, hs))) && (!(tmap == nil)) && alHas(tmap, hs)) {
 						ent := alGet(tmap, hs)
-						if alEq(ent, alSym("nominal")) {
+						if alTruthy(xafNominalEntryP(ent)) {
 							return xafNodeHasBangTypeLoop(
 								xafPushTypeItems(args, tmap, tps, nil, rem),
 								allTmaps,
@@ -2315,6 +2595,11 @@ func xafMkSymItem(name any) any {
 // Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
 func xafMkListNode(items any, trail any) any {
 	return []any{alSym("list"), items, trail, -1, -1, -1}
+}
+
+// Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+func xafMkTypeOrNode(items any, trail any) any {
+	return []any{alSym("list"), items, trail, -1, -1, -1, alSym("type-or")}
 }
 
 // Split a non-empty list into its leading prefix elements and its final element.

@@ -3317,15 +3317,17 @@ function xalTypeExprListP(xs, tmap, allowBang) {
 }
 
 /** Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types. */
-function xalOrMemberListEffP(xs, tmap, epset, hasNonNil) {
+function xalOrMemberListEffP(xs, tmap, epset, hasNonNil, inArg) {
   if ((xs === null)) {
     return hasNonNil;
   } else if ((!pairp(xs))) {
     return null;
   } else if ((head(xs) === null)) {
-    return xalOrMemberListEffP(tail(xs), tmap, epset, hasNonNil);
+    return xalOrMemberListEffP(tail(xs), tmap, epset, hasNonNil, inArg);
+  } else if ((!(xalT12SymlitName(head(xs)) === null))) {
+    return ((inArg === null) ? xalOrMemberListEffP(tail(xs), tmap, epset, true, inArg) : null);
   } else if (al_truthy(xalTypeExprPWithEff(head(xs), tmap, epset, null, true))) {
-    return xalOrMemberListEffP(tail(xs), tmap, epset, true);
+    return xalOrMemberListEffP(tail(xs), tmap, epset, true, inArg);
   } else {
     return null;
   }
@@ -3442,14 +3444,16 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
     const hasBang = xalSymBangP(hd);
     const s = xalUnbangTypeStr(hd);
     const n = xalProperListLen(args);
-    if (al_truthy(hasBang)) {
+    if (al_eq(hd, sym("quote"))) {
+      return (al_bool((inArg === null)) && al_bool((!(xalT12SymlitName(expr) === null))));
+    } else if (al_truthy(hasBang)) {
       return (
         al_truthy(allowBang)
           ? (al_equal(s, "vec") ? ((n === 1n) ? xalTypeExprPWithEff(head(args), tmap, epset, null, true) : ((n === 2n) ? (
             al_truthy(xalTypeExprPWithEff(head(args), tmap, epset, null, true))
-              ? xalVecLenLitP(head(tail(args)))
+              ? xalT12VlenSlotOkP(head(tail(args)), tmap)
               : null
-          ) : null)) : (al_truthy(xalPackedVecBaseP(s)) ? ((n === 1n) ? xalVecLenLitP(head(args)) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalTypeExprListEffP(args, tmap, epset, null) : null) : null)))
+          ) : null)) : (al_truthy(xalPackedVecBaseP(s)) ? ((n === 1n) ? xalT12VlenSlotOkP(head(args), tmap) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalTypeExprListEffP(args, tmap, epset, null) : null) : null)))
           : null
       );
     } else if (al_equal(s, "vec")) {
@@ -3458,14 +3462,14 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
       } else if ((n === 2n)) {
         return (
           al_truthy(xalTypeExprPWithEff(head(args), tmap, epset, null, true))
-            ? xalVecLenLitP(head(tail(args)))
+            ? xalT12VlenSlotOkP(head(tail(args)), tmap)
             : null
         );
       } else {
         return null;
       }
     } else if (al_truthy(xalPackedVecBaseP(s))) {
-      return ((n === 1n) ? xalVecLenLitP(head(args)) : null);
+      return ((n === 1n) ? xalT12VlenSlotOkP(head(args), tmap) : null);
     } else if ((al_equal(s, "list") ||
       al_equal(s, "pvec") ||
       al_equal(s, "?") ||
@@ -3473,7 +3477,7 @@ function xalTypeExprPWithEff(expr, tmap, epset, allowBang, inArg) {
       al_equal(s, "pid"))) {
       return ((n === 1n) ? xalTypeExprPWithEff(head(args), tmap, epset, null, true) : null);
     } else if (al_equal(s, "or")) {
-      return ((n >= 2n) ? xalOrMemberListEffP(args, tmap, epset, null) : null);
+      return ((n >= 2n) ? xalOrMemberListEffP(args, tmap, epset, null, inArg) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xalTypeExprListEffP(args, tmap, epset, null) : null);
     } else if (al_equal(s, "tuple")) {

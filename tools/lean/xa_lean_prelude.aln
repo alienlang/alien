@@ -39,6 +39,9 @@
               (s (xal-unbang-type-str hd))
               (b1 (fx- budget 1)))
          (cond
+           ;; Wave-T12 #4: a singleton symbol literal type is ATOMIC.  Its quoted symbol is a datum,
+           ;; not a type argument, so descending into it would read a type alias that is not there.
+           ((eq hd 'quote) (cons t (cons ty b1)))
            ((equal s "?")
             (if (not (fx= n 1))
               (cons nil (cat "Type error: nullable type ? expects 1 type argument, got " (str n)))
@@ -591,7 +594,8 @@
 
 ;; Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records.
 (def xal-verify-purity-and-parse (forms0)
-  (xal-let-ok ((forms (xal-expand-type-aliases forms0)))
+  (xal-let-ok ((t12forms (xal-t12-desugar-forms forms0))
+               (forms (xal-expand-type-aliases t12forms)))
     (let* ((tmap (xal-collect-type-names-loop forms (map)))
            (ae (xal-collect-allowed-ops-loop forms tmap (map) (map) nil))
            (allowed (at ae 0))

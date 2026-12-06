@@ -99,14 +99,16 @@ def xar_erl_has_any_type_p(ptypes):
 # Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
     _fn_sym, raw_fn, tparams0 = xar_split_fn_hdr(head(tail(form)))
-    tparams, evars = xar_partition_tparams(tparams0)
+    tparams_all, evars = xar_partition_tparams(tparams0)
+    lenvs = xar_t12_len_tparams(form, tparams_all)
+    tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None)
     params = head(tail(tail(form)))
     rest = tail(tail(tail(form)))
     kw = xar_erl_env_kw(env0)
     cm = xar_erl_env_curmod(env0)
     fn_name = xar_erl_flat_fn_name(raw_fn, cm, kw, stbl)
     mod_ctx = xar_env_to_mod_ctx(xar_env_with_mod(xar_env_empty("py"), cm, xar_erl_env_aliases(env0), xar_erl_env_unqual(env0)))
-    tpset = (None if (tparams is None) else xar_tparam_strs_to_set(tparams, {}))
+    tpset = xar_t12_tpset_with_lens((None if (tparams is None) else xar_tparam_strs_to_set(tparams, {})), lenvs)
     evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
     stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")
@@ -739,9 +741,14 @@ def xar_erl_render_type_alias(form, env, stbl, doc, annotate, pos_key):
     tvars = xar_erl_alias_tparams_vars(tparams, target_ty, None)
     rhs = xar_erl_render_type(target_ty, env, stbl_tp, tpset)
     ann = (xar_erl_annotate_line(form) if al_truthy(annotate) else "")
+    note = (
+        ("% " + xar_t12_refine_note(target_ty) + "\n")
+        if al_truthy(xar_t12_refine_p(target_ty, stbl, xar_env_to_mod_ctx(env)))
+        else ""
+    )
     spos = (None if (stbl is None) else stbl.get("__erl_safe_pos"))
     pfx = ("-type " if ((not (spos is None)) and (pos_key in spos)) else "%% -type ")
-    return (ann + doc + pfx + tatom + "(" + string_join(tvars, ", ") + ") :: " + rhs + ".\n\n")
+    return (ann + doc + note + pfx + tatom + "(" + string_join(tvars, ", ") + ") :: " + rhs + ".\n\n")
 
 # Apply (import ...) to Erlang env
 def xar_erl_env_apply_import(env, f, stbl):

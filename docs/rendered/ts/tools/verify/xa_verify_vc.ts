@@ -288,7 +288,8 @@ export function xanIdsKey(ids: unknown, acc: unknown): unknown {
 }
 
 /** Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind. */
-export function xanStApp(st: unknown, opKey: unknown, op: unknown, argIds: unknown, kind: unknown): unknown {
+export function xanStApp(st: unknown, opKey: unknown, op: unknown, argIds: unknown, kind0: unknown): unknown {
+  const kind = xanT12TermKindView(kind0);
   const key = (opKey + ":" + formatSexp(kind) + "(" + xanIdsKey(argIds, null) + ")");
   return xanStAllocCached(st, key, [sym("app"), op, argIds, kind]);
 }
@@ -994,8 +995,9 @@ export function xanBindTparams(tps: unknown, ks: unknown, m: unknown): unknown {
  * Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
  * binds through its validated shape; trust is tracked on values, never inside type arguments).
  */
-export function xanUnifyOne(fty: unknown, ak0: unknown, tpSet: unknown, bind: unknown): unknown {
+export function xanUnifyOne(fty0: unknown, ak0: unknown, tpSet: unknown, bind: unknown): unknown {
   const ak = xanStripUtd(ak0);
+  const fty = xanT12FtyBase(fty0);
   if ((symbolp(fty) && tpSet.has(fty))) {
     if (bind.has(fty)) {
       const prev = bind.get(fty);
@@ -1706,6 +1708,8 @@ export function xanKindDecidableEqP(k: unknown, smap: unknown, dmap: unknown, se
     al_eq(k, sym("i32vec")) ||
     al_eq(k, sym("u8vec")))) {
     return true;
+  } else if (al_truthy(xanT12SymsetKP(k))) {
+    return true;
   } else if ((al_eq(k, sym("float")) ||
     al_eq(k, sym("num")) ||
     al_eq(k, sym("f32vec")) ||
@@ -1768,17 +1772,24 @@ export function xanKindRuntimeEqualP(k: unknown): unknown {
   return al_or(
     xanIntKP(k),
     () => (
-      al_eq(k, sym("bool")) ||
-      (
-        al_eq(k, sym("str")) ||
-        (
-          al_eq(k, sym("sym")) ||
-          (
-            al_eq(k, sym("empty-list")) ||
-            (al_eq(k, sym("i64vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
-          )
+      al_eq(k, sym("bool"))
+        ? true
+        : (
+          al_eq(k, sym("str"))
+            ? true
+            : (
+              al_eq(k, sym("sym"))
+                ? true
+                : (
+                  al_eq(k, sym("empty-list"))
+                    ? true
+                    : al_or(
+                      xanT12SymsetKP(k),
+                      () => (al_eq(k, sym("i64vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
+                    )
+                )
+            )
         )
-      )
     )
   );
 }
@@ -1837,7 +1848,7 @@ export function xanVcCondEqBrs(brs: unknown, tacc: unknown, facc: unknown): unkn
       );
     } else if ((((al_eq(ka, sym("bool")) || al_eq(ka, sym("null"))) &&
         (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")))) ||
-      (al_eq(ka, sym("sym")) && al_eq(kb, sym("sym"))))) {
+      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))))) {
       return xanVcCondEqBrs(tail(brs), cons(xanStAddTeq(st0, a, v2), tacc), cons(xanStAddTne(st0, a, v2), facc));
     } else {
       return cons(
@@ -1861,7 +1872,9 @@ export function xanAllNonnullValidatedP(ks: unknown): unknown {
 
 /** Return true if a validated kind can never hold runtime nil (so (null x) is always false). */
 export function xanNonnullValidatedKindP(k: unknown): unknown {
-  if ((al_truthy(xanIntKP(k)) ||
+  if (al_truthy(xanT12SymsetKP(k))) {
+    return true;
+  } else if ((al_truthy(xanIntKP(k)) ||
     al_eq(k, sym("num")) ||
     al_eq(k, sym("float")) ||
     al_eq(k, sym("str")) ||
@@ -2082,6 +2095,8 @@ export function xanPredKindMatch(op: unknown, k: unknown): unknown {
   } else if (al_eq(op, sym("symbolp"))) {
     if (al_eq(k, sym("sym"))) {
       return sym("yes");
+    } else if (al_truthy(xanT12SymsetKP(k))) {
+      return sym("yes");
     } else if (al_eq(k, sym("bool"))) {
       return sym("maybe");
     } else {
@@ -2279,6 +2294,8 @@ export function xanKindDisjointTag(k: unknown): unknown {
   } else if (al_eq(k, sym("str"))) {
     return 2n;
   } else if (al_eq(k, sym("sym"))) {
+    return 3n;
+  } else if (al_truthy(xanT12SymsetKP(k))) {
     return 3n;
   } else if (al_eq(k, sym("float"))) {
     return 4n;
@@ -3774,7 +3791,7 @@ export function xanVcAllocAdtFields(pats: unknown, fks: unknown, st: unknown, ac
     return cons(reverse(acc), st);
   } else {
     const fk = head(fks);
-    const ar = xanStAllocFresh(st, [sym("var"), "__adt_f", fk]);
+    const ar = xanStAllocFresh(st, [sym("var"), "__adt_f", xanT12TermKindView(fk)]);
     return xanVcAllocAdtFields(tail(pats), tail(fks), tail(ar), cons(head(ar), acc));
   }
 }
