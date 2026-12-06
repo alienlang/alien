@@ -145,7 +145,10 @@
          (a (approximate sin500))
          (b (ok (c/cheb-from-fn cos20 -1.0 1.0 ep l)))
          (d (ok (c/cheb-from-fn sin10 -1.0 1.0 ep l))))
-    (and (or (and (fx<= (len (c/chebfun-coeffs a)) 700) (fx<= (len (c/chebfun-coeffs b)) 60)
+    ;; For sin(500x), f' = 500 turns the 1-ULP rounding of the cos-computed Lobatto nodes into ~5e-14 of sample
+    ;; noise next to the chop threshold, so node rounding sets the count (652 or 742 across exp.ml.math_pure cos
+    ;; versions); 800 keeps that slack while still catching the old bloat of over a thousand coefficients.
+    (and (or (and (fx<= (len (c/chebfun-coeffs a)) 800) (fx<= (len (c/chebfun-coeffs b)) 60)
                   (fx<= (len (c/chebfun-coeffs d)) 45)) (error "adaptive tail bloat"))
          (approximation-check a sin500 0 1.0e-13)
          (approximation-check b cos20 0 1.0e-14)
