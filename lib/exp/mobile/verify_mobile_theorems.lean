@@ -227,6 +227,165 @@ theorem mob_lazy_window_runway (total viewport h scale overscan raw : Int)
 -- Keep the tight remaining-budget fixture in step with the runtime gate.
 #guard window 500 4048 16 16 64 1600 == (99, 355)
 
+-- =============================================================================
+-- Wave 3 Core Invariants (docs/EXP-MOBILE-WAVE3.md §A.4, §A.5.3, §A.5.4)
+-- =============================================================================
+
+/-- Profile-gated AMEV event admission matching am_profile_event_admitted.
+    Event kind 10 is a permanent reserved hole across ALL profiles. -/
+def eventKindAdmitted (profile kind : Nat) : Bool :=
+  if kind == 10 then false
+  else if profile == 0 then
+    kind >= 1 && kind <= 9
+  else if profile == 1 then
+    (kind >= 1 && kind <= 9) || (kind >= 11 && kind <= 16)
+  else false
+
+/-- Theorem 1 (Wave 3 §A.4): Event kind 10 is permanently rejected in every profile. -/
+theorem wave3_event10_permanent_hole (profile : Nat) :
+    eventKindAdmitted profile 10 = false := by
+  simp [eventKindAdmitted]
+
+/-- Theorem 2 (Wave 3 §A.2): Legacy profile admits strictly kinds 1..9 (never Wave 3 11..16). -/
+theorem wave3_legacy_rejects_wave3_events (kind : Nat) (h : kind >= 10) :
+    eventKindAdmitted 0 kind = false := by
+  simp only [eventKindAdmitted]
+  split
+  · rfl
+  · simp; omega
+
+/-- Batch admission rule for AM_EV_DEEP_LINK (kind = 15): if any record is a deep link,
+    the batch must be a singleton (length == 1). -/
+def batchAdmitsDeepLink (kinds : List Nat) : Bool :=
+  if kinds.contains 15 then kinds.length == 1 else true
+
+/-- Theorem 3 (Wave 3 §A.5.4): Any admitted batch containing AM_EV_DEEP_LINK has length 1. -/
+theorem wave3_deeplink_singleton_required (kinds : List Nat)
+    (hHas : kinds.contains 15 = true)
+    (hAdm : batchAdmitsDeepLink kinds = true) :
+    kinds.length = 1 := by
+  simp only [batchAdmitsDeepLink] at hAdm
+  rw [hHas] at hAdm
+  simp at hAdm
+  exact hAdm
+
+/-- Wave 3 atomic [VIEWPORT, INSETS] staging model matching am_runtime.c commit/abort. -/
+structure EnvState where
+  envGen : Nat
+  safeL  : Nat
+  safeR  : Nat
+  kbBot  : Nat
+  deriving DecidableEq
+
+structure StagedApp where
+  committed : EnvState
+  pending   : Option EnvState
+
+def stagePairedInsets (s : StagedApp) (next : EnvState) : StagedApp :=
+  { s with pending := some next }
+
+def commitApp (s : StagedApp) : StagedApp :=
+  match s.pending with
+  | some p => { committed := p, pending := none }
+  | none   => s
+
+def abortApp (s : StagedApp) : StagedApp :=
+  { s with pending := none }
+
+/-- Theorem 4 (Wave 3 §A.5.3): Staging paired insets followed by commit updates
+    committed state atomically and clears pending; abort leaves committed untouched. -/
+theorem wave3_insets_commit_abort_safety (s : StagedApp) (next : EnvState) :
+    (commitApp (stagePairedInsets s next)).committed = next ∧
+    (commitApp (stagePairedInsets s next)).pending = none ∧
+    (abortApp (stagePairedInsets s next)).committed = s.committed ∧
+    (abortApp (stagePairedInsets s next)).pending = none := by
+  simp [stagePairedInsets, commitApp, abortApp]
+
+/-- Wave 3 offered root rect computation (clamped non-negative inside viewport). -/
+def offeredWidth (vpW safeL safeR : Int) : Int :=
+  max 0 (vpW - safeL - safeR)
+
+def offeredHeight (vpH safeT safeB kbBot : Int) : Int :=
+  max 0 (vpH - safeT - max safeB kbBot)
+
+/-- Theorem 5 (Wave 3 §A.5.3): Offered root rect is always non-negative and never
+    exceeds the viewport dimensions for non-negative viewport and insets. -/
+theorem wave3_offered_root_rect_bounds (vpW vpH safeL safeR safeT safeB kbBot : Int)
+    (hW : 0 ≤ vpW) (hH : 0 ≤ vpH)
+    (hL : 0 ≤ safeL) (hR : 0 ≤ safeR) (hT : 0 ≤ safeT) (hB : 0 ≤ safeB) (hK : 0 ≤ kbBot) :
+    0 ≤ offeredWidth vpW safeL safeR ∧ offeredWidth vpW safeL safeR ≤ vpW ∧
+    0 ≤ offeredHeight vpH safeT safeB kbBot ∧ offeredHeight vpH safeT safeB kbBot ≤ vpH := by
+  simp only [offeredWidth, offeredHeight, Int.max_def]
+  split <;> (try split) <;> (try split) <;> omega
+
+-- =============================================================================
+-- Direct Native ARM64 AOT Invariants (lib/exp/mobile/aot_arm64*.aln)
+-- =============================================================================
+
+/-- 16-byte stack frame alignment matching align16 in aot_arm64_mir.aln. -/
+def arm64Align16 (n : Nat) : Nat :=
+  let r := n % 16
+  if r == 0 then n else n + (16 - r)
+
+def arm64FrameBytes (maxSlots : Nat) : Nat :=
+  arm64Align16 (maxSlots * 8) + 64
+
+/-- Theorem 6 (ARM64 AAPCS64): Every compiled function frame is 16-byte aligned,
+    at least 64 bytes (save area), and strictly covers all local slots + save area. -/
+theorem arm64_frame_align16_safe (maxSlots : Nat) :
+    arm64FrameBytes maxSlots % 16 = 0 ∧
+    arm64FrameBytes maxSlots ≥ maxSlots * 8 + 64 ∧
+    arm64FrameBytes maxSlots ≥ 64 := by
+  simp only [arm64FrameBytes, arm64Align16]
+  by_cases h : (maxSlots * 8) % 16 = 0
+  · simp [h]; omega
+  · have hb : ((maxSlots * 8) % 16 == 0) = false := beq_false_of_ne h
+    simp [hb]; omega
+
+/-- Theorem 7 (ARM64 Inline 59-bit I_MOB Overflow Check): For any integer sum,
+    our inline ARM64 tagged result r = sum * 8 satisfies the 61-bit signed bound
+    [-2^61, 2^61 - 8] (checked via ASR #61 + 1 <= 1) iff sum is in the exact
+    59-bit I_MOB range [-2^58, 2^58 - 1], and preserves AM_TAG_FIXNUM = 0. -/
+theorem arm64_i59_tagged_overflow_exact (sum : Int) :
+    let r := sum * 8
+    ((-(2 ^ 61 : Int) ≤ r ∧ r ≤ (2 ^ 61 : Int) - 8) ↔
+     (-(2 ^ 58 : Int) ≤ sum ∧ sum ≤ (2 ^ 58 : Int) - 1)) ∧
+    r % 8 = 0 := by
+  constructor
+  · constructor <;> intro h <;> omega
+  · omega
+
+/-- Runtime struct type_tag formula matching aot_c11.aln, aot_arm64_mir.aln & am_vm.c. -/
+def runtimeStructTag (tidx cid : Nat) : Nat :=
+  let tid := if tidx == 32512 || tidx == 32000 then tidx else tidx + 1
+  tid * 65536 + cid
+
+/-- Theorem 8 (ARM64 Struct Tag Safety): User struct tags (tidx < 31999, cid < 65536)
+    are injective and never collide with system Event (32000) or Effect (32512) tags. -/
+theorem arm64_runtime_struct_tag_safe (t1 c1 t2 c2 : Nat)
+    (ht1 : t1 < 31999) (hc1 : c1 < 65536) (ht2 : t2 < 31999) (hc2 : c2 < 65536) :
+    (runtimeStructTag t1 c1 = runtimeStructTag t2 c2 → t1 = t2 ∧ c1 = c2) ∧
+    runtimeStructTag t1 c1 / 65536 ≠ 32000 ∧
+    runtimeStructTag t1 c1 / 65536 ≠ 32512 := by
+  have h1 : runtimeStructTag t1 c1 = (t1 + 1) * 65536 + c1 := by
+    simp only [runtimeStructTag]
+    have : (t1 == 32512 || t1 == 32000) = false := by
+      cases h : (t1 == 32512) <;> cases h' : (t1 == 32000) <;> simp_all <;> omega
+    simp [this]
+  have h2 : runtimeStructTag t2 c2 = (t2 + 1) * 65536 + c2 := by
+    simp only [runtimeStructTag]
+    have : (t2 == 32512 || t2 == 32000) = false := by
+      cases h : (t2 == 32512) <;> cases h' : (t2 == 32000) <;> simp_all <;> omega
+    simp [this]
+  rw [h1, h2]
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+/-- Theorem 9 (ARM64 AmAotVTable Relocation Bounds): All 6 pointer relocation
+    offsets (16, 32, 40, 48, 56, 64) are 8-byte aligned and fit inside 72 bytes. -/
+theorem arm64_vtable_offsets_valid :
+    [16, 32, 40, 48, 56, 64].all (fun off => off % 8 == 0 && off + 8 <= 72) = true := by
+  decide
+
 #print axioms clamp_bounds
 #print axioms max_rows_nonneg
 #print axioms visible_order
@@ -237,5 +396,14 @@ theorem mob_lazy_window_runway (total viewport h scale overscan raw : Int)
 #print axioms mob_lazy_success_bounds
 #print axioms mob_lazy_surface_runway
 #print axioms mob_lazy_window_runway
+#print axioms wave3_event10_permanent_hole
+#print axioms wave3_legacy_rejects_wave3_events
+#print axioms wave3_deeplink_singleton_required
+#print axioms wave3_insets_commit_abort_safety
+#print axioms wave3_offered_root_rect_bounds
+#print axioms arm64_frame_align16_safe
+#print axioms arm64_i59_tagged_overflow_exact
+#print axioms arm64_runtime_struct_tag_safe
+#print axioms arm64_vtable_offsets_valid
 
 end AlienMobile
