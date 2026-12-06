@@ -1647,6 +1647,7 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_x64_tmpl_pal.aln",
         "src/xa_air_opt.aln",
         "src/xa_air_opt_airh.aln",
+        "src/xa_air_opt_sroa.aln",
         "src/xa_air_opt_airl_a.aln",
         "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_loop.aln",

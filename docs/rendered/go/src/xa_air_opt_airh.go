@@ -2624,7 +2624,7 @@ func xaAirOptHInlineParamsOkP(params any, valtbl any) any {
 	}
 }
 
-// Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
+// Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`).
 func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 	if (args == nil) {
 		return true
@@ -2632,7 +2632,11 @@ func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 		a := alHead(args)
 		if alEq(xaAirVOpTag(a), alSym("imm-data")) {
 			dk := alGet(dataKinds, alStr(xaAirVOpArg1(a)))
-			if (alEqual(dk, "string") || alEqual(dk, "symbol") || alEqual(dk, "bigint") || alEqual(dk, "vec")) {
+			if (alEqual(dk, "string") ||
+				alEqual(dk, "symbol") ||
+				alEqual(dk, "bigint") ||
+				alEqual(dk, "vec") ||
+				(alEqual(dk, "f64") && alTruthy(alGet(dataKinds, alSym("rt-ok"))))) {
 				return xaAirOptHInlineDataOkP(alTail(args), dataKinds)
 			} else {
 				return nil
@@ -2757,7 +2761,7 @@ func xaAirOptHInlineDirCallOkP(opstr any, calleeName any, valtbl any, dataKinds 
 	)
 }
 
-// True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+// True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
 // `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 func xaAirOptHInlineCallRtOkP(ins any, valtbl any, dataKinds any, args any, attrs any, facts any, dsts any) any {
 	return alAnd(
@@ -2767,7 +2771,7 @@ func xaAirOptHInlineCallRtOkP(ins any, valtbl any, dataKinds any, args any, attr
 				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
 				func() any {
 					return alAnd(
-						xaAirOptHInlineLeafRtP(alStr(xaAirVOpArg1(alHead(args)))),
+						xaAirOptSroaInlRtP(alStr(xaAirVOpArg1(alHead(args))), dataKinds),
 						func() any {
 							return alAnd(
 								(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))),
@@ -2910,10 +2914,10 @@ func xaAirOptHInlineInstsOkP(insts any, i any, n any, valtbl any, dataKinds any,
 	}
 }
 
-// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
-// is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
-// (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
-// `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+// `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+// `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+// rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
 func xaAirOptHInlineTermOkP(term any, nrets any, dataKinds any, allowCtrlP any, calleeName any) any {
 	if (term == nil) {
 		return nil
@@ -2928,7 +2932,10 @@ func xaAirOptHInlineTermOkP(term any, nrets any, dataKinds any, allowCtrlP any, 
 					if alEqual(opstr, "ret") {
 						return (xaListLen(targs) == nrets)
 					} else if (alTruthy(allowCtrlP) &&
-						(alEqual(opstr, "jump") || alEqual(opstr, "br") || alEqual(opstr, "switch"))) {
+						(alEqual(opstr, "jump") ||
+							alEqual(opstr, "br") ||
+							alEqual(opstr, "switch") ||
+							(alEqual(opstr, "trap") && alTruthy(alGet(dataKinds, alSym("trap-ok")))))) {
 						return true
 					} else if (alTruthy(allowCtrlP) && (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u"))) {
 						return alAnd(
@@ -3188,7 +3195,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 							nrets,
 							valtbl,
 							blkidx,
-							dataKinds,
+							xaAirOptSroaInlKinds(fn, dataKinds),
 							0,
 							0,
 							maxInsts,
@@ -5241,9 +5248,9 @@ func xaAirOptHFnWithLiterals(fn any, literals any) any {
 	}
 }
 
-// Optimizes an isolated function without information about the enclosing module's data declarations.
+// Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations.
 func xaAirOptHFn(fn any) any {
-	return xaAirOptHFnWithLiterals(fn, nil)
+	return xaAirOptHFnWithLiterals(xaAirOptSroaFn(fn), nil)
 }
 
 // Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
@@ -5308,7 +5315,7 @@ func xaAirOptHFnsLoop(fns any, literals any, acc any) any {
 		return xaAirOptHFnsLoop(
 			alTail(fns),
 			literals,
-			alCons(xaAirOptHFnWithLiterals(alHead(fns), literals), acc),
+			alCons(xaAirOptHFnWithLiterals(xaAirOptSroaFn(alHead(fns)), literals), acc),
 		)
 	}
 }

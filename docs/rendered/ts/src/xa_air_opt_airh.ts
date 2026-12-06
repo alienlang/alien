@@ -2256,7 +2256,7 @@ export function xaAirOptHInlineParamsOkP(params: unknown, valtbl: unknown): unkn
   }
 }
 
-/** Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals. */
+/** Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`). */
 export function xaAirOptHInlineDataOkP(args: unknown, dataKinds: unknown): unknown {
   if ((args === null)) {
     return true;
@@ -2267,7 +2267,8 @@ export function xaAirOptHInlineDataOkP(args: unknown, dataKinds: unknown): unkno
       if ((al_equal(dk, "string") ||
         al_equal(dk, "symbol") ||
         al_equal(dk, "bigint") ||
-        al_equal(dk, "vec"))) {
+        al_equal(dk, "vec") ||
+        (al_equal(dk, "f64") && al_truthy((dataKinds.get(sym("rt-ok")) ?? null))))) {
         return xaAirOptHInlineDataOkP(tail(args), dataKinds);
       } else {
         return null;
@@ -2429,7 +2430,7 @@ export function xaAirOptHInlineDirCallOkP(opstr: unknown, calleeName: unknown, v
 }
 
 /**
- * True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+ * True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
  * `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
  */
 export function xaAirOptHInlineCallRtOkP(ins: unknown, valtbl: unknown, dataKinds: unknown, args: unknown, attrs: unknown, facts: unknown, dsts: unknown): unknown {
@@ -2438,7 +2439,7 @@ export function xaAirOptHInlineCallRtOkP(ins: unknown, valtbl: unknown, dataKind
       ? (
         al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
           ? (
-            al_truthy(xaAirOptHInlineLeafRtP(al_str(xaAirVOpArg1(head(args)))))
+            al_truthy(xaAirOptSroaInlRtP(al_str(xaAirVOpArg1(head(args))), dataKinds))
               ? (
                 (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard"))))
                   ? (
@@ -2602,10 +2603,10 @@ export function xaAirOptHInlineInstsOkP(insts: unknown, i: unknown, n: unknown, 
 }
 
 /**
- * Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
- * is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
- * (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
- * `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+ * Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+ * `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+ * `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+ * rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
  */
 export function xaAirOptHInlineTermOkP(term: unknown, nrets: unknown, dataKinds: unknown, allowCtrlP: unknown, calleeName: unknown): unknown {
   if ((term === null)) {
@@ -2617,7 +2618,10 @@ export function xaAirOptHInlineTermOkP(term: unknown, nrets: unknown, dataKinds:
     return (
       al_truthy(xaAirOptHInlineDataOkP(targs, dataKinds))
         ? (al_equal(opstr, "ret") ? al_bool((xaListLen(targs) === nrets)) : ((al_truthy(allowCtrlP) &&
-          (al_equal(opstr, "jump") || al_equal(opstr, "br") || al_equal(opstr, "switch"))) ? true : ((al_truthy(allowCtrlP) && (al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) ? (
+          (al_equal(opstr, "jump") ||
+            al_equal(opstr, "br") ||
+            al_equal(opstr, "switch") ||
+            (al_equal(opstr, "trap") && al_truthy((dataKinds.get(sym("trap-ok")) ?? null))))) ? true : ((al_truthy(allowCtrlP) && (al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) ? (
           pairp(targs)
             ? (
               al_eq(xaAirVOpTag(head(targs)), sym("imm-sym"))
@@ -2838,7 +2842,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
       return (
         (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
           ? (
-            al_truthy(xaAirOptHInlineMultiBlksOkP(blocks, 0n, nb, nrets, valtbl, blkidx, dataKinds, 0n, 0n, maxInsts, xaAirFnName(fn)))
+            al_truthy(xaAirOptHInlineMultiBlksOkP(blocks, 0n, nb, nrets, valtbl, blkidx, xaAirOptSroaInlKinds(fn, dataKinds), 0n, 0n, maxInsts, xaAirFnName(fn)))
               ? xaAirOptHInlineAcyclicP(blocks, blkidx)
               : null
           )
@@ -4446,9 +4450,9 @@ export function xaAirOptHFnWithLiterals(fn: unknown, literals: unknown): unknown
   }
 }
 
-/** Optimizes an isolated function without information about the enclosing module's data declarations. */
+/** Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations. */
 export function xaAirOptHFn(fn: unknown): unknown {
-  return xaAirOptHFnWithLiterals(fn, null);
+  return xaAirOptHFnWithLiterals(xaAirOptSroaFn(fn), null);
 }
 
 /**
@@ -4507,7 +4511,7 @@ export function xaAirOptHFnsLoop(fns: unknown, literals: unknown, acc: unknown):
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptHFnsLoop(tail(fns), literals, cons(xaAirOptHFnWithLiterals(head(fns), literals), acc));
+    return xaAirOptHFnsLoop(tail(fns), literals, cons(xaAirOptHFnWithLiterals(xaAirOptSroaFn(head(fns)), literals), acc));
   }
 }
 
