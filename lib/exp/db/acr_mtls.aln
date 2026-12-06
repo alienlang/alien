@@ -111,11 +111,19 @@
            (let ((w (write-frame c payload))) (if (null w) nil (tls/acr-tls-close w)))))
         ((res/Err _) (let ((_ (tls/acr-tls-close c))) nil)))))
 
+  ;; True when every configured peer ID is 1..255 bytes and every peer PSK is exactly 32 bytes.
+  (def- keys-valid-p ((keys (map str str)) (peers (list str))) -> bool
+    (if (null peers)
+      t
+      (let ((p (car peers)))
+        (and (fx> (len p) 0) (fx<= (len p) 255) (fx= (len (get-or keys p "")) 32)
+             (keys-valid-p keys (cdr peers))))))
+
   ;; Authenticate a single incoming TLS 1.3 connection on a caller-owned listener.
   (def (mtls-serve-once !e) ((listener i64) (cert str) (seed str) (keys (map str str)) (ms i64)
                             (handler (fn (str str) str !e))) -> bool (!io !fs-ro !try !e)
     (let ((pin (tls/acr-tls-cert-pubkey cert)))
-      (if (or (not (timeout-ok ms)) (not (fx= (len seed) 32)) (null pin)) nil
+      (if (or (not (timeout-ok ms)) (not (fx= (len seed) 32)) (null pin) (not (keys-valid-p keys (map-keys keys)))) nil
         (match (res/from-try (xa-try (lambda () (challenge))))
           ((res/Err _) nil)
           ((res/Ok nonce)

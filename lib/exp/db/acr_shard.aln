@@ -7,10 +7,12 @@
 (module exp.db.acr_shard
   (export
     DbChangeMsg DbChangeRow DbChangeGap
-    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardTxnReply ShardErr
-    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardCommitSi ShardReleaseSi ShardSiLeases
+    ShardReply ShardOk ShardRow ShardRows ShardCountReply ShardSnapReply ShardSnapUnchanged ShardTxnReply
+    ShardBeginFull ShardBeginDelta ShardErr
+    ShardCmd ShardCreateTable ShardPut ShardGet ShardDel ShardApplyOps ShardBeginSi ShardBeginSiCached
+    ShardCommitSi ShardReleaseSi ShardSiLeases
     ShardIndexEq ShardIndexRange
-    ShardCount ShardSnap ShardSubscribe ShardAckCdc ShardStop
+    ShardCount ShardSnap ShardSnapIfChanged ShardSubscribe ShardAckCdc ShardStop
     DbShard make-dbshard dbshard-id dbshard-pid
     DbCluster make-dbcluster dbcluster-shards dbcluster-count
     DedupEntry make-dedupentry dedupentry-seq dedupentry-ok
@@ -18,7 +20,8 @@
     dedup-empty dedup-check-and-apply dedup-retire-clients
     db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del db-shard-apply-ops
     db-shard-begin-si db-shard-commit-si db-shard-release-si db-shard-si-lease-count
-    SHARD-NONCE-FLOOR db-shard-snap-ref db-shard-begin-si-ref db-shard-commit-si-ref
+    SHARD-NONCE-FLOOR db-shard-snap-ref db-shard-snap-if-changed-ref
+    db-shard-begin-si-ref db-shard-begin-si-cached-ref db-shard-commit-si-ref
     db-shard-index-eq db-shard-index-range db-shard-count
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
@@ -53,7 +56,10 @@
     (ShardRows (ref i64) (rows (list dbt/DbRow)))
     (ShardCountReply (ref i64) (cnt i64))
     (ShardSnapReply (ref i64) (snap st/DbSnap))
+    (ShardSnapUnchanged (ref i64))
     (ShardTxnReply (ref i64) (tx st/DbTxn) (origin (pid ShardCmd)))
+    (ShardBeginFull (ref i64) (lid i64) (dl i64) (snap st/DbSnap) (origin (pid ShardCmd)))
+    (ShardBeginDelta (ref i64) (lid i64) (dl i64) (txid i64) (lsn i64) (ops (list st/TxnOp)) (origin (pid ShardCmd)))
     (ShardErr (ref i64) (msg str)))
 
   ;; Typed commands accepted by each shared-nothing DbShard green actor.
@@ -64,6 +70,7 @@
     (ShardDel (tid i64) (pk i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardApplyOps (ops (list st/TxnOp)) (reply-to (pid ShardReply)) (ref i64))
     (ShardBeginSi (reply-to (pid ShardReply)) (ref i64))
+    (ShardBeginSiCached (known-tx-id i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardCommitSi (tx st/DbTxn) (reply-to (pid ShardReply)) (ref i64))
     (ShardReleaseSi (lease-id i64))
     (ShardSiLeases (reply-to (pid ShardReply)) (ref i64))
@@ -72,6 +79,7 @@
                      (reply-to (pid ShardReply)) (ref i64))
     (ShardCount (tid i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardSnap (reply-to (pid ShardReply)) (ref i64))
+    (ShardSnapIfChanged (known-tx-id i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardSubscribe (sub-id i64) (sub-pid (pid DbChangeMsg)) (credit i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardAckCdc (sub-id i64) (add-credit i64) (reply-to (pid ShardReply)) (ref i64))
     (ShardStop))
@@ -216,8 +224,263 @@
         ((st/TxnSchemaReg _)
          (notify-op-list subs (cdr ops) txid)))))
 
+  ;; Queued ShardCommitSi request captured during non-blocking mailbox draining for group commit.
+  (struct SiCommitReq
+    (tx st/DbTxn)
+    (rto (pid ShardReply))
+    (ref i64))
+
+  ;; Validated winning SI commit staged for one shared WAL write and single fdatasync; lsn is first-lsn (snap-before + 1).
+  (struct GroupWin
+    (snap-before st/DbSnap)
+    (lsn i64)
+    (txid i64)
+    (ops (list st/TxnOp))
+    (rto (pid ShardReply))
+    (ref i64))
+
+  ;; Drain up to limit additional ShardCommitSi requests already queued in the shard mailbox without blocking.
+  ;; Selectively pulling ShardCommitSi ahead of other queued messages is safe because they are concurrent and unacked.
+  (def- drain-si-commits ((limit i64) (acc (list SiCommitReq))) -> (list SiCommitReq) !actors
+    (if (fx<= limit 0)
+      (reverse acc)
+      (recv-match
+        ((ShardCommitSi tx rto ref)
+         (drain-si-commits (fx- limit 1) (cons (make-sicommitreq tx rto ref) acc)))
+        ((:after 0) (reverse acc)))))
+
+  ;; Send ShardErr with msg to every request in reqs.
+  (def- fail-si-reqs ((reqs (list SiCommitReq)) (msg str)) -> bool !actors
+    (if (null reqs)
+      t
+      (let ((_ (send (sicommitreq-rto (car reqs)) (ShardErr (sicommitreq-ref (car reqs)) msg))))
+        (fail-si-reqs (cdr reqs) msg))))
+
+  ;; Send ShardErr with msg to every winning request in wins after a WAL write or fdatasync failure.
+  (def- fail-group-wins ((wins (list GroupWin)) (msg str)) -> bool !actors
+    (if (null wins)
+      t
+      (let ((_ (send (groupwin-rto (car wins)) (ShardErr (groupwin-ref (car wins)) msg))))
+        (fail-group-wins (cdr wins) msg))))
+
+  ;; Publish CDC notifications and send ShardOk for every durably committed winner in chronological order.
+  (def- finish-group-wins ((wins (list GroupWin)) (subs (map i64 CdcSub))) -> (map i64 CdcSub) !actors
+    (if (null wins)
+      subs
+      (let* ((w (car wins))
+             (subs2 (notify-op-list subs (groupwin-ops w) (groupwin-txid w)))
+             (_ (send (groupwin-rto w) (ShardOk (groupwin-ref w)))))
+        (finish-group-wins (cdr wins) subs2))))
+
+  ;; Validate each queued SI commit in FIFO order against advancing eng, rejecting conflicts immediately.
+  (def- stage-si-group ((eng st/DbEngine) (reqs (list SiCommitReq)) (wins (list GroupWin)))
+      -> (pair st/DbEngine (list GroupWin)) !actors
+    (if (null reqs)
+      (cons eng (reverse wins))
+      (let* ((req (car reqs))
+             (tx (sicommitreq-tx req))
+             (rto (sicommitreq-rto req))
+             (ref (sicommitreq-ref req)))
+        (match (st/db-commit-si eng tx 0)
+          ((res/Err e)
+           (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+             (stage-si-group eng (cdr reqs) wins)))
+          ((res/Ok pr)
+           (let* ((eng1 (car pr))
+                  (ops (cdr pr))
+                  (snap0 (st/dbengine-snap eng))
+                  (snap1 (st/dbengine-snap eng1))
+                  (w (make-groupwin snap0 (fx+ (st/dbsnap-lsn snap0) 1) (st/dbsnap-tx-id snap1) ops rto ref)))
+             (stage-si-group eng1 (cdr reqs) (cons w wins))))))))
+
+  ;; Write frames to wfd starting at foff in bounded chunks (<= 64 MiB), returning total bytes written or -2.
+  (def- group-pwrite-frames ((wfd i64) (foff i64) (frames (list str)) (cur (list str)) (cur-len i64) (tot i64))
+      -> i64 !fs
+    (cond
+      ((and (not (null cur)) (or (null frames) (fx> (fx+ cur-len (len (car frames))) 67108864)))
+       (let* ((buf (bytes-concat (reverse cur)))
+              (n (len buf))
+              (rc (fd-pwrite wfd buf foff)))
+         (if (fx= rc n)
+           (group-pwrite-frames wfd (fx+ foff n) frames nil 0 (fx+ tot n))
+           -2)))
+      ((null frames) tot)
+      (t (group-pwrite-frames wfd foff (cdr frames) (cons (car frames) cur) (fx+ cur-len (len (car frames))) tot))))
+
+  ;; Encode all winning transactions inside the caller's arena, write them at foff, and sync once in Tier 2.
+  (def- group-encode-and-sync ((tbl i64-vec) (wins (list GroupWin)) (acc (list str)) (tot i64)
+                               (wfd i64) (foff i64) (aend i64) (sync-p bool)) -> (pair i64 i64) !fs
+    (if (null wins)
+      (let* ((frames (reverse acc))
+             (n (if (fx<= tot 67108864)
+                  (let* ((buf (bytes-concat frames))
+                         (rc (fd-pwrite wfd buf foff)))
+                    (if (fx= rc (len buf)) rc -2))
+                  (group-pwrite-frames wfd foff frames nil 0 0))))
+        (cond
+          ((fx< n 0) (cons -2 aend))
+          ((not sync-p) (cons n aend))
+          (t
+           (let* ((end (fx+ foff n))
+                  (aend2 (if (or (fx< aend 0) (fx<= (fx+ end 4096) aend))
+                           aend
+                           (let ((ne (fx* (fx+ (fx/ (fx+ end 4096) 262144) 1) 262144)))
+                             (if (fx< (fd-fallocate-keep-size wfd end (fx- ne end)) 0) -1 ne)))))
+             (if (fx< (fd-fdatasync wfd) 0) (cons -2 aend2) (cons n aend2))))))
+      (let ((w (car wins)))
+        (match (wal/wal-encode-txn-with-table tbl (groupwin-snap-before w) (groupwin-lsn w)
+                                              (groupwin-txid w) (groupwin-ops w))
+          ((res/Err _) (cons -1 aend))
+          ((res/Ok fbs)
+           (group-encode-and-sync tbl (cdr wins) (cons fbs acc) (fx+ tot (len fbs))
+                                  wfd foff aend sync-p))))))
+
+  ;; Fence ddb's original engine after an uncertain group WAL write or fdatasync failure.
+  (def- fence-ddb ((ddb stor/DiskDb)) -> stor/DiskDb
+    (let* ((e (stor/diskdb-engine ddb))
+           (fe (st/make-dbengine (st/dbengine-snap e) (st/dbengine-history e) (st/dbengine-min-retained-tx e)
+                                 (st/dbengine-leases e) (st/dbengine-next-lease-id e) t
+                                 (st/dbengine-max-mem-rows e))))
+      (stor/make-diskdb (stor/diskdb-dir ddb) (stor/diskdb-mode ddb) (stor/diskdb-epoch ddb)
+                        (stor/diskdb-wal-bytes ddb) (stor/diskdb-ckpt-thresh ddb) fe (stor/diskdb-crc-tbl ddb)
+                        (stor/diskdb-wal-fd ddb) (stor/diskdb-lock-fd ddb) (stor/diskdb-wal-scratch ddb)
+                        (stor/diskdb-wal-alloc-end ddb))))
+
+  ;; One committed non-DDL transaction's operations retained in the bounded delta ring for O(1) BEGIN sync.
+  (struct DeltaEntry
+    (txid i64)
+    (ops (list st/TxnOp)))
+
+  ;; True when ops contains any DDL registration (which clears the delta ring so callers fetch a fresh snapshot).
+  (def- has-schema-reg-p ((ops (list st/TxnOp))) -> bool
+    (if (null ops) nil
+      (match (car ops)
+        ((st/TxnSchemaReg _) t)
+        (_ (has-schema-reg-p (cdr ops))))))
+
+  ;; Take at most n elements from xs preserving order.
+  (def- take-deltas ((xs (list DeltaEntry)) (n i64) (acc (list DeltaEntry))) -> (list DeltaEntry)
+    (if (or (null xs) (fx<= n 0)) (reverse acc)
+      (take-deltas (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Append one committed transaction to the newest-first delta ring (capped at 32 entries; DDL resets it).
+  (def- push-delta ((deltas (list DeltaEntry)) (txid i64) (ops (list st/TxnOp))) -> (list DeltaEntry)
+    (if (has-schema-reg-p ops)
+      nil
+      (take-deltas (cons (make-deltaentry txid ops) deltas) 32 nil)))
+
+  ;; Append all winners of a group commit to the delta ring in chronological order.
+  (def- push-group-deltas ((wins (list GroupWin)) (deltas (list DeltaEntry))) -> (list DeltaEntry)
+    (if (null wins)
+      deltas
+      (let ((w (car wins)))
+        (push-group-deltas (cdr wins) (push-delta deltas (groupwin-txid w) (groupwin-ops w))))))
+
+  ;; Collect chronological ops from newest-first deltas covering (known-tx + 1 .. cur-tx), or nil on gap.
+  (def- collect-delta-ops ((deltas (list DeltaEntry)) (want-tx i64) (known-tx i64) (acc (list (list st/TxnOp))))
+      -> (? (list st/TxnOp))
+    (cond
+      ((fx= want-tx known-tx) (flatten-op-lists acc nil))
+      ((null deltas) nil)
+      ((fx= (deltaentry-txid (car deltas)) want-tx)
+       (collect-delta-ops (cdr deltas) (fx- want-tx 1) known-tx (cons (deltaentry-ops (car deltas)) acc)))
+      (t nil)))
+
+  ;; Concatenate a chronological list of op lists into one chronological op list.
+  (def- flatten-op-lists ((chunks (list (list st/TxnOp))) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (null chunks)
+      (reverse acc)
+      (flatten-op-lists (cdr chunks) (push-ops-rev (car chunks) acc))))
+
+  ;; Push all elements of ops onto acc in reverse order.
+  (def- push-ops-rev ((ops (list st/TxnOp)) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (null ops) acc (push-ops-rev (cdr ops) (cons (car ops) acc))))
+
+  ;; Commit one single SI transaction (fast path when no additional commits were queued in the mailbox).
+  (def- commit-si-single ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (deltas (list DeltaEntry)) (req SiCommitReq))
+      -> (tuple stor/DiskDb (map i64 CdcSub) (list DeltaEntry)) (!actors !fs !try)
+    (let* ((tx (sicommitreq-tx req)) (rto (sicommitreq-rto req)) (ref (sicommitreq-ref req))
+           (ops (reverse (st/dbtxn-ops tx))))
+      (match (stor/disk-db-commit-si-checked ddb tx 0)
+        ((stor/DiskTxnErr ddb-f e)
+         (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
+           (vec ddb-f subs deltas)))
+        ((stor/DiskTxnOk ddb2 _)
+         (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                (subs2 (notify-op-list subs ops txid))
+                (deltas2 (push-delta deltas txid ops))
+                (_ (send rto (ShardOk ref))))
+           (vec ddb2 subs2 deltas2))))))
+
+  ;; Commit a non-empty list of SI requests sequentially via commit-si-single (fallback when no WAL fd is open).
+  (def- commit-si-seq ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (deltas (list DeltaEntry)) (reqs (list SiCommitReq)))
+      -> (tuple stor/DiskDb (map i64 CdcSub) (list DeltaEntry)) (!actors !fs !try)
+    (if (null reqs)
+      (vec ddb subs deltas)
+      (let ((t1 (commit-si-single ddb subs deltas (car reqs))))
+        (commit-si-seq (at t1 0) (at t1 1) (at t1 2) (cdr reqs)))))
+
+  ;; Commit a drained group of 2..64 SI requests using one shared WAL write and one fdatasync before replying.
+  (def- commit-si-batch ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (deltas (list DeltaEntry)) (reqs (list SiCommitReq)))
+      -> (tuple stor/DiskDb (map i64 CdcSub) (list DeltaEntry)) (!actors !fs !try)
+    (let* ((staged (stage-si-group (stor/diskdb-engine ddb) reqs nil))
+           (eng1 (car staged))
+           (wins (cdr staged)))
+      (if (null wins)
+        (vec ddb subs deltas)
+        (match (stor/diskdb-mode ddb)
+          (stor/DurableMemory
+           (let ((ddb1 (stor/make-diskdb (stor/diskdb-dir ddb) (stor/diskdb-mode ddb) (stor/diskdb-epoch ddb)
+                                         0 (stor/diskdb-ckpt-thresh ddb) eng1 (stor/diskdb-crc-tbl ddb)
+                                         -1 (stor/diskdb-lock-fd ddb) (stor/diskdb-wal-scratch ddb) -1)))
+             (vec ddb1 (finish-group-wins wins subs) (push-group-deltas wins deltas))))
+          (_
+           (let* ((wfd (stor/diskdb-wal-fd ddb))
+                  (foff (stor/diskdb-wal-bytes ddb))
+                  (sync-p (match (stor/diskdb-mode ddb) (stor/DurableTier2Sync t) (_ nil)))
+                  (res-pr (with-arena
+                            (group-encode-and-sync (stor/diskdb-crc-tbl ddb) wins nil 0 wfd foff
+                                                   (stor/diskdb-wal-alloc-end ddb) sync-p)))
+                  (rc (car res-pr))
+                  (aend (cdr res-pr)))
+             (cond
+               ((fx>= rc 0)
+                (let* ((wlen (fx+ foff rc))
+                       (ddb1 (stor/make-diskdb (stor/diskdb-dir ddb) (stor/diskdb-mode ddb) (stor/diskdb-epoch ddb)
+                                               wlen (stor/diskdb-ckpt-thresh ddb) eng1 (stor/diskdb-crc-tbl ddb)
+                                               wfd (stor/diskdb-lock-fd ddb) (stor/diskdb-wal-scratch ddb) aend))
+                       (ddb2 (if (and (fx> (stor/diskdb-ckpt-thresh ddb) 0) (fx>= wlen (stor/diskdb-ckpt-thresh ddb)))
+                               (match (stor/disk-db-checkpoint ddb1)
+                                 ((res/Ok d2) d2)
+                                 ((res/Err _) ddb1))
+                               ddb1)))
+                  (vec ddb2 (finish-group-wins wins subs) (push-group-deltas wins deltas))))
+               ((fx= rc -1)
+                (let ((_ (fail-group-wins wins "range: group wal encode failed")))
+                  (vec ddb subs deltas)))
+               (t
+                (let ((_ (fail-group-wins wins "uncertain-write: group wal write or fdatasync failed")))
+                  (vec (fence-ddb ddb) subs deltas))))))))))
+
+  ;; Handle a ShardCommitSi arrival by draining any queued ShardCommitSi messages and group-committing them.
+  (def- commit-si-group ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (deltas (list DeltaEntry)) (tx st/DbTxn)
+                         (rto (pid ShardReply)) (ref i64))
+      -> (tuple stor/DiskDb (map i64 CdcSub) (list DeltaEntry)) (!actors !fs !try)
+    (let* ((first (make-sicommitreq tx rto ref))
+           (more (drain-si-commits 63 nil))
+           (reqs (cons first more)))
+      (cond
+        ((stor/diskdb-fenced-p ddb)
+         (let ((_ (fail-si-reqs reqs "uncertain-write: writer fenced until recovery")))
+           (vec ddb subs deltas)))
+        ((null more) (commit-si-single ddb subs deltas first))
+        ((and (not (match (stor/diskdb-mode ddb) (stor/DurableMemory t) (_ nil)))
+              (fx< (stor/diskdb-wal-fd ddb) 0))
+         (commit-si-seq ddb subs deltas reqs))
+        (t (commit-si-batch ddb subs deltas reqs)))))
+
   ;; Tail-recursive ACR green-actor event loop owning one isolated DiskDb shard (threads FENCED state on error).
-  (def- shard-actor-loop ((ddb stor/DiskDb) (subs (map i64 CdcSub))) -> bool (!actors !fs !try)
+  (def- shard-actor-loop ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (deltas (list DeltaEntry))) -> bool (!actors !fs !try)
     (recv-match
       ((ShardCreateTable sc rto ref)
        (match (stor/disk-db-exec-txn-checked ddb
@@ -227,10 +490,10 @@
                     ((res/Ok tx2) (res/Ok (cons tx2 t))))))
          ((stor/DiskTxnErr ddb-f e)
           (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
-            (shard-actor-loop ddb-f subs)))
+            (shard-actor-loop ddb-f subs deltas)))
          ((stor/DiskTxnOk ddb2 _)
           (let ((_ (send rto (ShardOk ref))))
-            (shard-actor-loop ddb2 subs)))))
+            (shard-actor-loop ddb2 subs nil)))))
       ((ShardPut tid row rto ref)
        (match (stor/disk-db-exec-txn-checked ddb
                 (lambda ((tx st/DbTxn))
@@ -239,49 +502,61 @@
                     ((res/Ok tx2) (res/Ok (cons tx2 t))))))
          ((stor/DiskTxnErr ddb-f e)
           (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
-            (shard-actor-loop ddb-f subs)))
+            (shard-actor-loop ddb-f subs deltas)))
          ((stor/DiskTxnOk ddb2 _)
           (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
                  (subs2 (notify-subs-loop subs (map-keys subs) tid txid 'put (dbt/dbrow-pk row) row))
+                 (deltas2 (push-delta deltas txid (list (st/TxnPut tid (dbt/dbrow-pk row) row))))
                  (_ (send rto (ShardOk ref))))
-            (shard-actor-loop ddb2 subs2)))))
+            (shard-actor-loop ddb2 subs2 deltas2)))))
       ((ShardApplyOps ops rto ref)
        (match (stor/disk-db-exec-txn-checked ddb
                 (lambda ((tx st/DbTxn)) (apply-shard-ops tx ops)))
          ((stor/DiskTxnErr ddb-f e)
           (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
-            (shard-actor-loop ddb-f subs)))
+            (shard-actor-loop ddb-f subs deltas)))
          ((stor/DiskTxnOk ddb2 _)
           (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
                  (subs2 (notify-op-list subs ops txid))
+                 (deltas2 (push-delta deltas txid ops))
                  (_ (send rto (ShardOk ref))))
-            (shard-actor-loop ddb2 subs2)))))
+            (shard-actor-loop ddb2 subs2 deltas2)))))
       ((ShardBeginSi rto ref)
        (let* ((pr (stor/disk-db-begin-si ddb 0 (dbt/DB-I61-MAX)))
               (_ (send rto (ShardTxnReply ref (cdr pr) (self)))))
-         (shard-actor-loop (car pr) subs)))
+         (shard-actor-loop (car pr) subs deltas)))
+      ((ShardBeginSiCached known-tx rto ref)
+       (let* ((pr (stor/disk-db-begin-si ddb 0 (dbt/DB-I61-MAX)))
+              (ddb2 (car pr))
+              (tx (cdr pr))
+              (sn (stor/diskdb-snap ddb2))
+              (cur-tx (st/dbsnap-tx-id sn))
+              (lid (st/dbtxn-lease-id tx))
+              (dl (st/dbtxn-lease-deadline tx))
+              (reply (cond
+                       ((fx= cur-tx known-tx) (ShardBeginDelta ref lid dl cur-tx (st/dbsnap-lsn sn) nil (self)))
+                       ((and (fx>= known-tx 0) (fx> cur-tx known-tx) (fx<= (fx- cur-tx known-tx) 32))
+                        (let ((dops (collect-delta-ops deltas cur-tx known-tx nil)))
+                          (if (null dops)
+                            (ShardBeginFull ref lid dl sn (self))
+                            (ShardBeginDelta ref lid dl cur-tx (st/dbsnap-lsn sn) dops (self)))))
+                       (t (ShardBeginFull ref lid dl sn (self)))))
+              (_ (send rto reply)))
+         (shard-actor-loop ddb2 subs deltas)))
       ((ShardCommitSi tx rto ref)
-       (let ((ops (reverse (st/dbtxn-ops tx))))
-         (match (stor/disk-db-commit-si-checked ddb tx 0)
-           ((stor/DiskTxnErr ddb-f e)
-            (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
-              (shard-actor-loop ddb-f subs)))
-           ((stor/DiskTxnOk ddb2 _)
-            (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
-                   (subs2 (notify-op-list subs ops txid))
-                   (_ (send rto (ShardOk ref))))
-              (shard-actor-loop ddb2 subs2))))))
+       (let ((t1 (commit-si-group ddb subs deltas tx rto ref)))
+         (shard-actor-loop (at t1 0) (at t1 1) (at t1 2))))
       ((ShardReleaseSi lid)
-       (shard-actor-loop (stor/disk-db-release-si ddb lid) subs))
+       (shard-actor-loop (stor/disk-db-release-si ddb lid) subs deltas))
       ((ShardSiLeases rto ref)
        (let ((_ (send rto (ShardCountReply ref (len (st/dbengine-leases (stor/diskdb-engine ddb)))))))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardGet tid pk rto ref)
        (let* ((res (match (st/db-snap-get (stor/diskdb-snap ddb) tid pk)
                      ((res/Ok rw) (ShardRow ref rw))
                      ((res/Err _) (ShardRow ref nil))))
               (_ (send rto res)))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardDel tid pk rto ref)
        (match (stor/disk-db-exec-txn-checked ddb
                 (lambda ((tx st/DbTxn))
@@ -290,40 +565,46 @@
                     ((res/Ok tx2) (res/Ok (cons tx2 t))))))
          ((stor/DiskTxnErr ddb-f e)
           (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e)))))
-            (shard-actor-loop ddb-f subs)))
+            (shard-actor-loop ddb-f subs deltas)))
          ((stor/DiskTxnOk ddb2 _)
           (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
                  (subs2 (notify-subs-loop subs (map-keys subs) tid txid 'del pk nil))
+                 (deltas2 (push-delta deltas txid (list (st/TxnDel tid pk))))
                  (_ (send rto (ShardOk ref))))
-            (shard-actor-loop ddb2 subs2)))))
+            (shard-actor-loop ddb2 subs2 deltas2)))))
       ((ShardIndexEq tid iname val rto ref)
        (let ((_ (send rto (ShardRows ref (st/db-index-eq (stor/diskdb-snap ddb) tid iname val)))))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardIndexRange tid iname lo hi lim rto ref)
        (let ((_ (send rto (ShardRows ref (st/db-index-range (stor/diskdb-snap ddb) tid iname lo hi lim)))))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardCount tid rto ref)
        (let ((_ (send rto (ShardCountReply ref (st/db-snap-count (stor/diskdb-snap ddb) tid)))))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardSnap rto ref)
        (let ((_ (send rto (ShardSnapReply ref (stor/diskdb-snap ddb)))))
-         (shard-actor-loop ddb subs)))
+         (shard-actor-loop ddb subs deltas)))
+      ((ShardSnapIfChanged known-tx rto ref)
+       (let* ((sn (stor/diskdb-snap ddb))
+              (reply (if (fx= (st/dbsnap-tx-id sn) known-tx) (ShardSnapUnchanged ref) (ShardSnapReply ref sn)))
+              (_ (send rto reply)))
+         (shard-actor-loop ddb subs deltas)))
       ((ShardSubscribe sid spid cred rto ref)
        (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb)))
               (subs2 (put subs sid (make-cdcsub spid (if (fx> cred 0) cred 0) nil txid)))
               (_ (send rto (ShardOk ref))))
-         (shard-actor-loop ddb subs2)))
+         (shard-actor-loop ddb subs2 deltas)))
       ((ShardAckCdc sid add-c rto ref)
        (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb)))
               (subs2 (ack-cdc-sub subs sid add-c txid))
               (_ (send rto (ShardOk ref))))
-         (shard-actor-loop ddb subs2)))
+         (shard-actor-loop ddb subs2 deltas)))
       (ShardStop
        (let ((_ (stor/disk-db-close ddb))) t))))
 
-  ;; Spawn wrapper entering shard-actor-loop with an empty CDC subscriber map.
+  ;; Spawn wrapper entering shard-actor-loop with an empty CDC subscriber map and delta ring.
   (def- shard-actor-entry ((ddb stor/DiskDb)) -> bool (!actors !fs !try)
-    (shard-actor-loop ddb (map)))
+    (shard-actor-loop ddb (map) nil))
 
   ;; Spawn a new shared-nothing ACR green-actor database shard.
   (def db-shard-start ((id i64) (dir str) (uuid str) (mode stor/DurabilityMode) (max-rows i64) (ckpt-thresh i64))
@@ -342,6 +623,7 @@
       ((ShardRows r rws) :when (= r ref) (ShardRows r rws))
       ((ShardCountReply r c) :when (= r ref) (ShardCountReply r c))
       ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
+      ((ShardSnapUnchanged r) :when (= r ref) (ShardSnapUnchanged r))
       ((ShardTxnReply r tx o) :when (= r ref) (ShardTxnReply r tx o))
       ((ShardErr r m) :when (= r ref) (ShardErr r m))
       ((:after timeout-ms) (ShardErr ref "shard request timeout"))))
@@ -364,12 +646,20 @@
            (left-ms (if (fx> left-ns 0) (fx/ (fx+ left-ns 999999) 1000000) 0)))
       (recv-match
         ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
+        ((ShardSnapUnchanged r) :when (= r ref) (ShardSnapUnchanged r))
         ((ShardTxnReply r tx o) :when (= r ref) (ShardTxnReply r tx o))
+        ((ShardBeginFull r lid dl sn o) :when (= r ref) (ShardBeginFull r lid dl sn o))
+        ((ShardBeginDelta r lid dl txid lsn ops o) :when (= r ref) (ShardBeginDelta r lid dl txid lsn ops o))
         ((ShardOk r) :when (= r ref) (ShardOk r))
         ((ShardErr r m) :when (= r ref) (ShardErr r m))
         ((ShardSnapReply r _) :when (>= r fl) (nonce-wait ref deadline-ns))
+        ((ShardSnapUnchanged r) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((ShardTxnReply r tx o) :when (>= r fl)
          (let ((_ (send o (ShardReleaseSi (st/dbtxn-lease-id tx))))) (nonce-wait ref deadline-ns)))
+        ((ShardBeginFull r lid _ _ o) :when (>= r fl)
+         (let ((_ (send o (ShardReleaseSi lid)))) (nonce-wait ref deadline-ns)))
+        ((ShardBeginDelta r lid _ _ _ _ o) :when (>= r fl)
+         (let ((_ (send o (ShardReleaseSi lid)))) (nonce-wait ref deadline-ns)))
         ((ShardOk r) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((ShardErr r _) :when (>= r fl) (nonce-wait ref deadline-ns))
         ((:after left-ms) (ShardErr ref "shard request timeout")))))
@@ -385,18 +675,68 @@
       (let ((_ (send (dbshard-pid sh) (ShardSnap (self) ref))))
         (match (await-nonce-reply ref timeout-ms) ((ShardSnapReply _ sn) sn) (_ nil)))))
 
+  ;; Fetch the shard's snapshot only when its tx_id differs from cached, returning cached untouched on ShardSnapUnchanged.
+  (def db-shard-snap-if-changed-ref ((sh DbShard) (cached (? st/DbSnap)) (ref i64) (timeout-ms i64))
+      -> (? st/DbSnap) (!actors !io)
+    (cond
+      ((not (nonce-ref-p ref)) nil)
+      ((null cached) (db-shard-snap-ref sh ref timeout-ms))
+      (t
+       (let ((_ (send (dbshard-pid sh) (ShardSnapIfChanged (st/dbsnap-tx-id cached) (self) ref))))
+         (match (await-nonce-reply ref timeout-ms)
+           ((ShardSnapUnchanged _) cached)
+           ((ShardSnapReply _ sn) sn)
+           (_ nil))))))
+
   ;; Begin a shard-owned SI transaction under a caller-unique ref, or nil on timeout or an invalid ref.
   (def db-shard-begin-si-ref ((sh DbShard) (ref i64) (timeout-ms i64)) -> (? st/DbTxn) (!actors !io)
     (if (not (nonce-ref-p ref)) nil
       (let ((_ (send (dbshard-pid sh) (ShardBeginSi (self) ref))))
         (match (await-nonce-reply ref timeout-ms) ((ShardTxnReply _ tx _) tx) (_ nil)))))
 
+  ;; Apply a chronological list of delta TxnOps to cached snapshot to reconstruct the shard's latest DbSnap.
+  (def- apply-delta-to-snap ((cached st/DbSnap) (txid i64) (lsn i64) (ops (list st/TxnOp))) -> (? st/DbSnap)
+    (if (null ops)
+      (st/make-dbsnap (st/dbsnap-db-uuid cached) txid lsn (st/dbsnap-tables cached) (st/dbsnap-name-to-id cached))
+      (let ((tmp (st/make-dbtxn cached cached nil nil nil 0 0)))
+        (match (apply-shard-ops tmp ops)
+          ((res/Err _) nil)
+          ((res/Ok pr)
+           (let ((s (st/dbtxn-staging-snap (car pr))))
+             (st/make-dbsnap (st/dbsnap-db-uuid s) txid lsn (st/dbsnap-tables s) (st/dbsnap-name-to-id s))))))))
+
+  ;; Strip full table maps from tx's base-snap and staging-snap before IPC to ShardCommitSi
+  ;; (db-commit-si only inspects snapshot metadata, ops, touched keys, and touched tables).
+  (def- strip-txn-for-commit ((tx st/DbTxn)) -> st/DbTxn
+    (let* ((bs (st/dbtxn-base-snap tx))
+           (slim-snap (st/make-dbsnap (st/dbsnap-db-uuid bs) (st/dbsnap-tx-id bs) (st/dbsnap-lsn bs) (map) (map))))
+      (st/make-dbtxn slim-snap slim-snap (st/dbtxn-ops tx) (st/dbtxn-touched-keys tx)
+                     (st/dbtxn-touched-tables tx) (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx))))
+
+  ;; Begin a shard-owned SI transaction using cached snapshot + delta sync to avoid O(N) full-snapshot IPC copies.
+  (def db-shard-begin-si-cached-ref ((sh DbShard) (cached (? st/DbSnap)) (ref i64) (timeout-ms i64))
+      -> (? st/DbTxn) (!actors !io)
+    (if (not (nonce-ref-p ref)) nil
+      (let* ((known (if (null cached) -1 (st/dbsnap-tx-id cached)))
+             (_ (send (dbshard-pid sh) (ShardBeginSiCached known (self) ref))))
+        (match (await-nonce-reply ref timeout-ms)
+          ((ShardBeginFull _ lid dl sn _)
+           (st/make-dbtxn sn sn nil (map) (map) lid dl))
+          ((ShardBeginDelta _ lid dl txid lsn ops o)
+           (if (null cached)
+             (let ((_ (send o (ShardReleaseSi lid)))) nil)
+             (let ((sn (apply-delta-to-snap cached txid lsn ops)))
+               (if (null sn)
+                 (let ((_ (send o (ShardReleaseSi lid)))) nil)
+                 (st/make-dbtxn sn sn nil (map) (map) lid dl)))))
+          (_ nil)))))
+
   ;; Commit a shard-owned SI transaction under a caller-unique ref: the outcome reported is this commit's own, never
   ;; that of an earlier commit whose reply arrived after its timeout.
   (def db-shard-commit-si-ref ((sh DbShard) (tx st/DbTxn) (ref i64) (timeout-ms i64)) -> (res/Result bool str)
       (!actors !io)
     (if (not (nonce-ref-p ref)) (res/Err "invalid shard nonce ref")
-      (let ((_ (send (dbshard-pid sh) (ShardCommitSi tx (self) ref))))
+      (let ((_ (send (dbshard-pid sh) (ShardCommitSi (strip-txn-for-commit tx) (self) ref))))
         (match (await-nonce-reply ref timeout-ms)
           ((ShardOk _) (res/Ok t))
           ((ShardErr _ m) (res/Err m))
