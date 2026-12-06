@@ -1702,6 +1702,8 @@
         (ml-modes))
       (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
       (run-fp8 repo-dir alien)
+      (run-modes-entry repo-dir alien "m13_cr5_bulk_io_test" "tests/ml/m13_cr5_bulk_io_test.aln"
+        nil "main" "CR5 bulk I/O passed: cpu SHM" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")

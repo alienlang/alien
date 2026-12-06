@@ -216,7 +216,7 @@ GPU-IR preserves structured uniform/divergent regions (`seq`, `if-uniform`, `if-
   - Alien spawns `alien-ml-rt` directly via `proc-spawn` (NEVER through an intermediate shell!) and keeps the control pipe/socket open.
   - `alien-ml-rt` records initial `orig_ppid = getppid()`, installs `prctl(PR_SET_PDEATHSIG, SIGTERM)`, and **immediately rechecks `getppid() != orig_ppid`** to close the startup race! Exits cleanly on `SIGTERM`/`SIGINT` or control-socket EOF.
   - Startup protocol for session directories: creates a temp dir `mkdtemp("/dev/shm/.alien-ml-init-<uid>-XXXXXX")` (`0700`), creates and acquires `flock(LOCK_EX | LOCK_NB)` on `.lock` **before** atomically renaming it to `/dev/shm/alien-ml-<uid>-<nonce>` (falling back to `$TMPDIR` if `/dev/shm` free space `< 64 MiB`). Startup sweep inspects only `alien-ml-<uid>-*` entries via `lstat` (`S_ISDIR && st_uid == getuid() && (st_mode & 077) == 0`) using `openat(..., O_NOFOLLOW)`, and unlinks only dirs whose `.lock` yields `LOCK_EX | LOCK_NB` (cannot race creation or suffer PID reuse!).
-  - All per-transfer blobs are created exclusively by `alien-ml-rt` via `openat(dirfd, name, O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` and unlinked immediately on `BLOB_ACK` / consumption.
+  - The daemon exclusively creates `BLOB_ALLOC`, single-download and bulk-download blobs as `0600` files and removes them on acknowledgement or session teardown. The legacy bulk upload is the exception: the trusted client publishes `bulk-in.bin` in the private directory, and the daemon opens it with `O_NOFOLLOW`, checks its type and size, and consumes it once. The reusable Linux bulk arenas use sealed memfds exposed under the same directory; neither peer can resize them.
 - **Honest Compiled CPU Kernel Cache (`KERNEL_LOAD`)**:
   - `alien-ml-rt` accepts `cpu_emit.aln`-emitted C11 (and `ptx_emit.aln`-emitted PTX) from its same-UID trusted client over the `0600` socket (we do NOT claim a C schema parser in `alien_ml_rt.c`).
   - Hard security controls: `alien-ml-rt` **never** accepts compiler flags, compiler paths, or `.so` paths over RPC; hardcodes `cc` argv (`-std=c11 -O3 -ffp-contract=off -fno-fast-math -fPIC -shared`) via `fork`+`execvp` (never `system()`); rejects `#include` / `__asm__` / `asm(` lines outside its own fixed prologue as defense-in-depth; stores compiled `.so`s in a UID/mode-verified `0700` `$XDG_CACHE_HOME/alien-ml` directory; keys cache strictly by `sha256(compiler-version + flags + cpu-arch + exact-c11-bytes)` (binding cache entry directly to the exact compiled bytes!); publishes atomically via temp+`rename`; and verifies SHA-256 of the `.so` manifest before `dlopen`.
@@ -236,7 +236,7 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
 1. **Session & Epoch**: `PING`, `EPOCH_PUSH`, `EPOCH_POP <keep-handle...>`, `FREE <handle...>`, `SYNC`
 2. **Blob Data Plane & Checkpoints**:
    - `BLOB_ALLOC <nbytes>` -> `OK <req-id> <blob-id> <path>` (daemon creates `0600` file)
-   - `UPLOAD <blob-id> <dtype> <shape...>` -> `OK <req-id> <handle>` (daemon reads blob, unlinks it, creates contiguous tensor)
+   - `UPLOAD <blob-id> <dtype> <numel>` -> `OK <req-id> <handle>` (daemon consumes the blob and creates a contiguous tensor). Large pinned CUDA uploads complete on the selected stream before replying, so they also wait for earlier work on that stream.
    - `DOWNLOAD <handle>` -> `OK <req-id> <blob-id> <path> <nbytes>` (daemon writes `0600` blob)
    - `BLOB_ACK <blob-id>` -> `OK <req-id>` (daemon unlinks blob after Alien `mmap-file` completes)
    - `CKPT_SAVE <dir-or-path> <manifest-blob-id>` / `CKPT_LOAD <path>` (daemon reads/writes `.safetensors` directly without GC heap copies)
@@ -252,6 +252,12 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
 6. **Distributed Collectives (M5)**:
    - `DIST_INIT <pg-id> <rank> <world-size> <backend> <master-host> <master-port> <auth-token-hex> <timeout-ms>`
    - `DIST_ALLREDUCE`, `DIST_ALLGATHER`, `DIST_REDUCESCATTER`, `DIST_BROADCAST`, `DIST_BARRIER` (with explicit `<pg-id>` and `<seq-num>`).
+7. **Bulk tensor transfers (CPU and CUDA daemon only)**:
+   - `UPLOAD_MULTI <size>` / `UPLOAD_MULTI_INTO <size>` read `bulk-in.bin` and return handles in frame order. `INTO` validates every target before changing any tensor, rejects duplicate targets, and retires affected CPU weight packs.
+   - `UPLOAD_MULTI_RING <size> <ticket>` and `UPLOAD_MULTI_INTO_RING <size> <ticket>` read the frame at the tail of the active SHM request buffer (at most 256 KiB). `UPLOAD_MULTI_RESERVE in|out` initializes a sealed arena for that direction. `UPLOAD_MULTI_ARENA <size> <ticket>` and `UPLOAD_MULTI_INTO_ARENA <size> <ticket>` read the input arena. The frame is preceded by an eight-byte, monotonically increasing upload ticket in either shared lane. CUDA uses one packed DMA and a scatter kernel for small multi-tensor uploads.
+   - `DOWNLOAD_MULTI <h...>` publishes `bulk-out.bin`; `DOWNLOAD_MULTI_ARENA <h...>` writes the output arena at offset eight. Both return the byte length of the frame after the copies complete. Duplicate download handles are allowed. CUDA registers arena pages on demand and DMAs directly between them and the device.
+   - `MLB1` is little-endian: `"MLB1"`, `u32 count` (1–256), then `count` descriptors of `(u32 dtype, u32 reserved=0, u64 numel, u32 offset, u32 length, u64 handle)`. Payloads follow in descriptor order on eight-byte boundaries, with no trailing bytes. New uploads use handle zero; updates and downloads carry the target/source handles. A frame is capped at 64 MiB. The daemon validates a private snapshot of the metadata before copying shared payloads.
+   - Serialize the full exchange, including writes before the RPC and reads after it. Stop the session if the transport times out. Bulk transfers and arena setup are refused during graph capture. `UPLOAD_MULTI_PROFILE [reset]` enables or reads optional benchmark timing counters.
 
 ### 5.3 Storage Ownership, Epochs, Donation Liveness & Failure Semantics
 
