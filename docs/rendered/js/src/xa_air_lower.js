@@ -3010,6 +3010,10 @@ function xaAirLRtBuiltinLo(hn) {
     return [1n, 1n, "rt_ffi_alloc_buf", "ffi"];
   } else if (al_equal(hn, "ffi-free-buf")) {
     return [2n, 2n, "rt_ffi_free_buf", "ffi"];
+  } else if (al_equal(hn, "ffi-secret-alloc")) {
+    return [1n, 1n, "rt_ffi_secret_alloc", "ffi"];
+  } else if (al_equal(hn, "ffi-zeroize!")) {
+    return [2n, 2n, "rt_ffi_zeroize", "ffi"];
   } else if (al_equal(hn, "ffi-read-u8")) {
     return [2n, 2n, "rt_ffi_read_u8", "ffi"];
   } else if (al_equal(hn, "ffi-write-u8")) {

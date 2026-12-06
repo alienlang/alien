@@ -227,7 +227,7 @@ export namespace acr_ws {
     return wire.acrWsAcceptKey(clientKey);
   }
 
-  /** Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576). */
+  /** Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576). */
   /** @caps !fs-ro */
   export function acrWsRandBytes(n: bigint): string {
     return wire.acrWsRandBytes(n);
