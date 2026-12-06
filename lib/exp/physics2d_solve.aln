@@ -1,0 +1,331 @@
+;;; Internal sequential-impulse constraints for exp.physics2d.
+(module exp.physics2d_solve
+  (import exp.gjk :as g)
+  (import exp.raster_math :as m)
+  (export Body make-body Body-shape Body-position Body-angle Body-velocity Body-omega
+          Body-inv-mass Body-inv-inertia Body-restitution Body-friction body-valid? dynamic?
+          kick drift Joint DistanceJoint RevoluteJoint joint-valid? Group build-group
+          warm-groups solve-velocities solve-positions cache-groups)
+
+  ;; Body positions are center-of-mass coordinates. Use zero inverse mass for fixed fixtures.
+  (struct Body (shape g/Shape) (position g/Vec2) (angle f64) (velocity g/Vec2) (omega f64)
+    (inv-mass f64) (inv-inertia f64) (restitution f64) (friction f64))
+
+  ;; Positive inverse mass is the only way to opt into dynamics.
+  (def dynamic? ((b Body)) -> bool (f64> (Body-inv-mass b) 0.0))
+
+  ;; Bound numerical inputs and normalize the meaning of a static fixture at world admission.
+  (def body-valid? ((b Body)) -> bool
+    (and (g/shape-valid? (Body-shape b)) (g/point-valid? (Body-position b))
+      (g/point-valid? (Body-velocity b)) (g/bounded? (Body-angle b) 1.0e9) (g/bounded? (Body-omega b) 1.0e9)
+      (m/f64-ge (Body-inv-mass b) 0.0) (m/f64-le (Body-inv-mass b) 1.0e9)
+      (m/f64-ge (Body-inv-inertia b) 0.0) (m/f64-le (Body-inv-inertia b) 1.0e9)
+      (m/f64-ge (Body-restitution b) 0.0) (m/f64-le (Body-restitution b) 1.0)
+      (m/f64-ge (Body-friction b) 0.0) (m/f64-le (Body-friction b) 16.0)))
+
+  ;; Suppress rotational inertia on static fixtures, even when the input specifies a nonzero value.
+  (def- inertia ((b Body)) -> f64 (if (dynamic? b) (Body-inv-inertia b) 0.0))
+
+  ;; Preserve material and pose when applying a velocity change.
+  (def- with-motion ((b Body) (u g/Vec2) (w f64)) -> Body
+    (make-body (Body-shape b) (Body-position b) (Body-angle b) u w
+      (Body-inv-mass b) (Body-inv-inertia b) (Body-restitution b) (Body-friction b)))
+
+  ;; Preserve material and motion when applying a position change.
+  (def- with-pose ((b Body) (p g/Vec2) (a f64)) -> Body
+    (make-body (Body-shape b) p a (Body-velocity b) (Body-omega b)
+      (Body-inv-mass b) (Body-inv-inertia b) (Body-restitution b) (Body-friction b)))
+
+  ;; Kick before drift for symplectic Euler. Fixed fixtures never carry residual velocity.
+  (def kick ((b Body) (dv g/Vec2)) -> Body
+    (cond
+      ((dynamic? b)
+       (with-motion b (g/v+ (Body-velocity b) dv) (Body-omega b)))
+      ((and (f64= (g/norm2 (Body-velocity b)) 0.0) (f64= (Body-omega b) 0.0))
+       b)
+      (t (with-motion b (g/make-vec2 0.0 0.0) 0.0))))
+
+  ;; The post-constraint velocities are the ones integrated into the new pose.
+  (def drift ((b Body) (dt f64)) -> Body
+    (if (dynamic? b)
+      (with-pose b (g/v+ (Body-position b) (g/scale (Body-velocity b) dt))
+        (f64+ (Body-angle b) (f64* (Body-omega b) dt))) b))
+
+  ;; Local anchors define either a rod or a free-turning two-axis pin between bodies.
+  (data Joint
+    (DistanceJoint (a i64) (b i64) (local-a g/Vec2) (local-b g/Vec2) (rest f64))
+    (RevoluteJoint (a i64) (b i64) (local-a g/Vec2) (local-b g/Vec2)))
+
+  ;; Reject indices and unsafe local coordinates before any constraint accesses a body.
+  (def- anchors-valid? ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2) (n i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0) (fx< a n) (fx< b n) (not (fx= a b))
+         (g/point-valid? pa) (g/point-valid? pb)))
+
+  ;; A zero-length rod is modeled as a pin so its zero separation is not a singular axis.
+  (def joint-valid? ((j Joint) (n i64)) -> bool
+    (match j
+      ((DistanceJoint a b pa pb d) (and (anchors-valid? a b pa pb n) (m/f64-ge d 0.0) (m/f64-le d 1.0e9)))
+      ((RevoluteJoint a b pa pb) (anchors-valid? a b pa pb n))))
+
+  ;; A mutable-in-value pair avoids two persistent vector rewrites per impulse.
+  (struct Bodies (a Body) (b Body))
+
+  ;; Anchor velocity is linear velocity plus the tangential contribution of angular velocity.
+  (def- velocity-at ((b Body) (arm g/Vec2)) -> g/Vec2
+    (if (dynamic? b) (g/v+ (Body-velocity b) (g/scale (g/left arm) (Body-omega b)))
+      (g/make-vec2 0.0 0.0)))
+
+  ;; Relative motion is B minus A under the A-to-B normal convention.
+  (def- relative ((bs Bodies) (ra g/Vec2) (rb g/Vec2)) -> g/Vec2
+    (g/v- (velocity-at (Bodies-b bs) rb) (velocity-at (Bodies-a bs) ra)))
+
+  ;; Apply a linear impulse and its torque, excluding fixed fixtures.
+  (def- impulse ((b Body) (arm g/Vec2) (p g/Vec2)) -> Body
+    (if (dynamic? b) (with-motion b (g/v+ (Body-velocity b) (g/scale p (Body-inv-mass b)))
+                       (f64+ (Body-omega b) (f64* (inertia b) (g/cross arm p)))) b))
+
+  ;; Apply equal and opposite impulses to conserve linear momentum.
+  (def- apply-pair ((bs Bodies) (ra g/Vec2) (rb g/Vec2) (p g/Vec2)) -> Bodies
+    (make-bodies (impulse (Bodies-a bs) ra (g/scale p -1.0)) (impulse (Bodies-b bs) rb p)))
+
+  ;; Split correction changes position but does not inject kinetic energy.
+  (def- move ((b Body) (arm g/Vec2) (p g/Vec2)) -> Body
+    (if (dynamic? b) (with-pose b (g/v+ (Body-position b) (g/scale p (Body-inv-mass b)))
+                      (f64+ (Body-angle b) (f64* (inertia b) (g/cross arm p)))) b))
+
+  ;; Equal and opposite pseudo-impulses remove drift using the same mass distribution.
+  (def- move-pair ((bs Bodies) (ra g/Vec2) (rb g/Vec2) (p g/Vec2)) -> Bodies
+    (make-bodies (move (Bodies-a bs) ra (g/scale p -1.0)) (move (Bodies-b bs) rb p)))
+
+  ;; Inverse effective mass along a constraint axis, including the lever arms.
+  (def- stiffness ((bs Bodies) (ra g/Vec2) (rb g/Vec2) (axis g/Vec2)) -> f64
+    (let* ((a (Bodies-a bs)) (b (Bodies-b bs)) (xa (g/cross ra axis)) (xb (g/cross rb axis)))
+      (f64+ (f64+ (Body-inv-mass a) (Body-inv-mass b))
+        (f64+ (f64* (inertia a) (f64* xa xa)) (f64* (inertia b) (f64* xb xb))))))
+
+  ;; Avoid a singular solve for static-static or numerically unresolvable constraints.
+  (def- reciprocal ((x f64)) -> f64 (if (f64> x 1.0e-20) (f64/ 1.0 x) 0.0))
+
+  ;; Convert a material anchor from body-local to world-relative coordinates.
+  (def- arm ((b Body) (local g/Vec2)) -> g/Vec2
+    (let ((a (Body-angle b)))
+      (if (or (f64= a 0.0) (and (f64= (g/Vec2-x local) 0.0) (f64= (g/Vec2-y local) 0.0))) local
+        (g/rotate local (m/f64-cos a) (m/f64-sin a)))))
+
+  ;; Capture the material point for drift correction and warm-start matching.
+  (def- local-point ((b Body) (p g/Vec2)) -> g/Vec2
+    (let ((a (Body-angle b))) (g/unrotate (g/v- p (Body-position b)) (m/f64-cos a) (m/f64-sin a))))
+
+  ;; Rotated anchor displacements keep position error accurate at large world offsets.
+  (def- separation ((bs Bodies) (ra g/Vec2) (rb g/Vec2)) -> g/Vec2
+    (g/v+ (g/v- (Body-position (Bodies-b bs)) (Body-position (Bodies-a bs))) (g/v- rb ra)))
+
+  ;; The fixed Jacobian for one point plus its two accumulated velocity impulses.
+  (struct Point (local-a g/Vec2) (local-b g/Vec2) (ra g/Vec2) (rb g/Vec2)
+    (mn f64) (mt f64) (bounce f64) (jn f64) (jt f64))
+
+  ;; Both clipped points share material, normal and canonical body order.
+  (struct Group (a i64) (b i64) (normal g/Vec2) (friction f64) (points (list Point)))
+
+  ;; Use a common impulse application point on both bodies to conserve angular momentum.
+  (def- prepare-point ((bs Bodies) (c g/Contact) (n g/Vec2)) -> Point
+    (let* ((a (Bodies-a bs)) (b (Bodies-b bs)) (pa (g/Contact-a c)) (pb (g/Contact-b c))
+           (p (g/v+ pa (g/scale (g/v- pb pa) 0.5)))
+           (ra (g/v- p (Body-position a))) (rb (g/v- p (Body-position b)))
+           (vn (g/dot (relative bs ra rb) n))
+           (e (m/f64-max (Body-restitution a) (Body-restitution b)))
+           (threshold (if (f64= e 1.0) 0.0 -0.5))
+           (bounce (if (f64< vn threshold) (f64* (f64- 0.0 vn) e) 0.0)))
+      (make-point (local-point a pa) (local-point b pb) ra rb (reciprocal (stiffness bs ra rb n))
+        (reciprocal (stiffness bs ra rb (g/left n))) bounce 0.0 0.0)))
+
+  ;; Keep position, effective masses and bias fixed while updating accumulated impulses.
+  (def- impulses ((p Point) (jn f64) (jt f64)) -> Point
+    (make-point (Point-local-a p) (Point-local-b p) (Point-ra p) (Point-rb p)
+      (Point-mn p) (Point-mt p) (Point-bounce p) jn jt))
+
+  ;; Compare both local features and require nearly parallel old and new normals.
+  (def- match-point? ((p Point) (q Point)) -> bool
+    (and (f64< (g/norm2 (g/v- (Point-local-a p) (Point-local-a q))) 0.0025)
+         (f64< (g/norm2 (g/v- (Point-local-b p) (Point-local-b q))) 0.0025)))
+
+  ;; Use each cached impulse at most once, even if the two clipped anchors are almost coincident.
+  (def- hydrate ((p Point) (old (list Point))) -> (pair Point (list Point))
+    (cond ((null old) (cons p nil))
+      ((match-point? p (car old)) (cons (impulses p (Point-jn (car old)) (Point-jt (car old))) (cdr old)))
+      ((and (not (null (cdr old))) (match-point? p (car (cdr old))))
+       (let ((q (car (cdr old)))) (cons (impulses p (Point-jn q) (Point-jt q)) (list (car old)))))
+      (t (cons p old))))
+
+  ;; Every approaching point can bounce, independently of whether its pair or anchor was cached.
+  (def- points ((bs Bodies) (xs (list g/Contact)) (n g/Vec2) (old (list Point))) -> (list Point)
+    (if (null xs) nil
+      (let ((p (hydrate (prepare-point bs (car xs) n) old)))
+        (cons (car p) (points bs (cdr xs) n (cdr p))))))
+
+  ;; Body count stays under 65536, so ordered pairs map injectively to one integer.
+  (def- pair-key ((a i64) (b i64)) -> i64 (fx+ (fx* a 65536) b))
+
+  ;; Prepare one collision with a geometric-mean friction coefficient and an optional warm start.
+  (def build-group ((ia i64) (ib i64) (a Body) (b Body) (m0 g/Manifold) (cache (map i64 Group))) -> Group
+    (let* ((n (g/Manifold-normal m0)) (key (pair-key ia ib))
+           (prior (get-or cache key (make-group ia ib n 0.0 nil)))
+           (old (if (f64> (g/dot n (Group-normal prior)) 0.99) (Group-points prior) nil)))
+      (make-group ia ib n (f64sqrt (f64* (Body-friction a) (Body-friction b)))
+        (points (make-bodies a b) (g/Manifold-points m0) n old))))
+
+  ;; Read one body pair for a batch of local constraint updates.
+  (def- load-pair ((bs (pvec Body)) (a i64) (b i64)) -> Bodies
+    (make-bodies (pvec-ref bs a) (pvec-ref bs b)))
+
+  ;; Publish the updated bodies after a complete group, not after every impulse.
+  (def- store-pair ((bs (pvec Body)) (a i64) (b i64) (pair0 Bodies)) -> (pvec Body)
+    (let* ((ba (Bodies-a pair0)) (bb (Bodies-b pair0))
+           (next (if (and (dynamic? ba) (not (equal ba (pvec-ref bs a)))) (pvec-set bs a ba) bs)))
+      (if (and (dynamic? bb) (not (equal bb (pvec-ref bs b)))) (pvec-set next b bb) next)))
+
+  ;; Apply the current-frame warm start along the new normal and tangent.
+  (def- warm-points ((bs Bodies) (ps (list Point)) (n g/Vec2)) -> Bodies
+    (if (null ps) bs
+      (let ((p (car ps)))
+        (warm-points (apply-pair bs (Point-ra p) (Point-rb p)
+                       (g/v+ (g/scale n (Point-jn p)) (g/scale (g/left n) (Point-jt p)))) (cdr ps) n))))
+
+  ;; Reapply last step's accepted impulses before solving the new velocity error.
+  (def warm-groups ((bs (pvec Body)) (gs (list Group))) -> (pvec Body)
+    (if (null gs) bs
+      (let* ((c (car gs)) (a (Group-a c)) (b (Group-b c))
+             (next (warm-points (load-pair bs a b) (Group-points c) (Group-normal c))))
+        (warm-groups (store-pair bs a b next) (cdr gs)))))
+
+  ;; A normal impulse is unilateral and clamped on the accumulated, not incremental, value.
+  (def- normal-impulse ((bs Bodies) (p Point) (n g/Vec2)) -> f64
+    (let* ((v (g/dot (relative bs (Point-ra p) (Point-rb p)) n))
+           (dp (f64* (Point-mn p) (f64- (Point-bounce p) v))))
+      (m/f64-max 0.0 (f64+ (Point-jn p) dp))))
+
+  ;; Apply only the difference from the previously accumulated normal impulse.
+  (def- normal-update ((bs Bodies) (p Point) (n g/Vec2) (jn f64)) -> Bodies
+    (apply-pair bs (Point-ra p) (Point-rb p) (g/scale n (f64- jn (Point-jn p)))))
+
+  ;; Solve tangent velocity inside the Coulomb cone of the current normal impulse.
+  (def- friction-step ((bs Bodies) (p Point) (n g/Vec2) (mu f64) (jn f64)) -> (pair Bodies Point)
+    (let* ((u (g/left n)) (v (g/dot (relative bs (Point-ra p) (Point-rb p)) u))
+           (limit (f64* mu jn)) (jt (m/f64-clamp (f64- (Point-jt p) (f64* v (Point-mt p))) (f64- 0.0 limit) limit)))
+      (cons (apply-pair bs (Point-ra p) (Point-rb p) (g/scale u (f64- jt (Point-jt p)))) (impulses p jn jt))))
+
+  ;; Compute the off-diagonal effective mass shared by the two normal Jacobians.
+  (def- coupling ((bs Bodies) (p Point) (q Point) (n g/Vec2)) -> f64
+    (let ((a (Bodies-a bs)) (b (Bodies-b bs)))
+      (f64+ (f64+ (Body-inv-mass a) (Body-inv-mass b))
+        (f64+ (f64* (inertia a) (f64* (g/cross (Point-ra p) n) (g/cross (Point-ra q) n)))
+              (f64* (inertia b) (f64* (g/cross (Point-rb p) n) (g/cross (Point-rb q) n)))))))
+
+  ;; Solve the two-contact complementarity problem, enumerating the four active sets.
+  (def- block ((k1 f64) (k2 f64) (k12 f64) (det f64) (b1 f64) (b2 f64)) -> g/Vec2
+    (let* ((x (f64/ (f64- (f64* k12 b2) (f64* k2 b1)) det))
+           (y (f64/ (f64- (f64* k12 b1) (f64* k1 b2)) det))
+           (x1 (f64/ (f64- 0.0 b1) k1)) (y2 (f64/ (f64- 0.0 b2) k2)))
+      (cond ((and (m/f64-ge x 0.0) (m/f64-ge y 0.0)) (g/make-vec2 x y))
+        ((and (m/f64-ge x1 0.0) (m/f64-ge (f64+ (f64* k12 x1) b2) 0.0)) (g/make-vec2 x1 0.0))
+        ((and (m/f64-ge y2 0.0) (m/f64-ge (f64+ (f64* k12 y2) b1) 0.0)) (g/make-vec2 0.0 y2))
+        (t (g/make-vec2 0.0 0.0)))))
+
+  ;; Use a block update for well-conditioned face pairs, scalar updates for nearly redundant points.
+  (def- pair-normals ((bs Bodies) (p Point) (q Point) (n g/Vec2)) -> g/Vec2
+    (let* ((k1 (reciprocal (Point-mn p))) (k2 (reciprocal (Point-mn q))) (k12 (coupling bs p q n))
+           (k (f64* k1 k2)) (det (f64- k (f64* k12 k12))))
+      (if (and (f64> k 0.0) (f64> det (f64* 0.001 k)))
+        (let* ((v1 (f64- (g/dot n (relative bs (Point-ra p) (Point-rb p))) (Point-bounce p)))
+               (v2 (f64- (g/dot n (relative bs (Point-ra q) (Point-rb q))) (Point-bounce q)))
+               (b1 (f64- v1 (f64+ (f64* k1 (Point-jn p)) (f64* k12 (Point-jn q)))))
+               (b2 (f64- v2 (f64+ (f64* k12 (Point-jn p)) (f64* k2 (Point-jn q))))))
+          (block k1 k2 k12 det b1 b2))
+        (let ((x (normal-impulse bs p n)))
+          (g/make-vec2 x (normal-impulse (normal-update bs p n x) q n))))))
+
+  ;; A group has at most two points. Solve the coupled normal loads before the independent friction loads.
+  (def- solve-points ((bs Bodies) (ps (list Point)) (n g/Vec2) (mu f64)) -> (pair Bodies (list Point))
+    (let ((p (car ps)))
+      (if (null (cdr ps))
+        (let* ((x (normal-impulse bs p n)) (out (friction-step (normal-update bs p n x) p n mu x)))
+          (cons (car out) (list (cdr out))))
+        (let* ((q (car (cdr ps))) (j (pair-normals bs p q n)) (x (g/Vec2-x j)) (y (g/Vec2-y j))
+               (next (normal-update (normal-update bs p n x) q n y))
+               (r1 (friction-step next p n mu x)) (r2 (friction-step (car r1) q n mu y)))
+          (cons (car r2) (list (cdr r1) (cdr r2)))))))
+
+  ;; A full contact pass retains updated loads for subsequent PGS iterations and the next frame.
+  (def- velocity-pass ((bs (pvec Body)) (gs (list Group)) (acc (list Group))) -> (pair (pvec Body) (list Group))
+    (if (null gs) (cons bs (reverse acc))
+      (let* ((c (car gs)) (a (Group-a c)) (b (Group-b c)) (n (Group-normal c)) (mu (Group-friction c))
+             (out (solve-points (load-pair bs a b) (Group-points c) n mu)))
+        (velocity-pass (store-pair bs a b (car out)) (cdr gs) (cons (make-group a b n mu (cdr out)) acc)))))
+
+  ;; Position slop tolerates small penetrations; limited Baumgarte correction never changes velocity.
+  (def- position-points ((bs Bodies) (ps (list Point)) (n g/Vec2)) -> Bodies
+    (if (null ps) bs
+      (let* ((p (car ps)) (ra (arm (Bodies-a bs) (Point-local-a p))) (rb (arm (Bodies-b bs) (Point-local-b p)))
+             (gap (g/dot (separation bs ra rb) n))
+             (bias (m/f64-clamp (f64* -0.35 (f64+ gap 0.002)) 0.0 0.2)))
+        (if (f64> bias 0.0)
+          (position-points (move-pair bs ra rb (g/scale n (f64* bias (reciprocal (stiffness bs ra rb n))))) (cdr ps) n)
+          (position-points bs (cdr ps) n)))))
+
+  ;; Recompute the material anchors after every positional correction.
+  (def- position-pass ((bs (pvec Body)) (gs (list Group))) -> (pvec Body)
+    (if (null gs) bs
+      (let* ((c (car gs)) (a (Group-a c)) (b (Group-b c)))
+        (position-pass (store-pair bs a b (position-points (load-pair bs a b) (Group-points c) (Group-normal c)))
+          (cdr gs)))))
+
+  ;; Invert the pin's two-axis effective mass, normalizing the determinant against its scale.
+  (def- pin-impulse ((bs Bodies) (ra g/Vec2) (rb g/Vec2) (err g/Vec2)) -> g/Vec2
+    (let* ((a (Bodies-a bs)) (b (Bodies-b bs)) (ix (inertia a)) (iy (inertia b))
+           (ex (g/make-vec2 1.0 0.0)) (ey (g/make-vec2 0.0 1.0))
+           (xx (stiffness bs ra rb ex)) (yy (stiffness bs ra rb ey))
+           (xy (f64- 0.0 (f64+ (f64* ix (f64* (g/Vec2-x ra) (g/Vec2-y ra)))
+                                 (f64* iy (f64* (g/Vec2-x rb) (g/Vec2-y rb))))))
+           (prod (f64* xx yy)) (det (f64- prod (f64* xy xy)))
+           (x (g/Vec2-x err)) (y (g/Vec2-y err)))
+      (if (and (f64> prod 0.0) (f64> det (f64* prod 1.0e-12)))
+        (g/make-vec2 (f64/ (f64- (f64* xy y) (f64* yy x)) det)
+                     (f64/ (f64- (f64* xy x) (f64* xx y)) det))
+        (g/make-vec2 0.0 0.0))))
+
+  ;; Joints coexist with contact constraints but can push or pull without Coulomb limits.
+  (def- joint-update ((bs Bodies) (local-a g/Vec2) (local-b g/Vec2) (rest f64) (position bool)) -> Bodies
+    (let* ((ra (arm (Bodies-a bs) local-a)) (rb (arm (Bodies-b bs) local-b)) (sep (separation bs ra rb))
+           (err (if position (g/scale sep 0.5) (relative bs ra rb)))
+           (p (if (f64= rest 0.0) (pin-impulse bs ra rb err)
+                (let* ((n (g/unit sep)) (v (if position (f64* 0.5 (f64- (g/norm sep) rest)) (g/dot err n))))
+                  (g/scale n (f64* (f64- 0.0 v) (reciprocal (stiffness bs ra rb n))))))))
+      (if position (move-pair bs ra rb p) (apply-pair bs ra rb p))))
+
+  ;; Solve one joint while preserving insertion order and fixed anchors.
+  (def- joint-pair ((bs (pvec Body)) (a i64) (b i64) (pa g/Vec2) (pb g/Vec2) (d f64) (position bool)) -> (pvec Body)
+    (store-pair bs a b (joint-update (load-pair bs a b) pa pb d position)))
+
+  ;; Interleave one joint pass with each contact pass so both can transmit impulses.
+  (def- joint-pass ((bs (pvec Body)) (js (vec Joint)) (i i64) (position bool)) -> (pvec Body)
+    (if (fx= i (len js)) bs
+      (let ((next (match (at js i)
+                    ((DistanceJoint a b pa pb d) (joint-pair bs a b pa pb d position))
+                    ((RevoluteJoint a b pa pb) (joint-pair bs a b pa pb 0.0 position)))))
+        (joint-pass next js (fx+ i 1) position))))
+
+  ;; Project Gauss-Seidel until the caller's checked velocity iteration limit is exhausted.
+  (def solve-velocities ((bs (pvec Body)) (gs (list Group)) (js (vec Joint)) (iterations i64)) -> (pair (pvec Body) (list Group))
+    (if (fx= iterations 0) (cons bs gs)
+      (let ((r (velocity-pass bs gs nil)))
+        (solve-velocities (joint-pass (car r) js 0 nil) (cdr r) js (fx- iterations 1)))))
+
+  ;; Correct post-integration penetration and joint error without altering solved velocities.
+  (def solve-positions ((bs (pvec Body)) (gs (list Group)) (js (vec Joint)) (iterations i64)) -> (pvec Body)
+    (if (fx= iterations 0) bs
+      (solve-positions (joint-pass (position-pass bs gs) js 0 t) gs js (fx- iterations 1))))
+
+  ;; Cache only live pairs, dropping stale features without accumulating history across frames.
+  (def cache-groups ((gs (list Group)) (out (map i64 Group))) -> (map i64 Group)
+    (if (null gs) out
+      (let ((c (car gs))) (cache-groups (cdr gs) (put out (pair-key (Group-a c) (Group-b c)) c))))))
