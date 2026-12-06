@@ -2687,7 +2687,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/dsp/run.aln",
         "bench/dsp/alien_arm.aln",
         "bench/prob/alien_arm.aln",
-        "bench/prob/run.aln"
+        "bench/prob/run.aln",
+        "bench/spice/alien_arm.aln",
+        "bench/spice/run.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2911,7 +2913,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_dsp_hostile_test.aln",
         "tests/exp_dsp_oracle_test.aln",
         "tests/exp_prob_test.aln",
-        "tests/exp_prob_edge_test.aln"
+        "tests/exp_prob_edge_test.aln",
+        "tests/exp_spice_test.aln",
+        "tests/exp_spice_edge_test.aln",
+        "tests/exp_spice_review_test.aln"
     ];
     append(
         src_fs,
@@ -3088,6 +3093,7 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pathfind"]), env_s, wd, None),
         xrt_cmd_job("exp-cas-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cas"]), env_s, wd, None),
         xrt_cmd_job("exp-dsp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["dsp"]), env_s, wd, None),
+        xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["spice"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None)
     ]
 }
