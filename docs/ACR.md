@@ -130,6 +130,8 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 | `ALIEN_ACR_REACTOR_SPIN` | `0..4096` | `0` | Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep |
 | `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails |
 | `ALIEN_ACR_URING_PBUF` | `0`, `2..256` | `256` | With `ALIEN_ACR_IO_URING=1` on `DEFER_TASKRUN` rings: provided buffer ring size for multishot `IORING_OP_RECV` stream reads (rounded down to a power of two); `0` keeps the readiness path |
+| `ALIEN_ACR_URING_ACCEPT` | `0..1` | `1` | On opted-in `DEFER_TASKRUN` rings, use multishot TCP ACCEPT after a live loopback probe; `0` keeps `accept4` and readiness waits |
+| `ALIEN_ACR_URING_BATCH` | `0..1` | `1` | On opted-in `DEFER_TASKRUN` rings, combine non-cancel submissions with the owner's `GETEVENTS` poll; `0` keeps split submit/wait |
 | `ALIEN_ACR_URING_SEND_ALL` | `0..1` | `0` | Send every completion-path stream write through `IORING_OP_SEND` ops, skipping the direct `sendto` taken by a write of at most 64 KiB on an otherwise idle worker |
 | `ALIEN_ACR_TEST_URING_GEN` | `0..2150483646` | `0` | Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary |
 | `ALIEN_ACR_TEST_URING_FAIL_AFTER` | `0..N` | `0` | Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls |
@@ -142,11 +144,15 @@ Global slab reclamation retains up to 64 warm spilled slots at slab pool caps ab
 
 On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry multishot ring per worker. Owned TCP and UDP sockets reuse their existing descriptor borrow and keep a read watch across waits; the runtime adds write interest only while a writer is blocked. Workers drain ready completions directly from the mapped ring, even with no parked actors, and batch submissions with timed waits. There are no SQPOLL kernel threads. Raw descriptor readiness and scheduler nudges still go through epoll, which the ring watches.
 
-Where the kernel supports it, each ring is created `SINGLE_ISSUER | DEFER_TASKRUN` (set `ALIEN_ACR_IO_URING_DEFER=0` to use a cooperative ring instead), so only its owning worker submits and runs completions. A kernel poll keeps its socket alive until that owner cancels it, so closing a UDP or Unix handle waits for the owner to finish the cancel, including on a ring the socket was moved off earlier: the port is free when the close returns. TCP closes never wait, because they already shut the socket down. A worker stuck in one long native call cannot cancel; a close waits for it at most 50 ms per stall, then the release completes asynchronously.
+Where the kernel supports it, each ring is created `SINGLE_ISSUER | DEFER_TASKRUN` (set `ALIEN_ACR_IO_URING_DEFER=0` to use a cooperative ring instead), so only its owning worker submits and runs completion task work. A kernel poll keeps its socket alive until the owner cancels it. UDP and Unix close wait for that cancel, including on previous home rings, unless the owner stalls in a long native call. In that case the file reference can outlive close. Connected TCP sockets are shut down without waiting for ring cancellation.
 
 On rings with `SINGLE_ISSUER | DEFER_TASKRUN`, connected stream reads use one multishot `IORING_OP_RECV` per socket over a provided buffer ring: completions join an ordered per-socket stash that every read drains first. Stream writes queue batched `IORING_OP_SEND` ops (one submission for every actor that wrote in a scheduling round); a write of at most 64 KiB on a worker with no other runnable actor calls `sendto` directly, since no batch would form. A splice from a socket first relays its stashed bytes and disarms its receive, and a ring that retires hands each undelivered stash to its socket handle, which the next read consumes before the socket, so no byte is lost or reordered.
 
-If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates live waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.
+A live loopback probe also checks that `IORING_OP_ACCEPT` with `IORING_ACCEPT_MULTISHOT` produces a successful CQE with `F_MORE`. IPv4/IPv6 and `SO_REUSEPORT` listeners on a qualifying worker ring can then bypass `accept4`. Each CQE gives its nonblocking, close-on-exec fd to a parked acceptor or to the listener's 256-entry FIFO. Overflow connections are closed and counted. A terminal CQE disarms the listener; the next blocking accept re-arms it on demand, so errors such as `EMFILE` do not trigger a retry loop. Close wakes parked acceptors and cancels the token before releasing the listener fd. If the issuer stalls, the closing listener retains its fd until the terminal CQE or ring retirement. Retirement runs on the issuer, drains accepted-fd CQEs, closes unclaimed fds, and wakes completion acceptors with `nil`.
+
+Logical SQ work stays queued until the owning worker polls (also during runnable-actor bursts). The owner validates tokens before staging raw fds, flushes at 32 SQEs or at a cancel barrier, and otherwise submits and polls CQEs in one `io_uring_enter`. A combined blocking enter is limited to 1 ms; fd deletion and rehoming cannot race its unconsumed SQEs. SEND buffers stay reserved through completion or cancellation.
+
+If multishot polling is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates readiness waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.
 
 ## 5. Verification results and head-to-head benchmarks
 
@@ -155,6 +161,44 @@ If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicat
 - **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **217/217 passed, 0 failures, 0 skips** (expanded in Waves 1–3 with `t32..t42`, `t45_acr_hot_reload`, `t46_acr_rt_qos` flag+env modes, and `xa-acr-selftest-all` (9/9)). The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`, including `t15_small_stack_deep_equal`, `t16_guard_headroom`, `t_hunta64_guard_frame`, `xa-acr-selftest-all` (9/9), fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections, `recv-match` tail-call elimination (`t27_recv_match_tco`), distributed ACR v2 (`t20_acr_dist_nodes`, `t30_acr_dist_v2`), Internet-grade pure-Alien TLS 1.3 + X.509 v3 CA/P256/RSA-PSS/EKU/KU/typed-SAN/NameConstraints validation (`t21_acr_tls_https`, `t28_acr_tls_ca_p256`, `t_hunt2b_tls_*`, `t_hunt4c_x509_usage`), pure-Alien RFC 6455 WebSockets & unified HTTPS (`t29_acr_ws_https`, `t_hunt3a_ws_close_code`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`, `t26_acr_strict_libs`), zero-downtime hot code reloading (`lib/acr_reload.aln`, `t45_acr_hot_reload`), opt-in soft-real-time QoS (`--acr-rt-qos`, `lib/acr_qos.aln`, `t46_acr_rt_qos`), forced-exit reactor & subprocess dirty-I/O kill cancellation (`t_hunt2a_kill_*`, `t_hunt3b_kill_proc_read`), TCP handle refcount cap (`t_hunt3a_refcount_cap`), and wake-token/TC lifetime stress (`t21_tc_lifetime_stress`, `t25_reactor_dio_handoff`).
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **51/51 passed, 0 failures**. Mirrors the full x86-64 matrix under `qemu-aarch64` across supervision, TCP/UDP/IPv6/DNS/Unix reactor I/O, structured parallelism, HTTP/SSE/HTTPS/WebSockets, Internet-grade TLS 1.3 + X.509 v3 + OpenSSL interop, Distributed ACR v2, `recv-match` TCO, Wave-T7 `--strict-types`, subprocess dirty-I/O kill cancellation, and all regression fixtures.
 - **Wave 3 bug hunt ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners)**: regressions for `lib/acr_reload.aln` composing with escaping effectful closures (its version registration now threads the spec's `!e` instead of declaring `!dyn`, so registering a pure behavior needs only `!io !actors !try`) and a bounded `grpc-format-timeout`, plus XAO/codec fuzzing, QoS and transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED` and `ALIEN_ACR_SIM_TC_OOM=1`. The TC ownership, no-lost-wakeup and linear-send models are machine-checked in [`bench/verify/acr/SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean).
+
+### Linux completion I/O bakeoff (`W=4`)
+
+[The loopback harness](../bench/acr/uring_bakeoff.aln) runs the server and load generators as actors in one `--acr -O2` binary and checks the returned payloads. Results are from Linux 6.16.1 on x86-64, pinned to the same five distinct physical cores for all runs (four ACR workers plus the main and reactor threads). The table reports the median of five untraced runs for each metric. Warmup is separate from measurement. The Phase 1 binary was built with the pre-change compiler at `a03886436`; setting `ALIEN_ACR_URING_ACCEPT=0 ALIEN_ACR_URING_BATCH=0` on the new binary also selects the split-submit, `accept4` control path.
+
+| Workload | Clients × requests (warmups/client) | epoll req/s (p50 / p99 µs) | uring Phase 1 req/s (p50 / p99 µs) | uring Phase 2 req/s (p50 / p99 µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `http` keep-alive | 64 × 200 (20) | 210,974 (185 / 554) | 215,635 (174 / 779) | 191,654 (187 / 975) |
+| `http-fresh` | 32 × 80 (5) | 19,123 (1,052 / 8,098) | 17,759 (1,221 / 6,882) | 12,448 (1,333 / 11,123) |
+| `echo256` | 16 × 32 (2) | 2,843 (4,146 / 11,334) | 1,869 (5,002 / 21,879) | 1,979 (4,736 / 22,178) |
+| `echo1024` | 8 × 24 (2) | 706 (6,068 / 21,708) | 633 (7,924 / 31,722) | 540 (10,224 / 43,483) |
+
+Separate `strace -f -c` samples, one run per cell with the same request counts and no warmup. Counts include setup and teardown. There were no `epoll_wait` calls; this runtime uses `epoll_pwait` and `epoll_pwait2`.
+
+| Workload | Backend | `io_uring_enter` | `accept4` | `epoll_pwait` | `epoll_pwait2` | `recvfrom` | `sendto` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `http` | epoll | 0 | 93 | 4,080 | 147 | 25,730 | 25,600 |
+| | Phase 1 | 9,064 | 82 | 120 | 18 | 500 | 379 |
+| | Phase 2 | 5,366 | 0 | 121 | 18 | 559 | 444 |
+| `http-fresh` | epoll | 0 | 3,320 | 5,082 | 729 | 10,318 | 5,120 |
+| | Phase 1 | 5,515 | 3,528 | 3,423 | 543 | 7,291 | 3,666 |
+| | Phase 2 | 4,884 | 0 | 3,086 | 552 | 7,377 | 3,678 |
+| `echo256` | epoll | 0 | 24 | 463 | 44 | 5,162 | 2,562 |
+| | Phase 1 | 7,112 | 23 | 343 | 4 | 166 | 24,081 |
+| | Phase 2 | 5,428 | 0 | 656 | 3 | 170 | 21,552 |
+| `echo1024` | epoll | 0 | 17 | 503 | 77 | 6,739 | 3,358 |
+| | Phase 1 | 7,352 | 12 | 370 | 2 | 98 | 46,057 |
+| | Phase 2 | 6,355 | 0 | 825 | 2 | 80 | 45,626 |
+
+The pre-change traces showed separate submit-only and `GETEVENTS` enters, plus the cancel barrier. Phase 2 eliminated `accept4` in these runs and reduced `io_uring_enter` by 40.8% for keep-alive and 11.4% for fresh HTTP (0.708 → 0.419 and 2.154 → 1.908 enters/request). Epoll was faster than Phase 2 in all four cells. Before the final upstream integration, a separate sample showed the opposite result for keep-alive HTTP (299,944 vs 286,405 req/s, Phase 2 vs epoll), but epoll still won both echo workloads. Fewer enters did not consistently translate to higher throughput; epoll stays the default.
+
+To reproduce a Phase 2 cell, choose a private `SCRATCH` directory and set `CPUS` to five available CPUs on separate cores. Substitute one row's workload/arguments and vary the reactor settings; use `ALIEN_ACR_IO_URING=0` for epoll or set both `ACCEPT` and `BATCH` to `0` for the Phase 1 control. To trace, add `strace -f -c -e trace=io_uring_enter,accept4,epoll_wait,epoll_pwait,epoll_pwait2,recvfrom,sendto` before the binary and set the last argument to `0`.
+
+```sh
+build/alien --acr -O2 --lib-dir lib --file bench/acr/uring_bakeoff.aln --bin "$SCRATCH/uring-bakeoff"
+ALIEN_ACR_WORKERS=4 ALIEN_ACR_IO_URING=1 ALIEN_ACR_URING_ACCEPT=1 ALIEN_ACR_URING_BATCH=1 \
+  timeout -k 5 90 taskset -c "$CPUS" "$SCRATCH/uring-bakeoff" -- http 64 200 20
+```
 
 ### 6-Language Concurrency & HTTP/1.1 Benchmark (`bench/acr/conc_bench/`, `W=4`, `2c26103e`)
 
