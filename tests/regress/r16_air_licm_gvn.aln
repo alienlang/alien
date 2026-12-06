@@ -1,0 +1,96 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; AIR-L loop-invariant code motion and arithmetic GVN: f64 constants moved out of call-free loops (and kept in loops
+;; that call), immutable vector and string length words moved from body blocks, merged duplicate invariants, untags
+;; shared by several reads at one index (negative indices take the cold fixup path that rejoins the fast path),
+;; zero-trip loops whose bodies would trap (a division by zero, an out-of-range read), loops that allocate on every
+;; trip (GC64K moves every vector while lengths and constants stay live), nested loops and a high-pressure loop.
+
+;; Degree-4 polynomial in a call-free loop: five f64 constants per element, two of them repeated in another block.
+(def- poly-sum ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let* ((x (f64-vec-ref v i))
+           (p (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.25 (f64* x (f64+ 0.125 (f64* x 0.0625))))))))))
+      (poly-sum v (fx+ i 1) n (if (f64< x 0.5) (f64+ acc p) (f64+ acc (f64* p 0.5)))))))
+
+;; The same polynomial in a loop that allocates a box per element: the constants stay in the loop.
+(def- poly-alloc ((v f64-vec) (i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n) acc
+    (let ((x (f64-vec-ref v (fxmod i (f64-vec-len v)))))
+      (poly-alloc v (fx+ i 1) n (cons (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x 0.25)))) acc)))))
+
+;; Gather through an index vector: every read of `v` is checked against its (invariant) length.
+(def- gather ((v f64-vec) (idx i64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (i64-vec-len idx)) acc
+    (gather v idx (fx+ i 1) (f64+ acc (f64-vec-ref v (i64-vec-ref idx i))))))
+
+;; Byte checksum through computed positions of a string (its length word is loop invariant).
+(def- str-mix ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (str-mix s (fx+ i 1) n (fxand (fx+ (fx* acc 31) (byte s (fxmod (fx* i 7) (len s)))) 1048575))))
+
+;; Three reads at one index per trip (the untag is shared), with a negative start reading from the end.
+(def- fma3 ((a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (fma3 a b c (fx+ i 1) n (f64+ acc (f64+ (f64* (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref c i))))))
+
+;; Zero-trip loop whose body divides by `d` (zero here): nothing may run before the first test.
+(def- div-loop ((x i64) (d i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (div-loop x d (fx+ i 1) n (fx+ acc (fx/ x d)))))
+
+;; Zero-trip loop whose body reads `v` at an out-of-range invariant index.
+(def- oob-loop ((v f64-vec) (k i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (oob-loop v k (fx+ i 1) n (f64+ acc (f64-vec-ref v k)))))
+
+;; Division guarded inside the loop: the quotient is computed only on trips where `d` is non-zero.
+(def- guarded-div ((x i64) (d i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (guarded-div x d (fx+ i 1) n (if (fx= d 0) (fx+ acc 1) (fx+ acc (fx/ x d))))))
+
+;; Allocating loop reading invariant lengths and a constant on every trip (GC moves `v` and `s` under GC64K).
+(def- alloc-lens ((v f64-vec) (s str) (i i64) (n i64) (acc list)) -> i64
+  (if (fx>= i n) (length acc)
+    (alloc-lens v s (fx+ i 1) n
+      (cons (vec (f64-vec-len v) (len s) (f64* 2.5 (f64-vec-ref v (fxmod i (f64-vec-len v))))) acc))))
+
+;; Sum of the first and last allocated records of alloc-lens-style records, checking the values survive GC.
+(def- alloc-check ((v f64-vec) (s str) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((r (vec (f64-vec-len v) (len s) (f64* 2.5 (f64-vec-ref v (fxmod i (f64-vec-len v)))))))
+      (alloc-check v s (fx+ i 1) n (f64+ acc (f64+ (f64 (fx+ (at r 0) (at r 1))) (at r 2)))))))
+
+;; Nested loops: the inner bound and scale are invariant in the inner loop, the outer row offset in neither.
+(def- inner ((v f64-vec) (row i64) (j i64) (m i64) (acc f64)) -> f64
+  (if (fx>= j m) acc (inner v row (fx+ j 1) m (f64+ acc (f64* 0.75 (f64-vec-ref v (fx+ (fx* row m) j)))))))
+
+;; Outer loop over rows of an m-column matrix stored in `v`.
+(def- outer ((v f64-vec) (row i64) (rows i64) (m i64) (acc f64)) -> f64
+  (if (fx>= row rows) acc (outer v (fx+ row 1) rows m (inner v row 0 m acc))))
+
+;; Nine loop-carried integers next to an invariant vector length (more live values than registers).
+(def- press ((v f64-vec) (i i64) (n i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64
+  (if (fx>= i n) (fxand (fx+ (fx+ (fx+ b c) (fx+ d e)) (fx+ (fx+ f g) h)) 1048575)
+    (press v (fx+ i 1) n (fxand (fx+ b (f64-vec-len v)) 65535) (fxand (fx+ c b) 65535) (fxand (fx+ d c) 65535)
+      (fxand (fx+ e d) 65535) (fxand (fx+ f e) 65535) (fxand (fx+ g f) 65535) (fxand (fx+ h g) 65535))))
+
+;; Values in [0, 1) from a fixed LCG.
+(def- fill ((v !f64-vec) (i i64) (n i64) (s i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((s2 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+      (fill (put v i (f64/ (f64 (fxand s2 1048575)) 1048576.0)) (fx+ i 1) n s2))))
+
+;; Positions i * 37 mod m (negative for odd i, to read from the end) for gather.
+(def- idxs ((v !i64-vec) (i i64) (n i64) (m i64)) -> i64-vec
+  (if (fx>= i n) v (idxs (put v i (if (fx= (fxand i 1) 1) (fx- 0 (fx+ 1 (fxmod (fx* i 37) m))) (fxmod (fx* i 37) m))) (fx+ i 1) n m)))
+
+;; Runs every kernel and lists the results.
+(def main ()
+  (let* ((v (fill (f64-vec-make 512 0.0) 0 512 7))
+         (w (fill (f64-vec-make 512 0.0) 0 512 11))
+         (z (fill (f64-vec-make 512 0.0) 0 512 13))
+         (ix (idxs (i64-vec-make 300 0) 0 300 512))
+         (s "the quick brown fox jumps over the lazy dog 0123456789"))
+    (list (poly-sum v 0 512 0.0) (length (poly-alloc v 0 2000 nil)) (car (poly-alloc v 0 5 nil))
+          (gather v ix 0 0.0) (str-mix s 0 1000 7) (fma3 v w z 0 512 0.0) (fma3 v w z -3 0 0.0)
+          (div-loop 100 0 0 0 5) (oob-loop v 9999 0 0 1.5) (guarded-div 100 0 0 10 0) (guarded-div 100 7 0 10 0)
+          (alloc-lens v s 0 3000 nil) (alloc-check v s 0 3000 0.0) (outer v 0 16 32 0.0)
+          (press v 0 1000 1 2 3 4 5 6 7))))

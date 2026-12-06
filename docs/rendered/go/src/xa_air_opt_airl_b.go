@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -428,29 +428,114 @@ func xaAirOptGvnOpP(op any, hi any) any {
 			return alAnd(
 				(c0 == 108),
 				func() any {
-					return func() any {
-						if (c2 == 97) {
-							return alEqual(op, "l.and")
-						} else if (c2 == 101) {
-							return alEqual(op, "l.eq")
-						} else if (c2 == 102) {
-							return alEqual(op, "l.fix.word")
-						} else if (c2 == 103) {
-							return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
-						} else if (c2 == 108) {
-							return (alEqual(op, "l.load.imm") || alEqual(op, "l.load"))
-						} else if (c2 == 110) {
-							return alEqual(op, "l.ne")
-						} else if (c2 == 117) {
-							return alEqual(op, "l.ult")
-						} else if (c2 == 118) {
-							return alEqual(op, "l.val.bits")
-						} else {
-							return nil
-						}
-					}()
+					return alOr(
+						func() any {
+							if (c2 == 97) {
+								return alEqual(op, "l.and")
+							} else if (c2 == 101) {
+								return alEqual(op, "l.eq")
+							} else if (c2 == 102) {
+								return alEqual(op, "l.fix.word")
+							} else if (c2 == 103) {
+								return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
+							} else if (c2 == 108) {
+								return (alEqual(op, "l.load.imm") || alEqual(op, "l.load"))
+							} else if (c2 == 110) {
+								return alEqual(op, "l.ne")
+							} else if (c2 == 117) {
+								return alEqual(op, "l.ult")
+							} else if (c2 == 118) {
+								return alEqual(op, "l.val.bits")
+							} else {
+								return nil
+							}
+						}(),
+						func() any {
+							return xaAirOptGvnArithOpP(op)
+						},
+					)
 				},
 			)
+		}
+	}
+}
+
+// Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+// GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+// computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+func xaAirOptGvnArithOpP(op any) any {
+	c2 := func() any { if (alLen(op) < 4) { return 0 }; return alAt(op, 2) }()
+	if (c2 == 97) {
+		return (alEqual(op, "l.add") || alEqual(op, "l.and"))
+	} else if (c2 == 98) {
+		return alEqual(op, "l.bitcast")
+	} else if (c2 == 99) {
+		return (alEqual(op, "l.cvt.f64.i64") || alEqual(op, "l.cvt.i64.f64"))
+	} else if (c2 == 102) {
+		return (alEqual(op, "l.fadd") ||
+			alEqual(op, "l.fmul") ||
+			alEqual(op, "l.fsub") ||
+			alEqual(op, "l.fdiv") ||
+			alEqual(op, "l.fsqrt") ||
+			alEqual(op, "l.fma") ||
+			alEqual(op, "l.fmsub") ||
+			alEqual(op, "l.fmin") ||
+			alEqual(op, "l.fmax"))
+	} else if (c2 == 109) {
+		return (alEqual(op, "l.mul") || alEqual(op, "l.mulh"))
+	} else if (c2 == 110) {
+		return (alEqual(op, "l.neg") || alEqual(op, "l.not"))
+	} else if (c2 == 111) {
+		return alEqual(op, "l.or")
+	} else if (c2 == 115) {
+		return (alEqual(op, "l.sar") ||
+			alEqual(op, "l.shl") ||
+			alEqual(op, "l.shr") ||
+			alEqual(op, "l.sub") ||
+			alEqual(op, "l.sext"))
+	} else if (c2 == 116) {
+		return alEqual(op, "l.trunc")
+	} else if (c2 == 117) {
+		return alEqual(op, "l.umulh")
+	} else if (c2 == 120) {
+		return alEqual(op, "l.xor")
+	} else if (c2 == 122) {
+		return alEqual(op, "l.zext")
+	} else {
+		return nil
+	}
+}
+
+// Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+// `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+func xaAirOptGvnArithOpndKey(a any) any {
+	tag := xaAirVOpTag(a)
+	x := xaAirVOpArg1(a)
+	if (alEq(tag, alSym("var")) && stringp(x)) {
+		return alCat("v", alStr(alLen(x)), ":", x)
+	} else if (alEq(tag, alSym("imm-i")) && numberp(x)) {
+		return alCat("i", alStr(x), ";")
+	} else if (alEq(tag, alSym("imm-f")) && stringp(x)) {
+		return alCat("f", x, ";")
+	} else if (alEq(tag, alSym("imm-type")) && stringp(x)) {
+		return alCat("t", x, ";")
+	} else {
+		return nil
+	}
+}
+
+// GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+// operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+// fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+func xaAirOptGvnArithKey(args any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		k := xaAirOptGvnArithOpndKey(alHead(args))
+		if (k == nil) {
+			return nil
+		} else {
+			return xaAirOptGvnArithKey(alTail(args), alCat(acc, k))
 		}
 	}
 }
@@ -504,13 +589,17 @@ func xaAirOptGvnTestKey(op any, a any, b any) any {
 	}
 }
 
-// Keys an eligible expression; length-prefix the arbitrary part of a two-name key.
+// Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+// (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 	a := alHead(args)
 	b := alHead(alTail(args))
 	atag := xaAirVOpTag(a)
 	btag := xaAirVOpTag(b)
-	if (pairp(args) && (alTail(args) == nil) && alEq(atag, alSym("var"))) {
+	if (pairp(args) &&
+		(alTail(args) == nil) &&
+		alEq(atag, alSym("var")) &&
+		(alTruthy(hi) || (!alTruthy(xaAirOptGvnArithOpP(op))))) {
 		return alCat(op, ":", xaAirVOpArg1(a))
 	} else if (alTruthy(hi) &&
 		alEqual(op, "h.is") &&
@@ -539,7 +628,7 @@ func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 		} else if alEqual(k, 248) {
 			return alCat("l.and:248:", xaAirVOpArg1(a))
 		} else {
-			return nil
+			return xaAirOptGvnArithKey(args, "#l.and|")
 		}
 	} else if ((!alTruthy(hi)) && (alEqual(op, "l.eq") || alEqual(op, "l.ne") || alEqual(op, "l.ult"))) {
 		return xaAirOptGvnTestKey(op, a, b)
@@ -560,6 +649,8 @@ func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 			alTruthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(b), valtbl), "immutable")))) {
 		ty := xaAirVOpArg1(a)
 		return alCat(op, func() any { if alEq(btag, alSym("var")) { return ":var:" }; return ":data:" }(), alStr(xaAirVOpArg1(nth(2, args))), ":", func() any { if stringp(ty) { return ty }; return formatSexp(ty) }(), ":", xaAirVOpArg1(b))
+	} else if ((!alTruthy(hi)) && alTruthy(xaAirOptGvnArithOpP(op))) {
+		return xaAirOptGvnArithKey(args, alCat("#", op, "|"))
 	} else {
 		return nil
 	}
@@ -812,12 +903,7 @@ func xaAirOptGvnFilterKeys(keys any, src any, acc any) any {
 		keep := alAnd(
 			(!(ent == nil)),
 			func() any {
-				return alAnd(
-					(!alTruthy(xaAirOptGvnKeyMemP(k))),
-					func() any {
-						return xaAirOptGvnEntrySafeAcrossCallP(ent)
-					},
-				)
+				return alAnd(xaAirOptGvnBarrierSafeKeyP(k), func() any { return xaAirOptGvnEntrySafeAcrossCallP(ent) })
 			},
 		)
 		return xaAirOptGvnFilterKeys(
@@ -857,13 +943,24 @@ func xaAirOptGvnSafeP(key any, ent any) any {
 		(!(ent == nil)),
 		func() any {
 			return alAnd(
-				(!alTruthy(xaAirOptGvnKeyMemP(key))),
+				xaAirOptGvnBarrierSafeKeyP(key),
 				func() any {
 					return xaAirOptGvnEntrySafeAcrossCallP(ent)
 				},
 			)
 		},
 	)
+}
+
+// True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+// key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+func xaAirOptGvnBarrierSafeKeyP(key any) any {
+	return ((!alTruthy(xaAirOptGvnKeyMemP(key))) && (!alTruthy(xaAirOptGvnArithKeyP(key))))
+}
+
+// True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+func xaAirOptGvnArithKeyP(key any) any {
+	return (stringp(key) && (alLen(key) > 0) && (alAt(key, 0) == 35))
 }
 
 // Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
@@ -942,9 +1039,12 @@ func xaAirOptGvnSandboxKey(args any, attrs any) any {
 	}
 }
 
-// Reuses an available definition or materializes a predicate whose outcome is known on this path.
+// Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+// block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+// stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+// rarely runs.
 // local
-func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests any, acc any, chg any, hi any, valtbl any) any {
+func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any, tests any, acc any, chg any, hi any, valtbl any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -984,7 +1084,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 				return nil
 			}
 		}()
-		key := func() any {
+		key0 := func() any {
 			if (alTruthy(one) &&
 				((facts == nil) ||
 					(!(alTruthy(xaAirOptTagsHasP(facts, "unique")) || alTruthy(xaAirOptTagsHasP(facts, "young"))))) &&
@@ -998,6 +1098,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 				return nil
 			}
 		}()
+		key := func() any { if (alTruthy(cold) && alTruthy(xaAirOptGvnArithKeyP(key0))) { return nil }; return key0 }()
 		subChg := alOr(chg, func() any { return (!(alEq(orig, ins))) })
 		if (key == nil) {
 			next := func() any { if (alTruthy(avNonempty) && alTruthy(xaAirOptGvnBarrierP(op, attrs))) { return xaAirOptGvnFilterPure(av) }; return av }()
@@ -1010,7 +1111,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 					return nil
 				}
 			}()
-			return xaAirOptGvnInsts(insts, alWrap((i + 1)), n, next, subst, tests, nacc, subChg, hi, valtbl)
+			return xaAirOptGvnInsts(insts, alWrap((i + 1)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl)
 		} else {
 			dst := alHead(dsts)
 			name := xaAirVDstName(dst)
@@ -1041,6 +1142,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 					alWrap((i + 1)),
 					n,
 					av,
+					cold,
 					subst,
 					alPut(tests, name, known),
 					alCons(func() any { if alTruthy(hi) { return xaAirOptHB1FoldInst(dsts, src, attrs, truth) }; return xaAirOptLB1FoldInst(dsts, src, attrs, truth) }(), prefix),
@@ -1056,6 +1158,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 					alWrap((i + 1)),
 					n,
 					av,
+					cold,
 					alPut(subst, name, []any{alSym("var"), alHead(hit)}),
 					tests,
 					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
@@ -1078,6 +1181,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, subst any, tests an
 					alWrap((i + 1)),
 					n,
 					func() any { if (hit == nil) { return xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) }; return av }(),
+					cold,
 					subst,
 					func() any { if alTruthy(pred) { return alPut(tests, name, key) }; return tests }(),
 					nacc,
@@ -1273,7 +1377,19 @@ func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, t
 		} else {
 			preds := func() any { if ((b == 0) || (alTruthy(hasHnd) && alTruthy(xaAirOptTagsHasP(battrs, "handler")))) { return nil }; return alGet(predM, b) }()
 			in := xaAirOptGvnIn(preds, exitM, bname)
-			ir := xaAirOptGvnInsts(insts, 0, ni, in, subst, tests, nil, nil, hi, valtbl)
+			ir := xaAirOptGvnInsts(
+				insts,
+				0,
+				ni,
+				in,
+				alAnd((!alTruthy(hi)), func() any { return xaAirOptTagsHasP(battrs, "cold") }),
+				subst,
+				tests,
+				nil,
+				nil,
+				hi,
+				valtbl,
+			)
 			av := nth(1, ir)
 			nsubst := nth(2, ir)
 			ntests := nth(3, ir)

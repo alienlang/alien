@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 198 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 203 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_keys/3, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_gvn_opt/7, xa_air_opt_jt_pure_insts_p/3, xa_air_opt_jt_cand/2, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_subst_insts_vec/5, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_rep_get/2, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_mark/2, xa_air_opt_h_pre_drop0/4, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_add_edges_ops/5, xa_air_opt_l_sc_scan_body_insts/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_subst_map/3, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_get_blk/3, xa_air_opt_l_fd_all_vars_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fd_rebuild/5, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_memq/2, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kgf_pairs_map/2, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1]).
+-export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_arith_op_p/1, xa_air_opt_gvn_arith_opnd_key/1, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_keys/3, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_barrier_safe_key_p/1, xa_air_opt_gvn_arith_key_p/1, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_gvn_opt/7, xa_air_opt_jt_pure_insts_p/3, xa_air_opt_jt_cand/2, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_subst_insts_vec/5, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_rep_get/2, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_mark/2, xa_air_opt_h_pre_drop0/4, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_add_edges_ops/5, xa_air_opt_l_sc_scan_body_insts/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_subst_map/3, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_get_blk/3, xa_air_opt_l_fd_all_vars_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fd_rebuild/5, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_memq/2, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kgf_pairs_map/2, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1]).
 
 %% Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 %% when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
@@ -307,7 +307,7 @@ xa_air_opt_gvn_op_p(Op, Hi) ->
                 false ->
                     case (C0 =:= 108) of
                         true ->
-                            case (C2 =:= 97) of
+                            case case (C2 =:= 97) of
                                 true -> (Op =:= "l.and");
                                 false -> case (C2 =:= 101) of
                                     true -> (Op =:= "l.eq");
@@ -331,9 +331,104 @@ xa_air_opt_gvn_op_p(Op, Hi) ->
                                         end
                                     end
                                 end
+                            end of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_air_opt_gvn_arith_op_p(Op)
                             end;
                         false -> nil
                     end
+            end
+    end.
+
+%% Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+%% GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+%% computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+xa_air_opt_gvn_arith_op_p(Op) ->
+    C2 = case (al_len(Op) < 4) of
+        true -> 0;
+        false -> al_at(Op, 2)
+    end,
+    case (C2 =:= 97) of
+        true -> ((Op =:= "l.add") orelse (Op =:= "l.and"));
+        false -> case (C2 =:= 98) of
+            true -> (Op =:= "l.bitcast");
+            false -> case (C2 =:= 99) of
+                true -> ((Op =:= "l.cvt.f64.i64") orelse (Op =:= "l.cvt.i64.f64"));
+                false -> case (C2 =:= 102) of
+                    true -> ((Op =:= "l.fadd") orelse
+                        (Op =:= "l.fmul") orelse
+                        (Op =:= "l.fsub") orelse
+                        (Op =:= "l.fdiv") orelse
+                        (Op =:= "l.fsqrt") orelse
+                        (Op =:= "l.fma") orelse
+                        (Op =:= "l.fmsub") orelse
+                        (Op =:= "l.fmin") orelse
+                        (Op =:= "l.fmax"));
+                    false -> case (C2 =:= 109) of
+                        true -> ((Op =:= "l.mul") orelse (Op =:= "l.mulh"));
+                        false -> case (C2 =:= 110) of
+                            true -> ((Op =:= "l.neg") orelse (Op =:= "l.not"));
+                            false -> case (C2 =:= 111) of
+                                true -> (Op =:= "l.or");
+                                false -> case (C2 =:= 115) of
+                                    true -> ((Op =:= "l.sar") orelse
+                                        (Op =:= "l.shl") orelse
+                                        (Op =:= "l.shr") orelse
+                                        (Op =:= "l.sub") orelse
+                                        (Op =:= "l.sext"));
+                                    false -> case (C2 =:= 116) of
+                                        true -> (Op =:= "l.trunc");
+                                        false -> case (C2 =:= 117) of
+                                            true -> (Op =:= "l.umulh");
+                                            false -> case (C2 =:= 120) of
+                                                true -> (Op =:= "l.xor");
+                                                false -> case (C2 =:= 122) of
+                                                    true -> (Op =:= "l.zext");
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+%% `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+xa_air_opt_gvn_arith_opnd_key(A) ->
+    Tag = xa_air_v_op_tag(A),
+    X = xa_air_v_op_arg1(A),
+    case ((Tag =:= var) andalso is_list(X)) of
+        true -> ("v" ++ al_str(al_len(X)) ++ ":" ++ X);
+        false -> case ((Tag =:= 'imm-i') andalso is_number(X)) of
+            true -> ("i" ++ al_str(X) ++ ";");
+            false -> case ((Tag =:= 'imm-f') andalso is_list(X)) of
+                true -> ("f" ++ X ++ ";");
+                false -> case ((Tag =:= 'imm-type') andalso is_list(X)) of
+                    true -> ("t" ++ X ++ ";");
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+%% operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+%% fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+xa_air_opt_gvn_arith_key(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false ->
+            K = xa_air_opt_gvn_arith_opnd_key(al_car(Args)),
+            case (K =:= nil orelse K =:= []) of
+                true -> nil;
+                false -> xa_air_opt_gvn_arith_key(al_cdr(Args), (Acc ++ K))
             end
     end.
 
@@ -388,13 +483,17 @@ xa_air_opt_gvn_test_key(Op, A, B) ->
         end
     end.
 
-%% Keys an eligible expression; length-prefix the arbitrary part of a two-name key.
+%% Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+%% (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 xa_air_opt_gvn_key(Op, Args, Attrs, Hi, Valtbl) ->
     A = al_car(Args),
     B = al_car(al_cdr(Args)),
     Atag = xa_air_v_op_tag(A),
     Btag = xa_air_v_op_tag(B),
-    case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)) andalso (Atag =:= var)) of
+    case ((is_list(Args) andalso Args =/= []) andalso
+        al_null(al_cdr(Args)) andalso
+        (Atag =:= var) andalso
+        (al_truthy(Hi) orelse (not al_truthy(xa_air_opt_gvn_arith_op_p(Op))))) of
         true -> (Op ++ ":" ++ xa_air_v_op_arg1(A));
         false -> case (al_truthy(Hi) andalso (Op =:= "h.is") andalso (Atag =:= 'imm-kind') andalso (Btag =:= var)) of
             true -> (Op ++ ":" ++ xa_air_v_op_arg1(A) ++ ":" ++ xa_air_v_op_arg1(B));
@@ -417,7 +516,7 @@ xa_air_opt_gvn_key(Op, Args, Attrs, Hi, Valtbl) ->
                             true -> ("l.and:7:" ++ xa_air_v_op_arg1(A));
                             false -> case (K =:= 248) of
                                 true -> ("l.and:248:" ++ xa_air_v_op_arg1(A));
-                                false -> nil
+                                false -> xa_air_opt_gvn_arith_key(Args, "#l.and|")
                             end
                         end;
                         false -> case ((not al_truthy(Hi)) andalso ((Op =:= "l.eq") orelse (Op =:= "l.ne") orelse (Op =:= "l.ult"))) of
@@ -445,7 +544,10 @@ end ++ al_str(xa_air_v_op_arg1(al_nth(2, Args))) ++ ":" ++ case is_list(Ty) of
     true -> Ty;
     false -> format_sexp(Ty)
 end ++ ":" ++ xa_air_v_op_arg1(B));
-                                    false -> nil
+                                    false -> case ((not al_truthy(Hi)) andalso al_truthy(xa_air_opt_gvn_arith_op_p(Op))) of
+                                        true -> xa_air_opt_gvn_arith_key(Args, ("#" ++ Op ++ "|"));
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -709,7 +811,7 @@ xa_air_opt_gvn_filter_keys(Keys, Src, Acc) ->
             end,
             Keep = case (not (Ent =:= nil orelse Ent =:= [])) of
                 true ->
-                    case (not al_truthy(xa_air_opt_gvn_key_mem_p(K))) of
+                    case al_truthy(xa_air_opt_gvn_barrier_safe_key_p(K)) of
                         true ->
                             xa_air_opt_gvn_entry_safe_across_call_p(Ent);
                         false -> nil
@@ -749,13 +851,23 @@ xa_air_opt_gvn_av_empty() ->
 xa_air_opt_gvn_safe_p(Key, Ent) ->
     case (not (Ent =:= nil orelse Ent =:= [])) of
         true ->
-            case (not al_truthy(xa_air_opt_gvn_key_mem_p(Key))) of
+            case al_truthy(xa_air_opt_gvn_barrier_safe_key_p(Key)) of
                 true ->
                     xa_air_opt_gvn_entry_safe_across_call_p(Ent);
                 false -> nil
             end;
         false -> nil
     end.
+
+%% True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+%% key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+xa_air_opt_gvn_barrier_safe_key_p(Key) ->
+    ((not al_truthy(xa_air_opt_gvn_key_mem_p(Key))) andalso
+        (not al_truthy(xa_air_opt_gvn_arith_key_p(Key)))).
+
+%% True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+xa_air_opt_gvn_arith_key_p(Key) ->
+    (is_list(Key) andalso (al_len(Key) > 0) andalso (al_at(Key, 0) =:= 35)).
 
 %% Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
 xa_air_opt_gvn_av_safe(Av) ->
@@ -824,10 +936,13 @@ xa_air_opt_gvn_sandbox_key(Args, Attrs) ->
         false -> nil
     end.
 
-%% Reuses an available definition or materializes a predicate whose outcome is known on this path.
+%% Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+%% block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+%% stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+%% rarely runs.
 % local
-% -spec xa_air_opt_gvn_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
-xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
+% -spec xa_air_opt_gvn_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
     case (I >= N) of
         true ->
             [
@@ -911,7 +1026,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                     end;
                 false -> nil
             end,
-            Key = case (al_truthy(One) andalso
+            Key0 = case (al_truthy(One) andalso
                 ((Facts =:= nil orelse Facts =:= []) orelse
                     (not (al_truthy(xa_air_opt_tags_has_p(Facts, "unique")) orelse
                         al_truthy(xa_air_opt_tags_has_p(Facts, "young"))))) andalso
@@ -922,6 +1037,10 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                         false -> xa_air_opt_gvn_key(Op, Iargs, Attrs, Hi, Valtbl)
                     end;
                 false -> nil
+            end,
+            Key = case (al_truthy(Cold) andalso al_truthy(xa_air_opt_gvn_arith_key_p(Key0))) of
+                true -> nil;
+                false -> Key0
             end,
             SubChg = case Chg of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
@@ -941,7 +1060,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                             false -> nil
                         end
                     end,
-                    xa_air_opt_gvn_insts(Insts, al_wrap((I + 1)), N, Next, Subst, Tests, Nacc, SubChg, Hi, Valtbl);
+                    xa_air_opt_gvn_insts(Insts, al_wrap((I + 1)), N, Next, Cold, Subst, Tests, Nacc, SubChg, Hi, Valtbl);
                 false ->
                     Dst = al_car(Dsts),
                     Name = xa_air_v_dst_name(Dst),
@@ -986,6 +1105,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                             al_wrap((I + 1)),
                             N,
                             Av,
+                            Cold,
                             Subst,
                             al_put(Tests, Name, Known),
                             al_cons(case al_truthy(Hi) of
@@ -1004,6 +1124,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                                 al_wrap((I + 1)),
                                 N,
                                 Av,
+                                Cold,
                                 al_put(Subst, Name, [var, al_car(Hit)]),
                                 Tests,
                                 case al_truthy(Chg) of
@@ -1029,6 +1150,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                                     true -> xa_air_opt_gvn_av_add(Av, Key, xa_air_opt_gvn_def(Dst, Facts));
                                     false -> Av
                                 end,
+                                Cold,
                                 Subst,
                                 case al_truthy(Pred) of
                                     true -> al_put(Tests, Name, Key);
@@ -1297,7 +1419,19 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
                         false -> maps:get(B, PredM, nil)
                     end,
                     In = xa_air_opt_gvn_in(Preds, ExitM, Bname),
-                    Ir = xa_air_opt_gvn_insts(Insts, 0, Ni, In, Subst, Tests, nil, nil, Hi, Valtbl),
+                    Ir = xa_air_opt_gvn_insts(
+                        Insts,
+                        0,
+                        Ni,
+                        In,
+                        case (not al_truthy(Hi)) of true -> xa_air_opt_tags_has_p(Battrs, "cold"); false -> nil end,
+                        Subst,
+                        Tests,
+                        nil,
+                        nil,
+                        Hi,
+                        Valtbl
+                    ),
                     Av = al_nth(1, Ir),
                     Nsubst = al_nth(2, Ir),
                     Ntests = al_nth(3, Ir),

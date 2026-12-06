@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 91 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/8, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/3, xa_air_opt_licm_dst_set/2, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_move_defs/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0]).
+-export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_str_kind_p/1, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/12, xa_air_opt_licm_resolve/3, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_fconst_p/1, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/4, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_optional/3, xa_air_opt_licm_optional_loop/3, xa_air_opt_licm_need_set/2, xa_air_opt_licm_commit/7, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_dd_key/1, xa_air_opt_licm_dedupe/5, xa_air_opt_licm_dst_names/3, xa_air_opt_licm_name_set/2, xa_air_opt_licm_move_names/3, xa_air_opt_licm_merge_kept/3, xa_air_opt_licm_merge_dups/3, xa_air_opt_licm_gp_cap/0, xa_air_opt_licm_fp_cap/0, xa_air_opt_licm_rclass/1, xa_air_opt_licm_term_vars/2, xa_air_opt_licm_moved_p/2, xa_air_opt_licm_dst_list/2, xa_air_opt_licm_lv_insts/7, xa_air_opt_licm_lv_add_uses/4, xa_air_opt_licm_lv_blk/7, xa_air_opt_licm_lv_split/4, xa_air_opt_licm_lv_sums/8, xa_air_opt_licm_lv_exits/7, xa_air_opt_licm_lv_union/4, xa_air_opt_licm_lv_out/5, xa_air_opt_licm_lv_pass/4, xa_air_opt_licm_lv_fix/4, xa_air_opt_licm_pk_add/4, xa_air_opt_licm_pk_kill/3, xa_air_opt_licm_pk_mark/1, xa_air_opt_licm_pk_back/6, xa_air_opt_licm_pk_blks/10, xa_air_opt_licm_pressure/8, xa_air_opt_licm_victims/8, xa_air_opt_licm_reads_p/2, xa_air_opt_licm_facts_read_p/2, xa_air_opt_licm_uses_dropped_p/2, xa_air_opt_licm_drop_idx/5, xa_air_opt_licm_budget/7, xa_air_opt_licm_small_p/4, xa_air_opt_licm_drop_opt/4, xa_air_opt_licm_budget_measure/7, xa_air_opt_licm_loop_reads/6, xa_air_opt_licm_reads_insts/6, xa_air_opt_licm_merge_subst/2, xa_air_opt_licm_merge_subst_loop/3, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_r3_src/0, xa_air_opt_licm_st_press_src/0, xa_air_opt_licm_st_r3_checks/1, xa_air_opt_licm_st_r4_src/0, xa_air_opt_licm_st_chain/3, xa_air_opt_licm_st_fdup_src/0, xa_air_opt_licm_st_r4_checks/1, xa_air_opt_licm_st_gvn_src/0, xa_air_opt_licm_gvn_selftest/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0]).
 
 %% Normalizes an AIR opcode (string or symbol) to its string spelling.
 xa_air_opt_licm_opstr(Op) ->
@@ -92,7 +92,8 @@ xa_air_opt_licm_sandbox_tc_p(Op, Args) ->
         (al_car(al_nth(1, Args)) =:= 'imm-sym') andalso
         (al_str(al_nth(1, al_nth(1, Args))) =:= "sandbox")).
 
-%% True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+%% True when `l.load` reads an immutable length word: offset 3 (+8 untagged) of a `val` with proven packed-vector
+%% kind, or offset 6 (+8 under the string tag) of a `val` with proven string kind.
 xa_air_opt_licm_vec_len_args_p(Args, Valtbl) ->
     case (is_list(Args) andalso Args =/= []) of
         true ->
@@ -108,9 +109,19 @@ xa_air_opt_licm_vec_len_args_p(Args, Valtbl) ->
                                                 true ->
                                                     case (al_car(al_nth(2, Args)) =:= 'imm-i') of
                                                         true ->
-                                                            case (al_nth(1, al_nth(2, Args)) =:= 3) of
+                                                            case is_number(al_nth(1, al_nth(2, Args))) of
                                                                 true ->
-                                                                    xa_air_opt_licm_pvec_kind_p(xa_air_opt_licm_facts_of(al_nth(1, al_nth(1, Args)), Valtbl));
+                                                                    begin
+                                                                        Off = al_nth(1, al_nth(2, Args)),
+                                                                        Facts = xa_air_opt_licm_facts_of(al_nth(1, al_nth(1, Args)), Valtbl),
+                                                                        case (Off =:= 3) of
+                                                                            true -> xa_air_opt_licm_pvec_kind_p(Facts);
+                                                                            false -> case (Off =:= 6) of
+                                                                                true -> xa_air_opt_licm_str_kind_p(Facts);
+                                                                                false -> nil
+                                                                            end
+                                                                        end
+                                                                    end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -126,6 +137,19 @@ xa_air_opt_licm_vec_len_args_p(Args, Valtbl) ->
                 false -> nil
             end;
         false -> nil
+    end.
+
+%% True when an AIR fact list proves a string (whose +8 length word never changes once the object is a string).
+xa_air_opt_licm_str_kind_p(Facts) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "kind") andalso
+            al_pairp(al_cdr(al_car(Facts))) andalso
+            (al_nth(1, al_car(Facts)) =:= "string")) of
+            true -> true;
+            false -> xa_air_opt_licm_str_kind_p(al_cdr(Facts))
+        end
     end.
 
 %% Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
@@ -399,11 +423,22 @@ xa_air_opt_licm_outside_preds(Ps, Body, Acc) ->
         end
     end.
 
-%% Folds one opcode into a loop summary `(sp mem bar)`: safepoint/alloc, memory write/call/volatile, region barrier.
+%% Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
+%% barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
+%% A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
 xa_air_opt_licm_sum_op(Op, Sum) ->
     Info = xa_air_op_info(Op),
+    Call = case al_nth(3, Sum) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((al_len(Op) >= 4) andalso
+                (al_at(Op, 0) =:= 99) andalso
+                (al_at(Op, 1) =:= 97) andalso
+                (al_at(Op, 2) =:= 108) andalso
+                (al_at(Op, 3) =:= 108))
+    end,
     case (Info =:= nil orelse Info =:= []) of
-        true -> [al_nth(0, Sum), al_nth(1, Sum), true];
+        true -> [al_nth(0, Sum), al_nth(1, Sum), true, Call];
         false ->
             Eff = al_nth(4, Info),
             Fl = al_nth(5, Info),
@@ -411,9 +446,10 @@ xa_air_opt_licm_sum_op(Op, Sum) ->
             Mem = ((not ((Eff band 130) =:= 0)) orelse (not ((Fl band 514) =:= 0))),
             Bar = (not ((Fl band 480) =:= 0)),
             [
-                case Sp of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(0, Sum) end,
-                case Mem of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_nth(1, Sum) end,
-                case Bar of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> al_nth(2, Sum) end
+                case Sp of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_nth(0, Sum) end,
+                case Mem of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> al_nth(1, Sum) end,
+                case Bar of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> al_nth(2, Sum) end,
+                Call
             ]
     end.
 
@@ -431,28 +467,51 @@ xa_air_opt_licm_sum_insts(Insts, I, N, Sum) ->
             )
     end.
 
-%% Summary `(sp mem bar)` of all loop body blocks; a terminator with effects counts as a barrier.
+%% Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
+%% `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
 xa_air_opt_licm_summary(Bids, Bm, Blocks, Sum) ->
     case (Bids =:= nil orelse Bids =:= []) of
         true -> Sum;
         false ->
             B = al_car(Bids),
             Insts = maps:get(B, Bm, nil),
-            Term = xa_air_blk_term(al_at(Blocks, B)),
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
             Tinfo = case (Term =:= nil orelse Term =:= []) of
                 true -> nil;
                 false -> xa_air_op_info(xa_air_opt_licm_opstr(xa_air_term_op(Term)))
             end,
             Tbar = ((Tinfo =:= nil orelse Tinfo =:= []) orelse (not (al_nth(4, Tinfo) =:= 0))),
-            S1 = xa_air_opt_licm_sum_insts(Insts, 0, al_len(Insts), Sum),
+            S1 = xa_air_opt_licm_sum_insts(
+                Insts,
+                0,
+                al_len(Insts),
+                [al_nth(0, Sum), al_nth(1, Sum), al_nth(2, Sum), nil]
+            ),
+            Hot = case al_nth(4, Sum) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(al_nth(3, S1)) of
+                        true ->
+                            (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold")));
+                        false -> nil
+                    end
+            end,
             xa_air_opt_licm_summary(
                 al_cdr(Bids),
                 Bm,
                 Blocks,
-                case al_truthy(Tbar) of
-                    true -> [al_nth(0, S1), al_nth(1, S1), true];
-                    false -> S1
-                end
+                [
+                    al_nth(0, S1),
+                    al_nth(1, S1),
+                    case Tbar of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> al_nth(2, S1) end,
+                    case al_nth(3, Sum) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            al_nth(3, S1)
+                    end,
+                    Hot
+                ]
             )
     end.
 
@@ -571,9 +630,19 @@ xa_air_opt_licm_inv_params(Params, K, LatchArgs, PreArgs, EntryP, Valtbl, Ps) ->
             )
     end.
 
-%% Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p).
-xa_air_opt_licm_mk_cx(Body, Ovr, Ps, Valtbl, Blocks, Sp, Mem, JumpP) ->
-    al_vec([Body, Ovr, Ps, Valtbl, Blocks, Sp, Mem, JumpP]).
+%% Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
+%% `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
+%% marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
+xa_air_opt_licm_mk_cx(Body, Ovr, Ps, Valtbl, Blocks, Sp, Mem, JumpP, Merged, Blkidx, Call, HotCall) ->
+    al_vec([Body, Ovr, Ps, Valtbl, Blocks, Sp, Mem, JumpP, Merged, Blkidx, Call, HotCall]).
+
+%% Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
+% -spec xa_air_opt_licm_resolve(any(), any(), integer()) -> any().
+xa_air_opt_licm_resolve(Vn, Merged, K) ->
+    case ((K >= 64) orelse (not maps:is_key(Vn, Merged))) of
+        true -> Vn;
+        false -> xa_air_opt_licm_resolve(al_nth(1, maps:get(Vn, Merged, nil)), Merged, al_wrap((K + 1)))
+    end.
 
 %% True when a block parameter list declares `vn`.
 xa_air_opt_licm_param_has_p(Params, Vn) ->
@@ -647,19 +716,29 @@ xa_air_opt_licm_nonptr_vn_p(Vn, Cx) ->
         false -> nil
     end.
 
-%% Rewrites one operand through the invariant-parameter map, or returns 'no when it is not loop invariant.
+%% Rewrites one operand through the merged-duplicate and invariant-parameter maps, or returns 'no when it is not
+%% loop invariant.
 xa_air_opt_licm_map_opnd(A, Cx, Sel) ->
     case (not al_truthy(xa_air_opt_licm_var_p(A))) of
         true -> A;
         false ->
-            Vn = al_nth(1, A),
+            Vn0 = al_nth(1, A),
+            Merged = al_at(Cx, 8),
+            Vn = case (al_len(Merged) =:= 0) of
+                true -> Vn0;
+                false -> xa_air_opt_licm_resolve(Vn0, Merged, 0)
+            end,
+            A1 = case (Vn =:= Vn0) of
+                true -> A;
+                false -> [var, Vn]
+            end,
             Ps = al_at(Cx, 2),
             case maps:is_key(Vn, Ps) of
                 true -> maps:get(Vn, Ps, nil);
                 false -> case maps:is_key(Vn, Sel) of
-                    true -> A;
+                    true -> A1;
                     false -> case al_truthy(xa_air_opt_licm_outside_p(Vn, Cx)) of
-                        true -> A;
+                        true -> A1;
                         false -> no
                     end
                 end
@@ -787,7 +866,9 @@ xa_air_opt_licm_cand(Ins, Cx, Sel, PrefixOk) ->
 
 %% Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
 %% Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
-%% and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
+%% and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
+%% header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
+%% moved length would only trade the load from the object for a reload of its spill slot).
 xa_air_opt_licm_cand_op(Ins, Dsts, Dty, Op, Cx, Sel, PrefixOk) ->
     Cls = xa_air_opt_licm_op_class(Op),
     Args = xa_air_inst_args(Ins),
@@ -796,7 +877,7 @@ xa_air_opt_licm_cand_op(Ins, Dsts, Dty, Op, Cx, Sel, PrefixOk) ->
             case (Cls =:= 'tc-load') of true -> xa_air_opt_licm_sandbox_tc_p(Op, Args); false -> nil end;
         false -> nil
     end,
-    VlP = case al_truthy(PrefixOk) of
+    VlP = case (al_truthy(PrefixOk) orelse (not al_truthy(al_at(Cx, 11)))) of
         true ->
             case (Op =:= "l.load") of
                 true ->
@@ -849,7 +930,10 @@ xa_air_opt_licm_prefix_safe_p(Ins) ->
         (not (xa_air_opt_licm_op_class(Op) =:= load))).
 
 %% Walks one body block's instructions, collecting preheader copies of invariant instructions in order.
-%% State `st` is (list sel-rev sel-set); `skip-p` marks a cold block (only constant computations considered).
+%% State `st` is (list sel-rev sel-set want-set late-set); `skip-p` marks a cold block (only constant computations
+%% considered). `want-set` collects the `f64` constants that move on their own (xa-air-opt-licm-fconst-p) out of a
+%% non-cold block of a loop without calls or safepoints, `late-set` the length loads moved from outside the header's
+%% load prefix; both kinds are optional under the register budget (xa-air-opt-licm-budget).
 % -spec xa_air_opt_licm_sel_insts(any(), integer(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_licm_sel_insts(Insts, I, N, Cx, St, PrefixOk, SkipP) ->
     case (I >= N) of
@@ -861,9 +945,41 @@ xa_air_opt_licm_sel_insts(Insts, I, N, Cx, St, PrefixOk, SkipP) ->
                 true -> nil;
                 false -> xa_air_opt_licm_cand(Ins, Cx, al_nth(1, St), PrefixOk)
             end,
+            Dn = case (C =:= nil orelse C =:= []) of
+                true -> nil;
+                false -> al_nth(0, al_car(xa_air_inst_dsts(Ins)))
+            end,
+            Want = case (not (C =:= nil orelse C =:= [])) of
+                true ->
+                    case (not al_truthy(SkipP)) of
+                        true ->
+                            case (not al_truthy(al_at(Cx, 5))) of
+                                true ->
+                                    case (not al_truthy(al_at(Cx, 10))) of true -> xa_air_opt_licm_fconst_p(C); false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Late = ((not (C =:= nil orelse C =:= [])) andalso
+                (not al_truthy(PrefixOk)) andalso
+                (xa_air_opt_licm_op_class(xa_air_opt_licm_opstr(xa_air_inst_op(C))) =:= load)),
             St1 = case (C =:= nil orelse C =:= []) of
                 true -> St;
-                false -> [al_cons(C, al_nth(0, St)), al_put(al_nth(1, St), al_nth(0, al_car(xa_air_inst_dsts(Ins))), true)]
+                false ->
+                    [
+                        al_cons(C, al_nth(0, St)),
+                        al_put(al_nth(1, St), Dn, true),
+                        case al_truthy(Want) of
+                            true -> al_put(al_nth(2, St), Dn, true);
+                            false -> al_nth(2, St)
+                        end,
+                        case al_truthy(Late) of
+                            true -> al_put(al_nth(3, St), Dn, true);
+                            false -> al_nth(3, St)
+                        end
+                    ]
             end,
             Pok = case al_truthy(PrefixOk) of
                 true ->
@@ -875,6 +991,24 @@ xa_air_opt_licm_sel_insts(Insts, I, N, Cx, St, PrefixOk, SkipP) ->
                 false -> nil
             end,
             xa_air_opt_licm_sel_insts(Insts, al_wrap((I + 1)), N, Cx, St1, Pok, SkipP)
+    end.
+
+%% True for an `f64` constant materialization `(l.bitcast (type f64) (i bits))`: a two-instruction immediate load on
+%% x86-64 (`movabs` + `movq`) that a loop repeats on every iteration unless it moves to the preheader.
+xa_air_opt_licm_fconst_p(Ins) ->
+    Dsts = xa_air_inst_dsts(Ins),
+    case (is_list(Dsts) andalso Dsts =/= []) of
+        true ->
+            case (al_nth(1, al_car(Dsts)) =:= "f64") of
+                true ->
+                    case (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.bitcast") of
+                        true ->
+                            xa_air_opt_licm_no_vars_p(xa_air_inst_args(Ins));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% Walks the loop body in RPO; only the header starts with an open load prefix.
@@ -918,9 +1052,10 @@ xa_air_opt_licm_add_fact_uses(Facts, Need) ->
     end.
 
 %% Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-%% kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
-%% later kept load move ahead of it. Returns the kept instructions in original order.
-xa_air_opt_licm_keep(SelRev, Need, Acc) ->
+%% kept instruction uses them as an operand or `len-of` fact, or when they are wanted on their own (`want`, see
+%% xa-air-opt-licm-sel-insts). Loads are never free, since dropping one would let a later kept load move ahead of it.
+%% Returns the kept instructions in original order.
+xa_air_opt_licm_keep(SelRev, Need, Acc, Want) ->
     case (SelRev =:= nil orelse SelRev =:= []) of
         true -> Acc;
         false ->
@@ -932,35 +1067,25 @@ xa_air_opt_licm_keep(SelRev, Need, Acc) ->
                 true ->
                     case (not (xa_air_opt_licm_op_class(Op) =:= 'tc-load')) of
                         true ->
-                            case xa_air_opt_licm_no_vars_p(Args) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    xa_air_opt_licm_free_op_p(Op)
+                            case (al_truthy(xa_air_opt_licm_no_vars_p(Args)) orelse al_truthy(xa_air_opt_licm_free_op_p(Op))) of
+                                true ->
+                                    (not maps:is_key(Dn, Want));
+                                false -> nil
                             end;
                         false -> nil
                     end;
                 false -> nil
             end,
             case (al_truthy(Free) andalso (not maps:is_key(Dn, Need))) of
-                true -> xa_air_opt_licm_keep(al_cdr(SelRev), Need, Acc);
+                true -> xa_air_opt_licm_keep(al_cdr(SelRev), Need, Acc, Want);
                 false ->
                     xa_air_opt_licm_keep(
                         al_cdr(SelRev),
                         xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(Ins), xa_air_opt_licm_add_uses(Args, Need)),
-                        al_cons(Ins, Acc)
+                        al_cons(Ins, Acc),
+                        Want
                     )
             end
-    end.
-
-%% Name set of the destinations of a list of instructions.
-xa_air_opt_licm_dst_set(Insts, M) ->
-    case (Insts =:= nil orelse Insts =:= []) of
-        true -> M;
-        false ->
-            xa_air_opt_licm_dst_set(
-                al_cdr(Insts),
-                al_put(M, al_nth(0, al_car(xa_air_inst_dsts(al_car(Insts)))), true)
-            )
     end.
 
 %% Copies the instructions of a block whose single destination is not in the hoisted set.
@@ -1004,18 +1129,6 @@ xa_air_opt_licm_drop_blks(Bids, Bm, Hs) ->
             )
     end.
 
-%% Points the def-block entries of hoisted destinations at the preheader.
-xa_air_opt_licm_move_defs(Kept, Pre, Dm) ->
-    case (Kept =:= nil orelse Kept =:= []) of
-        true -> Dm;
-        false ->
-            xa_air_opt_licm_move_defs(
-                al_cdr(Kept),
-                Pre,
-                al_put(Dm, al_nth(0, al_car(xa_air_inst_dsts(al_car(Kept)))), Pre)
-            )
-    end.
-
 %% Appends a list to the elements of a vector, returning a new vector.
 % -spec xa_air_opt_licm_vec_append(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_licm_vec_append(V, I, N, Tail, Acc) ->
@@ -1024,7 +1137,8 @@ xa_air_opt_licm_vec_append(V, I, N, Tail, Acc) ->
         false -> xa_air_opt_licm_vec_append(V, al_wrap((I + 1)), N, Tail, al_cons(al_at(V, I), Acc))
     end.
 
-%% Loop analysis for header `h`: `(bids pre ps sp mem bar)` with pre = preheader id, 'entry or nil (not transformable).
+%% Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
+%% (not transformable, including loops with a region barrier).
 xa_air_opt_licm_loop_info(H, Hm, PredsM, Rn, Rpo, Bm, Blocks, Blkidx, Valtbl) ->
     Body = xa_air_opt_licm_body_wl(maps:get(H, Hm, nil), al_put(#{}, H, true), PredsM, Rn),
     Bids = xa_air_opt_licm_body_order(Rpo, Body, nil),
@@ -1040,7 +1154,7 @@ xa_air_opt_licm_loop_info(H, Hm, PredsM, Rn, Rpo, Bm, Blocks, Blkidx, Valtbl) ->
             false -> nil
         end
     end,
-    Sum = xa_air_opt_licm_summary(Bids, Bm, Blocks, [nil, nil, nil]),
+    Sum = xa_air_opt_licm_summary(Bids, Bm, Blocks, [nil, nil, nil, nil, nil]),
     Hblk = al_at(Blocks, H),
     Hname = xa_air_blk_name(Hblk),
     LatchArgs = xa_air_opt_licm_edge_args(maps:get(H, Hm, nil), Blocks, Hname, nil),
@@ -1061,7 +1175,9 @@ xa_air_opt_licm_loop_info(H, Hm, PredsM, Rn, Rpo, Bm, Blocks, Blkidx, Valtbl) ->
         end,
         Ps,
         al_nth(0, Sum),
-        al_nth(1, Sum)
+        al_nth(1, Sum),
+        al_nth(3, Sum),
+        al_nth(4, Sum)
     ].
 
 %% True when the preheader's terminator is an unconditional `jump` (so its only successor is the header).
@@ -1073,7 +1189,7 @@ xa_air_opt_licm_pre_jump_p(Pre, Blocks) ->
             (xa_air_opt_licm_opstr(xa_air_term_op(Term)) =:= "jump"))
     end.
 
-%% Processes one loop. State `gs` is (vec bm overrides entry-hoisted count); returns the updated state.
+%% Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 xa_air_opt_licm_one(H, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Gs) ->
     Bm = al_at(Gs, 0),
     Dm = al_at(Gs, 1),
@@ -1090,27 +1206,93 @@ xa_air_opt_licm_one(H, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Gs) ->
                 Blocks,
                 al_nth(4, Li),
                 al_nth(5, Li),
-                xa_air_opt_licm_pre_jump_p(Pre, Blocks)
+                xa_air_opt_licm_pre_jump_p(Pre, Blocks),
+                al_at(Gs, 4),
+                Blkidx,
+                al_nth(6, Li),
+                al_nth(7, Li)
             ),
-            St = xa_air_opt_licm_sel_blks(al_nth(1, Li), H, Bm, Blocks, Cx, [nil, #{}]),
-            Kept = xa_air_opt_licm_keep(al_nth(0, St), #{}, nil),
+            St = xa_air_opt_licm_sel_blks(al_nth(1, Li), H, Bm, Blocks, Cx, [nil, #{}, #{}, #{}]),
+            Kept = xa_air_opt_licm_keep(al_nth(0, St), #{}, nil, al_nth(2, St)),
             case (Kept =:= nil orelse Kept =:= []) of
                 true -> Gs;
                 false ->
-                    Hs = xa_air_opt_licm_dst_set(Kept, #{}),
-                    Bm1 = xa_air_opt_licm_drop_blks(al_nth(1, Li), Bm, Hs),
-                    Cnt = al_wrap((al_at(Gs, 3) + xa_list_len(Kept))),
-                    case (Pre =:= entry) of
-                        true -> al_vec([Bm1, Dm, Kept, Cnt]);
-                        false ->
-                            Pv = maps:get(Pre, Bm1, nil),
-                            al_vec([
-                                al_put(Bm1, Pre, xa_air_opt_licm_vec_append(Pv, 0, al_len(Pv), Kept, nil)),
-                                xa_air_opt_licm_move_defs(Kept, Pre, Dm),
-                                al_at(Gs, 2),
-                                Cnt
-                            ])
-                    end
+                    Dd = xa_air_opt_licm_dedupe(Kept, #{}, #{}, #{}, nil),
+                    xa_air_opt_licm_commit(
+                        Pre,
+                        al_nth(1, Li),
+                        Dd,
+                        xa_air_opt_licm_optional(al_nth(0, Dd), al_nth(2, St), al_nth(3, St)),
+                        Bm,
+                        Cx,
+                        Gs
+                    )
+            end
+    end.
+
+%% Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
+%% constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
+%% not optional), i.e. those the original cost model would have left in the loop.
+xa_air_opt_licm_optional(Kept, Want, Late) ->
+    Need = xa_air_opt_licm_need_set(Kept, #{}),
+    xa_air_opt_licm_optional_loop(
+        maps:keys(Want),
+        Need,
+        case (al_len(Late) =:= 0) of
+            true -> #{};
+            false -> xa_air_opt_licm_name_set(maps:keys(Late), #{})
+        end
+    ).
+
+%% Adds every wanted constant not in `need` to the optional set.
+xa_air_opt_licm_optional_loop(Ws, Need, Opt) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> Opt;
+        false -> case maps:is_key(al_car(Ws), Need) of
+            true -> xa_air_opt_licm_optional_loop(al_cdr(Ws), Need, Opt);
+            false -> xa_air_opt_licm_optional_loop(al_cdr(Ws), Need, al_put(Opt, al_car(Ws), true))
+        end
+    end.
+
+%% Names read (as operands or `len-of` facts) by the instructions of a list.
+xa_air_opt_licm_need_set(Insts, Need) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Need;
+        false ->
+            xa_air_opt_licm_need_set(
+                al_cdr(Insts),
+                xa_air_opt_licm_add_fact_uses(
+                    xa_air_inst_facts(al_car(Insts)),
+                    xa_air_opt_licm_add_uses(xa_air_inst_args(al_car(Insts)), Need)
+                )
+            )
+    end.
+
+%% Applies one loop's budgeted hoist (xa-air-opt-licm-budget over the merged list `dd` of xa-air-opt-licm-dedupe,
+%% with the optional names `opt`): drops the moved instructions and their merged duplicates from the body, appends
+%% the moved ones to the preheader (or records them for the new entry preheader), points their def-block overrides at
+%% it and records the merges.
+xa_air_opt_licm_commit(Pre, Bids, Dd, Opt, Bm, Cx, Gs) ->
+    Groups = al_nth(2, Dd),
+    Us = xa_air_opt_licm_budget(al_nth(0, Dd), Groups, al_nth(1, Dd), Opt, Bids, Bm, Cx),
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Gs;
+        false ->
+            Names = xa_air_opt_licm_dst_names(Us, Groups, nil),
+            Bm1 = xa_air_opt_licm_drop_blks(Bids, Bm, xa_air_opt_licm_name_set(Names, #{})),
+            Merged = xa_air_opt_licm_merge_kept(Us, Groups, al_at(Gs, 4)),
+            Cnt = al_wrap((al_at(Gs, 3) + xa_list_len(Names))),
+            case (Pre =:= entry) of
+                true -> al_vec([Bm1, al_at(Gs, 1), Us, Cnt, Merged]);
+                false ->
+                    Pv = maps:get(Pre, Bm1, nil),
+                    al_vec([
+                        al_put(Bm1, Pre, xa_air_opt_licm_vec_append(Pv, 0, al_len(Pv), Us, nil)),
+                        xa_air_opt_licm_move_names(Names, Pre, al_at(Gs, 1)),
+                        al_at(Gs, 2),
+                        Cnt,
+                        Merged
+                    ])
             end
     end.
 
@@ -1248,7 +1430,7 @@ xa_air_opt_licm_run(Fn, Blocks, Blkidx, Valtbl) ->
                 Blocks,
                 Blkidx,
                 Valtbl,
-                al_vec([xa_air_opt_licm_bm_init(Blocks, 0, Nb, #{}), #{}, nil, 0])
+                al_vec([xa_air_opt_licm_bm_init(Blocks, 0, Nb, #{}), #{}, nil, 0, #{}])
             ),
             case (al_at(Gs, 3) =:= 0) of
                 true -> Fn;
@@ -1258,7 +1440,15 @@ xa_air_opt_licm_run(Fn, Blocks, Blkidx, Valtbl) ->
                         true -> Blks;
                         false -> xa_air_opt_licm_entry_pre(Blks, al_at(Gs, 2), Blkidx, Valtbl)
                     end,
-                    xa_air_opt_rebuild_fn(Fn, xa_air_list_to_vec(Blks2))
+                    Bv = xa_air_list_to_vec(Blks2),
+                    Merged = al_at(Gs, 4),
+                    xa_air_opt_rebuild_fn(
+                        Fn,
+                        case (al_len(Merged) =:= 0) of
+                            true -> Bv;
+                            false -> xa_air_opt_apply_subst_blks(Bv, 0, al_len(Bv), Merged, nil)
+                        end
+                    )
             end
     end.
 
@@ -1310,6 +1500,786 @@ xa_air_opt_licm_fns(Fns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false -> xa_air_opt_licm_fns(al_cdr(Fns), al_cons(xa_air_opt_licm_fn(al_car(Fns)), Acc))
+    end.
+
+%% Merge key of a hoisted instruction: opcode, preheader operands (GVN fragments, xa-air-opt-gvn-arith-key), result
+%% type, facts and attributes; nil (never merged) when an operand is neither a variable nor a plain immediate.
+xa_air_opt_licm_dd_key(Ins) ->
+    K = xa_air_opt_gvn_arith_key(xa_air_inst_args(Ins), (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) ++ "|")),
+    Ty = al_nth(1, al_car(xa_air_inst_dsts(Ins))),
+    Facts = xa_air_inst_facts(Ins),
+    Attrs = xa_air_inst_attrs(Ins),
+    case (K =:= nil orelse K =:= []) of
+        true -> nil;
+        false ->
+            (K ++ "|" ++ case is_list(Ty) of
+    true -> Ty;
+    false -> format_sexp(Ty)
+end ++ "|" ++ case (Facts =:= nil orelse Facts =:= []) of
+    true -> "";
+    false -> format_sexp(Facts)
+end ++ "|" ++ case (Attrs =:= nil orelse Attrs =:= []) of
+    true -> "";
+    false -> format_sexp(Attrs)
+end)
+    end.
+
+%% Merges identical instructions of the kept list in order (operands first rewritten through the merges so far):
+%% returns `(unique subst groups)`, where `subst` maps each merged duplicate to `(var first-copy)` and `groups` maps a
+%% first copy to its duplicates. Both copies compute the same invariant value in the same preheader.
+xa_air_opt_licm_dedupe(Kept, Seen, Subst, Groups, Acc) ->
+    case (Kept =:= nil orelse Kept =:= []) of
+        true -> [lists:reverse(Acc), Subst, Groups];
+        false ->
+            Ins = case (al_len(Subst) =:= 0) of
+                true -> al_car(Kept);
+                false -> xa_air_opt_subst_inst(al_car(Kept), Subst)
+            end,
+            Dn = al_nth(0, al_car(xa_air_inst_dsts(Ins))),
+            Key = xa_air_opt_licm_dd_key(Ins),
+            First = case (Key =:= nil orelse Key =:= []) of
+                true -> nil;
+                false -> maps:get(Key, Seen, nil)
+            end,
+            case (First =:= nil orelse First =:= []) of
+                true ->
+                    xa_air_opt_licm_dedupe(
+                        al_cdr(Kept),
+                        case (Key =:= nil orelse Key =:= []) of
+                            true -> Seen;
+                            false -> al_put(Seen, Key, Dn)
+                        end,
+                        Subst,
+                        Groups,
+                        al_cons(Ins, Acc)
+                    );
+                false ->
+                    xa_air_opt_licm_dedupe(
+                        al_cdr(Kept),
+                        Seen,
+                        al_put(Subst, Dn, [var, First]),
+                        al_put(Groups, First, al_cons(Dn, maps:get(First, Groups, nil))),
+                        Acc
+                    )
+            end
+    end.
+
+%% Destination names of the moved instructions `us` followed by their merged duplicates (from `groups`).
+xa_air_opt_licm_dst_names(Us, Groups, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Acc;
+        false ->
+            Dn = al_nth(0, al_car(xa_air_inst_dsts(al_car(Us)))),
+            xa_air_opt_licm_dst_names(
+                al_cdr(Us),
+                Groups,
+                al_cons(Dn, xa_append_fast(maps:get(Dn, Groups, nil), Acc))
+            )
+    end.
+
+%% Name set of a list of names.
+xa_air_opt_licm_name_set(Names, M) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> M;
+        false -> xa_air_opt_licm_name_set(al_cdr(Names), al_put(M, al_car(Names), true))
+    end.
+
+%% Points the def-block overrides of every name at the preheader `pre`.
+xa_air_opt_licm_move_names(Names, Pre, Dm) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Dm;
+        false -> xa_air_opt_licm_move_names(al_cdr(Names), Pre, al_put(Dm, al_car(Names), Pre))
+    end.
+
+%% Adds the duplicates of every moved instruction of `us` to the function-wide merge map (duplicate -> `(var copy)`).
+xa_air_opt_licm_merge_kept(Us, Groups, Merged) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Merged;
+        false ->
+            Dn = al_nth(0, al_car(xa_air_inst_dsts(al_car(Us)))),
+            xa_air_opt_licm_merge_kept(
+                al_cdr(Us),
+                Groups,
+                xa_air_opt_licm_merge_dups(maps:get(Dn, Groups, nil), Dn, Merged)
+            )
+    end.
+
+%% Maps each duplicate name to `(var dn)`.
+xa_air_opt_licm_merge_dups(Dups, Dn, Merged) ->
+    case (Dups =:= nil orelse Dups =:= []) of
+        true -> Merged;
+        false -> xa_air_opt_licm_merge_dups(al_cdr(Dups), Dn, al_put(Merged, al_car(Dups), [var, Dn]))
+    end.
+
+%% Peak live-value caps of a loop for optional moves: x86-64 keeps hot-loop values in its 8 caller-saved GPRs (the
+%% 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
+%% themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
+% -spec xa_air_opt_licm_gp_cap() -> integer().
+xa_air_opt_licm_gp_cap() ->
+    8.
+
+%% FP register cap (see xa-air-opt-licm-gp-cap).
+% -spec xa_air_opt_licm_fp_cap() -> integer().
+xa_air_opt_licm_fp_cap() ->
+    8.
+
+%% Register class of a value type: 'fp for floats and SIMD vectors, nil for `b1` (flags) and unknown types, 'gp else.
+xa_air_opt_licm_rclass(Ty) ->
+    case (is_list(Ty) andalso Ty =/= []) of
+        true -> fp;
+        false -> case (not is_list(Ty)) of
+            true -> nil;
+            false -> case ((Ty =:= "f64") orelse (Ty =:= "f32")) of
+                true -> fp;
+                false -> case (Ty =:= "b1") of
+                    true -> nil;
+                    false -> gp
+                end
+            end
+        end
+    end.
+
+%% Variable names read by terminator operands: the condition and every edge argument (a worklist, so edge argument
+%% lists are scanned without recursion).
+xa_air_opt_licm_term_vars(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Args),
+            case al_truthy(xa_air_opt_licm_var_p(A)) of
+                true -> xa_air_opt_licm_term_vars(al_cdr(Args), al_cons(al_nth(1, A), Acc));
+                false -> case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= 'blk-ref')) of
+                    true -> xa_air_opt_licm_term_vars(xa_append_fast(al_nth(2, A), al_cdr(Args)), Acc);
+                    false -> case ((is_list(A) andalso A =/= []) andalso
+                        (al_car(A) =:= 'sw-arm') andalso
+                        al_pairp(al_nth(2, A)) andalso
+                        (al_car(al_nth(2, A)) =:= 'blk-ref')) of
+                        true -> xa_air_opt_licm_term_vars(xa_append_fast(al_nth(2, al_nth(2, A)), al_cdr(Args)), Acc);
+                        false -> xa_air_opt_licm_term_vars(al_cdr(Args), Acc)
+                    end
+                end
+            end
+    end.
+
+%% True when an instruction moves out of the loop (its single destination is in the hoisted set `hs`).
+xa_air_opt_licm_moved_p(Ins, Hs) ->
+    Dsts = xa_air_inst_dsts(Ins),
+    ((is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)) andalso
+        maps:is_key(al_nth(0, al_car(Dsts)), Hs)).
+
+%% Names of a destination or parameter list.
+xa_air_opt_licm_dst_list(Dsts, Acc) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> Acc;
+        false -> xa_air_opt_licm_dst_list(al_cdr(Dsts), al_cons(al_nth(0, al_car(Dsts)), Acc))
+    end.
+
+%% Forward scan of a block's staying instructions: names read before any definition in the block are added to
+%% `uses` (resolved through the merge map `msub`), destinations to `defs`. Returns `(uses defs)`.
+% -spec xa_air_opt_licm_lv_insts(any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_licm_lv_insts(Insts, I, N, Hs, Msub, Uses, Defs) ->
+    case (I >= N) of
+        true -> [Uses, Defs];
+        false ->
+            Ins = al_at(Insts, I),
+            case al_truthy(xa_air_opt_licm_moved_p(Ins, Hs)) of
+                true -> xa_air_opt_licm_lv_insts(Insts, al_wrap((I + 1)), N, Hs, Msub, Uses, Defs);
+                false ->
+                    xa_air_opt_licm_lv_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Hs,
+                        Msub,
+                        xa_air_opt_licm_lv_add_uses(xa_air_opt_licm_term_vars(xa_air_inst_args(Ins), nil), Msub, Uses, Defs),
+                        xa_air_opt_licm_name_set(xa_air_opt_licm_dst_list(xa_air_inst_dsts(Ins), nil), Defs)
+                    )
+            end
+    end.
+
+%% Adds the names of `vs` (resolved through `msub`) that `defs` does not define to `uses`.
+xa_air_opt_licm_lv_add_uses(Vs, Msub, Uses, Defs) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Uses;
+        false ->
+            V = xa_air_opt_licm_resolve(al_car(Vs), Msub, 0),
+            xa_air_opt_licm_lv_add_uses(
+                al_cdr(Vs),
+                Msub,
+                case maps:is_key(V, Defs) of
+                    true -> Uses;
+                    false -> al_put(Uses, V, true)
+                end,
+                Defs
+            )
+    end.
+
+%% Liveness summary `(vec uses defs succs exits)` of block `b` with the instructions of `hs` moved out: the names it
+%% reads before defining them, its parameters and staying destinations, and its successor ids inside and outside the
+%% loop `body`.
+xa_air_opt_licm_lv_blk(B, Bm, Blocks, Blkidx, Body, Hs, Msub) ->
+    Blk = al_at(Blocks, B),
+    Insts = maps:get(B, Bm, nil),
+    Term = xa_air_blk_term(Blk),
+    R = xa_air_opt_licm_lv_insts(
+        Insts,
+        0,
+        al_len(Insts),
+        Hs,
+        Msub,
+        #{},
+        xa_air_opt_licm_name_set(xa_air_opt_licm_dst_list(xa_air_blk_params(Blk), nil), #{})
+    ),
+    Uses = xa_air_opt_licm_lv_add_uses(
+        case (Term =:= nil orelse Term =:= []) of
+            true -> nil;
+            false -> xa_air_opt_licm_term_vars(xa_air_term_args(Term), nil)
+        end,
+        Msub,
+        al_nth(0, R),
+        al_nth(1, R)
+    ),
+    Ss = xa_air_opt_blk_succs_opt(Blk, Blkidx, nil),
+    al_vec([
+        Uses,
+        al_nth(1, R),
+        xa_air_opt_licm_lv_split(Ss, Body, true, nil),
+        xa_air_opt_licm_lv_split(Ss, Body, nil, nil)
+    ]).
+
+%% Successor ids inside (`in-p`) or outside the loop body.
+xa_air_opt_licm_lv_split(Ss, Body, InP, Acc) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Acc;
+        false -> case (maps:is_key(al_car(Ss), Body) =:= InP) of
+            true -> xa_air_opt_licm_lv_split(al_cdr(Ss), Body, InP, al_cons(al_car(Ss), Acc));
+            false -> xa_air_opt_licm_lv_split(al_cdr(Ss), Body, InP, Acc)
+        end
+    end.
+
+%% Liveness summaries of the body blocks `bids` (map id -> summary), plus the exit blocks' read-before-definition
+%% sets under 'exit keys (map id -> uses), one level of the code after the loop.
+xa_air_opt_licm_lv_sums(Bids, Bm, Blocks, Blkidx, Body, Hs, Msub, Sums) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> Sums;
+        false ->
+            S = xa_air_opt_licm_lv_blk(al_car(Bids), Bm, Blocks, Blkidx, Body, Hs, Msub),
+            xa_air_opt_licm_lv_sums(
+                al_cdr(Bids),
+                Bm,
+                Blocks,
+                Blkidx,
+                Body,
+                Hs,
+                Msub,
+                xa_air_opt_licm_lv_exits(al_at(S, 3), Bm, Blocks, Blkidx, Body, Msub, al_put(Sums, al_car(Bids), S))
+            )
+    end.
+
+%% Records the read-before-definition set of every exit block not yet summarized (negative key -1 - id).
+xa_air_opt_licm_lv_exits(Es, Bm, Blocks, Blkidx, Body, Msub, Sums) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Sums;
+        false -> case maps:is_key(al_wrap((-1 - al_car(Es))), Sums) of
+            true -> xa_air_opt_licm_lv_exits(al_cdr(Es), Bm, Blocks, Blkidx, Body, Msub, Sums);
+            false -> xa_air_opt_licm_lv_exits(
+                al_cdr(Es),
+                Bm,
+                Blocks,
+                Blkidx,
+                Body,
+                Msub,
+                al_put(Sums, al_wrap((-1 - al_car(Es))), al_at(xa_air_opt_licm_lv_blk(al_car(Es), Bm, Blocks, Blkidx, Body, #{}, Msub), 0))
+            )
+        end
+    end.
+
+%% Adds every key of `src` to the set `dst` unless `minus` holds it.
+xa_air_opt_licm_lv_union(Ks, Src, Minus, Dst) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Dst;
+        false -> case (maps:is_key(al_car(Ks), Minus) orelse maps:is_key(al_car(Ks), Dst)) of
+            true -> xa_air_opt_licm_lv_union(al_cdr(Ks), Src, Minus, Dst);
+            false -> xa_air_opt_licm_lv_union(al_cdr(Ks), Src, Minus, al_put(Dst, al_car(Ks), true))
+        end
+    end.
+
+%% Live-out set of a block: the live-in sets of its body successors and the uses of its exit blocks.
+xa_air_opt_licm_lv_out(Succs, Exits, Sums, Lin, Acc) ->
+    case (not (Succs =:= nil orelse Succs =:= [])) of
+        true -> Li = maps:get(al_car(Succs), Lin, nil),
+        xa_air_opt_licm_lv_out(
+            al_cdr(Succs),
+            Exits,
+            Sums,
+            Lin,
+            case (Li =:= nil orelse Li =:= []) of
+                true -> Acc;
+                false -> xa_air_opt_licm_lv_union(maps:keys(Li), Li, #{}, Acc)
+            end
+        );
+        false -> case (not (Exits =:= nil orelse Exits =:= [])) of
+            true -> Eu = maps:get(al_wrap((-1 - al_car(Exits))), Sums, nil),
+            xa_air_opt_licm_lv_out(
+                nil,
+                al_cdr(Exits),
+                Sums,
+                Lin,
+                case (Eu =:= nil orelse Eu =:= []) of
+                    true -> Acc;
+                    false -> xa_air_opt_licm_lv_union(maps:keys(Eu), Eu, #{}, Acc)
+                end
+            );
+            false -> Acc
+        end
+    end.
+
+%% One backward pass over the body (`rbids`, reverse RPO): live-in = uses + (live-out - defs). Returns
+%% `(lin changed)`; sets only grow, so a size change is a change.
+xa_air_opt_licm_lv_pass(Rbids, Sums, Lin, Chg) ->
+    case (Rbids =:= nil orelse Rbids =:= []) of
+        true -> [Lin, Chg];
+        false ->
+            B = al_car(Rbids),
+            S = maps:get(B, Sums, nil),
+            Old = maps:get(B, Lin, nil),
+            Out = xa_air_opt_licm_lv_out(al_at(S, 2), al_at(S, 3), Sums, Lin, #{}),
+            Li = xa_air_opt_licm_lv_union(
+                maps:keys(Out),
+                Out,
+                al_at(S, 1),
+                xa_air_opt_licm_lv_union(maps:keys(al_at(S, 0)), al_at(S, 0), #{}, #{})
+            ),
+            Grew = ((Old =:= nil orelse Old =:= []) orelse (not (al_len(Li) =:= al_len(Old)))),
+            xa_air_opt_licm_lv_pass(
+                al_cdr(Rbids),
+                Sums,
+                al_put(Lin, B, Li),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Grew end
+            )
+    end.
+
+%% Iterates xa-air-opt-licm-lv-pass to a fixpoint (at most 24 passes).
+% -spec xa_air_opt_licm_lv_fix(any(), any(), any(), integer()) -> any().
+xa_air_opt_licm_lv_fix(Rbids, Sums, Lin, K) ->
+    R = xa_air_opt_licm_lv_pass(Rbids, Sums, Lin, nil),
+    case ((not al_truthy(al_nth(1, R))) orelse (K >= 24)) of
+        true -> al_nth(0, R);
+        false -> xa_air_opt_licm_lv_fix(Rbids, Sums, al_nth(0, R), al_wrap((K + 1)))
+    end.
+
+%% Pressure counters `(vec live gp fp gpk fpk)` after making the names `vs` (resolved through `msub`) live.
+xa_air_opt_licm_pk_add(Vs, Msub, Valtbl, Pk) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Pk;
+        false ->
+            V = xa_air_opt_licm_resolve(al_car(Vs), Msub, 0),
+            xa_air_opt_licm_pk_add(
+                al_cdr(Vs),
+                Msub,
+                Valtbl,
+                case maps:is_key(V, al_at(Pk, 0)) of
+                    true -> Pk;
+                    false ->
+                        C = xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(V, Valtbl)),
+                        al_vec([
+                            al_put(al_at(Pk, 0), V, true),
+                            case (C =:= gp) of
+                                true -> al_wrap((al_at(Pk, 1) + 1));
+                                false -> al_at(Pk, 1)
+                            end,
+                            case (C =:= fp) of
+                                true -> al_wrap((al_at(Pk, 2) + 1));
+                                false -> al_at(Pk, 2)
+                            end,
+                            al_at(Pk, 3),
+                            al_at(Pk, 4)
+                        ])
+                end
+            )
+    end.
+
+%% Pressure counters after killing the destinations `ds` (not live above their definition).
+xa_air_opt_licm_pk_kill(Ds, Valtbl, Pk) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Pk;
+        false ->
+            xa_air_opt_licm_pk_kill(
+                al_cdr(Ds),
+                Valtbl,
+                case (not maps:is_key(al_car(Ds), al_at(Pk, 0))) of
+                    true -> Pk;
+                    false ->
+                        C = xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(al_car(Ds), Valtbl)),
+                        al_vec([
+                            maps:remove(al_car(Ds), al_at(Pk, 0)),
+                            case (C =:= gp) of
+                                true -> al_wrap((al_at(Pk, 1) - 1));
+                                false -> al_at(Pk, 1)
+                            end,
+                            case (C =:= fp) of
+                                true -> al_wrap((al_at(Pk, 2) - 1));
+                                false -> al_at(Pk, 2)
+                            end,
+                            al_at(Pk, 3),
+                            al_at(Pk, 4)
+                        ])
+                end
+            )
+    end.
+
+%% Records the current counts in the peaks.
+xa_air_opt_licm_pk_mark(Pk) ->
+    al_vec([
+        al_at(Pk, 0),
+        al_at(Pk, 1),
+        al_at(Pk, 2),
+        case (al_at(Pk, 1) > al_at(Pk, 3)) of
+            true -> al_at(Pk, 1);
+            false -> al_at(Pk, 3)
+        end,
+        case (al_at(Pk, 2) > al_at(Pk, 4)) of
+            true -> al_at(Pk, 2);
+            false -> al_at(Pk, 4)
+        end
+    ]).
+
+%% Backward walk over a block's staying instructions from index `i`, measuring the live counts above each one.
+% -spec xa_air_opt_licm_pk_back(any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_licm_pk_back(Insts, I, Hs, Msub, Valtbl, Pk) ->
+    case (I < 0) of
+        true -> Pk;
+        false ->
+            Ins = al_at(Insts, I),
+            xa_air_opt_licm_pk_back(
+                Insts,
+                al_wrap((I - 1)),
+                Hs,
+                Msub,
+                Valtbl,
+                case al_truthy(xa_air_opt_licm_moved_p(Ins, Hs)) of
+                    true -> Pk;
+                    false ->
+                        xa_air_opt_licm_pk_mark(
+                            xa_air_opt_licm_pk_add(
+                                xa_air_opt_licm_term_vars(xa_air_inst_args(Ins), nil),
+                                Msub,
+                                Valtbl,
+                                xa_air_opt_licm_pk_kill(xa_air_opt_licm_dst_list(xa_air_inst_dsts(Ins), nil), Valtbl, Pk)
+                            )
+                        )
+                end
+            )
+    end.
+
+%% Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards.
+% -spec xa_air_opt_licm_pk_blks(any(), any(), any(), any(), any(), any(), any(), any(), integer(), integer()) -> any().
+xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, Gpk, Fpk) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> al_cons(Gpk, Fpk);
+        false ->
+            B = al_car(Bids),
+            Blk = al_at(Blocks, B),
+            case al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold")) of
+                true -> xa_air_opt_licm_pk_blks(al_cdr(Bids), Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, Gpk, Fpk);
+                false ->
+                    S = maps:get(B, Sums, nil),
+                    Out = xa_air_opt_licm_lv_out(al_at(S, 2), al_at(S, 3), Sums, Lin, #{}),
+                    Term = xa_air_blk_term(Blk),
+                    Pk0 = xa_air_opt_licm_pk_mark(
+                        xa_air_opt_licm_pk_add(
+                            maps:keys(Out),
+                            #{},
+                            Valtbl,
+                            xa_air_opt_licm_pk_add(
+                                case (Term =:= nil orelse Term =:= []) of
+                                    true -> nil;
+                                    false -> xa_air_opt_licm_term_vars(xa_air_term_args(Term), nil)
+                                end,
+                                Msub,
+                                Valtbl,
+                                al_vec([#{}, 0, 0, 0, 0])
+                            )
+                        )
+                    ),
+                    Insts = maps:get(B, Bm, nil),
+                    Pk = xa_air_opt_licm_pk_back(Insts, al_wrap((al_len(Insts) - 1)), Hs, Msub, Valtbl, Pk0),
+                    xa_air_opt_licm_pk_blks(
+                        al_cdr(Bids),
+                        Bm,
+                        Blocks,
+                        Sums,
+                        Lin,
+                        Hs,
+                        Msub,
+                        Valtbl,
+                        case (al_at(Pk, 3) > Gpk) of
+                            true -> al_at(Pk, 3);
+                            false -> Gpk
+                        end,
+                        case (al_at(Pk, 4) > Fpk) of
+                            true -> al_at(Pk, 4);
+                            false -> Fpk
+                        end
+                    )
+            end
+    end.
+
+%% Peak register pressure `(gp . fp)` of a loop whose instructions named in `hs` move out: a backward liveness
+%% fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
+%% number of simultaneously live GP and FP values at any point of a non-cold block.
+xa_air_opt_licm_pressure(Bids, Bm, Blocks, Blkidx, Body, Hs, Msub, Valtbl) ->
+    Sums = xa_air_opt_licm_lv_sums(Bids, Bm, Blocks, Blkidx, Body, Hs, Msub, #{}),
+    Lin = xa_air_opt_licm_lv_fix(lists:reverse(Bids), Sums, #{}, 0),
+    xa_air_opt_licm_pk_blks(Bids, Bm, Blocks, Sums, Lin, Hs, Msub, Valtbl, 0, 0).
+
+%% Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
+%% of its head) whose register class is `cls` and whose value the loop still reads (`need`), latest first.
+% -spec xa_air_opt_licm_victims(any(), integer(), any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_licm_victims(Rev, I, Cls, Want, Opt, Need, Valtbl, Acc) ->
+    case ((Rev =:= nil orelse Rev =:= []) orelse (Want =< 0)) of
+        true -> Acc;
+        false ->
+            Dn = al_nth(0, al_car(xa_air_inst_dsts(al_car(Rev)))),
+            Hit = (maps:is_key(Dn, Opt) andalso
+                maps:is_key(Dn, Need) andalso
+                (xa_air_opt_licm_rclass(xa_air_opt_licm_type_of(Dn, Valtbl)) =:= Cls)),
+            xa_air_opt_licm_victims(
+                al_cdr(Rev),
+                al_wrap((I - 1)),
+                Cls,
+                case al_truthy(Hit) of
+                    true -> al_wrap((Want - 1));
+                    false -> Want
+                end,
+                Opt,
+                Need,
+                Valtbl,
+                case al_truthy(Hit) of
+                    true -> al_put(Acc, I, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when an instruction reads a name of the set `dropped`.
+xa_air_opt_licm_reads_p(Args, Dropped) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case (al_truthy(xa_air_opt_licm_var_p(al_car(Args))) andalso
+            maps:is_key(al_nth(1, al_car(Args)), Dropped)) of
+            true -> true;
+            false -> xa_air_opt_licm_reads_p(al_cdr(Args), Dropped)
+        end
+    end.
+
+%% True when a fact list carries a `(len-of vn)` naming a value in `dropped`.
+xa_air_opt_licm_facts_read_p(Facts, Dropped) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "len-of") andalso
+            al_pairp(al_cdr(al_car(Facts))) andalso
+            maps:is_key(al_nth(1, al_car(Facts)), Dropped)) of
+            true -> true;
+            false -> xa_air_opt_licm_facts_read_p(al_cdr(Facts), Dropped)
+        end
+    end.
+
+%% True when an instruction names a value in `dropped` as an operand or through a `len-of` fact: a moved
+%% instruction must never name a value that stays in the loop, which would not dominate it.
+xa_air_opt_licm_uses_dropped_p(Ins, Dropped) ->
+    case xa_air_opt_licm_reads_p(xa_air_inst_args(Ins), Dropped) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_opt_licm_facts_read_p(xa_air_inst_facts(Ins), Dropped)
+    end.
+
+%% The moved list without the instructions whose index is in `idx` and every later instruction that reads a dropped
+%% value (an instruction can move only with all its moved operands).
+% -spec xa_air_opt_licm_drop_idx(any(), integer(), any(), any(), any()) -> any().
+xa_air_opt_licm_drop_idx(Us, I, Idx, Dropped, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Us),
+            Drop = case maps:is_key(I, Idx) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_licm_uses_dropped_p(Ins, Dropped)
+            end,
+            xa_air_opt_licm_drop_idx(
+                al_cdr(Us),
+                al_wrap((I + 1)),
+                Idx,
+                case al_truthy(Drop) of
+                    true -> al_put(Dropped, al_nth(0, al_car(xa_air_inst_dsts(Ins))), true);
+                    false -> Dropped
+                end,
+                case al_truthy(Drop) of
+                    true -> Acc;
+                    false -> al_cons(Ins, Acc)
+                end
+            )
+    end.
+
+%% Register-pressure budget over the merged hoist list `us`: the loop's peak GP and FP pressure with `us` and its
+%% duplicates moved out (xa-air-opt-licm-pressure) is compared with the caps, and for each register over a cap the
+%% latest optional move (`opt`: a new-kind length load or a constant moved on its own) of that class whose value the
+%% loop reads stays in the loop instead (each one moved back frees a register around the whole cycle), together with
+%% every later move reading it. The other moves always happen: an invariant chain moved out saves its work on every
+%% iteration even when its result is spilled (one reload per use). Loops over the size bound
+%% (xa-air-opt-licm-small-p) drop every optional move without measuring: their pressure is high and one saved load
+%% is little next to their body. Returns the instructions to move, in order.
+xa_air_opt_licm_budget(Us, Groups, Subst, Opt, Bids, Bm, Cx) ->
+    case ((Us =:= nil orelse Us =:= []) orelse (al_len(Opt) =:= 0)) of
+        true -> Us;
+        false -> case (not al_truthy(xa_air_opt_licm_small_p(Bids, Bm, 0, 0))) of
+            true -> xa_air_opt_licm_drop_opt(Us, Opt, #{}, nil);
+            false -> xa_air_opt_licm_budget_measure(Us, Groups, Subst, Opt, Bids, Bm, Cx)
+        end
+    end.
+
+%% True for a loop of at most 32 blocks and 320 instructions, the size the pressure liveness is computed for.
+% -spec xa_air_opt_licm_small_p(any(), any(), integer(), integer()) -> any().
+xa_air_opt_licm_small_p(Bids, Bm, Nb, Ni) ->
+    case ((Nb > 32) orelse (Ni > 320)) of
+        true -> nil;
+        false -> case (Bids =:= nil orelse Bids =:= []) of
+            true -> true;
+            false -> xa_air_opt_licm_small_p(
+                al_cdr(Bids),
+                Bm,
+                al_wrap((Nb + 1)),
+                al_wrap((Ni + al_len(maps:get(al_car(Bids), Bm, nil))))
+            )
+        end
+    end.
+
+%% The moved list without its optional instructions and every later instruction reading a dropped value.
+xa_air_opt_licm_drop_opt(Us, Opt, Dropped, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Us),
+            Dn = al_nth(0, al_car(xa_air_inst_dsts(Ins))),
+            Drop = case maps:is_key(Dn, Opt) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_licm_uses_dropped_p(Ins, Dropped)
+            end,
+            xa_air_opt_licm_drop_opt(
+                al_cdr(Us),
+                Opt,
+                case al_truthy(Drop) of
+                    true -> al_put(Dropped, Dn, true);
+                    false -> Dropped
+                end,
+                case al_truthy(Drop) of
+                    true -> Acc;
+                    false -> al_cons(Ins, Acc)
+                end
+            )
+    end.
+
+%% Measuring half of xa-air-opt-licm-budget for a small loop.
+xa_air_opt_licm_budget_measure(Us, Groups, Subst, Opt, Bids, Bm, Cx) ->
+    Valtbl = al_at(Cx, 3),
+    Msub = xa_air_opt_licm_merge_subst(Subst, al_at(Cx, 8)),
+    Hs = xa_air_opt_licm_name_set(xa_air_opt_licm_dst_names(Us, Groups, nil), #{}),
+    Pk = xa_air_opt_licm_pressure(Bids, Bm, al_at(Cx, 4), al_at(Cx, 9), al_at(Cx, 0), Hs, Msub, Valtbl),
+    Gpx = al_wrap((al_car(Pk) - xa_air_opt_licm_gp_cap())),
+    Fpx = al_wrap((al_cdr(Pk) - xa_air_opt_licm_fp_cap())),
+    case ((Gpx =< 0) andalso (Fpx =< 0)) of
+        true -> Us;
+        false ->
+            Need = xa_air_opt_licm_loop_reads(Bids, Bm, Hs, Msub, al_at(Cx, 4), #{}),
+            Rev = lists:reverse(Us),
+            Top = al_wrap((xa_list_len(Us) - 1)),
+            Vi = xa_air_opt_licm_victims(
+                Rev,
+                Top,
+                fp,
+                Fpx,
+                Opt,
+                Need,
+                Valtbl,
+                xa_air_opt_licm_victims(Rev, Top, gp, Gpx, Opt, Need, Valtbl, #{})
+            ),
+            case (al_len(Vi) =:= 0) of
+                true -> Us;
+                false -> xa_air_opt_licm_drop_idx(Us, 0, Vi, #{}, nil)
+            end
+    end.
+
+%% Names read (resolved through `msub`) by the staying instructions and terminators of the non-cold body blocks.
+xa_air_opt_licm_loop_reads(Bids, Bm, Hs, Msub, Blocks, Acc) ->
+    case (Bids =:= nil orelse Bids =:= []) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, al_car(Bids)),
+            Insts = maps:get(al_car(Bids), Bm, nil),
+            Term = xa_air_blk_term(Blk),
+            xa_air_opt_licm_loop_reads(
+                al_cdr(Bids),
+                Bm,
+                Hs,
+                Msub,
+                Blocks,
+                case al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold")) of
+                    true -> Acc;
+                    false ->
+                        xa_air_opt_licm_lv_add_uses(
+                            case (Term =:= nil orelse Term =:= []) of
+                                true -> nil;
+                                false -> xa_air_opt_licm_term_vars(xa_air_term_args(Term), nil)
+                            end,
+                            Msub,
+                            xa_air_opt_licm_reads_insts(Insts, 0, al_len(Insts), Hs, Msub, Acc),
+                            #{}
+                        )
+                end
+            )
+    end.
+
+%% Adds the names read by a block's staying instructions to `acc`.
+% -spec xa_air_opt_licm_reads_insts(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_licm_reads_insts(Insts, I, N, Hs, Msub, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            xa_air_opt_licm_reads_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Hs,
+                Msub,
+                case al_truthy(xa_air_opt_licm_moved_p(Ins, Hs)) of
+                    true -> Acc;
+                    false -> xa_air_opt_licm_lv_add_uses(xa_air_opt_licm_term_vars(xa_air_inst_args(Ins), nil), Msub, Acc, #{})
+                end
+            )
+    end.
+
+%% The merge map of this loop's duplicates (`subst`) layered over the function-wide one.
+xa_air_opt_licm_merge_subst(Subst, Merged) ->
+    case (al_len(Subst) =:= 0) of
+        true -> Merged;
+        false -> xa_air_opt_licm_merge_subst_loop(maps:keys(Subst), Subst, Merged)
+    end.
+
+%% Tail-recursive key loop backing xa-air-opt-licm-merge-subst.
+xa_air_opt_licm_merge_subst_loop(Ks, Subst, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false ->
+            xa_air_opt_licm_merge_subst_loop(
+                al_cdr(Ks),
+                Subst,
+                al_put(M, al_car(Ks), maps:get(al_car(Ks), Subst, nil))
+            )
     end.
 
 %% Self-test assertion: nil on pass, the check name on failure.
@@ -1387,9 +2357,173 @@ xa_air_opt_licm_st_neg_src() ->
 xa_air_opt_licm_st_r2_src() ->
     ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects trap div))\n" ++ "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" ++ "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" ++ "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" ++ "      (= (q8n i8) (l.urem x8 (i -256)))\n" ++ "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" ++ "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n" ++ "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((x val) (k i64) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (xb i64) (l.val.bits x))\n" ++ "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" ++ "      (= (i2 i64) (l.add i y))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n" ++ "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((p ptr) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" ++ "      (= (ln i64) (l.load (type i64) p (i 8)))\n" ++ "      (= (c b1) (l.lt i ln))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret i)))\n").
 
+%% Round-3 fixtures: `f64` constants moved on their own (and kept in loops with calls), merged duplicates, length
+%% words of packed vectors and strings moved from body blocks (kept across hot calls and for non-length offsets), and
+%% a register-pressure-bound loop whose optional length load stays.
+xa_air_opt_licm_st_r3_src() ->
+    ("  (func licm_fc ((n i64) (x f64)) -> (f64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((n i64) (x f64))\n" ++ "      (jump (hdr (i 0) x)))\n" ++ "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (a1 f64) (l.fmul acc k1))\n" ++ "      (= (c2 b1) (l.lt i (i 7)))\n" ++ "      (br c2 two (lt a1)))\n" ++ "    (block two ()\n" ++ "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (a2 f64) (l.fadd a1 k2))\n" ++ "      (jump (lt a2)))\n" ++ "    (block lt ((a3 f64))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a3)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func licm_fc_call ((n i64) (v val) (x f64)) -> (f64)\n" ++ "    (attrs (effects read alloc move hp trap div))\n" ++ "    (block entry ((n i64) (v val) (x f64))\n" ++ "      (jump (hdr (i 0) x)))\n" ++ "    (block hdr ((i i64) (acc f64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (kc f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (a1 f64) (l.fmul acc kc))\n" ++ "      (= (r val) (call helper v))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a1)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func licm_len ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((v val ((kind f64-vec))) (s val ((kind string))) (w val ((kind f64-vec))) (n i64))\n" ++ "      (jump (hdr (i 0) (i 0))))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (lv i64) (l.load (type i64) v (i 3)))\n" ++ "      (= (ls i64) (l.load (type i64) s (i 6)))\n" ++ "      (= (dw i64) (l.load (type i64) w (i 11)))\n" ++ "      (= (t1 i64) (l.add lv ls))\n" ++ "      (= (t2 i64) (l.add t1 dw))\n" ++ "      (= (a2 i64) (l.add acc t2))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func licm_len_call ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" ++ "    (attrs (effects read alloc move hp trap div))\n" ++ "    (block entry ((v val ((kind f64-vec))) (n i64))\n" ++ "      (jump (hdr (i 0) (i 0))))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (lc i64) (l.load (type i64) v (i 3)))\n" ++ "      (= (r val) (call helper v))\n" ++ "      (= (a2 i64) (l.add acc lc))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ xa_air_opt_licm_st_press_src()).
+
+%% A loop carrying nine `i64` values next to an invariant vector: its optional length load would push the GP pressure
+%% past the cap (xa-air-opt-licm-gp-cap), so it stays in the body.
+xa_air_opt_licm_st_press_src() ->
+    ("  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((v val ((kind f64-vec))) (n i64))\n" ++ "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" ++ "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" ++ "      (= (cc b1) (l.lt i n))\n" ++ "      (br cc body done))\n" ++ "    (block body ()\n" ++ "      (= (lp i64) (l.load (type i64) v (i 3)))\n" ++ "      (= (b2 i64) (l.add b lp))\n" ++ "      (= (c2 i64) (l.add c b))\n" ++ "      (= (d2 i64) (l.add d c))\n" ++ "      (= (e2 i64) (l.add e d))\n" ++ "      (= (f2 i64) (l.add f e))\n" ++ "      (= (g2 i64) (l.add g f))\n" ++ "      (= (h2 i64) (l.add h g))\n" ++ "      (= (j2 i64) (l.add j h))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" ++ "    (block done ()\n" ++ "      (ret j)))\n").
+
+%% Round-3 checks over the transformed module `m`.
+xa_air_opt_licm_st_r3_checks(M) ->
+    Fc = xa_air_opt_licm_st_find_fn(M, "licm_fc"),
+    [
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_fc", "k1", "entry"),
+            "licm-fconst-hoisted"
+        ),
+        xa_air_opt_licm_st_check(
+            ((not (Fc =:= nil orelse Fc =:= [])) andalso al_null(xa_air_opt_licm_st_def_blk(Fc, "k2"))),
+            "licm-fconst-merged"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_fc_call", "kc", "body"),
+            "licm-fconst-call-stays"
+        ),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_len", "lv", "entry"), "licm-vlen-late"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_len", "ls", "entry"), "licm-slen-late"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_len", "dw", "body"), "licm-vdata-stays"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_len", "t1", "entry"), "licm-vlen-user"),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_len_call", "lc", "body"),
+            "licm-vlen-hot-call"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_press", "lp", "body"),
+            "licm-budget-keeps"
+        )
+    ].
+
+%% Round-4 fixtures (budget drops and `len-of` facts): a moved instruction whose only link to a length load the
+%% budget leaves in the loop is a `(len-of ..)` fact, once under register pressure and once in a loop over the size
+%% bound; and an `f64` constant whose merged duplicate a moved addition reads, under FP pressure.
+xa_air_opt_licm_st_r4_src() ->
+    ("  (func licm_press_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" ++ "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n" ++ "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n" ++ "      (= (cc b1) (l.lt i n))\n" ++ "      (br cc body done))\n" ++ "    (block body ()\n" ++ "      (= (lp i64) (l.load (type i64) v (i 6)))\n" ++ "      (= (y i64) (l.add k (i 7)) (facts (len-of lp)))\n" ++ "      (= (b2 i64) (l.add b lp))\n" ++ "      (= (c2 i64) (l.add c y))\n" ++ "      (= (d2 i64) (l.add d c))\n" ++ "      (= (e2 i64) (l.add e d))\n" ++ "      (= (f2 i64) (l.add f e))\n" ++ "      (= (g2 i64) (l.add g f))\n" ++ "      (= (h2 i64) (l.add h g))\n" ++ "      (= (j2 i64) (l.add j h))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n" ++ "    (block done ()\n" ++ "      (ret j)))\n" ++ "  (func licm_big_lenof ((v val ((kind string))) (k i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects read div))\n" ++ "    (block entry ((v val ((kind string))) (k i64) (n i64))\n" ++ "      (jump (hdr (i 0) (i 0))))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (cc b1) (l.lt i n))\n" ++ "      (br cc body done))\n" ++ "    (block body ()\n" ++ "      (= (lq i64) (l.load (type i64) v (i 6)))\n" ++ "      (= (yq i64) (l.add k (i 7)) (facts (len-of lq)))\n" ++ "      (= (a2 i64) (l.add acc yq))\n" ++ "      (jump (c0)))\n" ++ xa_air_opt_licm_st_chain(0, 33, "") ++ "    (block c33 ()\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ xa_air_opt_licm_st_fdup_src()).
+
+%% Blocks `c<k>` .. `c<n-1>` of a straight chain, each jumping to the next (so `c<n>` closes it).
+% -spec xa_air_opt_licm_st_chain(integer(), integer(), any()) -> any().
+xa_air_opt_licm_st_chain(K, N, Acc) ->
+    case (K >= N) of
+        true -> Acc;
+        false ->
+            xa_air_opt_licm_st_chain(
+                al_wrap((K + 1)),
+                N,
+                (Acc ++ "    (block c" ++ al_str(K) ++ " ()\n      (jump (c" ++ al_str(al_wrap((K + 1))) ++ ")))\n")
+            )
+    end.
+
+%% Nine `f64` values carried around a loop that reads a constant twice: once by itself, once through an invariant
+%% addition; the merged constant is read by a moved instruction, so it is not an optional move.
+xa_air_opt_licm_st_fdup_src() ->
+    ("  (func licm_fdup ((x f64) (n i64)) -> (f64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((x f64) (n i64))\n" ++ "      (jump (hdr (i 0) x x x x x x x x x)))\n" ++ "    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64))\n" ++ "      (attrs loop-header)\n" ++ "      (= (cc b1) (l.lt i n))\n" ++ "      (br cc body done))\n" ++ "    (block body ()\n" ++ "      (= (k1 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (q0 f64) (l.fmul p0 k1))\n" ++ "      (= (k2 f64) (l.bitcast (type f64) (i 4609434218613702656)))\n" ++ "      (= (fa f64) (l.fadd x k2))\n" ++ "      (= (q1 f64) (l.fadd p1 fa))\n" ++ "      (= (q2 f64) (l.fadd p2 p1))\n" ++ "      (= (q3 f64) (l.fadd p3 p2))\n" ++ "      (= (q4 f64) (l.fadd p4 p3))\n" ++ "      (= (q5 f64) (l.fadd p5 p4))\n" ++ "      (= (q6 f64) (l.fadd p6 p5))\n" ++ "      (= (q7 f64) (l.fadd p7 p6))\n" ++ "      (= (q8 f64) (l.fadd p8 p7))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 q0 q1 q2 q3 q4 q5 q6 q7 q8)))\n" ++ "    (block done ()\n" ++ "      (ret p8)))\n").
+
+%% Round-4 checks over the transformed module `m`.
+xa_air_opt_licm_st_r4_checks(M) ->
+    [
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_press_lenof", "lp", "body"),
+            "licm-press-lenof-victim"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_press_lenof", "y", "body"),
+            "licm-press-lenof-fact"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_big_lenof", "lq", "body"),
+            "licm-big-lenof-stays"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_big_lenof", "yq", "body"),
+            "licm-big-lenof-fact"
+        ),
+        xa_air_opt_licm_st_check(
+            xa_air_opt_licm_st_at_p(M, "licm_fdup", "fa", "entry"),
+            "licm-fdup-merged-need"
+        )
+    ].
+
+%% AIR-L GVN fixtures for arithmetic: a duplicate untag in one block, a dominating add reused by a later block, a
+%% duplicate kept across a call (raw bits die at a barrier), a pre-loop untag recomputed inside a loop and an untag a
+%% `cold` block recomputes rather than stretching the hot one across the hot path.
+xa_air_opt_licm_st_gvn_src() ->
+    ("(air-module licm_gvn_st (attrs privileged)\n" ++ "  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" ++ "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" ++ "  (func g_dup ((x i64) (f b1)) -> (i64)\n" ++ "    (block entry ((x i64) (f b1))\n" ++ "      (= (s1 i64) (l.sar x (i 3)))\n" ++ "      (= (s2 i64) (l.sar x (i 3)))\n" ++ "      (= (a1 i64) (l.add x (i 8)))\n" ++ "      (= (m i64) (l.mul s1 s2))\n" ++ "      (br f yes no))\n" ++ "    (block yes ()\n" ++ "      (= (a2 i64) (l.add x (i 8)))\n" ++ "      (= (r1 i64) (l.add a2 m))\n" ++ "      (ret r1))\n" ++ "    (block no ()\n" ++ "      (= (r2 i64) (l.add a1 m))\n" ++ "      (ret r2)))\n" ++ "  (func g_call ((x i64) (v val)) -> (i64)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ((x i64) (v val))\n" ++ "      (= (s1 i64) (l.shl x (i 3)))\n" ++ "      (= (r val) (call helper v))\n" ++ "      (= (s2 i64) (l.shl x (i 3)))\n" ++ "      (= (tt i64) (l.add s1 s2))\n" ++ "      (ret tt)))\n" ++ "  (func g_loop ((x i64) (n i64)) -> (i64)\n" ++ "    (attrs (effects div))\n" ++ "    (block entry ((x i64) (n i64))\n" ++ "      (= (s0 i64) (l.sar x (i 2)))\n" ++ "      (jump (hdr (i 0) s0)))\n" ++ "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (s3 i64) (l.sar x (i 2)))\n" ++ "      (= (a2 i64) (l.xor acc s3))\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2 a2)))\n" ++ "    (block done ()\n" ++ "      (ret acc)))\n" ++ "  (func g_cold ((x i64) (f b1)) -> (i64)\n" ++ "    (block entry ((x i64) (f b1))\n" ++ "      (= (s1 i64) (l.sar x (i 3)))\n" ++ "      (= (n1 i64) (l.neg x))\n" ++ "      (= (f1 f64) (l.cvt.f64.i64 x))\n" ++ "      (br f hot slow))\n" ++ "    (block hot ()\n" ++ "      (= (h1 i64) (l.cvt.i64.f64 f1))\n" ++ "      (= (h2 i64) (l.add s1 n1))\n" ++ "      (= (h3 i64) (l.add h2 h1))\n" ++ "      (ret h3))\n" ++ "    (block slow () (attrs cold)\n" ++ "      (= (s2 i64) (l.sar x (i 3)))\n" ++ "      (= (n2 i64) (l.neg x))\n" ++ "      (= (f2 f64) (l.cvt.f64.i64 x))\n" ++ "      (= (k2 i64) (l.cvt.i64.f64 f2))\n" ++ "      (= (r1 i64) (l.add s2 n2))\n" ++ "      (= (r i64) (l.add r1 k2))\n" ++ "      (ret r))))\n").
+
+%% Runs the GVN fixtures through the AIR-L pipeline: returns failing check names (nil on success).
+xa_air_opt_licm_gvn_selftest() ->
+    Pr = xa_air_parse_str(xa_air_opt_licm_st_gvn_src()),
+    Lr = case al_truthy(xa_air_err_p(Pr)) of
+        true -> Pr;
+        false -> xa_air_opt_l_mod(al_cdr(Pr))
+    end,
+    M = case al_truthy(xa_air_err_p(Lr)) of
+        true -> nil;
+        false -> al_cdr(Lr)
+    end,
+    V = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> al_car(xa_air_verify_mod_opts(M, true))
+    end,
+    Fd = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M, "g_dup")
+    end,
+    Fc = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M, "g_call")
+    end,
+    Fl = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M, "g_loop")
+    end,
+    Fk = case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false -> xa_air_opt_licm_st_find_fn(M, "g_cold")
+    end,
+    case (M =:= nil orelse M =:= []) of
+        true -> ["gvn-arith-parse"];
+        false ->
+            xa_air_opt_licm_st_fails(
+                [
+                    xa_air_opt_licm_st_check((not (V =:= nil orelse V =:= [])), "gvn-arith-verify"),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fd =:= nil orelse Fd =:= [])) andalso (xa_air_opt_st_count_op(Fd, "l.sar") =:= 1)),
+                        "gvn-arith-same-blk"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fd =:= nil orelse Fd =:= [])) andalso al_null(xa_air_opt_licm_st_def_blk(Fd, "a2"))),
+                        "gvn-arith-dom"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fc =:= nil orelse Fc =:= [])) andalso (xa_air_opt_st_count_op(Fc, "l.shl") =:= 2)),
+                        "gvn-arith-barrier"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fl =:= nil orelse Fl =:= [])) andalso (xa_air_opt_st_count_op(Fl, "l.sar") =:= 2)),
+                        "gvn-arith-loop-hdr"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fk =:= nil orelse Fk =:= [])) andalso (xa_air_opt_st_count_op(Fk, "l.sar") =:= 2)),
+                        "gvn-arith-cold"
+                    ),
+                    xa_air_opt_licm_st_check(
+                        ((not (Fk =:= nil orelse Fk =:= [])) andalso
+                            (xa_air_opt_st_count_op(Fk, "l.neg") =:= 2) andalso
+                            (xa_air_opt_st_count_op(Fk, "l.cvt.f64.i64") =:= 2)),
+                        "gvn-arith-cold-1arg"
+                    )
+                ],
+                nil
+            )
+    end.
+
 %% Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 xa_air_opt_licm_st_mod() ->
-    Src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" ++ (xa_air_opt_licm_st_pos_src() ++ (xa_air_opt_licm_st_neg_src() ++ (xa_air_opt_licm_st_r2_src() ++ ")\n")))),
+    Src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" ++ (xa_air_opt_licm_st_pos_src() ++ (xa_air_opt_licm_st_neg_src() ++ (xa_air_opt_licm_st_r2_src() ++ (xa_air_opt_licm_st_r3_src() ++ (xa_air_opt_licm_st_r4_src() ++ ")\n")))))),
     Pr = xa_air_parse_str(Src),
     case al_truthy(xa_air_err_p(Pr)) of
         true -> nil;
@@ -1494,7 +2628,10 @@ xa_air_opt_licm_selftest() ->
                 xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
                 xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(M, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
             ],
-            xa_air_opt_licm_st_fails((Checks ++ xa_air_opt_licm_st_r2_checks(M)), nil)
+            (xa_air_opt_licm_st_fails(
+    (Checks ++ (xa_air_opt_licm_st_r2_checks(M) ++ (xa_air_opt_licm_st_r3_checks(M) ++ xa_air_opt_licm_st_r4_checks(M)))),
+    nil
+) ++ xa_air_opt_licm_gvn_selftest())
     end.
 
 %% Alien semantics helpers
