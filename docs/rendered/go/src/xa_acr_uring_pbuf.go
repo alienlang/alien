@@ -7861,19 +7861,19 @@ func xaAcrUpbStgRoutines() any {
 					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 				},
 				[]any{
-					alSym("xadd"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_miss"}},
-					0,
-					1,
-				},
-				[]any{
 					alSym("let"),
 					[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sys"), alSym("mmap"), 0, 65536, 3, 34, -1, 0}}},
 					[]any{
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
 						[]any{alSym("ret"), 0},
+					},
+					[]any{
+						alSym("xadd"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_upb_stg_miss"}},
+						0,
+						1,
 					},
 					[]any{alSym("ret"), alSym("m")},
 				},
@@ -8542,7 +8542,12 @@ func xaAcrUpbSendRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("!="), alSym("big"), 0},
-							[]any{alSym("call-void"), "rt_acr_upb_stg_put", alSym("stg")},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("status"), 0},
+								[]any{alSym("call-void"), "rt_acr_upb_stg_put", alSym("stg")},
+								[]any{alSym("sys-void"), alSym("munmap"), alSym("stg"), 65536},
+							},
 						},
 						[]any{
 							alSym("let"),

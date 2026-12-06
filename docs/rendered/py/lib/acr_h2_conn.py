@@ -1144,19 +1144,14 @@ def acr_h2_conn__srv_worker_idle_exit(ss: AcrH2Conn__H2SrvState, w: Pid[AcrH2Con
 # After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 # stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 # swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
-# A negative deadline-ns is a fresh budget of -deadline-ns ms, so the usual prompt verdict reads no clock; the
-# first stray message pins it to an absolute sys-time-ns deadline.
+# rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+# stray message costs another clock read.
 # !caps: (!io !actors)
-def acr_h2_conn__srv_worker_verdict(coord: Pid[AcrH2Conn__H2SrvCoordMsg], deadline_ns: int) -> bool:
-    rem = (
-        al_wrap((0 - deadline_ns))
-        if (deadline_ns < 0)
-        else al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000))
-    )
-    if (rem <= 0):
+def acr_h2_conn__srv_worker_verdict(coord: Pid[AcrH2Conn__H2SrvCoordMsg], deadline_ns: int, rem_ms: int) -> bool:
+    if (rem_ms <= 0):
         return None
     else:
-        __xar_msg = recv_timeout(rem)  # recv-match
+        __xar_msg = recv_timeout(rem_ms)  # recv-match
         if __xar_msg is None:
             return None
         else:
@@ -1169,7 +1164,7 @@ def acr_h2_conn__srv_worker_verdict(coord: Pid[AcrH2Conn__H2SrvCoordMsg], deadli
                 case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, coord)):
                     return None
                 case _:
-                    return acr_h2_conn__srv_worker_verdict(coord, (al_wrap((sys_time_ns() + al_wrap((rem * 1000000)))) if (deadline_ns < 0) else deadline_ns))
+                    return acr_h2_conn__srv_worker_verdict(coord, deadline_ns, al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000)))
 
 # Send a stop to each worker in ws.
 # local

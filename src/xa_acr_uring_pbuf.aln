@@ -1096,8 +1096,8 @@
     ;; Snapshot ring counters for regression tests (rt_acr_tcp_xfer op 5): selectors below 16 are the
     ;; multishot ones (rt_acr_uring_test_stat); 16 counts rings with a buffer ring, 17..24 sum the ring
     ;; +320..+376 fields over shards, 25 is the requested buffer count, and 26 requests retirement of
-    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many; 39 counts cached
-    ;; staging slabs, 40 the staging slabs ever mapped, and 41 the nodes in the global message-node pool.
+    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many; 40 counts cached
+    ;; staging slabs, 41 the staging slabs ever mapped, and 42 the nodes in the global message-node pool.
     (routine "rt_acr_upb_test_stat" ((which i64)) -> (i64)
       (attrs noguard)
       (if (< which 16) (tailcall "rt_acr_uring_test_stat" which))
@@ -1600,7 +1600,7 @@
 (def- xa-acr-upb-stg-routines ()
   '(
     ;; Take a cached 64 KiB staging slab (xchg claims a slot, so two takers never share one), else map a fresh one
-    ;; and count it in acr_upb_stg_miss. Returns 0 when the mapping fails.
+    ;; and count the mapping in acr_upb_stg_miss. Returns 0 when the mapping fails. Callers own the slab until put.
     (routine "rt_acr_upb_stg_get" () -> (i64)
       (attrs noguard)
       (let ((n i64 (- (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0) 1))
@@ -1612,9 +1612,9 @@
               (let ((p i64 (xchg i64 (i64->ptr sp) 0 0)))
                 (if (!= p 0) (ret p)))))
           (set! i (+ i 1)))
-        (xadd i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 1)
         (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
           (if (or (<= m 0) (u> m -4096)) (ret 0))
+          (xadd i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 1)
           (ret m))))
 
     ;; Return staging slab p (no kernel op still references it) to the first empty pool slot (cas 0 -> p), else
@@ -1759,7 +1759,9 @@
           ;; Every op has completed (or its ring is closed) when the loop returns.
           (let-mv ((off i64) (status i64)) (call "rt_acr_upb_send_loop" (and sbl -2) th fd data tmo_ms stg off0)
             (xadd i64 (i64->ptr tslot) 40 -1)
-            (if (!= big 0) (call-void "rt_acr_upb_stg_put" stg))
+            ;; Only a write whose every SEND op completed through its CQE returns the slab to the pool: after a failure
+            ;; or ring retirement a cancelled op may not have reached its CQE, so that slab is unmapped as before.
+            (if (!= big 0) (if (== status 0) (call-void "rt_acr_upb_stg_put" stg) (sys-void munmap stg 65536)))
             (let ((total i64 (if (== status 0) off
                                (if (== status 2) (call "rt_acr_upb_send_sync" th fd data off tmo_ms) -1))))
               (call-void "rt_acr_tcp_fd_put" th)

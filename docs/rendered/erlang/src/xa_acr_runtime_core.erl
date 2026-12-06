@@ -1440,7 +1440,9 @@ xa_acr_rt_core_compact_blocks() ->
     ].
 
 %% Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
-%% and spills to acr_msg_batches in 32-node batches, so steady fanout takes acr_msg_lock once per 32 nodes.
+%% and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+%% takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+%% the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
 % local
 xa_acr_rt_core_msg_mag() ->
     [
@@ -1481,6 +1483,7 @@ xa_acr_rt_core_msg_mag() ->
                     [gb, i64, ['sym-addr', "acr_msg_batches"]],
                     [ca, i64, ['sym-addr', "acr_msg_cnt"]],
                     [ga, i64, ['sym-addr', "acr_msg_gact"]],
+                    [bsz, i64, ['if', ['==', ['arch-id'], 1], 8, 32]],
                     [fst, i64, 0],
                     [n, i64, 0]
                 ],
@@ -1498,14 +1501,14 @@ xa_acr_rt_core_msg_mag() ->
                 [
                     'if',
                     ['!=', fst, 0],
-                    [progn, [store, i64, ['i64->ptr', gb], 0, [load, i64, ['i64->ptr', fst], 8]], ['set!', n, 32]],
+                    [progn, [store, i64, ['i64->ptr', gb], 0, [load, i64, ['i64->ptr', fst], 8]], ['set!', n, bsz]],
                     [
                         'let',
                         [[cur, i64, [load, i64, ['i64->ptr', hd], 0]], [lst, i64, 0]],
                         ['set!', fst, cur],
                         [
                             while,
-                            ['and', ['!=', cur, 0], ['<', n, 32]],
+                            ['and', ['!=', cur, 0], ['<', n, bsz]],
                             ['set!', lst, cur],
                             ['set!', cur, [load, i64, ['i64->ptr', cur], 0]],
                             ['set!', n, ['+', n, 1]]
@@ -1542,13 +1545,14 @@ xa_acr_rt_core_msg_mag() ->
                 [
                     [b, i64, [load, i64, ['i64->ptr', ms], 0]],
                     [lst, i64, [load, i64, ['i64->ptr', ms], 0]],
+                    [bsz, i64, ['if', ['==', ['arch-id'], 1], 8, 32]],
                     [i, i64, 1],
                     [lk, i64, ['sym-addr', "acr_msg_lock"]],
                     [ca, i64, ['sym-addr', "acr_msg_cnt"]]
                 ],
-                [while, ['<', i, 32], ['set!', lst, [load, i64, ['i64->ptr', lst], 0]], ['set!', i, ['+', i, 1]]],
+                [while, ['<', i, bsz], ['set!', lst, [load, i64, ['i64->ptr', lst], 0]], ['set!', i, ['+', i, 1]]],
                 [store, i64, ['i64->ptr', ms], 0, [load, i64, ['i64->ptr', lst], 0]],
-                [store, i64, ['i64->ptr', ms], 8, ['-', [load, i64, ['i64->ptr', ms], 8], 32]],
+                [store, i64, ['i64->ptr', ms], 8, ['-', [load, i64, ['i64->ptr', ms], 8], bsz]],
                 [store, i64, ['i64->ptr', lst], 0, 0],
                 ['if', ['!=', [xchg, i64, ['i64->ptr', lk], 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
                 [
@@ -1556,13 +1560,13 @@ xa_acr_rt_core_msg_mag() ->
                     [[cnt, i64, [load, i64, ['i64->ptr', ca], 0]]],
                     [
                         'if',
-                        ['<=', ['+', cnt, 32], cap],
+                        ['<=', ['+', cnt, bsz], cap],
                         [
                             'let',
                             [[gb, i64, ['sym-addr', "acr_msg_batches"]], [ga, i64, ['sym-addr', "acr_msg_gact"]]],
                             [store, i64, ['i64->ptr', b], 8, [load, i64, ['i64->ptr', gb], 0]],
                             [store, i64, ['i64->ptr', gb], 0, b],
-                            [store, i64, ['i64->ptr', ca], 0, ['+', cnt, 32]],
+                            [store, i64, ['i64->ptr', ca], 0, ['+', cnt, bsz]],
                             [store, i64, ['i64->ptr', ga], 0, ['+', [load, i64, ['i64->ptr', ga], 0], 1]],
                             ['store-rel', i64, ['i64->ptr', lk], 0, 0],
                             [ret]
@@ -1753,7 +1757,7 @@ xa_acr_rt_core_msg_pool() ->
                                 [store, i64, ['i64->ptr', msg], 0, [load, i64, ['i64->ptr', ms], 0]],
                                 [store, i64, ['i64->ptr', ms], 0, msg],
                                 [store, i64, ['i64->ptr', ms], 8, c],
-                                ['if', ['<', c, 64], [ret]],
+                                ['if', ['<', c, ['if', ['==', ['arch-id'], 1], 16, 64]], [ret]],
                                 [tailcall, "rt_acr_msg_spill", ms, cap, nsz]
                             ]
                         ],
@@ -1889,6 +1893,8 @@ xa_acr_rt_core_msg_pool_maint() ->
                 [store, i64, ['i64->ptr', hd], 0, 0],
                 [store, i64, ['i64->ptr', gb], 0, 0],
                 [store, i64, ['i64->ptr', ['sym-addr', "acr_msg_cnt"]], 0, 0],
+                [store, i64, ['i64->ptr', ['sym-addr', "acr_msg_gact"]], 0, 0],
+                [store, i64, ['i64->ptr', ['sym-addr', "acr_msg_trim_act"]], 0, 0],
                 [store, i64, ['i64->ptr', ['sym-addr', "acr_msg_trim_ns"]], 0, 0],
                 ['store-rel', i64, lp, 0, 0],
                 [
@@ -1973,7 +1979,12 @@ xa_acr_rt_core_msg_pool_maint() ->
                     ['or', ['==', ts, 0], ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_msg_cnt"]], 0], keep]],
                     [ret, 0]
                 ],
-                [ret, ['+', ts, 251000000]]
+                [
+                    'let',
+                    [[now, i64, [call, "rt_acr_now_ns"]], [due, i64, ['+', ts, 251000000]]],
+                    ['if', ['<=', now, 0], [ret, 0]],
+                    [ret, ['if', ['>', due, now], due, ['+', now, 10000000]]]
+                ]
             ]
         ],
         [
@@ -1998,11 +2009,11 @@ xa_acr_rt_core_msg_pool_maint() ->
                     [[cnt, i64, [load, i64, ['i64->ptr', ca], 0]], [b, i64, [load, i64, ['i64->ptr', gb], 0]]],
                     [
                         'if',
-                        ['and', ['>', cnt, keep], ['!=', b, 0]],
+                        ['and', ['>', cnt, keep], ['!=', b, 0], ['==', [load, i64, ['i64->ptr', hd], 0], 0]],
                         [
                             progn,
                             [store, i64, ['i64->ptr', gb], 0, [load, i64, ['i64->ptr', b], 8]],
-                            [store, i64, ['i64->ptr', ca], 0, ['-', cnt, 32]],
+                            [store, i64, ['i64->ptr', ca], 0, ['-', cnt, ['if', ['==', ['arch-id'], 1], 8, 32]]],
                             ['store-rel', i64, ['i64->ptr', lk], 0, 0],
                             [ret, b]
                         ]

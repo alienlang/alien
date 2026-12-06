@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 71 fns, 15 structs | 24 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/2, srv_stop_workers/1]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1]).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -1081,16 +1081,12 @@ srv_worker_idle_exit(Ss, W) ->
 %% After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 %% stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 %% swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
-%% A negative deadline-ns is a fresh budget of -deadline-ns ms, so the usual prompt verdict reads no clock; the
-%% first stray message pins it to an absolute sys-time-ns deadline.
+%% rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+%% stray message costs another clock read.
 % !caps: (!io !actors)
-% -spec srv_worker_verdict(pid(), integer()) -> boolean().
-srv_worker_verdict(Coord, DeadlineNs) ->
-    Rem = case (DeadlineNs < 0) of
-        true -> al_wrap((0 - DeadlineNs));
-        false -> al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000))
-    end,
-    case (Rem =< 0) of
+% -spec srv_worker_verdict(pid(), integer(), integer()) -> boolean().
+srv_worker_verdict(Coord, DeadlineNs, RemMs) ->
+    case (RemMs =< 0) of
         true -> nil;
         false ->
             receive
@@ -1099,12 +1095,10 @@ srv_worker_verdict(Coord, DeadlineNs) ->
                 [down, P, _] when (P =:= Coord) -> nil;
                 _ -> srv_worker_verdict(
                     Coord,
-                    case (DeadlineNs < 0) of
-                        true -> al_wrap((sys_time_ns() + al_wrap((Rem * 1000000))));
-                        false -> DeadlineNs
-                    end
+                    DeadlineNs,
+                    al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000))
                 )
-            after Rem ->
+            after RemMs ->
                 nil
             end
     end.
