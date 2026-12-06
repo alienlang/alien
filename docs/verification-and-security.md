@@ -509,7 +509,7 @@ export ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
 ### Mutual HMAC-SHA256 Challenge-Response Protocol
 
-SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against FIPS 180-4 and RFC 4231 test vectors (and exposed as pure builtins [`sha256`](api-reference.md#6-cryptography-7) / [`hmac-sha256`](api-reference.md#6-cryptography-7)). Every TCP connection executes:
+SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against FIPS 180-4 and RFC 4231 test vectors (and exposed as pure builtins [`sha256`](api-reference.md#6-cryptography-13) / [`hmac-sha256`](api-reference.md#6-cryptography-13)). Every TCP connection executes:
 
 1. **Listener -> Connector**: `"ALNODE02" | Ns`, where `Ns` is 32 random bytes from `getrandom`.
 2. **Connector -> Listener**: `Nc | HMAC(cookie, "ALNODE-C" | Ns | Nc)` (`Nc` = 32 random bytes).
