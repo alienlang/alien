@@ -412,6 +412,15 @@
     (t (xa-mac-top-count-new (cdr acc) prev
          (xa-mac-count-nodes-spine (car acc) nil (+ cnt 1) lim) lim))))
 
+;; Scopes `stbl` with `__fn_tparams` when a `__xa_mod_top` form wraps a generic `def`/`defun`, so `let` binder
+;; validation inside module-scoped generics sees the function's type parameters.
+(def xa-mac-mod-top-stbl (inner stbl)
+  (if (and (pairp inner) (symbolp (car inner)) (pairp (cdr inner)) (pairp (nth 1 inner))
+        (xa-str-in (string-downcase (str (car inner))) "def" "def-" "defun" "defun-local"))
+    (let ((hi (xa-parse-fn-hdr (nth 1 inner) "Function error")))
+      (xa-avl-put "__fn_tparams" (xa-str-list-to-avl (nth 2 hi) nil) stbl))
+    stbl))
+
 ;; Check the size of newly emitted forms before expanding the next top-level form.
 (def xa-mac-top-next (forms stbl gid acc prev lim cnt)
   (let ((n (if (null lim) cnt (xa-mac-top-count-new acc prev cnt lim))))
@@ -438,7 +447,7 @@
               (let ((inner (nth 2 f)))
                 (if (null (xa-mac-has-match-loop (list inner)))
                   (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt)
-                  (let ((rw (xa-mac-rw-eval inner nil stbl gid)))
+                  (let ((rw (xa-mac-rw-eval inner nil (xa-mac-mod-top-stbl inner stbl) gid)))
                     (xa-mac-top-next rem stbl (cdr rw) (cons (list '__xa_mod_top (nth 1 f) (car rw)) acc) acc lim cnt)))))
              ((or (equal hn "defun")
                 (equal hn "defun-local")
