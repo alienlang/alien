@@ -2,7 +2,7 @@
 ;;; the parser memory and one token (kind, tag id, flat attribute records, string reference) and return the memory;
 ;;; cross-mode processing is requested through the redo register, so mode modules never call each other.
 (module exp.html5_body
-  (export body-mode body-any-end adoption-agency template-on-stack ins raw-text)
+  (export body-mode body-any-end adoption-agency template-on-stack parsing-template ins raw-text)
   (import exp.html5_dom :as d)
   (import exp.html5_tags :as tg)
 
@@ -24,6 +24,13 @@
            ((m1 !i64-vec) (d/last-tag-index m (tg/tag template) top))
            (i (d/reg m1 res)))
       (d/set-reg m1 res (if (fx>= i 0) 1 0))))
+
+  ;; Stores 1 in res when the parser is parsing template contents (13.2.4.4): a template element is on the stack of open
+  ;; elements or the fragment context element is a template.
+  (def parsing-template ((m !i64-vec)) -> !i64-vec
+    (let* (((m1 !i64-vec) (template-on-stack m)) (ctx (d/reg m1 ctx)))
+      (if (and (fx= (d/reg m1 res) 0) (fx= (d/reg m1 frag) 1) (fx>= ctx 0) (d/is-tag? m1 ctx (tg/tag template)))
+        (d/set-reg m1 res 1) m1)))
 
   ;; Closes a p element when one is in button scope.
   (def- close-p-if ((m !i64-vec)) -> !i64-vec
@@ -115,9 +122,9 @@
            ((m1 !i64-vec) (li-close (d/set-reg m fsok 0) top (not (fx= t0 (tg/tag li))))))
       (ins (close-p-if m1) s strs t0 attrs)))
 
-  ;; Start tag form: ignored while a form is open outside templates.
+  ;; Start tag form: ignored while a form is open outside template contents.
   (def- start-form ((m !i64-vec) (s str) (strs (pvec str)) (attrs (list i64))) -> !i64-vec
-    (let* (((m1 !i64-vec) (template-on-stack m))
+    (let* (((m1 !i64-vec) (parsing-template m))
            (tpl (fx= (d/reg m1 res) 1)))
       (if (and (fx>= (d/reg m1 form) 0) (not tpl)) m1
         (let* (((m2 !i64-vec) (ins (close-p-if m1) s strs (tg/tag form) attrs))
@@ -274,9 +281,9 @@
     (let* (((m1 !i64-vec) (d/in-scope m t0 0)))
       (if (fx= (d/reg m1 res) 0) m1 (d/pop-until-tag (d/gen-implied m1 0) t0))))
 
-  ;; End tag form.
+  ;; End tag form: inside template contents the nearest form in scope closes, elsewhere the form element pointer.
   (def- end-form ((m !i64-vec)) -> !i64-vec
-    (let* (((m1 !i64-vec) (template-on-stack m)))
+    (let* (((m1 !i64-vec) (parsing-template m)))
       (if (fx= (d/reg m1 res) 1)
         (let* (((m2 !i64-vec) (d/in-scope m1 (tg/tag form) 0)))
           (if (fx= (d/reg m2 res) 0) m2 (d/pop-until-tag (d/gen-implied m2 0) (tg/tag form))))
