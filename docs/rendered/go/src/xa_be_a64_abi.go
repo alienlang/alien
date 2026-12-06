@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -237,40 +237,9 @@ func xaBeA64RtVariadicP(rtName string) bool {
 	}
 }
 
-// Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
-// omit safepoint flags and avoid forcing counted GC frames.
-// local
-func xaBeA64FfiNogcP(nm any) any {
-	return (alEqual(nm, "rt_ffi_find_json_special") ||
-		alEqual(nm, "rt_ffi_skip_json_ws") ||
-		alEqual(nm, "rt_ffi_span_eq") ||
-		alEqual(nm, "rt_ffi_memeq") ||
-		alEqual(nm, "rt_ffi_copy_at") ||
-		alEqual(nm, "rt_ffi_memcpy") ||
-		alEqual(nm, "rt_ffi_memset") ||
-		alEqual(nm, "rt_ffi_read_u8") ||
-		alEqual(nm, "rt_ffi_write_u8") ||
-		alEqual(nm, "rt_ffi_read_i64_fx") ||
-		alEqual(nm, "rt_ffi_read_i32") ||
-		alEqual(nm, "rt_ffi_read_u32") ||
-		alEqual(nm, "rt_ffi_write_i32") ||
-		alEqual(nm, "rt_ffi_write_i64") ||
-		alEqual(nm, "rt_ffi_write_f64") ||
-		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
-		alEqual(nm, "rt_ffi_parse_i64_to") ||
-		alEqual(nm, "rt_ffi_parse_f64_to") ||
-		alEqual(nm, "rt_ffi_read_leb128_to") ||
-		alEqual(nm, "rt_ffi_read_zigzag_to") ||
-		alEqual(nm, "rt_ffi_read_zigzag_array") ||
-		alEqual(nm, "rt_ffi_write_leb128") ||
-		alEqual(nm, "rt_ffi_write_zigzag") ||
-		alEqual(nm, "rt_ffi_write_zigzag_from") ||
-		alEqual(nm, "rt_ffi_write_zigzag_array"))
-}
-
 // Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 func xaBeA64RtNogcP(rtName string) bool {
-	if (alTruthy(xaWordRtNogcP(rtName)) || alTruthy(xaBeA64FfiNogcP(rtName))) {
+	if (alTruthy(xaWordRtNogcP(rtName)) || alTruthy(xaAirFfiNogcP(rtName))) {
 		return true
 	} else {
 		__xar_case_k := alLen(rtName)

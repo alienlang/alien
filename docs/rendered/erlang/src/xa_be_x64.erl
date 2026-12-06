@@ -326,38 +326,16 @@ xa_be_x64_rt_variadic_p(RtName) ->
             end
     end.
 
-%% Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-%% do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+%% Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 % local
 xa_be_x64_ffi_nogc_p(Nm) ->
-    ((Nm =:= "rt_ffi_find_json_special") orelse
-        (Nm =:= "rt_ffi_skip_json_ws") orelse
-        (Nm =:= "rt_ffi_span_eq") orelse
-        (Nm =:= "rt_ffi_memeq") orelse
-        (Nm =:= "rt_ffi_copy_at") orelse
-        (Nm =:= "rt_ffi_memcpy") orelse
-        (Nm =:= "rt_ffi_memset") orelse
-        (Nm =:= "rt_ffi_read_u8") orelse
-        (Nm =:= "rt_ffi_write_u8") orelse
-        (Nm =:= "rt_ffi_read_i64_fx") orelse
-        (Nm =:= "rt_ffi_read_i32") orelse
-        (Nm =:= "rt_ffi_read_u32") orelse
-        (Nm =:= "rt_ffi_write_i32") orelse
-        (Nm =:= "rt_ffi_write_i64") orelse
-        (Nm =:= "rt_ffi_write_f64") orelse
-        (Nm =:= "rt_ffi_scan_copy_json_str") orelse
-        (Nm =:= "rt_ffi_parse_i64_to") orelse
-        (Nm =:= "rt_ffi_parse_f64_to") orelse
-        (Nm =:= "rt_ffi_read_leb128_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_array") orelse
-        (Nm =:= "rt_ffi_write_leb128") orelse
-        (Nm =:= "rt_ffi_write_zigzag") orelse
-        (Nm =:= "rt_ffi_write_zigzag_from") orelse
-        (Nm =:= "rt_ffi_write_zigzag_array") orelse
-        (Nm =:= "rt_ffi_bmi2_probe") orelse
-        (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
-        (Nm =:= "rt_ffi_leb128_enc_bmi2")).
+    case xa_air_ffi_nogc_p(Nm) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Nm =:= "rt_ffi_bmi2_probe") orelse
+                (Nm =:= "rt_ffi_leb128_dec_bmi2") orelse
+                (Nm =:= "rt_ffi_leb128_enc_bmi2"))
+    end.
 
 %% Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 %% safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
