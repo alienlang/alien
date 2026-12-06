@@ -2719,6 +2719,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/search/hnsw_alien.aln",
     "bench/raster/scene.aln",
     "bench/raster/run.aln",
+    "bench/physics2d/scene.aln",
+    "bench/physics2d/run.aln",
     "bench/gif_webp/run.aln",
     "bench/gif_webp/alien_arm.aln",
     "bench/raft/run.aln",
@@ -2729,7 +2731,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/rope_crdt/run.aln",
     "bench/h2_ws/run.aln",
     "bench/h2_ws/driver.aln",
-    "bench/h2_ws/fixtures.aln"
+    "bench/h2_ws/fixtures.aln",
+    "bench/peg/fixtures.aln",
+    "bench/peg/peg_alien.aln",
+    "bench/peg/run.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2900,6 +2905,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_xlsx_oracle_test.aln",
     "tests/exp_raster_test.aln",
     "tests/exp_raster_hostile_test.aln",
+    "tests/exp_physics2d_test.aln",
+    "tests/exp_physics2d_edge_test.aln",
+    "tests/exp_physics2d_review_test.aln",
     "tests/exp_x509_test.aln",
     "tests/exp_x509_hostile_test.aln",
     "tests/exp_x509_oracle_test.aln",
@@ -2915,7 +2923,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_rope_crdt_regress_test.aln",
     "tests/exp_h2_ws_test.aln",
     "tests/exp_h2_ws_hostile_test.aln",
-    "tests/exp_h2_ws_regress_test.aln"
+    "tests/exp_h2_ws_regress_test.aln",
+    "tests/exp_peg_test.aln",
+    "tests/exp_peg_hostile_test.aln"
   ];
   return append(
     srcFs,
@@ -3049,13 +3059,15 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-geo-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geo"]), envS, wd, null),
     xrtCmdJob("exp-xlsx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), envS, wd, null),
     xrtCmdJob("exp-raster-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raster"]), envS, wd, null),
+    xrtCmdJob("exp-physics2d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["physics2d"]), envS, wd, null),
     xrtCmdJob("exp-x509-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["x509"]), envS, wd, null),
     xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null),
     xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null),
     xrtCmdJob("exp-raft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raft"]), envS, wd, null),
     xrtCmdJob("exp-cryptoproto-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]), envS, wd, null),
     xrtCmdJob("exp-ropecrdt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ropecrdt"]), envS, wd, null),
-    xrtCmdJob("exp-http2-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http2"]), envS, wd, null)
+    xrtCmdJob("exp-http2-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http2"]), envS, wd, null),
+    xrtCmdJob("exp-peg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["peg"]), envS, wd, null)
   ];
 }
 
