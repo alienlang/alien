@@ -1,15 +1,17 @@
 ;;; lib/exp/dw/exec_spill.aln -- Wave 6D Disk-Spilling Grace Hash-Join & K-Way Merge-Sort
 ;;; Provides CRC32C-verified disk-partitioned Grace hash-join and disk-backed K-way merge-sort:
 ;;;   1. Disk-Spilling Grace Hash-Join (`dw-spill-grace-hash-join-i64-f64`):
-;;;        - Creates a unique exclusive per-call subdirectory (`sys-mkdir` fails closed if pre-existing,
-;;;          preventing concurrent collisions and pre-planted symlink clobbering)
+;;;        - Spills into per-call nonce-named files created with O_EXCL|O_NOFOLLOW inside the caller's
+;;;          directory (a pre-existing or pre-planted name fails closed and is never unlinked)
 ;;;        - Partitions Left & Right into `P` power-of-2 hash partitions (`P in 2..64`), spills each
 ;;;          in CRC32C-verified `ALNSP1` format, joins 1 partition at a time with dynamic build-side
 ;;;          flip `min(|L_p|, |R_p|)`, and unlinks all files (including partial failures) under `xa-try`
+;;;        - Keys must be 61-bit fixnums and each partition holds at most 4,194,302 rows, so one spill
+;;;          file always fits the 64 MiB string cap (larger or skewed inputs fail with DwErr, never raise)
 ;;;        - Note: callers pass resident input vectors; disk spilling bounds per-partition hash-table RAM
 ;;;   2. Disk-Spilling K-Way Merge-Sort (`dw-spill-merge-sort-i64`):
 ;;;        - Sorts bounded `run-rows` chunks in-place via iterative O(M log M) heapsort, spills each
-;;;          run to an exclusive per-call directory with CRC32C, merges via O(N log R) interleaved min-heap,
+;;;          run to an exclusive per-call file with CRC32C, merges via O(N log R) interleaved min-heap,
 ;;;          and unlinks all temporary spill files unconditionally under `xa-try`
 
 (module exp.dw.exec_spill
@@ -24,8 +26,19 @@
   (import exp.dw.schema :as s)
   (import exp.dw.format :as fmt)
 
-  ;; Maximum bytes accepted when reading one spill partition/run file (256 MiB).
-  (def- SPILL-MAX-BYTES () -> i64 268435456)
+  ;; Maximum bytes accepted when reading one spill partition/run file (the 64 MiB Alien string cap).
+  (def- SPILL-MAX-BYTES () -> i64 67108864)
+
+  ;; Maximum rows of one spilled key/value partition: `20 + 16n` bytes must fit SPILL-MAX-BYTES.
+  (def- SPILL-MAX-KV-ROWS () -> i64 4194302)
+
+  ;; True iff every key in v[i..n) is a 61-bit fixnum (an i64-vec can hold raw 64-bit words, such as INT64_MIN,
+  ;; that i64-vec-ref returns as BigInts and that every fx comparison or hash would raise on).
+  (def- keys-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fixnump (i64-vec-ref v i)) (keys-fixnum-p v (fx+ i 1) n))
+      (t nil)))
 
   ;; True iff `x` is a power of two.
   (def- pow2-p ((x i64)) -> bool (and (fx> x 0) (fx= (fxand x (fx- x 1)) 0)))
@@ -53,42 +66,48 @@
 
   ;; Atomically create and write `raw` to `fpath` exclusively using portable Alien flags
   ;; `77 = WRONLY(1)|CREAT(4)|EXCL(8)|NOFOLLOW(64)` (`src/xa_air_rt_w1_fd.aln:16-32`), mode `0600` (384).
-  ;; Unlinks partial `fpath` immediately if writing fails.
+  ;; Unlinks partial `fpath` immediately if writing fails or raises (the file is ours only after fd-open succeeds).
   (def dw-spill-write-excl ((fpath str) (raw str)) -> (res/Result bool s/DwErr) (!fs !try)
     (let ((fd (fd-open fpath 77 384)))
       (if (fx< fd 0)
         (res/Err (s/DwErrExists (cat "spill exclusive create failed (exists or symlink): " fpath)))
-        (let* ((ok (write-file-excl-lp fd raw 0 (len raw)))
+        (let* ((wr (xa-try (lambda () (write-file-excl-lp fd raw 0 (len raw)))))
+               (ok (and (eq (at wr 0) 'ok) (eq (at wr 1) t)))
                (_cl (fd-close fd)))
           (if ok
             (res/Ok t)
             (progn (xa-try (lambda () (sys-unlink fpath)))
                    (res/Err (s/DwErrIo (cat "spill write failed: " fpath)))))))))
 
-  ;; Verify every partition count lies strictly within the 16,777,214-row cap (`20 + 16n <= 256 MiB`).
+  ;; Verify every partition count lies within the SPILL-MAX-KV-ROWS cap (`20 + 16n <= 64 MiB`).
   (def- check-part-caps-lp ((cnts i64-vec) (p i64) (np i64)) -> bool
     (cond
       ((fx>= p np) t)
-      ((fx> (i64-vec-ref cnts p) 16777214) nil)
+      ((fx> (i64-vec-ref cnts p) (SPILL-MAX-KV-ROWS)) nil)
       (t (check-part-caps-lp cnts (fx+ p 1) np))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Pure `ALNSP1` Spill File Codec with Castagnoli CRC32C Footer
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode (keys: i64-vec, vals: f64-vec) partition into `ALNSP1` kind=1 bytes + CRC32C footer.
+  ;; Encode (keys: i64-vec, vals: f64-vec) partition into `ALNSP1` kind=1 bytes + CRC32C footer. More than
+  ;; SPILL-MAX-KV-ROWS rows is DwErrValueTooLarge: the file would pass the 64 MiB string cap (never readable back).
   (def dw-spill-encode-kv ((crc-tbl i64-vec) (ks i64-vec) (vs f64-vec)) -> (res/Result str s/DwErr)
     (let ((n (i64-vec-len ks)))
-      (if (not (fx= n (f64-vec-len vs)))
-        (res/Err (s/DwErrInvalidArg "spill-encode-kv: key/val length mismatch"))
-        (let* ((hdr (cat "ALNSP1" (sub (bytes-u32 1) 0 2) (bytes-u64 n)))
-               (kb (if (fx= n 0) "" (bytes-from-tvec ks 0 n)))
-               (vb (if (fx= n 0) "" (bytes-from-tvec vs 0 n)))
-               (body (cat hdr kb vb))
-               (crc (fmt/dw-crc32c-slice crc-tbl body 0 (len body))))
-          (res/Ok (cat body (bytes-u32 crc)))))))
+      (cond
+        ((not (fx= n (f64-vec-len vs))) (res/Err (s/DwErrInvalidArg "spill-encode-kv: key/val length mismatch")))
+        ((fx> n (SPILL-MAX-KV-ROWS))
+         (res/Err (s/DwErrValueTooLarge "spill-encode-kv: partition exceeds the 4,194,302-row spill cap")))
+        (t
+         (let* ((hdr (cat "ALNSP1" (sub (bytes-u32 1) 0 2) (bytes-u64 n)))
+                (kb (if (fx= n 0) "" (bytes-from-tvec ks 0 n)))
+                (vb (if (fx= n 0) "" (bytes-from-tvec vs 0 n)))
+                (body (cat hdr kb vb))
+                (crc (fmt/dw-crc32c-slice crc-tbl body 0 (len body))))
+           (res/Ok (cat body (bytes-u32 crc))))))))
 
-  ;; Decode `ALNSP1` kind=1 bytes verifying magic, kind, exact length, and Castagnoli CRC32C.
+  ;; Decode `ALNSP1` kind=1 bytes verifying magic, kind, exact length, and Castagnoli CRC32C. The u64 row count can
+  ;; exceed the fixnum range (a BigInt from bytes-u64-at), so it is range-checked before any fx comparison.
   (def dw-spill-decode-kv ((crc-tbl i64-vec) (raw str)) -> (res/Result (pair i64-vec f64-vec) s/DwErr)
     (let ((blen (len raw)))
       (cond
@@ -106,7 +125,7 @@
            (cond
              ((not (fx= want-crc got-crc))
               (res/Err (s/DwErrCorrupt "spill-decode-kv: CRC32C mismatch")))
-             ((or (fx< n 0) (fx> n 16777216) (not (fx= (fx+ 16 (fx* n 16)) pay-end)))
+             ((or (not (fixnump n)) (fx< n 0) (fx> n (SPILL-MAX-KV-ROWS)) (not (fx= (fx+ 16 (fx* n 16)) pay-end)))
               (res/Err (s/DwErrCorrupt "spill-decode-kv: row count length mismatch")))
              ((fx= n 0) (res/Ok (cons (i64-vec-make 0 0) (f64-vec-make 0 0.0))))
              (t
@@ -123,7 +142,8 @@
            (crc (fmt/dw-crc32c-slice crc-tbl body 0 (len body))))
       (cat body (bytes-u32 crc))))
 
-  ;; Decode `ALNSP1` kind=2 sorted run bytes verifying magic, kind, exact length, and Castagnoli CRC32C.
+  ;; Decode `ALNSP1` kind=2 sorted run bytes verifying magic, kind, exact length, and Castagnoli CRC32C (a row count
+  ;; outside the fixnum range is DwErrCorrupt, as in dw-spill-decode-kv).
   (def dw-spill-decode-i64-run ((crc-tbl i64-vec) (raw str)) -> (res/Result i64-vec s/DwErr)
     (let ((blen (len raw)))
       (cond
@@ -141,7 +161,7 @@
            (cond
              ((not (fx= want-crc got-crc))
               (res/Err (s/DwErrCorrupt "spill-decode-run: CRC32C mismatch")))
-             ((or (fx< n 0) (fx> n 33554432) (not (fx= (fx+ 16 (fx* n 8)) pay-end)))
+             ((or (not (fixnump n)) (fx< n 0) (fx> n 33554432) (not (fx= (fx+ 16 (fx* n 8)) pay-end)))
               (res/Err (s/DwErrCorrupt "spill-decode-run: row count length mismatch")))
              ((fx= n 0) (res/Ok (i64-vec-make 0 0)))
              (t (res/Ok (bytes-to-i64-vec raw 16 n)))))))))
@@ -175,7 +195,19 @@
                           (i64-vec-set ok pos k) (f64-vec-set ov pos (f64-vec-ref vs i)))
           (gather-part-lp ks vs (fx+ i 1) n mask target-p pos ok ov)))))
 
-  ;; Spill all non-empty partitions [p..np) for side `side-tag` ("L" or "R") onto disk with CRC32C.
+  ;; Gather, encode and exclusively write partition p (c rows) to fpath; a runtime fault (allocation, string cap)
+  ;; comes back as DwErrIo instead of escaping, and dw-spill-write-excl never leaves a partial file of its own.
+  (def- spill-one-part ((crc-tbl i64-vec) (fpath str) (ks i64-vec) (vs f64-vec) (np i64) (p i64) (c i64))
+                       -> (res/Result bool s/DwErr) (!fs !try)
+    (let ((r (xa-try (lambda () -> (res/Result bool s/DwErr)
+                       (let ((pr (gather-part-lp ks vs 0 (i64-vec-len ks) (fx- np 1) p 0 (i64-vec-make c 0) (f64-vec-make c 0.0))))
+                         (match (dw-spill-encode-kv crc-tbl (car pr) (cdr pr))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok raw) (dw-spill-write-excl fpath raw))))))))
+      (if (eq (at r 0) 'ok) (at r 1) (res/Err (s/DwErrIo (cat "spill partition fault: " (str (at r 1))))))))
+
+  ;; Spill all non-empty partitions [p..np) for side `side-tag` ("L" or "R") onto disk with CRC32C, unlinking every
+  ;; file this call created (both sides, via `created`) on the first failure.
   (def- spill-side-lp ((crc-tbl i64-vec) (dir str) (nonce str) (side str)
                        (ks i64-vec) (vs f64-vec) (cnts i64-vec) (p i64) (np i64)
                        (paths (pvec str)) (created (list str)))
@@ -185,16 +217,12 @@
       (let ((c (i64-vec-ref cnts p)))
         (if (fx= c 0)
           (spill-side-lp crc-tbl dir nonce side ks vs cnts (fx+ p 1) np (pvec-push paths "") created)
-          (let* ((pr (gather-part-lp ks vs 0 (i64-vec-len ks) (fx- np 1) p 0 (i64-vec-make c 0) (f64-vec-make c 0.0)))
-                 (fpath (cat dir "/gj_" nonce "_" side "_" (str p) ".alnsp")))
-            (match (dw-spill-encode-kv crc-tbl (car pr) (cdr pr))
+          (let ((fpath (cat dir "/gj_" nonce "_" side "_" (str p) ".alnsp")))
+            (match (spill-one-part crc-tbl fpath ks vs np p c)
               ((res/Err e) (progn (unlink-all-lp created) (res/Err e)))
-              ((res/Ok raw)
-               (match (dw-spill-write-excl fpath raw)
-                 ((res/Err e) (progn (unlink-all-lp created) (res/Err e)))
-                 ((res/Ok _)
-                  (spill-side-lp crc-tbl dir nonce side ks vs cnts (fx+ p 1) np
-                                 (pvec-push paths fpath) (cons fpath created)))))))))))
+              ((res/Ok _)
+               (spill-side-lp crc-tbl dir nonce side ks vs cnts (fx+ p 1) np
+                              (pvec-push paths fpath) (cons fpath created)))))))))
 
   ;; Build in-memory hash table on build side (key -> (count . sum-val)) for one partition.
   (def- build-part-ht-lp ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (m (map i64 (pair i64 f64))))
@@ -268,12 +296,14 @@
         ((or (not (fx= ln (f64-vec-len lvals))) (not (fx= rn (f64-vec-len rvals))))
          (res/Err (s/DwErrInvalidArg "grace-hash-join: key/val vector length mismatch")))
         ((or (fx= ln 0) (fx= rn 0)) (res/Ok (cons 0 0.0)))
+        ((not (and (keys-fixnum-p lkeys 0 ln) (keys-fixnum-p rkeys 0 rn)))
+         (res/Err (s/DwErrInvalidArg "grace-hash-join: join keys must be 61-bit fixnums")))
         (t
          (let* ((crc-tbl (fmt/dw-crc32c-make-table))
                 (lcnts (count-parts-lp lkeys 0 ln (fx- n-parts 1) (i64-vec-make n-parts 0)))
                 (rcnts (count-parts-lp rkeys 0 rn (fx- n-parts 1) (i64-vec-make n-parts 0))))
            (if (not (and (check-part-caps-lp lcnts 0 n-parts) (check-part-caps-lp rcnts 0 n-parts)))
-             (res/Err (s/DwErrValueTooLarge "grace-hash-join: skewed partition exceeds 16,777,214-row spill cap"))
+             (res/Err (s/DwErrValueTooLarge "grace-hash-join: skewed partition exceeds 4,194,302-row spill cap"))
              (let ((nonce (str (fxand (fx* (fxxor (sys-time-ns) (fx+ ln rn)) 1140071481932319847) 1073741823))))
                (match (spill-side-lp crc-tbl spill-dir nonce "L" lkeys lvals lcnts 0 n-parts (pvec-empty) nil)
                  ((res/Err e) (res/Err e))
@@ -328,7 +358,14 @@
   (def- copy-run-lp ((src i64-vec) (off i64) (i i64) (m i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i m) dst (copy-run-lp src off (fx+ i 1) m (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
 
-  ;; Sort and spill all runs covering keys[pos..n) to disk with CRC32C.
+  ;; Sort keys[pos..pos+m) and exclusively write that run to fpath; a runtime fault comes back as DwErrIo.
+  (def- spill-one-run ((crc-tbl i64-vec) (fpath str) (keys i64-vec) (pos i64) (m i64)) -> (res/Result bool s/DwErr) (!fs !try)
+    (let ((r (xa-try (lambda () -> (res/Result bool s/DwErr)
+                       (dw-spill-write-excl fpath (dw-spill-encode-i64-run crc-tbl
+                                                    (heapsort-i64 (copy-run-lp keys pos 0 m (i64-vec-make m 0)) m)))))))
+      (if (eq (at r 0) 'ok) (at r 1) (res/Err (s/DwErrIo (cat "merge-sort run fault: " (str (at r 1))))))))
+
+  ;; Sort and spill all runs covering keys[pos..n) to disk with CRC32C, unlinking every earlier run on failure.
   (def- spill-runs-lp ((crc-tbl i64-vec) (dir str) (nonce str) (keys i64-vec)
                        (pos i64) (n i64) (run-rows i64) (rid i64) (paths (list str)))
                       -> (res/Result (list str) s/DwErr) (!io !fs !try)
@@ -336,10 +373,8 @@
       (res/Ok (reverse paths))
       (let* ((rem (fx- n pos))
              (m (if (fx> rem run-rows) run-rows rem))
-             (sorted (heapsort-i64 (copy-run-lp keys pos 0 m (i64-vec-make m 0)) m))
-             (raw (dw-spill-encode-i64-run crc-tbl sorted))
              (fpath (cat dir "/ms_" nonce "_" (str rid) ".alnsp")))
-        (match (dw-spill-write-excl fpath raw)
+        (match (spill-one-run crc-tbl fpath keys pos m)
           ((res/Err e) (progn (unlink-all-lp paths) (res/Err e)))
           ((res/Ok _) (spill-runs-lp crc-tbl dir nonce keys (fx+ pos m) n run-rows (fx+ rid 1) (cons fpath paths)))))))
 
@@ -439,6 +474,8 @@
         ((fx= n 0) (res/Ok (i64-vec-make 0 0)))
         ((fx> (fx/ (fx+ n (fx- run-rows 1)) run-rows) 256)
          (res/Err (s/DwErrInvalidArg "spill-merge-sort: run count exceeds 256; increase run-rows")))
+        ((not (keys-fixnum-p keys 0 n))
+         (res/Err (s/DwErrInvalidArg "spill-merge-sort: keys must be 61-bit fixnums")))
         (t
          (let* ((crc-tbl (fmt/dw-crc32c-make-table))
                 (nonce (str (fxand (fx* (fxxor (sys-time-ns) n) 1140071481932319847) 1073741823))))
