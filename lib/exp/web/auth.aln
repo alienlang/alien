@@ -18,6 +18,7 @@
 
   (import result :as res)
   (import exp.crypto :as crypto)
+  (import exp.json :as json)
   (import exp.webauth :as webauth)
   (import exp.web.types :as wt)
   (import exp.web.mw :as mw)
@@ -40,7 +41,7 @@
       (res/Err "auth-jwt: HS256 secret must be at least 32 bytes")
       (webauth/jwt-sign-hs256 secret payload-json)))
 
-  ;; Strictly verify a compact HS256 JWT, enforcing alg==HS256, canonical base64url, secret>=32B, exp/nbf, and iss/aud.
+  ;; Strictly verify a compact HS256 JWT, enforcing alg==HS256, canonical base64url, secret>=32B, required exp, nbf, and iss/aud.
   (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
                          (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
     (cond
@@ -50,7 +51,14 @@
        (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
       (t
        (let ((opts (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192)))
-         (webauth/jwt-verify-opts "HS256" secret token opts)))))
+         (match (webauth/jwt-verify-opts "HS256" secret token opts)
+           ((res/Err e) (res/Err e))
+           ((res/Ok payload)
+            (let* ((parsed (json/parse-unique payload))
+                   (claims (cdr parsed)))
+              (if (and (car parsed) (mapp claims) (has claims "exp"))
+                (res/Ok payload)
+                (res/Err "auth-jwt: missing required exp claim")))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Fail-Closed Double-Submit + Signed Synchronizer CSRF Protection
@@ -223,11 +231,13 @@
     (last-ms i64)
     (seq i64))
 
-  ;; Pure immutable rate limiter state tracking up to max-keys active buckets.
+  ;; Pure immutable rate limiter state tracking up to max-keys active buckets with O(1) amortized FIFO eviction.
   (struct RateLimiter
     (cfg RateLimitCfg)
     (buckets (map str RateBucket))
-    (seq i64))
+    (seq i64)
+    (evict-front (list str))
+    (evict-rear (list str)))
 
   ;; Pure transition result from rate-limiter-check.
   (struct RateLimitRes
@@ -236,45 +246,37 @@
     (retry-after-ms i64)
     (remaining i64))
 
-  ;; Construct an empty RateLimiter after validating positive capacity, refill rate, and max-keys.
+  ;; Construct an empty RateLimiter after validating positive capacity, refill rate, and bounded max-keys (<= 65536).
   (def rate-limiter-new ((cfg RateLimitCfg)) -> (res/Result RateLimiter str)
     (cond
       ((or (fx<= (ratelimitcfg-capacity cfg) 0) (fx> (ratelimitcfg-capacity cfg) 1000000000))
        (res/Err "rate-limit: capacity must be in 1..1000000000"))
       ((or (fx<= (ratelimitcfg-refill-per-sec cfg) 0) (fx> (ratelimitcfg-refill-per-sec cfg) 1000000000))
        (res/Err "rate-limit: refill-per-sec must be in 1..1000000000"))
-      ((or (fx<= (ratelimitcfg-max-keys cfg) 0) (fx> (ratelimitcfg-max-keys cfg) 1000000))
-       (res/Err "rate-limit: max-keys must be in 1..1000000"))
-      (t (res/Ok (make-ratelimiter cfg (map) 0)))))
+      ((or (fx<= (ratelimitcfg-max-keys cfg) 0) (fx> (ratelimitcfg-max-keys cfg) 65536))
+       (res/Err "rate-limit: max-keys must be in 1..65536"))
+      (t (res/Ok (make-ratelimiter cfg (map) 0 nil nil)))))
 
-  ;; Find the least-recently-used key in buckets by smallest (last-ms, seq) pair.
-  (def- find-lru-key-loop ((ks (list str)) (buckets (map str RateBucket))
-                           (best-k str) (best-ms i64) (best-seq i64)) -> str
-    (if (null ks)
-      best-k
-      (let* ((k (car ks))
-             (b (get buckets k)))
-        (if (null b)
-          (find-lru-key-loop (cdr ks) buckets best-k best-ms best-seq)
-          (let ((ms (ratebucket-last-ms b))
-                (sq (ratebucket-seq b)))
-            (if (or (fx< ms best-ms) (and (fx= ms best-ms) (fx< sq best-seq)))
-              (find-lru-key-loop (cdr ks) buckets k ms sq)
-              (find-lru-key-loop (cdr ks) buckets best-k best-ms best-seq)))))))
+  ;; Pop the oldest key from the two-list FIFO eviction queue in O(1) amortized time.
+  (def- fifo-pop ((front (list str)) (rear (list str))) -> (pair (? str) (pair (list str) (list str)))
+    (cond
+      ((not (null front)) (cons (car front) (cons (cdr front) rear)))
+      ((null rear) (cons nil (cons nil nil)))
+      (t
+       (let ((rev (reverse rear)))
+         (cons (car rev) (cons (cdr rev) nil))))))
 
-  ;; Evict one LRU key from buckets when at capacity so total keys never exceed max-keys.
-  (def- evict-if-full ((buckets (map str RateBucket)) (max-keys i64)) -> (map str RateBucket)
+  ;; Evict one oldest key in O(1) amortized time when at capacity, then enqueue new-key.
+  (def- fifo-admit ((buckets (map str RateBucket)) (front (list str)) (rear (list str))
+                    (max-keys i64) (new-key str))
+    -> (pair (map str RateBucket) (pair (list str) (list str)))
     (if (fx< (len buckets) max-keys)
-      buckets
-      (let ((ks (map-keys buckets)))
-        (if (null ks)
-          buckets
-          (let* ((k0 (car ks))
-                 (b0 (get buckets k0))
-                 (ms0 (if (null b0) 0 (ratebucket-last-ms b0)))
-                 (sq0 (if (null b0) 0 (ratebucket-seq b0)))
-                 (victim (find-lru-key-loop (cdr ks) buckets k0 ms0 sq0)))
-            (del buckets victim))))))
+      (cons buckets (cons front (cons new-key rear)))
+      (let* ((popped (fifo-pop front rear))
+             (victim (car popped))
+             (q1 (cdr popped))
+             (b1 (if (null victim) buckets (del buckets victim))))
+        (cons b1 (cons (car q1) (cons new-key (cdr q1)))))))
 
   ;; Refill milli-tokens over elapsed-ms clamped to cap-m without integer multiplication overflow.
   (def- refill-tokens-milli ((cur-m i64) (elapsed-ms i64) (refill-per-sec i64) (cap-m i64)) -> i64
@@ -297,25 +299,32 @@
            (buckets (ratelimiter-buckets rl))
            (seq1 (fx+ (ratelimiter-seq rl) 1))
            (existing (get buckets key))
+           (prev-ms (if (null existing) now-ms (ratebucket-last-ms existing)))
+           (eff-ms (if (fx< now-ms prev-ms) prev-ms now-ms))
            (cur-m (if (null existing)
                     cap-m
                     (refill-tokens-milli
                       (ratebucket-tokens-milli existing)
-                      (fx- now-ms (ratebucket-last-ms existing))
+                      (fx- now-ms prev-ms)
                       refill
                       cap-m)))
            (cost-eff (if (fx< cost 0) 0 cost))
            (cost-m (if (fx> cost-eff cap) (fx+ cap-m 1) (fx* cost-eff 1000)))
-           (base-buckets (if (null existing) (evict-if-full buckets max-keys) buckets)))
+           (admitted (if (null existing)
+                       (fifo-admit buckets (ratelimiter-evict-front rl) (ratelimiter-evict-rear rl) max-keys key)
+                       (cons buckets (cons (ratelimiter-evict-front rl) (ratelimiter-evict-rear rl)))))
+           (base-buckets (car admitted))
+           (ev-front (car (cdr admitted)))
+           (ev-rear (cdr (cdr admitted))))
       (if (fx>= cur-m cost-m)
         (let* ((rem-m (fx- cur-m cost-m))
-               (nb (make-ratebucket rem-m now-ms seq1))
-               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1)))
+               (nb (make-ratebucket rem-m eff-ms seq1))
+               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1 ev-front ev-rear)))
           (make-ratelimitres t rl1 0 (fx/ rem-m 1000)))
         (let* ((deficit-m (if (fx> cost-eff cap) (fx- (fx* cost-eff 1000) cur-m) (fx- cost-m cur-m)))
                (retry-ms (fx/ (fx+ deficit-m (fx- refill 1)) refill))
-               (nb (make-ratebucket cur-m now-ms seq1))
-               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1)))
+               (nb (make-ratebucket cur-m eff-ms seq1))
+               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1 ev-front ev-rear)))
           (make-ratelimitres nil rl1 (if (fx< retry-ms 1) 1 retry-ms) (fx/ cur-m 1000))))))
 
   ;; Convert retry-after-ms to an HTTP Retry-After whole-seconds header value (>= 1).
@@ -337,9 +346,9 @@
                (r2 (wt/resp-with-header r1 "x-ratelimit-remaining" (str (ratelimitres-remaining res0)))))
           (cons r2 (ratelimitres-limiter res0))))))
 
-  ;; Pure effect-polymorphic rate-limit middleware checking requests against a RateLimiter snapshot.
-  (def (rate-limit-middleware !e) ((rl RateLimiter) (key-fn (fn (wt/WebReq) str !pure)) (cost i64))
-    -> (mw/PureMiddleware !e) !e
-    (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
-      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-        (car (rate-limit-handle rl (funcall key-fn req) (wt/reqenv-now-ms env) cost next req env))))))
+  ;; Pure effect-polymorphic rate-limit middleware threading RateLimiter state across requests.
+  (def (rate-limit-middleware !e) ((key-fn (fn (wt/WebReq) str !pure)) (cost i64))
+    -> (fn ((mw/WebHandler !e)) (fn (RateLimiter wt/WebReq wt/ReqEnv) (pair wt/WebResp RateLimiter) !e) !e) !e
+    (lambda ((next (mw/WebHandler !e))) -> (fn (RateLimiter wt/WebReq wt/ReqEnv) (pair wt/WebResp RateLimiter) !e)
+      (lambda ((rl RateLimiter) (req wt/WebReq) (env wt/ReqEnv)) -> (pair wt/WebResp RateLimiter)
+        (rate-limit-handle rl (funcall key-fn req) (wt/reqenv-now-ms env) cost next req env)))))

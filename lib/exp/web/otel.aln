@@ -105,6 +105,27 @@
         "0000000000000001"
         h)))
 
+  ;; Validate W3C tracestate list-members: each non-empty member has '=', and at most 32 members total.
+  (def- valid-tracestate-members ((s str) (pos i64) (n i64) (cnt i64)) -> bool
+    (if (fx>= pos n)
+      (and (fx> cnt 0) (fx<= cnt 32))
+      (let* ((c0 (bytes-find-byte s pos 44))
+             (end (if (fx< c0 0) n c0))
+             (item (wt/trim-ows (sub s pos end)))
+             (next-pos (if (fx< c0 0) n (fx+ c0 1))))
+        (if (fx= (len item) 0)
+          (valid-tracestate-members s next-pos n cnt)
+          (let ((eq0 (bytes-find-byte item 0 61)))
+            (if (or (fx<= eq0 0) (fx>= cnt 32))
+              nil
+              (valid-tracestate-members s next-pos n (fx+ cnt 1))))))))
+
+  ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, <= 32 valid members).
+  (def- valid-tracestate-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 512)
+         (wt/valid-header-val-p s)
+         (valid-tracestate-members s 0 (len s) 0)))
+
   ;; Build a deterministic per-request seed suffix from request metadata and ReqEnv clock/nonce.
   (def- req-trace-material ((seed str) (req wt/WebReq) (env wt/ReqEnv)) -> str
     (cat seed "|" (wt/webreq-req-id req) "|" (wt/webreq-method req) "|"
@@ -118,7 +139,7 @@
                (seq (wt/reqenv-now-ms env))
                (in-tp (wt/req-header-get req "traceparent"))
                (in-ts (wt/req-header-get req "tracestate"))
-               (ts-val (if (and (not (null in-ts)) (wt/valid-header-val-p in-ts)) in-ts ""))
+               (ts-val (if (and (not (null in-ts)) (valid-tracestate-p in-ts)) in-ts ""))
                (child-span (otel-new-span-id mat seq))
                (tc (if (null in-tp)
                      (make-tracecontext "00" (otel-new-trace-id mat seq) child-span 1 "")
@@ -219,14 +240,18 @@
   (def otel-prom-escape-label ((s str)) -> str
     (prom-escape-loop s 0 (len s) (strbuf-new (len s))))
 
-  ;; Record one completed HTTP request into the counter map and fixed-bucket latency histogram.
+  ;; Record one completed HTTP request into the bounded counter map (<= 2048 series) and fixed-bucket latency histogram.
   (def otel-record-req ((reg OtelRegistry) (route str) (method str) (status-class str) (duration-us i64))
     -> OtelRegistry
     (let* ((dur (if (fx< duration-us 0) 0 duration-us))
-           (lbl (cat "method=\"" (otel-prom-escape-label method)
-                     "\",route=\"" (otel-prom-escape-label route)
-                     "\",status_class=\"" (otel-prom-escape-label status-class) "\""))
+           (m-esc (otel-prom-escape-label method))
+           (sc-esc (otel-prom-escape-label status-class))
+           (lbl0 (cat "method=\"" m-esc "\",route=\"" (otel-prom-escape-label route)
+                      "\",status_class=\"" sc-esc "\""))
            (counts (otelregistry-req-counts reg))
+           (lbl (if (or (has counts lbl0) (fx< (len counts) 2048))
+                  lbl0
+                  (cat "method=\"" m-esc "\",route=\"__overflow__\",status_class=\"" sc-esc "\"")))
            (prev (get counts lbl))
            (next-c (if (null prev) 1 (fx+ prev 1)))
            (bidx (latency-bucket-idx dur)))
@@ -257,16 +282,41 @@
       ((fx> (byte a i) (byte b i)) nil)
       (t (str-lt-loop a b (fx+ i 1) na nb))))
 
-  ;; Insert s into a sorted string list xs.
-  (def- insert-sorted ((s str) (xs (list str))) -> (list str)
-    (cond
-      ((null xs) (list s))
-      ((str-lt-loop s (car xs) 0 (len s) (len (car xs))) (cons s xs))
-      (t (cons (car xs) (insert-sorted s (cdr xs))))))
+  ;; Tail-recursively reverse-append xs onto acc.
+  (def- rev-append-str ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-append-str (cdr xs) (cons (car xs) acc))))
 
-  ;; Insertion-sort a list of metric label keys for deterministic Prometheus exposition.
-  (def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (sort-str-list (cdr xs) (insert-sorted (car xs) acc))))
+  ;; Tail-recursively merge two sorted string lists in O(len(a) + len(b)) time and O(1) stack.
+  (def- merge-sorted-str ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (rev-append-str acc b))
+      ((null b) (rev-append-str acc a))
+      ((str-lt-loop (car a) (car b) 0 (len (car a)) (len (car b)))
+       (merge-sorted-str (cdr a) b (cons (car a) acc)))
+      (t (merge-sorted-str a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise merge adjacent sorted runs in one bottom-up pass (tail-recursive).
+  (def- merge-runs-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-runs-pass (cdr (cdr runs))
+           (cons (merge-sorted-str (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge sorted runs until a single sorted list remains (O(n log n) time, O(1) stack).
+  (def- merge-runs-loop ((runs (list (list str)))) -> (list str)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-loop (merge-runs-pass runs nil)))))
+
+  ;; Wrap each string in xs into a singleton sorted run (tail-recursive).
+  (def- make-singleton-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null xs) acc (make-singleton-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Bottom-up tail-recursive merge sort for deterministic O(n log n) Prometheus label ordering.
+  (def- sort-str-list ((xs (list str))) -> (list str)
+    (merge-runs-loop (make-singleton-runs xs nil)))
 
   ;; Format integer microseconds as an exact decimal seconds string (e.g. 12500 -> "0.012500").
   (def- format-us-as-sec ((us i64)) -> str
@@ -299,7 +349,7 @@
   ;; Render the full OtelRegistry in valid Prometheus text exposition format 0.0.4.
   (def otel-render-prometheus ((reg OtelRegistry)) -> str
     (let* ((counts (otelregistry-req-counts reg))
-           (ks (sort-str-list (map-keys counts) nil))
+           (ks (sort-str-list (map-keys counts)))
            ((sb0 !strbuf) (strbuf-new 512))
            ((sb1 !strbuf) (strbuf-push-str! sb0 "# HELP http_requests_total Total HTTP requests processed.\n# TYPE http_requests_total counter\n"))
            ((sb2 !strbuf) (render-req-counts ks counts sb1))
