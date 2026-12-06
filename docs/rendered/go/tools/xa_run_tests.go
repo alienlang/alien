@@ -2831,6 +2831,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/search/hnsw_alien.aln",
 		"bench/raster/scene.aln",
 		"bench/raster/run.aln",
+		"bench/physics2d/scene.aln",
+		"bench/physics2d/run.aln",
 		"bench/gif_webp/run.aln",
 		"bench/gif_webp/alien_arm.aln",
 		"bench/raft/run.aln",
@@ -2842,6 +2844,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/h2_ws/run.aln",
 		"bench/h2_ws/driver.aln",
 		"bench/h2_ws/fixtures.aln",
+		"bench/peg/fixtures.aln",
+		"bench/peg/peg_alien.aln",
+		"bench/peg/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3012,6 +3017,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_xlsx_oracle_test.aln",
 		"tests/exp_raster_test.aln",
 		"tests/exp_raster_hostile_test.aln",
+		"tests/exp_physics2d_test.aln",
+		"tests/exp_physics2d_edge_test.aln",
+		"tests/exp_physics2d_review_test.aln",
 		"tests/exp_x509_test.aln",
 		"tests/exp_x509_hostile_test.aln",
 		"tests/exp_x509_oracle_test.aln",
@@ -3028,6 +3036,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_h2_ws_test.aln",
 		"tests/exp_h2_ws_hostile_test.aln",
 		"tests/exp_h2_ws_regress_test.aln",
+		"tests/exp_peg_test.aln",
+		"tests/exp_peg_hostile_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3750,6 +3760,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-physics2d-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"physics2d"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-x509-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"x509"}),
@@ -3801,6 +3819,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-http2-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"http2"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-peg-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"peg"}),
 			envS,
 			wd,
 			nil,

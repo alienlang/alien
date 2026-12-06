@@ -1,0 +1,333 @@
+;;; Deterministic, pure 2D rigid-body worlds, with bounded sweep-and-prune and spatial queries.
+(module exp.physics2d
+  (import result :as r)
+  (import exp.gjk :as g)
+  (import exp.raster_math :as m)
+  (import exp.physics2d_solve :as s)
+  (export Body make-body body-position body-angle body-velocity body-omega body-shape body-inv-mass body-inv-inertia
+          body-restitution body-friction Joint distance-joint revolute-joint PhysicsLimits make-physicslimits default-limits
+          World world-new world-bodies world-step world-broadphase world-query-point world-raycast
+          Aabb Aabb-min Aabb-max body-aabb overlap? RayHit RayHit-body RayHit-fraction RayHit-point RayHit-normal)
+
+  ;; Public input/output record for rigid-body state.
+  (type Body s/Body)
+
+  ;; Public constraint descriptor. Use distance-joint or revolute-joint to construct it.
+  (type Joint s/Joint)
+
+  ;; Construct a body descriptor. world-new validates it and normalizes static velocity.
+  (def make-body ((shape g/Shape) (p g/Vec2) (angle f64) (v g/Vec2) (omega f64)
+                  (im f64) (ii f64) (restitution f64) (friction f64)) -> s/Body
+    (s/make-body shape p angle v omega im ii restitution friction))
+
+  ;; Position of the center of mass in world coordinates.
+  (def body-position ((b s/Body)) -> g/Vec2 (s/Body-position b))
+
+  ;; Counterclockwise angle in radians.
+  (def body-angle ((b s/Body)) -> f64 (s/Body-angle b))
+
+  ;; World-space linear velocity of the center of mass.
+  (def body-velocity ((b s/Body)) -> g/Vec2 (s/Body-velocity b))
+
+  ;; Counterclockwise angular velocity in radians per second.
+  (def body-omega ((b s/Body)) -> f64 (s/Body-omega b))
+
+  ;; Original local collision descriptor.
+  (def body-shape ((b s/Body)) -> g/Shape (s/Body-shape b))
+
+  ;; Zero denotes a fixed fixture.
+  (def body-inv-mass ((b s/Body)) -> f64 (s/Body-inv-mass b))
+
+  ;; Zero locks the angular velocity against constraint torques.
+  (def body-inv-inertia ((b s/Body)) -> f64 (s/Body-inv-inertia b))
+
+  ;; Elasticity coefficient used to set the normal rebound speed.
+  (def body-restitution ((b s/Body)) -> f64 (s/Body-restitution b))
+
+  ;; Coulomb friction material coefficient before pairwise mixing.
+  (def body-friction ((b s/Body)) -> f64 (s/Body-friction b))
+
+  ;; Constrain separation of local anchors; rest zero is equivalent to a pin.
+  (def distance-joint ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2) (rest f64)) -> s/Joint
+    (s/DistanceJoint a b pa pb rest))
+
+  ;; Pin both local anchors at a common point while allowing free relative rotation.
+  (def revolute-joint ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2)) -> s/Joint
+    (s/RevoluteJoint a b pa pb))
+
+  ;; Independent budgets bound even scenes with all x intervals overlapping.
+  (struct PhysicsLimits (bodies i64) (joints i64) (pairs i64) (checks i64) (velocity i64) (position i64))
+
+  ;; Defaults for up to 4096 bodies, with eight velocity and four position passes.
+  (def default-limits () -> PhysicsLimits (make-physicslimits 4096 4096 65536 1048576 8 4))
+
+  ;; Each allocation and loop budget is checked before admission or expansion.
+  (def- limits-valid? ((l PhysicsLimits)) -> bool
+    (and (fx>= (PhysicsLimits-bodies l) 0) (fx<= (PhysicsLimits-bodies l) 65536)
+         (fx>= (PhysicsLimits-joints l) 0) (fx<= (PhysicsLimits-joints l) 65536)
+         (fx>= (PhysicsLimits-pairs l) 0) (fx<= (PhysicsLimits-pairs l) 262144)
+         (fx>= (PhysicsLimits-checks l) 0) (fx<= (PhysicsLimits-checks l) 4194304)
+         (fx>= (PhysicsLimits-velocity l) 1) (fx<= (PhysicsLimits-velocity l) 64)
+         (fx>= (PhysicsLimits-position l) 0) (fx<= (PhysicsLimits-position l) 64)))
+
+  ;; Admission establishes body and joint counts and safe numeric domains. No public raw constructor.
+  (struct World (bodies (pvec s/Body)) (joints (vec s/Joint)) (gravity g/Vec2) (limits PhysicsLimits)
+    (cache (map i64 s/Group)) (previous-dt f64))
+
+  ;; Validate all input descriptors without allocating a second body vector.
+  (def- bodies-valid? ((bs (vec s/Body)) (i i64)) -> bool
+    (or (fx= i (len bs)) (and (s/body-valid? (at bs i)) (bodies-valid? bs (fx+ i 1)))))
+
+  ;; Prove indices safe before constructing the world.
+  (def- joints-valid? ((js (vec s/Joint)) (i i64) (n i64)) -> bool
+    (or (fx= i (len js)) (and (s/joint-valid? (at js i) n) (joints-valid? js (fx+ i 1) n))))
+
+  ;; Normalize fixture velocities and construct the persistent indexed state.
+  (def- freeze-bodies ((bs (vec s/Body)) (i i64) (acc (pvec s/Body))) -> (pvec s/Body)
+    (if (fx= i (len bs)) acc
+      (freeze-bodies bs (fx+ i 1) (pvec-push acc (s/kick (at bs i) (g/make-vec2 0.0 0.0))))))
+
+  ;; Reject invalid input as data; count checks precede all scene-sized allocations.
+  (def world-new ((bs (vec s/Body)) (js (vec s/Joint)) (gravity g/Vec2) (limits PhysicsLimits)) -> (r/Result World str)
+    (cond ((not (limits-valid? limits)) (r/Err "invalid physics limits"))
+      ((or (fx> (len bs) (PhysicsLimits-bodies limits)) (fx> (len js) (PhysicsLimits-joints limits)))
+       (r/Err "world count limit"))
+      ((not (g/point-valid? gravity)) (r/Err "invalid gravity"))
+      ((not (bodies-valid? bs 0)) (r/Err "invalid body"))
+      ((not (joints-valid? js 0 (len bs))) (r/Err "invalid joint"))
+      (t (r/Ok (make-world (freeze-bodies bs 0 (pvec-empty)) js gravity limits (map) 0.0)))))
+
+  ;; Inclusive bounds are shared by sweep-and-prune and brute-force callers.
+  (struct Aabb (min g/Vec2) (max g/Vec2))
+
+  ;; Update the bounding box from unrounded core vertices.
+  (def- bounds-loop ((vs (vec g/Vec2)) (i i64) (lo g/Vec2) (hi g/Vec2) (radius f64)) -> Aabb
+    (if (fx= i (len vs))
+      (let ((pad (g/make-vec2 radius radius))) (make-aabb (g/v- lo pad) (g/v+ hi pad)))
+      (let* ((p (at vs i)) (x (g/Vec2-x p)) (y (g/Vec2-y p)))
+        (bounds-loop vs (fx+ i 1)
+          (g/make-vec2 (m/f64-min (g/Vec2-x lo) x) (m/f64-min (g/Vec2-y lo) y))
+          (g/make-vec2 (m/f64-max (g/Vec2-x hi) x) (m/f64-max (g/Vec2-y hi) y)) radius))))
+
+  ;; Round outward by the shape's disk offset, if any.
+  (def- bounds ((p g/Core)) -> Aabb
+    (let* ((vs (g/core-verts p)) (v (at vs 0))) (bounds-loop vs 1 v v (g/core-radius p))))
+
+  ;; Independent checked bound query for a body descriptor.
+  (def body-aabb ((b s/Body)) -> (r/Option Aabb)
+    (match (g/place (s/Body-shape b) (s/Body-position b) (s/Body-angle b))
+      ((r/None) (r/None)) ((r/Some p) (r/Some (bounds p)))))
+
+  ;; Boxes touching at an edge or a vertex count as overlapping.
+  (def overlap? ((a Aabb) (b Aabb)) -> bool
+    (and (m/f64-le (g/Vec2-x (Aabb-min a)) (g/Vec2-x (Aabb-max b)))
+         (m/f64-le (g/Vec2-x (Aabb-min b)) (g/Vec2-x (Aabb-max a)))
+         (m/f64-le (g/Vec2-y (Aabb-min a)) (g/Vec2-y (Aabb-max b)))
+         (m/f64-le (g/Vec2-y (Aabb-min b)) (g/Vec2-y (Aabb-max a)))))
+
+  ;; Stage one placed core per body and reuse it for every candidate touching that body.
+  (struct Proxy (id i64) (core g/Core) (box Aabb) (dynamic bool))
+
+  ;; Build proxies only for checked poses, failing atomically on integration overflow.
+  (def- proxies ((bs (pvec s/Body)) (i i64) (out (list Proxy))) -> (r/Result (list Proxy) str)
+    (if (fx< i 0) (r/Ok out)
+      (let ((b (pvec-ref bs i)))
+        (match (g/place (s/Body-shape b) (s/Body-position b) (s/Body-angle b))
+          ((r/None) (r/Err "body escaped numeric domain"))
+          ((r/Some p) (proxies bs (fx- i 1) (cons (make-proxy i p (bounds p) (s/dynamic? b)) out)))))))
+
+  ;; Stable merge order is (min-x, original body ID).
+  (def- x-start ((p Proxy)) -> f64 (g/Vec2-x (Aabb-min (Proxy-box p))))
+
+  ;; Prepend the reverse merge prefix to the unused suffix in linear time.
+  (def- prepend-reversed ((xs (list Proxy)) (ys (list Proxy))) -> (list Proxy)
+    (if (null xs) ys (prepend-reversed (cdr xs) (cons (car xs) ys))))
+
+  ;; Tail-recursive stable merge avoids a stack frame for every body.
+  (def- merge-proxies ((as (list Proxy)) (bs (list Proxy)) (acc (list Proxy))) -> (list Proxy)
+    (cond ((null as) (prepend-reversed acc bs)) ((null bs) (prepend-reversed acc as))
+      ((m/f64-le (x-start (car as)) (x-start (car bs))) (merge-proxies (cdr as) bs (cons (car as) acc)))
+      (t (merge-proxies as (cdr bs) (cons (car bs) acc)))))
+
+  ;; Split at a known size; retain the stable ordering of both halves.
+  (def- take-proxies ((xs (list Proxy)) (n i64) (acc (list Proxy))) -> (pair (list Proxy) (list Proxy))
+    (if (fx= n 0) (cons (reverse acc) xs) (take-proxies (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; O(N log N) stable sorting; recursive depth is at most 16.
+  (def- sort-proxies ((xs (list Proxy)) (n i64)) -> (list Proxy)
+    (if (fx< n 2) xs
+      (let* ((left (fxshr n 1)) (parts (take-proxies xs left nil)))
+        (merge-proxies (sort-proxies (car parts) left) (sort-proxies (cdr parts) (fx- n left)) nil))))
+
+  ;; Keep canonical IDs regardless of their sorted x positions.
+  (struct Candidate (a Proxy) (b Proxy))
+
+  ;; Track the consumed work and output separately so neither can grow unbounded.
+  (struct Sweep (pairs (list Candidate)) (remaining i64) (checks i64))
+
+  ;; Visit only intervals whose minimum x is within this proxy's maximum x.
+  (def- sweep-row ((a Proxy) (rest (list Proxy)) (hi f64) (state Sweep) (dynamic-only bool)) -> (r/Result Sweep str)
+    (cond
+      ((or (null rest) (f64> (x-start (car rest)) hi)) (r/Ok state))
+      ((fx= (Sweep-checks state) 0) (r/Err "broadphase check limit"))
+      (t
+       (let* ((b (car rest)) (xs (Sweep-pairs state)) (n (Sweep-remaining state)) (checks (fx- (Sweep-checks state) 1)))
+         (if (and (or (not dynamic-only) (Proxy-dynamic a) (Proxy-dynamic b)) (overlap? (Proxy-box a) (Proxy-box b)))
+           (if (fx= n 0) (r/Err "broadphase pair limit")
+             (let ((c (if (fx< (Proxy-id a) (Proxy-id b)) (make-candidate a b) (make-candidate b a))))
+               (sweep-row a (cdr rest) hi (make-sweep (cons c xs) (fx- n 1) checks) dynamic-only)))
+           (sweep-row a (cdr rest) hi (make-sweep xs n checks) dynamic-only))))))
+
+  ;; Visit every row in sorted order, preserving determinism when multiple pairs share a body.
+  (def- sweep-rows ((xs (list Proxy)) (state Sweep) (dynamic-only bool)) -> (r/Result (list Candidate) str)
+    (if (null xs) (r/Ok (reverse (Sweep-pairs state)))
+      (let* ((a (car xs)) (hi (g/Vec2-x (Aabb-max (Proxy-box a)))))
+        (match (sweep-row a (cdr xs) hi state dynamic-only)
+          ((r/Err e) (r/Err e)) ((r/Ok next) (sweep-rows (cdr xs) next dynamic-only))))))
+
+  ;; Sorted x intervals make separated scenes subquadratic; dense projections consume a hard budget.
+  (def- candidates ((bs (pvec s/Body)) (limits PhysicsLimits) (dynamic-only bool)) -> (r/Result (list Candidate) str)
+    (let ((n (pvec-len bs)))
+      (match (proxies bs (fx- n 1) nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok ps) (sweep-rows (sort-proxies ps n)
+                     (make-sweep nil (PhysicsLimits-pairs limits) (PhysicsLimits-checks limits)) dynamic-only)))))
+
+  ;; Project candidate IDs for public broadphase inspection.
+  (def- pair-ids ((xs (list Candidate)) (out (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) (reverse out)
+      (let ((c (car xs))) (pair-ids (cdr xs) (cons (cons (Proxy-id (Candidate-a c)) (Proxy-id (Candidate-b c))) out)))))
+
+  ;; Return all inclusive AABB pairs, including fixed fixtures, or the budget error.
+  (def world-broadphase ((w World)) -> (r/Result (list (pair i64 i64)) str)
+    (match (candidates (World-bodies w) (World-limits w) nil)
+      ((r/Err e) (r/Err e)) ((r/Ok cs) (r/Ok (pair-ids cs nil)))))
+
+  ;; Reuse placed cores and compute restitution targets from pre-kick velocities.
+  (def- narrow ((cs (list Candidate)) (bs (pvec s/Body)) (cache (map i64 s/Group)) (out (list s/Group))) -> (list s/Group)
+    (if (null cs) (reverse out)
+      (let* ((a (Candidate-a (car cs))) (b (Candidate-b (car cs)))
+             (ia (Proxy-id a)) (ib (Proxy-id b)) (m0 (g/manifold-placed (Proxy-core a) (Proxy-core b))))
+        (if (null (g/Manifold-points m0)) (narrow (cdr cs) bs cache out)
+          (narrow (cdr cs) bs cache (cons (s/build-group ia ib (pvec-ref bs ia) (pvec-ref bs ib) m0 cache) out))))))
+
+  ;; Kick or drift all bodies in one indexed pass, preserving IDs.
+  (def- integrate ((bs (pvec s/Body)) (i i64) (dv g/Vec2) (dt f64) (out (pvec s/Body))) -> (pvec s/Body)
+    (if (fx= i (pvec-len bs)) out
+      (let* ((b (pvec-ref bs i)) (next (if (f64= dt 0.0) (s/kick b dv) (s/drift b dt))))
+        (integrate bs (fx+ i 1) dv dt (pvec-push out next)))))
+
+  ;; Refuse numerical escape rather than admitting a partial or nonfinite next world.
+  (def- state-valid? ((bs (pvec s/Body)) (i i64)) -> bool
+    (or (fx= i (pvec-len bs))
+      (let ((b (pvec-ref bs i)))
+        (and (g/point-valid? (s/Body-position b)) (g/point-valid? (s/Body-velocity b))
+             (g/bounded? (s/Body-angle b) 1.0e9) (g/bounded? (s/Body-omega b) 1.0e9)
+             (state-valid? bs (fx+ i 1))))))
+
+  ;; Drift with the solved velocities, then apply split positional corrections.
+  (def- finish-step ((w World) (dt f64) (out (pair (pvec s/Body) (list s/Group)))) -> (r/Result World str)
+    (let* ((js (World-joints w)) (limits (World-limits w))
+           (drifted (integrate (car out) 0 (g/make-vec2 0.0 0.0) dt (pvec-empty)))
+           (corrected (s/solve-positions drifted (cdr out) js (PhysicsLimits-position limits))))
+      (if (state-valid? corrected 0)
+        (r/Ok (make-world corrected js (World-gravity w) limits (s/cache-groups (cdr out) (map)) dt))
+        (r/Err "body escaped numeric domain"))))
+
+  ;; Discrete symplectic step. Reuse contact impulses only at the same timestep.
+  (def world-step ((w World) (dt f64)) -> (r/Result World str)
+    (if (not (and (f64> dt 0.0) (m/f64-le dt 1.0))) (r/Err "invalid timestep")
+      (let* ((limits (World-limits w))
+             (bs (integrate (World-bodies w) 0 (g/scale (World-gravity w) dt) 0.0 (pvec-empty)))
+             (cache (if (f64= dt (World-previous-dt w)) (World-cache w) (map))))
+        (match (candidates bs limits t)
+          ((r/Err e) (r/Err e))
+          ((r/Ok cs)
+           (let ((gs (narrow cs (World-bodies w) cache nil)))
+             (finish-step w dt
+               (s/solve-velocities (s/warm-groups bs gs) gs (World-joints w) (PhysicsLimits-velocity limits)))))))))
+
+  ;; Entry/exit interval and outward entry normal for a closed shape.
+  (struct Interval (lo f64) (hi f64) (normal g/Vec2))
+
+  ;; Empty ray interval sentinel stays outside [0,1].
+  (def- miss () -> Interval (make-interval 2.0 -1.0 (g/make-vec2 0.0 0.0)))
+
+  ;; Clip a ray interval against one outward-facing half-space.
+  (def- plane ((iv Interval) (origin g/Vec2) (d g/Vec2) (p g/Vec2) (n g/Vec2)) -> Interval
+    (let* ((gap (g/dot (g/v- origin p) n)) (v (g/dot d n)) (lo (Interval-lo iv)) (hi (Interval-hi iv)))
+      (cond ((f64< v 0.0)
+             (let ((t0 (f64/ (f64- 0.0 gap) v)))
+               (if (f64> t0 lo) (make-interval t0 hi n) iv)))
+        ((f64> v 0.0) (make-interval lo (m/f64-min hi (f64/ (f64- 0.0 gap) v)) (Interval-normal iv)))
+        ((f64> gap 0.0) (miss)) (t iv))))
+
+  ;; Clip against every convex polygon face (a zero-length ray is a point query).
+  (def- ray-poly ((vs (vec g/Vec2)) (i i64) (o g/Vec2) (d g/Vec2) (iv Interval)) -> Interval
+    (if (or (fx= i (len vs)) (f64> (Interval-lo iv) (Interval-hi iv))) iv
+      (let* ((a (at vs i)) (b (at vs (fxmod (fx+ i 1) (len vs)))) (n (g/unit (g/left (g/v- a b)))))
+        (ray-poly vs (fx+ i 1) o d (plane iv o d a n)))))
+
+  ;; Ray-circle root via the perpendicular distance to the ray line.
+  (def- ray-disk ((c g/Vec2) (r0 f64) (o g/Vec2) (d g/Vec2)) -> Interval
+    (let* ((q (g/v- o c)) (rr (f64* r0 r0)) (dd (g/norm2 d)))
+      (cond ((m/f64-le (g/norm2 q) rr) (make-interval 0.0 0.0 (g/make-vec2 0.0 0.0)))
+        ((f64= dd 0.0) (miss))
+        (t (let* ((h (g/cross q d)) (disc (f64- (f64* dd rr) (f64* h h))))
+             (if (f64< disc 0.0) (miss)
+               (let ((t0 (f64/ (f64- (f64- 0.0 (g/dot q d)) (f64sqrt disc)) dd)))
+                 (if (and (m/f64-ge t0 0.0) (m/f64-le t0 1.0))
+                   (make-interval t0 t0 (g/unit (g/v+ q (g/scale d t0)))) (miss)))))))))
+
+  ;; Among valid entries use the earliest; keep stable ties.
+  (def- first-entry ((a Interval) (b Interval)) -> Interval
+    (if (and (m/f64-le (Interval-lo b) (Interval-hi b))
+             (or (f64> (Interval-lo a) (Interval-hi a)) (f64< (Interval-lo b) (Interval-lo a)))) b a))
+
+  ;; A capsule is the exact union of its rectangular strip and two end disks.
+  (def- ray-capsule ((a g/Vec2) (b g/Vec2) (r0 f64) (o g/Vec2) (d g/Vec2) (iv Interval)) -> Interval
+    (let* ((u (g/unit (g/v- b a))) (n (g/left u))
+           (strip (plane (plane (plane (plane iv o d a (g/scale u -1.0)) o d b u)
+                           o d (g/v+ a (g/scale n r0)) n)
+                    o d (g/v- a (g/scale n r0)) (g/scale n -1.0))))
+      (first-entry (first-entry strip (ray-disk a r0 o d)) (ray-disk b r0 o d))))
+
+  ;; Dispatch by the number of vertices of the placed core (point, segment, convex polygon).
+  (def- ray-core ((c g/Core) (o g/Vec2) (d g/Vec2)) -> Interval
+    (let* ((vs (g/core-verts c)) (n (len vs)) (r0 (g/core-radius c))
+           (iv (make-interval 0.0 1.0 (g/make-vec2 0.0 0.0))))
+      (cond ((fx= n 1) (ray-disk (at vs 0) r0 o d))
+        ((fx= n 2) (ray-capsule (at vs 0) (at vs 1) r0 o d iv))
+        (t (ray-poly vs 0 o d iv)))))
+
+  ;; Nearest segment hit; a ray starting on or inside a shape hits at zero with a zero normal.
+  (struct RayHit (body i64) (fraction f64) (point g/Vec2) (normal g/Vec2))
+
+  ;; Test nearest hit first by fraction, then by stable body ID.
+  (def- rays ((ps (list Proxy)) (o g/Vec2) (d g/Vec2) (best Interval) (id i64)) -> (r/Option RayHit)
+    (if (null ps)
+      (if (fx< id 0) (r/None)
+        (r/Some (make-rayhit id (Interval-lo best) (g/v+ o (g/scale d (Interval-lo best))) (Interval-normal best))))
+      (let* ((p (car ps)) (iv (ray-core (Proxy-core p) o d)))
+        (if (and (m/f64-le (Interval-lo iv) (Interval-hi iv)) (f64< (Interval-lo iv) (Interval-lo best)))
+          (rays (cdr ps) o d iv (Proxy-id p)) (rays (cdr ps) o d best id)))))
+
+  ;; Cast a finite segment; invalid endpoints or no hit yield None.
+  (def world-raycast ((w World) (start g/Vec2) (end g/Vec2)) -> (r/Option RayHit)
+    (if (and (g/point-valid? start) (g/point-valid? end))
+      (let ((bs (World-bodies w)))
+        (match (proxies bs (fx- (pvec-len bs) 1) nil)
+          ((r/Err _) (r/None)) ((r/Ok ps) (rays ps start (g/v- end start) (miss) -1)))) (r/None)))
+
+  ;; Closed point membership follows the same exact shape tests as ray casting.
+  (def- points ((ps (list Proxy)) (p g/Vec2) (out (list i64))) -> (list i64)
+    (if (null ps) (reverse out)
+      (let* ((a (car ps)) (iv (ray-core (Proxy-core a) p (g/make-vec2 0.0 0.0))))
+        (points (cdr ps) p (if (m/f64-le (Interval-lo iv) (Interval-hi iv)) (cons (Proxy-id a) out) out)))))
+
+  ;; Return matching body IDs in insertion order, or an empty list for an invalid point.
+  (def world-query-point ((w World) (p g/Vec2)) -> (list i64)
+    (if (g/point-valid? p)
+      (let ((bs (World-bodies w)))
+        (match (proxies bs (fx- (pvec-len bs) 1) nil)
+          ((r/Err _) nil) ((r/Ok ps) (points ps p nil)))) nil)))

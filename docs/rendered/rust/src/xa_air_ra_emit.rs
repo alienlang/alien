@@ -1411,7 +1411,7 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
         let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(mi[0]) });
         let csp_p = (!((fl & 256) == 0));
         let sp_p = ((!al_truthy(&(tcall_p))) && ((!al_truthy(&(csp_p))) && (!((fl & 1) == 0))));
-        let call_p = ((!al_truthy(&(tcall_p))) && (!((fl & 2) == 0)));
+        let call_p = ((!al_truthy(&(tcall_p))) && ((!al_truthy(&(csp_p))) && (!((fl & 2) == 0))));
         let clobs0 = mi[3];
         let clobs = if (al_truthy(&(call_p)) || (al_truthy(&(sp_p)) && clobs0.is_none())) {
             all_caller

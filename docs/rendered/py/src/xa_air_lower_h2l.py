@@ -309,7 +309,8 @@ def xa_air_h2l_emit_trap_blk(bname, trap_kind, src, st):
 
 # Fact / kind helpers for H->L
 # Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-# payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+# payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+# payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
 def xa_air_h2l_build_data_kinds(data, acc):
     if (data is None):
         return acc
@@ -317,16 +318,15 @@ def xa_air_h2l_build_data_kinds(data, acc):
         d = head(data)
         return xa_air_h2l_build_data_kinds(tail(data), (
             (
-                lambda acc1:
+                lambda k:
                     (
-                        xa_sb_put(("$s:" + nth(0, d)), nth(2, d), acc1)
-                        if (al_equal(str(nth(1, d)), "string") and
-                            pairp(tail(tail(d))) and
-                            stringp(nth(2, d)) and
-                            (al_len(nth(2, d)) <= 32))
-                        else acc1
-                    )
-            )(xa_sb_put(nth(0, d), str(nth(1, d)), acc))
+                        lambda pl_p:
+                            (
+                                lambda acc1:
+                                    (xa_sb_put(("$s:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "string") and al_truthy(pl_p) and stringp(nth(2, d)) and (al_len(nth(2, d)) <= 32)) else (xa_sb_put(("$f:" + nth(0, d)), nth(2, d), acc1) if (al_equal(k, "f64") and al_truthy(pl_p) and f64p(nth(2, d))) else acc1))
+                            )(xa_sb_put(nth(0, d), k, acc))
+                    )(pairp(tail(tail(d))))
+            )(str(nth(1, d)))
             if (pairp(d) and pairp(tail(d)) and stringp(nth(0, d)))
             else acc
         ))

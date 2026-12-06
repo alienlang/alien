@@ -1325,10 +1325,27 @@
               (args (if (or (null orig-args) (fx= (map-len subst) 0))
                       orig-args
                       (xa-air-h2l-subst-scan orig-args orig-args subst))))
-         (if (or (string-eq-at op 0 "l.") (equal op "h.const") (equal op "call") (equal op "call.clo"))
-           (xa-air-h2l-emit-inst
-             (if (eq args orig-args) ins (xa-air-mk-inst dsts op0 args (car meta) src (nth 2 meta))) st0)
-           (xa-air-h2l-inst-h ins op0 op dsts orig-args args (car meta) src (nth 2 meta) subst valtbl blocks st0)))))))
+         (cond
+           ((equal op "h.const") (xa-air-h2l-f64-const-raw dsts args (xa-air-h2l-emit-inst ins st0)))
+           ((or (string-eq-at op 0 "l.") (equal op "call") (equal op "call.clo"))
+            (xa-air-h2l-emit-inst
+              (if (eq args orig-args) ins (xa-air-mk-inst dsts op0 args (car meta) src (nth 2 meta))) st0))
+           (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args (car meta) src (nth 2 meta) subst valtbl blocks st0))))))))
+
+;; After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
+;; exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64
+;; consumer the definition dominates uses that register instead of loading through the boxed constant, which DCE then
+;; drops when nothing needs the box.
+(def xa-air-h2l-f64-const-raw (dsts args st)
+  (let* ((a (if (pairp args) (car args) nil))
+         (fv (if (and (eq (xa-air-v-op-tag a) 'imm-data) (pairp dsts) (null (cdr dsts)))
+               (xa-sb-get-val (cat "$f:" (str (xa-air-v-op-arg1 a))) (xa-air-h2l-st-dkmap st))
+               nil)))
+    (if (or (not (f64p fv)) (not (f64= fv fv)))
+      st
+      (let ((r (xa-air-h2l-emit-fresh "f64" "l.bitcast"
+                 (list (list 'imm-type "f64") (list 'imm-i (xa-be-a64-f64-to-bits fv))) st)))
+        (xa-air-h2l-st-set-f64map (cdr r) (xa-sb-put (car (car dsts)) (car r) (xa-air-h2l-st-f64map (cdr r))))))))
 
 ;; Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.
 (def- xa-air-h2l-inst-h (ins op0 op dsts orig-args args facts src attrs subst valtbl blocks st0)

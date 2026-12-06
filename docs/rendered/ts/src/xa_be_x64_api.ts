@@ -2632,42 +2632,12 @@ export function xaBeX64RtNhrP(callee: unknown): unknown {
                     (
                       al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
                       (
-                        al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
+                        al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
                         (
-                          al_bool((!(al_equal(callee, "rt_b_equal")))) &&
+                          al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
                           (
-                            al_bool((!(al_equal(callee, "rt_equal_bool")))) &&
-                            (
-                              al_bool((!(al_equal(callee, "rt_b_map_get")))) &&
-                              (
-                                al_bool((!(al_equal(callee, "rt_b_map_has")))) &&
-                                (
-                                  al_bool((!(al_equal(callee, "rt_b_map_get_raw")))) &&
-                                  (
-                                    al_bool((!(al_equal(callee, "rt_b_map_has_raw")))) &&
-                                    (
-                                      al_bool((!(al_equal(callee, "rt_b_map_get_sym_raw")))) &&
-                                      (
-                                        al_bool((!(al_equal(callee, "rt_b_map_has_sym_raw")))) &&
-                                        (
-                                          al_bool((!(al_equal(callee, "rt_map_get_str_range")))) &&
-                                          (
-                                            al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
-                                            (
-                                              al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
-                                              (
-                                                al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
-                                                (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
+                            al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                            (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
                           )
                         )
                       )
@@ -2716,8 +2686,6 @@ function xaBeX64NhrInstDeps(insts: unknown, i: unknown, n: unknown, deps: unknow
         al_equal(op, "l.sys") ||
         al_equal(op, "l.store.wb") ||
         al_equal(op, "l.fp.get") ||
-        al_equal(op, "l.arena.enter") ||
-        al_equal(op, "l.arena.exit") ||
         al_equal(op, "l.hp.get") ||
         al_equal(op, "l.hp.set") ||
         al_equal(op, "l.hl.get") ||
@@ -2922,12 +2890,12 @@ export function xaBeX64CompileFnRaSvTdNhr(airLFn0: unknown, fnLblMap: unknown, d
     const useCntM = xaBeX64CountFnUses(blks, nblks, vmap, al_len(xaAirRaMfnVregs(mfn)));
     const bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0n, nblks, useCntM, new Map()));
     const emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
-    const fr0 = xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, sym("try-frameless"));
+    const fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, sym("try-frameless")), target);
     const res0 = xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr0, fnLblMap, dataMap, fnLbl, entryAliases, noguardP, blkLblMap, bmap, useCntM, bjoinM, emitOrd, target, cloSelfVids, cmod1, svM, td);
     const needRetry = (al_truthy(xaBeX64FrFramelessP(fr0)) ? xaBeX64IrUsesNegRbpP(head(res0)) : null);
     const fr = (
       al_truthy(needRetry)
-        ? xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, sym("force-frame"))
+        ? xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, sym("force-frame")), target)
         : fr0
     );
     const res1 = (
