@@ -28790,8 +28790,12 @@ export function xaBeX64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jit
  */
 /** @caps (!jit !io !try) */
 export function xaBeX64JitFrontend(forms: unknown): unknown {
-  const uforms = xaExpandUserMacros(forms);
-  const mforms = xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms)));
+  const upm = xaExpandUserMacrosPm(forms, null, null);
+  const uforms = head(upm);
+  const mforms = xaModLocalizeGenPrivs(
+    xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms))),
+    tail(upm)
+  );
   const noTc = xaCliNoTypecheckP();
   const strictTc = xaCliStrictTypesP();
   const mod0a = xaCmodNew();

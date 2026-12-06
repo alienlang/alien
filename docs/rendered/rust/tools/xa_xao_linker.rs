@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 768 fns, 0 structs | 192 effectful]
+// [Alien pure view (rust) | 765 fns, 0 structs | 191 effectful]
 // effects: sys-exec=38, spawn=8, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7138,6 +7138,10 @@ pub fn xal_xao6_entry_name(fn_: String) -> Val {
         "xa-compile-xao7-a64"
     } else if (fn_ == "xa-compile-xao-air-x64") {
         "xa-compile-xao7-air-x64"
+    } else if (fn_ == "xa-compile-xao-a64-xme") {
+        "xa-compile-xao7-a64-xme"
+    } else if (fn_ == "xa-compile-xao-air-x64-xme") {
+        "xa-compile-xao7-air-x64-xme"
     } else if (fn_ == "xa-compile-stdlib-xao-a64") {
         "xa-compile-stdlib-xao7-a64"
     } else if (fn_ == "xa-compile-stdlib-xao-air-x64") {
@@ -7351,7 +7355,7 @@ pub fn xal_exec_iface_job_nt(job: Vec<Val>, ts: String) -> Val {
             vec![
                 comp,
                 "--call",
-                "xa-xao-iface-with",
+                xal_xme_call_fn("xa-xao-iface-with", src_path),
                 "--aln-file-arg",
                 src_tmp,
                 "--aln-file-arg",
@@ -7361,7 +7365,16 @@ pub fn xal_exec_iface_job_nt(job: Vec<Val>, ts: String) -> Val {
                 out_tmp
             ]
         } else {
-            vec![comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp]
+            vec![
+                comp,
+                "--call",
+                xal_xme_call_fn("xa-xao-iface", src_path),
+                "--aln-file-arg",
+                src_tmp,
+                "--raw",
+                "--out",
+                out_tmp
+            ]
         };
         let res = sys_exec(argv, "");
         let rc = head(res);
@@ -7508,7 +7521,10 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let orig_path = al_vec_get_or(meta, 5, src_path);
         let mode_tag = al_vec_get_or(meta, 6, None);
         let tc_mode = al_vec_get_or(meta, 7, "");
-        let call_fn = (if (al_eq(mode_tag, true) || (mode_tag == "aarch64-linux")) { "xa-compile-xao-a64" } else { "xa-compile-xao-air-x64" });
+        let call_fn = xal_xme_call_fn(
+            (if (al_eq(mode_tag, true) || (mode_tag == "aarch64-linux")) { "xa-compile-xao-a64" } else { "xa-compile-xao-air-x64" }),
+            src_path
+        );
         let source = xal_read_matching_source_notry(src_path, al_at(meta, 4));
         let tag = concat("u", idx.to_string());
         let suffix = concat(tag, "_", ts, "_", obj_id, stem, ".aln");
@@ -10153,52 +10169,57 @@ pub fn xal_xif_other_owner(ixs: XalIntList, self_: i64) -> i64 {
 }
 
 /// Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
-/// expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
-/// top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
-pub fn xal_xif_trait_collide_unit(ms: Vec<Val>, i: i64, owners: HashMap<String, XalIntList>, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>, paths: XalStrList) -> Val {
+/// expand across all units through the shared macro prelude and per-unit wave expansion), every unqualified
+/// top-level import (`iowners`, which binds a module member in unqualified call position and captures the method),
+/// and every binding a module body takes and calls (`sowners`, `xal-scope-owner-map`).
+pub fn xal_xif_trait_collide_unit(ms: Vec<Val>, i: i64, owners: HashMap<String, XalIntList>, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>, sowners: HashMap<String, Val>, paths: XalStrList) -> Val {
     if ms.is_none() {
         None
     } else {
         let m = head(head(ms));
         let k = al_map_get_or(mowners, m, -1);
         let q = al_map_get_or(iowners, m, -1);
+        let s = al_map_get_or(sowners, m, None);
         let j = xal_xif_other_owner(al_map_get_or(owners, m, None), i);
         if (k >= 0) {
             concat("Link error: trait method ", m, " of trait ", tail(head(ms)), " (in ", nth(i, paths), ") collides with the definition of macro ", m, " in ", nth(k, paths))
         } else if (q >= 0) {
             concat("Link error: trait method ", m, " of trait ", tail(head(ms)), " (in ", nth(i, paths), ") collides with imported name ", m, " in ", nth(q, paths))
+        } else if pairp(s) {
+            concat("Link error: trait method ", m, " of trait ", tail(head(ms)), " (in ", nth(i, paths), ") collides with ", tail(s), " in ", nth(head(s), paths))
         } else if (j >= 0) {
             concat("Link error: trait method ", m, " of trait ", tail(head(ms)), " (in ", nth(i, paths), ") collides with the definition of ", m, " in ", nth(j, paths))
         } else {
-            xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, iowners, paths)
+            xal_xif_trait_collide_unit(tail(ms), i, owners, mowners, iowners, sowners, paths)
         }
     }
 }
 
 /// Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
 /// unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
-/// unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
-/// across the whole manifest, independent of which interfaces each unit pulls.
-pub fn xal_xif_trait_collide_check_with(imap: XalIdxVecMap, sums: XalVecList, n: i64, paths: XalStrList, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>) -> Val {
+/// unit (`mowners`), like an unqualified top-level import (`iowners`) or like a module-scope binding a module body
+/// calls (`sowners`) would capture calls. Rejects every such pair across the whole manifest, independent of which
+/// interfaces each unit pulls.
+pub fn xal_xif_trait_collide_check_with(imap: XalIdxVecMap, sums: XalVecList, n: i64, paths: XalStrList, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>, sowners: HashMap<String, Val>) -> Val {
     let owners = xal_xif_owner_map(0, n, imap, sums, HashMap::new());
-    xal_xif_trait_collide_loop(0, n, imap, owners, mowners, iowners, paths)
+    xal_xif_trait_collide_loop(0, n, imap, owners, mowners, iowners, sowners, paths)
 }
 
-/// Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+/// Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import or module-scope owners.
 pub fn xal_xif_trait_collide_check(imap: XalIdxVecMap, sums: XalVecList, n: i64, paths: XalStrList, mowners: HashMap<String, i64>) -> Val {
-    xal_xif_trait_collide_check_with(imap, sums, n, paths, mowners, HashMap::new())
+    xal_xif_trait_collide_check_with(imap, sums, n, paths, mowners, HashMap::new(), HashMap::new())
 }
 
 /// Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
-pub fn xal_xif_trait_collide_loop(i: i64, n: i64, imap: XalIdxVecMap, owners: HashMap<String, XalIntList>, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>, paths: XalStrList) -> Val {
+pub fn xal_xif_trait_collide_loop(i: i64, n: i64, imap: XalIdxVecMap, owners: HashMap<String, XalIntList>, mowners: HashMap<String, i64>, iowners: HashMap<String, i64>, sowners: HashMap<String, Val>, paths: XalStrList) -> Val {
     if (i >= n) {
         None
     } else {
-        let e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, iowners, paths);
+        let e = xal_xif_trait_collide_unit(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None), i, owners, mowners, iowners, sowners, paths);
         if al_truthy(&(e)) {
             e
         } else {
-            xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, iowners, paths)
+            xal_xif_trait_collide_loop(al_wrap((i + 1)), n, imap, owners, mowners, iowners, sowners, paths)
         }
     }
 }
@@ -10244,24 +10265,6 @@ pub fn xal_src_macro_names(src: String) -> XalStrList {
         } else {
             None
         }
-    }
-}
-
-/// Records unit `i` as the owner of every name in `names`.
-pub fn xal_put_owner(names: XalStrList, i: i64, acc: HashMap<String, i64>) -> HashMap<String, i64> {
-    if names.is_none() {
-        acc
-    } else {
-        xal_put_owner(tail(names), i, map_put(acc, head(names), i))
-    }
-}
-
-/// Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
-pub fn xal_merge_owner_keys(ks: XalStrList, src: HashMap<String, i64>, dst: HashMap<String, i64>) -> HashMap<String, i64> {
-    if ks.is_none() {
-        dst
-    } else {
-        xal_merge_owner_keys(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
     }
 }
 
@@ -10484,64 +10487,34 @@ pub fn xal_import_opts(opts: Vec<Val>, has_as: bool, has_only: bool, only_syms: 
     }
 }
 
-/// Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
-pub fn xal_import_names_loop(forms: Vec<Val>, mod_exps: HashMap<String, XalStrList>, acc: XalStrList) -> XalStrList {
-    if (!pairp(forms)) {
+/// `(name . "imported <mod>/<name>")` of each name the unqualified `(import ...)` clauses of a module body bind.
+pub fn xal_mod_import_names(body: Vec<Val>, mod_exps: HashMap<String, XalStrList>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(body)) {
         acc
     } else {
-        let f = head(forms);
-        if (pairp(f) &&
-            symbolp(head(f)) &&
-            (!head(f).is_none()) &&
-            (string_downcase(head(f).to_string()) == "import") &&
-            pairp(tail(f)) &&
-            symbolp(head(tail(f))) &&
-            (!head(tail(f)).is_none())) {
-            let tname = string_downcase(head(tail(f)).to_string());
-            let op = xal_import_opts(tail(tail(f)), None, None, None);
-            let has_as = head(op);
-            let has_only = head(tail(op));
-            let only_syms = tail(tail(op));
-            if al_truthy(&(has_as)) {
-                xal_import_names_loop(tail(forms), mod_exps, acc)
-            } else if al_truthy(&(has_only)) {
-                xal_import_names_loop(tail(forms), mod_exps, xal_sym_names_lower(only_syms, acc))
-            } else {
-                xal_import_names_loop(tail(forms), mod_exps, xal_str_prepend(al_map_get_or(mod_exps, tname, None), acc))
+        let f = head(body);
+        xal_mod_import_names(tail(body), mod_exps, if ((xal_form_head(f) == "import") &&
+                pairp(tail(f)) &&
+                symbolp(head(tail(f))) &&
+                (!head(tail(f)).is_none())) {
+            {
+                let tname = string_downcase(head(tail(f)).to_string());
+                let op = xal_import_opts(tail(tail(f)), None, None, None);
+                let names = (if al_truthy(&(head(op))) { None } else { (if al_truthy(&(head(tail(op)))) { xal_sym_names_lower(tail(tail(op)), None) } else { al_map_get_or(mod_exps, tname, None) }) });
+                xal_imported_descs(names, tname, acc)
             }
-        } else {
-            xal_import_names_loop(tail(forms), mod_exps, acc)
-        }
-    }
-}
-
-/// Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
-pub fn xal_src_unqual_import_names(src: String, mod_exps: HashMap<String, XalStrList>) -> XalStrList {
-    if (!((bytes_find_byte(src, 0, 124) >= 0) || (string_find(string_downcase(src), "import", 0) >= 0))) {
-        None
-    } else {
-        let n = src.len();
-        let r = try_parse_lisp((&src[xal_skip_shebang(src, n)..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        if al_eq(al_at(r, 0), sym("ok")) {
-            xal_import_names_loop(al_at(r, 1), mod_exps, None)
-        } else {
-            None
-        }
-    }
-}
-
-/// Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
-// !caps: !fs-ro
-pub fn xal_import_owner_map(paths: XalStrList, mod_exps: HashMap<String, XalStrList>, i: i64, acc: HashMap<String, i64>) -> Val {
-    if paths.is_none() {
-        acc
-    } else {
-        let src = read_file(head(paths));
-        xal_import_owner_map(tail(paths), mod_exps, al_wrap((i + 1)), if stringp(src) {
-            xal_put_owner(xal_src_unqual_import_names(src, mod_exps), i, acc)
         } else {
             acc
         })
+    }
+}
+
+/// Pairs each name of `names` with its `imported <mod>/<name>` description.
+pub fn xal_imported_descs(names: XalStrList, tname: String, acc: Vec<Val>) -> Vec<Val> {
+    if names.is_none() {
+        acc
+    } else {
+        xal_imported_descs(tail(names), tname, cons(cons(head(names), concat("imported ", tname, "/", head(names))), acc))
     }
 }
 
@@ -13107,7 +13080,8 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
                         let mod_exps = xal_prelude_mod_exports(pre_txt, xal_imap_mod_exports(0, n_u, imap0, HashMap::new()));
                         let mowners = xal_merge_owner_map(xme_mowners, xal_prelude_macro_owners(pre_txt, n_user, xal_macro_owner_map(user_paths, 0, HashMap::new())));
                         let iowners = xal_merge_owner_map(xme_iowners, xal_import_owner_map(user_paths, mod_exps, 0, HashMap::new()));
-                        xal_xif_trait_collide_check_with(imap0, sums, n_u, user_paths, mowners, iowners)
+                        let sowners = xal_scope_owner_map(user_paths, mod_exps, 0, HashMap::new());
+                        xal_xif_trait_collide_check_with(imap0, sums, n_u, user_paths, mowners, iowners, sowners)
                     }
                 } else {
                     None
@@ -14003,9 +13977,26 @@ pub fn xal_run_self_test_t9c_types() -> Val {
         "Self-test failed: linker accepted an .xme payload missing xao-xme-meta"
     } else if (!(xal_parse_xme_meta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n")).is_none()) {
         "Self-test failed: linker accepted a malformed xao-xme-meta header"
-    } else if (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, HashMap::new(), map_put(HashMap::new(), "pt-x", 1))).is_none() {
+    } else if (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, HashMap::new(), map_put(HashMap::new(), "pt-x", 1), HashMap::new())).is_none() {
         "Self-test failed: linker accepted a trait method named like an unqualified import"
-    } else if (!(xal_src_unqual_import_names("(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n", map_put(map_put(HashMap::new(), "mb", vec!["bar"]), "mc", vec!["baz"])) == vec!["qux", "bar"])) {
+    } else if (xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, HashMap::new(), HashMap::new(), xal_unit_scope_owners(
+        al_at(try_parse_lisp("(module mc (export f) (import mb) (def f () (pt-x 1)))"), 1),
+        map_put(HashMap::new(), "mb", vec!["pt-x"]),
+        1,
+        HashMap::new()
+    ))).is_none() {
+        "Self-test failed: linker accepted a trait method named like a module-scope import its module calls"
+    } else if (!(xal_xif_trait_collide_check_with(imap_nohij, None, 2, paths, HashMap::new(), HashMap::new(), xal_unit_scope_owners(
+        al_at(try_parse_lisp("(module mc (export f) (import mb :as b) (def- pt-y () 0) (def f () (b/pt-x 1)))"), 1),
+        map_put(HashMap::new(), "mb", vec!["pt-x"]),
+        1,
+        HashMap::new()
+    ))).is_none()) {
+        "Self-test failed: linker rejected a qualified module import or an uncalled module definition"
+    } else if (!(xal_src_unqual_import_names(
+        "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
+        map_put(map_put(HashMap::new(), "mb", vec!["bar"]), "mc", vec!["baz"])
+    ) == vec!["qux", "bar"])) {
         "Self-test failed: linker miscollected unqualified import names from source"
     } else if (!((xal_list_len(al_at(rec, 2)) == 1) &&
         (al_at(head(al_at(rec, 2)), 0) == "max-of") &&
