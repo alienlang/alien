@@ -314,20 +314,60 @@
          (let ((q (f64+ over (f64* 0.5 knee)))) (f64+ xl (f64/ (f64* (f64- (f64/ 1.0 ratio) 1.0) (f64* q q)) (f64* 2.0 knee)))))
         (t (f64+ thr (f64/ over ratio))))))
 
-  ;; Compressor state machine over x: detector level (peak or one-pole RMS), gain computer, attack/release smoothing
-  ;; of the gain in dB, then makeup gain.
-  (def- comp-loop ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
-                   (mk f64) (rms bool) (ms f64) (gs f64)) -> !f64-vec
+  ;; Peak-detector compressor loop over x: instantaneous |x[i]| level, gain computer, attack/release smoothing, makeup.
+  (def- comp-loop-peak ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                        (mk f64) (gs f64)) -> !f64-vec
     (if (fx>= i n)
       y
       (let* ((xi (f64-vec-ref x i))
-             (ms2 (if rms (f64+ (f64* aa ms) (f64* (f64- 1.0 aa) (f64* xi xi))) 0.0))
-             (xl (if rms
-                   (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax ms2 1.0e-24)))
-                   (f64* 20.0 (dc/dsp-log10 (dc/dsp-fmax (dc/dsp-fabs xi) 1.0e-12)))))
+             (xl (f64* 20.0 (dc/dsp-log10 (dc/dsp-fmax (dc/dsp-fabs xi) 1.0e-12))))
              (gc (f64- (knee-out xl thr ratio knee) xl))
              (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
-        (comp-loop x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk rms ms2 g2))))
+        (comp-loop-peak x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk g2))))
+
+  ;; Shrinks the adaptive RMS exponent e (true_ms = at * 2^(2*e), sc = 2^(-e)) by 256 while the decayed state drops
+  ;; below 1.0, then hands off to comp-rms-grow so causality and precision hold across mixed-magnitude spikes.
+  (def- comp-rms-shrink ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                         (mk f64) (e i64) (sc f64) (at f64) (gs f64) (xi f64)) -> !f64-vec
+    (cond
+      ((and (fx> e 0) (f64= at 0.0))
+       (comp-rms-grow x y i n thr ratio knee aa ar mk 0 1.0 0.0 gs xi))
+      ((and (fx> e 0) (f64< at 1.0))
+       (comp-rms-shrink x y i n thr ratio knee aa ar mk (fx- e 256) (f64* sc 1.157920892373162e77)
+                        (f64* at 1.3407807929942597e154) gs xi))
+      (t (comp-rms-grow x y i n thr ratio knee aa ar mk e sc at gs xi))))
+
+  ;; Grows the adaptive RMS exponent e by 256 while |xi * sc| exceeds 1e150 (at most 3 steps for any finite f64),
+  ;; completes the one-pole mean-square step, and returns to comp-loop-rms.
+  (def- comp-rms-grow ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                       (mk f64) (e i64) (sc f64) (at f64) (gs f64) (xi f64)) -> !f64-vec
+    (if (and (fx< e 1024) (f64> (f64* (dc/dsp-fabs xi) sc) 1.0e150))
+      (comp-rms-grow x y i n thr ratio knee aa ar mk (fx+ e 256) (f64* sc 8.636168555094445e-78)
+                     (f64* at 7.458340731200207e-155) gs xi)
+      (let* ((sx (f64* xi sc))
+             (ms2 (f64+ at (f64* (f64- 1.0 aa) (f64* sx sx))))
+             (xl (cond
+                   ((fx= e 0) (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax ms2 1.0e-24))))
+                   ((f64> ms2 0.0) (dc/dsp-fmax -240.0 (f64+ (f64* 10.0 (dc/dsp-log10 ms2)) (f64* (f64 e) 6.020599913279624))))
+                   (t -240.0)))
+             (gc (f64- (knee-out xl thr ratio knee) xl))
+             (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
+        (comp-loop-rms x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk e sc ms2 g2))))
+
+  ;; Causal RMS-detector compressor loop: runs bit-identical unscaled arithmetic on normal samples (e = 0, |x| < 1e150)
+  ;; and adapts the power-of-two exponent per sample only when an extreme sample enters or decays out of the state.
+  (def- comp-loop-rms ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                       (mk f64) (e i64) (sc f64) (ms f64) (gs f64)) -> !f64-vec
+    (if (fx>= i n)
+      y
+      (let ((xi (f64-vec-ref x i)))
+        (if (and (fx= e 0) (f64< xi 1.0e150) (f64> xi -1.0e150))
+          (let* ((ms2 (f64+ (f64* aa ms) (f64* (f64- 1.0 aa) (f64* xi xi))))
+                 (xl (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax ms2 1.0e-24))))
+                 (gc (f64- (knee-out xl thr ratio knee) xl))
+                 (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
+            (comp-loop-rms x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk 0 1.0 ms2 g2))
+          (comp-rms-shrink x y i n thr ratio knee aa ar mk e sc (f64* aa ms) gs xi)))))
 
   ;; One-pole smoothing coefficient exp(-1 / (fs * t)) for a time constant of ms milliseconds (0 for ms = 0).
   (def- tc-coef ((ms f64) (fs f64)) -> f64
@@ -358,8 +398,11 @@
         ((fx> (len ex) 0) (err-v ex))
         ((fx> (len ec) 0) (err-v ec))
         (t (let* ((n (f64-vec-len x))
-                  (y (comp-loop x (f64-vec-make n 0.0) 0 n threshold-db ratio knee-db (tc-coef attack-ms fs) (tc-coef release-ms fs)
-                                makeup-db (eq detector 'rms) 0.0 0.0)))
+                  (aa (tc-coef attack-ms fs))
+                  (ar (tc-coef release-ms fs))
+                  (y (if (eq detector 'rms)
+                       (comp-loop-rms x (f64-vec-make n 0.0) 0 n threshold-db ratio knee-db aa ar makeup-db 0 1.0 0.0 0.0)
+                       (comp-loop-peak x (f64-vec-make n 0.0) 0 n threshold-db ratio knee-db aa ar makeup-db 0.0))))
              (if (dc/dsp-all-finite-p y) (res/Ok y) (err-v "dsp: numerical overflow")))))))
 
   ;; Required gain min(1, ceiling / |x[i]|) per sample.
