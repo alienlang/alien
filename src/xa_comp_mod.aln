@@ -12570,8 +12570,8 @@
     acc
     (xa-qs-src-items (cdr lbls) (cons (list 47 (car lbls)) acc))))
 
-;; User-data records of the static images, appended after the ordinary user data: images, descriptors and the
-;; source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+;; User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+;; range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
 (def xa-qs-data (imgs srcs mod)
   (reverse
     (->> (list (list 0 "xa_qs_lo") (list 50))
@@ -12580,7 +12580,10 @@
       (xa-qs-desc-items imgs mod)
       (cons (list 0 "xa_qs_src"))
       (xa-qs-src-items srcs)
-      (cons (list 0 "xa_qs_hi")))))
+      (cons (list 0 "xa_qs_hi"))
+      (cons (list 50))
+      (cons (list 0 "xa_qs_pf"))
+      (cons (list 46 0)))))
 
 ;; Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
 ;; relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
@@ -12616,8 +12619,10 @@
 
 ;; Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
 ;; descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
-;; already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
-;; every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+;; already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+;; the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+;; thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+;; then stores the tagged root (image + 1) into the quote slot.
 (def xa-qs-routines-ir ()
   (let* ((pushfq (bytes-byte 156))
          (popfq (bytes-byte 157))
@@ -12639,6 +12644,19 @@
                (push 9)
                (push 10)
                (push 11)
+               (mov-rrip 0 "xa_qs_pf")
+               (cmp-ri 0 1)
+               (jcc "ne" ".Lxa_qs_retry")
+               (push 7)
+               (mov-rgs 0 224)
+               (push 0)
+               (lea-rip 7 "xa_qs_pf")
+               (lea-rip 6 "xa_qs_lo")
+               (lea-rip 2 "xa_qs_hi")
+               (call "rt_w2s_qs_pf_kick")
+               (pop 0)
+               (mov-gsr 224 0)
+               (pop 7)
                (label ".Lxa_qs_retry")
                (mov-rm 0 7 0)
                (test-rr 0 0)
@@ -12691,54 +12709,13 @@
         (mov-mr 0 0 9)
         (ret)))))
 
-;; Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
-;; ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
-;; value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
-;; (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
-;; (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
-(def xa-qs-prefault-ir (envlbl)
+;; Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+;; rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+;; pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+;; sandbox workers nor under ALIEN_NO_PREFAULT=1.
+(def xa-qs-prefault-ir ()
   (reverse
-    (xa-asm nil
-      (mov-rrip 0 "rt_opt_sbworker")
-      (cmp-ri 0 0)
-      (jcc "ne" ".Lxa_qs_pf_done")
-      (lea-rip 7 envlbl)
-      (add-ri 7 2)
-      (mov-ri 6 18)
-      (call "rt_w1s_env_flag1")
-      (cmp-ri 0 0)
-      (jcc "ne" ".Lxa_qs_pf_done")
-      (call "rt_w1s_init_code_span")
-      (cmp-ri 0 0)
-      (jcc "ne" ".Lxa_qs_pf_img")
-      (mov-rrip 6 "rt_nur_rsv_base")
-      (cmp-ri 6 0)
-      (jcc "e" ".Lxa_qs_pf_img")
-      (mov-rgs 2 32)
-      (add-rr 2 6)
-      (add-ri 2 1048576)
-      (add-ri 6 524288)
-      (mov-rrip 0 "rt_nur_rsv_end")
-      (cmp-rr 2 0)
-      (jcc "be" ".Lxa_qs_pf_e1")
-      (mov-rr 2 0)
-      (label ".Lxa_qs_pf_e1")
-      (mov-rr 0 6)
-      (add-ri 0 67108864)
-      (cmp-rr 2 0)
-      (jcc "be" ".Lxa_qs_pf_e2")
-      (mov-rr 2 0)
-      (label ".Lxa_qs_pf_e2")
-      (cmp-rr 6 2)
-      (jcc "ae" ".Lxa_qs_pf_img")
-      (mov-ri 7 1)
-      (call "rt_w1s_helper_spawn")
-      (label ".Lxa_qs_pf_img")
-      (mov-ri 7 1)
-      (lea-rip 6 "xa_qs_lo")
-      (lea-rip 2 "xa_qs_hi")
-      (call "rt_w1s_helper_spawn")
-      (label ".Lxa_qs_pf_done"))))
+    (xa-asm nil (lea-rip 7 "xa_qs_pf") (lea-rip 6 "xa_qs_lo") (lea-rip 2 "xa_qs_hi") (call "rt_w2s_qs_prefault"))))
 
 ;; `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
 ;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
@@ -12753,9 +12730,8 @@
       (let* ((st0 (vec qmod0 (map) nil 0 (bytes-u64 6152)))
              (ir (xa-qs-images-loop sq nil st0))
              (st1 (at ir 1))
-             (epr (xa-cmod-intern-str "ALIEN_NO_PREFAULT=" (at st1 0)))
-             (qmod1 (cdr epr))
-             (pre-ir (if (xa-qs-prefault-p (at ir 0) 0) (xa-qs-prefault-ir (xa-obj-sym "xstr_" (car epr) qmod1)) nil))
+             (qmod1 (at st1 0))
+             (pre-ir (if (xa-qs-prefault-p (at ir 0) 0) (xa-qs-prefault-ir) nil))
              (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) sq nil))
              (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
              (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr))))
@@ -13515,8 +13491,12 @@
       (xa-air-rt-full-raw-and-lbl-map))
     (let* ((link-mode (if compact-p 'compact t))
            (er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
+           ;; The static quote image stubs (xa-qs-routines-ir, xa-qs-prefault-ir) are emitted after this walk.
            (extra-roots (if has-quos-p
-                          (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
+                          (cons "rt_w2s_qs_prefault"
+                            (cons "rt_w2s_qs_pf_kick"
+                              (cons "rt_b_cons" (cons "rt_b_map_from_pairs"
+                                                  (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))))
                           er0))
            (roots (if (xa-air-m4b-main-export-p cmod0b)
                     extra-roots

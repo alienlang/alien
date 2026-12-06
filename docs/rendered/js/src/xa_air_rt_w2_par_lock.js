@@ -1171,7 +1171,7 @@ function xaAirRtW2pLockPart04() {
           [sym("store"), sym("i64"), sym("pp"), 24n, sym("head")],
           [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 8n], [sym("val->i64"), sym("nm")]],
           [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("slot_a")], 0n, sym("p")],
-          [sym("tc-store"), sym("weak-sym-dirty"), [sym("or"), [sym("tc-load"), sym("weak-sym-dirty")], 1n]],
+          [sym("call-void"), "rt_w2p_sym_young", sym("bkt")],
           [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 3n]]]
         ]
       ]
@@ -1437,7 +1437,7 @@ function xaAirRtW2pLockPart05() {
               ]
             ],
             [sym("tc-store"), sym("weak-sym-head"), 0n],
-            [sym("tc-store"), sym("weak-sym-dirty"), 0n]
+            [sym("call-void"), "rt_w2p_sym_young_clear"]
           ],
           [
             sym("let"),

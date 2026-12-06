@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Soft main nursery growth stays on demand in a program without static quote images or a large init program: a
+;; 4 MB string lifts the 1 MiB soft young space, and a 10000-element live list followed by 40000 short-lived 10-cell
+;; lists makes a costly first collection jump it to the whole nursery. Neither may prefault the nursery in the
+;; background, so after a 50 ms wait (time for a helper to fault the whole 32 MiB nursery) peak RSS (VmHWM) stays
+;; below 24 MiB.
+
+;; Index just past "VmHWM:" in the /proc/self/status text s (or past its end when the field is missing).
+(def- hwm-at ((s str) (i i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 6) (len s)) (len s))
+    ((string-eq-at s i "VmHWM:") (fx+ i 6))
+    (t (hwm-at s (fx+ i 1)))))
+
+;; Decimal value at byte i of s, skipping leading blanks; 0 at the end of s.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))
+        ((and (fx= acc 0) (or (fx= c 32) (fx= c 9))) (digits s (fx+ i 1) acc))
+        (t acc)))))
+
+;; Peak resident set size of this process in KiB.
+(def- hwm-kb () -> i64 !fs-ro
+  (let ((s (read-file "/proc/self/status")))
+    (digits s (hwm-at s 0) 0)))
+
+;; A string of 2^d copies of s.
+(def- dbl ((d i64) (s str)) -> str
+  (if (fx<= d 0) s (dbl (fx- d 1) (cat s s))))
+
+;; A list of k copies of x.
+(def- copies ((k i64) x acc)
+  (if (fx<= k 0) acc (copies (fx- k 1) x (cons x acc))))
+
+;; The list (1 .. k).
+(def- build ((k i64) acc)
+  (if (fx<= k 0) acc (build (fx- k 1) (cons k acc))))
+
+;; Allocate k short-lived 10-element lists, summing their lengths.
+(def- churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (length (build 10 nil))))))
+
+;; Busy-wait until the monotonic clock passes t-end (nanoseconds).
+(def- wait-until ((t-end i64)) -> i64 !io
+  (if (fx>= (sys-time-ns) t-end) 0 (wait-until t-end)))
+
+(def main () (!io !fs-ro)
+  (let* ((big (len (string-join (copies 1000 (dbl 12 "z") nil) "")))
+         (l (build 10000 nil))
+         (c (churn 40000 0))
+         (_w (wait-until (fx+ (sys-time-ns) 50000000)))
+         (kb (hwm-kb)))
+    (list big (length l) c (fx> kb 0) (fx< kb 24576))))

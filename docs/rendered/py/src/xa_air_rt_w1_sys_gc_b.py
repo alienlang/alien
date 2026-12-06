@@ -954,7 +954,17 @@ def xa_air_rt_w1s_rt_gc_run_path_b_form():
                         [sym("tc-store"), sym("old-alt-end"), 0]
                     ]
                 ],
-                [sym("set!"), sym("ne"), [sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]],
+                [
+                    sym("set!"),
+                    sym("ne"),
+                    [
+                        sym("call"),
+                        "rt_w1s_nursery_next_end",
+                        sym("ns"),
+                        sym("ne"),
+                        [sym("-"), sym("new_ob"), sym("scan_s")]
+                    ]
+                ],
                 [sym("tc-store"), sym("nursery-end"), sym("ne")],
                 [sym("hp-set"), sym("ns")],
                 [sym("hl-set"), sym("ne")],
@@ -3877,9 +3887,17 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_06():
                                         sym("i64"),
                                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0]
                                     ],
-                                    [sym("bend"), sym("i64"), [sym("+"), sym("bkts"), 131072]],
+                                    [
+                                        sym("bend"),
+                                        sym("i64"),
+                                        [sym("if"), [sym("!="), sym("is_maj"), 0], [sym("+"), sym("bkts"), 131072], sym("bkts")]
+                                    ],
                                     [sym("bp"), sym("i64"), sym("bkts")],
-                                    [sym("any_surv"), sym("i64"), 0]
+                                    [
+                                        sym("any_surv"),
+                                        sym("i64"),
+                                        [sym("call"), "rt_w2p_sym_sweep_table", sym("ns"), sym("nsz"), sym("os"), sym("osz"), sym("is_maj")]
+                                    ]
                                 ],
                                 [
                                     sym("while"),
@@ -6176,10 +6194,14 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_14():
                     sym("nb")
                 ],
                 [sym("tc-store"), sym("nursery-start"), sym("nb")],
-                [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("nb"), sym("nsz")]],
+                [
+                    sym("tc-store"),
+                    sym("nursery-end"),
+                    [sym("call"), "rt_w2s_nursery_soft_init", sym("ns"), sym("nb"), sym("nsz")]
+                ],
                 [sym("hp-set"), sym("nb")],
-                [sym("hl-set"), [sym("+"), sym("nb"), sym("nsz")]],
-                [sym("tc-store"), sym("weak-sym-dirty"), 0],
+                [sym("hl-set"), [sym("tc-load"), sym("nursery-end")]],
+                [sym("call-void"), "rt_w2p_sym_young_clear"],
                 [sym("ret"), 1]
             ]
         ]
@@ -6604,7 +6626,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_15():
                                 ],
                                 [sym("set!"), sym("bp"), [sym("+"), sym("bp"), 8]]
                             ],
-                            [sym("if"), [sym("=="), sym("has_heap_sym"), 0], [sym("tc-store"), sym("weak-sym-dirty"), 0]]
+                            [sym("if"), [sym("=="), sym("has_heap_sym"), 0], [sym("call-void"), "rt_w2p_sym_young_clear"]]
                         ]
                     ]
                 ],

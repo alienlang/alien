@@ -52,7 +52,7 @@
 ;;;   Multicore & Symbol Table:
 ;;;     rt_multicore_active   (8B, init 0)
 ;;;     rt_sym_lock           (8B, init 0)
-;;;     rt_sym_buckets        (address of the 131072B = 16384-qword table rt_w1s_init_heap maps)
+;;;     rt_sym_buckets        (address of the 131072B = 16384-qword table, then its 4 KiB young-symbol bitmap page)
 ;;;     rt_semi_size          (8B, init 33554432; 0 falls back to 33554432)
 ;;;   Actors, Monitors & Message Slab:
 ;;;     rt_node_id            (8B, init 0)
@@ -705,7 +705,7 @@
           (store i64 pp 24 head)
           (call-void "rt_rem_slot" (+ p 8) (val->i64 nm))
           (store-rel i64 (i64->ptr slot_a) 0 p)
-          (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
+          (call-void "rt_w2p_sym_young" bkt)
           (ret (i64->val (or p 3))))))
     ;; rt_str_range_to_sym outside its fast path, with the W1 check order: fixnum indices, then a string or byte
     ;; slice, then bounds (each raising its error, nil if the handler returns); a range up to 512 bytes goes to
@@ -1828,6 +1828,85 @@
       (xa-air-rt-w2p-actor-part-07)
       (xa-air-rt-w2p-actor-part-08))))
 
+;; Returns the young-symbol sweep routines: interning a nursery symbol marks its bucket in a bitmap that follows the
+;; symbol table, so a single-core minor collection sweeps only the marked buckets instead of all 16384 chains.
+(def xa-air-rt-w2p-sym-sweep-routines ()
+  '(
+    ;; Record a nursery symbol just linked at the head of bucket bkt: weak-sym-dirty bit 1 plus the bucket's bit in the
+    ;; young-symbol bitmap, the 2048 bytes right after the 16384-bucket table (every rt_sym_buckets mapping is 132 KiB,
+    ;; the table plus one page), so a minor collection sweeps only the buckets that can hold young symbols.
+    (routine "rt_w2p_sym_young" ((bkt i64)) -> ()
+      (attrs noguard)
+      (let ((wa i64 (+ (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) 131072) (shl (shr bkt 6) 3))))
+        (store i64 (i64->ptr wa) 0 (or (load i64 (i64->ptr wa) 0) (shl 1 (and bkt 63))))
+        (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))))
+
+    ;; Every symbol now lies outside the heaps (the init prefix retired, or a freeze copied them to perm): clear
+    ;; weak-sym-dirty and the young-symbol bitmap.
+    (routine "rt_w2p_sym_young_clear" () -> ()
+      (attrs noguard)
+      (tc-store weak-sym-dirty 0)
+      (memset (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) 131072)) (trunc i8 0) 2048))
+
+    ;; Sweep the symbol chain whose head slot is at bp for a collection of [ns, ns + nsz) (and [os, os + osz) on a
+    ;; major one): relink moved symbols, unlink dead ones (counted in rt_weak_swept). Returns 1 if a swept one survived.
+    (routine "rt_w2p_sym_sweep_chain" ((bp i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64)
+      (attrs noguard)
+      (let ((scur i64 (load i64 (i64->ptr bp) 0))
+            (pa i64 bp)
+            (any_surv i64 0))
+        (while (!= scur 0)
+          (let ((snxt i64 (load i64 (i64->ptr (+ scur 24)) 0)))
+            (if (or (u< (- scur ns) nsz) (u< (- scur os) osz))
+              (let ((hdr i64 (load i64 (i64->ptr scur) 0)))
+                (if (!= (and hdr 1) 0)
+                  (let ((moved i64 (- hdr 1)))
+                    (store i64 (i64->ptr pa) 0 moved)
+                    (store i64 (i64->ptr (+ moved 24)) 0 snxt)
+                    (set! pa (+ moved 24))
+                    (set! any_surv 1))
+                  (let ((wsp ptr (i64->ptr (sym-addr "rt_weak_swept"))))
+                    (store i64 (i64->ptr pa) 0 snxt)
+                    (store i64 wsp 0 (+ (load i64 wsp 0) 1)))))
+              (set! pa (+ scur 24)))
+            (set! scur snxt)))
+        (ret any_surv)))
+
+    ;; Symbol-table part of rt_w1s_gc_sweep_syms_2gen before its full bucket walk, which only a major collection
+    ;; (is_maj != 0) runs: then this just clears the young-symbol bitmap and returns 0. A minor collection sweeps only
+    ;; the buckets the bitmap marks (rt_w2p_sym_young), so it costs what was interned since the last collection rather
+    ;; than the table size, and clears their bits (a minor collection without an old generation, whose survivors stay
+    ;; young, keeps the bits of buckets that still hold them). Returns 1 when a swept symbol survived.
+    (routine "rt_w2p_sym_sweep_table" ((ns i64) (nsz i64) (os i64) (osz i64) (is_maj i64)) -> (i64)
+      (attrs noguard)
+      (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
+             (bm i64 (+ bkts 131072))
+             (keep i64 (if (== (tc-load old-start) 0) 1 0))
+             (any_surv i64 0)
+             (w i64 0))
+        (if (!= is_maj 0)
+          (progn
+            (memset (i64->ptr bm) (trunc i8 0) 2048)
+            (ret 0)))
+        (while (< w 256)
+          (let* ((wa i64 (+ bm (shl w 3)))
+                 (bits i64 (load i64 (i64->ptr wa) 0))
+                 (left i64 0))
+            (if (!= bits 0)
+              (progn
+                (while (!= bits 0)
+                  (let ((b i64 (ctz bits)))
+                    (if (!= (call "rt_w2p_sym_sweep_chain" (+ bkts (shl (+ (shl w 6) b) 3)) ns nsz os osz) 0)
+                      (progn
+                        (set! any_surv 1)
+                        (if (!= keep 0)
+                          (set! left (or left (shl 1 b))))))
+                    (set! bits (and bits (- bits 1)))))
+                (store i64 (i64->ptr wa) 0 left))))
+          (set! w (+ w 1)))
+        (ret any_surv)))
+   ))
+
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 2 Parallel Routine Aggregator
 ;;; ----------------------------------------------------------------------------
@@ -1842,4 +1921,5 @@
           (xa-air-rt-w2p-pool-routines)
           (xa-air-rt-w2p-actor-routines)
           (xa-air-rt-w2p-tcp-routines)
-          (xa-air-rt-w2p-pool-grow-routines))))
+          (xa-air-rt-w2p-pool-grow-routines)
+          (xa-air-rt-w2p-sym-sweep-routines))))

@@ -1373,13 +1373,15 @@
     ;; after a call, on x86-64; 64 bytes below, 16-byte aligned as AArch64 requires, there) holds the mailbox: [0] this
     ;; process's pid, [8] kind, [16] start, [24] end. Returns the helper pid, or a negative value: no helper for an empty
     ;; kind-1 range, outside standalone Linux binaries (Apple PAL and library builds), or when mmap or clone fails
-    ;; (qemu-user, seccomp).
+    ;; (qemu-user, seccomp). Helpers that already exited are reaped first (rt_w1s_helper_reap), so helpers started
+    ;; late in a long-lived process (lazy image pre-COW, nursery growth) never pile up as zombies.
     (routine "rt_w1s_helper_spawn" ((kind i64) (start i64) (end i64)) -> (i64)
       (attrs noguard)
       (impl
         (static
           (if (and (== kind 1) (u>= start end))
             (ret -1))
+          (call-void "rt_w1s_helper_reap" 0)
           (let ((m i64 (sys mmap 0 131072 3 34 -1 0)))
             (if (or (<= m 0) (u> m -4096))
               (ret -1))
@@ -1513,14 +1515,21 @@
                   (end i64 (load i64 (i64->ptr mb) 24))
                   (n i64 0))
               (if (== kind 1)
-                (while (u< p end)
-                  (if (== (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0) 0)
-                    (break))
-                  (if (and (== (and p 1048575) 0) (!= (sys getppid) ppid))
-                    (break))
-                  (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr p) 0 0 0)
+                (progn
+                  ;; The first word, then every page boundary below end: the start can sit anywhere in its page (the
+                  ;; image range is only 8-aligned), and page-aligned steps reach the last page and keep the parent
+                  ;; check on 1 MiB boundaries.
+                  (let-mv ((old0 i64) (ok0 b1)) (cas i64 (i64->ptr p) 0 0 0)
                     (set! n (+ n 1)))
-                  (set! p (+ p 4096))))
+                  (set! p (+ (and p -4096) 4096))
+                  (while (u< p end)
+                    (if (== (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0) 0)
+                      (break))
+                    (if (and (== (and p 1048575) 0) (!= (sys getppid) ppid))
+                      (break))
+                    (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr p) 0 0 0)
+                      (set! n (+ n 1)))
+                    (set! p (+ p 4096)))))
               (if (== kind 2)
                 (progn
                   (store i64 ts 0 0)
@@ -1542,11 +1551,12 @@
         (ret (if (and (u>= span 2097152) (u< span 268435456)) span 0))))
     ;; Init-time nursery prefault, from rt_w1s_init_heap before any allocation: when the init program is large
     ;; (rt_w1s_init_code_span), a kind-1 helper write-faults the with-arena reservation from 512 KiB past its base
-    ;; (the main thread fills those first pages itself) through the predicted init prefix (1.5 x the span) plus one
-    ;; nursery of sz bytes, capped at the reservation end and at a 64 MiB window (a huge --gc-size nursery is not faulted
-    ;; eagerly), so neither the quoted-constant construction nor the first nursery pass takes those page faults on the
-    ;; main thread. Skipped for an empty window (tiny --gc-size reservations), without the reservation (finite RLIMIT_AS
-    ;; or RLIMIT_DATA), for sandbox workers and for ALIEN_NO_PREFAULT=1.
+    ;; (the main thread fills those first pages itself) through the predicted init prefix (1.5 x the span) plus the soft
+    ;; young space the nursery restarts with (rt_w1s_nursery_soft0), capped at the reservation end and a 64 MiB window,
+    ;; so neither the quoted-constant construction nor the first nursery pass takes those page faults on the main
+    ;; thread. Skipped for an empty window (tiny --gc-size reservations), without the reservation (finite RLIMIT_AS
+    ;; or RLIMIT_DATA), for sandbox workers and for ALIEN_NO_PREFAULT=1. A prefaulting program is marked at TC+176, so
+    ;; its nursery growth is prefaulted too (rt_w1s_nursery_grow_pf).
     (routine "rt_w1s_prefault_init" ((base i64) (sz i64)) -> ()
       (attrs noguard)
       (let ((span i64 (call "rt_w1s_init_code_span"))
@@ -1557,8 +1567,9 @@
           (ret))
         (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
           (ret))
+        (store i64 (i64->ptr (+ (tc-load base) 176)) 0 1)
         (let* ((start i64 (+ base 524288))
-               (end0 i64 (+ base (+ (+ span (shr span 1)) sz)))
+               (end0 i64 (+ base (+ (+ span (shr span 1)) (call "rt_w1s_nursery_soft0" sz))))
                (end1 i64 (if (u< end0 re) end0 re))
                (end i64 (if (u< (+ start 67108864) end1) (+ start 67108864) end1)))
           (if (u>= start end)
@@ -1568,8 +1579,9 @@
     ;; Fallback nursery prefault, run once by rt_freeze_const_globals right after the zero-copy init-prefix retirement,
     ;; for layouts where rt_w1s_prefault_init found no span: a program whose quoted constants took at least 4 MiB goes
     ;; on to fill its fresh nursery, so a kind-1 helper write-faults it ahead of the main thread (skipping the first
-    ;; 256 KiB, which the main thread reaches at once; at most a 64 MiB window). Skipped for sandbox workers, sandboxes,
-    ;; non-main threads and ALIEN_NO_PREFAULT=1.
+    ;; 256 KiB, which the main thread reaches at once; at most a 64 MiB window, the soft young space after the
+    ;; retirement). Skipped for sandbox workers, sandboxes, non-main threads and ALIEN_NO_PREFAULT=1. Marks the program
+    ;; at TC+176 like rt_w1s_prefault_init.
     (routine "rt_w1s_prefault_nursery" () -> ()
       (attrs noguard)
       (if (or (u< (tc-load gc-bytes-alloc) 4194304)
@@ -1579,6 +1591,7 @@
         (ret))
       (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
         (ret))
+      (store i64 (i64->ptr (+ (tc-load base) 176)) 0 1)
       (let* ((start i64 (+ (tc-load nursery-start) 262144))
              (ne i64 (tc-load nursery-end))
              (end i64 (if (u< (+ start 67108864) ne) (+ start 67108864) ne))
@@ -1586,9 +1599,25 @@
         (ret)))
    ))
 
-;; Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 2 routines.
+;; Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-cli-routines-part-08 ()
   '(
+    ;; Whether this process is a compile run: its command line has --out-elf or --out-elf-hex, so the result it
+    ;; writes is a compiled binary. rt_w1s_nursery_soft0 starts such a run, which allocates tens of MiB, with its whole
+    ;; nursery. 0 without a command line (library runtimes).
+    (routine "rt_w1s_compile_run_p" () -> (i64)
+      (attrs noguard)
+      (let* ((argc i64 (load i64 (i64->ptr (sym-addr "rt_cli_argc")) 0))
+             (argv i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
+             (i i64 1))
+        (if (== argv 0) (ret 0))
+        (while (< i argc)
+          (let ((a i64 (load i64 (i64->ptr (+ argv (shl i 3))) 0)))
+            (if (or (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_outelf")) 0)
+                    (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_outhex")) 0))
+              (ret 1)))
+          (set! i (+ i 1)))
+        (ret 0)))
     ;; Async exit teardown for compile runs (--out-elf / --out-elf-hex), called once the output file is written and
     ;; closed: the kernel's exit_mmap of a compiler-sized heap (tens of thousands of pages) would otherwise run on this
     ;; process's wait path, so a kind-2 helper frees the address space after this process is reaped. Leaves the plain
@@ -1686,4 +1715,5 @@
           (xa-air-rt-w1s-unix-routines)
           (xa-air-rt-w1s-proc-routines)
           (xa-air-rt-w1s-lisp-io-routines)
-          (xa-air-rt-w1s-cli-routines)))
+          (xa-air-rt-w1s-cli-routines)
+          (xa-air-rt-w1s-nursery-routines)))

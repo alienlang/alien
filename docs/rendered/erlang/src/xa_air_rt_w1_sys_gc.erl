@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 17 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1s_gc_arena_routines/0]).
+-export([xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
 %% Piece 1 of the oversized `rt_w1s_gc_scan_major_loop` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-form.
 % local
@@ -785,7 +785,7 @@ xa_air_rt_w1s_gc_arena_routines_part_02() ->
             ],
             [
                 'let',
-                [[tab, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
+                [[tab, i64, [sys, mmap, 0, 135168, 3, 34, -1, 0]]],
                 ['if', ['<=', tab, 0], [ret, tab]],
                 [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab],
                 [
@@ -2741,4 +2741,187 @@ xa_air_rt_w1s_gc_arena_routines() ->
         xa_air_rt_w1s_gc_arena_routines_part_12(),
         xa_air_rt_w1s_gc_arena_routines_b()
     ).
+
+%% Returns the adaptive main-nursery routines: once the init prefix retires (rt_w1s_promote_init_prefix) the main
+%% thread allocates in a soft prefix [ns, ns + soft) of its nursery that minor collections grow toward nursery-size
+%% when they find enough survivors or stack roots, so a program that allocates little keeps a small resident set.
+xa_air_rt_w1s_nursery_routines() ->
+    [
+        [
+            routine,
+            "rt_w1s_nursery_soft0",
+            [[nsz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['or', ['u<', nsz, 1048576], ['!=', [call, "rt_w1s_compile_run_p"], 0]], [ret, nsz]],
+            [ret, 1048576]
+        ],
+        [
+            routine,
+            "rt_w1s_nursery_next_end",
+            [[ns, i64], [ne, i64], [surv, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [cur, i64, ['-', ne, ns]]
+                ],
+                [
+                    'if',
+                    ['or', ['==', rb, 0], ['!=', ns, rb], ['==', ['tc-load', sandbox], 2], ['u>=', cur, nsz]],
+                    [tailcall, "rt_w1s_nursery_soft_end", ns, ne]
+                ],
+                [
+                    'let*',
+                    [
+                        [top, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0]],
+                        [fp, i64, ['fp-get']],
+                        [s0, i64, ['if', ['u<', nsz, 1048576], nsz, 1048576]],
+                        [work, i64, ['+', surv, ['if', ['u>', top, fp], [shr, ['-', top, fp], 3], 0]]],
+                        [
+                            nxt,
+                            i64,
+                            [
+                                'if',
+                                ['u>=', ['*', work, 6], cur],
+                                nsz,
+                                [
+                                    'if',
+                                    ['and', ['u>=', [shl, work, 4], cur], ['u>=', ['tc-load', 'gc-bytes-live'], cur]],
+                                    [shl, cur, 1],
+                                    cur
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['if', ['u>', nxt, nsz], ['set!', nxt, nsz]],
+                    [
+                        'if',
+                        ['and', ['u<', cur, s0], ['u<', nxt, nsz]],
+                        [
+                            progn,
+                            [
+                                'call-void',
+                                "rt_w2s_thp_advise",
+                                ['+', ns, cur],
+                                ['and', ['+', ['+', ns, s0], 2097151], -2097152],
+                                15
+                            ],
+                            [ret, ['+', ns, s0]]
+                        ]
+                    ],
+                    ['if', ['u>', nxt, cur], ['call-void', "rt_w1s_nursery_grow_pf", ['+', ns, cur], ['+', ns, nxt]]],
+                    [ret, ['+', ns, nxt]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_nursery_lift",
+            [[need, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [full, i64, ['+', ns, nsz]],
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                    [tgt, i64, ['-', ne, ns]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', rb, 0],
+                        ['!=', ns, rb],
+                        ['==', ['tc-load', sandbox], 2],
+                        ['!=', ['hl-get'], ne],
+                        ['u>=', ne, full],
+                        ['u<=', need, ne],
+                        ['u>', need, full],
+                        ['==', tgt, 0]
+                    ],
+                    [ret, 0]
+                ],
+                [while, ['u<', ['+', ns, tgt], need], ['set!', tgt, [shl, tgt, 1]]],
+                ['if', ['u>', tgt, nsz], ['set!', tgt, nsz]],
+                ['tc-store', 'nursery-end', ['+', ns, tgt]],
+                ['hl-set', ['+', ns, tgt]],
+                [ret, 1]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_nursery_unsoft",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    [full, i64, ['+', ns, ['tc-load', 'nursery-size']]],
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['!=', rb, 0],
+                        ['==', ns, rb],
+                        ['!=', ['tc-load', sandbox], 2],
+                        ['==', ['hl-get'], ne],
+                        ['u<', ne, full]
+                    ],
+                    [progn, ['tc-store', 'nursery-end', full], ['hl-set', full]]
+                ],
+                [ret, ['hl-get']]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_nursery_grow_pf",
+            [[lo, i64], [hi, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[tcb, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['u<', hi, ['+', lo, 4194304]],
+                        ['==', [load, i64, ['i64->ptr', ['+', tcb, 176]], 0], 0],
+                        ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0],
+                        ['==', ['tc-load', sandbox], 2],
+                        ['!=', ['tc-load', 'non-main'], 0],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tcb, 123000]], 0], 0]
+                    ],
+                    [ret]
+                ]
+            ],
+            ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0], [ret]],
+            [
+                'let*',
+                [
+                    ['end', i64, ['if', ['u<', ['+', lo, 67108864], hi], ['+', lo, 67108864], hi]],
+                    ['_pid', i64, [call, "rt_w1s_helper_spawn", 1, lo, 'end']]
+                ],
+                [ret]
+            ]
+        ]
+    ].
 

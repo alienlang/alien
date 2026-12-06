@@ -556,7 +556,7 @@ xa_air_rt_pal_lib_thread_contexts() ->
                 [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
                 [
                     'let',
-                    [[tab, i64, [call, "rt_pal_mmap_anon_raw", 131072]]],
+                    [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
                     ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]],
                     [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
                 ],
@@ -593,7 +593,7 @@ xa_air_rt_pal_lib_init_and_rollback() ->
             [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
             [
                 'let',
-                [[tab, i64, [call, "rt_pal_mmap_anon_raw", 131072]]],
+                [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
                 ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
                 [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
             ],
@@ -633,7 +633,7 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                             [
                                 progn,
                                 [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, 0],
-                                ['call-void', "rt_pal_munmap_raw", sb, 131072]
+                                ['call-void', "rt_pal_munmap_raw", sb, 135168]
                             ]
                         ]
                     ],

@@ -1277,11 +1277,7 @@ fn xa_air_rt_w2p_lock_part_04() -> Val {
                     vec![sym("store"), sym("i64"), sym("pp"), 24, sym("head")],
                     vec![sym("call-void"), "rt_rem_slot", vec![sym("+"), sym("p"), 8], vec![sym("val->i64"), sym("nm")]],
                     vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("slot_a")], 0, sym("p")],
-                    vec![
-                        sym("tc-store"),
-                        sym("weak-sym-dirty"),
-                        vec![sym("or"), vec![sym("tc-load"), sym("weak-sym-dirty")], 1]
-                    ],
+                    vec![sym("call-void"), "rt_w2p_sym_young", sym("bkt")],
                     vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 3]]]
                 ]
             ]
@@ -1568,7 +1564,7 @@ fn xa_air_rt_w2p_lock_part_05() -> Val {
                             ]
                         ],
                         vec![sym("tc-store"), sym("weak-sym-head"), 0],
-                        vec![sym("tc-store"), sym("weak-sym-dirty"), 0]
+                        vec![sym("call-void"), "rt_w2p_sym_young_clear"]
                     ],
                     vec![
                         sym("let"),

@@ -3871,6 +3871,7 @@ function xaAirRtW1sCliRoutinesPart06() {
             [sym("and"), [sym("=="), sym("kind"), 1n], [sym("u>="), sym("start"), sym("end")]],
             [sym("ret"), -1n]
           ],
+          [sym("call-void"), "rt_w1s_helper_reap", 0n],
           [
             sym("let"),
             [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 131072n, 3n, 34n, -1n, 0n]]],
@@ -4100,33 +4101,43 @@ function xaAirRtW1sCliRoutinesPart07() {
                 sym("if"),
                 [sym("=="), sym("kind"), 1n],
                 [
-                  sym("while"),
-                  [sym("u<"), sym("p"), sym("end")],
-                  [
-                    sym("if"),
-                    [
-                      sym("=="),
-                      [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n],
-                      0n
-                    ],
-                    [sym("break")]
-                  ],
-                  [
-                    sym("if"),
-                    [
-                      sym("and"),
-                      [sym("=="), [sym("and"), sym("p"), 1048575n], 0n],
-                      [sym("!="), [sym("sys"), sym("getppid")], sym("ppid")]
-                    ],
-                    [sym("break")]
-                  ],
+                  sym("progn"),
                   [
                     sym("let-mv"),
-                    [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                    [[sym("old0"), sym("i64")], [sym("ok0"), sym("b1")]],
                     [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, 0n, 0n],
                     [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
                   ],
-                  [sym("set!"), sym("p"), [sym("+"), sym("p"), 4096n]]
+                  [sym("set!"), sym("p"), [sym("+"), [sym("and"), sym("p"), -4096n], 4096n]],
+                  [
+                    sym("while"),
+                    [sym("u<"), sym("p"), sym("end")],
+                    [
+                      sym("if"),
+                      [
+                        sym("=="),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n],
+                        0n
+                      ],
+                      [sym("break")]
+                    ],
+                    [
+                      sym("if"),
+                      [
+                        sym("and"),
+                        [sym("=="), [sym("and"), sym("p"), 1048575n], 0n],
+                        [sym("!="), [sym("sys"), sym("getppid")], sym("ppid")]
+                      ],
+                      [sym("break")]
+                    ],
+                    [
+                      sym("let-mv"),
+                      [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                      [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n, 0n, 0n],
+                      [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
+                    ],
+                    [sym("set!"), sym("p"), [sym("+"), sym("p"), 4096n]]
+                  ]
                 ]
               ],
               [
@@ -4221,6 +4232,13 @@ function xaAirRtW1sCliRoutinesPart07() {
           [sym("ret")]
         ],
         [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 176n]],
+          0n,
+          1n
+        ],
+        [
           sym("let*"),
           [
             [sym("start"), sym("i64"), [sym("+"), sym("base"), 524288n]],
@@ -4230,7 +4248,11 @@ function xaAirRtW1sCliRoutinesPart07() {
               [
                 sym("+"),
                 sym("base"),
-                [sym("+"), [sym("+"), sym("span"), [sym("shr"), sym("span"), 1n]], sym("sz")]
+                [
+                  sym("+"),
+                  [sym("+"), sym("span"), [sym("shr"), sym("span"), 1n]],
+                  [sym("call"), "rt_w1s_nursery_soft0", sym("sz")]
+                ]
               ]
             ],
             [sym("end1"), sym("i64"), [sym("if"), [sym("u<"), sym("end0"), sym("re")], sym("end0"), sym("re")]],
@@ -4283,6 +4305,13 @@ function xaAirRtW1sCliRoutinesPart07() {
         [sym("ret")]
       ],
       [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 176n]],
+        0n,
+        1n
+      ],
+      [
         sym("let*"),
         [
           [sym("start"), sym("i64"), [sym("+"), [sym("tc-load"), sym("nursery-start")], 262144n]],
@@ -4305,10 +4334,65 @@ function xaAirRtW1sCliRoutinesPart07() {
   ];
 }
 
-/** Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 2 routines. */
+/** Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines. */
 // local
 function xaAirRtW1sCliRoutinesPart08() {
   return [
+    [
+      sym("routine"),
+      "rt_w1s_compile_run_p",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [
+            sym("argc"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argc"]], 0n]
+          ],
+          [
+            sym("argv"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0n]
+          ],
+          [sym("i"), sym("i64"), 1n]
+        ],
+        [sym("if"), [sym("=="), sym("argv"), 0n], [sym("ret"), 0n]],
+        [
+          sym("while"),
+          [sym("<"), sym("i"), sym("argc")],
+          [
+            sym("let"),
+            [
+              [
+                sym("a"),
+                sym("i64"),
+                [
+                  sym("load"),
+                  sym("i64"),
+                  [sym("i64->ptr"), [sym("+"), sym("argv"), [sym("shl"), sym("i"), 3n]]],
+                  0n
+                ]
+              ]
+            ],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("!="), [sym("call"), "rt_cli_cstr_eq_str", sym("a"), [sym("data"), "rt_d_w1s_fl_outelf"]], 0n],
+                [sym("!="), [sym("call"), "rt_cli_cstr_eq_str", sym("a"), [sym("data"), "rt_d_w1s_fl_outhex"]], 0n]
+              ],
+              [sym("ret"), 1n]
+            ]
+          ],
+          [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
     [
       sym("routine"),
       "rt_w1s_exit_detach",
@@ -4591,7 +4675,8 @@ function xaAirRtW1sRoutines() {
     xaAirRtW1sUnixRoutines(),
     xaAirRtW1sProcRoutines(),
     xaAirRtW1sLispIoRoutines(),
-    xaAirRtW1sCliRoutines()
+    xaAirRtW1sCliRoutines(),
+    xaAirRtW1sNurseryRoutines()
   );
 }
 

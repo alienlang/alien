@@ -381,8 +381,8 @@
                 (ret m))))))
       (ret (sys mmap 0 sz 3 34 -1 0)))
     ;; Main-thread heap setup for _start (before the stack limit is set and before any allocation or interning): seeds
-    ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 16384-bucket symbol table, whose
-    ;; address rt_sym_buckets holds (demand-zero pages, so it costs no file size), then maps the nursery of sz bytes
+    ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 16384-bucket symbol table plus its
+    ;; young-symbol bitmap page (demand-zero, its address in rt_sym_buckets), then maps the nursery of sz bytes
     ;; and, for a large init program, starts its background prefault (rt_w1s_prefault_init).
     (routine "rt_w1s_init_heap" ((sz i64)) -> (i64)
       (attrs noguard)
@@ -391,7 +391,7 @@
         (let ((got i64 (sys getrandom (ptr->i64 sbuf) 8 0)))
           (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0
             (if (== got 8) (load i64 sbuf 0) -7046029254386353131))))
-      (let ((tab i64 (sys mmap 0 131072 3 34 -1 0)))
+      (let ((tab i64 (sys mmap 0 135168 3 34 -1 0)))
         (if (<= tab 0)
           (ret tab))
         (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab)
@@ -1375,3 +1375,113 @@
           (xa-air-rt-w1s-gc-arena-routines-part-11)
           (xa-air-rt-w1s-gc-arena-routines-part-12)
           (xa-air-rt-w1s-gc-arena-routines-b)))
+
+;;; ============================================================================
+;;; Group 5: Adaptive Main Nursery (Soft Young-Space Limit)
+;;; ============================================================================
+
+;; Returns the adaptive main-nursery routines: once the init prefix retires (rt_w1s_promote_init_prefix) the main
+;; thread allocates in a soft prefix [ns, ns + soft) of its nursery that minor collections grow toward nursery-size
+;; when they find enough survivors or stack roots, so a program that allocates little keeps a small resident set.
+(def xa-air-rt-w1s-nursery-routines ()
+  '(
+    ;; Soft young-space size the main nursery restarts with when the init prefix retires: 1 MiB (its pages stay warm
+    ;; in the cache across collections), or the whole nursery when that is no larger (GC64K and other small heaps) or
+    ;; the process is a compile run (rt_w1s_compile_run_p), whose tens of MiB would only add an early collection.
+    ;; Startup only: it scans the command line.
+    (routine "rt_w1s_nursery_soft0" ((nsz i64)) -> (i64)
+      (attrs noguard)
+      (if (or (u< nsz 1048576) (!= (call "rt_w1s_compile_run_p") 0))
+        (ret nsz))
+      (ret 1048576))
+
+    ;; Young-space end after a minor collection of [ns, ne) that promoted surv bytes. A soft main nursery (the base of
+    ;; the with-arena reservation, outside a sandbox, below nursery-size) grows from what the collection cost: work =
+    ;; surv + stack bytes / 8 (a deep stack is rescanned by every collection). work >= 1/6 of the young space jumps to
+    ;; nursery-size (a program building long-lived data, such as a compile, stops paying early collections at once);
+    ;; work >= 1/16 doubles it once the old generation holds at least that much (sustained promotion, not a one-off
+    ;; spike); less keeps it. A first segment that rt_w2s_nursery_soft_init cut short at the huge-page boundary grows
+    ;; (keeping or doubling) only to the soft size, with 4 KiB pages past that boundary, so a small program never
+    ;; faults a 2 MiB page there. It never shrinks. Other young spaces keep rt_w1s_nursery_soft_end.
+    (routine "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) -> (i64)
+      (attrs noguard)
+      (let* ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+             (nsz i64 (tc-load nursery-size))
+             (cur i64 (- ne ns)))
+        (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2) (u>= cur nsz))
+          (tailcall "rt_w1s_nursery_soft_end" ns ne))
+        (let* ((top i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
+               (fp i64 (fp-get))
+               (s0 i64 (if (u< nsz 1048576) nsz 1048576))
+               (work i64 (+ surv (if (u> top fp) (shr (- top fp) 3) 0)))
+               (nxt i64 (if (u>= (* work 6) cur)
+                          nsz
+                          (if (and (u>= (shl work 4) cur) (u>= (tc-load gc-bytes-live) cur)) (shl cur 1) cur))))
+          (if (u> nxt nsz)
+            (set! nxt nsz))
+          (if (and (u< cur s0) (u< nxt nsz))
+            (progn
+              (call-void "rt_w2s_thp_advise" (+ ns cur) (and (+ (+ ns s0) 2097151) -2097152) 15)
+              (ret (+ ns s0))))
+          (if (u> nxt cur)
+            (call-void "rt_w1s_nursery_grow_pf" (+ ns cur) (+ ns nxt)))
+          (ret (+ ns nxt)))))
+
+    ;; rt_alloc_slow hook after a collection: a request ending at `need` that fits the main nursery but not its soft
+    ;; prefix lifts the soft limit to the smallest doubling of the young space that holds it (a staged replacement
+    ;; nursery would drop the with-arena reservation). Nothing is prefaulted: the request touches its own pages.
+    ;; Returns 1 when `need` now fits, else 0.
+    (routine "rt_w1s_nursery_lift" ((need i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (nsz i64 (tc-load nursery-size))
+             (full i64 (+ ns nsz))
+             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+             (tgt i64 (- ne ns)))
+        (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2) (!= (hl-get) ne)
+                (u>= ne full) (u<= need ne) (u> need full) (== tgt 0))
+          (ret 0))
+        (while (u< (+ ns tgt) need)
+          (set! tgt (shl tgt 1)))
+        (if (u> tgt nsz)
+          (set! tgt nsz))
+        (tc-store nursery-end (+ ns tgt))
+        (hl-set (+ ns tgt))
+        (ret 1)))
+
+    ;; Tier-1 sandbox entry (rt_b_xa_jit_sandbox, before it saves the heap limit at TC+368): a soft main nursery lifts
+    ;; to the whole nursery, because inside the sandbox it could never grow and a request between the soft and the full
+    ;; size would end in rt_gc_oom. Returns the heap limit.
+    (routine "rt_w1s_nursery_unsoft" () -> (i64)
+      (attrs noguard)
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (full i64 (+ ns (tc-load nursery-size)))
+             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
+        (if (and (!= rb 0) (== ns rb) (!= (tc-load sandbox) 2) (== (hl-get) ne) (u< ne full))
+          (progn
+            (tc-store nursery-end full)
+            (hl-set full)))
+        (ret (hl-get))))
+
+    ;; A soft main nursery just grew to cover [lo, hi): when that adds at least 4 MiB and the program's startup
+    ;; prefaulted its nursery (TC+176 set by rt_w2s_qs_prefault or rt_w1s_prefault_init: static quote images or a large
+    ;; init program, the programs main prefaults the whole nursery for), a kind-1 helper write-faults the new pages (at
+    ;; most a 64 MiB window) while the mutator refills the warm prefix. Every other program touches its nursery on
+    ;; demand, so a mid-size one never pays for pages it does not use. Skipped for sandbox workers, sandboxes,
+    ;; non-main threads, an ACR-joined main and ALIEN_NO_PREFAULT=1.
+    (routine "rt_w1s_nursery_grow_pf" ((lo i64) (hi i64)) -> ()
+      (attrs noguard)
+      (let ((tcb i64 (tc-load base)))
+        (if (or (u< hi (+ lo 4194304)) (== (load i64 (i64->ptr (+ tcb 176)) 0) 0)
+                (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+                (== (tc-load sandbox) 2) (!= (tc-load non-main) 0)
+                (!= (load i64 (i64->ptr (+ tcb 123000)) 0) 0))
+          (ret)))
+      (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
+        (ret))
+      (let* ((end i64 (if (u< (+ lo 67108864) hi) (+ lo 67108864) hi))
+             (_pid i64 (call "rt_w1s_helper_spawn" 1 lo end)))
+        (ret)))
+   ))
