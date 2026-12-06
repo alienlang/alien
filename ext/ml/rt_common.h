@@ -876,6 +876,10 @@ typedef struct {
     bool is_cuda;
     bool is_metal;              /* --device metal session (rt_metal_dispatch.h) */
     struct RtMetalCtx *metal;
+#ifdef ALIEN_ML_WITH_VULKAN
+    struct RtVulkanCtx *vulkan; /* synchronous scratch backend; slots stay host-owned */
+    bool vulkan_auto;           /* generic operations retain their CPU fallback */
+#endif
     bool poisoned;
     /* ALIEN_ML_DETERMINISTIC=1 or SET_DETERMINISTIC 1: fixed-order (atomic-free) TBE backward and
      * bias-grad reductions, so identical CUDA Graph replays are bitwise identical. */
