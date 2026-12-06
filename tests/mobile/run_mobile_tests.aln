@@ -618,6 +618,7 @@
         (list "tests/mobile/test_wave3_amev_validation.c")
         (list "tests/mobile/test_ui_v1_core.c")
         (list "tests/mobile/test_ios_ui_v1.c")
+        (list "tests/mobile/test_ios_wave3.c")
         (list "bench/mobile/am_napi_addon.c")
         (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
 
@@ -847,8 +848,20 @@
                                  "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core"
                                  "tests/mobile/test_wave3_amev_validation.c")
                            (append (core-srcs) (list "-o" rel)))))
-             (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+             (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
+             (ios-srcs (append (list "tests/mobile/test_ios_wave3.c"
+                                     "ext/mobile/ios/am_ios_reconciler.c"
+                                     "ext/mobile/ios/AMUIKitMockRuntime.c")
+                               (core-srcs)))
+             (f6 (ubsan-valgrind clang-opt "Wave 3 iOS host" (cat dir "/w3-ios-ubsan")
+                   ios-srcs (list "-lm") nil))
+             (irel (cat dir "/w3-ios-release"))
+             (f7 (run "Wave 3 iOS host release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios")
+                           (append ios-srcs (list "-lm" "-o" irel)))))
+             (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel)) 1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
