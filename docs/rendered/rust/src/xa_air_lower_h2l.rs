@@ -367,7 +367,8 @@ pub fn xa_air_h2l_emit_trap_blk(bname: Val, trap_kind: Val, src: Val, st: Val) -
 
 /// Fact / kind helpers for H->L
 /// Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+/// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
 pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
     if data.is_none() {
         acc
@@ -375,12 +376,13 @@ pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
         let d = head(data);
         xa_air_h2l_build_data_kinds(tail(data), if (pairp(d) && pairp(tail(d)) && stringp(nth(0, d))) {
             {
-                let acc1 = xa_sb_put(nth(0, d), (nth(1, d)).to_string(), acc);
-                if (((nth(1, d)).to_string() == "string") &&
-                    pairp(tail(tail(d))) &&
-                    stringp(nth(2, d)) &&
-                    ((nth(2, d)).len() <= 32)) {
+                let k = (nth(1, d)).to_string();
+                let pl_p = pairp(tail(tail(d)));
+                let acc1 = xa_sb_put(nth(0, d), k, acc);
+                if ((k == "string") && al_truthy(&(pl_p)) && stringp(nth(2, d)) && ((nth(2, d)).len() <= 32)) {
                     xa_sb_put(concat("$s:", nth(0, d)), nth(2, d), acc1)
+                } else if ((k == "f64") && al_truthy(&(pl_p)) && f64p(nth(2, d))) {
+                    xa_sb_put(concat("$f:", nth(0, d)), nth(2, d), acc1)
                 } else {
                     acc1
                 }

@@ -4607,8 +4607,8 @@ def xa_air_rt_w1d_beam_search_a():
             [
                 sym("let*"),
                 [
-                    [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("ws"), 11]]],
-                    [sym("gp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("wg"), 11]]],
+                    [sym("sa"), sym("i64"), [sym("+"), sym("ws"), 11]],
+                    [sym("ga"), sym("i64"), [sym("+"), sym("wg"), 11]],
                     [sym("ng"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wg")], 3]],
                     [
                         sym("umax"),
@@ -4620,7 +4620,11 @@ def xa_air_rt_w1d_beam_search_a():
                             -1
                         ]
                     ],
-                    [sym("k"), sym("i64"), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 0]]],
+                    [
+                        sym("k"),
+                        sym("i64"),
+                        [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 0]]
+                    ],
                     [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
                     [sym("go"), sym("i64"), 1]
                 ],
@@ -4629,9 +4633,17 @@ def xa_air_rt_w1d_beam_search_a():
                     [
                         sym("and"),
                         [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wk")], 3], 0],
-                        [sym("=="), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 8]], 0],
+                        [
+                            sym("=="),
+                            [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 8]],
+                            0
+                        ],
                         [sym(">="), sym("k"), 1],
-                        [sym(">="), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 16]], sym("k")],
+                        [
+                            sym(">="),
+                            [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 16]],
+                            sym("k")
+                        ],
                         [sym("<"), sym("k"), 2147483648]
                     ],
                     [
@@ -4656,7 +4668,11 @@ def xa_air_rt_w1d_beam_search_a():
                     [
                         sym("let*"),
                         [
-                            [sym("uf"), sym("f64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1], 8, 0]],
+                            [
+                                sym("uf"),
+                                sym("f64"),
+                                [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("b"), 1], 8, 0]
+                            ],
                             [sym("u"), sym("i64"), [sym("f64->i64"), sym("uf")]]
                         ],
                         [
@@ -4681,7 +4697,11 @@ def xa_air_rt_w1d_beam_search_a():
                                         [
                                             sym("cnt"),
                                             sym("i64"),
-                                            [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4, 0]]
+                                            [
+                                                sym("sext"),
+                                                sym("i64"),
+                                                [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("ga")], sym("base"), 4, 0]
+                                            ]
                                         ],
                                         [sym("i"), sym("i64"), 0]
                                     ],
@@ -4707,7 +4727,14 @@ def xa_air_rt_w1d_beam_search_a():
                                                     [
                                                         sym("sext"),
                                                         sym("i64"),
-                                                        [sym("loadx"), sym("i32"), sym("gp"), [sym("+"), [sym("+"), sym("base"), 1], sym("i")], 4, 0]
+                                                        [
+                                                            sym("loadx"),
+                                                            sym("i32"),
+                                                            [sym("i64->ptr"), sym("ga")],
+                                                            [sym("+"), [sym("+"), sym("base"), 1], sym("i")],
+                                                            4,
+                                                            0
+                                                        ]
                                                     ]
                                                 ]
                                             ],
@@ -4933,15 +4960,11 @@ def xa_air_rt_w1d_beam_search_b():
             [
                 sym("let*"),
                 [
-                    [sym("buf"), sym("ptr"), [sym("alloca"), 4096]],
-                    [sym("ids"), sym("ptr"), [sym("alloca"), 2048]],
-                    [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("ws"), 11]]],
-                    [sym("gp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("wg"), 11]]],
-                    [
-                        sym("st"),
-                        sym("ptr"),
-                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("ws"), 11], [sym("shl"), sym("sl"), 3]]]
-                    ],
+                    [sym("buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096]]],
+                    [sym("ids"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048]]],
+                    [sym("sa"), sym("i64"), [sym("+"), sym("ws"), 11]],
+                    [sym("ga"), sym("i64"), [sym("+"), sym("wg"), 11]],
+                    [sym("st"), sym("i64"), [sym("+"), sym("sa"), [sym("shl"), sym("sl"), 3]]],
                     [
                         sym("g32"),
                         sym("i64"),
@@ -4951,26 +4974,37 @@ def xa_air_rt_w1d_beam_search_b():
                             [
                                 sym("trunc"),
                                 sym("i32"),
-                                [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("sl"), 1], 8, 0]]
+                                [
+                                    sym("f64->i64"),
+                                    [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("sl"), 1], 8, 0]
+                                ]
                             ]
                         ]
                     ],
-                    [sym("k"), sym("i64"), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 0]]],
                     [
-                        sym("rp"),
-                        sym("ptr"),
-                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("ws"), 11], [sym("shl"), [sym("+"), sym("b"), 4], 3]]]
+                        sym("k"),
+                        sym("i64"),
+                        [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 0]]
                     ],
+                    [sym("ra"), sym("i64"), [sym("+"), sym("sa"), [sym("shl"), [sym("+"), sym("b"), 4], 3]]],
                     [sym("ng"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wg")], 3]],
                     [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
                     [sym("rn"), sym("i64"), 0],
                     [sym("cur"), sym("i64"), 0],
                     [sym("j"), sym("i64"), 0],
-                    [sym("uf"), sym("f64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1], 8, 0]],
+                    [
+                        sym("uf"),
+                        sym("f64"),
+                        [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("b"), 1], 8, 0]
+                    ],
                     [sym("go"), sym("i64"), 1]
                 ],
                 [sym("call-void"), "rt_w1d_beam_sort_run", sym("ws"), sym("b"), sym("k")],
-                [sym("set!"), sym("rn"), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8, 24]]],
+                [
+                    sym("set!"),
+                    sym("rn"),
+                    [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 24]]
+                ],
                 [
                     sym("if"),
                     [sym("or"), [sym("<"), sym("rn"), 0], [sym(">"), sym("rn"), sym("k")]],
@@ -4982,11 +5016,15 @@ def xa_air_rt_w1d_beam_search_b():
                     [
                         sym("storex"),
                         sym("f64"),
-                        sym("rp"),
+                        [sym("i64->ptr"), sym("ra")],
                         sym("j"),
                         16,
                         8,
-                        [sym("fsub"), [sym("f"), -1.0], [sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16, 8]]
+                        [
+                            sym("fsub"),
+                            [sym("f"), -1.0],
+                            [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("j"), 16, 8]
+                        ]
                     ],
                     [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
                 ],
@@ -5014,7 +5052,11 @@ def xa_air_rt_w1d_beam_search_b():
                                 [
                                     sym("cnt"),
                                     sym("i64"),
-                                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4, 0]]
+                                    [
+                                        sym("sext"),
+                                        sym("i64"),
+                                        [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("ga")], sym("base"), 4, 0]
+                                    ]
                                 ],
                                 [sym("w"), sym("i64"), 0]
                             ],
@@ -5043,11 +5085,11 @@ def xa_air_rt_w1d_beam_search_b():
                                 [
                                     sym("call"),
                                     "rt_w1d_pool_stamp",
-                                    [sym("+"), [sym("ptr->i64"), sym("gp")], [sym("shl"), [sym("+"), sym("base"), 1], 2]],
+                                    [sym("+"), sym("ga"), [sym("shl"), [sym("+"), sym("base"), 1], 2]],
                                     sym("cnt"),
-                                    [sym("ptr->i64"), sym("st")],
+                                    sym("st"),
                                     sym("g32"),
-                                    [sym("ptr->i64"), sym("ids")],
+                                    sym("ids"),
                                     sym("xmax")
                                 ]
                             ],
@@ -5069,10 +5111,10 @@ def xa_air_rt_w1d_beam_search_b():
                                         [sym("+"), sym("wf"), 11],
                                         sym("rs"),
                                         sym("rs"),
-                                        [sym("ptr->i64"), sym("ids")],
+                                        sym("ids"),
                                         0,
                                         sym("w"),
-                                        [sym("ptr->i64"), sym("buf")]
+                                        sym("buf")
                                     ],
                                     [
                                         sym("set!"),
@@ -5080,12 +5122,12 @@ def xa_air_rt_w1d_beam_search_b():
                                         [
                                             sym("call"),
                                             "rt_w1d_pool_merge",
-                                            [sym("ptr->i64"), sym("rp")],
+                                            sym("ra"),
                                             sym("k"),
                                             sym("rn"),
                                             sym("cur"),
-                                            [sym("ptr->i64"), sym("buf")],
-                                            [sym("ptr->i64"), sym("ids")],
+                                            sym("buf"),
+                                            sym("ids"),
                                             sym("w")
                                         ]
                                     ],
@@ -5098,7 +5140,11 @@ def xa_air_rt_w1d_beam_search_b():
                                 [
                                     sym("and"),
                                     [sym("<"), sym("cur"), sym("rn")],
-                                    [sym("f<"), [sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16, 8], [sym("f"), 0.0]]
+                                    [
+                                        sym("f<"),
+                                        [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("cur"), 16, 8],
+                                        [sym("f"), 0.0]
+                                    ]
                                 ],
                                 [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 1]]
                             ],
@@ -5108,11 +5154,15 @@ def xa_air_rt_w1d_beam_search_b():
                                 [sym("set!"), sym("go"), 0],
                                 [
                                     sym("progn"),
-                                    [sym("set!"), sym("uf"), [sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16, 8]],
+                                    [
+                                        sym("set!"),
+                                        sym("uf"),
+                                        [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("cur"), 16, 8]
+                                    ],
                                     [
                                         sym("storex"),
                                         sym("f64"),
-                                        sym("rp"),
+                                        [sym("i64->ptr"), sym("ra")],
                                         sym("cur"),
                                         16,
                                         8,
@@ -5131,18 +5181,38 @@ def xa_air_rt_w1d_beam_search_b():
                     [
                         sym("storex"),
                         sym("f64"),
-                        sym("rp"),
+                        [sym("i64->ptr"), sym("ra")],
                         sym("j"),
                         16,
                         8,
-                        [sym("fsub"), [sym("f"), -1.0], [sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16, 8]]
+                        [
+                            sym("fsub"),
+                            [sym("f"), -1.0],
+                            [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("j"), 16, 8]
+                        ]
                     ],
                     [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
                 ],
-                [sym("call-void"), "rt_w1d_pairs_reverse", [sym("ptr->i64"), sym("rp")], sym("rn")],
-                [sym("storex"), sym("f64"), sym("sp"), sym("b"), 8, 8, [sym("f"), 0.0]],
-                [sym("storex"), sym("f64"), sym("sp"), sym("b"), 8, 24, [sym("i64->f64"), sym("rn")]],
-                [sym("storex"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1], 8, 0, [sym("f"), -1.0]],
+                [sym("call-void"), "rt_w1d_pairs_reverse", sym("ra"), sym("rn")],
+                [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8, 8, [sym("f"), 0.0]],
+                [
+                    sym("storex"),
+                    sym("f64"),
+                    [sym("i64->ptr"), sym("sa")],
+                    sym("b"),
+                    8,
+                    24,
+                    [sym("i64->f64"), sym("rn")]
+                ],
+                [
+                    sym("storex"),
+                    sym("f64"),
+                    [sym("i64->ptr"), sym("sa")],
+                    [sym("-"), sym("b"), 1],
+                    8,
+                    0,
+                    [sym("f"), -1.0]
+                ],
                 [sym("ret"), 1]
             ]
         ],

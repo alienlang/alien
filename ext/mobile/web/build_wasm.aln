@@ -283,16 +283,16 @@
 ;; Re-audit changed instructions before adding a new compiler/core witness.
 (def- linked-witnesses ((dev bool)) -> (map str str)
   (let ((base
-          (map "am_layout_run" "c34cea9befbcc2534520f690d7efccc534141d927a3d0aace11fc05364725c99"
+          (map "am_layout_run" "976157821c1900f4f9534a438ef043fbdf9d86303a8258942a34caa43c038733"
                "conf_val" "7e8b6e0196419b490e619e90d897b44cbfb780a9bcc9583f10db4448aaff0d06"
-               "lay_assign_h" "3647a7645adfa771f1f330205d8973fb28196751eccca5cabe38621e2142406a"
+               "lay_assign_h" "1d28a5382304d797c58b4bb1be66b43a0c6a28ad8a4943486f0f43c2ca116f5c"
                "lay_assign_w" "1b9595715da91adc6ba8016c988150345e7e62396abf432ac8b21012bf9f29a3"
                "lay_build_roots" "bc5f83200b07eb0a93ed479435b4406ac696291ce2235aa0c52653e6fae2d99a"
                "lay_fill" "e27f15f1a39eaf0b791b17775ceb793b2334df01488b42dae295378a2fc066ec"
                "lay_fill_children" "21822f337f602985e61de3592b586914c387f8d0d2c89b252e9f13cda63ccd09"
                "lay_intrinsic_h" "20f822ebe9f67998845940355749b18a59dde65b8072276591f5112d6a97b56f"
                "lay_intrinsic_w" "ed40fa5f9002e2bad0cc99859a2532f901e0252441d3a869ee52851fc214cf69"
-               "lay_lists" "3b352eeaf609c93169dd7b37ab15f1922ae91409cea601b227deef09b9e89c7b"
+               "lay_lists" "266b5043d249de5db6306584e1fd91d7f5267520ef66c5a433eba33a0df6aa11"
                "lay_round1" "c4399b0363146cb425c397628c1c01c5cddd4baf4c3f46284652d8f3a5ff8a22"
                "lay_round2" "b7a6d3f9b878beea3db78a39983d765d3836aae02611dcaf52c055724abfaa09"
                "rec_match_children" "e9182c0c04f90855da75447d5370c8ad0d19ecc3aad46233412fb202e94f344d"
@@ -348,10 +348,10 @@
 ;; depth constants, increment and guard order, and the validated-tree premise
 ;; before updating these digests (including when adopting the UI profile core).
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "f8b5d5339021eb8962170c35a77fe8102a76656408486e524bfdffc7f9bba556")
+  (list (tuple "am_layout.c" "19b22cd5ee33ca0968d683a8042d6e4a37a49e2221aba2dd93e8012a9e72186e")
         (tuple "am_reconcile.c" "6123af6a0bf726afa3adbf142a51e1ec3af651803501025b11478e44b7acad72")
         (tuple "am_vm.c" "663f8b4cd0f0c9fc04d99a2109daa399f2f015016ac1cb8015fddae893463d5d")
-        (tuple "am_codec.c" "34b95d3445ed99fe71a42946ee5d4d7c987519f41adf58c9995e2cc9473f5f7c")))
+        (tuple "am_codec.c" "1f9017c833c9903d2f3d068840a93e5cc66d149598e2e308bb1c56150d1c3160")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3631,55 +3631,98 @@ pub fn xa_air_l_rcc_push_clauses_ctx(cls: Val, ctx: Val, case_p: Val, stk: Val) 
     }
 }
 
-/// Push the arguments of a binary/unary f64 builtin, skipping a `p` operand the builtin consumes unboxed (a binary
-/// operand needs the other operand statically f64).
-pub fn xa_air_l_rcc_push_f64_args(args: Val, p: Val, cls: Val, fpar: Val, fn_sigs: Val, stk: Val) -> Val {
+/// True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
+/// `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+pub fn xa_air_l_rcc_known_f64_tails_p(stk: Val, fpar: Val, fn_sigs: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let e = head(stk);
+        let hn0 = (if (pairp(e) && symbolp(head(e))) { symbol_to_string(head(e)) } else { "" });
+        if ((hn0 == "if") && pairp(tail(e)) && pairp(tail(tail(e))) && pairp(tail(tail(tail(e))))) {
+            xa_air_l_rcc_known_f64_tails_p(cons(nth(2, e), cons(nth(3, e), tail(stk))), fpar, fn_sigs)
+        } else if (hn0 == "cond") {
+            xa_air_l_rcc_known_f64_tails_p(xa_air_l_rcc_cond_tails(tail(e), tail(stk)), fpar, fn_sigs)
+        } else if (((hn0 == "let") || (hn0 == "let*")) && pairp(tail(e)) && pairp(tail(tail(e)))) {
+            xa_air_l_rcc_known_f64_tails_p(xa_air_l_rcc_push_last(tail(tail(e)), tail(stk)), fpar, fn_sigs)
+        } else if al_truthy(&(xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs))) {
+            xa_air_l_rcc_known_f64_tails_p(tail(stk), fpar, fn_sigs)
+        } else {
+            None
+        }
+    }
+}
+
+/// The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
+/// `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+pub fn xa_air_l_rcc_cond_tails(cls: Val, stk: Val) -> Val {
+    if (!pairp(cls)) {
+        cons(None, stk)
+    } else if (!(pairp(head(cls)) && pairp(tail(head(cls))))) {
+        cons(None, stk)
+    } else if (tail(cls).is_none() &&
+        symbolp(head(head(cls))) &&
+        ((symbol_to_string(head(head(cls))) == "t") || (symbol_to_string(head(head(cls))) == "else"))) {
+        xa_air_l_rcc_push_last(tail(head(cls)), stk)
+    } else {
+        xa_air_l_rcc_cond_tails(tail(cls), xa_air_l_rcc_push_last(tail(head(cls)), stk))
+    }
+}
+
+/// Push the operands of a binary/unary f64 builtin: an operand H->L lowering consumes unboxed gets context 'f64 (a
+/// binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads the box),
+/// the others 'none.
+pub fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, stk: Val) -> Val {
     if ((cls == 2) && pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
         let a = head(args);
         let b = head(tail(args));
-        let ap = (symbolp(a) && (symbol_to_string(a) == p));
-        let bp = (symbolp(b) && (symbol_to_string(b) == p));
-        let s1 = if (al_truthy(&(ap)) && al_truthy(&(xa_air_l_rcc_known_f64_p(b, fpar, fn_sigs)))) {
-            stk
-        } else {
-            cons(cons(a, sym("none")), stk)
-        };
-        if (al_truthy(&(bp)) && al_truthy(&(xa_air_l_rcc_known_f64_p(a, fpar, fn_sigs)))) {
-            s1
-        } else {
-            cons(cons(b, sym("none")), s1)
-        }
-    } else if ((cls == 1) &&
-        pairp(args) &&
-        tail(args).is_none() &&
-        symbolp(head(args)) &&
-        (symbol_to_string(head(args)) == p)) {
-        stk
+        cons(
+            cons(
+                b,
+                if al_truthy(&(xa_air_l_rcc_known_f64_tails_p(vec![a], fpar, fn_sigs))) {
+                    sym("f64")
+                } else {
+                    sym("none")
+                }
+            ),
+            cons(
+                cons(
+                    a,
+                    if al_truthy(&(xa_air_l_rcc_known_f64_tails_p(vec![b], fpar, fn_sigs))) {
+                        sym("f64")
+                    } else {
+                        sym("none")
+                    }
+                ),
+                stk
+            )
+        )
+    } else if ((cls == 1) && pairp(args) && tail(args).is_none()) {
+        cons(cons(head(args), sym("f64")), stk)
     } else {
         xa_air_l_rcc_push_none(args, stk)
     }
 }
 
-/// Push the arguments of a raw-convention call, skipping a `p` argument at a raw-`f64` position.
-pub fn xa_air_l_rcc_push_call_args(args: Val, ptys: Val, p: Val, stk: Val) -> Val {
+/// Push the arguments of a raw-convention call: one at a raw-`f64` position gets context 'f64 (the caller unboxes it),
+/// the others 'none.
+pub fn xa_air_l_rcc_push_call_args(args: Val, ptys: Val, stk: Val) -> Val {
     if (!pairp(args)) {
         stk
     } else {
-        xa_air_l_rcc_push_call_args(tail(args), (if pairp(ptys) { tail(ptys) } else { None }), p, if (pairp(ptys) &&
-                (head(ptys) == "f64") &&
-                symbolp(head(args)) &&
-                (symbol_to_string(head(args)) == p)) {
+        xa_air_l_rcc_push_call_args(tail(args), (if pairp(ptys) { tail(ptys) } else { None }), cons(
+            cons(head(args), (if (pairp(ptys) && (head(ptys) == "f64")) { sym("f64") } else { sym("none") })),
             stk
-        } else {
-            cons(cons(head(args), sym("none")), stk)
-        })
+        ))
     }
 }
 
 /// Profitability check for a raw `f64` parameter `p`: true when every occurrence in the body is consumed unboxed (an f64
-/// builtin operand, a raw-position argument of a raw-convention call in `pm`, or a tail result of a raw-return
-/// function when `rraw`), so the callee never needs to box it. Worklist items are `(expr . ctx)`, ctx 'tail or 'none.
-/// Correctness does not depend on this (H->L lowering boxes whenever a use needs the box).
+/// builtin operand, a raw-position argument of a raw-convention call in `pm`, a packed setter lane, or a tail result of
+/// a raw-return function when `rraw`, also through the arms of an `if`/`cond` and the tail of a `let` in such a
+/// position: H->L lowering keeps that join unboxed), so the callee never needs to box it. Worklist items are
+/// `(expr . ctx)`, ctx 'tail, 'f64 (consumed unboxed) or 'none. Correctness does not depend on this (H->L lowering
+/// boxes whenever a use needs the box).
 pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, fn_sigs: Val) -> Val {
     if stk.is_none() {
         true
@@ -3689,7 +3732,9 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
         let tl = tail(it);
         let rem = tail(stk);
         if symbolp(e) {
-            if ((symbol_to_string(e) == p) && (!(al_truthy(&(rraw)) && al_eq(tl, sym("tail"))))) {
+            if ((symbol_to_string(e) == p) &&
+                (!(al_eq(tl, sym("f64")))) &&
+                (!(al_truthy(&(rraw)) && al_eq(tl, sym("tail"))))) {
                 None
             } else {
                 xa_air_l_rcc_uses_ok_p(rem, p, rraw, fpar, pm, fn_sigs)
@@ -3715,7 +3760,7 @@ pub fn xa_air_l_rcc_uses_ok_p(stk: Val, p: Val, rraw: Val, fpar: Val, pm: Val, f
                 cons(cons(head(args), sym("none")), xa_air_l_rcc_push_body(tail(args), tl, rem))
             } else {
                 rem
-            } } else { (if ((hn0 == "progn") || (hn0 == "and") || (hn0 == "or")) { xa_air_l_rcc_push_body(args, tl, rem) } else { (if (hn0 == "lambda") { xa_air_l_rcc_push_none(args, rem) } else { (if (cls > 0) { xa_air_l_rcc_push_f64_args(args, p, cls, fpar, fn_sigs, rem) } else { (if al_truthy(&(xa_air_l_rcc_fset_p(hn, args, fn_sigs))) { xa_air_l_rcc_push_set_args(args, p, rem) } else { (if al_truthy(&(xa_sb_has_p(hn0, pm))) { xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), p, rem) } else { xa_air_l_rcc_push_none(args, rem) }) }) }) }) }) }) }) }) }) }), p, rraw, fpar, pm, fn_sigs)
+            } } else { (if (hn0 == "progn") { xa_air_l_rcc_push_body(args, tl, rem) } else { (if ((hn0 == "and") || (hn0 == "or")) { xa_air_l_rcc_push_body(args, (if al_eq(tl, sym("f64")) { sym("none") } else { tl }), rem) } else { (if (hn0 == "lambda") { xa_air_l_rcc_push_none(args, rem) } else { (if (cls > 0) { xa_air_l_rcc_push_f64_args(args, cls, fpar, fn_sigs, rem) } else { (if al_truthy(&(xa_air_l_rcc_fset_p(hn, args, fn_sigs))) { xa_air_l_rcc_push_set_args(args, rem) } else { (if al_truthy(&(xa_sb_has_p(hn0, pm))) { xa_air_l_rcc_push_call_args(args, xa_sb_get_val(hn0, pm), rem) } else { xa_air_l_rcc_push_none(args, rem) }) }) }) }) }) }) }) }) }) }) }), p, rraw, fpar, pm, fn_sigs)
         }
     }
 }
@@ -3735,15 +3780,12 @@ pub fn xa_air_l_rcc_fset_p(hn: Val, args: Val, fn_sigs: Val) -> Val {
     )
 }
 
-/// Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
-pub fn xa_air_l_rcc_push_set_args(args: Val, p: Val, stk: Val) -> Val {
-    let x = nth(2, args);
-    let s1 = cons(cons(head(args), sym("none")), cons(cons(nth(1, args), sym("none")), stk));
-    if (symbolp(x) && (symbol_to_string(x) == p)) {
-        s1
-    } else {
-        cons(cons(x, sym("none")), s1)
-    }
+/// Push the operands of a packed f64/f32 setter: the vector and index with context 'none, the lane value 'f64.
+pub fn xa_air_l_rcc_push_set_args(args: Val, stk: Val) -> Val {
+    cons(
+        cons(nth(2, args), sym("f64")),
+        cons(cons(head(args), sym("none")), cons(cons(nth(1, args), sym("none")), stk))
+    )
 }
 
 /// Push every element of a list with context `ctx` (the branches of an `if`).

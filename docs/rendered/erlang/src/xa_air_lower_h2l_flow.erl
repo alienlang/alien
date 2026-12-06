@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 174 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_prop_param_kinds/3, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_scan_blks/11, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_blks_loop_term/10, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_len_kt/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_kind_tags/0, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_neg_idx/3, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_exact_key/2, xa_air_h2l_vs_set_exact/4, xa_air_h2l_vs_exact_get/3, xa_air_h2l_vs_exact_any/3, xa_air_h2l_vs_exact_any_kind/2, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/7, xa_air_h2l_vs_cmp_truth/6, xa_air_h2l_vs_plain_cond_root/4, xa_air_h2l_vs_edge_plain/6, xa_air_h2l_vs_dyn_vec_root/2, xa_air_h2l_vs_vn_args/4, xa_air_h2l_vs_vload_slot/2, xa_air_h2l_vs_call_clobbers_p/1, xa_air_h2l_vs_vne_get/3, xa_air_h2l_vs_reuse_p/3, xa_air_h2l_vs_gen_prev/3, xa_air_h2l_vs_insts/13, xa_air_h2l_bce_mem_p/2, xa_air_h2l_bce_any_mem_p/2, xa_air_h2l_bce_union/2, xa_air_h2l_bce_class/2, xa_air_h2l_bce_put_class/3, xa_air_h2l_bce_eqlen/3, xa_air_h2l_bce_minlen_loop/3, xa_air_h2l_bce_minlen/2, xa_air_h2l_bce_add_ub/3, xa_air_h2l_bce_add_kb/3, xa_air_h2l_bce_add_ge0/2, xa_air_h2l_bce_const/3, xa_air_h2l_bce_ge0_p/5, xa_air_h2l_bce_bounded_p/2, xa_air_h2l_bce_cint/3, xa_air_h2l_bce_idx_const/5, xa_air_h2l_bce_idx_len/5, xa_air_h2l_bce_cond_fact/7, xa_air_h2l_bce_cmp_fact/9, xa_air_h2l_bce_add_fact/6, xa_air_h2l_bce_var_read/5, xa_air_h2l_bce_var_read_ops/5, xa_air_h2l_bce_inb_p/3, xa_air_h2l_bce_inst/7, xa_air_h2l_bce_induct/9, xa_air_h2l_bce_induct_params/11, xa_air_h2l_bce_induct_edges/9, xa_air_h2l_bce_induct_args/8, xa_air_h2l_bce_back_arg_p/5, xa_air_h2l_bce_obl_fail/6, xa_air_h2l_bce_param_facts/3, xa_air_h2l_bce_param_fact_list/4, xa_air_h2l_bce_len_exact/6, xa_air_h2l_bce_kt_kind/1, xa_air_h2l_bce_kind_proven_p/4, xa_air_h2l_bce_mem_fact_p/2, xa_air_h2l_bce_deny_add/2, xa_air_h2l_vs_walk/12, xa_air_h2l_vs_fix_walk/10, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
+-export([xa_air_h2l_prop_param_kinds/3, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_kind/1, xa_air_h2l_mp_list_fam_p/1, xa_air_h2l_mp_vec_fam_p/1, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/10, xa_air_h2l_scan_f64_uses_insts/10, xa_air_h2l_fp_mark_edge_args/7, xa_air_h2l_fp_mark_term/7, xa_air_h2l_scan_f64_uses_blks/11, xa_air_h2l_build_elide_set/3, xa_air_h2l_localf_prune/4, xa_air_h2l_localf_prune_insts/4, xa_air_h2l_localf_prune_ops/3, xa_air_h2l_merge_maps/3, xa_air_h2l_fp_bparams/4, xa_air_h2l_fp_all_vars_p/1, xa_air_h2l_fp_args_known_p/3, xa_air_h2l_fp_cand_params/3, xa_air_h2l_fp_bad_ops/3, xa_air_h2l_fp_bin_opnd/6, xa_air_h2l_fp_scan_insts/8, xa_air_h2l_fp_edge_uses/5, xa_air_h2l_fp_scan_term/5, xa_air_h2l_fp_exit_op_p/1, xa_air_h2l_fp_term_succs/2, xa_air_h2l_fp_blk_succs/1, xa_air_h2l_fp_er_pass/5, xa_air_h2l_fp_er/4, xa_air_h2l_fp_er_reach/5, xa_air_h2l_fp_evs/3, xa_air_h2l_fp_evs_of/4, xa_air_h2l_fp_mat_bad/11, xa_air_h2l_fp_pair_bad/8, xa_air_h2l_fp_clash_all/7, xa_air_h2l_fp_clash/7, xa_air_h2l_fp_al_clash/6, xa_air_h2l_fp_al_clash1/6, xa_air_h2l_fp_resolve/4, xa_air_h2l_fp_inter/3, xa_air_h2l_fp_drop_name/3, xa_air_h2l_fp_anc_map/3, xa_air_h2l_fp_anc/3, xa_air_h2l_fp_edges/5, xa_air_h2l_fp_edges_ops/3, xa_air_h2l_fp_edge_pairs/4, xa_air_h2l_fp_rdeps/7, xa_air_h2l_fp_rdeps_pairs/4, xa_air_h2l_fp_al_get/3, xa_air_h2l_fp_al_add/4, xa_air_h2l_fp_al_pass/10, xa_air_h2l_fp_al_edge/8, xa_air_h2l_fp_al_r1/6, xa_air_h2l_fp_al_r2/9, xa_air_h2l_fp_pair_name_p/2, xa_air_h2l_fp_al_fix/9, xa_air_h2l_fp_cand_blks/7, xa_air_h2l_fp_cand_blk_ps/6, xa_air_h2l_fp_ev_bad/12, xa_air_h2l_fp_name_in_p/2, xa_air_h2l_fp_scan_blks/14, xa_air_h2l_fp_mat_cands/3, xa_air_h2l_fp_set_add/2, xa_air_h2l_fp_keep/4, xa_air_h2l_fp_prune/4, xa_air_h2l_fp_all_in_p/2, xa_air_h2l_fp_prune_fix/2, xa_air_h2l_fp_memo_fix/4, xa_air_h2l_fp_memo_pass/5, xa_air_h2l_fp_any_in_p/2, xa_air_h2l_fp_only_kept/3, xa_air_h2l_fp_names/5, xa_air_h2l_fp_block_params/4, xa_air_h2l_fp_edge_arg/4, xa_air_h2l_fp_edge_args/6, xa_air_h2l_fp_term_ops/5, xa_air_h2l_fp_close/4, xa_air_h2l_fp_mat_blk/3, xa_air_h2l_fp_mat_one/3, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/7, xa_air_h2l_fp_mat_vt/3, xa_air_h2l_blks_loop_term/11, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_vs_root/2, xa_air_h2l_vs_const_idx/3, xa_air_h2l_vs_tlen_rt_p/1, xa_air_h2l_vs_len_kt/1, xa_air_h2l_vs_tag_kt/1, xa_air_h2l_vs_kind_tags/0, xa_air_h2l_vs_tref_rt_p/1, xa_air_h2l_vs_neg_idx/3, xa_air_h2l_vs_desc/5, xa_air_h2l_vs_fbip_p/2, xa_air_h2l_vs_key/3, xa_air_h2l_vs_def_inst/3, xa_air_h2l_vs_rel/1, xa_air_h2l_vs_flip/1, xa_air_h2l_vs_raise/3, xa_air_h2l_vs_exact_key/2, xa_air_h2l_vs_set_exact/4, xa_air_h2l_vs_exact_get/3, xa_air_h2l_vs_exact_any/3, xa_air_h2l_vs_exact_any_kind/2, xa_air_h2l_vs_bound/3, xa_air_h2l_vs_cond_fact/6, xa_air_h2l_vs_edge_fact/7, xa_air_h2l_vs_cmp_truth/6, xa_air_h2l_vs_plain_cond_root/4, xa_air_h2l_vs_edge_plain/6, xa_air_h2l_vs_dyn_vec_root/2, xa_air_h2l_vs_vn_args/4, xa_air_h2l_vs_vload_slot/2, xa_air_h2l_vs_call_clobbers_p/1, xa_air_h2l_vs_vne_get/3, xa_air_h2l_vs_reuse_p/3, xa_air_h2l_vs_gen_prev/3, xa_air_h2l_vs_insts/13, xa_air_h2l_bce_mem_p/2, xa_air_h2l_bce_any_mem_p/2, xa_air_h2l_bce_union/2, xa_air_h2l_bce_class/2, xa_air_h2l_bce_put_class/3, xa_air_h2l_bce_eqlen/3, xa_air_h2l_bce_minlen_loop/3, xa_air_h2l_bce_minlen/2, xa_air_h2l_bce_add_ub/3, xa_air_h2l_bce_add_kb/3, xa_air_h2l_bce_add_ge0/2, xa_air_h2l_bce_const/3, xa_air_h2l_bce_ge0_p/5, xa_air_h2l_bce_bounded_p/2, xa_air_h2l_bce_cint/3, xa_air_h2l_bce_idx_const/5, xa_air_h2l_bce_idx_len/5, xa_air_h2l_bce_cond_fact/7, xa_air_h2l_bce_cmp_fact/9, xa_air_h2l_bce_add_fact/6, xa_air_h2l_bce_var_read/5, xa_air_h2l_bce_var_read_ops/5, xa_air_h2l_bce_inb_p/3, xa_air_h2l_bce_inst/7, xa_air_h2l_bce_induct/9, xa_air_h2l_bce_induct_params/11, xa_air_h2l_bce_induct_edges/9, xa_air_h2l_bce_induct_args/8, xa_air_h2l_bce_back_arg_p/5, xa_air_h2l_bce_obl_fail/6, xa_air_h2l_bce_param_facts/3, xa_air_h2l_bce_param_fact_list/4, xa_air_h2l_bce_len_exact/6, xa_air_h2l_bce_kt_kind/1, xa_air_h2l_bce_kind_proven_p/4, xa_air_h2l_bce_mem_fact_p/2, xa_air_h2l_bce_deny_add/2, xa_air_h2l_vs_walk/12, xa_air_h2l_vs_fix_walk/10, xa_air_h2l_vs_analyze/5, xa_air_h2l_vs_plain_p/2, xa_air_h2l_vs_hdr_get/2, xa_air_h2l_vs_hdr/2, xa_air_h2l_vs_len_known/2, xa_air_h2l_vs_negk/2, xa_air_h2l_vs_inb_p/2, xa_air_h2l_vs_enter/2, xa_air_h2l_fuse_blocks/5, xa_air_h2l_fuse_cands/7, xa_air_h2l_fuse_cand/4, xa_air_h2l_fuse_cvars/3, xa_air_h2l_fuse_uses/5, xa_air_h2l_fuse_uses_insts/5, xa_air_h2l_fuse_count_ops/3, xa_air_h2l_fuse_keep/4, xa_air_h2l_emit_is_br/2, xa_air_h2l_emit_subtag_br/6, xa_air_h2l_vs_with/3, xa_air_h2l_vs_merge_subst/3, xa_air_h2l_vs_leave/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
 
 %% Seed the kind map from function and block parameter facts, in lowering order.
 % local
@@ -416,15 +416,17 @@ xa_air_h2l_mp_cset(Cands, KindMap, Acc) ->
             )
     end.
 
-%% Canonical name of a kind that edge-based param inference propagates (fixnums, the list family, the vector family,
-%% strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize), else nil. Boxed
-%% `f64` stays out: an `f64` param kind selects the unboxed-loop rewrite.
+%% Canonical name of a kind that edge-based param inference propagates (fixnums, boxed `f64`, the list family, the
+%% vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
+%% else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
+%% `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
 xa_air_h2l_mp_kind(K) ->
     case (K =:= "str") of
         true -> "string";
         false -> case (K =:= "sym") of
             true -> "symbol";
             false -> case ((K =:= "fix") orelse
+                (K =:= "f64") orelse
                 (K =:= "pair") orelse
                 (K =:= "nil") orelse
                 (K =:= "list") orelse
@@ -1144,9 +1146,10 @@ xa_air_h2l_single_def_blocks(Blocks, B, Nb, Insts, I, N, Acc) ->
         end
     end.
 
-%% Compute the subset of box candidates whose uses can consume their unboxed representations.
+%% Compute the subset of box candidates whose uses can consume their unboxed representations; `mb0` holds the box
+%% producers that keep their box regardless (one value two box events could share, see `xa-air-h2l-fp-mat-bad`).
 % local
-xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst, Kmap, Conv, Bpm, Info) ->
+xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst, Kmap, Conv, Bpm, Info, Mb0) ->
     Cands = al_nth(1, Info),
     case (Cands =:= nil orelse Cands =:= []) of
         true -> #{};
@@ -1166,7 +1169,7 @@ xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst, Kmap, Conv, Bpm, Info) ->
                 Conv,
                 Bpm,
                 al_nth(2, Info),
-                #{}
+                Mb0
             ),
             xa_air_h2l_build_elide_set(Cands, Mb, #{})
     end.
@@ -1263,28 +1266,43 @@ xa_air_h2l_fp_all_vars_p(Ops) ->
         end
     end.
 
-%% Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path.
+%% Every edge passes one variable per parameter. An edge argument is unboxed before its terminator, so a conditional
+%% edge (`br`/`switch`) loads it even on the untaken path: there, every argument of an `f64` parameter must itself be a
+%% known `f64` (as edge-based inference proves for a join of f64 arms); an unconditional `jump` may rely on the target
+%% parameter's own fact.
 % local
-xa_air_h2l_fp_edges_ok_p(Edges, Nps, Blocks) ->
+xa_air_h2l_fp_edges_ok_p(Edges, Ps, Blocks, Kmap) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> true;
         false ->
             Edge = al_car(Edges),
             Args = al_cdr(Edge),
             Term = xa_air_blk_term(al_at(Blocks, al_car(Edge))),
-            case (al_str(xa_air_term_op(Term)) =:= "jump") of
+            case (xa_list_len(Args) =:= xa_list_len(Ps)) of
                 true ->
-                    case (xa_list_len(Args) =:= Nps) of
+                    case al_truthy(xa_air_h2l_fp_all_vars_p(Args)) of
                         true ->
-                            case al_truthy(xa_air_h2l_fp_all_vars_p(Args)) of
+                            case ((al_str(xa_air_term_op(Term)) =:= "jump") orelse
+                                al_truthy(xa_air_h2l_fp_args_known_p(Args, Ps, Kmap))) of
                                 true ->
-                                    xa_air_h2l_fp_edges_ok_p(al_cdr(Edges), Nps, Blocks);
+                                    xa_air_h2l_fp_edges_ok_p(al_cdr(Edges), Ps, Blocks, Kmap);
                                 false -> nil
                             end;
                         false -> nil
                     end;
                 false -> nil
             end
+    end.
+
+%% True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
+xa_air_h2l_fp_args_known_p(Args, Ps, Kmap) ->
+    case ((Args =:= nil orelse Args =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
+        true -> true;
+        false -> case ((xa_sb_get_val(al_nth(0, al_car(Ps)), Kmap) =:= "f64") andalso
+            (not (xa_sb_get_val(xa_air_v_op_arg1(al_car(Args)), Kmap) =:= "f64"))) of
+            true -> nil;
+            false -> xa_air_h2l_fp_args_known_p(al_cdr(Args), al_cdr(Ps), Kmap)
+        end
     end.
 
 %% Add a block's `val` parameters whose kind is `f64` to the candidate set.
@@ -1303,8 +1321,9 @@ xa_air_h2l_fp_cand_params(Ps, Kmap, Acc) ->
             )
     end.
 
-%% Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
-%% unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
+%% Candidate parameters of non-entry, non-handler blocks (loop headers, and joins of two or more edges: a block with a
+%% single incoming edge only renames its argument) that no instruction operand names and whose incoming edges all
+%% pass one variable per parameter (see `xa-air-h2l-fp-edges-ok-p`).
 % local
 xa_air_h2l_fp_cands(Blocks, B, Nb, Emap, Irefs, Kmap, Acc) ->
     case (B >= Nb) of
@@ -1319,13 +1338,13 @@ xa_air_h2l_fp_cands(Blocks, B, Nb, Emap, Irefs, Kmap, Acc) ->
                 true ->
                     case (is_list(Edges) andalso Edges =/= []) of
                         true ->
-                            case al_truthy(xa_air_v_has_attr_p(Attrs, "loop-header")) of
+                            case (al_truthy(xa_air_v_has_attr_p(Attrs, "loop-header")) orelse al_pairp(al_cdr(Edges))) of
                                 true ->
                                     case (not al_truthy(xa_air_v_has_attr_p(Attrs, "handler"))) of
                                         true ->
                                             case al_null(xa_sb_get_val(Bname, Irefs)) of
                                                 true ->
-                                                    xa_air_h2l_fp_edges_ok_p(Edges, xa_list_len(Ps), Blocks);
+                                                    xa_air_h2l_fp_edges_ok_p(Edges, Ps, Blocks, Kmap);
                                                 false -> nil
                                             end;
                                         false -> nil
@@ -1390,7 +1409,8 @@ xa_air_h2l_fp_bin_opnd(Opnd, Other, OtherOrig, Cands, Kmap, Bad) ->
         false -> Bad
     end.
 
-%% Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else.
+%% Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
+%% the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
 xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
     case (I >= N) of
         true -> Bad;
@@ -1399,22 +1419,28 @@ xa_air_h2l_fp_scan_insts(Insts, I, N, Subst, Valtbl, Cands, Kmap, Bad) ->
             Op = al_str(xa_air_inst_op(Ins)),
             OrigArgs = xa_air_inst_args(Ins),
             Args = xa_air_h2l_subst_ops(OrigArgs, Subst),
-            Ck = case (Op =:= "h.refine") of
-                true -> skip;
-                false -> xa_air_h2l_is_f64_consumer_op_p(Op, Args, xa_air_inst_dsts(Ins), xa_air_inst_attrs(Ins), Valtbl)
+            Ck = case (not (Op =:= "h.refine")) of
+                true -> xa_air_h2l_is_f64_consumer_op_p(Op, Args, xa_air_inst_dsts(Ins), xa_air_inst_attrs(Ins), Valtbl);
+                false -> case al_truthy(xa_air_h2l_refine_narrows_p(OrigArgs, Kmap)) of
+                    true -> nil;
+                    false -> skip
+                end
             end,
             Nbad = case ((Ck =:= skip) orelse (Ck =:= unbox) orelse (Ck =:= sqrt) orelse (Ck =:= 'f64-to-str')) of
                 true -> Bad;
-                false -> case (Ck =:= bin) of
-                    true -> xa_air_h2l_fp_bin_opnd(
-                        al_nth(2, Args),
-                        al_nth(1, Args),
-                        al_nth(1, OrigArgs),
-                        Cands,
-                        Kmap,
-                        xa_air_h2l_fp_bin_opnd(al_nth(1, Args), al_nth(2, Args), al_nth(2, OrigArgs), Cands, Kmap, Bad)
-                    );
-                    false -> xa_air_h2l_fp_bad_ops(Args, Cands, Bad)
+                false -> case (Ck =:= 'f64-set') of
+                    true -> xa_air_h2l_fp_bad_ops([al_nth(1, Args), al_nth(2, Args)], Cands, Bad);
+                    false -> case (Ck =:= bin) of
+                        true -> xa_air_h2l_fp_bin_opnd(
+                            al_nth(2, Args),
+                            al_nth(1, Args),
+                            al_nth(1, OrigArgs),
+                            Cands,
+                            Kmap,
+                            xa_air_h2l_fp_bin_opnd(al_nth(1, Args), al_nth(2, Args), al_nth(2, OrigArgs), Cands, Kmap, Bad)
+                        );
+                        false -> xa_air_h2l_fp_bad_ops(Args, Cands, Bad)
+                    end
                 end
             end,
             xa_air_h2l_fp_scan_insts(Insts, al_wrap((I + 1)), N, Subst, Valtbl, Cands, Kmap, Nbad)
@@ -1485,15 +1511,703 @@ xa_air_h2l_fp_scan_term(Ops, Cands, Bpm, Bad, Deps) ->
             end
     end.
 
-%% Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
-%% single-value `ret` returns.
-xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Deps, Rets) ->
+%% True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
+xa_air_h2l_fp_exit_op_p(Top) ->
+    ((Top =:= "ret") orelse (Top =:= "tailcall") orelse (Top =:= "trap")).
+
+%% Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
+xa_air_h2l_fp_term_succs(Ops, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'blk-ref')) of
+            true -> xa_air_h2l_fp_term_succs(al_cdr(Ops), al_cons(al_nth(1, al_car(Ops)), Acc));
+            false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'sw-arm')) of
+                true -> xa_air_h2l_fp_term_succs(al_cons(al_nth(2, al_car(Ops)), al_cdr(Ops)), Acc);
+                false -> xa_air_h2l_fp_term_succs(al_cdr(Ops), Acc)
+            end
+        end
+    end.
+
+%% Successor names of a block (its terminator's branch targets).
+xa_air_h2l_fp_blk_succs(Blk) ->
+    Term = xa_air_blk_term(Blk),
+    case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_h2l_fp_term_succs(xa_air_term_args(Term), nil)
+    end.
+
+%% One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
+%% only branches into `er`. Returns `(er . changed)`.
+xa_air_h2l_fp_er_pass(Blocks, B, ExitsOnly, Er, Changed) ->
+    case (B < 0) of
+        true -> al_cons(Er, Changed);
+        false ->
+            Blk = al_at(Blocks, B),
+            Bname = xa_air_blk_name(Blk),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            InP = case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case (not al_truthy(xa_sb_has_p(Bname, Er))) of
+                        true ->
+                            case xa_air_h2l_fp_exit_op_p(Top) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case (not al_truthy(ExitsOnly)) of
+                                        true ->
+                                            case ((Top =:= "jump") orelse (Top =:= "br") orelse (Top =:= "switch")) of
+                                                true ->
+                                                    xa_air_h2l_fp_all_in_p(xa_air_h2l_fp_blk_succs(Blk), Er);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_h2l_fp_er_pass(
+                Blocks,
+                al_wrap((B - 1)),
+                ExitsOnly,
+                case al_truthy(InP) of
+                    true -> xa_sb_put(Bname, true, Er);
+                    false -> Er
+                end,
+                case Changed of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> InP end
+            )
+    end.
+
+%% Final region: the blocks from which every path leaves the function without re-entering a cycle (least fixpoint of
+%% `xa-air-h2l-fp-er-pass`), so each runs at most once per call. With instruction-level edges (`irefs`: `h.case` arms)
+%% the terminators miss successors, so only the exit blocks themselves qualify.
+xa_air_h2l_fp_er(Blocks, Nb, Irefs, Er) ->
+    R = xa_air_h2l_fp_er_pass(Blocks, al_wrap((Nb - 1)), (al_len(Irefs) > 0), Er, nil),
+    case (al_truthy(al_cdr(R)) andalso (al_len(Irefs) =:= 0)) of
+        true -> xa_air_h2l_fp_er(Blocks, Nb, Irefs, al_car(R));
+        false -> al_car(R)
+    end.
+
+%% The final-region blocks reachable from the names of `stk`, as a set.
+xa_air_h2l_fp_er_reach(Stk, Blocks, Bidx, Er, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Seen;
+        false -> case (al_truthy(xa_sb_has_p(al_car(Stk), Seen)) orelse
+            (not al_truthy(xa_sb_has_p(al_car(Stk), Er))) orelse
+            al_null(maps:get(al_car(Stk), Bidx, nil))) of
+            true -> xa_air_h2l_fp_er_reach(al_cdr(Stk), Blocks, Bidx, Er, Seen);
+            false -> xa_air_h2l_fp_er_reach(
+                xa_rev_prepend(
+                    xa_air_h2l_fp_blk_succs(al_at(Blocks, maps:get(al_car(Stk), Bidx, nil))),
+                    al_cdr(Stk)
+                ),
+                Blocks,
+                Bidx,
+                Er,
+                xa_sb_put(al_car(Stk), true, Seen)
+            )
+        end
+    end.
+
+%% Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
+%% (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
+xa_air_h2l_fp_evs(B, Mat, R1) ->
+    Ms = xa_sb_get_val(B, Mat),
+    Rv = xa_sb_get_val(B, R1),
+    case ((Rv =:= nil orelse Rv =:= []) orelse al_truthy(xa_air_h2l_fp_name_in_p(Rv, Ms))) of
+        true -> Ms;
+        false -> al_cons(Rv, Ms)
+    end.
+
+%% Box events of every block of `bs`, prepended to `acc`.
+xa_air_h2l_fp_evs_of(Bs, Mat, R1, Acc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fp_evs_of(
+                al_cdr(Bs),
+                Mat,
+                R1,
+                xa_append_fast(xa_air_h2l_fp_evs(al_car(Bs), Mat, R1), Acc)
+            )
+    end.
+
+%% Keep one box per value on every path: resolve each two box events of one path (two of one block, or one of block
+%% `u` and one of a final-region block `u` reaches; `us` are the event blocks) that may box one elided value. `anc`
+%% maps each event candidate to its final-region ancestry and `al` holds the loop-region may-alias facts. Returns
+%% `acc`, `(bad . mbox)`.
+xa_air_h2l_fp_mat_bad(Us, Mat, R1, Anc, Al, Cands, Ercs, Blocks, Bidx, Er, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Acc;
+        false ->
+            Evs = xa_air_h2l_fp_evs(al_car(Us), Mat, R1),
+            Rs = maps:keys(xa_air_h2l_fp_er_reach(
+    xa_air_h2l_fp_blk_succs(al_at(Blocks, maps:get(al_car(Us), Bidx, nil))),
+    Blocks,
+    Bidx,
+    Er,
+    #{}
+)),
+            xa_air_h2l_fp_mat_bad(
+                al_cdr(Us),
+                Mat,
+                R1,
+                Anc,
+                Al,
+                Cands,
+                Ercs,
+                Blocks,
+                Bidx,
+                Er,
+                xa_air_h2l_fp_pair_bad(Evs, Evs, xa_air_h2l_fp_evs_of(Rs, Mat, R1, nil), Anc, Al, Cands, Ercs, Acc)
+            )
+    end.
+
+%% Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
+%% (`later`, where the same candidate counts too).
+xa_air_h2l_fp_pair_bad(Ps, Evs, Later, Anc, Al, Cands, Ercs, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fp_pair_bad(
+                al_cdr(Ps),
+                Evs,
+                Later,
+                Anc,
+                Al,
+                Cands,
+                Ercs,
+                xa_air_h2l_fp_clash_all(
+                    al_car(Ps),
+                    xa_air_h2l_fp_drop_name(al_car(Ps), Evs, Later),
+                    Anc,
+                    Al,
+                    Cands,
+                    Ercs,
+                    Acc
+                )
+            )
+    end.
+
+%% Resolve the events of `p` and of each name of `qs`.
+xa_air_h2l_fp_clash_all(P, Qs, Anc, Al, Cands, Ercs, Acc) ->
+    case (Qs =:= nil orelse Qs =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fp_clash_all(
+                P,
+                al_cdr(Qs),
+                Anc,
+                Al,
+                Cands,
+                Ercs,
+                xa_air_h2l_fp_clash(P, al_car(Qs), Anc, Al, Cands, Ercs, Acc)
+            )
+    end.
+
+%% Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
+%% shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
+%% (`xa-air-h2l-fp-resolve`).
+xa_air_h2l_fp_clash(P, Q, Anc, Al, Cands, Ercs, Acc) ->
+    Pm = xa_sb_get_val(P, Anc),
+    Ap = case (Pm =:= nil orelse Pm =:= []) of
+        true -> [P];
+        false -> maps:keys(Pm)
+    end,
+    Aq = case al_null(xa_sb_get_val(Q, Anc)) of
+        true -> xa_sb_put(Q, true, #{});
+        false -> xa_sb_get_val(Q, Anc)
+    end,
+    case (P =:= Q) of
+        true -> al_cons(xa_sb_put(P, true, al_car(Acc)), al_cdr(Acc));
+        false ->
+            xa_air_h2l_fp_al_clash(
+                Ap,
+                maps:keys(Aq),
+                Al,
+                Cands,
+                Ercs,
+                xa_air_h2l_fp_resolve(xa_air_h2l_fp_inter(Ap, Aq, nil), Cands, Ercs, Acc)
+            )
+    end.
+
+%% Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
+xa_air_h2l_fp_al_clash(Us, Vs, Al, Cands, Ercs, Acc) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fp_al_clash(
+                al_cdr(Us),
+                Vs,
+                Al,
+                Cands,
+                Ercs,
+                xa_air_h2l_fp_al_clash1(al_car(Us), Vs, Al, Cands, Ercs, Acc)
+            )
+    end.
+
+%% Resolve the origins of each loop-region alias between `u` and a name of `vs`.
+xa_air_h2l_fp_al_clash1(U, Vs, Al, Cands, Ercs, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> Acc;
+        false ->
+            Os = xa_air_h2l_fp_al_get(Al, U, al_car(Vs)),
+            xa_air_h2l_fp_al_clash1(
+                U,
+                al_cdr(Vs),
+                Al,
+                Cands,
+                Ercs,
+                case (Os =:= nil orelse Os =:= []) of
+                    true -> Acc;
+                    false -> xa_air_h2l_fp_resolve(maps:keys(Os), Cands, Ercs, Acc)
+                end
+            )
+    end.
+
+%% Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
+%% a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
+%% its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
+xa_air_h2l_fp_resolve(Xs, Cands, Ercs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case (not al_truthy(xa_sb_has_p(al_car(Xs), Cands))) of
+            true -> xa_air_h2l_fp_resolve(
+                al_cdr(Xs),
+                Cands,
+                Ercs,
+                al_cons(al_car(Acc), xa_sb_put(al_car(Xs), true, al_cdr(Acc)))
+            );
+            false -> case al_truthy(xa_sb_has_p(al_car(Xs), Ercs)) of
+                true -> xa_air_h2l_fp_resolve(al_cdr(Xs), Cands, Ercs, Acc);
+                false -> xa_air_h2l_fp_resolve(
+                    al_cdr(Xs),
+                    Cands,
+                    Ercs,
+                    al_cons(xa_sb_put(al_car(Xs), true, al_car(Acc)), al_cdr(Acc))
+                )
+            end
+        end
+    end.
+
+%% The names of `xs` that set `m` holds, prepended to `acc`.
+xa_air_h2l_fp_inter(Xs, M, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case al_truthy(xa_sb_has_p(al_car(Xs), M)) of
+            true -> xa_air_h2l_fp_inter(al_cdr(Xs), M, al_cons(al_car(Xs), Acc));
+            false -> xa_air_h2l_fp_inter(al_cdr(Xs), M, Acc)
+        end
+    end.
+
+%% The names of `xs` other than `p`, prepended to `acc`.
+xa_air_h2l_fp_drop_name(P, Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case (P =:= al_car(Xs)) of
+            true -> xa_air_h2l_fp_drop_name(P, al_cdr(Xs), Acc);
+            false -> xa_air_h2l_fp_drop_name(P, al_cdr(Xs), al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Map each name of `ps` to its ancestor set along the reverse nil-flow edges `rdeps` (itself included).
+xa_air_h2l_fp_anc_map(Ps, Rdeps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false -> case al_truthy(xa_sb_has_p(al_car(Ps), Acc)) of
+            true -> xa_air_h2l_fp_anc_map(al_cdr(Ps), Rdeps, Acc);
+            false -> xa_air_h2l_fp_anc_map(
+                al_cdr(Ps),
+                Rdeps,
+                xa_sb_put(al_car(Ps), xa_air_h2l_fp_anc([al_car(Ps)], Rdeps, #{}), Acc)
+            )
+        end
+    end.
+
+%% The names reachable from the names of `stk` along `rdeps`, as a set.
+xa_air_h2l_fp_anc(Stk, Rdeps, Seen) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Seen;
+        false -> case al_truthy(xa_sb_has_p(al_car(Stk), Seen)) of
+            true -> xa_air_h2l_fp_anc(al_cdr(Stk), Rdeps, Seen);
+            false -> xa_air_h2l_fp_anc(
+                xa_rev_prepend(xa_sb_get_val(al_car(Stk), Rdeps), al_cdr(Stk)),
+                Rdeps,
+                xa_sb_put(al_car(Stk), true, Seen)
+            )
+        end
+    end.
+
+%% Edge records `(src dst args)` of the function: source and target block names and the argument operands after
+%% `subst`.
+xa_air_h2l_fp_edges(Blocks, B, Nb, Subst, Acc) ->
     case (B >= Nb) of
-        true -> al_cons(al_cons(Bad, Deps), Rets);
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            xa_air_h2l_fp_edges(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Subst,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> Acc;
+                    false ->
+                        xa_air_h2l_fp_edges_ops(
+                            xa_air_h2l_subst_ops(xa_air_term_args(Term), Subst),
+                            xa_air_blk_name(Blk),
+                            Acc
+                        )
+                end
+            )
+    end.
+
+%% Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`.
+xa_air_h2l_fp_edges_ops(Ops, Sn, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'blk-ref')) of
+            true -> xa_air_h2l_fp_edges_ops(
+                al_cdr(Ops),
+                Sn,
+                al_cons([Sn, al_nth(1, al_car(Ops)), al_nth(2, al_car(Ops))], Acc)
+            );
+            false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'sw-arm')) of
+                true -> xa_air_h2l_fp_edges_ops(al_cons(al_nth(2, al_car(Ops)), al_cdr(Ops)), Sn, Acc);
+                false -> xa_air_h2l_fp_edges_ops(al_cdr(Ops), Sn, Acc)
+            end
+        end
+    end.
+
+%% `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
+%% prepended to `acc`.
+xa_air_h2l_fp_edge_pairs(Ps, Args, Cands, Acc) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+        true -> Acc;
+        false ->
+            xa_air_h2l_fp_edge_pairs(
+                al_cdr(Ps),
+                al_cdr(Args),
+                Cands,
+                case (al_truthy(xa_sb_has_p(al_nth(0, al_car(Ps)), Cands)) andalso
+                    (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                    true -> al_cons(al_cons(al_nth(0, al_car(Ps)), xa_air_v_op_arg1(al_car(Args))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Reverse nil-flow edges into final-region blocks, `q -> (v ...)`: a value `v` that may carry a `nil` memo (`ncap`:
+%% a candidate or an elidable box producer) passed to candidate parameter `q`, unless the source block re-boxes `v`
+%% first (it then passes that box as the memo). These blocks run at most once per call, so the edges are exact.
+xa_air_h2l_fp_rdeps(Es, Bpm, Er, Cands, Ncap, Mat, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false ->
+            E = al_car(Es),
+            xa_air_h2l_fp_rdeps(
+                al_cdr(Es),
+                Bpm,
+                Er,
+                Cands,
+                Ncap,
+                Mat,
+                case al_truthy(xa_sb_has_p(al_nth(1, E), Er)) of
+                    true ->
+                        xa_air_h2l_fp_rdeps_pairs(
+                            xa_air_h2l_fp_edge_pairs(xa_sb_get_val(al_nth(1, E), Bpm), al_nth(2, E), Cands, nil),
+                            Ncap,
+                            xa_sb_get_val(al_nth(0, E), Mat),
+                            Acc
+                        );
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes).
+xa_air_h2l_fp_rdeps_pairs(Prs, Ncap, Rb, Acc) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> Acc;
+        false -> case (al_truthy(xa_sb_has_p(al_cdr(al_car(Prs)), Ncap)) andalso
+            (not al_truthy(xa_air_h2l_fp_name_in_p(al_cdr(al_car(Prs)), Rb)))) of
+            true -> xa_air_h2l_fp_rdeps_pairs(
+                al_cdr(Prs),
+                Ncap,
+                Rb,
+                xa_sb_put(
+                    al_car(al_car(Prs)),
+                    al_cons(al_cdr(al_car(Prs)), xa_sb_get_val(al_car(al_car(Prs)), Acc)),
+                    Acc
+                )
+            );
+            false -> xa_air_h2l_fp_rdeps_pairs(al_cdr(Prs), Ncap, Rb, Acc)
+        end
+    end.
+
+%% Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
+xa_air_h2l_fp_al_get(Al, X, Y) ->
+    xa_sb_get_val(Y, xa_sb_get_val(X, Al)).
+
+%% Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
+xa_air_h2l_fp_al_add(Al, X, Y, Os) ->
+    Old = xa_air_h2l_fp_al_get(Al, X, Y),
+    Nw = xa_air_h2l_fp_set_add(
+        maps:keys(Os),
+        case (Old =:= nil orelse Old =:= []) of
+            true -> #{};
+            false -> Old
+        end
+    ),
+    case ((not (Old =:= nil orelse Old =:= [])) andalso (al_len(Nw) =:= al_len(Old))) of
+        true -> [Al];
+        false ->
+            Al1 = xa_sb_put(X, xa_sb_put(Y, Nw, xa_sb_get_val(X, Al)), Al),
+            al_cons(xa_sb_put(Y, xa_sb_put(X, Nw, xa_sb_get_val(Y, Al1)), Al1), true)
+    end.
+
+%% One pass of the loop-region may-alias analysis over the edges `es` into non-final blocks. Values that may carry a
+%% `nil` memo alias (hold one elided box at once) as follows: two candidate parameters of the target when their edge
+%% arguments are one value or alias, and a parameter and a value live at the target (defined in a strict dominator,
+%% `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
+%% so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
+%% the origins of the shared box. Returns `(al . changed)`.
+xa_air_h2l_fp_al_pass(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, Al, Changed) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> al_cons(Al, Changed);
+        false ->
+            Tn = al_nth(1, al_car(Es)),
+            Prs = case al_truthy(xa_sb_has_p(Tn, Er)) of
+                true -> nil;
+                false -> xa_air_h2l_fp_edge_pairs(xa_sb_get_val(Tn, Bpm), al_nth(2, al_car(Es)), Cands, nil)
+            end,
+            R = xa_air_h2l_fp_al_edge(Prs, Prs, Ncap, Dmap, maps:get(Tn, Blkidx, nil), Idom, Al, nil),
+            xa_air_h2l_fp_al_pass(
+                al_cdr(Es),
+                Bpm,
+                Er,
+                Cands,
+                Ncap,
+                Dmap,
+                Blkidx,
+                Idom,
+                al_car(R),
+                case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R) end
+            )
+    end.
+
+%% Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`).
+xa_air_h2l_fp_al_edge(Ps, Prs, Ncap, Dmap, Ti, Idom, Al, Changed) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Al, Changed);
+        false ->
+            Y = al_car(al_car(Ps)),
+            A = al_cdr(al_car(Ps)),
+            R1 = xa_air_h2l_fp_al_r1(Y, A, Prs, Ncap, Al, Changed),
+            Am = xa_sb_get_val(A, al_car(R1)),
+            Zs = case (not al_truthy(xa_sb_has_p(A, Ncap))) of
+                true -> nil;
+                false -> case (Am =:= nil orelse Am =:= []) of
+                    true -> [A];
+                    false -> al_cons(A, maps:keys(Am))
+                end
+            end,
+            R2 = xa_air_h2l_fp_al_r2(Y, A, Zs, Prs, Dmap, Ti, Idom, al_car(R1), al_cdr(R1)),
+            xa_air_h2l_fp_al_edge(al_cdr(Ps), Prs, Ncap, Dmap, Ti, Idom, al_car(R2), al_cdr(R2))
+    end.
+
+%% Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
+xa_air_h2l_fp_al_r1(Y, A, Qs, Ncap, Al, Changed) ->
+    case (Qs =:= nil orelse Qs =:= []) of
+        true -> al_cons(Al, Changed);
+        false ->
+            A2 = al_cdr(al_car(Qs)),
+            Os = case (Y =:= al_car(al_car(Qs))) of
+                true -> nil;
+                false -> case (A =:= A2) of
+                    true -> case al_truthy(xa_sb_has_p(A, Ncap)) of
+                        true -> xa_sb_put(A, true, #{});
+                        false -> nil
+                    end;
+                    false -> xa_air_h2l_fp_al_get(Al, A, A2)
+                end
+            end,
+            R = case (Os =:= nil orelse Os =:= []) of
+                true -> [Al];
+                false -> xa_air_h2l_fp_al_add(Al, Y, al_car(al_car(Qs)), Os)
+            end,
+            xa_air_h2l_fp_al_r1(
+                Y,
+                A,
+                al_cdr(Qs),
+                Ncap,
+                al_car(R),
+                case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R) end
+            )
+    end.
+
+%% Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
+%% live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
+xa_air_h2l_fp_al_r2(Y, A, Zs, Prs, Dmap, Ti, Idom, Al, Changed) ->
+    case (Zs =:= nil orelse Zs =:= []) of
+        true -> al_cons(Al, Changed);
+        false ->
+            Z = al_car(Zs),
+            D = xa_sb_get_val(Z, Dmap),
+            Os = case ((D =:= nil orelse D =:= []) orelse
+                (Ti =:= nil orelse Ti =:= []) orelse
+                (D =:= Ti) orelse
+                (not al_truthy(xa_air_v_dom_p(D, Ti, Idom))) orelse
+                al_truthy(xa_air_h2l_fp_pair_name_p(Z, Prs))) of
+                true -> nil;
+                false -> case (Z =:= A) of
+                    true -> xa_sb_put(A, true, #{});
+                    false -> xa_air_h2l_fp_al_get(Al, A, Z)
+                end
+            end,
+            R = case (Os =:= nil orelse Os =:= []) of
+                true -> [Al];
+                false -> xa_air_h2l_fp_al_add(Al, Y, Z, Os)
+            end,
+            xa_air_h2l_fp_al_r2(
+                Y,
+                A,
+                al_cdr(Zs),
+                Prs,
+                Dmap,
+                Ti,
+                Idom,
+                al_car(R),
+                case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R) end
+            )
+    end.
+
+%% True when `z` is the parameter of some `(param . arg)` pair of `prs`.
+xa_air_h2l_fp_pair_name_p(Z, Prs) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> nil;
+        false -> case (Z =:= al_car(al_car(Prs))) of
+            true -> true;
+            false -> xa_air_h2l_fp_pair_name_p(Z, al_cdr(Prs))
+        end
+    end.
+
+%% The loop-region may-alias facts: `xa-air-h2l-fp-al-pass` iterated to its fixpoint (facts and origins only grow).
+xa_air_h2l_fp_al_fix(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, Al) ->
+    R = xa_air_h2l_fp_al_pass(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, Al, nil),
+    case al_truthy(al_cdr(R)) of
+        true -> xa_air_h2l_fp_al_fix(Es, Bpm, Er, Cands, Ncap, Dmap, Blkidx, Idom, al_car(R));
+        false -> al_car(R)
+    end.
+
+%% Block index of each candidate parameter, added to `dmap` (which holds the box producers' blocks), and the set of
+%% candidates whose block is in the final region. Returns `(dmap . ercs)`.
+xa_air_h2l_fp_cand_blks(Blocks, B, Nb, Cands, Er, Dmap, Ercs) ->
+    case (B >= Nb) of
+        true -> al_cons(Dmap, Ercs);
+        false ->
+            Blk = al_at(Blocks, B),
+            R = xa_air_h2l_fp_cand_blk_ps(
+                xa_air_blk_params(Blk),
+                B,
+                xa_sb_has_p(xa_air_blk_name(Blk), Er),
+                Cands,
+                Dmap,
+                Ercs
+            ),
+            xa_air_h2l_fp_cand_blks(Blocks, al_wrap((B + 1)), Nb, Cands, Er, al_car(R), al_cdr(R))
+    end.
+
+%% Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`).
+xa_air_h2l_fp_cand_blk_ps(Ps, B, InEr, Cands, Dmap, Ercs) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Dmap, Ercs);
+        false -> case al_truthy(xa_sb_has_p(al_nth(0, al_car(Ps)), Cands)) of
+            true -> xa_air_h2l_fp_cand_blk_ps(
+                al_cdr(Ps),
+                B,
+                InEr,
+                Cands,
+                xa_sb_put(al_nth(0, al_car(Ps)), B, Dmap),
+                case al_truthy(InEr) of
+                    true -> xa_sb_put(al_nth(0, al_car(Ps)), true, Ercs);
+                    false -> Ercs
+                end
+            );
+            false -> xa_air_h2l_fp_cand_blk_ps(al_cdr(Ps), B, InEr, Cands, Dmap, Ercs)
+        end
+    end.
+
+%% Resolve the box events of the event blocks `us` (`xa-air-h2l-fp-mat-bad`); `pdef` maps each elidable box producer to
+%% its block. Returns `(bad . mbox)`: `bad` extended with the candidates that stay boxed, and the producers that keep
+%% their box.
+xa_air_h2l_fp_ev_bad(Us, Mat, R1, Blocks, Nb, Blkidx, Bpm, Er, Subst, Cands, Pdef, Bad) ->
+    Es = xa_air_h2l_fp_edges(Blocks, 0, Nb, Subst, nil),
+    Ncap = xa_air_h2l_fp_set_add(maps:keys(Pdef), xa_air_h2l_fp_set_add(maps:keys(Cands), #{})),
+    Cb = xa_air_h2l_fp_cand_blks(
+        Blocks,
+        0,
+        Nb,
+        Cands,
+        Er,
+        xa_air_h2l_merge_maps(maps:keys(Pdef), Pdef, #{}),
+        #{}
+    ),
+    Anc = xa_air_h2l_fp_anc_map(
+        xa_air_h2l_fp_evs_of(Us, Mat, R1, nil),
+        xa_air_h2l_fp_rdeps(Es, Bpm, Er, Cands, Ncap, Mat, #{}),
+        #{}
+    ),
+    Al = xa_air_h2l_fp_al_fix(
+        Es,
+        Bpm,
+        Er,
+        Cands,
+        Ncap,
+        al_car(Cb),
+        Blkidx,
+        al_nth(2, xa_air_opt_blks_pri(Blocks, Blkidx)),
+        #{}
+    ),
+    xa_air_h2l_fp_mat_bad(
+        Us,
+        Mat,
+        R1,
+        Anc,
+        Al,
+        Cands,
+        al_cdr(Cb),
+        Blocks,
+        Blkidx,
+        Er,
+        al_cons(Bad, #{})
+    ).
+
+%% True when name `p` occurs in list `xs`.
+xa_air_h2l_fp_name_in_p(P, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (P =:= al_car(Xs)) of
+            true -> true;
+            false -> xa_air_h2l_fp_name_in_p(P, al_cdr(Xs))
+        end
+    end.
+
+%% Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value
+%% `ret` returns, `r1` maps each such block to the candidate it returns, and `mat` maps each final-region (`er`) block
+%% to the candidates it uses boxed. Such a block runs at most once per call, so it re-boxes the raw value there (once,
+%% reusing the memo) instead of keeping the parameter boxed on every iteration.
+xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Er, Bad, Deps, Rets, Mat, R1) ->
+    case (B >= Nb) of
+        true -> [Bad, Deps, Rets, Mat, R1];
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
-            Bad1 = xa_air_h2l_fp_scan_insts(Insts, 0, al_len(Insts), Subst, Valtbl, Cands, Kmap, Bad),
             Term = xa_air_blk_term(Blk),
             Targs = case (Term =:= nil orelse Term =:= []) of
                 true -> nil;
@@ -1503,10 +2217,28 @@ xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Dep
                 true -> "";
                 false -> al_str(xa_air_term_op(Term))
             end,
+            ExitP = xa_sb_has_p(xa_air_blk_name(Blk), Er),
+            Bad1 = xa_air_h2l_fp_scan_insts(
+                Insts,
+                0,
+                al_len(Insts),
+                Subst,
+                Valtbl,
+                Cands,
+                Kmap,
+                case al_truthy(ExitP) of
+                    true -> #{};
+                    false -> Bad
+                end
+            ),
             Ret1 = ((Top =:= "ret") andalso
                 (is_list(Targs) andalso Targs =/= []) andalso
                 al_null(al_cdr(Targs)) andalso
                 (xa_air_v_op_tag(al_car(Targs)) =:= var)),
+            Rv = case al_truthy(Ret1) of
+                true -> xa_air_v_op_arg1(al_car(Targs));
+                false -> nil
+            end,
             R = case (Term =:= nil orelse Term =:= []) of
                 true -> al_cons(Bad1, Deps);
                 false -> case al_truthy(Ret1) of
@@ -1517,6 +2249,10 @@ xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Dep
                     end
                 end
             end,
+            Bm = case al_truthy(ExitP) of
+                true -> al_car(R);
+                false -> nil
+            end,
             xa_air_h2l_fp_scan_blks(
                 Blocks,
                 al_wrap((B + 1)),
@@ -1526,13 +2262,39 @@ xa_air_h2l_fp_scan_blks(Blocks, B, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Bad, Dep
                 Cands,
                 Kmap,
                 Bpm,
-                al_car(R),
+                Er,
+                case al_truthy(ExitP) of
+                    true -> Bad;
+                    false -> al_car(R)
+                end,
                 al_cdr(R),
                 case al_truthy(Ret1) of
-                    true -> xa_sb_put(xa_air_v_op_arg1(al_car(Targs)), true, Rets);
+                    true -> xa_sb_put(Rv, true, Rets);
                     false -> Rets
+                end,
+                case ((Bm =:= nil orelse Bm =:= []) orelse (al_len(Bm) =:= 0)) of
+                    true -> Mat;
+                    false -> xa_sb_put(xa_air_blk_name(Blk), maps:keys(Bm), Mat)
+                end,
+                case (al_truthy(Ret1) andalso al_truthy(xa_sb_has_p(Rv, Cands))) of
+                    true -> xa_sb_put(xa_air_blk_name(Blk), Rv, R1);
+                    false -> R1
                 end
             )
+    end.
+
+%% Add every candidate some exit block re-boxes to the set `acc` (those parameters carry a memo).
+xa_air_h2l_fp_mat_cands(Ks, Mat, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_air_h2l_fp_mat_cands(al_cdr(Ks), Mat, xa_air_h2l_fp_set_add(xa_sb_get_val(al_car(Ks), Mat), Acc))
+    end.
+
+%% Add the names of a list to a set.
+xa_air_h2l_fp_set_add(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_air_h2l_fp_set_add(al_cdr(Xs), xa_sb_put(al_car(Xs), true, Acc))
     end.
 
 %% Candidates that are neither bad nor (transitively) passed to a dropped candidate parameter.
@@ -1630,23 +2392,36 @@ xa_air_h2l_fp_only_kept(Names, Keep, Acc) ->
             )
     end.
 
-%% The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
-%% when at least one candidate needs edge-use analysis.
+%% The f64 block parameters to unbox, the subset needing a memo (returned or re-boxed by an exit block), the
+%% block-parameter index, the exit-block re-box map and the box producers that must keep their box (see
+%% `xa-air-h2l-fp-mat-bad`; `pdef` maps each elidable producer to its block). Build the index only when at least one
+%% candidate needs edge-use analysis, and run the box-event analysis only when some block boxes a candidate (`us`).
 % local
-xa_air_h2l_fp_select(Blocks, Nb, Escan, Kmap, Subst, Valtbl) ->
+xa_air_h2l_fp_select(Blocks, Nb, Blkidx, Escan, Kmap, Subst, Valtbl, Pdef) ->
     Cands = xa_air_h2l_fp_cands(Blocks, 1, Nb, al_car(Escan), al_cdr(Escan), Kmap, #{}),
     case (al_len(Cands) =:= 0) of
-        true -> [Cands, #{}, nil];
+        true -> [Cands, #{}, nil, #{}, #{}];
         false ->
             Bpm = xa_air_h2l_fp_bparams(Blocks, 0, Nb, #{}),
-            R = xa_air_h2l_fp_scan_blks(Blocks, 0, Nb, Subst, Valtbl, Cands, Kmap, Bpm, #{}, #{}, #{}),
-            Deps = al_cdr(al_car(R)),
-            Keep = xa_air_h2l_fp_prune_fix(Deps, xa_air_h2l_fp_keep(maps:keys(Cands), al_car(al_car(R)), Deps, #{})),
+            Er = xa_air_h2l_fp_er(Blocks, Nb, al_cdr(Escan), #{}),
+            R = xa_air_h2l_fp_scan_blks(Blocks, 0, Nb, Subst, Valtbl, Cands, Kmap, Bpm, Er, #{}, #{}, #{}, #{}, #{}),
+            Deps = al_nth(1, R),
+            Mat = al_nth(3, R),
+            R1 = al_nth(4, R),
+            Us = maps:keys(xa_air_h2l_fp_set_add(maps:keys(R1), xa_air_h2l_fp_set_add(maps:keys(Mat), #{}))),
+            Bm = case (Us =:= nil orelse Us =:= []) of
+                true -> al_cons(al_nth(0, R), #{});
+                false -> xa_air_h2l_fp_ev_bad(Us, Mat, R1, Blocks, Nb, Blkidx, Bpm, Er, Subst, Cands, Pdef, al_nth(0, R))
+            end,
+            Keep = xa_air_h2l_fp_prune_fix(Deps, xa_air_h2l_fp_keep(maps:keys(Cands), al_car(Bm), Deps, #{})),
             Names = maps:keys(Keep),
+            Need = xa_air_h2l_fp_mat_cands(maps:keys(Mat), Mat, al_nth(2, R)),
             [
                 Keep,
-                xa_air_h2l_fp_memo_fix(Names, Deps, Keep, xa_air_h2l_fp_only_kept(maps:keys(al_cdr(R)), Keep, #{})),
-                Bpm
+                xa_air_h2l_fp_memo_fix(Names, Deps, Keep, xa_air_h2l_fp_only_kept(maps:keys(Need), Keep, #{})),
+                Bpm,
+                Mat,
+                al_cdr(Bm)
             ]
     end.
 
@@ -1832,6 +2607,52 @@ xa_air_h2l_fp_close(Term, Conv, Bpm, St) ->
         end
     end.
 
+%% Re-box, at the top of an exit block, each unboxed parameter of `ps` it uses boxed (see `xa-air-h2l-fp-mat-one`).
+xa_air_h2l_fp_mat_blk(Ps, Conv, St) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> St;
+        false -> case al_truthy(xa_sb_has_p(al_car(Ps), Conv)) of
+            true -> xa_air_h2l_fp_mat_blk(
+                al_cdr(Ps),
+                Conv,
+                xa_air_h2l_fp_mat_one(al_car(Ps), xa_sb_get_val(al_car(Ps), Conv), St)
+            );
+            false -> xa_air_h2l_fp_mat_blk(al_cdr(Ps), Conv, St)
+        end
+    end.
+
+%% Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
+%% identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
+%% consumers keep the raw register through `f64-unbox-map`.
+xa_air_h2l_fp_mat_one(P, C, St) ->
+    Src = xa_air_h2l_st_src(St),
+    R = case al_null(al_cdr(C)) of
+        true -> xa_air_h2l_box_f64_to(al_car(C), nil, nil, nil, St);
+        false ->
+            Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[var, al_cdr(C)]], St),
+            Cr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Wr)], ['imm-i', 7]], al_cdr(Wr)),
+            Brb = xa_air_h2l_fresh_blk(al_cdr(Cr)),
+            Brj = xa_air_h2l_fresh_blk(al_cdr(Brb)),
+            Jv = xa_air_h2l_fresh_val(al_cdr(Brj)),
+            St1 = xa_air_h2l_close_blk(
+                xa_air_h2l_br_term(al_car(Cr), al_car(Brb), nil, al_car(Brj), [al_cdr(C)], Src),
+                al_cdr(Jv)
+            ),
+            Bxr = xa_air_h2l_box_f64_to(al_car(C), nil, nil, nil, xa_air_h2l_open_blk(al_car(Brb), nil, nil, St1)),
+            St2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Brj), [al_car(Bxr)], Src), al_cdr(Bxr)),
+            al_cons(al_car(Jv), xa_air_h2l_open_blk(al_car(Brj), [[al_car(Jv), "val", nil]], nil, St2))
+    end,
+    St3 = al_cdr(R),
+    St4 = xa_air_h2l_st_set_kinds(
+        St3,
+        xa_sb_put(al_car(R), "f64", xa_air_h2l_st_kmap(St3)),
+        xa_air_h2l_st_dkmap(St3)
+    ),
+    xa_air_h2l_st_set_f64map(
+        xa_air_h2l_st_set_subst(St4, xa_sb_put(P, al_car(R), xa_air_h2l_st_subst(St4))),
+        xa_sb_put(al_car(R), al_car(C), xa_air_h2l_st_f64map(St4))
+    ).
+
 %% Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
 xa_air_h2l_insts_loop(Insts, I, N, Valtbl, Blocks, St) ->
     case (I >= N) of
@@ -1848,7 +2669,8 @@ xa_air_h2l_insts_loop(Insts, I, N, Valtbl, Blocks, St) ->
     end.
 
 %% Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
-%% registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
+%% registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
+%% exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
 xa_air_h2l_blks_loop(Blocks, B, Nb, Valtbl, Fp, Seed, St) ->
     case (B >= Nb) of
         true -> St;
@@ -1864,9 +2686,21 @@ xa_air_h2l_blks_loop(Blocks, B, Nb, Valtbl, Fp, Seed, St) ->
             Insts = xa_air_blk_insts(Blk),
             Term = xa_air_blk_term(Blk),
             St0 = xa_air_h2l_open_blk(Bname, Bparams, Battrs, xa_air_h2l_vs_enter(B, St)),
-            St1 = case (B =:= 0) of
+            St1a = case (B =:= 0) of
                 true -> xa_air_h2l_st_set_f64map(St0, Seed);
                 false -> St0
+            end,
+            Mats = case (Fp =:= nil orelse Fp =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Bname, al_nth(3, Fp))
+            end,
+            St1 = case (Mats =:= nil orelse Mats =:= []) of
+                true -> St1a;
+                false -> xa_air_h2l_fp_mat_blk(Mats, al_nth(0, Fp), St1a)
+            end,
+            Bvt = case (Mats =:= nil orelse Mats =:= []) of
+                true -> Valtbl;
+                false -> xa_air_h2l_fp_mat_vt(Mats, xa_air_h2l_st_subst(St1), Valtbl)
             end,
             Vs1 = xa_air_h2l_st_vs(St1),
             Fz = case (Vs1 =:= nil orelse Vs1 =:= []) of
@@ -1887,19 +2721,35 @@ xa_air_h2l_blks_loop(Blocks, B, Nb, Valtbl, Fp, Seed, St) ->
                                 Fz,
                                 xa_air_h2l_vs_leave(
                                     B,
-                                    xa_air_h2l_insts_loop(Insts, 0, al_wrap((al_len(Insts) - 1)), Valtbl, Blocks, St1)
+                                    xa_air_h2l_insts_loop(Insts, 0, al_wrap((al_len(Insts) - 1)), Bvt, Blocks, St1)
                                 )
                             ),
                             xa_air_h2l_st_subst(St)
                         )
                     );
-                false -> xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Fp, Seed, Insts, Term, St1, St)
+                false -> xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Seed, Insts, Term, St1, St)
             end
     end.
 
-%% Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue.
-xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Fp, Seed, Insts, Term, St1, St) ->
-    St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Valtbl, Blocks, St1)),
+%% Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
+%% parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
+xa_air_h2l_fp_mat_vt(Ps, Subst, Valtbl) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Valtbl;
+        false -> case al_truthy(xa_sb_has_p(al_car(Ps), Subst)) of
+            true -> xa_air_h2l_fp_mat_vt(
+                al_cdr(Ps),
+                Subst,
+                al_put(Valtbl, xa_sb_get_val(al_car(Ps), Subst), maps:get(al_car(Ps), Valtbl, nil))
+            );
+            false -> xa_air_h2l_fp_mat_vt(al_cdr(Ps), Subst, Valtbl)
+        end
+    end.
+
+%% Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
+%% `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
+xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Seed, Insts, Term, St1, St) ->
+    St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Bvt, Blocks, St1)),
     Nterm = case (Term =:= nil orelse Term =:= []) of
         true -> nil;
         false ->
@@ -4296,15 +5146,15 @@ xa_air_h2l_fn_with_data(Fn, DataMap) ->
         true -> al_car(Sr);
         false -> xa_air_h2l_vs_merge_subst(maps:keys(al_car(Vsr)), al_car(Vsr), al_car(Sr))
     end,
+    Finfo = xa_air_h2l_f64_sites(lists:reverse(al_nth(2, Sr)), Valtbl, Blocks, Subst0, Kmap1, #{}, nil, #{}),
     Fsel = case al_truthy(HasReg) of
-        true -> [#{}, #{}, nil];
-        false -> xa_air_h2l_fp_select(Blocks, Nb, Escan, Kmap1, Subst0, Valtbl)
+        true -> [#{}, #{}, nil, #{}, #{}];
+        false -> xa_air_h2l_fp_select(Blocks, Nb, Blkidx, Escan, Kmap1, Subst0, Valtbl, al_car(Finfo))
     end,
     Conv0 = al_car(Fsel),
     Bpm = al_nth(2, Fsel),
-    Finfo = xa_air_h2l_f64_sites(lists:reverse(al_nth(2, Sr)), Valtbl, Blocks, Subst0, Kmap1, #{}, nil, #{}),
     Pbox = al_nth(2, Finfo),
-    ElideM = xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst0, Kmap1, Conv0, Bpm, Finfo),
+    ElideM = xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, Subst0, Kmap1, Conv0, Bpm, Finfo, al_nth(4, Fsel)),
     St0a = xa_air_h2l_st_set_elidebox(
         xa_air_h2l_st_set_kinds(
             xa_air_h2l_mk_st(xa_air_h2l_reserve_params(Fparams, Valtbl), Blkidx, Subst0),
@@ -4343,7 +5193,7 @@ xa_air_h2l_fn_with_data(Fn, DataMap) ->
     end,
     Fp = case (Fpn =:= nil orelse Fpn =:= []) of
         true -> nil;
-        false -> [al_car(al_car(Fpn)), al_cdr(al_car(Fpn)), Bpm]
+        false -> [al_car(al_car(Fpn)), al_cdr(al_car(Fpn)), Bpm, al_nth(3, Fsel)]
     end,
     St0 = case (Fpn =:= nil orelse Fpn =:= []) of
         true -> St0b;

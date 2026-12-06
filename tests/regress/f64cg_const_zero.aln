@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Unboxed f64 constants: +0.0 may become a register zero idiom but -0.0 must keep its sign bit; every other literal
+;; (subnormal, huge, negative, inside loops and joins) must keep its exact bits.
+(def- fresh ((n i64)) -> !f64-vec (f64-vec-make n 0.0))
+;; Adds and multiplies by constants whose sign of zero is observable: -0 + +0 = +0, -0 + -0 = -0, x * -0 flips.
+(def- zeros ((x f64)) -> list
+  (list (f64+ x 0.0) (f64+ x -0.0) (f64* x 0.0) (f64* x -0.0) (f64- x 0.0) (f64- x -0.0) (f64- 0.0 x) (f64- -0.0 x)
+        (f64/ 1.0 (f64* x -0.0)) (f64/ 1.0 (f64+ x -0.0))))
+;; Fills lanes with a constant chosen by a join, including -0.0 and a subnormal.
+(def- fill-k ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (fill-k (f64-vec-set v i (cond ((fx= (fxmod i 4) 0) -0.0) ((fx= (fxmod i 4) 1) 5e-324)
+                                   ((fx= (fxmod i 4) 2) -1.0e308) (t 0.1)))
+      (fx+ i 1) n)))
+;; Loop accumulating with constant operands each iteration (constants stay correct when kept in-loop).
+(def- poly ((i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (poly (fx+ i 1) n (f64+ (f64* acc 0.5) (f64- 0.25 -0.125)))))
+(def- sum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) acc (sum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+(def- strs ((v f64-vec) (i i64) (acc list)) -> list
+  (if (fx>= i 4) (reverse acc) (strs v (fx+ i 1) (cons (f64->str (f64-vec-ref v i)) acc))))
+(def main ()
+  (let ((v (fill-k (fresh 8) 0 8)))
+    (list (zeros -0.0) (zeros 0.0) (zeros 2.5) (strs v 0 nil) (sum v 0 -0.0) (poly 0 60 0.0)
+          (f64* 5e-324 0.5) (f64* 5e-324 1.5) (f64+ 2.2250738585072014e-308 -2.225073858507201e-308)
+          (f64* 1.0e308 10.0) (f64- 0.0 (f64* 1.0e308 10.0)) (f64/ -0.0 1.0e308))))
