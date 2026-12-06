@@ -1088,48 +1088,51 @@ export function xaDwMinPos(a: unknown, b: unknown): unknown {
 
 /**
  * Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
- * v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
- * (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
- * (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
+ * v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+ * (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+ * definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
  */
-export function xaDwRtEntries(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaDwRtEntries(s: unknown, i: unknown, n: unknown, a64: unknown, acc: unknown): unknown {
   const r = stringFind(s, "routine \"", i);
-  const l = stringFind(s, "(label \"", i);
+  const l = (al_truthy(a64) ? -1n : stringFind(s, "(label \"", i));
+  const a = (al_truthy(a64) ? stringFind(s, "\n    (list 'lbl \"", i) : -1n);
+  const c = (al_truthy(a64) ? stringFind(s, "(cons '(lbl \"", i) : -1n);
   const d = stringFind(s, "(def rt_", i);
   const u = stringFind(s, "(defun ", i);
   const k = stringFind(s, "(defun-local ", i);
-  const j = xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), d), xaDwMinPos(u, k));
+  const j = xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), xaDwMinPos(a, c)), xaDwMinPos(d, xaDwMinPos(u, k)));
   if ((j < 0n)) {
     return reverse(acc);
   } else if (((j === d) || (j === u) || (j === k))) {
     const b = al_wrap((j + ((j === d) ? 5n : ((j === u) ? 7n : 13n))));
     const e = ((b < n) ? xaStdScanAtom(s, al_wrap((b + 1n)), n) : b);
-    return xaDwRtEntries(s, e, n, (((b >= n) || al_truthy(xaStdIsDelim(al_at(s, b)))) ? acc : cons(cons(al_sub(s, b, e), j), acc)));
+    return xaDwRtEntries(s, e, n, a64, (((b >= n) || al_truthy(xaStdIsDelim(al_at(s, b)))) ? acc : cons(cons(al_sub(s, b, e), j), acc)));
   } else {
     const q = al_wrap((stringFind(s, "\"", j) + 1n));
     const e = stringFind(s, "\"", q);
+    const off = ((j === a) ? al_wrap((j + 1n)) : j);
     if ((e < 0n)) {
       return reverse(acc);
     } else {
-      return xaDwRtEntries(s, al_wrap((e + 1n)), n, cons(cons(al_sub(s, q, e), j), acc));
+      return xaDwRtEntries(s, al_wrap((e + 1n)), n, a64, cons(cons(al_sub(s, q, e), off), acc));
     }
   }
 }
 
 /**
- * Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
- * replaces an earlier one, as `xa-dw-lines-map` adds them).
+ * Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+ * (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
  */
-export function xaDwScanRtSource(s: unknown, file: unknown, m: unknown): unknown {
-  const ents = xaDwRtEntries(s, 0n, al_len(s), null);
+export function xaDwScanRtSource(s: unknown, file: unknown, m: unknown, a64: unknown): unknown {
+  const ents = xaDwRtEntries(s, 0n, al_len(s), a64, null);
   const offs = xaDwEntsOffs(ents, null);
   const lm = xaDwOffLineMap(offs, xaDwOffsLines(s, offs, 0n, 1n, null), new Map());
   return xaDwLinesMap(xaDwEntsNames(ents, null), xaDwEntsLines(ents, lm, null), file, m);
 }
 
-/** Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map. */
+/** Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`. */
 /** @caps (!fs-ro !try) */
-export function xaDwScanRtSources(paths: unknown, file: unknown, m: unknown): unknown {
+export function xaDwScanRtSources(paths: unknown, file: unknown, m: unknown, a64: unknown): unknown {
   if ((paths === null)) {
     return m;
   } else {
@@ -1139,7 +1142,7 @@ export function xaDwScanRtSources(paths: unknown, file: unknown, m: unknown): un
       })
     );
     const txt = ((al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n))) ? al_at(r, 1n) : null);
-    return xaDwScanRtSources(tail(paths), al_wrap((file + 1n)), ((txt === null) ? m : xaDwScanRtSource(txt, file, m)));
+    return xaDwScanRtSources(tail(paths), al_wrap((file + 1n)), ((txt === null) ? m : xaDwScanRtSource(txt, file, m, a64)), a64);
   }
 }
 
@@ -1961,7 +1964,7 @@ export function xaDwarfElfFromCapture(cap: unknown, dbg: unknown, a64: unknown):
     xaDwLamOwners(mapKeys(tbl), new Map()),
     al_at(sc, 0n),
     al_at(sc, 1n),
-    xaDwScanRtSources(rsrcs, 1n, new Map()),
+    xaDwScanRtSources(rsrcs, 1n, new Map(), a64),
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, null), al_at(sc, 2n));

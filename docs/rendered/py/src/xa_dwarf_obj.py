@@ -548,7 +548,7 @@ def xa_dwo_add_checked(b, hs, dbg, a64):
         xa_dw_lam_owners(xa_dwo_sym_names(syms, None), {}),
         al_at(sc, 0),
         al_at(sc, 1),
-        xa_dw_scan_rt_sources(rsrcs, 1, {}),
+        xa_dw_scan_rt_sources(rsrcs, 1, {}, a64),
         al_wrap((al_len(rsrcs) + 1))
     ]
     fs = xa_dw_fill_lines(
