@@ -176,13 +176,14 @@
           (return (call-leaf boot_blk_abandon mmio rc)))))))
 
 ;; Builds assembler aliases into the exact verified machine-code blob at its original VMA.
-(def xa-boot-asm-symbols (names labels acc)
+(def xa-boot-asm-symbols (names labels base size acc)
   (if (null names) acc
     (let* ((name (car names))
            (addr (xa-lbl-get-val name labels)))
-      (if (null addr) (error (cat "Missing boot leaf: " name))
-        (xa-boot-asm-symbols (cdr names) labels
-          (cat acc ".globl " name "\n.set " name ", boot_leaves+" (str (- addr 4194480)) "\n"))))))
+      (if (or (null addr) (< addr base) (>= addr (+ base size)))
+        (error (cat "Missing or misplaced boot leaf: " name))
+        (xa-boot-asm-symbols (cdr names) labels base size
+          (cat acc ".globl " name "\n.set " name ", boot_leaves+" (str (- addr base)) "\n"))))))
 
 ;; Uses the S1 checker for the combined kernel, then emits x86-64 leaves and an assembler wrapper.
 (def xa-boot-emit (raw wrapper) !fs-rw
@@ -196,13 +197,18 @@
          (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-s-flatten (nth 0 (cdr res)) nil)))
          (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
          (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core))
          (exports '("phys_alloc_frame" "phys_free_frame" "cap_check" "boot_mint" "boot_revoke"
                     "boot_ipc" "boot_pte_map" "boot_blk_init" "boot_blk_request")))
-    (if (not (= (xa-lbl-get-val "_start" (nth 4 core)) 4194480)) (error "Unexpected x86-64 text base"))
+    ;; Keep the linked VMA and the ELF RX file offset coupled across x86 text alignment changes.
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
     (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "Boot leaf needs a separate constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
     (write-file wrapper
-      (xa-boot-asm-symbols exports (nth 4 core)
-        (cat ".section .alien.leaves,\"ax\",@progbits\nboot_leaves:\n"
-             ".incbin \"kernel-leaves.elf\",176," (str (nth 2 core)) "\n")))
+      (xa-boot-asm-symbols exports tbl base size
+        (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str base) "\n"
+             ".section .alien.leaves,\"ax\",@progbits\nboot_leaves:\n"
+             ".incbin \"kernel-leaves.elf\"," (str (- base 4194304)) "," (str size) "\n")))
     "ok"))

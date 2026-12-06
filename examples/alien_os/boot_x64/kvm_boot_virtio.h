@@ -69,7 +69,8 @@ typedef struct {
     uint16_t last_avail_idx;
     uint16_t used_idx;
 
-    /* Survive device reset: identification state and test-only quirks. */
+    /* Survive guest device reset: disk policy, identification state and test-only quirks. */
+    int read_only;
     uint32_t ident_reads;
     unsigned slot;
     int legacy_used_len;
@@ -118,8 +119,9 @@ static int vblk_overlaps_ring(const VirtioBlk *vb, uint64_t addr, uint64_t len) 
            vblk_ranges_overlap(addr, len, vb->used_addr, used_sz);
 }
 
-static int vblk_open_disk(const char *path, int *out_fd, uint64_t *out_size) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+static int vblk_open_disk(const char *path, int read_only, int *out_fd, uint64_t *out_size) {
+    int flags = read_only ? O_RDONLY : O_RDWR | O_CREAT;
+    int fd = open(path, flags | O_CLOEXEC, 0644);
     if (fd < 0) {
         fprintf(stderr, "kvm_boot: open disk '%s': %s\n", path, strerror(errno));
         return -1;
@@ -141,7 +143,7 @@ static int vblk_open_disk(const char *path, int *out_fd, uint64_t *out_size) {
         close(fd);
         return -1;
     }
-    if (sz == 0) {
+    if (sz == 0 && !read_only) {
         int rc;
         do {
             rc = ftruncate(fd, (off_t)VBLK_DEFAULT_DISK_SIZE);
@@ -180,9 +182,12 @@ static void vblk_reset(VirtioBlk *vb) {
     vb->used_idx = 0;
 }
 
-static void vblk_init(VirtioBlk *vb, int disk_fd, uint64_t disk_size, uint8_t *ram, uint64_t ram_size) {
+static void vblk_init(VirtioBlk *vb, int disk_fd, uint64_t disk_size, uint8_t *ram, uint64_t ram_size,
+                      int read_only) {
+    /* Also resets descriptor addresses/indices, queue-ready, interrupts and stall state. */
     memset(vb, 0, sizeof *vb);
     vb->disk_fd = disk_fd;
+    vb->read_only = read_only;
     vb->disk_size = disk_size;
     vb->capacity_sectors = disk_size / VBLK_SECTOR_SIZE;
     vb->ram = ram;
@@ -369,6 +374,7 @@ static int vblk_exec_chain(VirtioBlk *vb, uint16_t head) {
         req_status = VIRTIO_BLK_S_OK;
         used_len = (uint32_t)total_len + 1u;
     } else {
+        if (vb->read_only) goto finish; /* Warm benchmarks must not modify the backing file. */
         uint64_t cur = disk_off;
         for (uint32_t i = 1u; i + 1u < count; ++i) {
             if (vblk_pwrite_all(vb->disk_fd, vb->ram + chain[i].addr, (size_t)chain[i].len, cur) != 0)
