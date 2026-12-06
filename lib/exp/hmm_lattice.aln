@@ -1,0 +1,304 @@
+;;; Stable normalized forward/backward messages, posterior marginals, and Viterbi.
+(module exp.hmm_lattice
+  (import exp.hmm_model :as h)
+  (import exp.prob_limits :as p)
+  (import exp.ml.math_pure :as m)
+  (import result :as r)
+  (export HmmForward hmmforward-log-likelihood hmmforward-log-alpha HmmPosterior
+          hmmposterior-log-likelihood hmmposterior-gamma hmmposterior-xi HmmPath
+          hmmpath-log-score hmmpath-states forward backward posterior state-posterior viterbi)
+
+  ;; Rows contain normalized log probabilities; the likelihood includes all row scales.
+  (struct HmmForward (log-likelihood f64) (log-alpha f64-vec))
+
+  ;; Gamma is time/state; Xi is time/from/to, or empty for a state-only request.
+  (struct HmmPosterior (log-likelihood f64) (gamma f64-vec) (xi f64-vec))
+
+  ;; One maximum-score state path, in observation order.
+  (struct HmmPath (log-score f64) (states i32-vec))
+
+  ;; Finds the scaling origin for one contiguous log-message row.
+  (def- maximum ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx= i end) best
+      (let ((x (f64-vec-ref v i))) (maximum v (fx+ i 1) end (if (f64> x best) x best)))))
+
+  ;; Adds exponentials relative to the largest finite term, avoiding overflow.
+  (def- expsum ((v f64-vec) (i i64) (end i64) (peak f64) (sum f64)) -> f64
+    (if (fx= i end) sum
+      (expsum v (fx+ i 1) end peak (f64+ sum (m/exp (f64- (f64-vec-ref v i) peak))))))
+
+  ;; Copies a log row into the lattice after centering, optionally exponentiating it.
+  (def- center! ((row f64-vec) (off i64) (i i64) (end i64) (peak f64) (norm f64)
+                 (linear bool) (out !f64-vec)) -> !f64-vec
+    (if (fx= i end) out
+      (let ((x (f64- (f64- (f64-vec-ref row i) peak) norm)))
+        (center! row off (fx+ i 1) end peak norm linear
+          (f64-vec-set out (fx+ off i) (if linear (m/exp x) x))))))
+
+  ;; Copies a normalized log row verbatim into the flattened output.
+  (def- store! ((row f64-vec) (off i64) (i i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i k) out
+      (store! row off (fx+ i 1) k (f64-vec-set out (fx+ off i) (f64-vec-ref row i)))))
+
+  ;; Adds the next observation in a backward pass.
+  (def- source! ((e f64-vec) (v f64-vec) (off i64) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i k) out
+      (let ((x (f64+ (f64-vec-ref v i) (f64-vec-ref e (fx+ off i)))))
+        (source! e v off k (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Forms a scaled linear row for contractions with ordinary-size mass.
+  (def- linear! ((v f64-vec) (k i64) (peak f64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i k) out
+      (linear! v k peak (fx+ i 1) (f64-vec-set out i (m/exp (f64- (f64-vec-ref v i) peak))))))
+
+  ;; Computes a strided transition dot product in the fast scaled domain.
+  (def- contract ((x f64-vec) (a f64-vec) (idx i64) (stride i64) (i i64) (k i64) (sum f64)) -> f64
+    (if (fx= i k) sum
+      (contract x a (fx+ idx stride) stride (fx+ i 1) k
+        (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref a idx))))))
+
+  ;; Finds the exact log-domain origin when the fast path underflowed or is close to it.
+  (def- contract-max ((x f64-vec) (a f64-vec) (idx i64) (stride i64) (i i64) (k i64) (best f64)) -> f64
+    (if (fx= i k) best
+      (let ((z (f64+ (f64-vec-ref x i) (f64-vec-ref a idx))))
+        (contract-max x a (fx+ idx stride) stride (fx+ i 1) k (if (f64> z best) z best)))))
+
+  ;; Sums a rare transition in its own log frame, even after other states become dominant.
+  (def- contract-exp ((x f64-vec) (a f64-vec) (idx i64) (stride i64) (i i64) (k i64) (peak f64) (sum f64)) -> f64
+    (if (fx= i k) sum
+      (contract-exp x a (fx+ idx stride) stride (fx+ i 1) k peak
+        (f64+ sum (m/exp (f64- (f64+ (f64-vec-ref x i) (f64-vec-ref a idx)) peak))))))
+
+  ;; Computes one forward or backward message lane with an underflow-safe fallback.
+  (def- lane ((x f64-vec) (lin f64-vec) (a f64-vec) (la f64-vec) (peak f64) (idx i64) (stride i64) (k i64)) -> f64
+    (let ((sum (contract lin a idx stride 0 k 0.0)))
+      (if (f64> sum 1e-200) (f64+ peak (m/log sum))
+        (let ((mx (contract-max x la idx stride 0 k (p/log-zero))))
+          (if (p/finite? mx) (f64+ mx (m/log (contract-exp x la idx stride 0 k mx 0.0))) mx)))))
+
+  ;; Writes each destination lane; the forward recurrence also consumes the current observation.
+  (def- lanes! ((in h/HmmInput) (x f64-vec) (lin f64-vec) (peak f64) (rev bool)
+                (off i64) (j i64) (out !f64-vec)) -> f64-vec
+    (let ((k (h/hmminput-states in)))
+      (if (fx= j k) out
+        (let* ((q (fx+ off j)) (a (h/hmminput-transition in)) (la (h/hmminput-log-transition in))
+               (z (lane x lin a la peak (if rev (fx* j k) j) (if rev 1 k) k))
+               (v (if rev z (f64+ z (f64-vec-ref (h/hmminput-emissions in) q)))))
+          (lanes! in x lin peak rev off (fx+ j 1) (f64-vec-set out j v))))))
+
+  ;; Seeds the first unnormalized forward row from the initial state distribution.
+  (def- alpha-start! ((in h/HmmInput) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j (h/hmminput-states in)) out
+      (alpha-start! in (fx+ j 1) (f64-vec-set out j
+        (f64+ (f64-vec-ref (h/hmminput-log-initial in) j) (f64-vec-ref (h/hmminput-emissions in) j))))))
+
+  ;; Normalizes one forward row, and carries its scale in a compensated log-likelihood sum.
+  (def- alpha-normal! ((in h/HmmInput) (raw f64-vec) (off i64) (end i64) (sum f64) (err f64)
+                       (out !f64-vec)) -> (r/Result HmmForward str)
+    (let* ((k (h/hmminput-states in)) (stop (fx+ off k)) (peak (maximum raw 0 k (p/log-zero))))
+      (if (not (p/finite? peak)) (r/Err "hmm: impossible observation sequence or nonfinite score")
+        (let* ((norm (m/log (expsum raw 0 k peak 0.0)))
+               (delta (f64- (f64+ peak norm) err)) (next (f64+ sum delta))
+               (row (center! raw 0 0 k peak norm nil (f64-vec-make k 0.0)))
+               ((a !f64-vec) (store! row off 0 k out)))
+          (cond
+            ((not (p/finite? next)) (r/Err "hmm: nonfinite log-likelihood"))
+            ((fx= stop end) (r/Ok (make-HmmForward next a)))
+            (t (let* ((mx (maximum row 0 k (p/log-zero)))
+                      (lin (linear! row k mx 0 (f64-vec-make k 0.0)))
+                      (b (lanes! in row lin mx nil stop 0 (f64-vec-make k 0.0))))
+                 (alpha-normal! in b stop end next (f64- (f64- next sum) delta) a))))))))
+
+  ;; Runs scaled forward recursion on an already validated model.
+  (def forward ((in h/HmmInput)) -> (r/Result HmmForward str)
+    (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))))
+      (alpha-normal! in (alpha-start! in 0 (f64-vec-make k 0.0)) 0 n 0.0 0.0 (f64-vec-make n 0.0))))
+
+  ;; Normalizes each backward row independently, since smoothing only needs relative mass.
+  (def- beta! ((in h/HmmInput) (row f64-vec) (off i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= off 0) out
+      (let* ((e (h/hmminput-emissions in)) (x (source! e row off k 0 (f64-vec-make k 0.0)))
+             (mx (maximum x 0 k (p/log-zero))) (start (fx- off k))
+             ;; A successful forward pass guarantees a finite source maximum here.
+             (lin (linear! x k mx 0 (f64-vec-make k 0.0)))
+             (raw (lanes! in x lin mx t start 0 (f64-vec-make k 0.0)))
+             (peak (maximum raw 0 k (p/log-zero)))
+             (next (center! raw 0 0 k peak (m/log (expsum raw 0 k peak 0.0)) nil (f64-vec-make k 0.0))))
+        (beta! in next start k (store! next start 0 k out)))))
+
+  ;; Computes backward log messages; the terminal row is log(1) for every state.
+  (def backward ((in h/HmmInput)) -> f64-vec
+    (let* ((k (h/hmminput-states in)) (n (fx* (h/hmminput-frames in) k)))
+      (beta! in (f64-vec-make k 0.0) (fx- n k) k (f64-vec-make n 0.0))))
+
+  ;; Combines the two directional messages into one unnormalized state posterior row.
+  (def- gamma-raw! ((a f64-vec) (b f64-vec) (off i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i end) out
+      (let ((j (fx+ off i)))
+        (gamma-raw! a b off (fx+ i 1) end (f64-vec-set out i (f64+ (f64-vec-ref a j) (f64-vec-ref b j)))))))
+
+  ;; Converts state posteriors to ordinary probabilities independently at each time.
+  (def- gamma! ((a f64-vec) (b f64-vec) (off i64) (k i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= off end) out
+      (let* ((raw (gamma-raw! a b off 0 k (f64-vec-make k 0.0))) (peak (maximum raw 0 k (p/log-zero))))
+        (gamma! a b (fx+ off k) k end (center! raw off 0 k peak (m/log (expsum raw 0 k peak 0.0)) t out)))))
+
+  ;; Builds one unnormalized from/to posterior slice from adjacent messages.
+  (def- xi-raw! ((in h/HmmInput) (a f64-vec) (b f64-vec) (off i64) (k i64)
+                 (i i64) (kk i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i kk) out
+      (let* ((from (fx+ off (fx/ i k))) (to (fx+ (fx+ off k) (fxmod i k)))
+             (e (f64-vec-ref (h/hmminput-emissions in) to)) (l (f64-vec-ref (h/hmminput-log-transition in) i))
+             (z (f64+ (f64+ (f64-vec-ref a from) l) (f64+ e (f64-vec-ref b to)))))
+        (xi-raw! in a b off k (fx+ i 1) kk (f64-vec-set out i z)))))
+
+  ;; Normalizes transition marginals locally without multiplying tiny probabilities.
+  (def- xi! ((in h/HmmInput) (a f64-vec) (b f64-vec) (off i64) (k i64)
+             (base i64) (kk i64) (end i64) (out !f64-vec)) -> f64-vec
+    (if (fx= base end) out
+      (let* ((raw (xi-raw! in a b off k 0 kk (f64-vec-make kk 0.0))) (peak (maximum raw 0 kk (p/log-zero))))
+        (xi! in a b (fx+ off k) k (fx+ base kk) kk end
+          (center! raw base 0 kk peak (m/log (expsum raw 0 kk peak 0.0)) t out)))))
+
+  ;; Checks the larger time/state/state output before even building the forward lattice.
+  (def posterior ((in h/HmmInput) (l p/ProbLimits) (pairs bool)) -> (r/Result HmmPosterior str)
+    (let* ((k (h/hmminput-states in)) (kk (fx* k k)) (n (h/hmminput-frames in)))
+      (if (and pairs (not (p/fits? (fx- n 1) kk (p/problimits-max-cells l))))
+        (r/Err "hmm: transition posterior exceeds cell limit")
+        (match (forward in)
+          ((r/Err s) (r/Err s))
+          ((r/Ok f)
+           (let* ((a (hmmforward-log-alpha f)) (b (backward in)) (nk (fx* n k))
+                  (nx (if pairs (fx* (fx- n 1) kk) 0)))
+             (r/Ok (make-HmmPosterior (hmmforward-log-likelihood f)
+               (gamma! a b 0 k nk (f64-vec-make nk 0.0))
+               (xi! in a b 0 k 0 kk nx (f64-vec-make nx 0.0))))))))))
+
+  ;; Requires every lane to be large enough that two scaled messages can multiply without underflow.
+  (def- dense? ((xs f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (f64> (f64-vec-ref xs i) 1e-40) (dense? xs (fx+ i 1) n))))
+
+  ;; Transposes transition columns for contiguous forward dot products.
+  (def- transpose! ((a f64-vec) (i i64) (end i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i end) out
+      (let ((j (fx+ (fx* (fxmod i k) k) (fx/ i k))))
+        (transpose! a (fx+ i 1) end k (f64-vec-set out i (f64-vec-ref a j))))))
+
+  ;; Divides a row by its scaling constant, retaining separate division rounding.
+  (def- divide! ((row f64-vec) (z f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (divide! row z (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref row i) z)))))
+
+  ;; Sums a positive scaled row with no risk of cancellation.
+  (def- total ((row f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i)))))
+
+  ;; Multiplies one scaled row by its observation emission probabilities.
+  (def- weigh! ((row f64-vec) (em f64-vec) (sym i64) (d i64) (i i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i k) out
+      (let ((x (f64* (f64-vec-ref row i) (f64-vec-ref em (fx+ (fx* d i) sym)))))
+        (weigh! row em sym d (fx+ i 1) k (f64-vec-set out i x)))))
+
+  ;; Convolves one direction of the scaled transition using contiguous matrix rows.
+  (def- multiply! ((row f64-vec) (a f64-vec) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i k) out
+      (multiply! row a k (fx+ i 1) (f64-vec-set out i (contract row a (fx* i k) 1 0 k 0.0)))))
+
+  ;; Holds categorical inputs with an all-positive lower bound, in both transition orientations.
+  (struct DenseHmm (symbols i64) (observed i32-vec) (emission f64-vec) (from f64-vec) (to f64-vec) (states i64))
+
+  ;; Reweights a prediction by its known categorical observation.
+  (def- observed-row ((g DenseHmm) (row f64-vec) (i i64)) -> f64-vec
+    (let ((k (densehmm-states g)))
+      (weigh! row (densehmm-emission g) (i32-vec-ref (densehmm-observed g) i) (densehmm-symbols g) 0 k
+        (f64-vec-make k 0.0))))
+
+  ;; Computes forward messages and scales without taking a separate logarithm per state.
+  (def- scaled-alpha! ((g DenseHmm) (pred f64-vec) (i i64) (n i64) (ll f64) (err f64)
+                       (out !f64-vec)) -> (pair f64 f64-vec)
+    (let* ((k (densehmm-states g)) (raw (observed-row g pred i)) (z (total raw 0 k 0.0))
+           (row (divide! raw z 0 k (f64-vec-make k 0.0))) (y (f64- (m/log z) err)) (next (f64+ ll y))
+           ((a !f64-vec) (store! row (fx* i k) 0 k out)))
+      (if (fx= (fx+ i 1) n) (cons next a)
+        (scaled-alpha! g (multiply! row (densehmm-to g) k 0 (f64-vec-make k 0.0)) (fx+ i 1) n next
+          (f64- (f64- next ll) y) a))))
+
+  ;; Writes gamma for a frame from bounded linear alpha and beta messages.
+  (def- scaled-gamma! ((a f64-vec) (b f64-vec) (off i64) (k i64) (i i64) (z f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i k) out
+      (let* ((q (fx+ off i)) (v (f64/ (f64* (f64-vec-ref a q) (f64-vec-ref b i)) z)))
+        (scaled-gamma! a b off k (fx+ i 1) z (f64-vec-set out q v)))))
+
+  ;; Streams beta in reverse order; no full backward lattice is needed for gamma-only inference.
+  (def- scaled-beta! ((g DenseHmm) (a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (let* ((k (densehmm-states g)) (off (fx* i k)) (z (contract b a off 1 0 k 0.0))
+           ((v !f64-vec) (scaled-gamma! a b off k 0 z out)))
+      (if (fx= i 0) v
+        (let* ((weighted (observed-row g b i)) (raw (multiply! weighted (densehmm-from g) k 0 (f64-vec-make k 0.0)))
+               (next (divide! raw (total raw 0 k 0.0) 0 k (f64-vec-make k 0.0))))
+          (scaled-beta! g a next (fx- i 1) v)))))
+
+  ;; Uses an ordinary scaled lattice only when its probability lower bound proves no underflow.
+  (def state-posterior ((in h/HmmInput) (model h/Hmm) (obs h/HmmObservations)
+                        (l p/ProbLimits)) -> (r/Result HmmPosterior str)
+    (match (h/hmm-emission model)
+      ((h/Categorical d em)
+       (match obs
+         ((h/Symbols ids)
+          (let* ((k (h/hmminput-states in)) (n (h/hmminput-frames in)) (a (h/hmm-transition model))
+                 (pi (h/hmm-initial model)) (kk (fx* k k)) (nk (fx* n k)))
+            (if (and (dense? pi 0 k) (dense? a 0 kk) (dense? em 0 (f64-vec-len em)))
+              (let* ((g (make-DenseHmm d ids em a (transpose! a 0 kk k (f64-vec-make kk 0.0)) k))
+                     (fa (scaled-alpha! g pi 0 n 0.0 0.0 (f64-vec-make nk 0.0)))
+                     (gamma (scaled-beta! g (cdr fa) (f64-vec-make k 1.0) (fx- n 1) (f64-vec-make nk 0.0))))
+                (r/Ok (make-HmmPosterior (car fa) gamma (f64-vec-make 0 0.0))))
+              (posterior in l nil))))
+         (_ (posterior in l nil))))
+      (_ (posterior in l nil))))
+
+  ;; Breaks equal scores in favor of the lower predecessor index.
+  (def- argmax ((a f64-vec) (v f64-vec) (idx i64) (k i64)
+                 (i i64) (best i64) (score f64)) -> (pair i64 f64)
+    (if (fx= i k) (cons best score)
+      (let ((x (f64+ (f64-vec-ref v i) (f64-vec-ref a idx))))
+        (if (f64> x score) (argmax a v (fx+ idx k) k (fx+ i 1) i x)
+          (argmax a v (fx+ idx k) k (fx+ i 1) best score)))))
+
+  ;; Selects the lowest ending state among equal maximum log-scores.
+  (def- terminal ((v f64-vec) (off i64) (i i64) (k i64) (best i64) (score f64)) -> (pair i64 f64)
+    (if (fx= i k) (cons best score)
+      (let ((x (f64-vec-ref v (fx+ off i))))
+        (if (f64> x score) (terminal v off (fx+ i 1) k i x)
+          (terminal v off (fx+ i 1) k best score)))))
+
+  ;; Follows the witness table backward, writing the path in forward order.
+  (def- trace! ((w i32-vec) (k i64) (i i64) (j i64) (out !i32-vec)) -> i32-vec
+    (if (fx< i 0) out
+      (trace! w k (fx- i 1) (i32-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
+
+  ;; Builds a new rolling score row and its local predecessor indices.
+  (def- vit-row! ((in h/HmmInput) (k i64) (off i64) (j i64) (v f64-vec)
+                  (next !f64-vec) (w !i32-vec)) -> (pair f64-vec i32-vec)
+    (if (fx= j k) (cons next w)
+      (let* ((i (fx+ off j)) (best (argmax (h/hmminput-log-transition in) v j k 0 0 (p/log-zero)))
+             (x (f64+ (cdr best) (f64-vec-ref (h/hmminput-emissions in) i))))
+        (vit-row! in k off (fx+ j 1) v (f64-vec-set next j x) (i32-vec-set w j (car best))))))
+
+  ;; Stores the local witnesses in the flattened backtracking table.
+  (def- vit-store! ((w i32-vec) (off i64) (j i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= j k) out
+      (vit-store! w off (fx+ j 1) k (i32-vec-set out (fx+ off j) (i32-vec-ref w j)))))
+
+  ;; Streams the scores while preserving every predecessor for path recovery.
+  (def- vit! ((in h/HmmInput) (k i64) (i i64) (end i64) (v f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
+    (if (fx= i end)
+      (let* ((best (terminal v 0 0 k 0 (p/log-zero))) (n (h/hmminput-frames in)))
+        (if (p/finite? (cdr best)) (r/Ok (make-HmmPath (cdr best) (trace! w k (fx- n 1) (car best) (i32-vec-make n 0))))
+          (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
+      (let ((row (vit-row! in k i 0 v (f64-vec-make k 0.0) (i32-vec-make k 0))))
+        (vit! in k (fx+ i k) end (car row) (vit-store! (cdr row) i 0 k w)))))
+
+  ;; Computes exact max-product dynamic programming in log space.
+  (def viterbi ((in h/HmmInput)) -> (r/Result HmmPath str)
+    (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))))
+      (vit! in k k n (alpha-start! in 0 (f64-vec-make k 0.0)) (i32-vec-make n 0)))))
