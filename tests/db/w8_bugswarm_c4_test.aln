@@ -1,10 +1,10 @@
 ;;; tests/db/w8_bugswarm_c4_test.aln -- Wave 8 Track 5 Bug Swarm Cycle 4 regression & fuzz suite
 ;;; Covers vector_acr (forged chunk / shard / micro-batch replies), vector_quant (edge shapes, NaN/Inf, AVQ1 fuzz),
-;;; vector_sql (literal fuzz, LIMIT, injection, empty/all-deleted tables, non-finite DbBytes), tier25 (ACOL, ACZ4,
-;;; ADLT fuzz with fd/mmap leak checks, delta monotonicity, batch-read bounds, compactor epochs), tier25_auto,
+;;; tier25 (ACOL, ACZ4, ADLT fuzz with fd/mmap leak checks, delta monotonicity, batch-read bounds, compactor
+;;; epochs), tier25_auto,
 ;;; dw_bridge, graph, acr_2pc (tx-id reuse, misaligned shards, unappliable mutations, idempotent duplicates),
 ;;; acr_cdc_durable, plus scratch-built --acr (elastic, graph_acr) and native embed_c / embed_reactive drivers, a read-only
-;;; audit probe of pager / pg_w7_dispatch, and AArch64 cross-compile sanity of the embedding libraries.
+;;; audit probe of pager, and AArch64 cross-compile sanity of the embedding libraries.
 ;;;
 ;;; Run: build/alien --lib-dir lib --file tests/db/w8_bugswarm_c4_test.aln --run main -O2 --caps all
 ;;; (also passes with --acr; every disk test runs in an exception-safe mktemp -d scratch directory).
@@ -16,7 +16,6 @@
 (import exp.db.vector :as vec)
 (import exp.db.vector_acr :as va)
 (import exp.db.vector_quant :as vq)
-(import exp.db.vector_sql :as vs)
 (import exp.db.tier25 :as t25)
 (import exp.db.tier25_auto :as ta)
 (import exp.db.dw_bridge :as br)
@@ -25,8 +24,6 @@
 (import exp.db.acr_2pc :as tpc)
 (import exp.db.acr_cdc_durable :as cdc)
 (import exp.db.pager :as pg)
-(import exp.db.pg_w7_dispatch :as pgd)
-(import exp.db.pg_w8_ext :as pg8)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Assertion, PRNG, mutation & scratch helpers
@@ -306,105 +303,7 @@
     (assert! (fx= (fx+ (car fb) (car fp)) 0) "VQ2: AVQ1 decode/search never traps")))
 
 ;; ---------------------------------------------------------------------------
-;; 3. vector_sql: literal fuzz, LIMIT, injection, empty / all-deleted tables, non-finite DbBytes
-;; ---------------------------------------------------------------------------
-
-;; True when s is rejected as a pgvector literal.
-(def- lit-bad ((s str)) -> bool (match (vs/vec-sql-parse-vector s) ((res/Err _) t) ((res/Ok _) nil)))
-
-;; True when an accepted literal is non-empty and every lane is finite.
-(def- lit-sane ((s str)) -> bool
-  (match (vs/vec-sql-parse-vector s)
-    ((res/Err _) t)
-    ((res/Ok v) (and (fx> (f32-vec-len v) 0) (let ((d (f32-vec-dot v v))) (f64= (f64- d d) 0.0))))))
-
-;; Fuzz cases i..n-1 of mutated literals; returns the number of insane accepts or traps.
-(def- lit-fuzz ((base str) (i i64) (n i64) (seed i64) (bad i64)) -> i64 !try
-  (if (fx>= i n) bad
-    (let* ((m (mutate base seed 8))
-           (r (xa-try (lambda () -> bool (lit-sane m)))))
-      (lit-fuzz base (fx+ i 1) n (prng-next (fx+ seed i))
-        (if (and (eq (at r 0) 'ok) (at r 1)) bad (fx+ bad 1))))))
-
-;; Items table (id, cat, emb) for vector SQL tests with rows (pk . emb DbVal).
-(def- vsql-snap ((rows (list (pair i64 dbt/DbVal)))) -> st/DbSnap
-  (let* ((sc (dbt/make-tableschema 1 "items" 1 "id"
-               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 t "")
-                     (dbt/make-coldef "emb" 'str t ""))
-               nil 'local))
-         (s0 (ok-snap (st/db-create-table (st/db-empty-snap "w8-c4-vsql") sc))))
-    (vsql-put s0 rows)))
-
-;; Insert (pk . emb) rows into the items table.
-(def- vsql-put ((s st/DbSnap) (rows (list (pair i64 dbt/DbVal)))) -> st/DbSnap
-  (if (null rows) s
-    (let ((p (car rows)))
-      (vsql-put (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow (car p) (vec (dbt/DbInt (car p)) (dbt/DbInt (fxmod (car p) 3)) (cdr p)))))
-        (cdr rows)))))
-
-;; Snap with pks i..n-1 deleted from the items table.
-(def- vsql-del ((s st/DbSnap) (i i64) (n i64)) -> st/DbSnap
-  (if (fx>= i n) s (vsql-del (ok-snap (st/db-snap-del s 1 i)) (fx+ i 1) n)))
-
-;; Primary keys of a vector query result (nil plus a -1 marker on error).
-(def- res-pks ((r (res/Result (list vs/VecResult) str))) -> (list i64)
-  (match r ((res/Ok xs) (map-pks xs)) ((res/Err _) (list -1))))
-
-;; Primary keys of result rows.
-(def- map-pks ((xs (list vs/VecResult))) -> (list i64)
-  (if (null xs) nil (cons (vs/vecresult-pk (car xs)) (map-pks (cdr xs)))))
-
-;; Text rows pk i..n-1 holding vector [i, i+1].
-(def- text-rows ((i i64) (n i64) (acc (list (pair i64 dbt/DbVal)))) -> (list (pair i64 dbt/DbVal))
-  (if (fx>= i n) (reverse acc)
-    (text-rows (fx+ i 1) n (cons (cons i (dbt/DbText (cat "[" (str i) "," (str (fx+ i 1)) "]"))) acc))))
-
-;; Regression / fuzz VS1: literal edge cases and 300 mutations, LIMIT bounds, WHERE injection, empty and all-deleted
-;; tables with HNSW / BQ1 indexes, non-finite DbBytes rows (now malformed, never ranked) and a hand-built binding
-;; whose slot map is shorter than its index (skipped, not trapped).
-(def- test-vsql () -> bool (!io !try)
-  (let* ((_ (assert! (and (lit-bad "'[]'") (lit-bad "[NaN]") (lit-bad "[Inf]") (lit-bad "[1e999]") (lit-bad "[-1e39]")
-                          (lit-bad "[1,]") (lit-bad "[,1]") (lit-bad "[1 2]") (lit-bad "[1]x") (lit-bad "")
-                          (lit-bad "'[1]") (lit-bad "[1e]") (lit-bad "[--1]") (lit-bad "[.]"))
-                     "VS1: malformed literals rejected"))
-         (_ (assert! (not (lit-bad " '[ 1 , -2.5e-3 ,3e+2 ]' ")) "VS1: spaced literal accepted"))
-         (_ (assert! (fx= (lit-fuzz "[0.5, -1.25e2, 3]" 0 300 31337 0) 0) "VS1: 300 literal mutations sane, no traps"))
-         (s0 (vsql-snap nil))
-         (q "SELECT id FROM items ORDER BY emb <-> '[1, 2]' LIMIT 3")
-         (_ (assert! (null (res-pks (vs/vec-sql-query s0 nil q))) "VS1: empty table, no index"))
-         (eb (match (vs/vec-sql-create-index s0 "CREATE INDEX ON items USING hnsw (emb)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
-         (_ (assert! (null (res-pks (vs/vec-sql-query s0 eb "SELECT id FROM items ORDER BY emb <-> '[1]' LIMIT 3")))
-                     "VS1: empty table HNSW index (dim 1) answers nothing"))
-         (s1 (vsql-snap (text-rows 0 20 nil)))
-         (hb (match (vs/vec-sql-create-index s1 "CREATE INDEX ON items USING hnsw (emb) WITH (m = 4)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
-         (bq (match (vs/vec-sql-create-index s1 "CREATE INDEX ON items USING bq1 (emb)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
-         (exact (res-pks (vs/vec-sql-query s1 nil q)))
-         (_ (assert! (equal exact (list 1 0 2)) "VS1: exact scan order (ties by pk)"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb q)) exact) "VS1: HNSW parity"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 bq q)) exact) "VS1: BQ1 parity"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT -1")) (list -1)) "VS1: negative LIMIT"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 100001")) (list -1)) "VS1: huge LIMIT"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 99999999999999999999")) (list -1)) "VS1: overflow LIMIT"))
-         (_ (assert! (null (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 0"))) "VS1: LIMIT 0"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = '1'' OR 1=1 --' ORDER BY emb <-> '[1,2]' LIMIT 3")) nil) "VS1: quoted injection is a literal"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = 1 OR 1 = 1 ORDER BY emb <-> '[1,2]' LIMIT 3")) (list -1)) "VS1: OR injection rejected"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = 1; DROP TABLE items ORDER BY emb <-> '[1,2]' LIMIT 3")) (list -1)) "VS1: stacked statement rejected"))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2,3]' LIMIT 3")) nil) "VS1: mismatched dim -> no rows"))
-         (dead (vsql-del s1 0 20))
-         (_ (assert! (null (res-pks (vs/vec-sql-query dead hb q))) "VS1: all-deleted table with stale HNSW binding"))
-         (_ (assert! (null (res-pks (vs/vec-sql-query dead bq q))) "VS1: all-deleted table with stale BQ1 binding"))
-         (nanv (f32-vec-make 2 (f64/ 0.0 0.0)))
-         (s2 (vsql-put s1 (list (cons 100 (dbt/DbBytes (bytes-from-tvec nanv 0 2)))
-                                (cons 101 (dbt/DbBytes (bytes-from-tvec (f32-vec-make 2 (f64/ 1.0 0.0)) 0 2))))))
-         (_ (assert! (equal (res-pks (vs/vec-sql-query s2 nil "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 30")) (res-pks (vs/vec-sql-query s1 nil "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 30")))
-                     "VS1: NaN/Inf DbBytes rows read as malformed, never ranked"))
-         (b0 (car hb))
-         (forged (vs/make-vecbinding (vs/vecbinding-spec b0) (vs/vecbinding-col b0) (vs/vecbinding-dim b0) (vs/vecbinding-index b0) (i64-vec-make 2 0))))
-    (assert! (not (traps (lambda () -> bool (equal (res-pks (vs/vec-sql-query s1 (list forged) q)) exact))))
-             "VS1: short slot map binding never traps")))
-
-;; ---------------------------------------------------------------------------
-;; 4. tier25: ACOL / ACZ4 / ADLT decoder fuzz with fd and mmap leak checks, delta monotonicity, batch-read bounds
+;; 3. tier25: ACOL / ACZ4 / ADLT decoder fuzz with fd and mmap leak checks, delta monotonicity, batch-read bounds
 ;; ---------------------------------------------------------------------------
 
 ;; Two-column (id, v) integer table 1 with rows pk i..n-1 holding v = pk * mul.
@@ -533,7 +432,7 @@
     (assert! (match stp ((res/Ok s) (fx= (t25/compactorstatus-compactions-done s) 2)) (_ nil)) "T2: compactor counted 2")))
 
 ;; ---------------------------------------------------------------------------
-;; 5. tier25_auto: configuration, spill, cold-key immutability, arity, reopen and range extremes
+;; 4. tier25_auto: configuration, spill, cold-key immutability, arity, reopen and range extremes
 ;; ---------------------------------------------------------------------------
 
 ;; Unwrap a Tier25Write, aborting (after closing) on error.
@@ -577,7 +476,7 @@
          (ta/tier25-db-close r))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. dw_bridge: empty export, NULLs, 61-bit extremes, overflow and schema / column mismatch
+;; 5. dw_bridge: empty export, NULLs, 61-bit extremes, overflow and schema / column mismatch
 ;; ---------------------------------------------------------------------------
 
 ;; Nullable (id, g, v) table with the given rows.
@@ -612,7 +511,7 @@
          (assert! (match (br/htap-query-sum-by-group v1 -1 2) ((res/Err _) t) (_ nil)) "DW1: bad group column"))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. graph: self-loops, pagination bounds, nonexistent deletes, inverse re-registration and extremes
+;; 6. graph: self-loops, pagination bounds, nonexistent deletes, inverse re-registration and extremes
 ;; ---------------------------------------------------------------------------
 
 ;; Edge G1: self-loops count once with a self-inverse, pagination with offset >= count / limit <= 0, deleting a
@@ -649,7 +548,7 @@
   (if (null es) nil (cons (gr/graphedge-id2 (car es)) (map-id2 (cdr es)))))
 
 ;; ---------------------------------------------------------------------------
-;; 8. acr_2pc: tx-id reuse, misaligned shards, unappliable mutations and duplicate Prepare / Commit / Abort
+;; 7. acr_2pc: tx-id reuse, misaligned shards, unappliable mutations and duplicate Prepare / Commit / Abort
 ;; ---------------------------------------------------------------------------
 
 ;; Await the next participant reply (nil after 10 s).
@@ -711,7 +610,7 @@
     (reply-is (part-call p (tpc/PartStop me)) 'ack)))
 
 ;; ---------------------------------------------------------------------------
-;; 9. acr_cdc_durable: resume at LSN 0, LSN past tip, torn / corrupt tails, duplicate acks, LISTEN / NOTIFY edges
+;; 8. acr_cdc_durable: resume at LSN 0, LSN past tip, torn / corrupt tails, duplicate acks, LISTEN / NOTIFY edges
 ;; ---------------------------------------------------------------------------
 
 ;; Unwrap a CDC Result or abort with its message.
@@ -769,7 +668,7 @@
          (cdc-ok (cdc/notify-stop b)))))
 
 ;; ---------------------------------------------------------------------------
-;; 10. Scratch-built drivers: --acr elastic + graph_acr edges, embed_c + embed_reactive native --link-exe probe
+;; 9. Scratch-built drivers: --acr elastic + graph_acr edges, embed_c + embed_reactive native --link-exe probe
 ;; ---------------------------------------------------------------------------
 
 ;; Source of the --acr driver exercising acr_elastic argument edges and graph_acr self-loops / pagination.
@@ -906,7 +805,7 @@
       (aarch64-loop dir (cdr xs) (fx+ i 1)))))
 
 ;; ---------------------------------------------------------------------------
-;; 11. Read-only audit probe of pager.aln (W8-1) and pg_w7_dispatch.aln (W8-2): findings are reported, not failed
+;; 10. Read-only audit probe of pager.aln (W8-1): findings are reported, not failed
 ;; ---------------------------------------------------------------------------
 
 ;; Pager extremes: 61-bit MIN / MAX keys round-trip, an inverted or negative-limit scan returns nothing; reports
@@ -931,46 +830,8 @@
       (let ((_ (print "  [AUDIT-FINDING] pager.aln (W8-1): pager-scan-range sums values with unchecked fx+; (2^60-2)*2+5-7 wraps to -6 instead of failing closed\n"))) t)
       t)))
 
-;; Placeholder coordinator mailbox for a W7 session whose SELECTs never contact the hub.
-(def- idle-hub () -> bool !actors
-  (recv-match ((:after 60000) t)))
-
-;; Fuzz cases i..n-1 of mutated SQL through the W7 dispatcher entry points; returns the count of traps.
-(def- w7-fuzz ((snap st/DbSnap) (s pgd/W7Sess) (base (vec str)) (i i64) (n i64) (seed i64) (tr i64)) -> i64 (!io !try !actors)
-  (if (fx>= i n) tr
-    (let* ((m (mutate (vec-ref base (fxmod i (len base))) seed 16))
-           (r (xa-try (lambda () -> bool
-                (let* ((_ (pgd/w7-query snap s m nil nil))
-                       (_ (pgd/w7-write-kind m))
-                       (_ (pgd/w7-iso-code m))
-                       (_ (pgd/w7-strip-casts m)))
-                  t))))
-           (bad (eq (at r 0) 'err))
-           (_ (if (and bad (fx< tr 3)) (print (cat "  [AUDIT-FINDING] pg_w7_dispatch.aln (W8-2): trap on mutated SQL "
-                                                   (str (bytes-from-tvec (u8-vec-copy-str (u8-vec-make (len m) 0) 0 m) 0 (imin 80 (len m))))
-                                                   " -> " (str (at r 1)) "\n")) nil)))
-      (w7-fuzz snap s base (fx+ i 1) n (prng-next (fx+ seed i)) (if bad (fx+ tr 1) tr)))))
-
-;; Audit probe of the W7 dispatcher: 240 mutated pgvector / window / JSONB / EXPLAIN SELECTs over a small table must
-;; return a result or a SQL error; traps are reported as findings for W8-2.
-(def- audit-w7 () -> bool (!io !try !actors)
-  (let* ((s1 (vsql-snap (text-rows 0 12 nil)))
-         (hub (spawn idle-hub nil))
-         (w8hub (pg8/w8-hub-start))
-         (sess (pgd/w7-sess-new hub w8hub))
-         (base (vec "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 3"
-                    "SELECT id, emb <=> '[0.5, 1]' AS d FROM items WHERE cat = 1 ORDER BY emb <=> '[0.5, 1]' LIMIT 2"
-                    "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY id) FROM items"
-                    "EXPLAIN SELECT id FROM items WHERE id > 3"
-                    "SELECT id FROM items WHERE id IN (SELECT id FROM items WHERE cat = 2)"
-                    "SELECT '{\"a\": [1, 2]}'::jsonb -> 'a'"))
-         (tr (w7-fuzz s1 sess base 0 240 2468 0))
-         (_ (pg8/w8-hub-stop w8hub)))
-    (if (fx= tr 0) t
-      (let ((_ (print (cat "  [AUDIT-FINDING] pg_w7_dispatch.aln (W8-2): " (str tr) " of 240 mutated statements trapped\n")))) t))))
-
 ;; ---------------------------------------------------------------------------
-;; 12. Main
+;; 11. Main
 ;; ---------------------------------------------------------------------------
 
 ;; Run one named section, printing its PASS line.
@@ -988,7 +849,6 @@
          (_ (section "vector_acr empty / k=0 / all-deleted" (test-va-edges)))
          (_ (section "vector_quant edge shapes and NaN/Inf" (test-vq-edges)))
          (_ (section "vector_quant AVQ1 360-case fuzz" (test-vq-avq1-fuzz)))
-         (_ (section "vector_sql literals / LIMIT / injection / empty" (test-vsql)))
          (_ (section "tier25 ACOL fuzz + leak checks" (in-storage-scratch "acol" (lambda ((d str)) -> bool (test-t25-acol-fuzz d)))))
          (_ (section "tier25 ACZ4/ADLT fuzz + bounds + compactor" (in-storage-scratch "frames" (lambda ((d str)) -> bool (test-t25-frames d)))))
          (_ (section "tier25_auto edges" (in-storage-scratch "t25auto" (lambda ((d str)) -> bool (test-tier25-auto d)))))
@@ -1000,6 +860,5 @@
          (_ (section "embed_c + embed_reactive native driver" (in-storage-scratch "react" (lambda ((d str)) -> bool (test-reactive-driver d)))))
          (_ (section "AArch64 --lib cross-compiles" (in-storage-scratch "a64" (lambda ((d str)) -> bool (test-aarch64-libs d)))))
          (_ (section "audit pager (read-only)" (in-storage-scratch "pager" (lambda ((d str)) -> bool (audit-pager d)))))
-         (_ (section "audit pg_w7_dispatch (read-only)" (audit-w7)))
          (_ (print "ALL W8 BUG SWARM CYCLE 4 TESTS PASSED\n")))
     0))

@@ -1,5 +1,5 @@
 ;;; tests/db/fuzz_db_test.aln -- Deterministic differential and corruption fuzzing for AlienDB
-;;; Exercises persistent indexes, binary recovery, SI schedules, SQL validation, and AlienGraph invariants.
+;;; Exercises persistent indexes, binary recovery, SI schedules, SQL rendering, AQL aggregates, and AlienGraph invariants.
 
 (import result :as res)
 (import exp.testkit :as tk)
@@ -8,7 +8,7 @@
 (import exp.db.store :as st)
 (import exp.db.wal :as wal)
 (import exp.db.sql_render :as sr)
-(import exp.db.sql_compat :as sc)
+(import exp.db.aql :as aq)
 (import exp.db.graph :as gr)
 
 ;; Report one failed invariant without aborting the remaining fuzz phases.
@@ -213,7 +213,7 @@
           (dbt/make-indexdef "idx_bucket_ord" "bucket" t))
     'wal))
 
-;; Keep the existing fixture name and ID for SQL and WAL tests.
+;; Keep the existing fixture name and ID for AQL and WAL tests.
 (def- fuzz-schema () -> dbt/TableSchema
   (schema-for 1 "fuzz_rows"))
 
@@ -569,38 +569,25 @@
     ((5) "two words") ((6) "123start")
     (else "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
 
-;; Return SQL compatibility rows or nil for a rejected query.
-(def- compat-rows ((snap st/DbSnap) (query str) (params (list dbt/DbVal))) -> (list (list dbt/DbVal))
-  (match (sc/db-sql-query snap query params)
-    ((res/Ok out) (sc/sqlcompatresult-rows out))
-    ((res/Err _) nil)))
+;; Integer SUM of an aggregate result, or -1 on error / empty input.
+(def- agg-int ((r (res/Result aq/AqlAgg dbt/DbErr))) -> i64
+  (match r ((res/Ok a) (match (aq/aql-agg-sum a) ((res/Ok (dbt/DbInt n)) n) (_ -1))) ((res/Err _) -1)))
 
-;; Check identifier validation, fast-path/fallback parity, and random SQL queries never trap.
+;; Check identifier rendering never traps and AQL SIMD sum, ordered-index range and scalar filter agree.
 (def- sql-case ((snap st/DbSnap) (i i64)) -> bool !try
   (let* ((id (fuzz-ident i))
          (qr (xa-try (lambda () -> bool
                (match (sr/sql-quote-ident id) ((res/Ok _) t) ((res/Err _) t)))))
-         (q (case (fxmod i 8)
-              ((0) "SELECT COUNT(*) FROM fuzz_rows")
-              ((1) "SELECT SUM(bucket) FROM fuzz_rows WHERE bucket >= 0")
-              ((2) "SELECT id FROM fuzz_rows WHERE bucket = 1 ORDER BY id DESC LIMIT 3")
-              ((3) "SELECT id FROM fuzz_rows WHERE name = 'a;still-string'")
-              ((4) "SELECT \"id\" FROM \"fuzz_rows\" ORDER BY \"id\" LIMIT 0")
-              ((5) "SELECT id FROM fuzz_rows WHERE bucket < -2")
-              ((6) "SELECT id FROM fuzz_rows WHERE name IS NULL")
-              (else "SELECT id FROM fuzz_rows; SELECT id FROM fuzz_rows")))
-         (sq (xa-try (lambda () -> bool
-               (match (sc/db-sql-query snap q nil) ((res/Ok _) t) ((res/Err _) t)))))
          (threshold (fx- (fxmod i 11) 5))
-         (fast (compat-rows snap "SELECT SUM(bucket) FROM fuzz_rows WHERE bucket >= ?"
-                            (list (dbt/DbInt threshold))))
-         (fallback (compat-rows snap
-                     (cat "SELECT SUM(\"bucket\") FROM \"fuzz_rows\" WHERE \"bucket\" >= " (str threshold)) nil)))
+         (pred (aq/AqlGe 1 (dbt/DbInt threshold)))
+         (fast (match (aq/aql-sum-ge snap 1 1 threshold) ((res/Ok p) (car p)) ((res/Err _) -1)))
+         (scalar (agg-int (aq/aql-agg (aq/aql-where snap 1 pred) 1)))
+         (ranged (agg-int (aq/aql-agg (aq/aql-idx-range snap 1 "idx_bucket_ord" (dbt/DbInt threshold) (dbt/DbInt (dbt/DB-I61-MAX)) -1) 1)))
+         (cnt (len (aq/aql-filter (aq/aql-scan snap 1) pred))))
     (and (eq (at qr 0) 'ok) (eq (at qr 1) t)
-         (eq (at sq 0) 'ok) (eq (at sq 1) t)
-         (equal fast fallback))))
+         (or (fx= cnt 0) (and (fx= fast scalar) (fx= scalar ranged))))))
 
-;; Run 200 SQL renderer and compatibility validation cases.
+;; Run 200 SQL-rendering and AQL aggregate differential cases.
 (def- fuzz-sql-loop ((snap st/DbSnap) (i i64) (n i64)) -> bool !try
   (if (fx>= i n) t (and (sql-case snap i) (fuzz-sql-loop snap (fx+ i 1) n))))
 
@@ -747,7 +734,7 @@
                         (and (fuzz-si-loop 19 200) (fuzz-si-adversarial))))
          (multi-ok (check "multi-table SI differential" (fuzz-multi-si)))
          (sql-snap (sql-snap-loop (base-snap) 0 25))
-         (sql-ok (check "SQL renderer and compatibility validation" (fuzz-sql-loop sql-snap 0 200)))
+         (sql-ok (check "SQL rendering and AQL aggregate differential" (fuzz-sql-loop sql-snap 0 200)))
          (quote-ok (check "SQL dialect quoting and bind ordering" (fuzz-quoting 27183 200)))
          (graph-ok (check "AlienGraph and refill fence differential" (fuzz-graph))))
     (tk/finish! (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok graph-ok) "[OK] db-fuzz: all deterministic invariants"
