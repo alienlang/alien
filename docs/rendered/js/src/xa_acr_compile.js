@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 60 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -148,13 +148,13 @@ function xaAcrCPeephole(irList, cmod, o2P) {
   }
 }
 
-/** Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures. */
+/** Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p. */
 // local
-function xaAcrCVerifyUserIr(fname, irList, jtblMap, preemptP) {
+function xaAcrCVerifyUserIr(fname, irList, jtblMap, preemptP, r15P) {
   if ((preemptP === null)) {
     return true;
   } else {
-    const vr = xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap);
+    const vr = xaAcrVerifyPostRaCfgNorm(fname, irList, jtblMap, r15P);
     if ((pairp(vr) && al_truthy(head(vr)))) {
       return true;
     } else {
@@ -256,13 +256,14 @@ function xaAcrCCompileOne(afn, fnLblMap, dataMap, cmod, o2P, preemptP, target) {
   } else {
     const payload = tail(res);
     const newCmod = nth(1n, payload);
-    const opt = xaAcrCPeephole(head(payload), newCmod, o2P);
+    const opt0 = xaAcrCPeephole(head(payload), newCmod, o2P);
+    const opt = (al_truthy(preemptP) ? xaAcrInlinePollX64(opt0, xaAirFnName(afn), null) : opt0);
     const jtblMap = (
       al_truthy(preemptP)
         ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
         : null
     );
-    xaAcrCVerifyUserIr(xaAirFnName(afn), ((xaCmodXcmdbg(newCmod) === null) ? opt : xaAcrCDropDbgLbls(opt, null)), jtblMap, preemptP);
+    xaAcrCVerifyUserIr(xaAirFnName(afn), ((xaCmodXcmdbg(newCmod) === null) ? opt : xaAcrCDropDbgLbls(opt, null)), jtblMap, preemptP, null);
     return cons(opt, xaParResetCode(newCmod));
   }
 }
@@ -314,6 +315,34 @@ function xaAcrCParCompileUserLoop(funcs, fnLblMap, dataMap, mod, o2P, preemptP, 
   }
 }
 
+/** Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order. */
+// local
+function xaAcrCPushStrPkRev(s, i, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xaAcrCPushStrPkRev(s, al_wrap((i - 1n)), cons(xaPk1(al_at(s, i)), acc));
+  }
+}
+
+/**
+ * Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+ * for xa-par-pack-cacc without modifying stock xa_comp_mod.
+ */
+// local
+function xaAcrCNormCaccStrs(cacc, acc) {
+  if ((cacc === null)) {
+    return reverse(acc);
+  } else {
+    const el = head(cacc);
+    if (stringp(el)) {
+      return xaAcrCNormCaccStrs(tail(cacc), xaAcrCPushStrPkRev(el, al_wrap((al_len(el) - 1n)), acc));
+    } else {
+      return xaAcrCNormCaccStrs(tail(cacc), cons(el, acc));
+    }
+  }
+}
+
 /** Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim. */
 function xaAcrCParCompileUserChunk(task) {
   const baseId = nth(0n, task);
@@ -353,7 +382,7 @@ function xaAcrCParCompileUserChunk(task) {
   const cpos0 = head(csst);
   const cpad = xaAlign16Pad(cpos0);
   const cpos = al_wrap((cpos0 + cpad));
-  const cacc = xaPushNops(cpad, nth(2n, csst));
+  const cacc = xaAcrCNormCaccStrs(xaPushNops(cpad, nth(2n, csst)), null);
   const packed = xaParPackCacc(cacc, 0n, null, null);
   return [
     cpos,
@@ -691,6 +720,52 @@ function xaAcrCFrontLower(cmod0, topFn, fnLblMap0, parP) {
   }
 }
 
+/** Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing). */
+// local
+function xaAcrCGcRunGateX64(ir, seen, acc) {
+  if ((ir === null)) {
+    if (al_truthy(seen)) {
+      return reverse(acc);
+    } else {
+      throw new Error("acr-compile: rt_gc_entry call to rt_gc_run missing");
+    }
+  } else if ((al_equal(head(ir), [9n, "rt_gc_run"]) || al_equal(head(ir), ["call", "rt_gc_run"]))) {
+    return xaAcrCGcRunGateX64(tail(ir), true, cons([head(head(ir)), "rt_acr_gc_run"], acc));
+  } else {
+    return xaAcrCGcRunGateX64(tail(ir), seen, cons(head(ir), acc));
+  }
+}
+
+/** Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run. */
+// local
+function xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs0) {
+  const bcloTbl = xaAirRtBcloTable();
+  const index = xaCompTmplIndex(xaAirM4bTmplTexts());
+  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, null, bcloRefs0, null, bcloTbl, index, null, null);
+  const rtData = nth(0n, raw);
+  const rtRforms = nth(1n, raw);
+  const rtFnLblMap = nth(3n, raw);
+  const cliMainP = xaAirM4bMainExportP(cmod0b);
+  const tramp = xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), null, null);
+  const sst1a = xaStreamAddIr(tramp, 4194304n, xaStreamNew(176n, null));
+  const stubs = xaAirM4bNonjitStubsIr(nth(4n, raw));
+  const sst1 = ((stubs === null) ? sst1a : xaStreamAddIr(stubs, 4194304n, sst1a));
+  const rpr = xaAirParLowerCompileRt(
+    rtRforms,
+    "x86-64",
+    nth(2n, raw),
+    bcloTbl,
+    rtData,
+    rtFnLblMap,
+    null,
+    cmod0b,
+    sst1,
+    index
+  );
+  const bcloRefs = xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), rtData, null, bcloTbl));
+  return [nth(0n, rpr), nth(1n, rpr), bcloRefs];
+}
+
 /**
  * Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
  * Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
@@ -727,7 +802,9 @@ function xaAcrCompileUserForms(forms, o2P, preemptP, capsStr, contracts, dbg) {
     const dataNorm0 = nth(5n, vv);
     const userLfuncs = xaAirModFuncs(lmod1);
     const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-    const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const optUserRefs1 = cons("rt_acr_gc_run", optUserRefs0);
+    const optUserRefs = (al_truthy(preemptP) ? cons("rt_acr_poll_slow", optUserRefs1) : optUserRefs1);
     const asmOptRefs = xaAcrScanX64AsmRefs(asmNorm, null);
     const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "x86-64");
     const optRforms = nth(0n, shaken);
@@ -745,7 +822,7 @@ function xaAcrCompileUserForms(forms, o2P, preemptP, capsStr, contracts, dbg) {
       const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
       const asmRefs = xaAcrRtStockAsmRefs();
       const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
-      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmod0b, null, bcloRefs1, null, null, null);
+      const s2 = xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs1);
       const cmod0d = nth(0n, s2);
       const sst2 = nth(1n, s2);
       const bcloRefs = nth(2n, s2);
@@ -1314,6 +1391,7 @@ function xaAcrLibStopRoutines() {
                   ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 0n, 0n],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 8n, 0n],
+                  [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                   [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                   [
                     sym("if"),
@@ -1580,6 +1658,44 @@ function xaAcrLibFreeRoutines() {
     ],
     [
       sym("routine"),
+      "rt_acr_lib_drain_old_mags",
+      [[sym("tc"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [[sym("b"), sym("i64"), 0n]],
+        [
+          sym("while"),
+          [sym("<"), sym("b"), 4n],
+          [
+            sym("let*"),
+            [
+              [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 127536n, [sym("shl"), sym("b"), 4n]]]],
+              [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n]],
+              [sym("sz"), sym("i64"), [sym("shl"), 65536n, sym("b")]]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n, 0n],
+            [
+              sym("while"),
+              [sym("!="), sym("hd"), 0n],
+              [
+                sym("let"),
+                [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0n]]],
+                [sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("sz")],
+                [sym("set!"), sym("hd"), sym("nx")]
+              ]
+            ]
+          ],
+          [sym("set!"), sym("b"), [sym("+"), sym("b"), 1n]]
+        ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_lib_free_sched",
       null,
       sym("->"),
@@ -1738,6 +1854,7 @@ function xaAcrLibFreeRoutines() {
           [sym("if"), [sym("!="), sym("tab"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096n]]
         ],
         [sym("call-void"), "rt_acr_msg_pool_drain"],
+        [sym("call-void"), "rt_acr_old_pool_drain"],
         [sym("tailcall"), "rt_acr_lib_reset_sched"]
       ]
     ]
@@ -2119,6 +2236,7 @@ function xaAcrLibExpectedSigs() {
     ["rt_acr_lib_free_reactor", null, null],
     ["rt_acr_lib_zero_words", ["i64", "i64"], null],
     ["rt_acr_lib_drain_cap_list", ["i64"], null],
+    ["rt_acr_lib_drain_old_mags", ["i64"], null],
     ["rt_acr_lib_free_sched", null, null],
     ["rt_acr_lib_reset_sched", null, null],
     ["rt_acr_lib_precheck", null, ["i64"]],
@@ -2171,6 +2289,11 @@ function xaAcrLibRtLbls(libP, lbls, rtLbls) {
   }
 }
 
+/** Add ACR GC and preemption slow-path roots to the optional runtime shake root list. */
+function xaAcrAddCoreOptRoots(preemptP, refs) {
+  return cons("rt_acr_gc_run", (al_truthy(preemptP) ? cons("rt_acr_poll_slow", refs) : refs));
+}
+
 /** Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc. */
 function xaAcrLibLbls(libP, lbls) {
   if (al_truthy(libP)) {
@@ -2202,13 +2325,14 @@ function xaAcrX64ObjCompileUser(funcs, fnLblMap, dataMap, cmod, preemptP, raTgt,
     } else {
       const payload = tail(res);
       const newCmod = nth(1n, payload);
-      const ir = xaPeepholeForMod(nth(0n, payload), newCmod);
+      const ir0 = xaPeepholeForMod(nth(0n, payload), newCmod);
+      const ir = (al_truthy(preemptP) ? xaAcrInlinePollX64(ir0, xaAirFnName(afn), true) : ir0);
       const jtblMap = (
         al_truthy(preemptP)
           ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
           : null
       );
-      xaAcrCVerifyUserIr(xaAirFnName(afn), ir, jtblMap, preemptP);
+      xaAcrCVerifyUserIr(xaAirFnName(afn), ir, jtblMap, preemptP, true);
       return xaAcrX64ObjCompileUser(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newCmod, _code, null), preemptP, raTgt, td, cons(ir, irs), xaAcrCMaxFrame(mf, ir));
     }
   }
@@ -2283,8 +2407,7 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const dataNorm0 = nth(5n, vv);
       const userLfuncs = xaAirModFuncs(lmod1);
       const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-      const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
-      const optUserRefs = xaAcrLibUserRefs(libP, optUserRefs0);
+      const optUserRefs = xaAcrLibUserRefs(libP, xaAcrAddCoreOptRoots(preemptP, ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0))));
       const asmOptRefs = xaAcrScanX64AsmRefs(asmNorm, null);
       const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1);
       const optRforms = nth(0n, shaken);
@@ -2342,7 +2465,7 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const t0 = xaAirM4bTrampCloIrOpts(null, true);
       const t1 = xaAirM4bTrampTryUnwindIrTd(t0, true, (al_truthy(libP) ? libP : hasFfi));
       const t2 = xaAirM4bTrampParSbIrTd(t1, true, true);
-      const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
+      const trampIr = xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), null, null), tail(pswap));
       const expIr = xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs);
       const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), td1, fnLblMap);
       const saP = xaObjSaAnchorP(libP, exps, cbs);

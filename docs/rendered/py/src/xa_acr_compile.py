@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 60 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -123,13 +123,13 @@ def xa_acr_c_peephole(ir_list, cmod, o2_p):
     else:
         return xa_peephole_for_mod(ir_list, cmod)
 
-# Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
+# Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
 # local
-def xa_acr_c_verify_user_ir(fname, ir_list, jtbl_map, preempt_p):
+def xa_acr_c_verify_user_ir(fname, ir_list, jtbl_map, preempt_p, r15_p):
     if (preempt_p is None):
         return True
     else:
-        vr = xa_acr_verify_post_ra_cfg_norm(fname, ir_list, jtbl_map)
+        vr = xa_acr_verify_post_ra_cfg_norm(fname, ir_list, jtbl_map, r15_p)
         if (pairp(vr) and al_truthy(head(vr))):
             return True
         else:
@@ -185,13 +185,14 @@ def xa_acr_c_compile_one(afn, fn_lbl_map, data_map, cmod, o2_p, preempt_p, targe
     else:
         payload = tail(res)
         new_cmod = nth(1, payload)
-        opt = xa_acr_c_peephole(head(payload), new_cmod, o2_p)
+        opt0 = xa_acr_c_peephole(head(payload), new_cmod, o2_p)
+        opt = (xa_acr_inline_poll_x64(opt0, xa_air_fn_name(afn), None) if al_truthy(preempt_p) else opt0)
         jtbl_map = (
             xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
             if al_truthy(preempt_p)
             else None
         )
-        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), (opt if (xa_cmod_xcmdbg(new_cmod) is None) else xa_acr_c_drop_dbg_lbls(opt, None)), jtbl_map, preempt_p)
+        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), (opt if (xa_cmod_xcmdbg(new_cmod) is None) else xa_acr_c_drop_dbg_lbls(opt, None)), jtbl_map, preempt_p, None)
         return cons(opt, xa_par_reset_code(new_cmod))
 
 # `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
@@ -233,6 +234,27 @@ def xa_acr_c_par_compile_user_loop(funcs, fn_lbl_map, data_map, mod, o2_p, preem
         streamed = xa_par_stream_fn(opt, sst, sdefs)
         return xa_acr_c_par_compile_user_loop(tail(funcs), fn_lbl_map, data_map, nmod, o2_p, preempt_p, target, head(streamed), tail(streamed), xa_acr_c_max_frame(mf, opt))
 
+# Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+# local
+def xa_acr_c_push_str_pk_rev(s, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        return xa_acr_c_push_str_pk_rev(s, al_wrap((i - 1)), cons(xa_pk1(al_at(s, i)), acc))
+
+# Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+# for xa-par-pack-cacc without modifying stock xa_comp_mod.
+# local
+def xa_acr_c_norm_cacc_strs(cacc, acc):
+    if (cacc is None):
+        return reverse(acc)
+    else:
+        el = head(cacc)
+        if stringp(el):
+            return xa_acr_c_norm_cacc_strs(tail(cacc), xa_acr_c_push_str_pk_rev(el, al_wrap((al_len(el) - 1)), acc))
+        else:
+            return xa_acr_c_norm_cacc_strs(tail(cacc), cons(el, acc))
+
 # Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
 def xa_acr_c_par_compile_user_chunk(task):
     base_id = nth(0, task)
@@ -272,7 +294,7 @@ def xa_acr_c_par_compile_user_chunk(task):
     cpos0 = head(csst)
     cpad = xa_align16_pad(cpos0)
     cpos = al_wrap((cpos0 + cpad))
-    cacc = xa_push_nops(cpad, nth(2, csst))
+    cacc = xa_acr_c_norm_cacc_strs(xa_push_nops(cpad, nth(2, csst)), None)
     packed = xa_par_pack_cacc(cacc, 0, None, None)
     return [
         cpos,
@@ -583,6 +605,51 @@ def xa_acr_c_front_lower(cmod0, top_fn, fn_lbl_map0, par_p):
             xa_air_opt_compile_hmod(None, hmod)
         ]
 
+# Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+# local
+def xa_acr_c_gc_run_gate_x64(ir, seen, acc):
+    if (ir is None):
+        if al_truthy(seen):
+            return reverse(acc)
+        else:
+            raise RuntimeError("acr-compile: rt_gc_entry call to rt_gc_run missing")
+    elif (al_equal(head(ir), [9, "rt_gc_run"]) or al_equal(head(ir), ["call", "rt_gc_run"])):
+        return xa_acr_c_gc_run_gate_x64(tail(ir), True, cons([head(head(ir)), "rt_acr_gc_run"], acc))
+    else:
+        return xa_acr_c_gc_run_gate_x64(tail(ir), seen, cons(head(ir), acc))
+
+# Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+# local
+def xa_acr_c_stage2_rt(u_refs, cmod0b, bclo_refs0):
+    bclo_tbl = xa_air_rt_bclo_table()
+    index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
+    raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, None, bclo_tbl, index, None, None)
+    rt_data = nth(0, raw)
+    rt_rforms = nth(1, raw)
+    rt_fn_lbl_map = nth(3, raw)
+    cli_main_p = xa_air_m4b_main_export_p(cmod0b)
+    tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None)
+    sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(176, None))
+    stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw))
+    sst1 = (sst1a if (stubs is None) else xa_stream_add_ir(stubs, 4194304, sst1a))
+    rpr = xa_air_par_lower_compile_rt(
+        rt_rforms,
+        "x86-64",
+        nth(2, raw),
+        bclo_tbl,
+        rt_data,
+        rt_fn_lbl_map,
+        None,
+        cmod0b,
+        sst1,
+        index
+    )
+    bclo_refs = xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, None, bclo_tbl)
+    )
+    return [nth(0, rpr), nth(1, rpr), bclo_refs]
+
 # Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 # Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 # live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
@@ -617,7 +684,9 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p, caps_str, contracts, dbg):
         data_norm0 = nth(5, vv)
         user_lfuncs = xa_air_mod_funcs(lmod1)
         u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-        opt_user_refs = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
+        opt_user_refs1 = cons("rt_acr_gc_run", opt_user_refs0)
+        opt_user_refs = (cons("rt_acr_poll_slow", opt_user_refs1) if al_truthy(preempt_p) else opt_user_refs1)
         asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None)
         shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "x86-64")
         opt_rforms = nth(0, shaken)
@@ -635,7 +704,7 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p, caps_str, contracts, dbg):
             u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0)
             asm_refs = xa_acr_rt_stock_asm_refs()
             u_refs = (u_refs1 if (asm_refs is None) else xa_append_fast(asm_refs, u_refs1))
-            s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None, None)
+            s2 = xa_acr_c_stage2_rt(u_refs, cmod0b, bclo_refs1)
             cmod0d = nth(0, s2)
             sst2 = nth(1, s2)
             bclo_refs = nth(2, s2)
@@ -1198,6 +1267,7 @@ def xa_acr_lib_stop_routines():
                                     ],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 0, 0],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 8, 0],
+                                    [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                                     [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     [sym("if"), [sym("!="), sym("etc"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072]]
                                 ]
@@ -1447,6 +1517,44 @@ def xa_acr_lib_free_routines():
         ],
         [
             sym("routine"),
+            "rt_acr_lib_drain_old_mags",
+            [[sym("tc"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [[sym("b"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("<"), sym("b"), 4],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 127536, [sym("shl"), sym("b"), 4]]]],
+                            [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0]],
+                            [sym("sz"), sym("i64"), [sym("shl"), 65536, sym("b")]]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8, 0],
+                        [
+                            sym("while"),
+                            [sym("!="), sym("hd"), 0],
+                            [
+                                sym("let"),
+                                [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0]]],
+                                [sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("sz")],
+                                [sym("set!"), sym("hd"), sym("nx")]
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("b"), [sym("+"), sym("b"), 1]]
+                ],
+                [sym("ret")]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_lib_free_sched",
             None,
             sym("->"),
@@ -1596,6 +1704,7 @@ def xa_acr_lib_free_routines():
                     [sym("if"), [sym("!="), sym("tab"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096]]
                 ],
                 [sym("call-void"), "rt_acr_msg_pool_drain"],
+                [sym("call-void"), "rt_acr_old_pool_drain"],
                 [sym("tailcall"), "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -1969,6 +2078,7 @@ def xa_acr_lib_expected_sigs():
         ["rt_acr_lib_free_reactor", None, None],
         ["rt_acr_lib_zero_words", ["i64", "i64"], None],
         ["rt_acr_lib_drain_cap_list", ["i64"], None],
+        ["rt_acr_lib_drain_old_mags", ["i64"], None],
         ["rt_acr_lib_free_sched", None, None],
         ["rt_acr_lib_reset_sched", None, None],
         ["rt_acr_lib_precheck", None, ["i64"]],
@@ -2012,6 +2122,10 @@ def xa_acr_lib_rt_lbls(lib_p, lbls, rt_lbls):
     else:
         return xa_sb_put("rt_acr_lib_init_rollback", h, rt_lbls)
 
+# Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+def xa_acr_add_core_opt_roots(preempt_p, refs):
+    return cons("rt_acr_gc_run", (cons("rt_acr_poll_slow", refs) if al_truthy(preempt_p) else refs))
+
 # Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 def xa_acr_lib_lbls(lib_p, lbls):
     if al_truthy(lib_p):
@@ -2038,13 +2152,14 @@ def xa_acr_x64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
         else:
             payload = tail(res)
             new_cmod = nth(1, payload)
-            ir = xa_peephole_for_mod(nth(0, payload), new_cmod)
+            ir0 = xa_peephole_for_mod(nth(0, payload), new_cmod)
+            ir = (xa_acr_inline_poll_x64(ir0, xa_air_fn_name(afn), True) if al_truthy(preempt_p) else ir0)
             jtbl_map = (
                 xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
                 if al_truthy(preempt_p)
                 else None
             )
-            xa_acr_c_verify_user_ir(xa_air_fn_name(afn), ir, jtbl_map, preempt_p)
+            xa_acr_c_verify_user_ir(xa_air_fn_name(afn), ir, jtbl_map, preempt_p, True)
             return xa_acr_x64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), preempt_p, ra_tgt, td, cons(ir, irs), xa_acr_c_max_frame(mf, ir))
 
 # Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which
@@ -2113,8 +2228,7 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             data_norm0 = nth(5, vv)
             user_lfuncs = xa_air_mod_funcs(lmod1)
             u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
-            opt_user_refs0 = (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))
-            opt_user_refs = xa_acr_lib_user_refs(lib_p, opt_user_refs0)
+            opt_user_refs = xa_acr_lib_user_refs(lib_p, xa_acr_add_core_opt_roots(preempt_p, (u_refs0 if (bclo_refs1 is None) else xa_rev_prepend(bclo_refs1, u_refs0))))
             asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None)
             shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1)
             opt_rforms = nth(0, shaken)
@@ -2175,7 +2289,10 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             t0 = xa_air_m4b_tramp_clo_ir_opts(None, True)
             t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, True, (lib_p if al_truthy(lib_p) else has_ffi))
             t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, True, True)
-            tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
+            tramp_ir = xa_append_fast(
+                xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
+                tail(pswap)
+            )
             exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
             cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map)
             sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)

@@ -305,6 +305,26 @@ xa_acr_rt_data_shared_ir(Acc) ->
         quad_data(0),
         label("acr_cap_cnt"),
         quad_data(0),
+        label("acr_old_pool_lock"),
+        quad_data(0),
+        label("acr_old_pool_free"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cnt"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cap"),
+        quad_data(0),
+        label("acr_old_pool_bytes"),
+        quad_data(0),
+        label("acr_old_pool_hits"),
+        quad_data(0),
+        label("acr_old_pool_misses"),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -422,6 +442,13 @@ xa_acr_rt_data_labels() ->
         "acr_cap_lock",
         "acr_cap_free",
         "acr_cap_cnt",
+        "acr_old_pool_lock",
+        "acr_old_pool_free",
+        "acr_old_pool_cnt",
+        "acr_old_pool_cap",
+        "acr_old_pool_bytes",
+        "acr_old_pool_hits",
+        "acr_old_pool_misses",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -609,6 +636,7 @@ xa_acr_rt_data_forms() ->
         [data, "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="],
         [data, "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="],
         [data, "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
+        [data, "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         [data, "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
         [data, "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         [data, "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
@@ -1389,7 +1417,11 @@ xa_acr_rt_abi_mailbox_empty() ->
                                     [
                                         'if',
                                         ['or', ['<', dl_ns, 0], ['>=', ['-', dl_ns, now], 50000000]],
-                                        ['call-void', "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1]
+                                        [
+                                            progn,
+                                            ['call-void', "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1],
+                                            ['call-void', "rt_acr_old_pool_trim_idle", 0, 0, 0, -1]
+                                        ]
                                     ],
                                     [xchg, i64, ['i64->ptr', act], 120, 1],
                                     [
@@ -1920,6 +1952,11 @@ xa_acr_rt_abi_move_detach() ->
                                     ],
                                     [memcpy, ['i64->ptr', pg], ['i64->ptr', a], len],
                                     ['call-void', "rt_acr_madvise_inward", a, b]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['!=', os, 0], ['u>=', obj, os], ['u<=', ['+', obj, totb], ['tc-load', 'old-bump']]],
+                                    [store, i64, ['i64->ptr', ['+', ['tc-load', base], 184]], 0, 1]
                                 ]
                             ],
                             [memcpy, ['i64->ptr', ['+', tok, 64]], ['i64->ptr', obj], h],
@@ -2174,7 +2211,7 @@ xa_acr_rt_abi_move_adopt() ->
                             [
                                 'if',
                                 ['==', rc, dst],
-                                [store, i64, ['i64->ptr', m], 24, 0],
+                                [progn, [store, i64, ['i64->ptr', ['+', tc, 184]], 0, 1], [store, i64, ['i64->ptr', m], 24, 0]],
                                 [
                                     progn,
                                     [
@@ -2183,6 +2220,7 @@ xa_acr_rt_abi_move_adopt() ->
                                         [
                                             'let',
                                             [[rr, i64, [sys, mmap, dst, len, 3, 1048610, -1, 0]]],
+                                            [store, i64, ['i64->ptr', ['+', tc, 184]], 0, 1],
                                             [
                                                 'if',
                                                 ['!=', rr, dst],
@@ -2868,11 +2906,12 @@ xa_acr_rt_forms() ->
             xa_acr_rt_core_routines(),
             xa_acr_rt_sched_routines(),
             xa_acr_rt_abi_routines(),
-            xa_acr_links_routines()
+            xa_acr_links_routines(),
+            [xa_air_rt_w1s_rt_gc_run_form_for(true)]
         ]
     ).
 
-%% Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+%% Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 % local
 xa_acr_rt_expected_sigs_w9b() ->
     [
@@ -2888,6 +2927,13 @@ xa_acr_rt_expected_sigs_w9b() ->
             ["i64"]
         ],
         ["rt_acr_copy_capture", ["val", "i64"], ["val", "i64", "i64", "i64"]],
+        ["rt_acr_old_bucket", ["i64"], ["i64"]],
+        ["rt_acr_old_pool_reserve", ["i64", "i64"], ["i64"]],
+        ["rt_acr_old_alloc", ["i64"], ["i64"]],
+        ["rt_acr_old_free", ["i64", "i64", "i64"], nil],
+        ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
+        ["rt_acr_old_pool_drain", nil, nil],
+        ["rt_acr_gc_run", nil, nil],
         ["rt_acr_auxv_ehdr", nil, ["i64"]],
         ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
         ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],

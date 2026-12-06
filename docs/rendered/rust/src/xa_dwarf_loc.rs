@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 34 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -413,9 +413,38 @@ pub fn xa_dwl_close(ps: Val, e: Val, acc: Val) -> Val {
     }
 }
 
-/// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-pub fn xa_dwl_walk(s: Val, off: Val, fnlen: Val, i: Val, tm: Val, ps: Val) -> Val {
-    if ((i >= fnlen) || ((i > 0) && tm.contains_key(i))) {
+/// True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+/// that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+pub fn xa_dwl_call_stub_p(s: Val, off: Val, fnlen: Val, nxt: Val, pk: Val, tcnt: Val) -> Val {
+    if ((xa_dwc_pk_kind(pk) == 10) && (tcnt.get(nxt) == 1)) {
+        let ctgt = al_wrap((nxt + xa_dwc_pk_arg(pk)));
+        if ((ctgt >= 0) && (ctgt < fnlen) && (tcnt.get(ctgt) == 1)) {
+            let pk1 = xa_dwc_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)));
+            if ((!(pk1 == 0)) && (xa_dwc_pk_kind(pk1) == 18)) {
+                let c2 = al_wrap((ctgt + xa_dwc_pk_len(pk1)));
+                let pk2 = xa_dwc_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)));
+                (
+                    (!(pk2 == 0)) &&
+                    (
+                        (xa_dwc_pk_kind(pk2) == 9) &&
+                        (al_wrap((al_wrap((c2 + xa_dwc_pk_len(pk2))) + xa_dwc_pk_arg(pk2))) == nxt)
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+/// `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+pub fn xa_dwl_walk(s: Val, off: Val, fnlen: Val, i: Val, tcnt: Val, skip_p: Val, ps: Val) -> Val {
+    if ((i >= fnlen) || ((!al_truthy(&(skip_p))) && (i > 0) && tcnt.contains_key(i))) {
         xa_dwl_close(ps, i, None)
     } else {
         let pk = xa_dwc_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)));
@@ -423,23 +452,30 @@ pub fn xa_dwl_walk(s: Val, off: Val, fnlen: Val, i: Val, tm: Val, ps: Val) -> Va
             xa_dwl_close(ps, i, None)
         } else {
             let nxt = al_wrap((i + xa_dwc_pk_len(pk)));
-            let eff = xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt)));
+            let stub_p = xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt);
+            let eff = if al_truthy(&(stub_p)) {
+                vec![3]
+            } else {
+                xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt)))
+            };
             let ps2 = xa_dwl_step_all(ps, eff, i, nxt, None);
             if (head(eff) == 0) {
                 xa_dwl_close(ps2, nxt, None)
             } else {
-                xa_dwl_walk(s, off, fnlen, nxt, tm, ps2)
+                xa_dwl_walk(s, off, fnlen, nxt, tcnt, stub_p, ps2)
             }
         }
     }
 }
 
-/// Set (map) of the integers `xs`.
-pub fn xa_dwl_set(xs: Val, m: Val) -> Val {
+/// Count occurrences of each internal branch target offset in `xs`.
+pub fn xa_dwl_target_counts(xs: Val, m: Val) -> Val {
     if xs.is_none() {
         m
     } else {
-        xa_dwl_set(tail(xs), map_put(m, head(xs), true))
+        let k = head(xs);
+        let c = m.get(k);
+        xa_dwl_target_counts(tail(xs), map_put(m, k, (if c.is_none() { 1 } else { al_wrap((c + 1)) })))
     }
 }
 
@@ -450,7 +486,7 @@ pub fn xa_dwl_fn_locs(s: Val, off: Val, fnlen: Val, n: Val) -> Val {
     if (!al_truthy(&(head(dec)))) {
         None
     } else {
-        xa_dwl_walk(s, off, fnlen, 0, xa_dwl_set(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None), HashMap::new()), xa_dwl_init(0, n, None))
+        xa_dwl_walk(s, off, fnlen, 0, xa_dwl_target_counts(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None), HashMap::new()), None, xa_dwl_init(0, n, None))
     }
 }
 
