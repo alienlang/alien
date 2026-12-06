@@ -1113,10 +1113,11 @@
          (lst-top " (def top ((w (list i64))) -> i64 (bad w))")
          ;; Ord over i64 and bool and Sh over i64, for receivers a scalar builtin returns.
          (ordb2 (cat ord-plain " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" sh-plain))
-         (launder-srcs (xan-st-t9c-traits-constrained-generics-launder-srcs sink lst-top))
+         (launder-srcs (xan-append-fast (xan-st-t9c-traits-constrained-generics-launder-srcs sink lst-top)
+                         (xan-st-t9c-r55-launder-srcs sink)))
          (launder-r (xan-st-all-rejected-with launder-srcs "Unconstrained" 0))
-         (launder-ok-r
-           (xan-st-all-rejected-not
+         (launder-ok-srcs
+           (xan-append-fast
              (list
                (cat sink " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))")
                (cat sink " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))"
@@ -1131,8 +1132,11 @@
                     " (def top () -> i64 (good 1 2))")
                (cat ordb2 " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))"
                     " (def top ((w (list i64))) -> i64 (good w))"))
-             0))
-         (ok (and (car ok-r) (car str-r) (car bad-r) (null eq-fail) (car launder-r) (car launder-ok-r))))
+             (xan-st-t9c-r55-ok-srcs sink)))
+         (launder-ok-r (xan-st-all-rejected-not launder-ok-srcs 0))
+         (bomb-r (xan-st-all-rejected-with (xan-st-t9c-r63-bomb-srcs sink) "size limit exceeded" 0))
+         (cs-bomb-r (xan-st-all-rejected-with (xan-st-t9c-r65-callsub-bomb-srcs sink) "type size budget" 0))
+         (ok (and (car ok-r) (car str-r) (car bad-r) (null eq-fail) (car launder-r) (car launder-ok-r) (car bomb-r) (car cs-bomb-r))))
     (xan-st-report "t9c-traits-constrained-generics" ok
       (cond
         (ok (cat "positive=ok defuns=" (str (at (cdr ok-r) 0))
@@ -1142,12 +1146,14 @@
                  " " (xan-st-rej-count bad-r bad-srcs)
                  (xan-st-equiv-counts eq-good eq-bad)
                  " launder_rejected=" (str (cdr launder-r)) "/" (str (xan-proper-list-len launder-srcs))
-                 " launder_controls_ok=" (str (cdr launder-ok-r)) "/6"))
+                 " launder_controls_ok=" (str (cdr launder-ok-r)) "/" (str (xan-proper-list-len launder-ok-srcs))))
         ((null (car ok-r)) (cat "positive suite failed: " (str (cdr ok-r))))
         ((null (car str-r)) (cat "struct/ADT/container suite failed: " (str (cdr str-r))))
         ((null (car bad-r)) (cdr bad-r))
         ((null (car launder-r)) (cdr launder-r))
         ((null (car launder-ok-r)) (cdr launder-ok-r))
+        ((null (car bomb-r)) (cdr bomb-r))
+        ((null (car cs-bomb-r)) (cdr cs-bomb-r))
         (t eq-fail)))))
 
 ;; Assert that every source is rejected by the verifier with an error message containing `token`, so a case refused
