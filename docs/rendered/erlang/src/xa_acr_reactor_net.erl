@@ -891,11 +891,11 @@ xa_acr_reactor_tcp_table_routines() ->
                                         [[gen, i64, ['and', ['+', [load, i64, ['i64->ptr', ep], 0], 1], 281474976710655]]],
                                         ['if', ['==', gen, 0], ['set!', gen, 1]],
                                         [store, i64, ['i64->ptr', ep], 0, gen],
+                                        ['call-void', "rt_acr_upb_spill_drop", ep],
                                         [store, i64, ['i64->ptr', ep], 16, 0],
                                         [store, i64, ['i64->ptr', ep], 24, kind],
                                         [store, i64, ['i64->ptr', ep], 48, 0],
                                         [store, i64, ['i64->ptr', ep], 56, 0],
-                                        ['call-void', "rt_acr_upb_spill_drop", ep],
                                         ['store-rel', i64, ['i64->ptr', ep], 8, ['+', fd, 1]],
                                         ['set!', h, ['or', i, [shl, gen, 12]]]
                                     ]

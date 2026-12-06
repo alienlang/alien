@@ -278635,13 +278635,13 @@ XF U2 ^ !XF0 xA8w
                     (if (== gen 0) (set! gen 1))
                     (store i64 (i64->ptr ep) 0 gen)
                     ;; +16: drain token of rt_acr_tcp_read (none for a fresh handle); +24: socket kind; +32/+40:
-                    ;; retired-ring spill and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                    ;; retired-ring listener FIFO (kind 0) or stream spill (kind 1) and SEND ops in flight (src/xa_acr_uring_pbuf.aln).
+                    (call-void "rt_acr_upb_spill_drop" ep)
                     (store i64 (i64->ptr ep) 16 0)
                     (store i64 (i64->ptr ep) 24 kind)
                     ;; A new handle starts with one owner for both TLS directions.
                     (store i64 (i64->ptr ep) 48 0)
                     (store i64 (i64->ptr ep) 56 0)
-                    (call-void "rt_acr_upb_spill_drop" ep)
                     (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
                     (set! h (or i (shl gen 12)))))
                 (call-void "rt_spin_unlock" lk))
@@ -282269,12 +282269,12 @@ XF U2 ^ !XF0 xA8w
       (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
              (slot i64 (+ tbl (shl (and h 4095) 6))))
         (while (== 1 1)
-          (if (!= (load-acq i64 (i64->ptr slot) 48) 0) (ret -1000))
+          (if (!= (load-acq i64 (i64->ptr slot) 32) 0) (ret -1000))
           (let* ((sb i64 (call "rt_acr_reactor_lock_route" fd 1))
                  (r i64 (call "rt_acr_upb_accept_ring_locked" sb)))
           (if (== (call "rt_acr_tcp_fd_live_p" h) 0)
             (progn (call-void "rt_spin_unlock" sb) (ret -9)))
-          (if (or (== r 0) (!= (load-acq i64 (i64->ptr slot) 48) 0))
+          (if (or (== r 0) (!= (load-acq i64 (i64->ptr slot) 32) 0))
             (progn (call-void "rt_spin_unlock" sb) (ret -1000)))
           (let ((rc i64 (call "rt_acr_upb_accept_wait_locked" sb r h fd tmo dp)))
             (if (!= rc -1001) (ret rc))))))
@@ -282362,22 +282362,22 @@ XF U2 ^ !XF0 xA8w
           (if (>= fd 0) (sys-void close fd)))
         (ret -4)))
 
-    ;; A listener's retired FIFO lives in handle slot +48 under its stripe lock.
+    ;; A listener's retired FIFO lives in handle slot +32 (kind 0 only, never colliding with TLS +48) under its stripe lock.
     ;; Pop with fd=-1, or return an undelivered fd to that FIFO on actor exit.
     (routine "rt_acr_upb_accept_saved" ((h i64) (fd i64)) -> (i64)
       (attrs noguard)
       (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
              (ep i64 (+ tbl (shl (and h 4095) 6))) (out i64 -1))
-        (if (== (load-acq i64 (i64->ptr ep) 48) 0) (ret -1))
+        (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret -1))
         (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" h)))
           (call-void "rt_spin_lock" lk)
-          (let ((a i64 (load i64 (i64->ptr ep) 48)))
-            (if (and (!= a 0) (!= (call "rt_acr_tcp_fd_slot_locked" h) 0))
+          (let ((a i64 (load i64 (i64->ptr ep) 32)))
+            (if (and (!= a 0) (!= (call "rt_acr_tcp_fd_slot_locked" h) 0) (== (load i64 (i64->ptr ep) 24) 0))
               (if (< fd 0)
                 (progn
                   (set! out (call "rt_acr_upb_accept_pop_locked" 0 a))
                   ;; Reclaim on an empty observation; the last popped fd can still be returned here.
-                  (if (< out 0) (progn (store-rel i64 (i64->ptr ep) 48 0) (sys-void munmap a 266240))))
+                  (if (< out 0) (progn (store-rel i64 (i64->ptr ep) 32 0) (sys-void munmap a 266240))))
                 (progn (call-void "rt_acr_upb_accept_push_locked" 0 a fd) (set! out fd)))))
           (call-void "rt_spin_unlock" lk))
         (ret out)))
@@ -282473,11 +282473,11 @@ XF U2 ^ !XF0 xA8w
       (let* ((h i64 (load i64 (i64->ptr a) 56)) (lk i64 (call "rt_acr_tcp_fd_lock_ptr" h)))
         (call-void "rt_spin_lock" lk)
         (let ((ep i64 (call "rt_acr_tcp_fd_slot_locked" h)))
-          (if (!= ep 0)
+          (if (and (!= ep 0) (== (load i64 (i64->ptr ep) 24) 0))
             (progn
               (call-void "rt_acr_upb_accept_detach_locked" r a)
-              (let ((old i64 (load i64 (i64->ptr ep) 48)))
-                (if (== old 0) (store-rel i64 (i64->ptr ep) 48 a)
+              (let ((old i64 (load i64 (i64->ptr ep) 32)))
+                (if (== old 0) (store-rel i64 (i64->ptr ep) 32 a)
                   (progn
                     (let ((fd i64 (call "rt_acr_upb_accept_pop_locked" r a)))
                       (while (>= fd 0)
@@ -283123,7 +283123,9 @@ XF U2 ^ !XF0 xA8w
           (set! n (+ n (zext i64 (load i32 (i64->ptr (+ meta (shl (- bid 1) 3))) 4))))
           (set! bid (zext i64 (load i32 (i64->ptr (+ meta (shl (- bid 1) 3))) 0))))
         (call-void "rt_spin_lock" lk)
-        (if (!= (and (load i64 (i64->ptr ep) 8) 131071) (+ fd 1)) (progn (call-void "rt_spin_unlock" lk) (ret)))
+        (if (or (!= (and (load i64 (i64->ptr ep) 8) 131071) (+ fd 1))
+                (!= (load i64 (i64->ptr ep) 24) 1))
+          (progn (call-void "rt_spin_unlock" lk) (ret)))
         (let* ((old i64 (load i64 (i64->ptr ep) 32))
                (olen i64 (if (u> old 1) (- (load i64 (i64->ptr old) 8) (load i64 (i64->ptr old) 16)) 0))
                (sz i64 (and (+ (+ n olen) 4127) -4096))
@@ -283168,20 +283170,20 @@ XF U2 ^ !XF0 xA8w
           (if (!= dead 0) (sys-void munmap dead (load i64 (i64->ptr dead) 0)))
           (ret rc))))
 
-    ;; Reset slot ep's spill and SEND count when the handle is published or finally closed (stripe
-    ;; lock held), releasing any undrained spill. Also runs from rt_acr_lib_free_reactor with TC=0.
+    ;; Reset slot ep's retired-ring state (+32: listener accept FIFO for kind 0, stream spill for kind 1)
+    ;; and SEND count (+40) without touching TLS owner epochs (+48/+56). Also runs from rt_acr_lib_free_reactor with TC=0.
     (routine "rt_acr_upb_spill_drop" ((ep i64)) -> ()
       (attrs noguard no-tc)
-      (let ((p i64 (load i64 (i64->ptr ep) 32)))
+      (let ((kind i64 (load i64 (i64->ptr ep) 24))
+            (p i64 (load i64 (i64->ptr ep) 32)))
         (store i64 (i64->ptr ep) 32 0)
         (store i64 (i64->ptr ep) 40 0)
-        (if (u> p 1) (sys-void munmap p (load i64 (i64->ptr p) 0)))
-        (let ((a i64 (load i64 (i64->ptr ep) 48)))
-          (if (!= a 0)
+        (if (== kind 0)
+          (if (!= p 0)
             (progn
-              (store-rel i64 (i64->ptr ep) 48 0)
-              (call-void "rt_acr_upb_accept_clear_locked" 0 a)
-              (sys-void munmap a 266240))))))
+              (call-void "rt_acr_upb_accept_clear_locked" 0 p)
+              (sys-void munmap p 266240)))
+          (if (u> p 1) (sys-void munmap p (load i64 (i64->ptr p) 0))))))
    ))
 
 ;; Return the splice routines: rt_acr_tcp_xfer op 2's relay, which first hands the source's

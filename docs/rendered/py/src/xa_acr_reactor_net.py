@@ -1316,11 +1316,11 @@ def xa_acr_reactor_tcp_table_routines():
                                         ],
                                         [sym("if"), [sym("=="), sym("gen"), 0], [sym("set!"), sym("gen"), 1]],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0, sym("gen")],
+                                        [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16, 0],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24, sym("kind")],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48, 0],
                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 56, 0],
-                                        [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8, [sym("+"), sym("fd"), 1]],
                                         [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12]]]
                                     ]
