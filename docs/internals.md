@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **136 modular `.aln` files** (122 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **137 modular `.aln` files** (122 core modules plus 15 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -90,6 +90,7 @@ The compiler source is organized into **136 modular `.aln` files** (122 core mod
 | | `src/xa_acr_dirty_io.aln` | Dirty I/O ABI wrappers, static state, and manifest |
 | | `src/xa_acr_dirty_io_pool.aln` | Dirty I/O worker pools and job handlers |
 | | `src/xa_acr_reactor.aln` | Single `epoll` + `eventfd2` reactor thread for non-blocking Unix-domain, IPv4/IPv6 TCP and UDP socket I/O |
+| | `src/xa_acr_reactor_tcp.aln` | Owned-handle TCP reads into per-worker 64 KiB scratch regions (or a host thread's stack buffer) |
 | | `src/xa_acr_par.aln` | Structured parallelism on green actors: `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run` and `par-let` run as ACR actors instead of stock OS worker threads |
 | | `src/xa_acr_pass.aln` | AIR-L audit, actor rewrite, preemption poll insertion, and the post-RA x86-64 machine-CFG preemption verifier |
 | | `src/xa_acr_compile.aln` | x86-64 ACR compile pipeline |
