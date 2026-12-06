@@ -116,6 +116,15 @@
     ((equal (car args) flag) t)
     (t (has-flag-p (cdr args) flag))))
 
+;; Resolve combined layout (--stack vs --layout <v>) using last-flag-wins order to match the C CLI.
+(def- resolve-layout ((args (list str)) (cur str)) -> str
+  (cond
+    ((null args) cur)
+    ((equal (car args) "--stack") (resolve-layout (cdr args) "stack"))
+    ((and (equal (car args) "--layout") (not (null (cdr args))))
+     (resolve-layout (cdr (cdr args)) (car (cdr args))))
+    (t (resolve-layout (cdr args) cur))))
+
 ;; Render requested platform GIFs inside an exception-safe temp build directory.
 (def- render-all ((frames-ios str) (t-ios str) (frames-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
   (sh/with-temp-dir "alien-gif-"
@@ -225,7 +234,7 @@
          (top-gif (arg-val args "--top" "docs/assets/mobile-iteration-ios.gif"))
          (bot-gif (arg-val args "--bottom" "docs/assets/mobile-iteration-android.gif"))
          (out-gif (arg-val args "--out" "docs/assets/mobile-iteration-combined.gif"))
-         (layout (if (has-flag-p args "--stack") "stack" (arg-val args "--layout" "3pane")))
+         (layout (resolve-layout args "3pane"))
          (step (arg-val args "--step" "2"))
          (frames-ios (arg-val args "--frames-ios" ""))
          (frames-and (arg-val args "--frames-android" ""))
