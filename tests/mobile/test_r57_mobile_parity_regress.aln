@@ -1,4 +1,4 @@
-;;; tests/mobile/test_r57_layout_order_regress.aln -- BugSwarm Round 57 (Opus-3) exp.mobile/C core layout parity.
+;;; tests/mobile/test_r57_mobile_parity_regress.aln -- BugSwarm Round 57 (Opus-3) exp.mobile/C core admission parity.
 ;;;
 ;;; am_layout.c lay_build_roots passes each root to lay_fill at depth 1 and lay_fill rejects depth > AM_MAX_TREE_DEPTH
 ;;; (256) as INVALID; the Android, iOS and Web reconcilers enforce the same 256-level cap on every patch.
@@ -9,6 +9,11 @@
 ;;;        validate-profile-all charged every tree's NATIVE_CONFIG bytes before any entry check, so 9 screens
 ;;;        (MR100 LOW-1, direct reconcile-trees-profile), or a bad or repeated earlier entry followed by a later
 ;;;        screen that crosses 64 KiB, returned AM_ERR_OOM (-7) where the C core returns INVALID or DUP-KEY.
+;;; R57-3: am_rt_mk_vnode rejects a VNode (INVALID) with children on a non-container kind (LAZY_LIST included),
+;;;        a repeated prop id or nonzero-handler event kind, more than 64 props or 16 bindings, a style field out
+;;;        of vn_parse_style's ranges, or a LAZY_LIST/SCROLL_VIEW jump with a negative target or a sequence
+;;;        outside u32. The pure Alien engine checked none of these, so such views mounted (or a too-wide size
+;;;        failed in the flex solver with AM_ERR_OVERFLOW) where the C core rejects them at construction.
 ;;; The expected codes were measured on the C core (am_turn_view_and_pipeline under AM_PROFILE_UI_V1).
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
@@ -28,13 +33,13 @@
 ;; Fixed 100x50 pt node style.
 (def- st () -> ui/Style (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
 
-;; An AppSpec rendering root plus screens; events never change the state.
+;; An AppSpec rendering root plus screens with an empty-BOX row renderer; events never change the state.
 (def- spec ((root ui/VNode) (screens (list ui/PresentEntry))) -> (app/AppSpec i64)
   (app/make-appspec
     (lambda () -> i64 0)
     (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64) (res/Ok (cons s nil)))
     (lambda ((s i64)) -> ui/ViewTree (ui/make-view-tree (res/Some root) screens))
-    (res/None)
+    (res/Some (lambda ((s i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64) (res/Ok (ui/v-box 0 (st) nil))))
     (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
 
 ;; Mount status under AM_PROFILE_UI_V1 with one 400x600 pt viewport, or 0 when the turn staged a patch.
@@ -151,10 +156,91 @@
 (def- map-scr-loop ((k i64) (acc (list ui/PresentEntry))) -> (list ui/PresentEntry)
   (if (= k 0) acc (map-scr-loop (- k 1) (cons (scr (+ 9 k) (p/AM-PRES-NAV) (natives (+ 19 k) 1)) acc))))
 
+;; A style with one field overridden: field 0..16 names w h min-w min-h max-w max-h grow shrink basis gap
+;; pad-top pad-right pad-bot pad-left align-items justify align-self, starting from a fixed 100x50 pt box.
+(def- sty ((field i64) (v i64)) -> ui/Style
+  (let ((f (lambda ((i i64) (dflt i64)) -> i64 (if (= i field) v dflt))))
+    (ui/make-style (funcall f 0 1600) (funcall f 1 800) (funcall f 2 0) (funcall f 3 0)
+                   (funcall f 4 (p/AM-Q4-COORD-MAX)) (funcall f 5 (p/AM-Q4-COORD-MAX))
+                   (funcall f 6 0) (funcall f 7 1) (funcall f 8 -1) (funcall f 9 0) (funcall f 10 0)
+                   (funcall f 11 0) (funcall f 12 0) (funcall f 13 0) (funcall f 14 0) (funcall f 15 0)
+                   (funcall f 16 255))))
+
+;; Mount status of a VSTACK holding one node of kind with the given parts.
+(def- node-rc ((kind i64) (style ui/Style) (p32 (list ui/PropI32)) (pstr (list ui/PropStr)) (bs (list ui/EventBind))
+               (kids (list ui/VNode)) (spec (res/Option ui/LazySpec)) (sc (res/Option ui/ScrollSpec))) -> i64
+  (mount-rc (ui/v-vstack 1 (st) (list (ui/make-vnode kind 2 style p32 pstr bs kids spec sc))) nil))
+
+;; Mount status of a BOX with one style field set to v.
+(def- style-rc ((field i64) (v i64)) -> i64
+  (node-rc (p/AM-VIEW-BOX) (sty field v) nil nil nil nil (res/None) (res/None)))
+
+;; A LAZY_LIST spec (list 7, 10 rows of 4 pt, overscan 2+4) with the given jump.
+(def- lz ((target i64) (sq i64)) -> (res/Option ui/LazySpec) (res/Some (ui/make-lazyspec 7 10 64 2 4 target sq)))
+
+;; R57-3: am_rt_mk_vnode shape rules (each case has exactly one fault; inv = AM_ERR_INVALID).
+(def- shape-checks () -> i64
+  (let ((inv (p/AM-ERR-INVALID)) (txt (p/AM-VIEW-TEXT)) (btn (p/AM-VIEW-BUTTON)) (box (box-at 3)) (none (res/None)))
+    (progn
+      (check (node-rc txt (st) (list (ui/make-propi32 3 200) (ui/make-propi32 3 300)) nil nil nil none none) inv
+             "a repeated scalar prop id")
+      (check (node-rc txt (st) nil (list (ui/make-propstr 100 "a") (ui/make-propstr 100 "b")) nil nil none none) inv
+             "a repeated string prop id")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 2 5) (ui/make-eventbind 2 6)) nil none none) inv
+             "a repeated bound event kind")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 2 5) (ui/make-eventbind 2 0)) nil none none) 0
+             "a handler-0 binding does not count as a repeat")
+      (check (node-rc txt (st) (list (ui/make-propi32 4 500) (ui/make-propi32 3 300)) nil nil nil none none) 0
+             "distinct scalar props out of id order")
+      (check (node-rc txt (st) (list (ui/make-propi32 3 300) (ui/make-propi32 4 500) (ui/make-propi32 3 200)) nil nil
+                      nil none none)
+             inv "a scalar prop id repeated out of order")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 3 7) (ui/make-eventbind 2 5) (ui/make-eventbind 3 0))
+                      nil none none)
+             0 "out-of-order bindings whose repeat has handler 0")
+      (check (node-rc btn (st) nil nil (list (ui/make-eventbind 3 7) (ui/make-eventbind 2 5) (ui/make-eventbind 3 8))
+                      nil none none)
+             inv "an event kind repeated out of order")
+      (check (node-rc txt (st) nil nil nil (list box) none none) inv "children on a TEXT leaf")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil (list box) (lz 0 0) none) inv
+             "explicit children on a LAZY_LIST")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz 5 3) none) 0 "a valid LAZY_LIST jump")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz -1 0) none) inv "a negative LAZY_LIST jump target")
+      (check (node-rc (p/AM-VIEW-LAZY-LIST) (st) nil nil nil nil (lz 0 4294967296) none) inv
+             "a LAZY_LIST jump sequence above 2^32-1")
+      (check (node-rc (p/AM-VIEW-SCROLL-VIEW) (st) nil nil nil nil none (res/Some (ui/make-scrollspec -1 0))) inv
+             "a negative SCROLL_VIEW jump target")
+      (check (node-rc (p/AM-VIEW-SCROLL-VIEW) (st) nil nil nil nil none (res/Some (ui/make-scrollspec 0 4294967296)))
+             inv "a SCROLL_VIEW jump sequence above 2^32-1")
+      (check (style-rc 0 -2) inv "width -2")
+      (check (style-rc 0 536870912) inv "width 2^29 (was AM_ERR_OVERFLOW)")
+      (check (style-rc 2 -1) inv "min width -1")
+      (check (style-rc 8 -2) inv "flex basis -2")
+      (check (style-rc 9 -1) inv "gap -1")
+      (check (style-rc 10 -1) inv "top padding -1")
+      (check (style-rc 13 536870912) inv "left padding 2^29")
+      (check (style-rc 14 4) inv "align-items 4")
+      (check (style-rc 15 6) inv "justify 6")
+      (check (style-rc 16 4) inv "align-self 4")
+      (check (style-rc 16 255) 0 "align-self 255 (auto)")
+      (check (style-rc 16 -1) 0 "align-self -1 (this engine's other auto spelling)")
+      (check (node-rc btn (st) nil nil (taps 17) nil none none) inv "17 bindings, 16 of them handler 0")
+      (check (node-rc btn (st) nil nil (taps 16) nil none none) 0 "16 bindings, 15 of them handler 0")
+      0)))
+
+;; A TAP binding to handler 5 followed by n-1 LONG_PRESS bindings to handler 0.
+(def- taps ((n i64)) -> (list ui/EventBind)
+  (cons (ui/make-eventbind (p/AM-EV-TAP) 5) (zero-binds (- n 1) nil)))
+
+;; n LONG_PRESS bindings to handler 0.
+(def- zero-binds ((n i64) (acc (list ui/EventBind))) -> (list ui/EventBind)
+  (if (<= n 0) acc (zero-binds (- n 1) (cons (ui/make-eventbind (p/AM-EV-LONG-PRESS) 0) acc))))
+
 ;; Entry point.
 (def main () -> i64 !io
   (progn
     (depth-checks)
     (order-checks)
-    (print "[PASS] R57 layout depth cap (root = depth 1, INVALID) and lay_build_roots entry/OOM order ALL_TESTS_PASSED")
+    (shape-checks)
+    (print "[PASS] R57 layout depth cap, lay_build_roots entry/OOM order and am_rt_mk_vnode shape rules ALL_TESTS_PASSED")
     0))
