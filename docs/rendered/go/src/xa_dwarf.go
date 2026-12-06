@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -856,17 +856,30 @@ func xaDwUserName(lbl any, fidn any, lamo any) any {
 	}
 }
 
-// Source owner of a user name for line lookup: a lambda's owner, a trait specialization's (`<fn>__xat_<type>`,
-// `<fn>__xat__chk`) generic function, else the name itself.
-func xaDwLineKey(name any) any {
-	d := stringFind(name, ".lambda", 0)
-	x := stringFind(name, "__xat_", 0)
-	if (d > 0) {
-		return xaDwLineKey(alSub(name, 0, d))
-	} else if (x > 0) {
-		return alSub(name, 0, x)
+// `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+// `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+func xaDwStripLam(name any, i any, best any) any {
+	d := stringFind(name, ".lambda", i)
+	if (d < 0) {
+		if ((best > 0) && alTruthy(xaDwDigits(name, alWrap((best + 7))))) {
+			return alSub(name, 0, best)
+		} else {
+			return name
+		}
 	} else {
-		return name
+		return xaDwStripLam(name, alWrap((d + 1)), d)
+	}
+}
+
+// Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+// specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
+func xaDwLineKey(name any) any {
+	base := xaDwStripLam(name, 0, -1)
+	x := stringFind(base, "__xat_", 0)
+	if (x > 0) {
+		return alSub(base, 0, x)
+	} else {
+		return base
 	}
 }
 
@@ -940,19 +953,16 @@ func xaDwFnRecords(starts any, hi any, ctx any, acc any) any {
 		prim := xaDwPrimaryLabel(lbls, nil)
 		uname := xaDwUserName(prim, alAt(ctx, 1), alAt(ctx, 2))
 		topP := alEqual(prim, "xfn___air_top_init")
-		fl := func() any {
+		kf := func() any {
 			if (uname == nil) {
-				return xaDwRtLine(lbls, alAt(ctx, 5), alAt(ctx, 6))
+				return alCons(nil, xaDwRtLine(lbls, alAt(ctx, 5), alAt(ctx, 6)))
 			} else if alTruthy(topP) {
-				if (alAt(ctx, 4) < 0) {
-					return nil
-				} else {
-					return alCons(1, alAt(ctx, 4))
-				}
+				return alCons(true, func() any { if (alAt(ctx, 4) < 0) { return nil }; return alCons(1, alAt(ctx, 4)) }())
 			} else {
-				return alGet(alAt(ctx, 3), xaDwLineKey(uname))
+				return xaDwUserFl(uname, ctx)
 			}
 		}()
+		fl := alTail(kf)
 		return xaDwFnRecords(
 			alTail(starts),
 			hi,
@@ -961,13 +971,38 @@ func xaDwFnRecords(starts any, hi any, ctx any, acc any) any {
 				a,
 				end,
 				func() any { if (uname == nil) { return prim }; return uname }(),
-				(!(uname == nil)),
+				alHead(kf),
 				func() any { if (fl == nil) { return 0 }; return alHead(fl) }(),
 				func() any { if (fl == nil) { return 0 }; return alTail(fl) }(),
 				xaDwSeedKind(lbls),
 				lbls,
 			}, acc),
 		)
+	}
+}
+
+// `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+// its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+// `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+// The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+func xaDwUserFl(uname any, ctx any) any {
+	key := xaDwLineKey(uname)
+	ufl := xaDwGet2(alAt(ctx, 3), uname, key)
+	sfl := func() any { if (ufl == nil) { return xaDwGet2(alAt(ctx, 5), uname, key) }; return nil }()
+	if (sfl == nil) {
+		return alCons(true, ufl)
+	} else {
+		return alCons(alSym("rt"), sfl)
+	}
+}
+
+// Value of key `a` in map `m`, else of key `b` (nil when neither is present).
+func xaDwGet2(m any, a any, b any) any {
+	v := alGet(m, a)
+	if (v == nil) {
+		return alGet(m, b)
+	} else {
+		return v
 	}
 }
 
@@ -991,7 +1026,7 @@ func xaDwKnownFids(fs any, m any) any {
 		fid := xaDwRecFid(alAt(f, 7))
 		return xaDwKnownFids(
 			alTail(fs),
-			func() any { if (alTruthy(alAt(f, 3)) && (alAt(f, 5) > 0) && (fid >= 0)) { return alPut(m, fid, alCons(alAt(f, 4), alAt(f, 5))) }; return m }(),
+			func() any { if (alEq(alAt(f, 3), true) && (alAt(f, 5) > 0) && (fid >= 0)) { return alPut(m, fid, alCons(alAt(f, 4), alAt(f, 5))) }; return m }(),
 		)
 	}
 }
@@ -1029,8 +1064,8 @@ func xaDwFormBetween(forms any, lo any, hi any) any {
 	}
 }
 
-// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys
-// `ks` and the file -> forms map `fm`.
+// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+// and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
 func xaDwFallbackLine(u any, km any, ks any, fm any) any {
 	lo := xaDwBelow(ks, u, -1)
 	hi := xaDwAbove(ks, u)
@@ -1129,7 +1164,7 @@ func xaDwNameLines(fs any, m any) any {
 	} else {
 		return xaDwNameLines(
 			alTail(fs),
-			func() any { if (alTruthy(alAt(alHead(fs), 3)) && (alAt(alHead(fs), 5) > 0)) { return alPut(m, alAt(alHead(fs), 2), alCons(alAt(alHead(fs), 4), alAt(alHead(fs), 5))) }; return m }(),
+			func() any { if (alEq(alAt(alHead(fs), 3), true) && (alAt(alHead(fs), 5) > 0)) { return alPut(m, alAt(alHead(fs), 2), alCons(alAt(alHead(fs), 4), alAt(alHead(fs), 5))) }; return m }(),
 		)
 	}
 }
@@ -1197,17 +1232,34 @@ func xaDwMinPos(a any, b any) any {
 
 // Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
 // v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-// (`(label "NAME"`) and Typed Alien-S definitions (`(def rt_NAME`).
+// (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
+// (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
 func xaDwRtEntries(s any, i any, n any, acc any) any {
 	r := stringFind(s, "routine \"", i)
 	l := stringFind(s, "(label \"", i)
 	d := stringFind(s, "(def rt_", i)
-	j := xaDwMinPos(xaDwMinPos(r, l), d)
+	u := stringFind(s, "(defun ", i)
+	k := stringFind(s, "(defun-local ", i)
+	j := xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), d), xaDwMinPos(u, k))
 	if (j < 0) {
 		return reverse(acc)
-	} else if (j == d) {
-		e := xaStdScanAtom(s, alWrap((j + 6)), n)
-		return xaDwRtEntries(s, e, n, alCons(alCons(alSub(s, alWrap((j + 5)), e), j), acc))
+	} else if ((j == d) || (j == u) || (j == k)) {
+		b := alWrap((j + func() any {
+			if (j == d) {
+				return 5
+			} else if (j == u) {
+				return 7
+			} else {
+				return 13
+			}
+		}()))
+		e := func() any { if (b < n) { return xaStdScanAtom(s, alWrap((b + 1)), n) }; return b }()
+		return xaDwRtEntries(
+			s,
+			e,
+			n,
+			func() any { if ((b >= n) || alTruthy(xaStdIsDelim(alAt(s, b)))) { return acc }; return alCons(alCons(alSub(s, b, e), j), acc) }(),
+		)
 	} else {
 		q := alWrap((stringFind(s, "\"", j) + 1))
 		e := stringFind(s, "\"", q)
@@ -1219,7 +1271,8 @@ func xaDwRtEntries(s any, i any, n any, acc any) any {
 	}
 }
 
-// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (first definition wins).
+// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
+// replaces an earlier one, as `xa-dw-lines-map` adds them).
 func xaDwScanRtSource(s any, file any, m any) any {
 	ents := xaDwRtEntries(s, 0, alLen(s), nil)
 	offs := xaDwEntsOffs(ents, nil)
@@ -2099,7 +2152,7 @@ func xaDwFilterUser(fs any, want any, acc any) any {
 		return xaDwFilterUser(
 			alTail(fs),
 			want,
-			func() any { if alEq(alAt(alHead(fs), 3), want) { return alCons(alHead(fs), acc) }; return acc }(),
+			func() any { if alEq(alEq(alAt(alHead(fs), 3), true), want) { return alCons(alHead(fs), acc) }; return acc }(),
 		)
 	}
 }
