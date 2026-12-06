@@ -659,7 +659,7 @@ pub fn xa_air_h2l_mark_f64_arg(opnd: Val, orig_opnd: Val, b: Val, other_op: Val,
     } else {
         let vn = xa_air_v_op_arg1(opnd);
         let db = xa_sb_get_val(vn, def_blk);
-        if ((db.is_none() || (!(db == b))) && (!(al_truthy(&(xa_sb_has_p(vn, pbox)))))) {
+        if ((db.is_none() || (db > b)) && (!(al_truthy(&(xa_sb_has_p(vn, pbox)))))) {
             xa_sb_put(vn, true, mb0)
         } else if (al_truthy(&(is_bin)) &&
             (!(al_truthy(&(xa_air_h2l_op_is_kind_p(other_orig_op, kmap, "f64"))) ||
@@ -707,13 +707,10 @@ pub fn xa_air_h2l_fp_mark_edge_args(args: Val, qs: Val, b: Val, subst: Val, def_
         } else {
             None
         };
+        let db = (if rv.is_none() { None } else { xa_sb_get_val(rv, def_blk) });
         let keep = if (!rv.is_none()) {
             if pairp(q) {
-                if al_truthy(&(xa_sb_has_p(nth(0, q), conv))) {
-                    (xa_sb_get_val(rv, def_blk) == b)
-                } else {
-                    None
-                }
+                (if al_truthy(&(xa_sb_has_p(nth(0, q), conv))) { ((!db.is_none()) && (db <= b)) } else { None })
             } else {
                 None
             }
@@ -1364,10 +1361,8 @@ pub fn xa_air_h2l_blks_loop(blocks: Val, b: Val, nb: Val, valtbl: Val, fp: Val, 
         let battrs = xa_air_blk_attrs(blk);
         let insts = xa_air_blk_insts(blk);
         let term = xa_air_blk_term(blk);
-        let st1 = xa_air_h2l_st_set_f64map(
-            xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st)),
-            seed
-        );
+        let st0 = xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st));
+        let st1 = (if (b == 0) { xa_air_h2l_st_set_f64map(st0, seed) } else { st0 });
         let vs1 = xa_air_h2l_st_vs(st1);
         let fz = (if vs1.is_none() { None } else { xa_sb_get_val(b, vs1[7]) });
         if (!fz.is_none()) {

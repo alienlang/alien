@@ -355,6 +355,8 @@ func xavTcCleanP(off int64, w int64) bool {
 	end := alWrap((off + w))
 	return (((off >= 16) && (end <= 24)) ||
 		((off >= 32) && (end <= 40)) ||
+		((off >= 40) && (end <= 48)) ||
+		((off >= 56) && (end <= 64)) ||
 		((off >= 200) && (end <= 208)) ||
 		((off >= 216) && (end <= 224)) ||
 		((off >= 232) && (end <= 264)) ||

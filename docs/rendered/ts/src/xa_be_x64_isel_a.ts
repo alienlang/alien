@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3083,6 +3083,58 @@ function xaBeX64EmitInNursery(d0: unknown, opObj: unknown, locMap: unknown, vmap
   return xaBeX64StoreGpr(dloc, rd, __th_15);
 }
 
+/**
+ * Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
+ * (`obj >=u gs:[16] && obj >=u gs:[65488] && obj <u r13`) OR thread-local old space
+ * (`gs:[65488] == 0 && gs:[65496] == 0 && gs:[320] == 0 && gs:[40] <=u obj <u gs:[56]`).
+ */
+// local
+function xaBeX64EmitVecWritable(d0: unknown, opObj: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const dloc = xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr);
+  const dg = xaBeX64OpGprId(dloc);
+  const rd = ((dg >= 0n) ? dg : 11n);
+  const loldR = xaBeX64NewLbl(".Lvw_o_", st);
+  const lold = head(loldR);
+  const lnoR = xaBeX64NewLbl(".Lvw_n_", tail(loldR));
+  const lno = head(lnoR);
+  const ldnR = xaBeX64NewLbl(".Lvw_d_", tail(lnoR));
+  const ldn = head(ldnR);
+  const __th_1 = tail(ldnR);
+  const __th_2 = xaBeX64LoadOpGpr(opObj, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+  const __th_3 = xaBeX64Emit([70n, 10n, 16n], __th_2);
+  const __th_4 = xaBeX64Emit([22n, 11n, 10n], __th_3);
+  const __th_5 = xaBeX64Emit([5n, "b", lold], __th_4);
+  const __th_6 = xaBeX64Emit([70n, 10n, 65488n], __th_5);
+  const __th_7 = xaBeX64Emit([22n, 11n, 10n], __th_6);
+  const __th_8 = xaBeX64Emit([5n, "b", lold], __th_7);
+  const __th_9 = xaBeX64Emit([22n, 11n, 13n], __th_8);
+  const __th_10 = xaBeX64Emit([5n, "ae", lold], __th_9);
+  const __th_11 = xaBeX64Emit([4n, rd, 1n], __th_10);
+  const __th_12 = xaBeX64Emit([7n, ldn], __th_11);
+  const __th_13 = xaBeX64Emit([0n, lold], __th_12);
+  const __th_14 = xaBeX64Emit([70n, 10n, 65488n], __th_13);
+  const __th_15 = xaBeX64Emit([28n, 10n, 10n], __th_14);
+  const __th_16 = xaBeX64Emit([5n, "ne", lno], __th_15);
+  const __th_17 = xaBeX64Emit([70n, 10n, 65496n], __th_16);
+  const __th_18 = xaBeX64Emit([28n, 10n, 10n], __th_17);
+  const __th_19 = xaBeX64Emit([5n, "ne", lno], __th_18);
+  const __th_20 = xaBeX64Emit([70n, 10n, 320n], __th_19);
+  const __th_21 = xaBeX64Emit([28n, 10n, 10n], __th_20);
+  const __th_22 = xaBeX64Emit([5n, "ne", lno], __th_21);
+  const __th_23 = xaBeX64Emit([70n, 10n, 40n], __th_22);
+  const __th_24 = xaBeX64Emit([22n, 11n, 10n], __th_23);
+  const __th_25 = xaBeX64Emit([5n, "b", lno], __th_24);
+  const __th_26 = xaBeX64Emit([70n, 10n, 56n], __th_25);
+  const __th_27 = xaBeX64Emit([22n, 11n, 10n], __th_26);
+  const __th_28 = xaBeX64Emit([5n, "ae", lno], __th_27);
+  const __th_29 = xaBeX64Emit([4n, rd, 1n], __th_28);
+  const __th_30 = xaBeX64Emit([7n, ldn], __th_29);
+  const __th_31 = xaBeX64Emit([0n, lno], __th_30);
+  const __th_32 = xaBeX64Emit([4n, rd, 0n], __th_31);
+  const __th_33 = xaBeX64Emit([0n, ldn], __th_32);
+  return xaBeX64StoreGpr(dloc, rd, __th_33);
+}
+
 export function xaBeX64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
   const rtName = xaAirVCalleeName(args);
   const cargs = tail(args);
@@ -3090,6 +3142,10 @@ export function xaBeX64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown,
   const st0 = ((xaListLen(dsts) > 1n) ? xaBeX64Emit([150n, 224n, 0n], st) : st);
   if ((al_equal(rtName, "rt_w1d_in_nursery") && (xaListLen(cargs) === 1n) && (xaListLen(dsts) === 1n))) {
     return xaBeX64EmitInNursery(head(dsts), head(cargs), locMap, vmap, fr, dataMap, st0);
+  } else if ((al_equal(rtName, "rt_w1d_vec_writable") &&
+    (xaListLen(cargs) === 1n) &&
+    (xaListLen(dsts) === 1n))) {
+    return xaBeX64EmitVecWritable(head(dsts), head(cargs), locMap, vmap, fr, dataMap, st0);
   } else if (al_truthy(varP)) {
     const argc = xaListLen(cargs);
     const st1 = xaBeX64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);

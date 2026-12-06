@@ -2235,7 +2235,9 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "fd-mmap-read-u8") ||
 				alEqual(nm, "fd-mmap-read-i64") ||
 				alEqual(nm, "fd-mmap-read-i64-vec") ||
-				alEqual(nm, "fd-mmap-read-f64-vec")) {
+				alEqual(nm, "fd-mmap-read-f64-vec") ||
+				alEqual(nm, "fd-mmap-read-i32-vec") ||
+				alEqual(nm, "fd-mmap-read-f32-vec")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "fd-open") ||
 				alEqual(nm, "fd-close") ||
@@ -3055,6 +3057,7 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 							"bytes-skip-ws",
 							"bytes-scan-atom",
 							"bytes-find-byte",
+							"bytes-crc32c",
 							"slice-len",
 							"slice-ref",
 							"f64-vec-len",

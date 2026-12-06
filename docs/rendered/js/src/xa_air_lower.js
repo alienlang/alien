@@ -3034,6 +3034,52 @@ function xaAirLRtBuiltinLo(hn) {
     return [3n, 3n, "rt_b_fd_mmap_read_i64_vec", "fs-ro"];
   } else if (al_equal(hn, "fd-mmap-read-f64-vec")) {
     return [3n, 3n, "rt_b_fd_mmap_read_f64_vec", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-i32-vec")) {
+    return [3n, 3n, "rt_b_fd_mmap_read_i32_vec", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-f32-vec")) {
+    return [3n, 3n, "rt_b_fd_mmap_read_f32_vec", "fs-ro"];
+  } else if (al_equal(hn, "bytes-crc32c")) {
+    return [3n, 3n, "rt_b_bytes_crc32c", null];
+  } else if (al_equal(hn, "bytes-to-i64-vec")) {
+    return [3n, 3n, "rt_b_bytes_to_i64_vec", null];
+  } else if (al_equal(hn, "bytes-to-f64-vec")) {
+    return [3n, 3n, "rt_b_bytes_to_f64_vec", null];
+  } else if (al_equal(hn, "bytes-to-i32-vec")) {
+    return [3n, 3n, "rt_b_bytes_to_i32_vec", null];
+  } else if (al_equal(hn, "bytes-to-f32-vec")) {
+    return [3n, 3n, "rt_b_bytes_to_f32_vec", null];
+  } else if (al_equal(hn, "bytes-from-tvec")) {
+    return [3n, 3n, "rt_b_bytes_from_tvec", null];
+  } else if (al_equal(hn, "i32-vec-filter-range")) {
+    return [5n, 5n, "rt_b_i32_vec_filter_range", null];
+  } else if (al_equal(hn, "f64-vec-filter-sel")) {
+    return [5n, 5n, "rt_b_f64_vec_filter_sel", null];
+  } else if (al_equal(hn, "i32-vec-hist")) {
+    return [4n, 4n, "rt_b_i32_vec_hist", null];
+  } else if (al_equal(hn, "f64-vec-scatter-add")) {
+    return [5n, 5n, "rt_b_f64_vec_scatter_add", null];
+  } else if (al_equal(hn, "i64-vec-radix-part8")) {
+    return [4n, 4n, "rt_b_i64_vec_radix_part8", null];
+  } else if (al_equal(hn, "i32-vec-pack-cond")) {
+    return [7n, 7n, "rt_b_i32_vec_pack_cond", null];
+  } else if (al_equal(hn, "i64-vec-count-distinct-sel")) {
+    return [2n, 2n, "rt_b_i64_vec_count_distinct_sel", null];
+  } else if (al_equal(hn, "i64-vec-hash-sum")) {
+    return [4n, 4n, "rt_b_i64_vec_hash_sum", null];
+  } else if (al_equal(hn, "f64-vec-mul-add1")) {
+    return [3n, 3n, "rt_b_f64_vec_mul_add1", null];
+  } else if (al_equal(hn, "f64-vec-scatter-add2")) {
+    return [6n, 6n, "rt_b_f64_vec_scatter_add2", null];
+  } else if (al_equal(hn, "i32-vec-filter-sel")) {
+    return [4n, 4n, "rt_b_i32_vec_filter_sel", null];
+  } else if (al_equal(hn, "f64-vec-dot-sel")) {
+    return [3n, 3n, "rt_b_f64_vec_dot_sel", null];
+  } else if (al_equal(hn, "i32-vec-mask-range")) {
+    return [5n, 5n, "rt_b_i32_vec_mask_range", null];
+  } else if (al_equal(hn, "f64-vec-mask-filter")) {
+    return [6n, 6n, "rt_b_f64_vec_mask_filter", null];
+  } else if (al_equal(hn, "f64-vec-mask-dot")) {
+    return [4n, 4n, "rt_b_f64_vec_mask_dot", null];
   } else if (al_equal(hn, "__xa_b_f64")) {
     return [1n, 1n, "rt_b_f64", null];
   } else if (al_equal(hn, "__xa_slice_chk")) {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 37 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1u_data/0, xa_air_rt_w1u_lock_routine/0, xa_air_rt_w1u_unlock_routine/0, xa_air_rt_w1u_slot_addr_routine/0, xa_air_rt_w1u_fd_mmap_ro_routine/0, xa_air_rt_w1u_handle_decode_routine/0, xa_air_rt_w1u_fd_munmap_routine/0, xa_air_rt_w1u_fd_mmap_len_routine/0, xa_air_rt_w1u_check_range_routine/0, xa_air_rt_w1u_acquire_reader_routine/0, xa_air_rt_w1u_release_reader_routine/0, xa_air_rt_w1u_fd_mmap_read_u8_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f64_vec_routine/0, xa_air_rt_w1u_uring_probe_routine/0, xa_air_rt_w1u_pwrite_fallback_routine/0, xa_air_rt_w1u_pread_fallback_routine/0, xa_air_rt_w1u_uring_submit_routine/0, xa_air_rt_w1u_check_vec_routine/0, xa_air_rt_w1u_pwrite_impl_routine/0, xa_air_rt_w1u_uring_batch_pwrite_routine/0, xa_air_rt_w1u_pread_impl_routine/0, xa_air_rt_w1u_uring_batch_pread_u8_routine/0, xa_air_rt_w1u_uring_lock_routine/0, xa_air_rt_w1u_uring_unlock_routine/0, xa_air_rt_w1u_uring_slot_addr_routine/0, xa_air_rt_w1u_uring_open_routine/0, xa_air_rt_w1u_uring_close_routine/0, xa_air_rt_w1u_ring_exec_mapped_routine/0, xa_air_rt_w1u_ring_acquire_exec_routine/0, xa_air_rt_w1u_uring_ring_pwrite_sync_routine/0, xa_air_rt_w1u_uring_ring_pread_u8_routine/0, xa_air_rt_w1u_routines/0]).
+-export([xa_air_rt_w1u_data/0, xa_air_rt_w1u_lock_routine/0, xa_air_rt_w1u_unlock_routine/0, xa_air_rt_w1u_slot_addr_routine/0, xa_air_rt_w1u_fd_mmap_ro_routine/0, xa_air_rt_w1u_handle_decode_routine/0, xa_air_rt_w1u_fd_munmap_routine/0, xa_air_rt_w1u_fd_mmap_len_routine/0, xa_air_rt_w1u_check_range_routine/0, xa_air_rt_w1u_acquire_reader_routine/0, xa_air_rt_w1u_release_reader_routine/0, xa_air_rt_w1u_fd_mmap_read_u8_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f64_vec_routine/0, xa_air_rt_w1u_mmap_read_vec4_routine/0, xa_air_rt_w1u_fd_mmap_read_i32_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f32_vec_routine/0, xa_air_rt_w1u_uring_probe_routine/0, xa_air_rt_w1u_pwrite_fallback_routine/0, xa_air_rt_w1u_pread_fallback_routine/0, xa_air_rt_w1u_uring_submit_routine/0, xa_air_rt_w1u_check_vec_routine/0, xa_air_rt_w1u_pwrite_impl_routine/0, xa_air_rt_w1u_uring_batch_pwrite_routine/0, xa_air_rt_w1u_pread_impl_routine/0, xa_air_rt_w1u_uring_batch_pread_u8_routine/0, xa_air_rt_w1u_uring_lock_routine/0, xa_air_rt_w1u_uring_unlock_routine/0, xa_air_rt_w1u_uring_slot_addr_routine/0, xa_air_rt_w1u_uring_open_routine/0, xa_air_rt_w1u_uring_close_routine/0, xa_air_rt_w1u_ring_exec_mapped_routine/0, xa_air_rt_w1u_ring_acquire_exec_routine/0, xa_air_rt_w1u_uring_ring_pwrite_sync_routine/0, xa_air_rt_w1u_uring_ring_pread_u8_routine/0, xa_air_rt_w1u_routines/0]).
 
 %% Returns static data forms for uring/mmap error strings.
 %% The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
@@ -661,6 +661,118 @@ xa_air_rt_w1u_fd_mmap_read_f64_vec_routine() ->
                 ]
             ]
         ]
+    ].
+
+%% Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88).
+xa_air_rt_w1u_mmap_read_vec4_routine() ->
+    [
+        routine,
+        "rt_w1u_mmap_read_vec4",
+        [[handle_v, val], [boff_v, val], [count_v, val], [subtag, i64]],
+        '->',
+        [val],
+        ['call-void', "rt_w1s_chk_cap", 2],
+        [
+            'if',
+            [
+                'or',
+                ['!=', ['and', ['val->i64', handle_v], 7], 0],
+                ['!=', ['and', ['val->i64', boff_v], 7], 0],
+                ['!=', ['and', ['val->i64', count_v], 7], 0]
+            ],
+            [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+        ],
+        [
+            'let*',
+            [
+                [handle, i64, [sar, ['val->i64', handle_v], 3]],
+                [boff, i64, [sar, ['val->i64', boff_v], 3]],
+                [count, i64, [sar, ['val->i64', count_v], 3]]
+            ],
+            [
+                'if',
+                ['or', ['<=', handle, 0], ['<', boff, 0], ['<', count, 0], ['u>', count, 16777216]],
+                [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+            ],
+            [
+                'let',
+                [[nbytes, i64, [shl, count, 2]]],
+                [
+                    'if',
+                    ['==', [call, "rt_w1u_check_range", handle, boff, nbytes], 0],
+                    [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [totb, i64, ['and', ['+', ['+', 16, nbytes], 7], -8]],
+                        [p, i64, [call, "rt_alloc", totb]],
+                        [pp, ptr, ['i64->ptr', p]]
+                    ],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], subtag]],
+                    [store, i64, pp, 8, count],
+                    ['if', ['>', nbytes, 0], [store, i64, ['i64->ptr', ['+', p, ['-', totb, 8]]], 0, 0]],
+                    [
+                        'let',
+                        [[vv, val, ['i64->val', ['or', p, 5]]]],
+                        ['if', ['==', nbytes, 0], [ret, vv]],
+                        [
+                            'let',
+                            [[info, ptr, [alloca, 8]]],
+                            [
+                                'let',
+                                [[base, i64, [call, "rt_w1u_acquire_reader", handle, info]]],
+                                ['if', ['==', base, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                                [
+                                    'let',
+                                    [[mlen, i64, [load, i64, info, 0]]],
+                                    [
+                                        'if',
+                                        ['or', ['u>', boff, mlen], ['u>', nbytes, ['-', mlen, boff]]],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_w1u_release_reader", handle],
+                                            ['call-void', "rt_w1s_io_err"],
+                                            [ret, [nil]]
+                                        ]
+                                    ],
+                                    [
+                                        memcpy,
+                                        ['i64->ptr', ['+', ['-', ['val->i64', vv], 5], 16]],
+                                        ['i64->ptr', ['+', base, boff]],
+                                        nbytes
+                                    ],
+                                    ['call-void', "rt_w1u_release_reader", handle],
+                                    [ret, vv]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184).
+xa_air_rt_w1u_fd_mmap_read_i32_vec_routine() ->
+    [
+        routine,
+        "rt_b_fd_mmap_read_i32_vec",
+        [[handle_v, val], [boff_v, val], [count_v, val]],
+        '->',
+        [val],
+        [tailcall, "rt_w1u_mmap_read_vec4", handle_v, boff_v, count_v, 184]
+    ].
+
+%% fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88).
+xa_air_rt_w1u_fd_mmap_read_f32_vec_routine() ->
+    [
+        routine,
+        "rt_b_fd_mmap_read_f32_vec",
+        [[handle_v, val], [boff_v, val], [count_v, val]],
+        '->',
+        [val],
+        [tailcall, "rt_w1u_mmap_read_vec4", handle_v, boff_v, count_v, 88]
     ].
 
 %% uring-probe: test Linux io_uring availability by attempting io_uring_setup and closing.
@@ -2108,6 +2220,9 @@ xa_air_rt_w1u_routines() ->
         xa_air_rt_w1u_fd_mmap_read_i64_routine(),
         xa_air_rt_w1u_fd_mmap_read_i64_vec_routine(),
         xa_air_rt_w1u_fd_mmap_read_f64_vec_routine(),
+        xa_air_rt_w1u_mmap_read_vec4_routine(),
+        xa_air_rt_w1u_fd_mmap_read_i32_vec_routine(),
+        xa_air_rt_w1u_fd_mmap_read_f32_vec_routine(),
         xa_air_rt_w1u_uring_probe_routine(),
         xa_air_rt_w1u_pwrite_fallback_routine(),
         xa_air_rt_w1u_pread_fallback_routine(),

@@ -222,20 +222,26 @@ def xav_tc_clean_p(off: int, w: int) -> bool:
         (
             (al_bool((off >= 32)) and al_bool((end <= 40))) or
             (
-                (al_bool((off >= 200)) and al_bool((end <= 208))) or
+                (al_bool((off >= 40)) and al_bool((end <= 48))) or
                 (
-                    (al_bool((off >= 216)) and al_bool((end <= 224))) or
+                    (al_bool((off >= 56)) and al_bool((end <= 64))) or
                     (
-                        (al_bool((off >= 232)) and al_bool((end <= 264))) or
+                        (al_bool((off >= 200)) and al_bool((end <= 208))) or
                         (
-                            (al_bool((off >= 320)) and al_bool((end <= 336))) or
+                            (al_bool((off >= 216)) and al_bool((end <= 224))) or
                             (
-                                (al_bool((off >= 512)) and al_bool((end <= 8704))) or
+                                (al_bool((off >= 232)) and al_bool((end <= 264))) or
                                 (
-                                    (al_bool((off >= 65480)) and al_bool((end <= 65504))) or
+                                    (al_bool((off >= 320)) and al_bool((end <= 336))) or
                                     (
-                                        (al_bool((off >= 69744)) and al_bool((end <= 69800))) or
-                                        (al_bool((off >= 70016)) and al_bool((end <= 70032)))
+                                        (al_bool((off >= 512)) and al_bool((end <= 8704))) or
+                                        (
+                                            (al_bool((off >= 65480)) and al_bool((end <= 65504))) or
+                                            (
+                                                (al_bool((off >= 69744)) and al_bool((end <= 69800))) or
+                                                (al_bool((off >= 70016)) and al_bool((end <= 70032)))
+                                            )
+                                        )
                                     )
                                 )
                             )

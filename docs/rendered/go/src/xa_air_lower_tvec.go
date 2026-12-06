@@ -536,7 +536,7 @@ func xaAirH2lEmitPackedSet(ek any, args any, knownV any, knownI any, knownX any,
 	owner := xaAirH2lEmitFresh(
 		"i64",
 		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_w1d_in_nursery"}, []any{alSym("var"), alHead(obj)}},
+		[]any{[]any{alSym("imm-sym"), "rt_w1d_vec_writable"}, []any{alSym("var"), alHead(obj)}},
 		alTail(obj),
 	)
 	s3 := xaAirH2lGuard(

@@ -933,6 +933,18 @@ export function xaBuiltinInfoB(name: unknown): unknown {
     return [3n, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
   } else if (al_equal(name, "bytes-span-eq")) {
     return [3n, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
+  } else if (al_equal(name, "bytes-crc32c")) {
+    return [3n, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"];
+  } else if (al_equal(name, "bytes-to-i64-vec")) {
+    return [3n, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"];
+  } else if (al_equal(name, "bytes-to-f64-vec")) {
+    return [3n, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"];
+  } else if (al_equal(name, "bytes-to-i32-vec")) {
+    return [3n, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"];
+  } else if (al_equal(name, "bytes-to-f32-vec")) {
+    return [3n, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"];
+  } else if (al_equal(name, "bytes-from-tvec")) {
+    return [3n, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1069,6 +1081,20 @@ export function xaBuiltinInfoF64(name: unknown): unknown {
     return [3n, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"];
   } else if (al_equal(name, "f64-vecp")) {
     return [1n, "rt_b_f64_vecp", "rt_clo_f64_vecp"];
+  } else if (al_equal(name, "f64-vec-filter-sel")) {
+    return [5n, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"];
+  } else if (al_equal(name, "f64-vec-scatter-add")) {
+    return [5n, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"];
+  } else if (al_equal(name, "f64-vec-mul-add1")) {
+    return [3n, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"];
+  } else if (al_equal(name, "f64-vec-scatter-add2")) {
+    return [6n, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"];
+  } else if (al_equal(name, "f64-vec-dot-sel")) {
+    return [3n, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"];
+  } else if (al_equal(name, "f64-vec-mask-filter")) {
+    return [6n, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
+  } else if (al_equal(name, "f64-vec-mask-dot")) {
+    return [4n, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
   } else {
     return null;
   }
@@ -1276,6 +1302,10 @@ export function xaBuiltinInfoFd(name: unknown): unknown {
     return [3n, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
   } else if (al_equal(name, "fd-mmap-read-f64-vec")) {
     return [3n, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
+  } else if (al_equal(name, "fd-mmap-read-i32-vec")) {
+    return [3n, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"];
+  } else if (al_equal(name, "fd-mmap-read-f32-vec")) {
+    return [3n, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"];
   } else {
     return null;
   }
@@ -1611,6 +1641,16 @@ export function xaBuiltinInfoI32(name: unknown): unknown {
     return [2n, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"];
   } else if (al_equal(name, "i32-vec-sum")) {
     return [1n, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"];
+  } else if (al_equal(name, "i32-vec-filter-range")) {
+    return [5n, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"];
+  } else if (al_equal(name, "i32-vec-hist")) {
+    return [4n, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"];
+  } else if (al_equal(name, "i32-vec-pack-cond")) {
+    return [7n, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"];
+  } else if (al_equal(name, "i32-vec-filter-sel")) {
+    return [4n, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"];
+  } else if (al_equal(name, "i32-vec-mask-range")) {
+    return [5n, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
   } else {
     return null;
   }
@@ -1636,6 +1676,12 @@ export function xaBuiltinInfoI(name: unknown): unknown {
     return [1n, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"];
   } else if (al_equal(name, "i64-vecp")) {
     return [1n, "rt_b_i64_vecp", "rt_clo_i64_vecp"];
+  } else if (al_equal(name, "i64-vec-radix-part8")) {
+    return [4n, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"];
+  } else if (al_equal(name, "i64-vec-count-distinct-sel")) {
+    return [2n, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"];
+  } else if (al_equal(name, "i64-vec-hash-sum")) {
+    return [4n, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
   } else {
     return xaBuiltinInfoI32(name);
   }
@@ -3565,13 +3611,13 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
       return 1n;
     } else {
       return 0n;
@@ -3630,7 +3676,7 @@ export function xaTypBuiltinRetStr(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "substring", "sub"))) {
+    if (al_truthy(xaStrIn(hname, "substring", "sub", "bytes-from-tvec"))) {
       return "str";
     } else {
       return 0n;
@@ -3660,32 +3706,43 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) ||
-        (al_equal(argc, 3n) && al_equal(hname, "ffi-f64-dot-ptr")))) {
+        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) ||
+        (al_equal(argc, 4n) && al_equal(hname, "f64-vec-mask-dot")))) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
         (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
         (al_equal(argc, 3n) &&
-          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
+          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) ||
+        (al_equal(argc, 5n) && al_equal(hname, "f64-vec-scatter-add")))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
-        (al_equal(argc, 3n) && al_equal(hname, "f32-vec-set")))) {
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"))))) {
         return "f32-vec";
       } else if (((al_equal(argc, 2n) && al_equal(hname, "i64-vec-make")) ||
         (al_equal(argc, 1n) && al_equal(hname, "i64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
-        (al_equal(argc, 3n) && al_equal(hname, "i64-vec-set")))) {
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
+        (al_equal(argc, 4n) && al_equal(hname, "i32-vec-hist")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
-        (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
+        (al_equal(argc, 4n) && al_equal(hname, "i32-vec-filter-sel")) ||
+        (al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
+        (al_equal(argc, 7n) && al_equal(hname, "i32-vec-pack-cond")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
-        (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
+        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
+        (al_equal(argc, 5n) && al_equal(hname, "i32-vec-mask-range")) ||
+        (al_equal(argc, 6n) && al_equal(hname, "f64-vec-mask-filter")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
         return "opt:str";

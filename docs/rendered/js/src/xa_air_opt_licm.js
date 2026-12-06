@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 91 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -106,7 +106,81 @@ function xaAirOptLicmPureOps() {
   ];
 }
 
-/** Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted). */
+/** True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever). */
+function xaAirOptLicmPvecKindP(facts) {
+  if ((facts === null)) {
+    return null;
+  } else if ((pairp(head(facts)) && al_equal(head(head(facts)), "kind") && pairp(tail(head(facts))))) {
+    const k = nth(1n, head(facts));
+    if ((al_equal(k, "i64-vec") ||
+      al_equal(k, "f64-vec") ||
+      al_equal(k, "i32-vec") ||
+      al_equal(k, "f32-vec") ||
+      al_equal(k, "u8-vec"))) {
+      return true;
+    } else {
+      return xaAirOptLicmPvecKindP(tail(facts));
+    }
+  } else {
+    return xaAirOptLicmPvecKindP(tail(facts));
+  }
+}
+
+/** True when `l.tc.load` reads the immutable process-wide `sandbox` slot. */
+function xaAirOptLicmSandboxTcP(op, args) {
+  return (
+    al_equal(op, "l.tc.load") &&
+    (
+      pairp(args) &&
+      (
+        pairp(tail(args)) &&
+        (
+          al_eq(head(nth(1n, args)), sym("imm-sym")) &&
+          al_equal(al_str(nth(1n, nth(1n, args))), "sandbox")
+        )
+      )
+    )
+  );
+}
+
+/** True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind. */
+function xaAirOptLicmVecLenArgsP(args, valtbl) {
+  return (
+    pairp(args)
+      ? (
+        pairp(tail(args))
+          ? (
+            pairp(tail(tail(args)))
+              ? (
+                al_eq(head(nth(0n, args)), sym("imm-type"))
+                  ? (
+                    al_equal(al_str(nth(1n, nth(0n, args))), "i64")
+                      ? (
+                        al_truthy(xaAirOptLicmVarP(nth(1n, args)))
+                          ? (
+                            al_eq(head(nth(2n, args)), sym("imm-i"))
+                              ? (
+                                (nth(1n, nth(2n, args)) === 3n)
+                                  ? xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(nth(1n, nth(1n, args)), valtbl))
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil. */
 function xaAirOptLicmOpClass(op) {
   if (al_truthy(xaAirOptLicmStrInP(op, xaAirOptLicmPureOps()))) {
     return sym("pure");
@@ -117,6 +191,8 @@ function xaAirOptLicmOpClass(op) {
     return sym("div");
   } else if ((al_equal(op, "l.load") || al_equal(op, "l.load.imm"))) {
     return sym("load");
+  } else if (al_equal(op, "l.tc.load")) {
+    return sym("tc-load");
   } else {
     return null;
   }
@@ -706,19 +782,43 @@ function xaAirOptLicmCand(ins, cx, sel, prefixOk) {
   }
 }
 
-/** Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`. */
+/**
+ * Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+ * Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+ * and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
+ */
 function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
   const cls = xaAirOptLicmOpClass(op);
   const args = xaAirInstArgs(ins);
+  const sbP = (
+    (!(al_truthy(al_vec_ref(cx, 5n))))
+      ? (al_eq(cls, sym("tc-load")) ? xaAirOptLicmSandboxTcP(op, args) : null)
+      : null
+  );
+  const vlP = (
+    al_truthy(prefixOk)
+      ? (
+        al_equal(op, "l.load")
+          ? (al_equal(dty, "i64") ? xaAirOptLicmVecLenArgsP(args, al_vec_ref(cx, 3n)) : null)
+          : null
+      )
+      : null
+  );
   if (((cls === null) ||
-    (!(al_truthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk)))) ||
+    ((!al_truthy(sbP)) &&
+      (!al_truthy(vlP)) &&
+      (!(al_truthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk))))) ||
     (!(al_truthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel)))))) {
     return null;
   } else {
     const nargs = xaAirOptLicmMapArgs(args, cx, sel, null);
     if (al_eq(nargs, sym("no"))) {
       return null;
-    } else if ((al_truthy(al_vec_ref(cx, 5n)) &&
+    } else if ((al_truthy(vlP) && (!(al_truthy(xaAirOptLicmVecLenArgsP(nargs, al_vec_ref(cx, 3n))))))) {
+      return null;
+    } else if (((!al_truthy(sbP)) &&
+      (!al_truthy(vlP)) &&
+      al_truthy(al_vec_ref(cx, 5n)) &&
       (!(al_equal(dty, "val"))) &&
       (!(al_truthy(xaAirOptLicmAllStableP(args, nargs, cx)))))) {
       return null;
@@ -820,7 +920,11 @@ function xaAirOptLicmKeep(selRev, need, acc) {
     const dn = nth(0n, head(xaAirInstDsts(ins)));
     const free = (
       (!(al_eq(xaAirOptLicmOpClass(op), sym("load"))))
-        ? al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(op))
+        ? (
+          (!(al_eq(xaAirOptLicmOpClass(op), sym("tc-load"))))
+            ? al_or(xaAirOptLicmNoVarsP(args), () => xaAirOptLicmFreeOpP(op))
+            : null
+        )
         : null
     );
     if ((al_truthy(free) && (!need.has(dn)))) {

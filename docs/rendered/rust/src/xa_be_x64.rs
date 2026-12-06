@@ -403,7 +403,7 @@ fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
 pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
     if (rt_name.len() < 6) {
         None
-    } else if (rt_name == "rt_w1d_in_nursery") {
+    } else if ((rt_name == "rt_w1d_in_nursery") || (rt_name == "rt_w1d_vec_writable")) {
         true
     } else if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
         true
@@ -3693,7 +3693,7 @@ fn xa_be_x64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
         };
         let in_nurs_p = if al_truthy(&(rt_call_p)) {
             (
-                (rt_callee == "rt_w1d_in_nursery") &&
+                ((rt_callee == "rt_w1d_in_nursery") || (rt_callee == "rt_w1d_vec_writable")) &&
                 ((xa_list_len(raw_args) == 2) && (xa_list_len(def_vids) == 1))
             )
         } else {

@@ -354,7 +354,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                 )
             )
         elif al_equal(__xar_case_k, 19):
-            return (al_equal(rt_name, "rt_b_recv_stash_put") or al_equal(rt_name, "rt_b_shm_ring_close"))
+            return (
+                al_equal(rt_name, "rt_b_recv_stash_put") or
+                (al_equal(rt_name, "rt_b_shm_ring_close") or al_equal(rt_name, "rt_w1d_vec_writable"))
+            )
         elif al_equal(__xar_case_k, 20):
             return (
                 al_equal(rt_name, "rt_map_get_str_range") or

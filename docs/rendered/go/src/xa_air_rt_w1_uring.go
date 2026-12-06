@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 34 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 37 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1242,6 +1242,223 @@ func xaAirRtW1uFdMmapReadF64VecRoutine() any {
 					},
 				},
 			},
+		},
+	}
+}
+
+// Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88).
+func xaAirRtW1uMmapReadVec4Routine() any {
+	return []any{
+		alSym("routine"),
+		"rt_w1u_mmap_read_vec4",
+		[]any{
+			[]any{alSym("handle_v"), alSym("val")},
+			[]any{alSym("boff_v"), alSym("val")},
+			[]any{alSym("count_v"), alSym("val")},
+			[]any{alSym("subtag"), alSym("i64")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{alSym("call-void"), "rt_w1s_chk_cap", 2},
+		[]any{
+			alSym("if"),
+			[]any{
+				alSym("or"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("handle_v")}, 7}, 0},
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("boff_v")}, 7}, 0},
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("count_v")}, 7}, 0},
+			},
+			[]any{
+				alSym("progn"),
+				[]any{alSym("call-void"), "rt_err_not_num"},
+				[]any{alSym("ret"), []any{nil}},
+			},
+		},
+		[]any{
+			alSym("let*"),
+			[]any{
+				[]any{
+					alSym("handle"),
+					alSym("i64"),
+					[]any{alSym("sar"), []any{alSym("val->i64"), alSym("handle_v")}, 3},
+				},
+				[]any{
+					alSym("boff"),
+					alSym("i64"),
+					[]any{alSym("sar"), []any{alSym("val->i64"), alSym("boff_v")}, 3},
+				},
+				[]any{
+					alSym("count"),
+					alSym("i64"),
+					[]any{alSym("sar"), []any{alSym("val->i64"), alSym("count_v")}, 3},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("<="), alSym("handle"), 0},
+					[]any{alSym("<"), alSym("boff"), 0},
+					[]any{alSym("<"), alSym("count"), 0},
+					[]any{alSym("u>"), alSym("count"), 16777216},
+				},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_w1s_io_err"},
+					[]any{alSym("ret"), []any{nil}},
+				},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("nbytes"), alSym("i64"), []any{alSym("shl"), alSym("count"), 2}}},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{alSym("call"), "rt_w1u_check_range", alSym("handle"), alSym("boff"), alSym("nbytes")},
+						0,
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_w1s_io_err"},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("totb"),
+							alSym("i64"),
+							[]any{alSym("and"), []any{alSym("+"), []any{alSym("+"), 16, alSym("nbytes")}, 7}, -8},
+						},
+						[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("totb")}},
+						[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}},
+					},
+					[]any{
+						alSym("store"),
+						alSym("i64"),
+						alSym("pp"),
+						0,
+						[]any{alSym("or"), []any{alSym("shl"), alSym("totb"), 8}, alSym("subtag")},
+					},
+					[]any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("count")},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("nbytes"), 0},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), []any{alSym("-"), alSym("totb"), 8}}},
+							0,
+							0,
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("vv"), alSym("val"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}}},
+						[]any{alSym("if"), []any{alSym("=="), alSym("nbytes"), 0}, []any{alSym("ret"), alSym("vv")}},
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("info"), alSym("ptr"), []any{alSym("alloca"), 8}}},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("base"),
+										alSym("i64"),
+										[]any{alSym("call"), "rt_w1u_acquire_reader", alSym("handle"), alSym("info")},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("base"), 0},
+									[]any{
+										alSym("progn"),
+										[]any{alSym("call-void"), "rt_w1s_io_err"},
+										[]any{alSym("ret"), []any{nil}},
+									},
+								},
+								[]any{
+									alSym("let"),
+									[]any{[]any{alSym("mlen"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("info"), 0}}},
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("or"),
+											[]any{alSym("u>"), alSym("boff"), alSym("mlen")},
+											[]any{alSym("u>"), alSym("nbytes"), []any{alSym("-"), alSym("mlen"), alSym("boff")}},
+										},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("call-void"), "rt_w1u_release_reader", alSym("handle")},
+											[]any{alSym("call-void"), "rt_w1s_io_err"},
+											[]any{alSym("ret"), []any{nil}},
+										},
+									},
+									[]any{
+										alSym("memcpy"),
+										[]any{
+											alSym("i64->ptr"),
+											[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("vv")}, 5}, 16},
+										},
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("base"), alSym("boff")}},
+										alSym("nbytes"),
+									},
+									[]any{alSym("call-void"), "rt_w1u_release_reader", alSym("handle")},
+									[]any{alSym("ret"), alSym("vv")},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184).
+func xaAirRtW1uFdMmapReadI32VecRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_b_fd_mmap_read_i32_vec",
+		[]any{
+			[]any{alSym("handle_v"), alSym("val")},
+			[]any{alSym("boff_v"), alSym("val")},
+			[]any{alSym("count_v"), alSym("val")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{
+			alSym("tailcall"),
+			"rt_w1u_mmap_read_vec4",
+			alSym("handle_v"),
+			alSym("boff_v"),
+			alSym("count_v"),
+			184,
+		},
+	}
+}
+
+// fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88).
+func xaAirRtW1uFdMmapReadF32VecRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_b_fd_mmap_read_f32_vec",
+		[]any{
+			[]any{alSym("handle_v"), alSym("val")},
+			[]any{alSym("boff_v"), alSym("val")},
+			[]any{alSym("count_v"), alSym("val")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{
+			alSym("tailcall"),
+			"rt_w1u_mmap_read_vec4",
+			alSym("handle_v"),
+			alSym("boff_v"),
+			alSym("count_v"),
+			88,
 		},
 	}
 }
@@ -4755,6 +4972,9 @@ func xaAirRtW1uRoutines() any {
 		xaAirRtW1uFdMmapReadI64Routine(),
 		xaAirRtW1uFdMmapReadI64VecRoutine(),
 		xaAirRtW1uFdMmapReadF64VecRoutine(),
+		xaAirRtW1uMmapReadVec4Routine(),
+		xaAirRtW1uFdMmapReadI32VecRoutine(),
+		xaAirRtW1uFdMmapReadF32VecRoutine(),
 		xaAirRtW1uUringProbeRoutine(),
 		xaAirRtW1uPwriteFallbackRoutine(),
 		xaAirRtW1uPreadFallbackRoutine(),

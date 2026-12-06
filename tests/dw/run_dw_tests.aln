@@ -29,7 +29,6 @@
 (import exp.dw.ml_bridge)
 (import exp.dw.db_bridge)
 (import exp.dw.verify_dw)
-(import exp.sh)
 
 ;; Compile-time staged table & queries for differential parity against vectorized & ref_eval.
 (exp.dw.query_dsl/deftable ev-schema "events"
@@ -204,11 +203,9 @@
     (check "asof-avail-ties-tol" (and avail-ok neg-tol fwd-last fwd-first fwd-tol-miss))))
 
 ;; 5. Hermetic Format, ALNDVD1 PK verification, Storage MVCC, Lock Contention & Fault Injection (M1 + M2).
-;; The warehouse lives in a fresh per-run directory (created with its parents) that is removed afterwards.
-(def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try !exec)
-  (let* ((root (cat "/tmp/alien-dw-test-" (str (sys-time-ns))))
-         (wh (cat root "/wh"))
-         (_ (exp.sh/mkdir-p wh))
+(def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try)
+  (let* ((wh (cat "/tmp/alien_dw_test_wh_" (str (sys-time-ns))))
+         (_ (sys-mkdir wh))
          (cr1 (exp.dw.storage/dw-create-table! wh "t_m1" (ev-schema) (exp.dw.format/LOCK-MODE-M1)))
          (cr2 (exp.dw.storage/dw-create-table! wh "t_m2" (ev-schema) (exp.dw.format/LOCK-MODE-M2)))
          (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
@@ -265,11 +262,10 @@
                         ((result/Ok t2) (fx= (exp.dw.column/dwtable-total-rows t2) 2)) ((result/Err _) nil)))
          ;; ALNDVD1 canonical PK trailing-byte corruption rejection
          (pk-ok (match (exp.dw.format/dw-pk-encode-canonical sc r0) ((result/Ok b) b) ((result/Err _) "")))
-         (pk-bad-rej (result/err-p (exp.dw.format/dw-pk-decode-verify sc (cat pk-ok "X"))))
-         (ok (and (result/ok-p cr1) (result/ok-p cr2) lk-held-rej lz-rej neg-keep-rej truth-ok
-                  (fx= v1 1) (fx= v2 2) asof1 head2 lost-head-rej ver-ok vac-ok post-vac-ok pk-bad-rej))
-         (_ (exp.sh/rm-rf root)))
-    (check "format-storage-mvcc-faults" ok)))
+         (pk-bad-rej (result/err-p (exp.dw.format/dw-pk-decode-verify sc (cat pk-ok "X")))))
+    (check "format-storage-mvcc-faults"
+           (and (result/ok-p cr1) (result/ok-p cr2) lk-held-rej lz-rej neg-keep-rej truth-ok
+                (fx= v1 1) (fx= v2 2) asof1 head2 lost-head-rej ver-ok vac-ok post-vac-ok pk-bad-rej))))
 
 ;; 6. CDC Lineage, Continuity Fence, Upsert Supersession & Baseline PK Validation.
 (def test-cdc-fence-and-merge () -> i64 (!io)
@@ -726,8 +722,151 @@
            (and nurs-ok old-ok i32-ovf-trapped u8-ovf-trapped f64-fix-ok
                 q3-sp-ok q4-sp-ok q9-big-ok q1-ovf-ok q1-nan-ok q9-bnd-ok q3-null-ok q4-par-null-ok))))
 
-;; Run all M1a+M1b verification suites and exit 0 iff every suite passes.
-(def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
+;; Helper: build 20,000-element i32-vec exercising 2-pass (>16384) AVX2 filter path + INT32_MIN/MAX boundaries.
+(def- m1c-fill-big-i32 ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n)
+    v
+    (let ((x (cond ((fx= i 0) -2147483648) ((fx= i 1) 2147483647) (t (fxmod i 100)))))
+      (m1c-fill-big-i32 (i32-vec-set v i x) (fx+ i 1) n))))
+
+;; Helper: build 3,000-row (keys, vals) exercising dynamic resize (>1024 -> 4096) + 0/-1 keys in i64-vec-hash-sum.
+(def- m1c-fill-hk ((ks !i64-vec) (vs !f64-vec) (i i64) (n i64)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (cons ks vs)
+    (let ((k (fx- (fxmod i 1500) 1)))
+      (m1c-fill-hk (i64-vec-set ks i k) (f64-vec-set vs i 1.5) (fx+ i 1) n))))
+
+;; Suite 10: M1c general-purpose runtime builtins (AVX2 filter/mask/FMA, hash-sum, count-distinct,
+;; radix-part8, CRC32C, bytes<->tvec, fd-mmap-read-{i32,f32}-vec, and ALNDW1 CODEC-LZ4).
+(def- test-m1c-runtime-and-lz4 () -> i64 (!io !fs !fs-ro !try)
+  (let* (;; 1. Slicing-by-8 bytes-crc32c on str, u8-vec, slices, and empty buffer.
+         (u8-19 (u8-vec-from-list (list 49 50 51 52 53 54 55 56 57)))
+         (crc-ok (and (fx= (bytes-crc32c "123456789" 0 9) 3808858755)
+                      (fx= (bytes-crc32c u8-19 0 9) 3808858755)
+                      (fx= (bytes-crc32c "xx123456789yy" 2 9) 3808858755)
+                      (fx= (bytes-crc32c "" 0 0) 0)))
+         ;; 2. Bulk bytes-from-tvec <-> bytes-to-{i64,f64,i32,f32}-vec (odd counts & 0-len).
+         (iv3 (i32-vec-from-list (list -2147483648 0 2147483647)))
+         (fv3 (f32-vec-from-list (list -1.5 0.0 2.25)))
+         (dv3 (f64-vec-from-list (list 3.141592653589793 -0.0 1e200)))
+         (lv3 (i64-vec-from-list (list -1000000000000 0 1000000000000)))
+         (iv3-rt (bytes-to-i32-vec (bytes-from-tvec iv3 0 3) 0 3))
+         (fv3-rt (bytes-to-f32-vec (bytes-from-tvec fv3 0 3) 0 3))
+         (dv3-rt (bytes-to-f64-vec (bytes-from-tvec dv3 0 3) 0 3))
+         (lv3-rt (bytes-to-i64-vec (bytes-from-tvec lv3 0 3) 0 3))
+         (btv-ok (and (fx= (i32-vec-ref iv3-rt 0) -2147483648) (fx= (i32-vec-ref iv3-rt 2) 2147483647)
+                      (f64= (f32-vec-ref fv3-rt 0) -1.5) (f64= (f32-vec-ref fv3-rt 2) 2.25)
+                      (f64= (f64-vec-ref dv3-rt 0) 3.141592653589793) (f64= (f64-vec-ref dv3-rt 2) 1e200)
+                      (fx= (i64-vec-ref lv3-rt 0) -1000000000000) (fx= (i32-vec-len (bytes-to-i32-vec "" 0 0)) 0)))
+         ;; 3. fd-mmap-read-i32-vec & fd-mmap-read-f32-vec on real file.
+         (mp "/tmp/alien_dw_m1c_mmap_test.bin")
+         (_w (write-file mp (cat (bytes-from-tvec iv3 0 3) (bytes-from-tvec fv3 0 3))))
+         (mfd (fd-open mp 0 0))
+         (mmh (fd-mmap-ro mfd 24 0))
+         (mi32 (fd-mmap-read-i32-vec mmh 0 3))
+         (mf32 (fd-mmap-read-f32-vec mmh 12 3))
+         (_mu (fd-munmap mmh))
+         (_mc (fd-close mfd))
+         (mmap-ok (and (fx= (i32-vec-ref mi32 0) -2147483648) (fx= (i32-vec-ref mi32 2) 2147483647)
+                       (f64= (f32-vec-ref mf32 0) -1.5) (f64= (f32-vec-ref mf32 2) 2.25)))
+         ;; 4. AVX2 i32-vec-filter-range (1-pass <=16384 AND 2-pass >16384 + INT32_MIN/MAX).
+         (big-i (m1c-fill-big-i32 (i32-vec-make 20000 0) 0 20000))
+         (s-1p (i32-vec-filter-range big-i 0 1000 -2147483648 9))
+         (s-2p (i32-vec-filter-range big-i 0 20000 10 19))
+         (s-max (i32-vec-filter-range big-i 0 100 2147483647 2147483647))
+         (flt-ok (and (fx= (i32-vec-len s-1p) 99) (fx= (i32-vec-ref s-1p 0) 0)
+                      (fx= (i32-vec-len s-2p) 2000) (fx= (i32-vec-len s-max) 1) (fx= (i32-vec-ref s-max 0) 1)))
+         ;; 5. AVX2 i32-vec-mask-range + f64-vec-mask-filter (NaN, -0.0, +Inf, -Inf) + f64-vec-mask-dot!
+         (nanv (f64/ 0.0 0.0))
+         (infv (f64/ 1.0 0.0))
+         (msd (i32-vec-from-list (list 5 5 5 5 5 5 5 5 5 5)))
+         (mfv (f64-vec-from-list (list 1.0 2.0 3.0 nanv -0.0 infv (f64- 0.0 infv) 2.5 2.0 nanv)))
+         (mep (f64-vec-from-list (list 10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0 90.0 100.0)))
+         (m1 (i32-vec-mask-range msd 0 10 5 5))
+         (m2 (f64-vec-mask-filter mfv m1 0 0 0.0 2.5))
+         (m3 (f64-vec-mask-filter mfv m2 0 1 0.0 2.5))
+         (mdot (f64-vec-mask-dot mep mfv m3 0))
+         ;; Matching indices in m3: 0 (1.0*10=10), 1 (2.0*20=40), 4 (-0.0*50=0), 8 (2.0*90=180) -> sum = 230.0 (NaNs excluded!)
+         (mask-ok (f64= mdot 230.0))
+         ;; 6. f64-vec-filter-sel, i32-vec-filter-sel, f64-vec-dot-sel, i32-vec-pack-cond, hist, scatter-add2, mul-add1.
+         (fsel1 (f64-vec-filter-sel mfv (i32-vec-from-list (list 0 1 2 3 4 5 7 8)) 0 0.0 2.5))
+         (fsel2 (f64-vec-filter-sel mfv fsel1 1 0.0 2.5))
+         (isel1 (i32-vec-filter-sel (i32-vec-from-list (list 0 1 2 3 0 1)) (i32-vec-from-list (list 0 1 2 3 4 5)) 0 1))
+         (pkc (i32-vec-pack-cond (i32-vec-from-list (list 1 2 0 1)) (i32-vec-from-list (list 0 1 1 1)) 1
+                                 (i32-vec-from-list (list 10 20 30 40)) 10 30 6))
+         (hst (i32-vec-hist pkc 0 4 7))
+         (ma1 (f64-vec-mul-add1 (f64-vec-from-list (list 10.0 20.0 30.0 40.0))
+                                (f64-vec-from-list (list 0.1 0.2 0.0 0.5)) -1.0))
+         (sc2 (f64-vec-scatter-add2 pkc ma1 (f64-vec-from-list (list 1.0 2.0 3.0 4.0)) 0 4 7))
+         (vecop-ok (and (f64= (f64-vec-dot-sel mep mfv fsel2) 230.0)
+                        (fx= (i32-vec-len isel1) 4)
+                        (fx= (i32-vec-ref pkc 0) 2) (fx= (i32-vec-ref pkc 1) 5) (fx= (i32-vec-ref pkc 3) 6)
+                        (fx= (i64-vec-ref hst 2) 1) (fx= (i64-vec-ref hst 6) 1)
+                        (f64= (f64-vec-ref ma1 0) 9.0) (f64= (f64-vec-ref ma1 1) 16.0)
+                        (f64= (f64-vec-ref (car sc2) 2) 9.0) (f64= (f64-vec-ref (cdr sc2) 5) 2.0)))
+         ;; 7. i64-vec-hash-sum (dynamic resize + 0 & -1 keys), i64-vec-radix-part8, i64-vec-count-distinct-sel.
+         (hpr (m1c-fill-hk (i64-vec-make 3000 0) (exp.dw.schema/dw-make-f64-vec-mut 3000 0.0) 0 3000))
+         (hres (i64-vec-hash-sum (car hpr) (cdr hpr) 0 3000))
+         (r8 (i64-vec-radix-part8 (car hpr) (cdr hpr) 0 3000))
+         (cd-all (i64-vec-count-distinct-sel (car hpr) (i32-vec-filter-range (i32-vec-make 3000 1) 0 3000 1 1)))
+         (hash-ok (and (fx= (i64-vec-len (car hres)) 1500)
+                       (f64= (f64-vec-sum (cdr hres)) 4500.0)
+                       (fx= (i64-vec-ref (car r8) 8) 3000)
+                       (f64= (f64-vec-sum (cdr (cdr r8))) 4500.0)
+                       (fx= cd-all 1500)))
+         ;; 8. ALNDW1 CODEC-LZ4 round-trip & full verify!
+         (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (sc-lz (match (exp.dw.schema/dw-make-schema "lz4t"
+                         (exp.dw.schema/dw-pvec-from-list
+                           (list (exp.dw.schema/make-dwcoldef "id" (exp.dw.schema/DwI64) nil)
+                                 (exp.dw.schema/make-dwcoldef "v" (exp.dw.schema/DwF64) nil)))
+                         (pvec-empty))
+                  ((result/Ok x) x) ((result/Err _) (error "lz4"))))
+         (st-lz (pvec-ref (exp.dw.column/dwtable-stripes
+                            (exp.dw.column/dw-build-table-from-rows sbbf-t sc-lz
+                              (exp.dw.schema/dw-pvec-from-list
+                                (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))
+                                      (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValF64 42.0)))))
+                              0))
+                          0))
+         (lz4-ok (match (exp.dw.format/dw-stripe-encode-codec sc-lz st-lz (exp.dw.format/CODEC-LZ4))
+                   ((result/Err _) nil)
+                   ((result/Ok enc)
+                    (match (exp.dw.format/dw-stripe-decode sc-lz enc (exp.dw.format/TrustWarehouse))
+                      ((result/Err _) nil)
+                      ((result/Ok dec) (fx= (exp.dw.column/dwstripe-rows dec) 10))))))
+         ;; 9. Opus H1 regression: raw 64-bit 0x7FFF_FFFF_FFFF_FFFF (> 61-bit fixnum) MUST NOT be fixnump!
+         (raw-max64 (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                                        (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 127))))
+         (big-iv (bytes-to-i64-vec raw-max64 0 1))
+         (fix61-ok (not (fixnump (i64-vec-ref big-iv 0))))
+         ;; 10. Opus M1/M3 regressions: pack-cond rejects negative bv; mul-add1 bit-exact across AVX2 & tail lanes!
+         (pk-neg-trapped
+           (match (result/from-try
+                    (xa-try (lambda () -> i32-vec
+                              (i32-vec-pack-cond (i32-vec-from-list (list 1)) (i32-vec-from-list (list -1)) 1
+                                (i32-vec-from-list (list 10)) 10 20 6))))
+             ((result/Err _) t) ((result/Ok _) nil)))
+         (ma-a (f64-vec-from-list (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (ma-b (f64-vec-from-list (list 3.0000000000000004 3.0000000000000004 3.0000000000000004 3.0000000000000004
+                                        3.0000000000000004 3.0000000000000004 3.0000000000000004 3.0000000000000004
+                                        3.0000000000000004)))
+         (ma-r (f64-vec-mul-add1 ma-a ma-b (f64/ 1.0 3.0)))
+         (ma-exact-ok (f64= (f64-vec-ref ma-r 0) (f64-vec-ref ma-r 8))))
+    (check "m1c-runtime-and-lz4"
+           (and crc-ok btv-ok mmap-ok flt-ok mask-ok vecop-ok hash-ok lz4-ok
+                fix61-ok pk-neg-trapped ma-exact-ok))))
+
+;; Run all M1a+M1b+M1c verification suites and exit 0 iff every suite passes.
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
          (p3 (test-3vl-joins-optimizer))
@@ -737,6 +876,7 @@
          (p7 (test-differential-and-gc64k))
          (p8 (test-adversarial-regressions))
          (p9 (test-m1b-compiler-and-fallbacks))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 p9))))))))))
-    (print "ALIEN-DW M1a+M1b TEST SUITE:" tot "/ 9 PASS")
-    (if (fx= tot 9) 0 1)))
+         (p10 (test-m1c-runtime-and-lz4))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 p10)))))))))))
+    (print "ALIEN-DW M1a+M1b+M1c TEST SUITE:" tot "/ 10 PASS")
+    (if (fx= tot 10) 0 1)))

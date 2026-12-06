@@ -250,7 +250,7 @@ export function xaAirH2lStSetKinds(st: unknown, kindMap: unknown, dataMap: unkno
   ]);
 }
 
-/** Replace the intra-block boxed-to-unboxed `f64` tracking map (reset at block boundaries). */
+/** Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA). */
 export function xaAirH2lStSetF64map(st: unknown, f64map: unknown): unknown {
   const c = al_vec_ref(st, 5n);
   if (al_eq(al_vec_ref(c, 6n), f64map)) {
@@ -683,26 +683,44 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
     } else if ((al_equal(rtn, "rt_b_i64_vec_make") ||
       al_equal(rtn, "rt_b_i64_vec_from_list") ||
       al_equal(rtn, "rt_b_i64_vec_set") ||
-      al_equal(rtn, "rt_fbip_i64_vec_set"))) {
+      al_equal(rtn, "rt_fbip_i64_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_i64_vec") ||
+      al_equal(rtn, "rt_b_i32_vec_hist"))) {
       return "i64-vec";
     } else if ((al_equal(rtn, "rt_b_f64_vec_from_list") ||
       al_equal(rtn, "rt_b_f64_vec_set") ||
-      al_equal(rtn, "rt_fbip_f64_vec_set"))) {
+      al_equal(rtn, "rt_fbip_f64_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_f64_vec") ||
+      al_equal(rtn, "rt_b_f64_vec_scatter_add") ||
+      al_equal(rtn, "rt_b_f64_vec_mul_add1"))) {
       return "f64-vec";
     } else if ((al_equal(rtn, "rt_b_i32_vec_make") ||
       al_equal(rtn, "rt_b_i32_vec_from_list") ||
       al_equal(rtn, "rt_b_i32_vec_set") ||
-      al_equal(rtn, "rt_fbip_i32_vec_set"))) {
+      al_equal(rtn, "rt_fbip_i32_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_i32_vec") ||
+      al_equal(rtn, "rt_b_i32_vec_filter_range") ||
+      al_equal(rtn, "rt_b_f64_vec_filter_sel") ||
+      al_equal(rtn, "rt_b_i32_vec_pack_cond") ||
+      al_equal(rtn, "rt_b_i32_vec_filter_sel"))) {
       return "i32-vec";
     } else if ((al_equal(rtn, "rt_b_f32_vec_make") ||
       al_equal(rtn, "rt_b_f32_vec_from_list") ||
       al_equal(rtn, "rt_b_f32_vec_set") ||
-      al_equal(rtn, "rt_fbip_f32_vec_set"))) {
+      al_equal(rtn, "rt_fbip_f32_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") ||
+      al_equal(rtn, "rt_b_bytes_to_f32_vec"))) {
       return "f32-vec";
     } else if ((al_equal(rtn, "rt_b_u8_vec_make") ||
       al_equal(rtn, "rt_b_u8_vec_from_list") ||
       al_equal(rtn, "rt_b_u8_vec_set") ||
-      al_equal(rtn, "rt_fbip_u8_vec_set"))) {
+      al_equal(rtn, "rt_fbip_u8_vec_set") ||
+      al_equal(rtn, "rt_b_fd_mmap_read_u8") ||
+      al_equal(rtn, "rt_b_i32_vec_mask_range") ||
+      al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
       return "u8-vec";
     } else if (al_equal(rtn, "rt_b_future")) {
       return "future";
@@ -721,6 +739,8 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_bytes_scan_atom") ||
       al_equal(rtn, "rt_b_bytes_find_byte") ||
       al_truthy(xaWordRtFixP(rtn)) ||
+      al_equal(rtn, "rt_b_bytes_crc32c") ||
+      al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") ||
       al_equal(rtn, "rt_b_bytes_find_byte_in") ||
       al_equal(rtn, "rt_b_bytes_find_json_special") ||
       al_equal(rtn, "rt_b_bytes_skip_json_ws") ||

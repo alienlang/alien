@@ -334,6 +334,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_bytes_scan_atom") or
         al_equal(rtn, "rt_b_bytes_find_byte") or
         al_truthy(xa_word_rt_fix_p(rtn)) or
+        al_equal(rtn, "rt_b_bytes_crc32c") or
+        al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") or
         al_equal(rtn, "rt_b_bytes_find_json_special") or
         al_equal(rtn, "rt_b_bytes_skip_json_ws") or
         al_equal(rtn, "rt_b_bytes_find_byte_in") or
@@ -354,29 +356,43 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         return ["tag", 7]
     elif (al_equal(rtn, "rt_ffi_read_i64_vec") or
         al_equal(rtn, "rt_b_i64_vec_make") or
+        al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") or
         al_equal(rtn, "rt_b_i64_vec_from_list") or
         al_equal(rtn, "rt_b_i64_vec_set") or
-        al_equal(rtn, "rt_fbip_i64_vec_set")):
+        al_equal(rtn, "rt_b_bytes_to_i64_vec") or
+        al_equal(rtn, "rt_fbip_i64_vec_set") or
+        al_equal(rtn, "rt_b_i32_vec_hist")):
         return ["kind", "i64-vec"]
     elif (al_equal(rtn, "rt_b_i32_vec_make") or
         al_equal(rtn, "rt_b_i32_vec_from_list") or
+        al_equal(rtn, "rt_b_fd_mmap_read_i32_vec") or
+        al_equal(rtn, "rt_b_bytes_to_i32_vec") or
         al_equal(rtn, "rt_b_i32_vec_set") or
         al_equal(rtn, "rt_fbip_i32_vec_set") or
-        al_equal(rtn, "rt_b_i32_vec_add")):
+        al_equal(rtn, "rt_b_i32_vec_filter_range") or
+        al_equal(rtn, "rt_b_f64_vec_filter_sel") or
+        al_equal(rtn, "rt_b_i32_vec_add") or
+        al_equal(rtn, "rt_b_i32_vec_pack_cond") or
+        al_equal(rtn, "rt_b_i32_vec_filter_sel")):
         return ["kind", "i32-vec"]
     elif (al_equal(rtn, "rt_b_f32_vec_make") or
         al_equal(rtn, "rt_b_f32_vec_from_list") or
+        al_equal(rtn, "rt_b_fd_mmap_read_f32_vec") or
         al_equal(rtn, "rt_b_f32_vec_set") or
         al_equal(rtn, "rt_fbip_f32_vec_set") or
+        al_equal(rtn, "rt_b_bytes_to_f32_vec") or
         al_equal(rtn, "rt_b_f32_vec_add") or
         al_equal(rtn, "rt_b_f32_vec_scale")):
         return ["kind", "f32-vec"]
     elif (al_equal(rtn, "rt_b_u8_vec_make") or
         al_equal(rtn, "rt_b_u8_vec_from_list") or
+        al_equal(rtn, "rt_b_fd_mmap_read_u8") or
         al_equal(rtn, "rt_b_u8_vec_set") or
         al_equal(rtn, "rt_fbip_u8_vec_set") or
+        al_equal(rtn, "rt_b_i32_vec_mask_range") or
         al_equal(rtn, "rt_b_u8_vec_copy_str") or
-        al_equal(rtn, "rt_fbip_u8_vec_copy_str")):
+        al_equal(rtn, "rt_fbip_u8_vec_copy_str") or
+        al_equal(rtn, "rt_b_f64_vec_mask_filter")):
         return ["kind", "u8-vec"]
     elif (al_equal(rtn, "rt_b_make_map") or
         al_equal(rtn, "rt_b_map_put") or
@@ -399,7 +415,11 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_f64_vec_scale") or
         al_equal(rtn, "rt_b_f64_vec_axpy") or
         al_equal(rtn, "rt_fbip_f64_vec_axpy") or
-        al_equal(rtn, "rt_ffi_read_f64_vec")):
+        al_equal(rtn, "rt_b_fd_mmap_read_f64_vec") or
+        al_equal(rtn, "rt_b_bytes_to_f64_vec") or
+        al_equal(rtn, "rt_ffi_read_f64_vec") or
+        al_equal(rtn, "rt_b_f64_vec_scatter_add") or
+        al_equal(rtn, "rt_b_f64_vec_mul_add1")):
         return ["kind", "f64-vec"]
     else:
         return None
