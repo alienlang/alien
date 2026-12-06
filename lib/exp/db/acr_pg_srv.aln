@@ -324,10 +324,27 @@
                     (if (fx= (pgsrvconn-tx-status c) 84) 69 (pgsrvconn-tx-status c))
                     (pgsrvconn-txn c) t))
 
+  ;; db-sql-stage under xa-try: a runtime error raised while evaluating client SQL fails only that statement, instead
+  ;; of killing this connection actor before it can release its open transaction's SI lease.
+  (def- stage-isolated ((tx st/DbTxn) (sql str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) !try
+    (match (res/from-try (xa-try (lambda () -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+                                   (sqlc/db-sql-stage tx sql params))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrSql (cat "statement aborted by a runtime error: " m))))))
+
+  ;; db-sql-query under xa-try, for the same reason as stage-isolated.
+  (def- query-isolated ((snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
+      -> (res/Result sqlc/SqlCompatResult dbt/DbErr) !try
+    (match (res/from-try (xa-try (lambda () -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+                                   (sqlc/db-sql-query snap sql params))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrSql (cat "query aborted by a runtime error: " m))))))
+
   ;; Execute SELECT against the current transaction snapshot with row bounds.
   (def- exec-select ((c PgSrvConn) (snap st/DbSnap) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result PgSrvExec str)
-    (match (sqlc/db-sql-query snap sql params)
+      -> (res/Result PgSrvExec str) !try
+    (match (query-isolated snap sql params)
       ((res/Err e) (res/Err (dbt/db-err-msg e)))
       ((res/Ok qr)
        (let ((rows (sqlc/sqlcompatresult-rows qr)))
@@ -343,8 +360,8 @@
 
   ;; Stage DML in tx and return the updated connection plus PostgreSQL command tag.
   (def- stage-dml ((c PgSrvConn) (tx st/DbTxn) (kind str) (sql str) (params (list dbt/DbVal)))
-      -> (res/Result PgSrvExec str)
-    (match (sqlc/db-sql-stage tx sql params)
+      -> (res/Result PgSrvExec str) !try
+    (match (stage-isolated tx sql params)
       ((res/Err e) (res/Err (dbt/db-err-msg e)))
       ((res/Ok pr)
        (let* ((tx2 (car pr))
@@ -382,7 +399,7 @@
   ;; Stage DML in the explicit transaction, or run autocommit DML inside the shard's single-writer lane: evaluating
   ;; it on a separately fetched snapshot and then applying the ops let a concurrent commit in between (lost updates).
   (def- exec-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
-                   (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
+                   (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io !try)
     (if (fx= (pgsrvconn-tx-status c) 84)
       (let ((tx (pgsrvconn-txn c)))
         (if (null tx) (res/Err "shard transaction unavailable") (stage-dml c tx kind sql params)))
@@ -395,7 +412,7 @@
 
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   (def- exec-sql ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (tmo i64))
-      -> (res/Result PgSrvExec str) (!actors !io)
+      -> (res/Result PgSrvExec str) (!actors !io !try)
     (let ((kind (sql-kind sql)))
       (cond
         ((or (fx= (len sql) 0) (fx> (len sql) (PG-SRV-MAX-QUERY)) (unquoted-semicolon-p sql 0 nil))
@@ -449,7 +466,7 @@
 
   ;; Handle one Simple Query and return next connection state.
   (def- handle-simple-query ((h i64) (shard sh/DbShard) (c PgSrvConn) (qstr str) (tmo i64))
-      -> PgSrvConn (!actors !io)
+      -> PgSrvConn (!actors !io !try)
     (match (exec-sql c shard qstr nil tmo)
       ((res/Err m)
        (let* ((fc (fail-conn c))
@@ -529,7 +546,8 @@
                                                    (pgsrvconn-skip-until-sync c))))))))))))))))))))))
 
   ;; Describe a statement or portal and emit protocol metadata.
-  (def- handle-describe ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64)) -> bool (!actors !io)
+  (def- handle-describe ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
+      -> bool (!actors !io !try)
     (if (fx<= end 6)
       nil
       (let ((kind (at frame 5))
@@ -553,7 +571,7 @@
                        (snap (if (null tx) (sh/db-shard-snap shard tmo)
                                (st/dbtxn-staging-snap tx))))
                   (if (null snap) nil
-                    (match (sqlc/db-sql-query snap (pgsrvportal-sql portal) (pgsrvportal-params portal))
+                    (match (query-isolated snap (pgsrvportal-sql portal) (pgsrvportal-params portal))
                       ((res/Err _) (write-all h (backend-empty 110) tmo))
                       ((res/Ok qr)
                        (match (pg/pg-encode-row-desc (make-col-descs (sqlc/sqlcompatresult-cols qr) 1 nil))
@@ -580,7 +598,7 @@
 
   ;; Execute a named portal with a bounded row count.
   (def- handle-execute ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64))
-      -> (res/Result PgSrvConn str) (!actors !io)
+      -> (res/Result PgSrvConn str) (!actors !io !try)
     (let ((np (read-cstr-at frame 5 end)))
       (if (or (null np) (not (fx= (fx+ (cdr np) 4) end))) (res/Err "malformed Execute")
         (let ((portal (get (pgsrvconn-portals c) (car np))) (lim (be-i32-at frame (cdr np))))
@@ -612,7 +630,8 @@
           (cdr names) stmt-name))))
 
   ;; Process one fully buffered frontend frame and return next state.
-  (def- process-frame ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64)) -> (? PgSrvConn) (!actors !io)
+  (def- process-frame ((h i64) (shard sh/DbShard) (c PgSrvConn) (frame str) (mtype i64) (end i64) (tmo i64))
+      -> (? PgSrvConn) (!actors !io !try)
   (cond
     ((and (pgsrvconn-skip-until-sync c) (not (fx= mtype 83))) c)
     ((fx= mtype 81)
@@ -663,7 +682,7 @@
       ok))
 
   ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect.
-  (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io)
+  (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io !try)
     (let ((b1 (read-at-least h buf 5 tmo)))
       (if (null b1) (end-conn shard c nil)
         (let* ((mtype (at b1 0)) (mlen (be-u32-at b1 1)) (total (fx+ 1 mlen)))
@@ -694,7 +713,7 @@
              (write-all h (bytes-concat (list (pg/pg-encode-auth-ok) ps bk rq)) tmo))))))))
 
   ;; Perform PG v3 startup handshake handling SSLRequest ('N') and optional cleartext password auth.
-  (def- handle-conn ((h i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io)
+  (def- handle-conn ((h i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io !try)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (b0 (read-at-least h "" 8 tmo)))
       (if (null b0)
@@ -708,7 +727,7 @@
 
   ;; Complete startup packet validation after optional SSLRequest rejection.
   (def- handle-conn-after-ssl ((h i64) (cfg PgSrvConfig) (shard sh/DbShard) (buf str))
-      -> bool (!actors !io)
+      -> bool (!actors !io !try)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (b1 (read-at-least h buf 8 tmo)))
       (if (null b1)
@@ -756,11 +775,11 @@
     (shard sh/DbShard))
 
   ;; Spawn entrypoint for one client connection actor.
-  (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io)
+  (def- conn-actor-entry ((arg ConnArg)) -> bool (!actors !io !try)
     (handle-conn (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg)))
 
   ;; Accept loop spawning one green actor per client connection until stop signal arrives.
-  (def- accept-loop ((lfd i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io)
+  (def- accept-loop ((lfd i64) (cfg PgSrvConfig) (shard sh/DbShard)) -> bool (!actors !io !try)
     (let ((stopped (recv-match ('stop t) ((:after 0) nil))))
       (if stopped
         (let ((_ (net/acr-tcp-close lfd))) t)
@@ -771,12 +790,12 @@
             (accept-loop lfd cfg shard))))))
 
   ;; Spawn entrypoint for the loopback listener actor.
-  (def- accept-actor-entry ((arg ConnArg)) -> bool (!actors !io)
+  (def- accept-actor-entry ((arg ConnArg)) -> bool (!actors !io !try)
     (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg)))
 
   ;; Start the loopback-only PG v3.0 wire server (rejects any non-127.0.0.1 bind host fail-closed).
   ;; The port must lie in [0, 65535]: acr-tcp-listen-opt binds 0.0.0.0:|port| for a negative port.
-  (def pg-srv-start ((cfg PgSrvConfig) (shard sh/DbShard)) -> (res/Result PgServerHandle str) (!actors !io)
+  (def pg-srv-start ((cfg PgSrvConfig) (shard sh/DbShard)) -> (res/Result PgServerHandle str) (!actors !io !try)
     (cond
       ((not (equal (pgsrvconfig-host cfg) "127.0.0.1"))
        (res/Err "M0 security boundary: PG wire listener restricted strictly to 127.0.0.1 loopback"))

@@ -13,7 +13,7 @@
     queryast-where queryast-order-by queryast-limit queryast-agg-kind queryast-agg-col
     RelPlan PlanSeqScan PlanPkSeek PlanHashSeek PlanOrdRange PlanFilter PlanProject PlanSort PlanLimit PlanAgg
     RenderedSql make-renderedsql renderedsql-p renderedsql-sql renderedsql-params
-    sql-quote-ident opt-query-plan db-render-ddl db-render-query db-render-explain)
+    sql-quote-ident check-literal opt-query-plan db-render-ddl db-render-query db-render-explain)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -112,8 +112,9 @@
       ((ident-cont-p (at s i)) (ident-simple-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; Keywords PostgreSQL, SQLite or exp.sql reserve as identifiers; an unquoted one (a column named to, left or with)
-  ;; breaks the rendered statement and every exp.sql projection in exp.db.sql_compat, so these are always quoted.
+  ;; Keywords PostgreSQL, SQLite or exp.sql reserve as identifiers; an unquoted one (a column named to, left, with,
+  ;; if or raise) breaks the rendered statement and every exp.sql projection in exp.db.sql_compat, so these are
+  ;; always quoted.
   (def- sql-reserved-words () -> str
     (cat "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by"
          "|having|distinct|all|union|exists|between|like|is|into|alter|begin|commit|rollback|insert|update|delete"
@@ -124,20 +125,20 @@
          "|initially|lateral|leading|localtime|localtimestamp|only|placing|returning|session_user|some|symmetric"
          "|system_user|to|trailing|variadic|window|authorization|binary|collation|concurrently|current_schema"
          "|freeze|ilike|overlaps|similar|tablesample|verbose|add|autoincrement|filter|indexed|nothing|over"
-         "|transaction|"))
+         "|transaction|if|raise|"))
 
   ;; True when a simple lowercase identifier collides with a reserved SQL keyword of any target dialect.
   (def- sql-reserved-p ((low str)) -> bool
     (fx>= (string-find (sql-reserved-words) (cat "|" low "|") 0) 0))
 
-  ;; Double any embedded double-quote character inside an identifier string.
-  (def- escape-dquotes-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Double every embedded quote byte q (34 for an identifier, 39 for a string literal) inside s.
+  (def- escape-quote-loop ((s str) (i i64) (n i64) (q i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((b (at s i)))
-        (if (fx= b 34)
-          (escape-dquotes-loop s (fx+ i 1) n (cons "\"\"" acc))
-          (escape-dquotes-loop s (fx+ i 1) n (cons (bytes-byte b) acc))))))
+        (if (fx= b q)
+          (escape-quote-loop s (fx+ i 1) n q (cons (bytes-byte b) (cons (bytes-byte b) acc)))
+          (escape-quote-loop s (fx+ i 1) n q (cons (bytes-byte b) acc))))))
 
   ;; Validate and ISO-SQL quote an identifier fail-closed against empty strings, invalid UTF-8, or control bytes.
   (def sql-quote-ident ((raw str)) -> (res/Result str dbt/DbErr)
@@ -151,7 +152,7 @@
               (ident-simple-loop raw 1 n)
               (not (sql-reserved-p (string-downcase raw))))
          (res/Ok raw))
-        (t (res/Ok (cat "\"" (escape-dquotes-loop raw 0 n nil) "\""))))))
+        (t (res/Ok (cat "\"" (escape-quote-loop raw 0 n 34 nil) "\""))))))
 
   ;; Format a sanitized single-line provenance comment rejecting control bytes and line breaks.
   (def- format-comment ((label str)) -> (res/Result str dbt/DbErr)
@@ -257,11 +258,39 @@
          ((eq ty 'bytes) (res/Ok "BLOB"))
          (t (res/Err (dbt/DbErrSql (cat "unsupported column type: " (str ty)))))))))
 
-  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops.
+  ;; Value of one CHECK AST literal: an integer inside 61 bits, a finite f64, a NUL-free UTF-8 string, or the booleans
+  ;; t and nil; Err for any other atom. render-check-sexp renders and exp.db.sql_compat evaluates exactly this set,
+  ;; so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the reverse.
+  (def check-literal ((e any)) -> (res/Result dbt/DbVal str)
+    (cond
+      ((null e) (res/Ok (dbt/DbBool nil)))
+      ((eq e t) (res/Ok (dbt/DbBool t)))
+      ((fixnump e) (res/Ok (dbt/DbInt e)))
+      ((numberp e) (res/Err "CHECK literal outside 61 bits"))
+      ((f64p e) (if (dbt/db-f64-finite-p e) (res/Ok (dbt/DbReal e)) (res/Err "CHECK literal is not a finite number")))
+      ((stringp e)
+       (if (and (dbt/utf8-valid-p e) (not (dbt/has-nul-byte-p e)))
+         (res/Ok (dbt/DbText e))
+         (res/Err "CHECK string literal holds a NUL byte or invalid UTF-8")))
+      (t (res/Err "unsupported CHECK literal"))))
+
+  ;; SQL text of a CHECK literal value: TRUE or FALSE, a number, or a single-quoted string with each ' doubled.
+  (def- render-literal ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbBool b) (if b "TRUE" "FALSE"))
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbReal r) (str r))
+      ((dbt/DbText s) (cat "'" (escape-quote-loop s 0 (len s) 39 nil) "'"))
+      (_ "NULL")))
+
+  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops and literals.
   (def- render-check-sexp ((expr any)) -> (res/Result str dbt/DbErr)
     (cond
-      ((numberp expr) (res/Ok (str expr)))
-      ((symbolp expr) (sql-quote-ident (str expr)))
+      ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
+      ((not (pairp expr))
+       (match (check-literal expr)
+         ((res/Err m) (res/Err (dbt/DbErrSql m)))
+         ((res/Ok v) (res/Ok (render-literal v)))))
       ((and (pairp expr) (symbolp (car expr)))
        (let ((op (car expr))
              (args (cdr expr)))

@@ -217,25 +217,35 @@
         ((st/TxnSchemaReg _)
          (notify-op-list subs (cdr ops) txid)))))
 
+  ;; db-sql-stage under xa-try: a runtime error raised while evaluating one client statement fails only that statement
+  ;; with DbErrSql, so no SQL text a client sends can kill the shard actor that every connection shares.
+  (def- stage-sql-isolated ((tx st/DbTxn) (sql str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr) !try
+    (match (res/from-try (xa-try (lambda () -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+                                   (sqlc/db-sql-stage tx sql params))))
+      ((res/Ok r) r)
+      ((res/Err m) (res/Err (dbt/DbErrSql (cat "statement aborted by a runtime error: " m))))))
+
   ;; Runs one SQL DML statement inside this shard's single-writer lane, so WHERE and SET read the authoritative
-  ;; snapshot and no concurrent commit can interleave (a snapshot-then-apply-ops round trip loses updates).
-  ;; Replies with the change count and returns the next (handle . subscribers) state.
+  ;; snapshot and no concurrent commit can interleave (a snapshot-then-apply-ops round trip loses updates). The
+  ;; statement is staged under xa-try on the current snapshot, then its ops commit as one transaction; nothing else
+  ;; runs in this actor in between. Replies with the change count and returns the next (handle . subscribers) state.
   (def- shard-exec-sql ((ddb stor/DiskDb) (subs (map i64 CdcSub)) (sql str) (params (list dbt/DbVal))
                         (rto (pid ShardReply)) (ref i64)) -> (pair stor/DiskDb (map i64 CdcSub)) (!actors !fs !try)
-    (match (stor/disk-db-exec-txn-checked ddb
-             (lambda ((tx st/DbTxn))
-               (match (sqlc/db-sql-stage tx sql params)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok pr)
-                  (res/Ok (cons (car pr) (cons (sqlc/sqlcompatresult-changes (cdr pr))
-                                               (reverse (st/dbtxn-ops (car pr))))))))))
-      ((stor/DiskTxnErr ddb-f e)
-       (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e))))) (cons ddb-f subs)))
-      ((stor/DiskTxnOk ddb2 out)
-       (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
-              (subs2 (notify-op-list subs (cdr out) txid))
-              (_ (send rto (ShardCountReply ref (car out)))))
-         (cons ddb2 subs2)))))
+    (match (stage-sql-isolated (st/db-txn-begin (stor/diskdb-snap ddb) 0 0) sql params)
+      ((res/Err e)
+       (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e))))) (cons ddb subs)))
+      ((res/Ok pr)
+       (let ((ops (reverse (st/dbtxn-ops (car pr))))
+             (n (sqlc/sqlcompatresult-changes (cdr pr))))
+         (match (stor/disk-db-exec-txn-checked ddb (lambda ((tx st/DbTxn)) (apply-shard-ops tx ops)))
+           ((stor/DiskTxnErr ddb-f e)
+            (let ((_ (send rto (ShardErr ref (dbt/db-err-msg e))))) (cons ddb-f subs)))
+           ((stor/DiskTxnOk ddb2 _)
+            (let* ((txid (st/dbsnap-tx-id (stor/diskdb-snap ddb2)))
+                   (subs2 (notify-op-list subs ops txid))
+                   (_ (send rto (ShardCountReply ref n))))
+              (cons ddb2 subs2))))))))
 
   ;; Tail-recursive ACR green-actor event loop owning one isolated DiskDb shard (threads FENCED state on error).
   (def- shard-actor-loop ((ddb stor/DiskDb) (subs (map i64 CdcSub))) -> bool (!actors !fs !try)
