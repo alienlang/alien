@@ -5,11 +5,9 @@
   (import exp.json :as json)
   (export parse-lines
           parse-lines-recover
+          fold-lines
           encode-line
           encode-lines)
-
-  ;; Ordered list of raw or encoded JSONL line strings.
-  (type LineList (list str))
 
   ;; Ordered list of decoded JSON values from a JSONL stream. Elements stay gradual because a JSON value is
   ;; recursive and Alien rejects the cyclic alias a precise element type would need.
@@ -38,11 +36,10 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (blank-line-p s pos end)
           (parse-lines-loop s next n (fx+ line-no 1) recover acc)
-          (let* ((raw (sub s pos end))
-                 (pr (json/parse raw)))
+          (let ((pr (json/parse-range s pos end)))
             (cond
               ((car pr) (parse-lines-loop s next n (fx+ line-no 1) recover (cons (cdr pr) acc)))
-              ((and recover (fx< nl 0)) (values (cons t (reverse acc)) raw))
+              ((and recover (fx< nl 0)) (values (cons t (reverse acc)) (sub s pos end)))
               (t (values (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr))) nil))))))))
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
@@ -54,17 +51,33 @@
   (def parse-lines-recover ((text str)) -> (values ParseResult (? str))
     (parse-lines-loop text 0 (len text) 1 t nil))
 
+  ;; Streams each non-blank line's value through f without building the record list (lines parse in place, with no
+  ;; per-line copy); stops at the first malformed line.
+  (def- (fold-lines-loop a !e) ((s str) (pos i64) (n i64) (line-no i64) (acc a) (f (fn (a any i64) a !e))) -> ParseResult !e
+    (if (fx>= pos n)
+      (cons t acc)
+      (let* ((nl (bytes-find-byte s pos 10))
+             (end (if (fx< nl 0) n nl))
+             (next (if (fx< nl 0) n (fx+ nl 1))))
+        (if (blank-line-p s pos end)
+          (fold-lines-loop s next n (fx+ line-no 1) acc f)
+          (let ((pr (json/parse-range s pos end)))
+            (if (car pr)
+              (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc (cdr pr) line-no) f)
+              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr)))))))))
+
+  ;; Folds f over the JSON value of every non-blank line in order, as (f acc value line-no) with 1-based physical
+  ;; line numbers: `(t . acc)`, or `(nil . err-msg)` with parse-lines' message for the first malformed line (f never
+  ;; sees that line or any later one). Unlike parse-lines it keeps only what f keeps, so filters stream.
+  (def (fold-lines a !e) ((text str) (init a) (f (fn (a any i64) a !e))) -> ParseResult !e
+    (fold-lines-loop text 0 (len text) 1 init f))
+
   ;; Serializes a single value to JSON string terminated by newline character.
   ;; The value stays gradual: exp.json/stringify accepts any Alien value, not only decoded JSON.
   (def encode-line ((val any)) -> str
     (cat (json/stringify val) "\n"))
 
-  ;; Collects JSON records without copying each one to append its LF; the last empty field adds a final LF.
-  (def- encode-lines-loop ((vals ValueList) (acc LineList)) -> str
-    (if (null vals)
-      (string-join (reverse (cons "" acc)) "\n")
-      (encode-lines-loop (cdr vals) (cons (json/stringify (car vals)) acc))))
-
-  ;; Serializes a list of values into a multi-line JSON Lines (JSONL) document string.
+  ;; Serializes a list of values into a multi-line JSON Lines (JSONL) document string, every record LF-terminated,
+  ;; through one shared string builder.
   (def encode-lines ((vals ValueList)) -> str
-    (if (null vals) "" (encode-lines-loop vals nil))))
+    (json/stringify-lines vals)))

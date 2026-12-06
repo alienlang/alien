@@ -2,9 +2,11 @@
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe] ...
 ;;;   (default: all)
-;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
-;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
-;;;         exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
+;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
+;;;         Lean 4 extraction of exp.path, the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every
+;;;         exp.sjson, exp.json, exp.jsonl, exp.jsonrpc and exp.lsp case in its own process under --gc-stats,
+;;;         PEAK_LIVE <= 96 MiB, -O1/-O2),
 ;;;         and the exp.sse heap bound (tests/exp_sse_mem_test.aln: 8-21 MB of invalid UTF-8 and short data lines
 ;;;         through parse-events, sse-feed-chunk and sse-feed-line, each case in its own process, PEAK_LIVE <= 96 MiB)
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -294,8 +296,8 @@
 (def all-modes ()
   (list 'o1 'o2 'o1gc 'o2gc))
 
-;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode, Lean 4 extraction of exp.path, and
-;; the escape-heavy JSON codec and exp.sse heap bounds (each tests/exp_json_mem_test.aln and tests/exp_sse_mem_test.aln
+;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc (and the round-16 JSON writer regressions) in every
+;; mode, Lean 4 extraction of exp.path, and the escape-heavy JSON codec and exp.sse heap bounds (each tests/exp_json_mem_test.aln and tests/exp_sse_mem_test.aln
 ;; case in its own process, PEAK_LIVE <= 96 MiB).
 (def run-pkg (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -303,6 +305,7 @@
     (run-modes repo-dir alien "exp_sse_jsonrpc --caps none" "tests/exp_sse_jsonrpc_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_sse_regress --caps none" "tests/exp_sse_regress_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_jsonrpc_regress --caps try" "tests/exp_jsonrpc_regress_test.aln" (list "--caps" "try") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_json_r16 --caps io,try" "tests/exp_json_r16_test.aln" (list "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
     (run-line-check repo-dir "exp_jsonrpc_regress encoder errors (--caps try)" (list alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_jsonrpc_regress_test.aln" "--run" "main-try") nil "ALL_TRY_TESTS_PASSED")
     (run-marker-check repo-dir
       "exp.path Lean 4 extraction (--lean)"

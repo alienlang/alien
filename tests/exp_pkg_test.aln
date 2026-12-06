@@ -8,6 +8,7 @@
 (import exp.json :as json)
 (import exp.path :as path)
 (import exp.jsonl :as jsonl)
+(import exp.sjson :as sjson)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -566,6 +567,59 @@
                   (cons nil "JSONL parse error at line 2: invalid UTF-8 in JSON string")
                   (jsonl/parse-lines raw))))
 
+;; Fold step recording each record with its 1-based line number, newest first.
+(def- fold-record ((acc (list any)) (v any) (line i64)) -> (list any)
+  (cons (cons line v) acc))
+
+;; Tests the round-16 fast paths: the range parser (offsets relative to the window), the streaming JSONL fold, the
+;; single-builder JSON Lines writer, the decimal fast path, and the sibling shape hints with every fallback.
+(def test-json-r16-fastpaths ()
+  (let ((s "xx[1, {\"a\": \"b\"}, 2.5]yy"))
+    (assert-equal "parse-range equals parse of the window" (json/parse (sub s 2 25)) (json/parse-range s 2 25))
+    (assert-equal "parse-range error offsets are window relative" (json/parse "[1,?]") (json/parse-range "zz[1,?]" 2 7))
+    (assert-equal "parse-range rejects bytes after the value" (json/parse "1 2") (json/parse-range "[1 2]" 1 4))
+    (assert-equal "parse-range keeps the last repeated name" (json/parse "{\"a\":1,\"a\":2}")
+                  (json/parse-range "  {\"a\":1,\"a\":2}  " 2 17))
+    (assert-equal "parse-range never reads past the window" (json/parse "[1,") (json/parse-range "[1,2]" 0 3)))
+  (assert-equal "fold-lines passes records with their line numbers"
+                (cons t (list (cons 4 2) (cons 1 1)))
+                (jsonl/fold-lines "1\n\n  \n2\n" nil fold-record))
+  (assert-equal "fold-lines reports parse-lines errors" (jsonl/parse-lines "1\n[x]\n") (jsonl/fold-lines "1\n[x]\n" nil fold-record))
+  (assert-equal "stringify-lines writes one line per value" "1\n\"a\"\n{\"k\":[]}\n"
+                (json/stringify-lines (list (parsed "1") (parsed "\"a\"") (parsed "{\"k\":[]}"))))
+  (assert-equal "stringify-lines of nothing is empty" "" (json/stringify-lines nil))
+  (assert-equal "decimal fast path" (list 0.1 123.456 -0.5 0.30000000000000004 1234567890.12345)
+                (list (parsed "0.1") (parsed "123.456") (parsed "-0.5") (parsed "0.30000000000000004") (parsed "1234567890.12345")))
+  (let* ((row (put (put (map) "b" 1) "c" 2))
+         (same-size (put (put (map) "a" 3) "b" 4))
+         (with-nil (put (put (map) "b" nil) "c" 5))
+         (rows (vec row same-size with-nil row)))
+    (assert-equal "shape hints fall back on a same-size key change"
+                  "[{\"b\":1,\"c\":2},{\"a\":3,\"b\":4},{\"b\":null,\"c\":5},{\"b\":1,\"c\":2}]" (json/stringify rows))
+    (assert-equal "sjson shape hints fall back on a same-size key change" (json/stringify rows) (sjson-encode-rows rows))
+    (assert-equal "JSON Lines shape hints fall back too"
+                  "{\"b\":1,\"c\":2}\n{\"a\":3,\"b\":4}\n{\"b\":null,\"c\":5}\n" (json/stringify-lines (list row same-size with-nil))))
+  (let* ((deep (make-deep-vec 130))
+         (bad (vec (put (put (map) "b" 1) "c" 2) (put (put (map) "a" (one-then-zeros 4301 "")) "b" deep))))
+    (assert-equal "first error in key order wins under a mismatched shape"
+                  (cons nil "exp.json/stringify: integer exceeds 4300 digits") (json/try-stringify-at-depth (json-parse-big bad) 0))))
+
+;; The value of a JSON text that must parse.
+(def- parsed (text)
+  (cdr (json/parse text)))
+
+;; Rebuilds the bad rows with the 4301-digit member parsed as an exact integer.
+(def- json-parse-big (rows)
+  (vec (at rows 0) (put (at rows 1) "a" (int (get (at rows 1) "a")))))
+
+;; Nested single-element vectors depth levels deep.
+(def- make-deep-vec (depth)
+  (if (fx<= depth 0) 0 (vec (make-deep-vec (fx- depth 1)))))
+
+;; Encodes rows with exp.sjson (shape hints and their fallback).
+(def- sjson-encode-rows (rows)
+  (sjson/encode rows))
+
 ;; ---------------------------------------------------------------------------
 ;; Runner Entry Point
 ;; ---------------------------------------------------------------------------
@@ -606,6 +660,7 @@
     (test-jsonl-1based-line-errors)
     (test-jsonl-truncated-tail-recovery)
     (test-jsonl-byte-lines)
+    (test-json-r16-fastpaths)
     "ALL_TESTS_PASSED"))
 
 ;; Entry point for the experimental package test runner.

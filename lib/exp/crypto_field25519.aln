@@ -1,11 +1,12 @@
-;;; exp.crypto_field25519: Shared fixed-width field arithmetic for X25519 and Ed25519.
+;;; exp.crypto_field25519: Shared fixed-width field arithmetic for X25519 and Ed25519, and the Ed25519 base-point
+;;; comb (its table computed at compile time with exact integers) used by exp.crypto and the ACR TLS stack.
 ;;; Internal to the crypto libraries. Arithmetic returns bounded but not necessarily canonical limbs.
 
 (module exp.crypto_field25519
   (export Field make-field field-v0 field-v1 field-v2 field-v3 field-v4
           fp-small fp-load fp-to-bytes fp-add fp-sub fp-mul fp-square
           fp-inv fp-squares fp-chain250 fp-select x25519-raw x25519-clamp-scalar ed-d2 ed-d ed-bx ed-by ed-sqrt-minus-one
-          ed-table-store-field ed-table-masks ed-table-coord)
+          ed-table-store-field ed-table-masks ed-table-coord ed-comb-digits ed-comb-entry)
 
   ;; Store radix R = 2^51 limbs; each is below R except limb 1, which is below R + 128.
   (struct Field (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
@@ -86,14 +87,16 @@
   ;; (77*(R+127)^2/R < 78R). Each incoming carry is < 79R, hence lo + carry < 84R < 2^58.
   ;; The last coefficient has weight 5, so h4 < 5*(R+127)^2/R + 84 < 6R. Folding it adds < 114R
   ;; to a limb < R. The last carry is < 115, keeping limb 1 strictly below R + 128.
-  (def- fp-carry ((l0 i64) (h0 i64) (l1 i64) (h1 i64) (l2 i64) (h2 i64) (l3 i64) (h3 i64) (l4 i64) (h4 i64)) -> Field
-    (let* ((m 2251799813685247)
-           (v1 (fx+ l1 (fx+ h0 (fxshr l0 51))))
-           (v2 (fx+ l2 (fx+ h1 (fxshr v1 51))))
-           (v3 (fx+ l3 (fx+ h2 (fxshr v2 51))))
-           (v4 (fx+ l4 (fx+ h3 (fxshr v3 51))))
-           (v0 (fx+ (fxand l0 m) (fx* 19 (fx+ h4 (fxshr v4 51))))))
-      (make-field (fxand v0 m) (fx+ (fxand v1 m) (fxshr v0 51)) (fxand v2 m) (fxand v3 m) (fxand v4 m))))
+  ;; Expanded inline into every field operation (no call, no ten-argument frame); each piece is evaluated once.
+  (defmacro fp-carry (l0 h0 l1 h1 l2 h2 l3 h3 l4 h4)
+    `(let* ((cl0 ,l0) (ch0 ,h0) (cl1 ,l1) (ch1 ,h1) (cl2 ,l2) (ch2 ,h2) (cl3 ,l3) (ch3 ,h3) (cl4 ,l4) (ch4 ,h4)
+            (cv1 (fx+ cl1 (fx+ ch0 (fxshr cl0 51))))
+            (cv2 (fx+ cl2 (fx+ ch1 (fxshr cv1 51))))
+            (cv3 (fx+ cl3 (fx+ ch2 (fxshr cv2 51))))
+            (cv4 (fx+ cl4 (fx+ ch3 (fxshr cv3 51))))
+            (cv0 (fx+ (fxand cl0 2251799813685247) (fx* 19 (fx+ ch4 (fxshr cv4 51))))))
+       (make-field (fxand cv0 2251799813685247) (fx+ (fxand cv1 2251799813685247) (fxshr cv0 51))
+                   (fxand cv2 2251799813685247) (fxand cv3 2251799813685247) (fxand cv4 2251799813685247))))
 
   ;; Unroll a limb-wise operation, then reduce once. For subtraction use a-b+2p, keeping each limb nonnegative.
   (defmacro fp-binop (op a b &rest readers)
@@ -212,6 +215,97 @@
   (def x25519-raw ((k str) (u str)) -> str
     (let ((coord (fp-load u)))
       (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0)))
+
+  ;; Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+  ;; string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+  ;; five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
+  (defmacro ed-comb-table-lit ()
+    (let* ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+           (pow (lambda (self b e acc)
+                  (if (= e 0) acc
+                    (self self (mod (* b b) p) (/ e 2) (if (= (mod e 2) 1) (mod (* acc b) p) acc)))))
+           (inv (lambda (x) (pow pow (mod x p) (- p 2) 1)))
+           (d (mod (* -121665 (inv 121666)) p))
+           (add (lambda (a b)
+                  (let* ((x1 (car a)) (y1 (cdr a)) (x2 (car b)) (y2 (cdr b))
+                         (k (mod (* d x1 x2 y1 y2) p))
+                         (q (inv (* (+ 1 k) (- 1 k)))))
+                    (cons (mod (* (+ (* x1 y2) (* y1 x2)) (- 1 k) q) p)
+                          (mod (* (+ (* y1 y2) (* x1 x2)) (+ 1 k) q) p)))))
+           (limbs (lambda (self v i acc)
+                    (if (= i 5) acc
+                      (let ((r 2251799813685248))
+                        (self self (/ v r) (+ i 1) (cons (sub (bytes-u64 (mod v r)) 0 7) acc))))))
+           (niels (lambda (pt acc)
+                    (let ((x (car pt)) (y (cdr pt)))
+                      (limbs limbs (mod (* 2 d x y) p) 0
+                        (limbs limbs (mod (- y x) p) 0 (limbs limbs (mod (+ y x) p) 0 acc))))))
+           (dbl (lambda (self pt n) (if (= n 0) pt (self self (add pt pt) (- n 1)))))
+           (entries (lambda (self base cur k acc)
+                      (let ((acc (niels cur acc)))
+                        (if (= k 8) (cons (dbl dbl cur 5) acc) (self self base (add cur base) (+ k 1) acc)))))
+           (tables (lambda (self base j acc)
+                     (if (= j 32) acc
+                       (let ((r (entries entries base base 1 acc))) (self self (car r) (+ j 1) (cdr r))))))
+           (b (cons 15112221349535400772501151409588531511454012693041857206046113283949847762202
+                    46316835694926478169428394003475163141307993866256225615783033603165251855960)))
+      (bytes-concat (reverse (tables tables b 0 nil)))))
+
+  ;; The comb table above as a static constant string.
+  (def- ed-comb-table () -> str (ed-comb-table-lit))
+
+  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+  ;; arithmetic carries only, so no step branches on a secret nibble.
+  (def- ed-comb-recode ((s str) (i i64) (carry i64) (e (!i64-vec 64))) -> (i64-vec 64)
+    (if (fx= i 64) e
+      (let* ((v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) 15) carry))
+             (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
+             ((e (!i64-vec 64)) (put e i (fx- v (fxshl c 4)))))
+        (ed-comb-recode s (fx+ i 1) c e))))
+
+  ;; Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+  ;; scalar, so the range check never depends on secret data.
+  (def ed-comb-digits ((s str)) -> (i64-vec 64)
+    (if (or (not (fx= (len s) 32)) (fx>= (byte s 31) 128)) (error "Ed25519 comb scalar must be below 2^255")
+      (ed-comb-recode s 0 0 (i64-vec-make 64 0))))
+
+  ;; All-ones when a equals b (both in 0..15), else zero, without a branch.
+  (def- ct-eq-mask ((a i64) (b i64)) -> i64
+    (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
+
+  ;; One limb at byte offset off of every entry of a comb row, each under its mask (m1..m8 name eight mask
+  ;; variables); all eight are always read, so the memory schedule never depends on the digit.
+  (defmacro ed-comb-limb (tbl off m1 m2 m3 m4 m5 m6 m7 m8)
+    `(let ((o ,off))
+       (fxor (fxor (fxor (fxand ,m1 (bytes-u56-at ,tbl o)) (fxand ,m2 (bytes-u56-at ,tbl (fx+ o 105))))
+                   (fxor (fxand ,m3 (bytes-u56-at ,tbl (fx+ o 210))) (fxand ,m4 (bytes-u56-at ,tbl (fx+ o 315)))))
+             (fxor (fxor (fxand ,m5 (bytes-u56-at ,tbl (fx+ o 420))) (fxand ,m6 (bytes-u56-at ,tbl (fx+ o 525))))
+                   (fxor (fxand ,m7 (bytes-u56-at ,tbl (fx+ o 630))) (fxand ,m8 (bytes-u56-at ,tbl (fx+ o 735))))))))
+
+  ;; Read the five limbs of one coordinate of a comb row, including the identity limb under mask m0.
+  (def- ed-comb-coord ((tbl str) (off i64) (one i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (m5 i64) (m6 i64)
+                       (m7 i64) (m8 i64)) -> Field
+    (make-field (fxor (ed-comb-limb tbl off m1 m2 m3 m4 m5 m6 m7 m8) (fxand one m0))
+                (ed-comb-limb tbl (fx+ off 7) m1 m2 m3 m4 m5 m6 m7 m8)
+                (ed-comb-limb tbl (fx+ off 14) m1 m2 m3 m4 m5 m6 m7 m8)
+                (ed-comb-limb tbl (fx+ off 21) m1 m2 m3 m4 m5 m6 m7 m8)
+                (ed-comb-limb tbl (fx+ off 28) m1 m2 m3 m4 m5 m6 m7 m8)))
+
+  ;; Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+  ;; with a full masked scan of the row (nine branch-free masks, entry 0 meaning the identity); the caller applies the
+  ;; sign with masked selection.
+  (def ed-comb-entry ((row i64) (digit i64)) -> (pair (list Field) i64)
+    (let* ((neg (fxxor (fxshr (fx+ digit 16) 4) 1))
+           (a (fx- digit (fx* (fx* 2 neg) digit)))
+           (m0 (ct-eq-mask a 0)) (m1 (ct-eq-mask a 1)) (m2 (ct-eq-mask a 2)) (m3 (ct-eq-mask a 3))
+           (m4 (ct-eq-mask a 4)) (m5 (ct-eq-mask a 5)) (m6 (ct-eq-mask a 6)) (m7 (ct-eq-mask a 7))
+           (m8 (ct-eq-mask a 8))
+           (tbl (ed-comb-table))
+           (base (fx* row 840)))
+      (cons (list (ed-comb-coord tbl base 1 m0 m1 m2 m3 m4 m5 m6 m7 m8)
+                  (ed-comb-coord tbl (fx+ base 35) 1 m0 m1 m2 m3 m4 m5 m6 m7 m8)
+                  (ed-comb-coord tbl (fx+ base 70) 0 m0 m1 m2 m3 m4 m5 m6 m7 m8))
+            neg)))
 
   ;; Edwards curve constant d = -121665/121666 mod p.
   (def ed-d () -> Field (make-field 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575))
