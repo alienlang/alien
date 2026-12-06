@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 540 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 541 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5870,22 +5870,16 @@ func xaNvlPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
 	} else {
-		return xaNvlPk3(
-			alTail(rev),
-			(i - 1),
-			ma,
-			mb,
-			mc,
-			alCons(alCons(func() any {
-				if alEqual(i, 0) {
-					return ma
-				} else if alEqual(i, 1) {
-					return mb
-				} else {
-					return mc
-				}
-			}(), alHead(rev)), stk),
-		)
+		m := func() any {
+			if alEqual(i, 0) {
+				return ma
+			} else if alEqual(i, 1) {
+				return mb
+			} else {
+				return mc
+			}
+		}()
+		return xaNvlPk3(alTail(rev), (i - 1), ma, mb, mc, alCons(alCons(m, alHead(rev)), stk))
 	}
 }
 
@@ -5913,6 +5907,17 @@ func xaNvlPopN(n any, vals any, acc any) any {
 		return alCons(acc, vals)
 	} else {
 		return xaNvlPopN((n - 1), alTail(vals), alCons(alHead(vals), acc))
+	}
+}
+
+// True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+func xaNvlSameP(a any, b any) any {
+	if alEq(a, b) {
+		return true
+	} else if (pairp(a) && pairp(b) && alEq(alHead(a), alHead(b))) {
+		return xaNvlSameP(alTail(a), alTail(b))
+	} else {
+		return nil
 	}
 }
 
@@ -5970,23 +5975,23 @@ func xaNvlVisitQqPair(kind any, x any, stk any, vals any) any {
 	if alEqual(hn, "__xa_vec_lit") {
 		n := xaNvlListLen(x, 0)
 		dtl := xaNvlListTail(x)
-		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, nil)), stk) }()
+		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, nil, x}), stk) }()
 		return xaNvlLoop(xaNvlPk3(xaNvlRevKids(x, nil), (n - 1), kind, kind, kind, stk1), vals)
 	} else if ((alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) &&
 		pairp(tl) &&
 		(alTail(tl) == nil)) {
 		nk := func() any { if alEqual(kind, 10) { return 1 }; return (kind - 1) }()
 		return xaNvlLoop(
-			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else if (alEqual(hn, "quasiquote") && pairp(tl) && (alTail(tl) == nil)) {
 		return xaNvlLoop(
-			alCons(alCons(1, hd), alCons(alCons((kind + 1), alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons((kind + 1), alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else {
-		return xaNvlLoop(alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, nil), stk))), vals)
+		return xaNvlLoop(alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, x), stk))), vals)
 	}
 }
 
@@ -5999,7 +6004,7 @@ func xaNvlVisitPair(kind any, x any, stk any, vals any) any {
 		tl := xaNvlListTail(x)
 		hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
 		md := xaNvlModes(kind, hn)
-		stk1 := func() any { if ((!(tl == nil)) && (alEqual(kind, 4) || (alEqual(kind, 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
+		stk1 := func() any { if ((!(tl == nil)) && (alEqual(kind, 4) || (alEqual(kind, 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, tl, x}), stk) }()
 		return xaNvlLoop(
 			xaNvlPk3(xaNvlRevKids(x, nil), (n - 1), alHead(md), nth(1, md), nth(2, md), stk1),
 			vals,
@@ -6022,7 +6027,7 @@ func xaNvlVisit(kind any, x any, stk any, vals any) any {
 }
 
 // Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
-// data-reader paths.
+// data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
 func xaNvlLoop(stk any, vals any) any {
 	if (stk == nil) {
 		return alHead(vals)
@@ -6031,16 +6036,27 @@ func xaNvlLoop(stk any, vals any) any {
 		kind := alHead(fr)
 		x := alTail(fr)
 		if alEqual(kind, 2) {
-			pr := xaNvlPopN(alHead(x), vals, alTail(x))
-			return xaNvlLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
+			pr := xaNvlPopN(alHead(x), vals, nth(1, x))
+			return xaNvlLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaNvlSameP(alHead(pr), nth(2, x))) { return nth(2, x) }; return alHead(pr) }(), alTail(pr)),
+			)
 		} else if alEqual(kind, 3) {
 			pr := xaNvlPopN(x, vals, nil)
 			return xaNvlLoop(alTail(stk), alCons(alCons(alSym("__xa_vec_lit"), alHead(pr)), alTail(pr)))
 		} else if alEqual(kind, 7) {
-			pr := xaNvlPopN(x, alTail(vals), alHead(vals))
-			return xaNvlLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
+			pr := xaNvlPopN(alHead(x), alTail(vals), alHead(vals))
+			return xaNvlLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaNvlSameP(alHead(pr), alTail(x))) { return alTail(x) }; return alHead(pr) }(), alTail(pr)),
+			)
 		} else if alEqual(kind, 8) {
-			return xaNvlLoop(alTail(stk), alCons(alCons(alHead(alTail(vals)), alHead(vals)), alTail(alTail(vals))))
+			a := alHead(alTail(vals))
+			d := alHead(vals)
+			return xaNvlLoop(
+				alTail(stk),
+				alCons(func() any { if (alEq(a, alHead(x)) && alEq(d, alTail(x))) { return x }; return alCons(a, d) }(), alTail(alTail(vals))),
+			)
 		} else {
 			return xaNvlVisit(kind, x, alTail(stk), vals)
 		}

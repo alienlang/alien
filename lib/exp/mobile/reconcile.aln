@@ -857,13 +857,28 @@
                                  (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
         (mount-fresh-children parent-id (cdr cs) (+ idx 1) is-reset acc2 (cons mchild acc-kids)))))
 
+  ;; Return string property pid from a MountedNode's prop list, or "" if absent.
+  (def- mounted-str-prop ((ps (list ui/PropStr)) (pid i64)) -> str
+    (cond
+      ((null ps) "")
+      ((= (ui/propstr-prop-id (car ps)) pid) (ui/propstr-val (car ps)))
+      (t (mounted-str-prop (cdr ps) pid))))
+
+  ;; Return true iff AM_VIEW_NATIVE nodes share identical immutable AM_PROP_NATIVE_KIND.
+  (def- native-kind-matches? ((old MountedNode) (ln lay/LayoutNode)) -> bool
+    (if (not (= (mountednode-kind old) (p/AM-VIEW-NATIVE)))
+      t
+      (equal (mounted-str-prop (mountednode-props-str old) (p/AM-PROP-NATIVE-KIND))
+             (ui/vnode-get-str (lay/layoutnode-vnode ln) (p/AM-PROP-NATIVE-KIND)))))
+
   ;; Return true iff old MountedNode and new LayoutNode share the exact same keyed identity.
   (def- nodes-match? ((old MountedNode) (ln lay/LayoutNode)) -> bool
     (let ((vn (lay/layoutnode-vnode ln)))
       (and (= (mountednode-key old) (ui/vnode-key vn))
            (= (mountednode-kind old) (ui/vnode-kind vn))
            (= (mountednode-field-id old) (ui/vnode-get-field-id vn))
-           (= (mountednode-list-id old) (ui/vnode-get-list-id vn)))))
+           (= (mountednode-list-id old) (ui/vnode-get-list-id vn))
+           (native-kind-matches? old ln))))
 
   ;; Check whether old-cs and new-cs have identical length and pairwise matching identities.
   (def- children-same-order? ((old-cs (list MountedNode)) (new-cs (list lay/LayoutNode))) -> bool
@@ -916,15 +931,19 @@
                                   acc-idx acc-id prev-idx is-asc))
           ((res/Some pr)
            (let* ((oc (car pr))
-                  (oidx (cdr pr))
-                  (asc1 (and is-asc (> oidx prev-idx)))
-                  (cnt (+ (i64-vec-ref ret-flags m) 1))
-                  ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
-                  ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
-             (match-new-against-old (cdr new-cs) old-map rf2 m
-                                    (cons (res/Some oc) acc-opts)
-                                    (cons oidx acc-idx) (cons (mountednode-node-id oc) acc-id)
-                                    oidx asc1)))))))
+                  (oidx (cdr pr)))
+             (if (not (native-kind-matches? oc (car new-cs)))
+               (match-new-against-old (cdr new-cs) old-map ret-flags m
+                                      (cons (res/None) acc-opts)
+                                      acc-idx acc-id prev-idx is-asc)
+               (let* ((asc1 (and is-asc (> oidx prev-idx)))
+                      (cnt (+ (i64-vec-ref ret-flags m) 1))
+                      ((rf1 !i64-vec) (i64-vec-set ret-flags oidx 1))
+                      ((rf2 !i64-vec) (i64-vec-set rf1 m cnt)))
+                 (match-new-against-old (cdr new-cs) old-map rf2 m
+                                        (cons (res/Some oc) acc-opts)
+                                        (cons oidx acc-idx) (cons (mountednode-node-id oc) acc-id)
+                                        oidx asc1)))))))))
 
   ;; Build dense old-idx -> kept-idx mapping in O(M) from retained flags vector.
   (def- build-old-to-kept ((ret-flags i64-vec) (i i64) (m i64) (ki i64)
