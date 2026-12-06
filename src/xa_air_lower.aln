@@ -1827,6 +1827,13 @@
     ((equal hn "fd-ftruncate")     (list 2 2  "rt_b_fd_ftruncate" "fs-rw"))
     ((equal hn "fd-fsync-dir")     (list 1 1  "rt_b_fd_fsync_dir" "fs-rw"))
     ((equal hn "fd-flock")         (list 2 2  "rt_b_fd_flock" "fs-rw"))
+    ((equal hn "fd-mmap-ro")       (list 3 3  "rt_b_fd_mmap_ro" "fs-ro"))
+    ((equal hn "fd-munmap")        (list 1 1  "rt_b_fd_munmap" "fs-ro"))
+    ((equal hn "fd-mmap-len")      (list 1 1  "rt_b_fd_mmap_len" "fs-ro"))
+    ((equal hn "fd-mmap-read-u8")  (list 3 3  "rt_b_fd_mmap_read_u8" "fs-ro"))
+    ((equal hn "fd-mmap-read-i64") (list 2 2  "rt_b_fd_mmap_read_i64" "fs-ro"))
+    ((equal hn "fd-mmap-read-i64-vec") (list 3 3 "rt_b_fd_mmap_read_i64_vec" "fs-ro"))
+    ((equal hn "fd-mmap-read-f64-vec") (list 3 3 "rt_b_fd_mmap_read_f64_vec" "fs-ro"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))
     ((equal hn "__xa_slice_chk")         (list 3 3 "rt_slice_chk" nil))
     ((equal hn "__xa_str_range_to_str")  (list 3 3 "rt_str_range_to_str" nil))
@@ -1888,7 +1895,8 @@
     ((equal hn "write-file")       (list 2 2  "rt_b_write_file" "fs-rw"))
     ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
-    (t nil)))
+    ((equal hn "uring-probe") (list 0 0 "rt_b_uring_probe" "fs-ro")) ((equal hn "uring-batch-pwrite-sync") (list 4 4 "rt_b_uring_batch_pwrite_sync" "fs-rw"))
+    ((equal hn "uring-batch-pread-u8") (list 3 3 "rt_b_uring_batch_pread_u8" "fs-ro")) (t nil)))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` or nil, dispatched by first character before general fallback.
 (def xa-air-l-rt-builtin (hn)

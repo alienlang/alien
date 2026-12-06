@@ -753,6 +753,13 @@
     ((equal name "fd-ftruncate") (list 2 "rt_b_fd_ftruncate" "rt_clo_fd_ftruncate"))
     ((equal name "fd-fsync-dir") (list 1 "rt_b_fd_fsync_dir" "rt_clo_fd_fsync_dir"))
     ((equal name "fd-flock") (list 2 "rt_b_fd_flock" "rt_clo_fd_flock"))
+    ((equal name "fd-mmap-ro") (list 3 "rt_b_fd_mmap_ro" "rt_clo_fd_mmap_ro"))
+    ((equal name "fd-munmap") (list 1 "rt_b_fd_munmap" "rt_clo_fd_munmap"))
+    ((equal name "fd-mmap-len") (list 1 "rt_b_fd_mmap_len" "rt_clo_fd_mmap_len"))
+    ((equal name "fd-mmap-read-u8") (list 3 "rt_b_fd_mmap_read_u8" "rt_clo_fd_mmap_read_u8"))
+    ((equal name "fd-mmap-read-i64") (list 2 "rt_b_fd_mmap_read_i64" "rt_clo_fd_mmap_read_i64"))
+    ((equal name "fd-mmap-read-i64-vec") (list 3 "rt_b_fd_mmap_read_i64_vec" "rt_clo_fd_mmap_read_i64_vec"))
+    ((equal name "fd-mmap-read-f64-vec") (list 3 "rt_b_fd_mmap_read_f64_vec" "rt_clo_fd_mmap_read_f64_vec"))
     (t nil)))
 
 ;; Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
@@ -993,20 +1000,17 @@
 ;; Builtin table partition (`u*`): Unix-domain socket I/O primitives with fallback to `u8-vec*`.
 (def xa-builtin-info-u (name)
   (cond
-    ((equal name "unix-listen")
-     (list 1 "rt_b_unix_listen" "rt_clo_unix_listen"))
-    ((equal name "unix-accept")
-     (list 1 "rt_b_unix_accept" "rt_clo_unix_accept"))
-    ((equal name "unix-connect")
-     (list 1 "rt_b_unix_connect" "rt_clo_unix_connect"))
-    ((equal name "unix-read-line")
-     (list 1 "rt_b_unix_read_line" "rt_clo_unix_read_line"))
-    ((equal name "unix-read-line-bounded")
-     (list 3 "rt_b_unix_read_line_bounded" "rt_clo_unix_read_line_bounded"))
+    ((equal name "unix-listen") (list 1 "rt_b_unix_listen" "rt_clo_unix_listen"))
+    ((equal name "unix-accept") (list 1 "rt_b_unix_accept" "rt_clo_unix_accept"))
+    ((equal name "unix-connect") (list 1 "rt_b_unix_connect" "rt_clo_unix_connect"))
+    ((equal name "unix-read-line") (list 1 "rt_b_unix_read_line" "rt_clo_unix_read_line"))
+    ((equal name "unix-read-line-bounded") (list 3 "rt_b_unix_read_line_bounded" "rt_clo_unix_read_line_bounded"))
     ((equal name "unix-write") (list 2 "rt_b_unix_write" "rt_clo_unix_write"))
-    ((equal name "unix-write-bounded")
-     (list 3 "rt_b_unix_write_bounded" "rt_clo_unix_write_bounded"))
+    ((equal name "unix-write-bounded") (list 3 "rt_b_unix_write_bounded" "rt_clo_unix_write_bounded"))
     ((equal name "unix-close") (list 1 "rt_b_unix_close" "rt_clo_unix_close"))
+    ((equal name "uring-probe") (list 0 "rt_b_uring_probe" "rt_clo_uring_probe"))
+    ((equal name "uring-batch-pwrite-sync") (list 4 "rt_b_uring_batch_pwrite_sync" "rt_clo_uring_batch_pwrite_sync"))
+    ((equal name "uring-batch-pread-u8") (list 3 "rt_b_uring_batch_pread_u8" "rt_clo_uring_batch_pread_u8"))
     (t (xa-builtin-info-u8 name))))
 
 ;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.

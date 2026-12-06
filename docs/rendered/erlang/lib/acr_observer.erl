@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 122 fns, 17 structs | 52 effectful]
-% effects: spawn=1
+% [Alien pure view (erlang) | 113 fns, 15 structs | 60 effectful]
+% effects: spawn=2
 -module(acr_observer).
 -export([obs_json_escape/1, obs_html_escape/1, observer_default_opts/0, observer_port/1, observer_ws_port/1, observer_kill_token/1, observer_pid/1, observer_start_opts_with_token/3, observer_start_opts/2, observer_start/1, observer_stop/1, observer_register/5, observer_unregister/2, observer_record_metric/4, observer_record_event/6, observer_processes/1, observer_process_info/2, observer_summary/1, observer_internals/1, observer_register_supervisor/8, observer_unregister_supervisor/2, observer_record_restart/3, observer_tree/1, observer_events/1]).
 -export_type([obstargetpid/0, httpsrvhandle/0]).
@@ -23,8 +23,9 @@
 %% Internal queue and monitor-table telemetry for verifying bounded memory invariants.
 -record(obsinternals, {dead_queue_len, sup_dead_count, sup_dead_queue_len, monitored_count}).
 
-%% Running observer instance handle returned by observer-start / observer-start-opts.
--record(observer, {engine, engine_sup, http_port, ws_port, http_srv, ws_srv, opts, kill_token}).
+%% Running observer instance handle returned by observer-start / observer-start-opts. router is the
+%% stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
+-record(observer, {router, http_port, ws_port, http_srv, ws_srv, opts, kill_token}).
 
 %% Fixed-capacity ring buffer storing at most cap latest events keyed by (seq - 1) mod cap.
 -record(eventring, {cap, next_seq, slots}).
@@ -48,20 +49,15 @@
 %% Opaque HTTP server handle map returned by lib/acr_http.aln.
 -type httpsrvhandle() :: #{atom() => integer() | obstargetpid()}.
 
-%% Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
-%% -type queryparamres() :: {qpmissing} | {qpfound, string()} | {qpduplicate}.
-
-%% Startup handshake message delivered from the supervised engine actor to observer-start-opts.
-%% -type obsreadymsg() :: {obsengineready, pid()}.
-
 %% Messages sent from the observer engine to a per-client WebSocket pusher actor.
 %% -type wssubcmd() :: {wspushjson, string()} | {wssubstop}.
 
-%% Messages accepted by the observer engine actor (each RPC carries a unique correlation ref).
-%% -type obscmd() :: {obssethttpport, pid(), integer(), integer()} | {obsgethttpport, pid(), integer()} | {obsreg, pid(), integer(), obstargetpid(), string(), string(), list(string())} | {obsunreg, pid(), integer(), obstargetpid()} | {obsmetric, pid(), integer(), obstargetpid(), integer(), integer()} | {obsrecordevent, pid(), integer(), string(), integer(), string(), string(), integer()} | {obsgetprocesses, pid(), integer()} | {obsgetprocessinfo, pid(), integer(), obstargetpid()} | {obsgetsummary, pid(), integer()} | {obsgetinternals, pid(), integer()} | {obsregsup, pid(), integer(), obstargetpid(), string(), string(), integer(), list(integer()), integer(), string()} | {obsunregsup, pid(), integer(), obstargetpid()} | {obsrecordrestart, pid(), integer(), integer(), string()} | {obsgettree, pid(), integer()} | {obsgetevents, pid(), integer()} | {obsgetsnapshotjson, pid(), integer()} | {obsgetsummaryjson, pid(), integer()} | {obsgetprocessesjson, pid(), integer()} | {obsgettreejson, pid(), integer()} | {obsgeteventsjson, pid(), integer()} | {obskillbyid, pid(), integer(), integer(), string()} | {obswsattach, pid(), integer(), pid()} | {obswsack, pid()} | {obswsdetach, pid()} | {obsshutdown, pid(), integer()}.
+%% Messages accepted by the observer engine actor through its router (each RPC carries a unique
+%% correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
+%% -type obscmd() :: {obssethttpport, pid(), integer(), integer()} | {obsgethttpport, pid(), integer()} | {obsreg, pid(), integer(), obstargetpid(), string(), string(), list(string())} | {obsunreg, pid(), integer(), obstargetpid()} | {obsmetric, pid(), integer(), obstargetpid(), integer(), integer()} | {obsrecordevent, pid(), integer(), string(), integer(), string(), string(), integer()} | {obsgetprocesses, pid(), integer()} | {obsgetprocessinfo, pid(), integer(), obstargetpid()} | {obsgetsummary, pid(), integer()} | {obsgetinternals, pid(), integer()} | {obsregsup, pid(), integer(), obstargetpid(), string(), string(), integer(), list(integer()), integer(), string()} | {obsunregsup, pid(), integer(), obstargetpid()} | {obsrecordrestart, pid(), integer(), integer(), string()} | {obsgettree, pid(), integer()} | {obsgetevents, pid(), integer()} | {obsgetsnapshotjson, pid(), integer()} | {obsgetsummaryjson, pid(), integer()} | {obsgetprocessesjson, pid(), integer()} | {obsgettreejson, pid(), integer()} | {obsgeteventsjson, pid(), integer()} | {obskillbyid, pid(), integer(), integer(), string()} | {obswsattach, pid(), integer(), pid()} | {obswsack, pid()} | {obswsdetach, pid()} | {obsshutdown, pid(), integer()} | {obsengineup, pid()} | {obspushhttpport, integer()} | {obsgetengine, pid(), integer()} | {obsrouterstop, pid(), integer()}.
 
 %% Correlated replies sent back from the observer engine actor to callers.
-%% -type obsreply() :: {obsack, integer(), boolean()} | {obsidreply, integer(), integer()} | {obsprocessesreply, integer(), list(obsprocess())} | {obsprocinforeply, integer(), obsprocess() | nil} | {obssummaryreply, integer(), obssummary()} | {obsinternalsreply, integer(), obsinternals()} | {obstreereply, integer(), list(obssupnode())} | {obseventsreply, integer(), list(obsevent())} | {obsjsonreply, integer(), string()} | {obskillreply, integer(), integer(), string()}.
+%% -type obsreply() :: {obsack, integer(), boolean()} | {obsidreply, integer(), integer()} | {obsprocessesreply, integer(), list(obsprocess())} | {obsprocinforeply, integer(), obsprocess() | nil} | {obssummaryreply, integer(), obssummary()} | {obsinternalsreply, integer(), obsinternals()} | {obstreereply, integer(), list(obssupnode())} | {obseventsreply, integer(), list(obsevent())} | {obsjsonreply, integer(), string()} | {obskillreply, integer(), integer(), string()} | {obsenginereply, integer(), pid()}.
 
 % module acr_observer
 
@@ -177,12 +173,10 @@ obsinternals_with_sup_dead_queue_len(Rec, Val) -> Rec#obsinternals{sup_dead_queu
 obsinternals_monitored_count(#obsinternals{monitored_count = Val}) -> Val.
 obsinternals_with_monitored_count(Rec, Val) -> Rec#obsinternals{monitored_count = Val}.
 
-make_observer(Engine, EngineSup, HttpPort, WsPort, HttpSrv, WsSrv, Opts, KillToken) -> #observer{engine = Engine, engine_sup = EngineSup, http_port = HttpPort, ws_port = WsPort, http_srv = HttpSrv, ws_srv = WsSrv, opts = Opts, kill_token = KillToken}.
+make_observer(Router, HttpPort, WsPort, HttpSrv, WsSrv, Opts, KillToken) -> #observer{router = Router, http_port = HttpPort, ws_port = WsPort, http_srv = HttpSrv, ws_srv = WsSrv, opts = Opts, kill_token = KillToken}.
 observer_p(X) -> is_record(X, observer).
-observer_engine(#observer{engine = Val}) -> Val.
-observer_with_engine(Rec, Val) -> Rec#observer{engine = Val}.
-observer_engine_sup(#observer{engine_sup = Val}) -> Val.
-observer_with_engine_sup(Rec, Val) -> Rec#observer{engine_sup = Val}.
+observer_router(#observer{router = Val}) -> Val.
+observer_with_router(Rec, Val) -> Rec#observer{router = Val}.
 observer_http_port(#observer{http_port = Val}) -> Val.
 observer_with_http_port(Rec, Val) -> Rec#observer{http_port = Val}.
 observer_with_ws_port(Rec, Val) -> Rec#observer{ws_port = Val}.
@@ -286,101 +280,15 @@ obsstate_with_crashes(Rec, Val) -> Rec#obsstate{crashes = Val}.
 obsstate_ws_subs(#obsstate{ws_subs = Val}) -> Val.
 obsstate_with_ws_subs(Rec, Val) -> Rec#obsstate{ws_subs = Val}.
 
-%% Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
-% local
-% -spec hex_digit(integer()) -> string().
-hex_digit(N) ->
-    bytes_byte(
-        case (N < 10) of
-            true -> al_wrap((48 + N));
-            false -> al_wrap((87 + N))
-        end
-    ).
-
-%% Escape a single byte according to RFC 8259 JSON string rules.
-% local
-% -spec json_escape_byte(integer()) -> string().
-json_escape_byte(B) ->
-    case (B =:= 34) of
-        true -> "\\\"";
-        false -> case (B =:= 92) of
-            true -> "\\\\";
-            false -> case (B =:= 8) of
-                true -> "\\b";
-                false -> case (B =:= 12) of
-                    true -> "\\f";
-                    false -> case (B =:= 10) of
-                        true -> "\\n";
-                        false -> case (B =:= 13) of
-                            true -> "\\r";
-                            false -> case (B =:= 9) of
-                                true -> "\\t";
-                                false -> case (B < 32) of
-                                    true -> ("\\u00" ++ hex_digit((B bsr 4)) ++ hex_digit((B band 15)));
-                                    false -> bytes_byte(B)
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Tail-recursively escape bytes of s for RFC 8259 JSON string output.
-% local
-% -spec json_escape_loop(string(), integer(), integer(), list(string())) -> string().
-json_escape_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> json_escape_loop(S, al_wrap((I + 1)), N, al_cons(json_escape_byte(al_at(S, I)), Acc))
-    end.
-
 %% Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
 % -spec obs_json_escape(string()) -> string().
 obs_json_escape(S) ->
-    json_escape_loop(S, 0, al_len(S), nil).
-
-%% Wrap string s in double quotes with full RFC 8259 JSON escaping.
-% local
-% -spec json_str(string()) -> string().
-json_str(S) ->
-    ("\"" ++ obs_json_escape(S) ++ "\"").
-
-%% Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
-% local
-% -spec html_escape_byte(integer()) -> string().
-html_escape_byte(B) ->
-    case (B =:= 38) of
-        true -> "&amp;";
-        false -> case (B =:= 60) of
-            true -> "&lt;";
-            false -> case (B =:= 62) of
-                true -> "&gt;";
-                false -> case (B =:= 34) of
-                    true -> "&quot;";
-                    false -> case (B =:= 39) of
-                        true -> "&#39;";
-                        false -> bytes_byte(B)
-                    end
-                end
-            end
-        end
-    end.
-
-%% Tail-recursively escape bytes of s for HTML XSS safety.
-% local
-% -spec html_escape_loop(string(), integer(), integer(), list(string())) -> string().
-html_escape_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> html_escape_loop(S, al_wrap((I + 1)), N, al_cons(html_escape_byte(al_at(S, I)), Acc))
-    end.
+    json_escape_str(S).
 
 %% Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
 % -spec obs_html_escape(string()) -> string().
 obs_html_escape(S) ->
-    html_escape_loop(S, 0, al_len(S), nil).
+    html_escape_str(S).
 
 %% Join a list of strings with separator sep using O(n) tail recursion.
 % local
@@ -437,158 +345,13 @@ elapsed_ms(StartNs) ->
         false -> D
     end.
 
-%% Encode raw binary bytes as a lowercase hexadecimal string.
-% local
-% -spec bytes_to_hex_loop(string(), integer(), integer(), list(string())) -> string().
-bytes_to_hex_loop(B, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            V = al_at(B, I),
-            bytes_to_hex_loop(
-                B,
-                al_wrap((I + 1)),
-                N,
-                [hex_digit((V band 15)) | al_cons(hex_digit((V bsr 4)), Acc)]
-            )
-    end.
-
 %% Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
 % local
 % !caps: !fs-ro
 % -spec generate_kill_token() -> string().
 generate_kill_token() ->
     Raw = acr_ws:acr_ws_rand_bytes(16),
-    bytes_to_hex_loop(Raw, 0, al_len(Raw), nil).
-
-%% Constant-time byte comparison loop accumulating XOR differences across all bytes.
-% local
-% -spec const_time_eq_loop(string(), string(), integer(), integer(), integer()) -> boolean().
-const_time_eq_loop(A, B, I, N, Diff) ->
-    case (I >= N) of
-        true -> (Diff =:= 0);
-        false -> const_time_eq_loop(A, B, al_wrap((I + 1)), N, (Diff bor (al_at(A, I) bxor al_at(B, I))))
-    end.
-
-%% Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
-% local
-% -spec const_time_eq_p(string(), string()) -> boolean().
-const_time_eq_p(A, B) ->
-    Na = al_len(A),
-    Nb = al_len(B),
-    case ((Na =< 0) orelse (not (Na =:= Nb))) of
-        true -> nil;
-        false -> const_time_eq_loop(A, B, 0, Na, 0)
-    end.
-
-%% Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
-%% Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
-% local
-% -spec parse_nonneg_i64_loop(string(), integer(), integer(), integer()) -> integer().
-parse_nonneg_i64_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false ->
-            C = al_at(S, I),
-            case ((C < 48) orelse (C > 57)) of
-                true -> -1;
-                false ->
-                    D = al_wrap((C - 48)),
-                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
-                        true -> -1;
-                        false -> parse_nonneg_i64_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
-                    end
-            end
-    end.
-
-%% Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow.
-% local
-% -spec parse_nonneg_i64(string()) -> integer().
-parse_nonneg_i64(S) ->
-    case (al_len(S) =< 0) of
-        true -> -1;
-        false -> parse_nonneg_i64_loop(S, 0, al_len(S), 0)
-    end.
-
-%% Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow.
-% local
-% -spec parse_pos_i64(string()) -> integer().
-parse_pos_i64(S) ->
-    V = parse_nonneg_i64(S),
-    case (V =< 0) of
-        true -> -1;
-        false -> V
-    end.
-
-%% Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
-% local
-% -spec origin_loopback_syntax_p(string()) -> boolean().
-origin_loopback_syntax_p(Origin) ->
-    N = al_len(Origin),
-    case (N =:= 0) of
-        true -> true;
-        false ->
-            PortStr = case ((N > 17) andalso (al_sub(Origin, 0, 17) =:= "http://127.0.0.1:")) of
-                true -> al_sub(Origin, 17, N);
-                false -> case ((N > 17) andalso (al_sub(Origin, 0, 17) =:= "http://localhost:")) of
-                    true -> al_sub(Origin, 17, N);
-                    false -> case ((N > 13) andalso (al_sub(Origin, 0, 13) =:= "http://[::1]:")) of
-                        true -> al_sub(Origin, 13, N);
-                        false -> case ((Origin =:= "http://127.0.0.1") orelse
-                            (Origin =:= "http://localhost") orelse
-                            (Origin =:= "http://[::1]")) of
-                            true -> "80";
-                            false -> ""
-                        end
-                    end
-                end
-            end,
-            P = parse_pos_i64(PortStr),
-            ((P >= 1) andalso (P =< 65535))
-    end.
-
-%% Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
-% local
-% -spec allowed_origin_p(string(), integer()) -> boolean().
-allowed_origin_p(Origin, HttpPort) ->
-    case (al_len(Origin) =:= 0) of
-        true -> true;
-        false -> case ((HttpPort =< 0) orelse (HttpPort > 65535)) of
-            true -> nil;
-            false -> Pstr = al_str(HttpPort),
-            ((Origin =:= ("http://127.0.0.1:" ++ Pstr)) orelse
-                (Origin =:= ("http://localhost:" ++ Pstr)) orelse
-                (Origin =:= ("http://[::1]:" ++ Pstr)) orelse
-                ((HttpPort =:= 80) andalso
-                    ((Origin =:= "http://127.0.0.1") orelse
-                        (Origin =:= "http://localhost") orelse
-                        (Origin =:= "http://[::1]"))))
-        end
-    end.
-
-%% Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
-%% DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
-% local
-% -spec loopback_host_p(string()) -> boolean().
-loopback_host_p(Host0) ->
-    Host = string:lowercase(Host0),
-    N = al_len(Host),
-    C = case al_truthy(string_eq_at(Host, 0, "127.0.0.1")) of
-        true -> 9;
-        false -> case al_truthy(string_eq_at(Host, 0, "localhost")) of
-            true -> 9;
-            false -> case al_truthy(string_eq_at(Host, 0, "[::1]")) of
-                true -> 5;
-                false -> -1
-            end
-        end
-    end,
-    ((N =:= 0) orelse
-        ((C >= 0) andalso
-            ((N =:= C) orelse
-                ((al_at(Host, C) =:= 58) andalso
-                    (parse_pos_i64(al_sub(Host, al_wrap((C + 1)), N)) =< 65535) andalso
-                    (parse_pos_i64(al_sub(Host, al_wrap((C + 1)), N)) > 0))))).
+    bytes_to_hex(Raw).
 
 %% Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 % local
@@ -613,59 +376,6 @@ parse_pid_parts(P) ->
                     end
             end
     end.
-
-%% Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences.
-% local
-% -spec find_unique_query_param_loop(string(), integer(), integer(), string(), integer(), string(), integer(), boolean(), string()) -> queryparamres().
-find_unique_query_param_loop(Q, Pos, Qlen, Key, Klen, Prefix, Plen, Found, Val) ->
-    case (Pos >= Qlen) of
-        true ->
-            case al_truthy(Found) of
-                true -> {qpfound, Val};
-                false -> {qpmissing}
-            end;
-        false ->
-            Amp = string_find(Q, "&", Pos),
-            SegEnd = case (Amp >= 0) of
-                true -> Amp;
-                false -> Qlen
-            end,
-            SegLen = al_wrap((SegEnd - Pos)),
-            NextPos = case (Amp >= 0) of
-                true -> al_wrap((Amp + 1));
-                false -> Qlen
-            end,
-            IsKv = ((SegLen >= Plen) andalso (al_sub(Q, Pos, al_wrap((Pos + Plen))) =:= Prefix)),
-            IsBare = ((SegLen =:= Klen) andalso (al_sub(Q, Pos, SegEnd) =:= Key)),
-            case (al_truthy(IsKv) orelse al_truthy(IsBare)) of
-                true -> case al_truthy(Found) of
-                    true -> {qpduplicate};
-                    false ->
-                        find_unique_query_param_loop(
-                            Q,
-                            NextPos,
-                            Qlen,
-                            Key,
-                            Klen,
-                            Prefix,
-                            Plen,
-                            true,
-                            case al_truthy(IsKv) of
-                                true -> al_sub(Q, al_wrap((Pos + Plen)), SegEnd);
-                                false -> ""
-                            end
-                        )
-                end;
-                false -> find_unique_query_param_loop(Q, NextPos, Qlen, Key, Klen, Prefix, Plen, Found, Val)
-            end
-    end.
-
-%% Extract a unique query parameter value for key, returning QpDuplicate if repeated.
-% local
-% -spec parse_unique_query_param(string(), string()) -> queryparamres().
-parse_unique_query_param(Q, Key) ->
-    Prefix = (Key ++ "="),
-    find_unique_query_param_loop(Q, 0, al_len(Q), Key, al_len(Key), Prefix, al_len(Prefix), nil, "").
 
 %% Create an empty bounded EventRing with capacity clamped to at least 1.
 % local
@@ -2135,24 +1845,31 @@ obs_engine_loop(St) ->
             false -> unwatch_target(obsstate_monitored(St1), Tpid)
         end,
         obs_engine_loop(obsstate_with_monitored(St1, Mon1_1));
-        {obsshutdown, ReplyTo_22, Ref_22} -> ws_stop_all_loop(maps:keys(obsstate_ws_subs(St))),
+        {obspushhttpport, Port_1} -> obs_engine_loop(obsstate_with_http_port(St, Port_1));
+        {obsgetengine, ReplyTo_22, Ref_22} -> try_send_reply(ReplyTo_22, {obsenginereply, Ref_22, self()}),
+        obs_engine_loop(St);
+        {obsrouterstop, ReplyTo_23, Ref_23} -> try_send_reply(ReplyTo_23, {obsack, Ref_23, nil}),
+        obs_engine_loop(St);
+        {obsengineup, _} -> obs_engine_loop(St);
+        {obsshutdown, ReplyTo_24, Ref_24} -> ws_stop_all_loop(maps:keys(obsstate_ws_subs(St))),
         unwatch_all_loop(maps:keys(obsstate_monitored(St)), obsstate_monitored(St)),
-        try_send_reply(ReplyTo_22, {obsack, Ref_22, true}),
+        try_send_reply(ReplyTo_24, {obsack, Ref_24, true}),
         shutdown
     end.
 
-%% Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
+%% Supervised entry point for the observer engine actor; traps its supervisor's exit signals and announces
+%% itself to the router on every (re)start, so only the router ever sees restart handshakes.
 % local
 % !caps: (!io !actors !try)
 % -spec obs_engine_entry(pid(), integer(), obsopts()) -> atom().
-obs_engine_entry(Starter, StartNs, Opts) ->
+obs_engine_entry(Router, StartNs, Opts) ->
     _Trap = acr_supervisor:trap_exit(true),
     Parts = parse_pid_parts(as_target_pid(self())),
     MyNode = case (al_car(Parts) >= 0) of
         true -> al_car(Parts);
         false -> 0
     end,
-    (Starter ! {obsengineready, self()}),
+    (Router ! {obsengineup, self()}),
     obs_engine_loop(
         make_obsstate(
             StartNs,
@@ -2183,6 +1900,95 @@ obs_engine_entry(Starter, StartNs, Opts) ->
         )
     ).
 
+%% Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
+%% engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
+% local
+% !caps: !actors
+% -spec router_forward(pid(), M) -> boolean().
+router_forward(Engine, Msg) ->
+    Erased = case (0 =:= 1) of
+        true -> msg;
+        false -> Msg
+    end,
+    case (is_list(Erased) andalso Erased =/= []) of
+        true -> nil;
+        false ->
+            (Engine ! Erased),
+            true
+    end.
+
+%% Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
+% local
+% !caps: (!io !actors !try)
+% -spec router_stop(pid(), pid(), integer()) -> atom().
+router_stop(EngSup, ReplyTo, Ref) ->
+    (EngSup ! [stop | [self()]]),
+    Ok = receive
+        ['sup-stopped', P] when (P =:= EngSup) -> true
+    after 5000 ->
+        nil
+    end,
+    try_send_reply(ReplyTo, {obsack, Ref, Ok}),
+    stopped.
+
+%% Adopt a newly (re)started engine: monitor it, replay the bound HTTP port, and resume forwarding.
+% local
+% !caps: (!io !actors !try)
+% -spec router_adopt(pid(), integer(), pid()) -> atom().
+router_adopt(EngSup, Port, Engine) ->
+    erlang:monitor(process, Engine),
+    case (Port > 0) of
+        true -> try_send_engine(Engine, {obspushhttpport, Port});
+        false -> nil
+    end,
+    router_loop(EngSup, Port, Engine).
+
+%% No live engine (startup or restart in progress): answer stop, adopt the next engine, and drop notices,
+%% leaving every client command queued so it reaches the restarted engine instead of a dead pid.
+% local
+% !caps: (!io !actors !try)
+% -spec router_wait(pid(), integer()) -> atom().
+router_wait(EngSup, Port) ->
+    receive
+        {obsengineup, P} -> router_adopt(EngSup, Port, P);
+        {obsrouterstop, ReplyTo, Ref} -> router_stop(EngSup, ReplyTo, Ref);
+        ['sup-max-restarts', _, _, _] -> 'engine-gone';
+        [down, _, _] -> router_wait(EngSup, Port);
+        ['sup-ready', _, _] -> router_wait(EngSup, Port);
+        ['child-done', _, _] -> router_wait(EngSup, Port);
+        ['child-restarted', _, _, _, _] -> router_wait(EngSup, Port)
+    end.
+
+%% Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
+%% engine dies, and forward every other command (replies flow straight from the engine to the caller).
+% local
+% !caps: (!io !actors !try)
+% -spec router_loop(pid(), integer(), pid()) -> atom().
+router_loop(EngSup, Port, Engine) ->
+    receive
+        {obsengineup, P} -> router_adopt(EngSup, Port, P);
+        {obsrouterstop, ReplyTo, Ref} -> router_stop(EngSup, ReplyTo, Ref);
+        {obsgetengine, ReplyTo_1, Ref_1} -> try_send_reply(ReplyTo_1, {obsenginereply, Ref_1, Engine}),
+        router_loop(EngSup, Port, Engine);
+        {obssethttpport, ReplyTo_2, Ref_2, P_1} -> try_send_engine(Engine, {obssethttpport, ReplyTo_2, Ref_2, P_1}),
+        router_loop(EngSup, P_1, Engine);
+        [down, P_2, _] when (P_2 =:= Engine) -> router_wait(EngSup, Port);
+        ['sup-max-restarts', _, _, _] -> 'engine-gone';
+        Msg -> router_forward(Engine, Msg),
+        router_loop(EngSup, Port, Engine)
+    end.
+
+%% Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
+%% announcement reach only the router and never the mailbox of the actor that started the observer.
+% local
+% !caps: (!io !actors !try)
+% -spec obs_router_entry(integer(), obsopts()) -> atom().
+obs_router_entry(StartNs, Opts) ->
+    Me = self(),
+    Specs = [acr_supervisor:acr_child_spec('obs-engine', fun() -> obs_engine_entry(Me, StartNs, Opts) end)],
+    EngSup = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 5, 60),
+    router_wait(EngSup, 0).
+
 %% Generate a fresh positive 61-bit fixnum correlation reference for an engine RPC.
 % local
 % !caps: !io
@@ -2209,7 +2015,8 @@ await_obs_reply_opt(Ref, TimeoutMs) ->
         {obstreereply, R_6, Ns} when (R_6 =:= Ref) -> {obstreereply, R_6, Ns};
         {obseventsreply, R_7, Evs} when (R_7 =:= Ref) -> {obseventsreply, R_7, Evs};
         {obsjsonreply, R_8, J} when (R_8 =:= Ref) -> {obsjsonreply, R_8, J};
-        {obskillreply, R_9, St, J_1} when (R_9 =:= Ref) -> {obskillreply, R_9, St, J_1}
+        {obskillreply, R_9, St, J_1} when (R_9 =:= Ref) -> {obskillreply, R_9, St, J_1};
+        {obsenginereply, R_10, E} when (R_10 =:= Ref) -> {obsenginereply, R_10, E}
     after TimeoutMs ->
         nil
     end.
@@ -2424,6 +2231,23 @@ req_header(Req0, Hname) ->
         false -> ""
     end.
 
+%% Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
+% local
+% -spec req_has_header(#{atom() => V}, string()) -> boolean().
+req_has_header(Req0, Hname) ->
+    Req = case (0 =:= 1) of
+        true -> req;
+        false -> Req0
+    end,
+    case maps:is_key(':headers', Req) of
+        true ->
+            begin
+                Hdrs = maps:get(':headers', Req, nil),
+                (is_map(Hdrs) andalso maps:is_key(Hname, Hdrs))
+            end;
+        false -> nil
+    end.
+
 %% Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
 % local
 % !caps: (!actors !try)
@@ -2447,9 +2271,9 @@ handle_http_kill(Engine, Opts, KillToken, Query, Origin, ReqTok) ->
             false -> case (not al_truthy(const_time_eq_p(ReqTok, KillToken))) of
                 true -> http_json_resp(403, "{\"ok\":false,\"error\":\"invalid_token\"}");
                 false -> case parse_unique_query_param(Query, "pid") of
-                    {qpmissing} -> http_json_resp(400, "{\"ok\":false,\"error\":\"missing_pid\"}");
-                    {qpduplicate} -> http_json_resp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}");
-                    {qpfound, RawId} -> Id = parse_pos_i64(RawId),
+                    _ -> http_json_resp(400, "{\"ok\":false,\"error\":\"missing_pid\"}");
+                    _ -> http_json_resp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}");
+                    _ -> Id = parse_pos_i64('raw-id'),
                     case (Id =< 0) of
                         true -> http_json_resp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}");
                         false ->
@@ -2483,7 +2307,7 @@ obs_http_dispatch(Engine, Opts, KillToken, HtmlBody, Req) ->
     Method = req_str(Req, ':method'),
     Path = req_str(Req, ':path'),
     Query = req_str(Req, ':query'),
-    case (not al_truthy(loopback_host_p(req_header(Req, "host")))) of
+    case (not al_truthy(host_header_ok_p(req_has_header(Req, "host"), req_header(Req, "host")))) of
         true -> http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}");
         false -> case ((Method =:= "GET") andalso (Path =:= "/")) of
             true -> http_html_resp(200, HtmlBody);
@@ -2612,20 +2436,24 @@ query_engine_http_port(Engine) ->
             end
     end.
 
-%% Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+%% Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
+%% so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
 %% A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
 % local
 % !caps: (!io !fs-ro !actors !try)
 % -spec obs_ws_dispatch(pid(), acr_ws:wsconn()) -> atom().
 obs_ws_dispatch(Engine, Conn) ->
     Path = acr_ws:wsconn_path(Conn),
-    Origin = al_map_get_or(acr_ws:wsconn_headers(Conn), "origin", ""),
+    Hdrs = acr_ws:wsconn_headers(Conn),
+    Origin = al_map_get_or(Hdrs, "origin", ""),
     HttpPort = query_engine_http_port(Engine),
     case (HttpPort < 0) of
         true -> acr_ws:acr_ws_close(Conn, 1011, "engine unavailable"),
         unavailable;
-        false -> case ((not (Path =:= "/ws")) orelse (not al_truthy(allowed_origin_p(Origin, HttpPort)))) of
-            true -> acr_ws:acr_ws_close(Conn, 1008, "forbidden origin or path"),
+        false -> case ((not (Path =:= "/ws")) orelse
+            (not al_truthy(host_header_ok_p(maps:is_key("host", Hdrs), al_map_get_or(Hdrs, "host", "")))) orelse
+            (not al_truthy(allowed_origin_p(Origin, HttpPort)))) of
+            true -> acr_ws:acr_ws_close(Conn, 1008, "forbidden host, origin or path"),
             forbidden;
             false -> Pusher = spawn(fun() -> al_apply(fun() -> ws_pusher_loop(Conn, Engine) end, nil) end),
             _Mon = erlang:monitor(process, Pusher),
@@ -2674,12 +2502,46 @@ observer_kill_token(O) ->
         _ -> nil
     end.
 
-%% Return the typed actor handle of the observer engine.
+%% Return the typed handle of the live (possibly restarted) engine as reported by the router, or the
+%% stable router handle itself when no engine answers within 2 s (both reach the current engine).
+% !caps: (!io !actors)
 % -spec observer_pid(observer()) -> pid().
 observer_pid(O) ->
-    observer_engine(O).
+    Router = observer_router(O),
+    Ref = next_rpc_ref(),
+    (Router ! {obsgetengine, self(), Ref}),
+    Rep = await_obs_reply_opt(Ref, 2000),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> Router;
+        false ->
+            case Rep of
+                {obsenginereply, _, E} -> E;
+                _ -> Router
+            end
+    end.
+
+%% Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms.
+% local
+% !caps: (!io !actors !try)
+% -spec stop_router(pid()) -> boolean().
+stop_router(Router) ->
+    Ref = next_rpc_ref(),
+    case (not al_truthy(try_send_engine(Router, {obsrouterstop, self(), Ref}))) of
+        true -> nil;
+        false ->
+            Rep = await_obs_reply_opt(Ref, 6000),
+            case (Rep =:= nil orelse Rep =:= []) of
+                true -> nil;
+                false ->
+                    case Rep of
+                        {obsack, _, Ok} -> Ok;
+                        _ -> nil
+                    end
+            end
+    end.
 
 %% Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+%% The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
 % !caps: (!io !fs-ro !actors !try)
 % -spec observer_start_opts_with_token(integer(), obsopts(), string()) -> observer() | nil.
 observer_start_opts_with_token(Port, Opts, KillToken) ->
@@ -2693,28 +2555,20 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
             end,
             StartNs = sys_time_ns(),
             Me = self(),
-            Specs = [acr_supervisor:acr_child_spec('obs-engine', fun() -> obs_engine_entry(Me, StartNs, Opts) end)],
-            EngSup = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 5, 60),
-            Eng = receive
-                {obsengineready, P} -> P
-            after 5000 ->
-                nil
-            end,
+            Router = spawn(fun() -> al_apply(fun() -> obs_router_entry(StartNs, Opts) end, nil) end),
+            Eref = next_rpc_ref(),
+            _Ask = try_send_engine(Router, {obsgetengine, Me, Eref}),
+            Eng = await_obs_reply_opt(Eref, 5000),
             case (Eng =:= nil orelse Eng =:= []) of
                 true ->
-                    (EngSup ! [stop | [Me]]),
+                    stop_router(Router),
                     nil;
                 false ->
-                    _SupReady = receive
-                        ['sup-ready', P_1, _] when (P_1 =:= EngSup) -> ok
-                    after 2000 ->
-                        ok
-                    end,
                     WsSrv = case al_truthy(obsopts_ws_enabled(Opts)) of
                         true ->
                             acr_ws:acr_ws_serve_opts(
                                 0,
-                                fun(Conn) -> obs_ws_dispatch(Eng, Conn) end,
+                                fun(Conn) -> obs_ws_dispatch(Router, Conn) end,
                                 acr_ws:acr_ws_default_opts()
                             );
                         false -> nil
@@ -2726,7 +2580,7 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
                     HtmlBody = render_dashboard_html(Opts, Wport, ActiveToken),
                     HttpSrv = acr_http:acr_http_start(
                         Port,
-                        fun(Req) -> obs_http_dispatch(Eng, Opts, ActiveToken, HtmlBody, Req) end,
+                        fun(Req) -> obs_http_dispatch(Router, Opts, ActiveToken, HtmlBody, Req) end,
                         #{':read-timeout-ms' => obsopts_read_timeout_ms(Opts)}
                     ),
                     case (HttpSrv =:= nil orelse HttpSrv =:= []) of
@@ -2736,21 +2590,16 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
                                 true -> nil;
                                 false -> acr_ws:acr_ws_stop(WsSrv)
                             end,
-                            try_send_engine(Eng, {obsshutdown, Me, Sref}),
+                            try_send_engine(Router, {obsshutdown, Me, Sref}),
                             await_obs_reply_opt(Sref, 1500),
-                            (EngSup ! [stop | [Me]]),
-                            receive
-                                ['sup-stopped', P_2] when (P_2 =:= EngSup) -> ok
-                            after 5000 ->
-                                timeout
-                            end,
+                            stop_router(Router),
                             nil;
                         false ->
                             BoundPort = acr_http:acr_http_port(HttpSrv),
                             Pref = next_rpc_ref(),
-                            (Eng ! {obssethttpport, Me, Pref, BoundPort}),
+                            (Router ! {obssethttpport, Me, Pref, BoundPort}),
                             await_obs_reply_opt(Pref, 2000),
-                            make_observer(Eng, EngSup, BoundPort, Wport, HttpSrv, WsSrv, Opts, ActiveToken)
+                            make_observer(Router, BoundPort, Wport, HttpSrv, WsSrv, Opts, ActiveToken)
                     end
             end
         end
@@ -2776,13 +2625,13 @@ observer_start_opts(Port, Opts) ->
 observer_start(Port) ->
     observer_start_opts(Port, observer_default_opts()).
 
-%% Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
+%% Cleanly stop the observer HTTP server, WebSocket server, engine actor, engine supervisor, and router.
 % !caps: (!io !actors !try)
 % -spec observer_stop(observer()) -> boolean().
 observer_stop(O) ->
     Me = self(),
     WsSrv = observer_ws_srv(O),
-    EngSup = observer_engine_sup(O),
+    Router = observer_router(O),
     Hs = case (0 =:= 1) of
         true -> hs;
         false -> observer_http_srv(O)
@@ -2793,14 +2642,9 @@ observer_stop(O) ->
         true -> nil;
         false -> acr_ws:acr_ws_stop(WsSrv)
     end,
-    try_send_engine(observer_engine(O), {obsshutdown, Me, Sref}),
+    try_send_engine(Router, {obsshutdown, Me, Sref}),
     await_obs_reply_opt(Sref, 1500),
-    (EngSup ! [stop | [Me]]),
-    receive
-        ['sup-stopped', P] when (P =:= EngSup) -> true
-    after 5000 ->
-        nil
-    end.
+    stop_router(Router).
 
 %% Send a typed observer request and extract its reply payload, with a per-call fallback.
 % @macro
@@ -2817,44 +2661,44 @@ obs_call(Engine, Command, Args, Reply, Fallback) ->
 % !caps: (!io !actors)
 % -spec observer_register(observer(), pid(), string(), string(), list(string())) -> integer().
 observer_register(O, Target, Name, Role, Tags) ->
-    obs_call(observer_engine(O), obsreg, (as_target_pid(Target))(Name, Role, Tags), obsidreply, 0).
+    obs_call(observer_router(O), obsreg, (as_target_pid(Target))(Name, Role, Tags), obsidreply, 0).
 
 %% Remove actor target from the observer registry and log an unregister event.
 % !caps: (!io !actors)
 % -spec observer_unregister(observer(), pid()) -> boolean().
 observer_unregister(O, Target) ->
-    obs_call(observer_engine(O), obsunreg, (as_target_pid(Target))(), obsack, nil).
+    obs_call(observer_router(O), obsunreg, (as_target_pid(Target))(), obsack, nil).
 
 %% Record message count delta and optional latency sample (microseconds) for target actor.
 % !caps: (!io !actors)
 % -spec observer_record_metric(observer(), pid(), integer(), integer()) -> boolean().
 observer_record_metric(O, Target, MsgDelta, LatencyUs) ->
-    obs_call(observer_engine(O), obsmetric, (as_target_pid(Target))(MsgDelta, LatencyUs), obsack, nil).
+    obs_call(observer_router(O), obsmetric, (as_target_pid(Target))(MsgDelta, LatencyUs), obsack, nil).
 
 %% Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 % !caps: (!io !actors)
 % -spec observer_record_event(observer(), string(), integer(), string(), string(), integer()) -> integer().
 observer_record_event(O, Kind, PidId, Name, Detail, LatencyUs) ->
-    obs_call(observer_engine(O), obsrecordevent, Kind(PidId, Name, Detail, LatencyUs), obsidreply, 0).
+    obs_call(observer_router(O), obsrecordevent, Kind(PidId, Name, Detail, LatencyUs), obsidreply, 0).
 
 %% Return all currently tracked process records ordered by registration ID.
 % !caps: (!io !actors)
 % -spec observer_processes(observer()) -> list(obsprocess()).
 observer_processes(O) ->
-    obs_call(observer_engine(O), obsgetprocesses, nil, obsprocessesreply, nil).
+    obs_call(observer_router(O), obsgetprocesses, nil, obsprocessesreply, nil).
 
 %% Return the tracked ObsProcess record for target actor, or nil if not registered.
 % !caps: (!io !actors)
 % -spec observer_process_info(observer(), pid()) -> obsprocess() | nil.
 observer_process_info(O, Target) ->
-    obs_call(observer_engine(O), obsgetprocessinfo, (as_target_pid(Target))(), obsprocinforeply, nil).
+    obs_call(observer_router(O), obsgetprocessinfo, (as_target_pid(Target))(), obsprocinforeply, nil).
 
 %% Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 % !caps: (!io !actors)
 % -spec observer_summary(observer()) -> obssummary().
 observer_summary(O) ->
     obs_call(
-        observer_engine(O),
+        observer_router(O),
         obsgetsummary,
         nil,
         obssummaryreply,
@@ -2865,7 +2709,7 @@ observer_summary(O) ->
 % !caps: (!io !actors)
 % -spec observer_internals(observer()) -> obsinternals().
 observer_internals(O) ->
-    obs_call(observer_engine(O), obsgetinternals, nil, obsinternalsreply, make_obsinternals(0, 0, 0, 0)).
+    obs_call(observer_router(O), obsgetinternals, nil, obsinternalsreply, make_obsinternals(0, 0, 0, 0)).
 
 %% Register or update a supervisor node in the topology tree and monitor its pid.
 %% Returns the assigned supervisor ID.
@@ -2873,7 +2717,7 @@ observer_internals(O) ->
 % -spec observer_register_supervisor(observer(), pid(), string(), string(), integer(), list(integer()), integer(), string()) -> integer().
 observer_register_supervisor(O, SupPid, Name, Strategy, ParentId, Children, Restarts, Health) ->
     obs_call(
-        observer_engine(O),
+        observer_router(O),
         obsregsup,
         (as_target_pid(SupPid))(Name, Strategy, ParentId, Children, Restarts, Health),
         obsidreply,
@@ -2884,25 +2728,25 @@ observer_register_supervisor(O, SupPid, Name, Strategy, ParentId, Children, Rest
 % !caps: (!io !actors)
 % -spec observer_unregister_supervisor(observer(), pid()) -> boolean().
 observer_unregister_supervisor(O, SupPid) ->
-    obs_call(observer_engine(O), obsunregsup, (as_target_pid(SupPid))(), obsack, nil).
+    obs_call(observer_router(O), obsunregsup, (as_target_pid(SupPid))(), obsack, nil).
 
 %% Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 % !caps: (!io !actors)
 % -spec observer_record_restart(observer(), integer(), string()) -> boolean().
 observer_record_restart(O, SupId, Detail) ->
-    obs_call(observer_engine(O), obsrecordrestart, SupId(Detail), obsack, nil).
+    obs_call(observer_router(O), obsrecordrestart, SupId(Detail), obsack, nil).
 
 %% Return all registered supervisor nodes ordered by supervisor ID.
 % !caps: (!io !actors)
 % -spec observer_tree(observer()) -> list(obssupnode()).
 observer_tree(O) ->
-    obs_call(observer_engine(O), obsgettree, nil, obstreereply, nil).
+    obs_call(observer_router(O), obsgettree, nil, obstreereply, nil).
 
 %% Return the latest retained events from the bounded ring buffer in chronological order.
 % !caps: (!io !actors)
 % -spec observer_events(observer()) -> list(obsevent()).
 observer_events(O) ->
-    obs_call(observer_engine(O), obsgetevents, nil, obseventsreply, nil).
+    obs_call(observer_router(O), obsgetevents, nil, obseventsreply, nil).
 
 %% Alien semantics helpers
 
