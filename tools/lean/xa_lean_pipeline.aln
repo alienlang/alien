@@ -2664,11 +2664,48 @@
          (t nil)))
       (t (list "pair-lit" ety lty)))))
 
-;; Folds functionp only for a statically non-callable scalar variable in a lowered instance. The read is pure.
+;; Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+;; container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+(def- xal-t9c-guarded-params ((ps any) (tvmap (map str any)) (mts (map str bool))
+                              (acc (map str bool))) -> (map str bool)
+  (if (not (pairp ps))
+    acc
+    (let ((p (car ps)))
+      (if (and (pairp p) (xal-proper-list-p p)
+               (let ((n (xal-proper-list-len p))) (or (fx= n 2) (fx= n 3)))
+               (symbolp (car p)) (not (null (car p))))
+        (let ((ty (xal-t9c-ty-of (nth 1 p) tvmap mts)))
+          (xal-t9c-guarded-params (cdr ps) tvmap mts
+            (if (or (equal ty "i64") (equal ty "str"))
+              (put acc (string-downcase (str (car p))) t)
+              acc)))
+        (xal-t9c-guarded-params (cdr ps) tvmap mts acc)))))
+
+;; Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
+(def- xal-t9c-with-guarded ((ctx (vec any)) (gp (map str bool))) -> (vec any)
+  (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5)
+       (at ctx 6) (at ctx 7) (at ctx 8) (at ctx 9) gp))
+
+;; Deletes every symbol name in `names` from guarded-parameter map `gp`.
+(def- xal-t9c-del-guarded ((names (list any)) (gp (map str bool))) -> (map str bool)
+  (if (or (null names) (fx= (len gp) 0))
+    gp
+    (let ((nm (car names)))
+      (xal-t9c-del-guarded (cdr names)
+        (if (and (symbolp nm) (not (null nm))) (del gp (string-downcase (str nm))) gp)))))
+
+;; Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain.
+(def- xal-t9c-drop-guarded ((names (list any)) (ctx (vec any))) -> (vec any)
+  (let ((gp (at ctx 10)))
+    (if (or (null names) (fx= (len gp) 0))
+      ctx
+      (xal-t9c-with-guarded ctx (xal-t9c-del-guarded names gp)))))
+
+;; Folds functionp only for an unshadowed runtime-guarded scalar def parameter (`i64` or `str`) in a lowered instance.
 (def- xal-t9c-fold-functionp-p ((hn str) (args any) (arg-types (list any)) (env (map str any)) (ctx (vec any))) -> bool
   (and (eq (at ctx 6) 'rw) (equal hn "functionp") (not (has env hn)) (not (has (at ctx 8) hn))
-       (pairp args) (null (cdr args)) (symbolp (car args))
-       (let ((ty (car arg-types))) (or (equal ty "i64") (equal ty "bool") (equal ty "str")))))
+       (pairp args) (null (cdr args)) (symbolp (car args)) (not (null (car args)))
+       (has (at ctx 10) (string-downcase (str (car args))))))
 
 ;; Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 ;; Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
