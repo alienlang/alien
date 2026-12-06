@@ -40,6 +40,9 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Length-Indexed Vectors (`(vec T N)`)](#length-indexed-vectors-vec-t-n)
    - [Polymorphic Length Parameters (`(f64-vec N)`)](#polymorphic-length-parameters-f64-vec-n)
    - [Lightweight Traits & Constrained Generics (`trait`, `impl`)](#lightweight-traits--constrained-generics-trait-impl)
+   - [Multi-Parameter Traits and `:where` Constraints](#multi-parameter-traits-and-where-constraints)
+   - [Associated Types and Projections](#associated-types-and-projections)
+   - [Typed Structural Records (`record`)](#typed-structural-records-record)
    - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
@@ -287,14 +290,15 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Scalars & atoms | `i64` (alias `fixnum`), `int` (exact, arbitrary precision), `num` (alias `number`, any number), `f64`, `bool`, `str`, `sym`, `pid`, `any` |
 | Nullable & closed union types | `(? T)` (`T \| nil`; nested `(? (? T))` collapses to `(? T)`), `(or T1 T2 ...)` (closed union of alternative types) |
 | Persistent / boxed collections (bare & parameterized) | `vec` / `(vec T)`, `list` / `(list T)`, `pvec` / `(pvec T)`, `map` / `(map K V)`, `pair` / `(pair A B)`, `slice` |
+| Typed structural records | `(record (:k T) (:k :opt T) [&open [r]])`, unique `(!record ...)` (backed by persistent HAMT maps with static field typing and boundary guards) |
 | Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
 | Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
 | Parameterized futures & typed actors | `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)` |
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-9) |
 | Length-indexed vectors | `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`) |
 | Effect-parameterized declarations | `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)` |
-| Traits & constrained generics | `(trait (Name a) ...)`, `(impl (Name Concrete) ...)`, constrained generic headers `(def (f (a Trait ...) ... !e) ...)` |
-| Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
+| Traits & constrained generics | `(trait (Name a ...) [:super ...] [(:type Assoc ...)] ...)`, `(impl (Name T1 ...) ...)`, `(impl ((a Trait) ...) (Name P1 ...) ...)`, constrained headers `(def (f (a Trait) ... [:where (Convert a b) (= (Elem c) i64)]) ...)` |
+| Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `(!record ...)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
 
@@ -959,11 +963,70 @@ Supertraits, default methods, and parameterized impls build on that core:
 - **Parameterized impls**: An `impl` may be generic over constrained type variables: `(impl ((a Ord)) (Ord (list a)) ...)`, `(impl ((a Ord) (b Ord)) (Ord (pair a b)) ...)`, and the same shape over a generic `struct` or `data` type, `(impl ((a Show)) (Show (Box a)) ...)`. The leading constraint list binds the impl's own type variables, and the trait application that follows names the type constructor the impl covers. Dispatch recurses on the element's runtime type, so `cmp` on a `(list Point)` selects the `(list a)` impl and compares elements through `(impl (Ord Point) ...)`. Each dispatch to a parameterized impl checks the values in directly typed positions in full and only the first element of each list, vector, `pvec` or map-valued position (recursively through nested parameterized impls), so the check is O(1) in container length; any later element of the wrong type is rejected when a trait method is dispatched on it. A `(fn ...)` field carries no inspectable element and is skipped. An empty container satisfies the constraint vacuously, the supertraits' impls must satisfy their own constraints for the same value, and coherence is enforced exactly as for concrete impls: two impls covering the same `(Trait TypeConstructor)` pair are rejected.
 - **Dispatch reads every trait-typed argument**: a trait method's impl is chosen from all arguments whose declared type is the trait's type variable, joined to the most specific impl that admits them all, so `(cmp x y)` and `(cmp y x)` select the same impl.
 - **Module-scoped `trait` and `impl`**: `(trait ...)` and `(impl ...)` may appear inside `(module m ...)`. A module trait takes the canonical identity `m/Name` (and methods `m/method`), exported via `(export Name ...)` and imported with `(import m)` or `(import m :as alias)`. Unexported traits remain private to `m`, and so do the mangled `__xat_impl_*` helpers of their impls. Impls written inside `m` or in an importing caller register under the same canonical `(m/Name Type)` key, preserving whole-program coherence across modules and `.xao` units.
-- **Toolchain & verification support**: The compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 8 targets handle `trait`, `impl`, and constrained generic headers (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)). Native verification (`alien-verify`) and Lean 4 extraction (`alien-lean`) verify monomorphized `trait`/`impl` instances (including pure structs/ADTs), module-scoped `(trait ...)` and `(impl ...)` declarations included: a module's trait is flattened to its canonical `m/Name` identity and verified like a top-level one (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
+- **Toolchain & verification support**: The compiler, `alien-eval`, `alien-link` (`XIF1`/XAO coherence), `alien-fmt`, and `alien-render` across all 10 targets (Python, JavaScript, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, Compact) handle `trait`, `impl`, and constrained generic headers (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)). Native verification (`alien-verify`) and Lean 4 extraction (`alien-lean`) verify monomorphized `trait`/`impl` instances (including pure structs/ADTs), module-scoped `(trait ...)` and `(impl ...)` declarations included: a module's trait is flattened to its canonical `m/Name` identity and verified like a top-level one (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
+
+### Multi-Parameter Traits and `:where` Constraints
+
+Traits generalize to `N >= 1` distinct type parameters (`(trait (Convert a b) (convert ((x a)) -> b))`), with concrete N-ary impls (`(impl (Convert i64 str) ...)`), anchored linear parameterized impls (`(impl ((a Show) (b Show)) (Convert (pair a b) str) ...)`), index-mapped supertraits (`:super ((Convert a b) (Convert b a))`), and non-empty `:where` constraint tails on generic headers:
+
+```lisp
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+
+(def (to-pair a b :where (Convert a b)) ((x a)) -> (pair a b)
+  (cons x (convert x)))
+```
+
+- **Coherence & anchoring**: No two impls of the same trait may have target tuples that unify position-wise (checked locally and manifest-wide in `alien-link`). Parameterized impl variables must be linear (each appears once) and at least one position must be concrete or a constructor pattern (fully unanchored blanket impls are rejected).
+- **Return-only parameters**: A trait parameter appearing only in the return type (`b` in `convert`) is resolved from the expected type threaded through declared returns, typed `let`/`let*`/`bind` binders, typed callee parameters, annotated `lambda` returns, and constructors (`cons`, `list`, `vec`, `values`, `map`, `?`, struct/ADT constructors), or from the unique matching in-scope constraint inside a template or default method. There is no unique-impl fallback: an undetermined call reports a compile error asking for an explicit expected type.
+- **Header hygiene**: `:where` requires at least one constraint; other keywords are rejected as type parameters. In a constrained generic, every header type variable must appear in a parameter or return type outside projection arguments.
+
+### Associated Types and Projections
+
+A trait may declare associated types with `(:type Elem)` or `(:type Elem Show ...)` (single-parameter bounds), and each impl binds every associated type once with `(:type Elem T)`. Inside the trait or impl, bare `Elem` means `(Elem tp1 ... tpN)`; in constrained generics and `:where` clauses, write the explicit projection `(Elem c)` and optional equality constraints `(= (Elem c) i64)`:
+
+```lisp
+(trait (Seq c)
+  (:type Elem)
+  (seq-head ((xs c)) -> (? Elem))
+  (seq-len ((xs c)) -> i64))
+
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))
+  (def seq-len ((xs (list a))) -> i64 (len xs)))
+
+(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+  (let ((h (seq-head xs))) (if (null h) d h)))
+```
+
+- **Member namespace**: Associated type names share the program-wide trait member namespace with method names, so collisions with methods, builtin types, `record`, structs, ADTs, aliases, or macros are rejected. In modules, `(:type Elem)` exports and qualifies as `m/Elem`.
+- **Binding rules**: An associated type binding must be a closed type over the impl's own variables with no uniqueness `!` annotation (concrete function effects such as `!io` and `!pure` remain valid), no undeclared effect/length/row variable, and no refined type alias.
+- **Zero runtime cost**: Projections normalize statically during monomorphization under a shared work budget and active cycle detector before typechecking.
+
+### Typed Structural Records (`record`)
+
+`(record (:host str) (:port Port) (:timeout :opt i64))` types a persistent 32-way HAMT map with interned keyword keys and per-field static types, with zero new runtime tags. `record` is a reserved builtin type name (it remains legal as a function name).
+
+```lisp
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Config (record (:host str) (:port Port) (:tls (? bool)) (:timeout :opt i64)))
+
+(def (with-host r) ((cfg (record (:host str) &open r)) (h str)) -> (record (:host str) &open r)
+  (put cfg ':host h))
+```
+
+- **Required, optional, and open fields**: `(:k T)` requires key `:k` with value type `T`. `(:k :opt T)` allows `:k` to be absent or present with value `T` (distinct from `(:k (? T))`, which requires `:k` to be present with `T` or `nil`). Records are closed (exact key set) by default; trailing `&open` admits extra keys, and `&open r` binds a header row variable with lacks checks so `with-host` returns the caller's exact record shape. Field order is irrelevant; duplicate keys and nesting deeper than 16 levels are rejected.
+- **Literal vs declared records**: A non-empty `(map ':k1 v1 ...)` literal with all-distinct quoted keyword keys infers a growable closed literal record (`put` extends or replaces keys functionally; `del` removes keys functionally). A record type from an annotation is rigid: unknown-key `get`/`put`, wrong value types, and deleting a required key are static errors. `(has r ':k)` narrows an optional field to required in the true branch (dropped on `setq` or unique consumption).
+- **Gradual boundaries and runtime guards**: Untyped values (`any`, bare `map`) may cast into a record only at guarded boundaries (function and lambda parameters/returns, struct/ADT fields), never at unguarded `let`/`let*`/`bind`/`match` binders or `setq`, never into a container holding a record, never into a named row `&open r`, and never when any field makes a definite effect claim. Guards check `mapp`, required keys, present optional field values, and exact map length for closed records; under `--check-contracts`, refined field aliases generate parameter `requires` and return `ensures` (skipping absent optional keys).
+- **Unique FBIP records (`!record`)**: `(!record ...)` is a top-level affine unique record backed by `!map`. `put` updates in place (`rt_fbip_map_put`), while `del` uses persistent `rt_b_map_del` and transfers ownership of the unique handle.
 
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
-`alien-render` maps closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, and the `trait` extensions (`:super` supertraits, default methods, parameterized impls) across all 8 targets as follows:
+`alien-render` maps closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, multi-parameter `trait` / `:where` / associated types, and structural `record` / `!record` types across all 10 targets (Python, JavaScript, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, and Compact) as follows:
 
 | Alien | Python | JS (JSDoc) | TypeScript | Rust | Go | Erlang | C++20 | compact |
 |---|---|---|---|---|---|---|---|---|
@@ -983,6 +1046,10 @@ Supertraits, default methods, and parameterized impls build on that core:
 | `(trait (Ord a) :super (Eq a) ...)` | `class Ord[A](Eq[A], Protocol)` | `@see Eq` supertrait lines | `interface Ord<A> extends Eq<A>` | `pub trait Ord: Eq` | supertrait impls embedded with type arguments | `% Supertraits:` note | `concept Ord = Eq<A> && requires ...` | `:super` preserved |
 | `(def m ...)` default in a `trait` | concrete `Protocol` method | frozen `OrdDefaults` object | `export const OrdDefaults` | default method in the trait | `OrdDefaults[A]` struct embedded by each impl | `% -optional_callbacks` plus default function | constrained template default | preserved verbatim |
 | `(impl ((a Ord)) (Ord (list a)) ...)` | `class Ord_list_a[A: Ord]` | `@template` on the frozen impl object | generic factory returning `Ord<readonly A[]>` | `impl<A: Ord + Clone> Ord for Vec<A>` | explicitly instantiated generic impl struct | guard-based dispatch plus `% requires:` notes | constrained template overloads | preserved verbatim |
+| `(trait (Convert a b) (:type Elem) ...)` | `class Convert(Protocol[A, B, Elem])` | `@template A, B, Elem` frozen witness | `interface Convert<A, B, Elem>` | `pub trait Convert<B> { type Elem; ... }` | `type Convert[A any, B any, Elem any] interface` | `% trait Convert(A, B)` + `% type Elem` | `template <typename A, typename B> struct Convert;` | preserved verbatim |
+| `(record (:host str) (:timeout :opt i64) &open r)` | `Annotated[dict[Any, Any], "record ... open"]` | `Map<symbol, *>` | `ReadonlyMap<unknown, unknown>` (closed: `AlRecord<{...}>`) with typed accessors | `HashMap<Val, Val> /* record ... */` | `map[any]any /* record ... */` | `#{':host' := string(), ':timeout' => integer(), _ => term()}` | `AlMap /* record ... */` | preserved verbatim |
+
+Swift and Kotlin (the remaining two of the 10 targets) map multi-parameter traits and records to `protocol Convert { associatedtype A; associatedtype B; associatedtype Elem; ... }` / witness `enum Convert_i64_str: Convert` / `[AnyHashable: Any] /* record ... */` (Swift) and `interface Convert<A, B, Elem>` / `object ConvertI64Str : Convert<Long, String>` / `Map<Any, Any?> /* record ... */` (Kotlin).
 
 **Range limits of the `int` views.** Python, JS, TS and Erlang represent an exact integer exactly. Rust spells `int` as `AlienInt` (`i128`): `int` arithmetic is checked and panics past the `i128` range, and an integer literal outside it is a compile error. C++20 spells it as a 64-bit `AlInt` (`int64_t`): arithmetic is checked and throws `std::overflow_error` past the `int64_t` range, as does evaluating a larger literal. Go spells it as a 64-bit `AlInt` (`int64`): arithmetic is checked and panics past the `int64` range, and a larger literal is a compile error. Each target's rendered preamble states its own limit, so a view can never silently return a truncated answer.
 
@@ -1002,7 +1069,7 @@ Effect arguments are erased in every target view because they have no value repr
 
 Python, JS and TypeScript spell a singleton union as a string literal union because those views already spell the `sym` type as `str` / `string`, while symbol values are `_AlSym` and `Symbol.for(...)`. Rust, Go and C++20 keep `Symbol` / `AlSym` and carry the member list in a comment.
 
-`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them, including `:super` clauses, default trait methods, and parameterized `impl` headers. For the 8-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
+`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them, including `:super` clauses, default trait methods, parameterized and N-ary `impl` headers, `(:type ...)` entries, `:where` constraints (wrapped one per line under the first when over budget), and `(record ...)` / `(!record ...)` types (wrapped one field per line with `&open [r]` last). For the 10-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, associated types, records, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
 
 ### Opt-In Strict Typing (`--strict-types`)
 

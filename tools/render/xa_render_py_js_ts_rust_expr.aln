@@ -571,9 +571,10 @@
                    (cons "sym" names0)
                    names0))
          ;; Rust output is a view over the host's `Val` type: it supplies `sym` itself
-         (names (if (equal lang "rust") (xar-drop-name names1 "sym") names1)))
+         (names (if (equal lang "rust") (xar-drop-name names1 "sym") names1))
+         (t15-pre (xar-t15-pjtr-prelude body lang)))
     (if (null names)
-      ""
+      t15-pre
       (let* ((nset (xar-list-to-set names))
              (used0 (if (has nset "al_or") (put nset "al_truthy" t) nset))
              (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref") (has used0 "al_vec_get_or"))
@@ -585,7 +586,7 @@
                      ((equal lang "js") (xar-prelude-js used nil))
                      ((equal lang "ts") (xar-prelude-js used t))
                      (t (xar-prelude-rust used)))))
-        (cat cmt "Alien semantics helpers used below\n" code)))))
+        (cat t15-pre cmt "Alien semantics helpers used below\n" code)))))
 
 ;; Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 ;; suffixes.
@@ -1042,7 +1043,7 @@
                             (cat ": " (xar-render-type-in ret-ty-expr "ts" (xar-env-kw env) env2 stbl))
                             ""))
                     (b1 (if (null body) (list nil) body))
-                    (bstr (xar-render-stmts b1 "ret" 1 env2 stbl lang nil)))
+                    (bstr (xar-render-stmts b1 "ret" 1 env2 (xar-t15-pjtr-lambda-tys stbl params "ts") lang nil)))
                (cat "((" pstr ")" rstr " => {\n" bstr "})")))
             (t
              (let* ((typed (or has-ret (xar-any-nonnull-p ptys)))
@@ -1148,7 +1149,7 @@
            (u (xar-lang-unit lang)))
       (xar-lang-case lang
         (xar-fmt-delim "{" "}" pairs u nil 96)
-        (xar-fmt-delim "new Map([" "])" pairs u nil 96)
+        (xar-fmt-delim (if (equal lang "ts") "new Map<any, any>([" "new Map([") "])" pairs u nil 96)
         (xar-fmt-delim "HashMap::from([" "])" pairs u nil 96)))))
 
 ;; Wrap recursive ADT constructor arguments in `Box::new(...)` for Rust enum variants that
@@ -1318,7 +1319,7 @@
            (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)")))
          (cat (xar-wrap-recv v) ".iter().sum()"))))
     ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
-     (cat (xar-wrap-recv (xar-render-expr (car args) env stbl lang)) ".get(" (xar-render-expr (cadr args) env stbl lang) ")"))
+     (xar-t15-pjtr-render-get args env stbl lang))
     ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
     ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_vec_get_or" args env stbl lang))
     ((and (equal hn "list-head-or") (fx= n 2)) (xar-pjtr-m-call-list "al_list_head_or" args env stbl lang))
@@ -1358,8 +1359,8 @@
 ;; Render compound and constructor calls before falling back to the scoped function.
 (def- xar-render-compound-call (expr hd (hn str) args (n i64) env stbl (lang str)) -> str
   (cond
-    ((and (equal hn "car") (fx= n 1)) (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
-    ((and (equal hn "cdr") (fx= n 1)) (cat "tail(" (xar-render-expr (car args) env stbl lang) ")"))
+    ((and (xar-str-eq2 hn "car" "cdr") (fx= n 1))
+     (xar-t15-pjtr-render-carcdr hn (car args) env stbl lang))
     ((and (equal hn "cadr") (fx= n 1)) (cat "head(tail(" (xar-render-expr (car args) env stbl lang) "))"))
     ((and (equal hn "cddr") (fx= n 1)) (cat "tail(tail(" (xar-render-expr (car args) env stbl lang) "))"))
     ((and (equal hn "list") (fx= n 0)) (xar-lit-nil lang))
@@ -1424,10 +1425,12 @@
             (vals (cond
                     ((not (null btv))
                      (xar-rust-clone-bound-args-typed args vals1 stbl nil))
-                    ((and (equal lang "rust") (not (null stbl)) (has stbl "__has_traits")
+                    ((and (equal lang "rust") (not (null stbl))
                           (null (get (xar-env-rmap env) raw-hd))
-                          (bind (tl mlow) (xar-method-trait-in raw-hd env stbl)
-                            (and (not (null tl)) (xar-trait-owns-method-p tl mlow stbl))))
+                          (or (and (has stbl "__has_traits")
+                                   (bind (tl mlow) (xar-method-trait-in raw-hd env stbl)
+                                     (and (not (null tl)) (xar-trait-owns-method-p tl mlow stbl))))
+                              (xar-t15-pjtr-rust-where-fn-p raw-hd env stbl)))
                      (xar-rust-coerce-trait-str-args args vals1 stbl nil))
                     (t vals1))))
        (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100)))))
@@ -1439,11 +1442,18 @@
          (hn (str hd))
          (n (xar-proper-list-len args)))
     (cond
+      ((equal hn "__xar_t15_call") (xar-t15-pjtr-call args env stbl lang))
+      ((and (equal lang "rust") (equal hn "__xar_t15_clone"))
+       (cat (xar-render-expr (car args) env stbl lang) ".clone()"))
+      ((equal hn "__xar_t15_generic") (xar-t15-pjtr-generic args env stbl lang))
       ((and (not (xar-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (let* ((vals0 (xar-render-expr-list args env stbl lang nil))
-              (vals (if (equal lang "rust")
-                      (xar-rust-pack-args vals0 (xar-varfn-call-k hn env stbl lang))
-                      vals0))
+              (vals1 (if (equal lang "rust")
+                       (xar-rust-pack-args vals0 (xar-varfn-call-k hn env stbl lang))
+                       vals0))
+              (vals (if (and (equal lang "rust") (xar-t15-pjtr-rust-where-fn-p hn env stbl))
+                      (xar-rust-coerce-trait-str-args args vals1 stbl nil)
+                      vals1))
               (fn (xar-env-lookup-in-opt hn env stbl lang nil)))
          (cat fn "(" (string-join vals ", ") ")")))
       ((equal hn "quote")
