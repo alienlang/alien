@@ -51,12 +51,13 @@ Names follow the source: `main`, `geo/area` for a function of `(module geo ...)`
 top-level init code, and the label names for runtime code (`rt_alloc`, `_start`, `xa_init_program`).
 
 Every user function gets the line of its definition: a `def`, `struct`, `data` or impl method `def` it names
-directly, the generic function for a trait specialization (`<fn>__xat_<type>`), the owner for a lifted lambda, and the
-last definition when a name is defined twice (the compiler keeps the later one). A function no form names (a `def`
-written by a macro, an impl method on a structured type) takes the line of the form that produced it: function ids
-follow the order of the expanded top-level definitions, so it lies between its named neighbors, and the first
-top-level form between their definitions that is not itself a declaration (the macro call) is its origin (with no
-named successor, the first such form after its named predecessor).
+directly, the generic function for a trait specialization (`<fn>__xat_<type>`), the owner for a lifted lambda (only a
+trailing `.lambda<n>` marks one, so `build.lambdas` and its `build.lambdas.lambda0` are lined at `build.lambdas`, not
+at `build`), and the last definition when a name is defined twice (the compiler keeps the later one). A function no
+form names (a `def` written by a macro, an impl method on a structured type) takes the line of the form that produced
+it: function ids follow the order of the expanded top-level definitions, so it lies between its named neighbors, and
+the first top-level form between their definitions that is not itself a declaration (the macro call) is its origin
+(with no named successor, the first such form after its named predecessor).
 Runtime routines are lined to their definitions in `src/xa_air_rt*.aln` and `src/xa_comp_mod.aln`
 (`(routine "rt_alloc" ...)`, `(label "_start")`, Typed Alien-S `(def rt_... )`) when the compiler runs from a source
 checkout (`<checkout>/build/`), and so are the embedded standard library functions a program pulls in (`pvec-push`,
@@ -276,9 +277,12 @@ Sources are read through their real paths, and the names written into the debug 
 starts with `OLD/`; the first matching map wins. Because the debug info holds absolute paths, a relative `OLD`
 (`build/app`, `.`, `../lib`) is taken relative to the working directory of the build, and `OLD` and the written paths
 are compared in lexically normalized form (`.` and `..` segments resolved, no trailing `/`), so
-`--debug-prefix-map build/app=.` and `--debug-prefix-map "$PWD/build/app=."` are equivalent. Without a map the program paths are absolute, as with C compilers,
-so two checkouts produce different `-g` binaries; with `--debug-prefix-map "$PWD=."` the same source built in
-different directories gives byte-identical binaries, objects and `--link-*` outputs (a regression test checks this).
+`--debug-prefix-map build/app=.` and `--debug-prefix-map "$PWD/build/app=."` are equivalent. Without a map the
+program paths are absolute, as with C compilers, so two checkouts produce different `-g` binaries; with
+`--debug-prefix-map "$PWD=."` (or its relative form `.=.`) the same source built in different directories gives
+byte-identical binaries, objects and `--link-*` outputs (a regression test checks this). Each value splits at its
+first `=`, so `NEW` may contain `=` but `OLD` cannot: when the build directory's path may hold an `=`, write `.=.`,
+because `"$PWD=."` would split inside the directory name and match nothing.
 Runtime file names never depend on the checkout location: run the debugger from the checkout root, or point it there
 (`directory /path/to/alien` in gdb), or map the root to a fixed location (`--debug-prefix-map /path/to/alien=/usr/src/alien`).
 
