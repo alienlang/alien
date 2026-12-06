@@ -756,17 +756,19 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
 
 # CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 # public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
-# input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
-# bit 60, so the content stays in fixnum range.
+# input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+# raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     a0 = xct_arg(args, 0)
     c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), xct_arg(args, 1), ("mode passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), ("offset passed to " + name), where), xct_arg(args, 3), ("polynomial count passed to " + name), where)
+    ms, mfx = xct_rg_read_loop(c2, xct_base_ids(a0), 8, None, True)
     s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    c3 = (xct_viol(c2, (where + ": secret vector length passed to " + name)) if al_truthy(ms) else c2)
     if al_equal(name, "rt_fbip_i64_vec_ntt"):
-        return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, s, True), a0)
+        return (xct_rg_write_loop(c3, xct_base_ids(a0), 16, s, fx), a0)
     else:
-        return (xct_rg_put(c2, site, None, s, True, "i64vec"), xct_ptr_av(site, "i64vec"))
+        return (xct_rg_put(c3, site, None, s, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
 
 # CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
 # rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the

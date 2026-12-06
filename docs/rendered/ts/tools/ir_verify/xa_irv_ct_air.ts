@@ -903,18 +903,20 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
 /**
  * CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
  * public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
- * input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
- * bit 60, so the content stays in fixnum range.
+ * input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+ * raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
  */
 export function xctRtNtt(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
   const a0 = xctArg(args, 0n);
   const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), xctArg(args, 1n), ("mode passed to " + name), where);
   const c2 = xctNeedPub(xctNeedPub(c1, xctArg(args, 2n), ("offset passed to " + name), where), xctArg(args, 3n), ("polynomial count passed to " + name), where);
+  const [ms, mfx] = xctRgReadLoop(c2, xctBaseIds(a0), 8n, null, true);
   const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
+  const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret vector length passed to " + name)) : c2);
   if (al_equal(name, "rt_fbip_i64_vec_ntt")) {
-    return [xctRgWriteLoop(c2, xctBaseIds(a0), 16n, s, true), a0];
+    return [xctRgWriteLoop(c3, xctBaseIds(a0), 16n, s, fx), a0];
   } else {
-    return [xctRgPut(c2, site, null, s, true, "i64vec"), xctPtrAv(site, "i64vec")];
+    return [xctRgPut(c3, site, null, s, fx, "i64vec"), xctPtrAv(site, "i64vec")];
   }
 }
 

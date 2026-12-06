@@ -890,17 +890,23 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
 
 /// CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 /// public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
-/// input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
-/// bit 60, so the content stays in fixnum range.
+/// input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+/// raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 pub fn xct_rt_ntt(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let a0 = xct_arg(args, 0);
     let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), xct_arg(args, 1), concat("mode passed to ", name), where_);
     let c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), concat("offset passed to ", name), where_), xct_arg(args, 3), concat("polynomial count passed to ", name), where_);
+    let (ms, mfx) = xct_rg_read_loop(c2, xct_base_ids(a0), 8, None, true);
     let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
-    if (name == "rt_fbip_i64_vec_ntt") {
-        (xct_rg_write_loop(c2, xct_base_ids(a0), 16, s, true), a0)
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret vector length passed to ", name))
     } else {
-        (xct_rg_put(c2, site, None, s, true, "i64vec"), xct_ptr_av(site, "i64vec"))
+        c2
+    };
+    if (name == "rt_fbip_i64_vec_ntt") {
+        (xct_rg_write_loop(c3, xct_base_ids(a0), 16, s, fx), a0)
+    } else {
+        (xct_rg_put(c3, site, None, s, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
     }
 }
 

@@ -541,18 +541,20 @@
 
 ;; CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 ;; public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
-;; input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
-;; bit 60, so the content stays in fixnum range.
+;; input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+;; raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 (def xct-rt-ntt ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (c1 (xct-need-pub (xct-need-pub c a0 (cat "object pointer passed to " name) where) (xct-arg args 1)
                            (cat "mode passed to " name) where))
          (c2 (xct-need-pub (xct-need-pub c1 (xct-arg args 2) (cat "offset passed to " name) where) (xct-arg args 3)
                            (cat "polynomial count passed to " name) where)))
-    (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids a0) 16 nil t)
-      (if (equal name "rt_fbip_i64_vec_ntt")
-        (values (xct-rg-write-loop c2 (xct-base-ids a0) 16 s t) a0)
-        (values (xct-rg-put c2 site nil s t "i64vec") (xct-ptr-av site "i64vec"))))))
+    (bind (ms mfx) (xct-rg-read-loop c2 (xct-base-ids a0) 8 nil t)
+      (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids a0) 16 nil t)
+        (let ((c3 (if ms (xct-viol c2 (cat where ": secret vector length passed to " name)) c2)))
+          (if (equal name "rt_fbip_i64_vec_ntt")
+            (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 s fx) a0)
+            (values (xct-rg-put c3 site nil s fx "i64vec") (xct-ptr-av site "i64vec"))))))))
 
 ;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
 ;; rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
