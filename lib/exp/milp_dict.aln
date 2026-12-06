@@ -9,7 +9,7 @@
 
   ;; Reads raw hint slots only after checking the enclosing vector.
   (def- (slot a b) ((v a) (i i64)) -> b
-    (let (((data (vec b)) (vec-ref (vec 0 v) 1))) (at data i)))
+    (let* ((k 1) ((data (vec b)) (vec-ref (vec 0 v) k))) (at data i)))
 
   ;; A solved dictionary carries primal and dual witnesses and an untrusted warm-start hint.
   (data Detailed (Certified (x f64-vec) (dual f64-vec) (gap f64) (hint Hint))

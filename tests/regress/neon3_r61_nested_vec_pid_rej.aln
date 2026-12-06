@@ -1,0 +1,92 @@
+;; regress: modes=o1,noa64
+;; Neon-3 R61 LOW-1 & `xa_comp_types_apply` conflict-preservation negative regressions:
+;; - LOW-1 strict (1..6): nested heterogeneous vector literal `-with-` updates across `BoxT`, 3-level `BoxT`, `PairT`,
+;;   `BoxPair`, and `BoxFut` preserve `(pid i64)` (bad `"s"` send rejected at `send`) and reject `(pid str)` conflicts.
+;; - `xa_comp_types_apply` both sides (7..9):
+;;   7. Branch side (`xa-gtyp-strict-pid-chk-erasure`): monomorphic strict callee `use-pid-fn` rejects contravariant
+;;      `(fn (pid) i64)` where `(fn ((pid i64)) i64)` is expected.
+;;   8. Main `e4fcef41` side (`xa-gtyp-chk-any-args` in `xa-gtyp-apcv-plain`): `--xao-cache` compile calling unannotated
+;;      XAO extern `xa-std-proper-list-p` on `pure-g` rejects negative effect-claim erasure directly inside `apcv-plain`.
+;;   9. Main `e4fcef41` side (`xa-gtyp-apcv-mono` parity): whole-program compile of the same program rejects identically.
+
+;; 7 strict-mode rejection programs (LOW-1 1..6 + `xa_comp_types_apply` strict-pid erasure 7).
+(def- r61-strict-rej-srcs ()
+  (list
+    ;; 1. L14i: BoxT nested vec keeps (pid i64), rejects bad "s" send
+    "(struct (BoxT a) (t (tuple i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (boxt-with-t (make-boxt (vec 1 (vec 2 (self)))) (vec 1 (vec 2 p))))) (progn (send (vec-ref (vec-ref (boxt-t b) 1) 1) \"s\") 0)))\n(def main () -> i64 0)\n"
+    ;; 2. L14l_bad: 3-level BoxT nested vec keeps (pid i64), rejects bad "s" send
+    "(struct (BoxT a) (t (tuple i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (boxt-with-t (make-boxt (vec 1 (vec 2 (vec 3 (self))))) (vec 1 (vec 2 (vec 3 p)))))) (progn (send (vec-ref (vec-ref (vec-ref (boxt-t b) 1) 1) 1) \"s\") 0)))\n(def main () -> i64 0)\n"
+    ;; 3. L14m_bad: PairT nested vec keeps (pid i64), rejects bad "s" send
+    "(struct (PairT a) (seed a) (tup (tuple i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (pairt-with-tup (make-pairt (vec 2 (self)) (vec 1 (vec 2 (self)))) (vec 1 (vec 2 p))))) (progn (send (vec-ref (vec-ref (pairt-tup b) 1) 1) \"s\") 0)))\n(def main () -> i64 0)\n"
+    ;; 4. L14n_bad: BoxPair nested vec keeps (pid i64), rejects bad "s" send
+    "(struct (BoxPair a) (pr (pair i64 a)))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (boxpair-with-pr (make-boxpair (cons 1 (vec 2 (self)))) (cons 1 (vec 2 p))))) (progn (send (vec-ref (cdr (boxpair-pr b)) 1) \"s\") 0)))\n(def main () -> i64 0)\n"
+    ;; 5. L14o_bad: BoxFut nested vec keeps (pid i64), rejects bad "s" send
+    "(struct (BoxFut a) (f (future a)))\n(def bad ((p (pid i64))) -> i64 !actors (let* ((s (self)) (b (boxfut-with-f (make-boxfut (future (vec 2 s))) (future (vec 2 p))))) (progn (send (vec-ref (force (boxfut-f b)) 1) \"s\") 0)))\n(def main () -> i64 0)\n"
+    ;; 6. L14j: BoxT nested vec conflicting (pid str) vs (pid i64) rejects at boxt-with-t
+    "(struct (BoxT a) (t (tuple i64 a)))\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (let ((b (boxt-with-t (make-boxt (vec 1 (vec 2 q))) (vec 1 (vec 2 p))))) 0))\n(def main () -> i64 0)\n"
+    ;; 7. xa_comp_types_apply branch side: strict-pid erasure on monomorphic callee use-pid-fn
+    "(def (mk-sink a) ((x a)) -> (fn (a) i64) (lambda ((y a)) -> i64 0))\n(def use-pid-fn ((f (fn ((pid i64)) i64)) (p (pid i64))) -> i64 !dyn (f p))\n(def bad ((p (pid i64))) -> i64 (!actors !dyn) (let ((g (mk-sink (self)))) (use-pid-fn g p)))\n(def main () -> i64 0)\n"))
+
+;; Program exercising `xa_comp_types_apply` main `e4fcef41` `xa-gtyp-chk-any-args` in `apcv-plain` (`--xao-cache`) and `apcv-mono`.
+(def- r61-apcv-plain-src () -> str
+  (cat "(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))\n"
+    "(def main () -> i64 (progn (xa-std-proper-list-p pure-g) 0))\n"))
+
+;; Extract `Type error in <fn>: ` message body or `ok` when compilation succeeds.
+(def- r61-verdict ((out str)) -> str
+  (let ((i (string-find out "Type error in " 0)))
+    (if (fx< i 0)
+      (if (fx< (string-find out "rror" 0) 0) "ok" "other-error")
+      (let* ((c (string-find out ": " i))
+             (nl (string-find out "\n" i)))
+        (sub out (fx+ c 2) (if (fx< nl 0) (len out) nl))))))
+
+;; Compile one program via `alien-compiler` in strict (`strict-p` = `t`) or gradual (`nil`) mode.
+(def- r61-run-one ((src str) (p str) (b str) (strict-p bool)) -> str (!fs !exec)
+  (let* ((_w (write-file p src))
+         (args (if strict-p
+                 (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" p "--out-elf" b)
+                 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" p "--out-elf" b)))
+         (r (sys-exec args ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (r61-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Compile one program via `--xao-cache` (exercising `xa-gtyp-apcv-plain` on `std_` externs) and clean up its temp dir.
+(def- r61-run-xao ((src str) (ts str)) -> str (!fs !exec)
+  (let* ((d (cat "/tmp/alien_neon3_r61_xao_" ts))
+         (xc (cat d "/xc"))
+         (p (cat d "/p.aln"))
+         (b (cat d "/p.bin"))
+         (_m1 (sys-exec (list "/bin/mkdir" "-m" "700" "-p" xc) ""))
+         (_w (write-file p src))
+         (r (sys-exec
+              (list "./build/alien" "--xao-cache" xc "--xao-linker" "./build/alien-link" "--compiler"
+                    "./build/alien-compiler" "--file" p "--bin" b)
+              ""))
+         (_rm (sys-exec (list "/bin/rm" "-rf" d) "")))
+    (if (fx= (car r) 0)
+      "ok"
+      (r61-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Run all strict rejection programs in order.
+(def- r61-strict-loop (srcs (i i64) (ts str) acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((base (cat "/tmp/alien_neon3_r61_s_" ts "_" (str i)))
+           (v (r61-run-one (car srcs) (cat base ".aln") (cat base ".bin") t)))
+      (r61-strict-loop (cdr srcs) (fx+ i 1) ts (cons v acc)))))
+
+;; Verify all 9 LOW-1 and `xa_comp_types_apply` both-sides negative shapes reject with exact diagnostics.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (ap-src (r61-apcv-plain-src))
+         (base-g (cat "/tmp/alien_neon3_r61_g_" ts)))
+    (list
+      (r61-strict-loop (r61-strict-rej-srcs) 0 ts nil)
+      (r61-run-xao ap-src ts)
+      (r61-run-one ap-src (cat base-g ".aln") (cat base-g ".bin") nil))))

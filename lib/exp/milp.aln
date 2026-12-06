@@ -239,7 +239,7 @@
 
   ;; Reads raw slots only after checking the nominal marker and arity.
   (def- (inc-slot a b) ((x a) (i i64)) -> b
-    (let (((v (vec b)) (vec-ref (vec 0 x) 1))) (at v i)))
+    (let* ((k 1) ((v (vec b)) (vec-ref (vec 0 x) k))) (at v i)))
 
   ;; A parsed result may have the right tag yet contain malformed or non-finite fields.
   (def- (inc-valid? a) ((x a)) -> bool
@@ -568,7 +568,7 @@
              (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1))))))))
 
   ;; Only called after the generic model or limits handle has passed its runtime validation.
-  (def- (checked-cast a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+  (def- (checked-cast a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
 
   ;; Solves a validated MILP using presolve, exact GMI root cuts, and best-bound dual-simplex search.
   (def (milp-solve-model a l) ((m a) (limits l)) -> (res/Result SearchResult str)

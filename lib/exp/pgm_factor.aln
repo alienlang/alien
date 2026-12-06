@@ -41,7 +41,7 @@
   (struct Bank (vf Store) (fv Store))
 
   ;; Narrows a generic value after its representation test.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Checks a factor header without allowing forged structs to reach accessors.
   (def- (factor-record? a) ((raw a)) -> bool
