@@ -1236,6 +1236,7 @@ func xatCompilerModules() any {
 		"xa_air_rt_x64_tmpl_pal",
 		"xa_air_opt",
 		"xa_air_opt_airh",
+		"xa_air_opt_sroa",
 		"xa_air_opt_airl_a",
 		"xa_air_opt_licm",
 		"xa_air_opt_loop",
