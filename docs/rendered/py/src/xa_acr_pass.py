@@ -1241,11 +1241,12 @@ def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, valtbl, rets, preempt_p
         return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, valtbl, rets, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
 
 # Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-# Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-# safepoint, so no in-place proof may cross it.
+# Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+# writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+# ownership proof made before it.
 # local
 def xa_acr_p_proc_fn(fn0, user_fns, preempt_p, poll_inst):
-    fn = (xa_air_pwf_uncarry_fn(fn0) if al_truthy(preempt_p) else fn0)
+    fn = (xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0)) if al_truthy(preempt_p) else fn0)
     fname = xa_air_fn_name(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)

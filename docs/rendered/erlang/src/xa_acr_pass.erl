@@ -1411,12 +1411,13 @@ xa_acr_p_proc_blks(Blocks, I, Nb, FnName, UserFns, Valtbl, Rets, PreemptP, Heade
     end.
 
 %% Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-%% Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-%% safepoint, so no in-place proof may cross it.
+%% Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+%% writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+%% ownership proof made before it.
 % local
 xa_acr_p_proc_fn(Fn0, UserFns, PreemptP, PollInst) ->
     Fn = case al_truthy(PreemptP) of
-        true -> xa_air_pwf_uncarry_fn(Fn0);
+        true -> xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(Fn0));
         false -> Fn0
     end,
     Fname = xa_air_fn_name(Fn),

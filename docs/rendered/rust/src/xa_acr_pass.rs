@@ -1325,11 +1325,16 @@ fn xa_acr_p_proc_blks(blocks: Val, i: Val, nb: Val, fn_name: Val, user_fns: Val,
 }
 
 /// Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-/// Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-/// safepoint, so no in-place proof may cross it.
+/// Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+/// writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+/// ownership proof made before it.
 // local
 fn xa_acr_p_proc_fn(fn0: Val, user_fns: Val, preempt_p: Val, poll_inst: Val) -> Val {
-    let fn_ = (if al_truthy(&(preempt_p)) { xa_air_pwf_uncarry_fn(fn0) } else { fn0 });
+    let fn_ = if al_truthy(&(preempt_p)) {
+        xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0))
+    } else {
+        fn0
+    };
     let fname = xa_air_fn_name(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
