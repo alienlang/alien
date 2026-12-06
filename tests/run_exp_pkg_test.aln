@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff] ...
 ;;;   (default: all)
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
@@ -154,6 +154,7 @@
 ;;;         pyarrow; Python from ALIEN_PYTHON_BIN or PATH).
 ;;;   fft      exp.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
+;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   stats    exp.stats / exp.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
 ;;;   combopt  exp.flow, exp.assign, and exp.milp strict zero-caps compiles, certificate and exhaustive oracles,
 ;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
@@ -2476,6 +2477,60 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_linalg" "tests/exp_linalg_test.aln")))
 
+;; Runs a compiled pure oracle under a deadline and checks the whole stdout transcript.
+(def- autodiff-hash ((repo-dir str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "60") argv) "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ALL_TESTS_PASSED"))
+      (let ((h (sh/exec-cmd (list "sha256sum") (at r 1))))
+        (if (fx= (at h 0) 0) (s/trim (at h 1)) ""))
+      "")))
+
+;; Compiles a transcript binary without using a JIT status line as part of the digest.
+(def- autodiff-build ((repo-dir str) (alien str) (flags (list str)) (bin str)) -> bool !exec
+  (let ((r (sh/exec-in-dir repo-dir nil (append (cons alien flags)
+             (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_autodiff_test.aln" "--bin" bin)) "")))
+    (fx= (at r 0) 0)))
+
+;; Compares exact native and AArch64 SHA-256 transcript values, including a 64 KiB heap.
+(def- autodiff-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (cond
+    ((null (sh/which "sha256sum")) (progn (print "[SKIP] exp_autodiff SHA-256 parity: sha256sum not found") tally))
+    ((null (sh/which "timeout")) (progn (print "[SKIP] exp_autodiff SHA-256 parity: timeout not found") tally))
+    (t
+     (let* ((o1 (sh/path-join tmp-dir "autodiff_o1"))
+            (o2 (sh/path-join tmp-dir "autodiff_o2"))
+            (arm (sh/path-join tmp-dir "autodiff_a64"))
+            (qemu (sh/find-qemu-aarch64))
+            (d1 (if (autodiff-build repo-dir alien (list "-O1") o1)
+                  (autodiff-hash repo-dir (list o1 "--call" "main")) ""))
+            (built (autodiff-build repo-dir alien (list "-O2") o2))
+            (d2 (if built (autodiff-hash repo-dir (list o2 "--call" "main")) ""))
+            (dg (if built (autodiff-hash repo-dir (list o2 "--gc-size" "65536" "--call" "main")) ""))
+            (da
+              (cond
+                ((null qemu) d1)
+                ((autodiff-build repo-dir alien (list "-O2" "--target" "aarch64-linux") arm)
+                 (autodiff-hash repo-dir (list qemu arm "--call" "main")))
+                (t ""))))
+       (if (null qemu) (print "[SKIP] exp_autodiff SHA-256 AArch64: qemu-aarch64 not found") nil)
+       (if (and (not (equal d1 "")) (equal d1 d2) (equal d1 dg) (equal d1 da))
+         (progn (print (cat "[PASS] exp_autodiff SHA-256 parity " d1)) (cons (fx+ (car tally) 1) (cdr tally)))
+         (progn (print (cat "[FAIL] exp_autodiff SHA-256 parity: " d1 " | " d2 " | " dg " | " da))
+           (cons (car tally) (fx+ (cdr tally) 1))))))))
+
+;; Strict module builds, exact transcript parity, and a bounded edge corpus in both -O2 modes.
+(def- run-autodiff ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir (list "autodiff_rules" "autodiff" "autodiff_rev" "nlsq_linear" "nlsq"))
+    (run-modes repo-dir alien "exp_autodiff analytic and solver oracles" "tests/exp_autodiff_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (autodiff-parity repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_autodiff 54,000 randomized edge cases" "tests/exp_autodiff_edge_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (list 'o2 'o2gc))
+    (run-modes repo-dir alien "exp_autodiff review regressions" "tests/exp_autodiff_review_test.aln"
+      (list "--strict-types" "--caps" "none") "AUTODIFF_REVIEW_OK" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_autodiff_review" "tests/exp_autodiff_review_test.aln" "AUTODIFF_REVIEW_OK")))
+
 ;; Generates a pure cross-check against live numerical libraries without making them test dependencies.
 (def run-stats-oracle (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
@@ -3550,7 +3605,8 @@
          (t55 (if (or all-p (equal section "pdf")) (run-pdf repo-dir alien tmp-dir t54) t54))
          (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55))
          (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
-         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57))
+         (t57a (if (or all-p (equal section "autodiff")) (run-autodiff repo-dir alien tmp-dir t57) t57))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57a) t57a))
          (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58) t58))
          (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58b) t58b))
          (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59))
@@ -3882,7 +3938,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio"))
 
@@ -3956,7 +4012,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
