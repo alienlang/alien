@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 10 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 11 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -157,4 +157,16 @@ def xa_gtyp_join_any_claim(d1, d2, subst):
         return d1
     else:
         return None
+
+# Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+# under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+def xa_gtyp_or_refine_mem(bn, m):
+    if (al_equal(bn, "fixnump") and (al_equal(m, "int") or al_equal(m, "num"))):
+        return "i64"
+    elif (al_equal(bn, "integerp") and al_equal(m, "num")):
+        return "int"
+    elif (al_equal(bn, "f64p") and al_equal(m, "num")):
+        return "f64"
+    else:
+        return m
 

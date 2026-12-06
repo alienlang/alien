@@ -451,7 +451,7 @@
   (if (null ms)
     (reverse acc)
     (xa-gtyp-or-filter-may bn (cdr ms)
-      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (car ms) acc) acc))))
+      (if (xa-gtyp-pred-kind-may-p bn (xa-gtyp-member-kind (car ms))) (cons (xa-gtyp-or-refine-mem bn (car ms)) acc) acc))))
 
 ;; Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
 (def xa-gtyp-or-filter-keep (bn ms acc)
@@ -592,7 +592,6 @@
                  (and (equal bn "f64p") (equal inner "f64"))
                  (and (equal bn "numberp") (or (equal inner "i64") (equal inner "int")))
                  (and (equal bn "integerp") (or (equal inner "i64") (equal inner "int")))
-                 (and (equal bn "fixnump") (equal inner "i64"))
                  (and (equal bn "symbolp") (equal inner "sym"))
                  (and (equal bn "slicep") (equal inner "slice"))
                  (and (equal bn "strbufp") (equal inner "strbuf"))

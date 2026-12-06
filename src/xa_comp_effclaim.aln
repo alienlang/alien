@@ -91,3 +91,12 @@
     ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst)) d2)
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
+
+;; Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+;; under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+(def xa-gtyp-or-refine-mem (bn m)
+  (cond
+    ((and (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
+    ((and (equal bn "integerp") (equal m "num")) "int")
+    ((and (equal bn "f64p") (equal m "num")) "f64")
+    (t m)))
