@@ -26153,7 +26153,7 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("ffi-ptr-null?") {
         let p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?");
         (p == 0)
-    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
+    } else if __xar_case_k == sym("ffi-ptr-add") || __xar_case_k == sym("ffi-read-bytes") || __xar_case_k == sym("ffi-write-bytes") || __xar_case_k == sym("ffi-read-str") || __xar_case_k == sym("ffi-read-cstr") || __xar_case_k == sym("ffi-read-i64") || __xar_case_k == sym("ffi-write-i64") || __xar_case_k == sym("ffi-read-f64") || __xar_case_k == sym("ffi-write-f64") || __xar_case_k == sym("ffi-find-json-special") || __xar_case_k == sym("ffi-skip-json-ws") || __xar_case_k == sym("ffi-read-u8") || __xar_case_k == sym("ffi-write-u8") || __xar_case_k == sym("ffi-memcpy") || __xar_case_k == sym("ffi-memset") || __xar_case_k == sym("ffi-span-eq") || __xar_case_k == sym("ffi-copy-at") || __xar_case_k == sym("ffi-scan-copy-json-str") || __xar_case_k == sym("ffi-parse-i64-to") || __xar_case_k == sym("ffi-read-f64-vec") || __xar_case_k == sym("ffi-read-f64-vec-into!") || __xar_case_k == sym("ffi-write-f64-vec") || __xar_case_k == sym("ffi-read-i64-vec") || __xar_case_k == sym("ffi-write-i64-vec") || __xar_case_k == sym("ffi-f64-dot-ptr") || __xar_case_k == sym("ffi-f64-dot-norm-ptr") || __xar_case_k == sym("ffi-alloc-buf") || __xar_case_k == sym("ffi-free-buf") {
         xae_raise(concat("FFI error: cannot execute foreign memory builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
     } else if __xar_case_k == sym("sys-fd-read-ptr") || __xar_case_k == sym("sys-fd-read-exact-ptr") || __xar_case_k == sym("sys-fd-write-ptr") || __xar_case_k == sym("sys-fd-read-bytes") || __xar_case_k == sym("sys-fd-write-bytes") {
         xae_raise(concat("IO error: cannot execute raw-fd I/O builtin '", bname.to_string(), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -26786,6 +26786,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("ffi-write-f64"),
         sym("ffi-span-eq"),
         sym("ffi-copy-at"),
+        sym("ffi-scan-copy-json-str"),
+        sym("ffi-parse-i64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),
@@ -26889,6 +26891,8 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("ffi-write-f64"),
         sym("ffi-span-eq"),
         sym("ffi-copy-at"),
+        sym("ffi-scan-copy-json-str"),
+        sym("ffi-parse-i64-to"),
         sym("ffi-read-u8"),
         sym("ffi-write-u8"),
         sym("ffi-memcpy"),

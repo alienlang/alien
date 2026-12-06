@@ -230,7 +230,8 @@
       (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_copy_at")
       (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
       (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
-      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")))
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).

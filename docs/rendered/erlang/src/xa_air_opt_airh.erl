@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_h_op_facts/2, xa_air_opt_h_seed_params/2, xa_air_opt_h_all_done_p/2, xa_air_opt_h_inter_preds_fm/3, xa_air_opt_h_inter_preds_chk/3, xa_air_opt_h_edge_param_facts/4, xa_air_opt_h_inter_param_maps/4, xa_air_opt_h_collect_in_param_facts/5, xa_air_opt_h_apply_edge_pfacts/3, xa_air_opt_h_add_carcdr_parents/4, xa_air_opt_h_branch_edge_fact/5, xa_air_opt_h_type_facts/2, xa_air_opt_h_eq_edge_facts/4, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_rt_proven_fact/1, xa_air_opt_h_def_proven_fact/2, xa_air_opt_h_chk_key/2, xa_air_opt_h_b1_fold_inst/4, xa_air_opt_h_op_int_const/2, xa_air_opt_h_op_small_const_p/2, xa_air_opt_h_op_shr1_p/2, xa_air_opt_h_inter_sb_loop/4, xa_air_opt_h_inter_sb/2, xa_air_opt_h_inter_preds_meta/3, xa_air_opt_h_fix2_op_p/1, xa_air_opt_h_enrich_consumer/4, xa_air_opt_h_filter_ir_facts/2, xa_air_opt_h_attach_param_facts/4, xa_air_opt_h_has_backedge_p/3, xa_air_opt_h_find_lh_bparams/6, xa_air_opt_h_lh_scan_insts/8, xa_air_opt_h_lh_scan_rpo/10, xa_air_opt_h_filter_pm_loop/3, xa_air_opt_h_lh_update_all/7, xa_air_opt_h_lh_fixpoint/9, xa_air_opt_h_has_handler_in_edge_p/1, xa_air_opt_h_edge_live_p/3, xa_air_opt_h_live_preds/4, xa_air_opt_h_live_in_edges/4, xa_air_opt_h_decided_succ/2, xa_air_opt_h_merge_blks/5, xa_air_opt_h_cfg_loop/8, xa_air_opt_h_any_backedge_p/3, xa_air_opt_h_facts_with_rpo/2, xa_air_opt_h_facts_core/2, xa_air_opt_h_facts/1, xa_air_opt_h_resolve_cval/2, xa_air_opt_h_eval_eq/3, xa_air_opt_h_eval_fx_bin/3, xa_air_opt_h_eval_fx_cmp/3, xa_air_opt_h_eval_gen_arith/3, xa_air_opt_h_cfold_vec_read/3, xa_air_opt_h_cfold_insts/7, xa_air_opt_facts_del_unique/1, xa_air_opt_cfold_term/2, xa_air_opt_h_cfold_rpo_loop/5, xa_air_opt_h_cfold_with_rpo/4, xa_air_opt_h_cfold_core/2, xa_air_opt_h_cfold/1, xa_air_opt_h_dce/1, xa_air_opt_h_inline_fn_forbidden_attr_p/1, xa_air_opt_h_inline_dsts_unique_p/2, xa_air_opt_h_inline_params_ok_p/2, xa_air_opt_h_inline_data_ok_p/2, xa_air_opt_h_inline_leaf_rt_p/1, xa_air_opt_h_inline_call_rt_ok_p/7, xa_air_opt_h_inline_inst_ok_p/4, xa_air_opt_h_inline_insts_ok_p/6, xa_air_opt_h_inline_term_ok_p/4, xa_air_opt_h_inline_term_refs_valid_p/2, xa_air_opt_h_inline_entry_has_pred_p/4, xa_air_opt_h_inline_dfs_acyclic/4, xa_air_opt_h_inline_acyclic_all_p/5, xa_air_opt_h_inline_acyclic_p/2, xa_air_opt_h_inline_multi_blks_ok_p/10, xa_air_opt_h_inline_callee_ok_p/2, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_inline_build_cands/3, xa_air_opt_h_inline_args_match_p/3, xa_air_opt_h_inline_dsts_match_p/2, xa_air_opt_h_inline_subst_op/2, xa_air_opt_h_inline_subst_ops/3, xa_air_opt_h_inline_rename_fact/2, xa_air_opt_h_inline_rename_facts/3, xa_air_opt_h_inline_bind_params/9, xa_air_opt_h_inline_rename_dsts/8, xa_air_opt_h_inline_clone_insts/9, xa_air_opt_h_inline_bind_rets/6, xa_air_opt_h_inline_count_insts_blks/4, xa_air_opt_h_inline_seed_bnames/4, xa_air_opt_h_inline_alloc_bnames/6, xa_air_opt_h_inline_rename_bparams/6, xa_air_opt_h_inline_rewrite_blk_ref/3, xa_air_opt_h_inline_rewrite_term_op/3, xa_air_opt_h_inline_rewrite_term_ops/4, xa_air_opt_h_inline_clone_term/5, xa_air_opt_h_inline_clone_blks_rpo/11, xa_air_opt_h_inline_post_params/3, xa_air_opt_h_inline_insts/23, xa_air_opt_h_inline_rpo_loop/16, xa_air_opt_vec_to_rev_list/4, xa_air_opt_h_inline_append_extra/4, xa_air_opt_h_inline_fn/2, xa_air_opt_h_inline_fns_loop/5, xa_air_opt_h_tc_devirt_ok_p/1, xa_air_opt_h_tc_devirt_blk/6, xa_air_opt_h_tc_devirt_fn_loop/10, xa_air_opt_h_tc_devirt_fn/2, xa_air_opt_h_tc_devirt_fns_loop/5, xa_air_opt_h_inline_local_fns/2, xa_air_opt_h_known_clo_origin/2, xa_air_opt_h_known_clo_call/3, xa_air_opt_h_known_clo_attrs_p/1, xa_air_opt_h_known_clo_inst/3, xa_air_opt_h_known_clo_term/3, xa_air_opt_h_known_clo_insts/7, xa_air_opt_h_scalar_tail_target/2, xa_air_opt_h_scalar_tail_term/2, xa_air_opt_h_known_clo_blks/6, xa_air_opt_h_known_clo_dead_p/3, xa_air_opt_h_known_clo_live_insts/6, xa_air_opt_h_known_clo_live_blks/6, xa_air_opt_h_known_clo_fn/2, xa_air_opt_h_known_clo_targets/2, xa_air_opt_h_known_clo_fns/3, xa_air_opt_h_known_clo_local/1, xa_air_opt_h_inline_m4b_fns/2, xa_air_opt_h_inline_mod/1, xa_air_opt_h_build_pt_map/4, xa_air_opt_h_passthru_core/1, xa_air_opt_h_pre_blkidx/4, xa_air_opt_h_fn_with_literals/2, xa_air_opt_h_fn/1, xa_air_opt_h_refold/2, xa_air_opt_h_refold_loop/5, xa_air_opt_h_term_folded_p/4, xa_air_opt_h_fns_loop/3, xa_air_opt_h_mod_opts/2, xa_air_opt_h_mod/1]).
+-export([xa_air_opt_h_op_facts/2, xa_air_opt_h_seed_params/2, xa_air_opt_h_all_done_p/2, xa_air_opt_h_inter_preds_fm/3, xa_air_opt_h_inter_preds_chk/3, xa_air_opt_h_edge_param_facts/4, xa_air_opt_h_inter_param_maps/4, xa_air_opt_h_collect_in_param_facts/5, xa_air_opt_h_apply_edge_pfacts/3, xa_air_opt_h_add_carcdr_parents/4, xa_air_opt_h_branch_edge_fact/5, xa_air_opt_h_type_facts/2, xa_air_opt_h_eq_edge_facts/4, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_rt_proven_fact/1, xa_air_opt_h_def_proven_fact/2, xa_air_opt_h_chk_key/2, xa_air_opt_h_b1_fold_inst/4, xa_air_opt_h_op_int_const/2, xa_air_opt_h_op_small_const_p/2, xa_air_opt_h_op_shr1_p/2, xa_air_opt_h_inter_sb_loop/4, xa_air_opt_h_inter_sb/2, xa_air_opt_h_inter_preds_meta/3, xa_air_opt_h_fix2_op_p/1, xa_air_opt_h_enrich_consumer/4, xa_air_opt_h_filter_ir_facts/2, xa_air_opt_h_attach_param_facts/4, xa_air_opt_h_has_backedge_p/3, xa_air_opt_h_find_lh_bparams/6, xa_air_opt_h_lh_scan_insts/8, xa_air_opt_h_lh_scan_rpo/10, xa_air_opt_h_filter_pm_loop/3, xa_air_opt_h_lh_update_all/7, xa_air_opt_h_lh_fixpoint/9, xa_air_opt_h_has_handler_in_edge_p/1, xa_air_opt_h_edge_live_p/3, xa_air_opt_h_live_preds/4, xa_air_opt_h_live_in_edges/4, xa_air_opt_h_decided_succ/2, xa_air_opt_h_merge_blks/5, xa_air_opt_h_cfg_loop/8, xa_air_opt_h_any_backedge_p/3, xa_air_opt_h_facts_with_rpo/2, xa_air_opt_h_facts_core/2, xa_air_opt_h_facts/1, xa_air_opt_h_resolve_cval/2, xa_air_opt_h_eval_eq/3, xa_air_opt_h_eval_fx_bin/3, xa_air_opt_h_eval_fx_cmp/3, xa_air_opt_h_eval_gen_arith/3, xa_air_opt_h_cfold_vec_read/3, xa_air_opt_h_cfold_insts/7, xa_air_opt_facts_del_unique/1, xa_air_opt_cfold_term/2, xa_air_opt_h_cfold_rpo_loop/5, xa_air_opt_h_cfold_with_rpo/4, xa_air_opt_h_cfold_core/2, xa_air_opt_h_cfold/1, xa_air_opt_h_dce/1, xa_air_opt_h_inline_fn_forbidden_attr_p/1, xa_air_opt_h_inline_dsts_unique_p/2, xa_air_opt_h_inline_params_ok_p/2, xa_air_opt_h_inline_data_ok_p/2, xa_air_opt_h_inline_leaf_rt_p/1, xa_air_opt_h_inline_dir_call_ok_p/8, xa_air_opt_h_inline_call_rt_ok_p/7, xa_air_opt_h_inline_inst_ok_p/5, xa_air_opt_h_inline_insts_ok_p/7, xa_air_opt_h_inline_term_ok_p/5, xa_air_opt_h_inline_term_refs_valid_p/2, xa_air_opt_h_inline_entry_has_pred_p/4, xa_air_opt_h_inline_dfs_acyclic/4, xa_air_opt_h_inline_acyclic_all_p/5, xa_air_opt_h_inline_acyclic_p/2, xa_air_opt_h_inline_multi_blks_ok_p/11, xa_air_opt_h_inline_callee_ok_p/2, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_inline_build_cands/3, xa_air_opt_h_inline_args_match_p/3, xa_air_opt_h_inline_dsts_match_p/2, xa_air_opt_h_inline_subst_op/2, xa_air_opt_h_inline_subst_ops/3, xa_air_opt_h_inline_rename_fact/2, xa_air_opt_h_inline_rename_facts/3, xa_air_opt_h_inline_bind_params/9, xa_air_opt_h_inline_rename_dsts/8, xa_air_opt_h_inline_clone_insts/9, xa_air_opt_h_inline_bind_rets/6, xa_air_opt_h_inline_count_insts_blks/4, xa_air_opt_h_inline_seed_bnames/4, xa_air_opt_h_inline_alloc_bnames/6, xa_air_opt_h_inline_rename_bparams/6, xa_air_opt_h_inline_rewrite_blk_ref/3, xa_air_opt_h_inline_rewrite_term_op/3, xa_air_opt_h_inline_rewrite_term_ops/4, xa_air_opt_h_inline_clone_term/5, xa_air_opt_h_inline_tc_fresh_dsts/8, xa_air_opt_h_inline_clone_term_tc/9, xa_air_opt_h_inline_clone_blks_rpo/11, xa_air_opt_h_inline_blk_tc_targets_p/2, xa_air_opt_h_inline_callee_tc_safe_p/4, xa_air_opt_h_inline_clone_blks_rpo_tc/12, xa_air_opt_h_inline_post_params/3, xa_air_opt_h_inline_insts/23, xa_air_opt_h_inline_rpo_loop/16, xa_air_opt_vec_to_rev_list/4, xa_air_opt_h_inline_append_extra/4, xa_air_opt_h_inline_fn/2, xa_air_opt_h_inline_fns_loop/5, xa_air_opt_h_fn_insts_have_call_p/3, xa_air_opt_h_fn_blk_has_call_site_p/1, xa_air_opt_h_fn_leaf_only_blks/3, xa_air_opt_h_fn_leaf_only_p/1, xa_air_opt_h_tc_devirt_ok_p/1, xa_air_opt_h_tc_devirt_blk/6, xa_air_opt_h_tc_devirt_fn_loop/10, xa_air_opt_h_tc_devirt_fn/2, xa_air_opt_h_tc_devirt_fns_loop/5, xa_air_opt_h_inline_local_fns/2, xa_air_opt_h_known_clo_origin/2, xa_air_opt_h_known_clo_call/3, xa_air_opt_h_known_clo_attrs_p/1, xa_air_opt_h_known_clo_inst/3, xa_air_opt_h_known_clo_term/3, xa_air_opt_h_known_clo_insts/7, xa_air_opt_h_scalar_tail_target/2, xa_air_opt_h_scalar_tail_term/2, xa_air_opt_h_known_clo_blks/6, xa_air_opt_h_known_clo_dead_p/3, xa_air_opt_h_known_clo_live_insts/6, xa_air_opt_h_known_clo_live_blks/6, xa_air_opt_h_known_clo_fn/2, xa_air_opt_h_known_clo_targets/2, xa_air_opt_h_known_clo_fns/3, xa_air_opt_h_known_clo_local/1, xa_air_opt_h_inline_m4b_fns/2, xa_air_opt_h_inline_mod/1, xa_air_opt_h_build_pt_map/4, xa_air_opt_h_passthru_core/1, xa_air_opt_h_pre_blkidx/4, xa_air_opt_h_fn_with_literals/2, xa_air_opt_h_fn/1, xa_air_opt_h_refold/2, xa_air_opt_h_refold_loop/5, xa_air_opt_h_term_folded_p/4, xa_air_opt_h_fns_loop/3, xa_air_opt_h_mod_opts/2, xa_air_opt_h_mod/1]).
 
 %% Retrieves known facts for an AIR-H operand from the fact-map or directly from immediate tags.
 xa_air_opt_h_op_facts(Opnd, Fm) ->
@@ -384,7 +384,9 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                 (Rtn =:= "rt_ffi_memset") orelse
                 (Rtn =:= "rt_ffi_find_json_special") orelse
                 (Rtn =:= "rt_ffi_skip_json_ws") orelse
-                (Rtn =:= "rt_ffi_copy_at")) of
+                (Rtn =:= "rt_ffi_copy_at") orelse
+                (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
+                (Rtn =:= "rt_ffi_parse_i64_to")) of
                 true -> "fix";
                 false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
                     (Rtn =:= "rt_ffi_write_u8") orelse
@@ -2894,7 +2896,73 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
                 (RtName =:= "rt_ffi_read_u8") orelse
                 (RtName =:= "rt_ffi_write_u8") orelse
                 (RtName =:= "rt_ffi_write_i64") orelse
-                (RtName =:= "rt_ffi_write_f64"))
+                (RtName =:= "rt_ffi_write_f64") orelse
+                (RtName =:= "rt_ffi_scan_copy_json_str") orelse
+                (RtName =:= "rt_ffi_parse_i64_to"))
+    end.
+
+%% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
+%% Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
+%% expansion; caller-name indirect recursion is already bounded by the 360/200-inst caller growth budget and the
+%% 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
+%% `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
+%% facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+xa_air_opt_h_inline_dir_call_ok_p(Opstr, CalleeName, Valtbl, DataKinds, Args, Attrs, Facts, Dsts) ->
+    case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
+        true ->
+            case (is_list(Args) andalso Args =/= []) of
+                true ->
+                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                        true ->
+                            case (not (al_str(xa_air_v_op_arg1(al_car(Args))) =:= CalleeName)) of
+                                true ->
+                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "ret-guard"))) of
+                                        true ->
+                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "handler"))) of
+                                                true ->
+                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "noinline"))) of
+                                                        true ->
+                                                            case al_truthy(begin
+                                                                Ca = xa_air_v_get_attr(Attrs, "cap"),
+                                                                ((Ca =:= nil orelse Ca =:= []) orelse (al_str(al_cdr(Ca)) =:= "ffi"))
+                                                            end) of
+                                                                true ->
+                                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "caps"))) of
+                                                                        true ->
+                                                                            case (not al_truthy(xa_air_v_has_attr_p(Attrs, "safepoint"))) of
+                                                                                true ->
+                                                                                    case (not al_truthy(xa_air_v_has_attr_p(Attrs, "unique"))) of
+                                                                                        true ->
+                                                                                            case (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) of
+                                                                                                true ->
+                                                                                                    case (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))) of
+                                                                                                        true ->
+                                                                                                            xa_air_opt_h_inline_data_ok_p(Args, DataKinds);
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
@@ -2954,7 +3022,7 @@ xa_air_opt_h_inline_call_rt_ok_p(Ins, Valtbl, DataKinds, Args, Attrs, Facts, Dst
 %% `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
 %% small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
 %% existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
-xa_air_opt_h_inline_inst_ok_p(Ins, Valtbl, DataKinds, AllowRefineP) ->
+xa_air_opt_h_inline_inst_ok_p(Ins, Valtbl, DataKinds, AllowRefineP, CalleeName) ->
     Op = xa_air_inst_op(Ins),
     Opstr = al_str(Op),
     Info = xa_air_op_info(Op),
@@ -2968,63 +3036,66 @@ xa_air_opt_h_inline_inst_ok_p(Ins, Valtbl, DataKinds, AllowRefineP) ->
             Dsts = xa_air_inst_dsts(Ins),
             case (Opstr =:= "call.rt") of
                 true -> xa_air_opt_h_inline_call_rt_ok_p(Ins, Valtbl, DataKinds, Args, Attrs, Facts, Dsts);
-                false -> case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
-                    true -> nil;
-                    false -> case (Opstr =:= "h.refine") of
-                        true -> A0 = case (is_list(Args) andalso Args =/= []) of
-                            true -> al_car(Args);
-                            false -> nil
-                        end,
-                        Ty0 = case ((not (A0 =:= nil orelse A0 =:= [])) andalso (xa_air_v_op_tag(A0) =:= var)) of
-                            true -> xa_air_v_op_type(A0, Valtbl);
-                            false -> nil
-                        end,
-                        case al_truthy(AllowRefineP) of
-                            true ->
-                                ((not (Ty0 =:= nil orelse Ty0 =:= [])) andalso
-                                    (al_str(Ty0) =:= "val") andalso
-                                    (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) andalso
-                                    (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))));
-                            false -> nil
-                        end;
-                        false -> case ((Opstr =:= "h.catch.enter") orelse
-                            (Opstr =:= "h.catch.exit") orelse
-                            (Opstr =:= "h.arena.enter") orelse
-                            (Opstr =:= "h.arena.exit") orelse
-                            (Opstr =:= "h.clo.new") orelse
-                            (Opstr =:= "h.case") orelse
-                            (Opstr =:= "l.alloca") orelse
-                            (Opstr =:= "l.clo.self") orelse
-                            (Opstr =:= "l.sys") orelse
-                            (Opstr =:= "l.tc.store")) of
-                            true -> nil;
-                            false -> case (Opstr =:= "l.tc.load") of
-                                true -> ((is_list(Args) andalso Args =/= []) andalso
-                                    al_pairp(al_cdr(Args)) andalso
-                                    al_null(al_cdr(al_cdr(Args))) andalso
-                                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type') andalso
-                                    (xa_air_v_op_arg1(al_car(Args)) =:= "i64") andalso
-                                    (xa_air_v_op_tag(al_car(al_cdr(Args))) =:= 'imm-sym') andalso
-                                    (xa_air_v_op_arg1(al_car(al_cdr(Args))) =:= "sandbox") andalso
-                                    (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) andalso
-                                    (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))));
-                                false -> case (Opstr =:= "l.i64.to.ptr") of
-                                    true -> Ca = xa_air_v_get_attr(Attrs, "cap"),
-                                    ((not (Ca =:= nil orelse Ca =:= [])) andalso
-                                        (al_str(al_cdr(Ca)) =:= "ffi") andalso
+                false -> case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
+                    true -> xa_air_opt_h_inline_dir_call_ok_p(Opstr, CalleeName, Valtbl, DataKinds, Args, Attrs, Facts, Dsts);
+                    false -> case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
+                        true -> nil;
+                        false -> case (Opstr =:= "h.refine") of
+                            true -> A0 = case (is_list(Args) andalso Args =/= []) of
+                                true -> al_car(Args);
+                                false -> nil
+                            end,
+                            Ty0 = case ((not (A0 =:= nil orelse A0 =:= [])) andalso (xa_air_v_op_tag(A0) =:= var)) of
+                                true -> xa_air_v_op_type(A0, Valtbl);
+                                false -> nil
+                            end,
+                            case al_truthy(AllowRefineP) of
+                                true ->
+                                    ((not (Ty0 =:= nil orelse Ty0 =:= [])) andalso
+                                        (al_str(Ty0) =:= "val") andalso
                                         (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) andalso
                                         (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))));
-                                    false -> case (not ((Flags band 1510) =:= 0)) of
-                                        true -> nil;
-                                        false -> case al_truthy(xa_air_v_is_consuming_p(Ins)) of
+                                false -> nil
+                            end;
+                            false -> case ((Opstr =:= "h.catch.enter") orelse
+                                (Opstr =:= "h.catch.exit") orelse
+                                (Opstr =:= "h.arena.enter") orelse
+                                (Opstr =:= "h.arena.exit") orelse
+                                (Opstr =:= "h.clo.new") orelse
+                                (Opstr =:= "h.case") orelse
+                                (Opstr =:= "l.alloca") orelse
+                                (Opstr =:= "l.clo.self") orelse
+                                (Opstr =:= "l.sys") orelse
+                                (Opstr =:= "l.tc.store")) of
+                                true -> nil;
+                                false -> case (Opstr =:= "l.tc.load") of
+                                    true -> ((is_list(Args) andalso Args =/= []) andalso
+                                        al_pairp(al_cdr(Args)) andalso
+                                        al_null(al_cdr(al_cdr(Args))) andalso
+                                        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type') andalso
+                                        (xa_air_v_op_arg1(al_car(Args)) =:= "i64") andalso
+                                        (xa_air_v_op_tag(al_car(al_cdr(Args))) =:= 'imm-sym') andalso
+                                        (xa_air_v_op_arg1(al_car(al_cdr(Args))) =:= "sandbox") andalso
+                                        (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) andalso
+                                        (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))));
+                                    false -> case (Opstr =:= "l.i64.to.ptr") of
+                                        true -> Ca = xa_air_v_get_attr(Attrs, "cap"),
+                                        ((not (Ca =:= nil orelse Ca =:= [])) andalso
+                                            (al_str(al_cdr(Ca)) =:= "ffi") andalso
+                                            (not al_truthy(xa_air_v_has_fact_p(Facts, "unique"))) andalso
+                                            (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl))));
+                                        false -> case (not ((Flags band 1510) =:= 0)) of
                                             true -> nil;
-                                            false -> case al_truthy(xa_air_v_has_fact_p(Facts, "unique")) of
+                                            false -> case al_truthy(xa_air_v_is_consuming_p(Ins)) of
                                                 true -> nil;
-                                                false -> case al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl)) of
+                                                false -> case al_truthy(xa_air_v_has_fact_p(Facts, "unique")) of
                                                     true -> nil;
-                                                    false -> case (not al_truthy(xa_air_opt_h_inline_data_ok_p(Args, DataKinds))) of
+                                                    false -> case al_truthy(xa_air_opt_h_inline_dsts_unique_p(Dsts, Valtbl)) of
                                                         true -> nil;
-                                                        false -> true
+                                                        false -> case (not al_truthy(xa_air_opt_h_inline_data_ok_p(Args, DataKinds))) of
+                                                            true -> nil;
+                                                            false -> true
+                                                        end
                                                     end
                                                 end
                                             end
@@ -3039,22 +3110,34 @@ xa_air_opt_h_inline_inst_ok_p(Ins, Valtbl, DataKinds, AllowRefineP) ->
     end.
 
 %% Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-xa_air_opt_h_inline_insts_ok_p(Insts, I, N, Valtbl, DataKinds, AllowRefineP) ->
+xa_air_opt_h_inline_insts_ok_p(Insts, I, N, Valtbl, DataKinds, AllowRefineP, CalleeName) ->
     case (I >= N) of
         true -> true;
-        false -> case (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_at(Insts, I), Valtbl, DataKinds, AllowRefineP))) of
+        false -> case (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_at(Insts, I), Valtbl, DataKinds, AllowRefineP, CalleeName))) of
             true -> nil;
-            false -> xa_air_opt_h_inline_insts_ok_p(Insts, al_wrap((I + 1)), N, Valtbl, DataKinds, AllowRefineP)
+            false -> xa_air_opt_h_inline_insts_ok_p(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Valtbl,
+                DataKinds,
+                AllowRefineP,
+                CalleeName
+            )
         end
     end.
 
-%% Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
-xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, AllowCtrlP) ->
+%% Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
+%% is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
+%% (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
+%% `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, AllowCtrlP, CalleeName) ->
     case (Term =:= nil orelse Term =:= []) of
         true -> nil;
         false ->
             Opstr = al_str(xa_air_term_op(Term)),
             Targs = xa_air_term_args(Term),
+            Tattrs = xa_air_term_attrs(Term),
             case al_truthy(xa_air_opt_h_inline_data_ok_p(Targs, DataKinds)) of
                 true ->
                     case (Opstr =:= "ret") of
@@ -3062,7 +3145,43 @@ xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, AllowCtrlP) ->
                         false -> case (al_truthy(AllowCtrlP) andalso
                             ((Opstr =:= "jump") orelse (Opstr =:= "br") orelse (Opstr =:= "switch"))) of
                             true -> true;
-                            false -> nil
+                            false -> case (al_truthy(AllowCtrlP) andalso ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u"))) of
+                                true -> case (is_list(Targs) andalso Targs =/= []) of
+                                    true ->
+                                        case (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym') of
+                                            true ->
+                                                case (not (al_str(xa_air_v_op_arg1(al_car(Targs))) =:= CalleeName)) of
+                                                    true ->
+                                                        case (not al_truthy(xa_air_v_has_attr_p(Tattrs, "ret-guard"))) of
+                                                            true ->
+                                                                case (not al_truthy(xa_air_v_has_attr_p(Tattrs, "handler"))) of
+                                                                    true ->
+                                                                        case (not al_truthy(xa_air_v_has_attr_p(Tattrs, "noinline"))) of
+                                                                            true ->
+                                                                                case al_truthy(begin
+                                                                                    Ca = xa_air_v_get_attr(Tattrs, "cap"),
+                                                                                    ((Ca =:= nil orelse Ca =:= []) orelse (al_str(al_cdr(Ca)) =:= "ffi"))
+                                                                                end) of
+                                                                                    true ->
+                                                                                        ((not al_truthy(xa_air_v_has_attr_p(Tattrs, "caps"))) andalso
+                                                                                            (not al_truthy(xa_air_v_has_attr_p(Tattrs, "safepoint"))) andalso
+                                                                                            (not al_truthy(xa_air_v_has_attr_p(Tattrs, "unique"))));
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
                         end
                     end;
                 false -> nil
@@ -3157,7 +3276,7 @@ xa_air_opt_h_inline_acyclic_p(Blocks, Blkidx) ->
 %% Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 %% safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 %% into a jump passing all return values to the caller's split continuation block.
-xa_air_opt_h_inline_multi_blks_ok_p(Blocks, B, Nb, Nrets, Valtbl, Blkidx, DataKinds, TotInsts, RetCount, MaxInsts) ->
+xa_air_opt_h_inline_multi_blks_ok_p(Blocks, B, Nb, Nrets, Valtbl, Blkidx, DataKinds, TotInsts, RetCount, MaxInsts, CalleeName) ->
     case (B >= Nb) of
         true -> (RetCount >= 1);
         false ->
@@ -3173,8 +3292,8 @@ xa_air_opt_h_inline_multi_blks_ok_p(Blocks, B, Nb, Nrets, Valtbl, Blkidx, DataKi
             case ((al_wrap((Ntot + Nb)) =< MaxInsts) andalso
                 (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) andalso
                 al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(Blk), Valtbl)) andalso
-                al_truthy(xa_air_opt_h_inline_insts_ok_p(Insts, 0, Ni, Valtbl, DataKinds, true)) andalso
-                al_truthy(xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, true)) andalso
+                al_truthy(xa_air_opt_h_inline_insts_ok_p(Insts, 0, Ni, Valtbl, DataKinds, true, CalleeName)) andalso
+                al_truthy(xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, true, CalleeName)) andalso
                 al_truthy(xa_air_opt_h_inline_term_refs_valid_p(xa_air_term_args(Term), Blkidx))) of
                 true ->
                     xa_air_opt_h_inline_multi_blks_ok_p(
@@ -3187,7 +3306,8 @@ xa_air_opt_h_inline_multi_blks_ok_p(Blocks, B, Nb, Nrets, Valtbl, Blkidx, DataKi
                         DataKinds,
                         Ntot,
                         Nret,
-                        MaxInsts
+                        MaxInsts,
+                        CalleeName
                     );
                 false -> nil
             end
@@ -3230,13 +3350,13 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                             false -> 40
                         end) of
                             true ->
-                                case al_truthy(xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, nil)) of
+                                case al_truthy(xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, nil, xa_air_fn_name(Fn))) of
                                     true ->
                                         case (xa_list_len(xa_air_blk_params(Blk0)) =:= xa_list_len(xa_air_fn_params(Fn))) of
                                             true ->
                                                 case al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(Fn), Valtbl)) of
                                                     true ->
-                                                        xa_air_opt_h_inline_insts_ok_p(Insts, 0, al_len(Insts), Valtbl, DataKinds, nil);
+                                                        xa_air_opt_h_inline_insts_ok_p(Insts, 0, al_len(Insts), Valtbl, DataKinds, nil, xa_air_fn_name(Fn));
                                                     false -> nil
                                                 end;
                                             false -> nil
@@ -3265,7 +3385,19 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                     Blkidx = xa_air_fn_blkidx(Fn),
                     case (xa_list_len(xa_air_blk_params(Blk0_1)) =:= xa_list_len(xa_air_fn_params(Fn))) of
                         true ->
-                            case al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(Blocks, 0, Nb, Nrets, Valtbl, Blkidx, DataKinds, 0, 0, MaxInsts)) of
+                            case al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(
+                                Blocks,
+                                0,
+                                Nb,
+                                Nrets,
+                                Valtbl,
+                                Blkidx,
+                                DataKinds,
+                                0,
+                                0,
+                                MaxInsts,
+                                xa_air_fn_name(Fn)
+                            )) of
                                 true ->
                                     xa_air_opt_h_inline_acyclic_p(Blocks, Blkidx);
                                 false -> nil
@@ -3301,18 +3433,75 @@ xa_air_opt_h_inline_build_data_kinds(DataList, Acc) ->
             )
     end.
 
-%% Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
-xa_air_opt_h_inline_build_cands(Fns, DataKinds, Acc) ->
+%% Indexes each module function name to its declared AIR return-type list.
+% local
+xa_air_opt_h_inline_build_rets_map(Fns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> Acc;
         false ->
             Fn = al_car(Fns),
-            Nacc = case al_truthy(xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds)) of
+            xa_air_opt_h_inline_build_rets_map(al_cdr(Fns), al_put(Acc, xa_air_fn_name(Fn), xa_air_fn_rets(Fn)))
+    end.
+
+%% True when every `tailcall` / `tailcall.u` terminator in `blocks` targets a known function whose return
+%% signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
+%% enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
+% local
+xa_air_opt_h_inline_tc_rets_match_p(Blocks, B, Nb, FnRets, RetsMap) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Term = xa_air_blk_term(al_at(Blocks, B)),
+            case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false ->
+                    Opstr = al_str(xa_air_term_op(Term)),
+                    Targs = xa_air_term_args(Term),
+                    case ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) of
+                        true ->
+                            Tgt = case ((is_list(Targs) andalso Targs =/= []) andalso (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
+                                true -> al_str(xa_air_v_op_arg1(al_car(Targs)));
+                                false -> nil
+                            end,
+                            case ((not (Tgt =:= nil orelse Tgt =:= [])) andalso
+                                maps:is_key(Tgt, RetsMap) andalso
+                                (maps:get(Tgt, RetsMap, nil) =:= FnRets)) of
+                                true -> xa_air_opt_h_inline_tc_rets_match_p(Blocks, al_wrap((B + 1)), Nb, FnRets, RetsMap);
+                                false -> nil
+                            end;
+                        false -> xa_air_opt_h_inline_tc_rets_match_p(Blocks, al_wrap((B + 1)), Nb, FnRets, RetsMap)
+                    end
+            end
+    end.
+
+%% Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+% local
+xa_air_opt_h_inline_build_cands_loop(Fns, DataKinds, RetsMap, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Fn = al_car(Fns),
+            Blks = xa_air_fn_blocks(Fn),
+            Ok = case al_truthy(xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds)) of
+                true ->
+                    xa_air_opt_h_inline_tc_rets_match_p(Blks, 0, al_len(Blks), xa_air_fn_rets(Fn), RetsMap);
+                false -> nil
+            end,
+            Nacc = case al_truthy(Ok) of
                 true -> al_put(Acc, xa_air_fn_name(Fn), Fn);
                 false -> Acc
             end,
-            xa_air_opt_h_inline_build_cands(al_cdr(Fns), DataKinds, Nacc)
+            xa_air_opt_h_inline_build_cands_loop(al_cdr(Fns), DataKinds, RetsMap, Nacc)
     end.
+
+%% Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
+xa_air_opt_h_inline_build_cands(Fns, DataKinds, Acc) ->
+    xa_air_opt_h_inline_build_cands_loop(
+        Fns,
+        DataKinds,
+        xa_air_opt_h_inline_build_rets_map(Fns, #{}),
+        Acc
+    ).
 
 %% Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
 xa_air_opt_h_inline_args_match_p(Cargs, Cparams, Valtbl) ->
@@ -3728,6 +3917,79 @@ xa_air_opt_h_inline_clone_term(Term, PostBname, CallSrc, InlSubst, BnameMap) ->
             )
     end.
 
+%% Allocates fresh caller-unique SSA dsts (names `_tc_r0`..`_tc_r{k-1}`) of types `frets` for a tailcall rewrite,
+%% registering each in `cur-vt`. Returns (list dsts var-ops used-names cur-vt cnt) with var-ops as the `(var name)`
+%% operand list the follow-on `jump` will carry as continuation-block arguments.
+xa_air_opt_h_inline_tc_fresh_dsts(Frets, I, N, UsedNames, CurVt, Cnt, DstsAcc, VarsAcc) ->
+    case (I >= N) of
+        true -> [lists:reverse(DstsAcc), lists:reverse(VarsAcc), UsedNames, CurVt, Cnt];
+        false ->
+            Ty = al_car(Frets),
+            Fr = xa_air_opt_fresh_var("_tc_r", Cnt, UsedNames),
+            Nm = al_car(Fr),
+            Ncnt = al_cdr(Fr),
+            xa_air_opt_h_inline_tc_fresh_dsts(
+                al_cdr(Frets),
+                al_wrap((I + 1)),
+                N,
+                al_put(UsedNames, Nm, true),
+                al_put(CurVt, Nm, [-1, Ty, nil, -1, -1, "call"]),
+                Ncnt,
+                al_cons([Nm, Ty], DstsAcc),
+                al_cons([var, Nm], VarsAcc)
+            )
+    end.
+
+%% Tailcall-aware variant of `xa-air-opt-h-inline-clone-term` used by `xa-air-opt-h-inline-clone-blks-rpo-tc`.
+%% Lowers `ret` into a jump to the caller's split continuation block, and lowers a non-self direct `tailcall` /
+%% `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
+%% pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
+%% extra-insts is nil for non-tailcall terminators.
+xa_air_opt_h_inline_clone_term_tc(Term, PostBname, CallSrc, InlSubst, BnameMap, Frets, UsedNames, CurVt, Cnt) ->
+    Opstr = al_str(xa_air_term_op(Term)),
+    Targs = xa_air_term_args(Term),
+    Tsrc = begin
+        S = xa_air_term_src(Term),
+        case (S =:= nil orelse S =:= []) of
+            true -> CallSrc;
+            false -> S
+        end
+    end,
+    case (Opstr =:= "ret") of
+        true -> Srets = xa_air_opt_h_inline_subst_ops(Targs, InlSubst, nil),
+        [xa_air_mk_term("jump", [['blk-ref', PostBname, Srets]], Tsrc, nil), nil, UsedNames, CurVt, Cnt];
+        false -> case ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) of
+            true -> Nargs = xa_air_opt_h_inline_subst_ops(Targs, InlSubst, nil),
+            Tattrs = xa_air_term_attrs(Term),
+            Nrets = xa_list_len(Frets),
+            Fr = xa_air_opt_h_inline_tc_fresh_dsts(Frets, 0, Nrets, UsedNames, CurVt, Cnt, nil, nil),
+            Ndsts = al_nth(0, Fr),
+            Nvars = al_nth(1, Fr),
+            U1 = al_nth(2, Fr),
+            Vt1 = al_nth(3, Fr),
+            Cnt1 = al_nth(4, Fr),
+            CallOp = case (Opstr =:= "tailcall.u") of
+                true -> "call.u";
+                false -> "call"
+            end,
+            CallIns = xa_air_mk_inst(Ndsts, CallOp, Nargs, nil, Tsrc, Tattrs),
+            JumpTerm = xa_air_mk_term("jump", [['blk-ref', PostBname, Nvars]], Tsrc, nil),
+            [JumpTerm, [CallIns], U1, Vt1, Cnt1];
+            false -> [
+                xa_air_mk_term(
+                    xa_air_term_op(Term),
+                    xa_air_opt_h_inline_rewrite_term_ops(Targs, InlSubst, BnameMap, nil),
+                    Tsrc,
+                    xa_air_term_attrs(Term)
+                ),
+                nil,
+                UsedNames,
+                CurVt,
+                Cnt
+            ]
+        end
+    end.
+
 %% Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 xa_air_opt_h_inline_clone_blks_rpo(Crpo, Cblocks, BnameMap, PostBname, CallSrc, UsedNames, CurVt, Cnt, InlSubst, NextBid, ExtraBlksM) ->
     case (Crpo =:= nil orelse Crpo =:= []) of
@@ -3768,6 +4030,103 @@ xa_air_opt_h_inline_clone_blks_rpo(Crpo, Cblocks, BnameMap, PostBname, CallSrc, 
                 al_nth(0, Cl),
                 al_nth(1, Cl),
                 al_nth(2, Cl),
+                al_nth(3, Cl),
+                al_wrap((NextBid + 1)),
+                _Th4
+            )
+    end.
+
+%% True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
+%% cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
+%% the caller: a non-tail self-recursion that the compiler can never prove bounded. Rejecting such inlinings
+%% preserves mutual tail recursion (e.g. the classic `even-p` <-> `odd-p` pair) under our fast-path cold-call
+%% inlining extension.
+xa_air_opt_h_inline_blk_tc_targets_p(Blk, CallerName) ->
+    Term = xa_air_blk_term(Blk),
+    case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false ->
+            Opstr = al_str(xa_air_term_op(Term)),
+            Targs = xa_air_term_args(Term),
+            (((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym') andalso
+                (al_str(xa_air_v_op_arg1(al_car(Targs))) =:= CallerName))
+    end.
+
+%% Walks every block of a candidate callee rejecting it when any tailcall terminator targets caller-name.
+xa_air_opt_h_inline_callee_tc_safe_p(Blocks, B, Nb, CallerName) ->
+    case (B >= Nb) of
+        true -> true;
+        false -> case al_truthy(xa_air_opt_h_inline_blk_tc_targets_p(al_at(Blocks, B), CallerName)) of
+            true -> nil;
+            false -> xa_air_opt_h_inline_callee_tc_safe_p(Blocks, al_wrap((B + 1)), Nb, CallerName)
+        end
+    end.
+
+%% Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
+%% `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
+%% so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+xa_air_opt_h_inline_clone_blks_rpo_tc(Crpo, Cblocks, BnameMap, PostBname, CallSrc, CalleeFrets, UsedNames, CurVt, Cnt, InlSubst, NextBid, ExtraBlksM) ->
+    case (Crpo =:= nil orelse Crpo =:= []) of
+        true -> [UsedNames, CurVt, Cnt, InlSubst, NextBid, ExtraBlksM];
+        false ->
+            Cb = al_car(Crpo),
+            Cblk = al_at(Cblocks, Cb),
+            NewBn = maps:get(xa_air_blk_name(Cblk), BnameMap, nil),
+            Pr = case (Cb =:= 0) of
+                true -> [nil, UsedNames, CurVt, Cnt, InlSubst];
+                false -> xa_air_opt_h_inline_rename_bparams(xa_air_blk_params(Cblk), UsedNames, CurVt, Cnt, InlSubst, nil)
+            end,
+            Nbparams = al_nth(0, Pr),
+            Cinsts = xa_air_blk_insts(Cblk),
+            Cl = xa_air_opt_h_inline_clone_insts(
+                Cinsts,
+                0,
+                al_len(Cinsts),
+                CallSrc,
+                al_nth(1, Pr),
+                al_nth(2, Pr),
+                al_nth(3, Pr),
+                al_nth(4, Pr),
+                nil
+            ),
+            Tr = xa_air_opt_h_inline_clone_term_tc(
+                xa_air_blk_term(Cblk),
+                PostBname,
+                CallSrc,
+                al_nth(3, Cl),
+                BnameMap,
+                CalleeFrets,
+                al_nth(0, Cl),
+                al_nth(1, Cl),
+                al_nth(2, Cl)
+            ),
+            Nterm = al_nth(0, Tr),
+            TcExtra = al_nth(1, Tr),
+            U2 = al_nth(2, Tr),
+            Vt2 = al_nth(3, Tr),
+            Cnt2 = al_nth(4, Tr),
+            Ninsts = xa_air_list_to_vec(
+                lists:reverse(case (TcExtra =:= nil orelse TcExtra =:= []) of
+                    true -> al_nth(4, Cl);
+                    false -> al_cons(al_car(TcExtra), al_nth(4, Cl))
+                end)
+            ),
+            _Th1 = Cblk,
+            _Th2 = xa_air_blk_attrs(_Th1),
+            _Th3 = xa_air_mk_blk(NextBid, NewBn, Nbparams, Ninsts, Nterm, _Th2),
+            _Th4 = al_put(ExtraBlksM, NextBid, _Th3),
+            xa_air_opt_h_inline_clone_blks_rpo_tc(
+                al_cdr(Crpo),
+                Cblocks,
+                BnameMap,
+                PostBname,
+                CallSrc,
+                CalleeFrets,
+                U2,
+                Vt2,
+                Cnt2,
                 al_nth(3, Cl),
                 al_wrap((NextBid + 1)),
                 _Th4
@@ -3897,7 +4256,11 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, CurBid, 
                                 true ->
                                     case al_truthy(xa_air_opt_h_inline_args_match_p(Cargs, Cparams, CurVt)) of
                                         true ->
-                                            xa_air_opt_h_inline_dsts_match_p(Dsts, xa_air_fn_rets(Callee));
+                                            case al_truthy(xa_air_opt_h_inline_dsts_match_p(Dsts, xa_air_fn_rets(Callee))) of
+                                                true ->
+                                                    xa_air_opt_h_inline_callee_tc_safe_p(Cblocks, 0, Cnb, CallerName);
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -4010,12 +4373,13 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, CurBid, 
                                 false -> ExtraBlksM
                             end,
                             Crpo = al_car(xa_air_opt_blks_rpo(Cblocks, xa_air_fn_blkidx(Callee))),
-                            Clb = xa_air_opt_h_inline_clone_blks_rpo(
+                            Clb = xa_air_opt_h_inline_clone_blks_rpo_tc(
                                 Crpo,
                                 Cblocks,
                                 BnameMap,
                                 PostBn,
                                 Csrc_1,
+                                xa_air_fn_rets(Callee),
                                 U1,
                                 Vt1,
                                 Cnt1,
@@ -4271,15 +4635,74 @@ xa_air_opt_h_inline_fns_loop(Fns, Orig, CandMap, Acc, Chg) ->
             )
     end.
 
-%% True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
-%% a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
-%% DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
-%% (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
+%% Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
+xa_air_opt_h_fn_insts_have_call_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = al_str(xa_air_inst_op(al_at(Insts, I))),
+            ((Op =:= "call") orelse (Op =:= "call.u"))
+        end) of
+            true -> true;
+            false -> xa_air_opt_h_fn_insts_have_call_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when one block's instruction stream or terminator contains a `call`/`call.u`/`tailcall`/`tailcall.u` site.
+xa_air_opt_h_fn_blk_has_call_site_p(Blk) ->
+    Term = xa_air_blk_term(Blk),
+    case ((not (Term =:= nil orelse Term =:= [])) andalso
+        al_truthy(begin
+            Top = al_str(xa_air_term_op(Term)),
+            ((Top =:= "tailcall") orelse (Top =:= "tailcall.u"))
+        end)) of
+        true -> true;
+        false ->
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_opt_h_fn_insts_have_call_p(Insts, 0, al_len(Insts))
+    end.
+
+%% Tail-recursive block loop backing `xa-air-opt-h-fn-leaf-only-p`.
+xa_air_opt_h_fn_leaf_only_blks(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> true;
+        false -> case al_truthy(xa_air_opt_h_fn_blk_has_call_site_p(al_at(Blocks, B))) of
+            true -> nil;
+            false -> xa_air_opt_h_fn_leaf_only_blks(Blocks, al_wrap((B + 1)), Nb)
+        end
+    end.
+
+%% True when a callee is a leaf: no `call`/`call.u` insts and no `tailcall`/`tailcall.u` terminators.
+%% Required by `xa-air-opt-h-tc-devirt-ok-p`: rewriting a caller's `(tailcall callee ...)` into
+%% `(call callee ...) + (ret result)` is only sound when callee cannot reach back into the caller
+%% (preserving mutual tail recursion such as `even-p` <-> `odd-p` after the W6A fast-path / cold
+%% -slow-path extension relaxed `xa-air-opt-h-inline-term-ok-p` to accept non-self tailcalls).
+xa_air_opt_h_fn_leaf_only_p(Fn) ->
+    xa_air_opt_h_fn_leaf_only_blks(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn))).
+
+%% True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
+%% devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
+%% caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
+%% acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
+%% requires `(null attrs)` to preserve `ret-guard`.
 xa_air_opt_h_tc_devirt_ok_p(Callee) ->
-    ((not (Callee =:= nil orelse Callee =:= [])) andalso
-        (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(Callee))) andalso
-        (xa_air_fn_caps(Callee) =:= 0) andalso
-        (xa_list_len(xa_air_fn_rets(Callee)) =:= 1)).
+    case (not (Callee =:= nil orelse Callee =:= [])) of
+        true ->
+            case (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(Callee))) of
+                true ->
+                    case (xa_air_fn_caps(Callee) =:= 0) of
+                        true ->
+                            case (xa_list_len(xa_air_fn_rets(Callee)) =:= 1) of
+                                true ->
+                                    xa_air_opt_h_fn_leaf_only_p(Callee);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 %% trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
