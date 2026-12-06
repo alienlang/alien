@@ -898,6 +898,17 @@
     ((and (xar-str-eq2 hn "del" "map-del") (fx= n 2))
      (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".filter { $0.key != "
           (xar-sw-render-expr (cadr args) env stbl) " }"))
+    ((and (equal hn "map-fold") (fx= n 3))
+     (bind (fn-nm e1) (xar-sw-env-alloc 'mf_fn env)
+       (bind (init-nm e2) (xar-sw-env-alloc 'mf_init e1)
+         (bind (map-nm e3) (xar-sw-env-alloc 'mf_map e2)
+           (bind (acc-nm e4) (xar-sw-env-alloc 'mf_acc e3)
+             (bind (kv-nm _e5) (xar-sw-env-alloc 'mf_kv e4)
+               (cat "({ let " fn-nm " = " (xar-sw-render-expr (car args) env stbl)
+                    "; let " init-nm " = " (xar-sw-render-expr (cadr args) env stbl)
+                    "; let " map-nm " = " (xar-sw-render-expr (car (cddr args)) env stbl)
+                    "; return " map-nm ".reduce(" init-nm ") { " acc-nm ", " kv-nm " in "
+                    fn-nm "(" acc-nm ", " kv-nm ".key, " kv-nm ".value) } }())")))))))
     ((and (or (equal hn "string-length") (equal hn "vec-len") (equal hn "map-len") (equal hn "length")
               (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "i32-vec-len")
               (equal hn "f32-vec-len") (equal hn "u8-vec-len") (equal hn "len"))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_x64_arm/2, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0]).
 
@@ -3159,102 +3159,14 @@ xa_air_rt_w1d_hamt_part_10() ->
     ].
 
 %% Part 11 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
-%% `rt_w1d_map_find_pair_eq` .. `rt_b_map_len` (6 routines), verbatim in template order.
+%% `rt_w1d_hnode_no_nan` .. `rt_b_map_len` (5 routines), verbatim in template order.
 % local
 xa_air_rt_w1d_hamt_part_11() ->
     [
         [
             routine,
-            "rt_w1d_map_find_pair_eq",
-            [[m, val], [k, val], ['rem', i64], [slim, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[cur_w, i64, ['val->i64', [load, val, ['i64->ptr', ['val->i64', m]], 11]]]],
-                ['if', ['==', cur_w, 7], [ret, ['i64->val', 0]]],
-                [
-                    'let*',
-                    [[kw, i64, ['val->i64', k]], [tg, i64, ['and', kw, 7]], [h, i64, 0]],
-                    [
-                        'if',
-                        ['==', tg, 3],
-                        ['set!', h, [load, i64, ['i64->ptr', kw], 13]],
-                        [
-                            'if',
-                            ['or', ['==', tg, 0], ['==', tg, 7]],
-                            [
-                                'let*',
-                                [
-                                    [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
-                                    [x, i64, ['xor', kw, seed]],
-                                    [y, i64, ['*', ['xor', x, [shr, x, 30]], -4658895280553007687]],
-                                    [z, i64, ['*', ['xor', y, [shr, y, 27]], -7723592293110705685]]
-                                ],
-                                ['set!', h, ['xor', z, [shr, z, 31]]]
-                            ],
-                            [
-                                'if',
-                                ['==', tg, 2],
-                                [tailcall, "rt_w1d_map_find_str", ['i64->val', cur_w], k],
-                                [tailcall, "rt_w1d_map_find_slow_eq", ['i64->val', cur_w], k, 0, 'rem', slim]
-                            ]
-                        ]
-                    ],
-                    [
-                        'let',
-                        [[bt, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_bit32"]]]]],
-                        [
-                            while,
-                            ['==', 1, 1],
-                            [
-                                'let*',
-                                [
-                                    [cp, ptr, ['i64->ptr', cur_w]],
-                                    [bm, i64, [load, i64, cp, 3]],
-                                    [bit, i64, [zext, i64, [loadx, i32, bt, ['and', h, 31], 4, 0]]]
-                                ],
-                                [
-                                    'if',
-                                    ['==', ['and', bm, bit], 0],
-                                    [
-                                        'if',
-                                        ['!=', [shr, bm, 32], 0],
-                                        [tailcall, "rt_w1d_map_id_coll", ['i64->val', cur_w], kw, 0],
-                                        [ret, ['i64->val', 0]]
-                                    ]
-                                ],
-                                [
-                                    'let*',
-                                    [
-                                        [slot_idx, i64, [popcnt, ['and', bm, ['-', bit, 1]]]],
-                                        [ew, i64, ['val->i64', [loadx, val, cp, slot_idx, 8, 11]]]
-                                    ],
-                                    [
-                                        'if',
-                                        ['==', ['and', ew, 4], 0],
-                                        [
-                                            'if',
-                                            ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw],
-                                            [ret, ['i64->val', ew]],
-                                            [ret, ['i64->val', 0]]
-                                        ]
-                                    ],
-                                    ['set!', cur_w, ew],
-                                    ['set!', h, [shr, h, 5]]
-                                ]
-                            ]
-                        ]
-                    ],
-                    [ret, ['i64->val', 0]]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_w1d_hnode_subset",
-            [[hn, val], [m2, val], ['rem', i64], [slim, i64]],
+            "rt_w1d_hnode_no_nan",
+            [[hn, val]],
             '->',
             [i64],
             [attrs, noguard],
@@ -3263,7 +3175,6 @@ xa_air_rt_w1d_hamt_part_11() ->
                 [
                     [hdr, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', hn], 5]], 0]],
                     [ns, i64, [shr, ['-', [shr, hdr, 8], 16], 3]],
-                    [und, i64, 0],
                     [i, i64, 0]
                 ],
                 [
@@ -3273,8 +3184,7 @@ xa_air_rt_w1d_hamt_part_11() ->
                         'let*',
                         [
                             [el, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn], 5]], i, 8, 16]],
-                            [ew, i64, ['val->i64', el]],
-                            [r, i64, 1]
+                            [ew, i64, ['val->i64', el]]
                         ],
                         [
                             'if',
@@ -3282,41 +3192,85 @@ xa_air_rt_w1d_hamt_part_11() ->
                             [
                                 'let*',
                                 [
-                                    [pr_i, i64, ['-', ew, 1]],
-                                    [k, val, [load, val, ['i64->ptr', pr_i], 8]],
-                                    [v1, val, [load, val, ['i64->ptr', pr_i], 16]],
-                                    [f, val, [call, "rt_w1d_map_find_pair_eq", m2, k, 1025, slim]],
-                                    [fw, i64, ['val->i64', f]]
+                                    [pp, ptr, ['i64->ptr', ['-', ew, 1]]],
+                                    [kw, i64, ['val->i64', [load, val, pp, 8]]],
+                                    [vw, i64, ['val->i64', [load, val, pp, 16]]]
                                 ],
-                                ['if', ['==', fw, 0], [ret, 0]],
                                 [
                                     'if',
-                                    ['==', fw, 2],
-                                    ['set!', r, 2],
+                                    ['==', ['and', kw, 3], 1],
                                     [
-                                        'set!',
-                                        r,
-                                        [call, "rt_w1d_eq_rec", v1, [load, val, ['i64->ptr', ['-', fw, 1]], 16], ['or', 'rem', 1], slim]
+                                        'if',
+                                        ['==', ['and', kw, 7], 1],
+                                        [ret, 2],
+                                        [
+                                            'let*',
+                                            [[kp, ptr, ['i64->ptr', ['-', kw, 5]]], [ksub, i64, ['and', [load, i64, kp, 0], 248]]],
+                                            [
+                                                'if',
+                                                ['==', ksub, 216],
+                                                ['let', [[fv, f64, [load, f64, kp, 8]]], ['if', ['not', ['f-ord', fv, fv]], [ret, 0]]],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'or',
+                                                        ['==', ksub, 56],
+                                                        ['==', ksub, 88],
+                                                        ['==', ksub, 104],
+                                                        ['==', ksub, 120],
+                                                        ['==', ksub, 168],
+                                                        ['==', ksub, 232]
+                                                    ],
+                                                    [ret, 2]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['==', ['and', vw, 3], 1],
+                                    [
+                                        'if',
+                                        ['==', ['and', vw, 7], 1],
+                                        [ret, 2],
+                                        [
+                                            'let*',
+                                            [[vp, ptr, ['i64->ptr', ['-', vw, 5]]], [vsub, i64, ['and', [load, i64, vp, 0], 248]]],
+                                            [
+                                                'if',
+                                                ['==', vsub, 216],
+                                                ['let', [[fv, f64, [load, f64, vp, 8]]], ['if', ['not', ['f-ord', fv, fv]], [ret, 0]]],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'or',
+                                                        ['==', vsub, 56],
+                                                        ['==', vsub, 88],
+                                                        ['==', vsub, 104],
+                                                        ['==', vsub, 120],
+                                                        ['==', vsub, 168],
+                                                        ['==', vsub, 232]
+                                                    ],
+                                                    [ret, 2]
+                                                ]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ],
-                            ['set!', r, [call, "rt_w1d_hnode_subset", el, m2, ['or', 'rem', 1], slim]]
-                        ],
-                        ['if', ['==', r, 0], [ret, 0]],
-                        ['if', ['==', r, 2], ['set!', und, 1]]
+                            ['let', [[r, i64, [call, "rt_w1d_hnode_no_nan", el]]], ['if', ['!=', r, 1], [ret, r]]]
+                        ]
                     ],
                     ['set!', i, ['+', i, 1]]
                 ],
-                ['if', ['==', und, 0], [ret, 1]],
-                ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2]],
-                ['call-void', "rt_err_depth"],
-                [ret, 0]
+                [ret, 1]
             ]
         ],
         [
             routine,
-            "rt_w1d_hnode_subset_sb",
-            [[hn, val], [m2, val], ['rem', i64], [slim, i64]],
+            "rt_w1d_hnode_no_nan_sb",
+            [[hn, val]],
             '->',
             [i64],
             [attrs, noguard],
@@ -3325,7 +3279,6 @@ xa_air_rt_w1d_hamt_part_11() ->
                 [
                     [hdr, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', hn], 5]], 0]],
                     [ns, i64, [shr, ['-', [shr, hdr, 8], 16], 3]],
-                    [und, i64, 0],
                     [i, i64, 0]
                 ],
                 [
@@ -3336,8 +3289,7 @@ xa_air_rt_w1d_hamt_part_11() ->
                         'let*',
                         [
                             [el, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn], 5]], i, 8, 16]],
-                            [ew, i64, ['val->i64', el]],
-                            [r, i64, 1]
+                            [ew, i64, ['val->i64', el]]
                         ],
                         [
                             'if',
@@ -3345,35 +3297,79 @@ xa_air_rt_w1d_hamt_part_11() ->
                             [
                                 'let*',
                                 [
-                                    [pr_i, i64, ['-', ew, 1]],
-                                    [k, val, [load, val, ['i64->ptr', pr_i], 8]],
-                                    [v1, val, [load, val, ['i64->ptr', pr_i], 16]],
-                                    [f, val, [call, "rt_w1d_map_find_pair_eq", m2, k, 1025, slim]],
-                                    [fw, i64, ['val->i64', f]]
+                                    [pp, ptr, ['i64->ptr', ['-', ew, 1]]],
+                                    [kw, i64, ['val->i64', [load, val, pp, 8]]],
+                                    [vw, i64, ['val->i64', [load, val, pp, 16]]]
                                 ],
-                                ['if', ['==', fw, 0], [ret, 0]],
                                 [
                                     'if',
-                                    ['==', fw, 2],
-                                    ['set!', r, 2],
+                                    ['==', ['and', kw, 3], 1],
                                     [
-                                        'set!',
-                                        r,
-                                        [call, "rt_w1d_eq_rec", v1, [load, val, ['i64->ptr', ['-', fw, 1]], 16], ['or', 'rem', 1], slim]
+                                        'if',
+                                        ['==', ['and', kw, 7], 1],
+                                        [ret, 2],
+                                        [
+                                            'let*',
+                                            [[kp, ptr, ['i64->ptr', ['-', kw, 5]]], [ksub, i64, ['and', [load, i64, kp, 0], 248]]],
+                                            [
+                                                'if',
+                                                ['==', ksub, 216],
+                                                ['let', [[fv, f64, [load, f64, kp, 8]]], ['if', ['not', ['f-ord', fv, fv]], [ret, 0]]],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'or',
+                                                        ['==', ksub, 56],
+                                                        ['==', ksub, 88],
+                                                        ['==', ksub, 104],
+                                                        ['==', ksub, 120],
+                                                        ['==', ksub, 168],
+                                                        ['==', ksub, 232]
+                                                    ],
+                                                    [ret, 2]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['==', ['and', vw, 3], 1],
+                                    [
+                                        'if',
+                                        ['==', ['and', vw, 7], 1],
+                                        [ret, 2],
+                                        [
+                                            'let*',
+                                            [[vp, ptr, ['i64->ptr', ['-', vw, 5]]], [vsub, i64, ['and', [load, i64, vp, 0], 248]]],
+                                            [
+                                                'if',
+                                                ['==', vsub, 216],
+                                                ['let', [[fv, f64, [load, f64, vp, 8]]], ['if', ['not', ['f-ord', fv, fv]], [ret, 0]]],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'or',
+                                                        ['==', vsub, 56],
+                                                        ['==', vsub, 88],
+                                                        ['==', vsub, 104],
+                                                        ['==', vsub, 120],
+                                                        ['==', vsub, 168],
+                                                        ['==', vsub, 232]
+                                                    ],
+                                                    [ret, 2]
+                                                ]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ],
-                            ['set!', r, [call, "rt_w1d_hnode_subset_sb", el, m2, ['or', 'rem', 1], slim]]
-                        ],
-                        ['if', ['==', r, 0], [ret, 0]],
-                        ['if', ['==', r, 2], ['set!', und, 1]]
+                            ['let', [[r, i64, [call, "rt_w1d_hnode_no_nan_sb", el]]], ['if', ['!=', r, 1], [ret, r]]]
+                        ]
                     ],
                     ['set!', i, ['+', i, 1]]
                 ],
-                ['if', ['==', und, 0], [ret, 1]],
-                ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2]],
-                ['call-void', "rt_err_depth"],
-                [ret, 0]
+                [ret, 1]
             ]
         ],
         [
@@ -3419,6 +3415,424 @@ xa_air_rt_w1d_hamt_part_11() ->
                     [[op, ptr, ['i64->ptr', ['-', w, 5]]]],
                     ['if', ['!=', ['and', [load, i64, op, 0], 248], 168], [tailcall, "rt_w1d_err_not_map_val"]],
                     [ret, ['fix-word', [shl, [load, i64, op, 8], 3]]]
+                ]
+            ]
+        ]
+    ].
+
+%% Part 11b of the Group B HAMT map routine bundle: lockstep leaf and collision-node equality helpers
+%% (`rt_w1d_hnode_eq_leaf`, `rt_w1d_hnode_eq_coll`).
+% local
+xa_air_rt_w1d_hamt_part_11b() ->
+    [
+        [
+            routine,
+            "rt_w1d_hnode_eq_leaf",
+            [[el1, val], [el2, val], ['rem', i64], [slim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [k1, val, [load, val, ['i64->ptr', ['-', ['val->i64', el1], 1]], 8]],
+                    [k2, val, [load, val, ['i64->ptr', ['-', ['val->i64', el2], 1]], 8]],
+                    [kw1, i64, ['val->i64', k1]],
+                    [kw2, i64, ['val->i64', k2]]
+                ],
+                [
+                    'if',
+                    ['==', kw1, kw2],
+                    ['if', ['==', ['and', kw1, 3], 1], ['if', ['==', [call, "rt_w1d_eq_self_fast", kw1], 0], [ret, 0]]],
+                    [
+                        'let',
+                        [[tk1, i64, ['and', kw1, 7]]],
+                        [
+                            'if',
+                            ['or', ['!=', tk1, ['and', kw2, 7]], ['==', tk1, 0], ['==', tk1, 3], ['==', tk1, 4], ['==', tk1, 7]],
+                            [ret, 0]
+                        ],
+                        [
+                            'let',
+                            [[eq, i64, [call, "rt_w1d_key_eq_rem", k1, k2, 1025, slim]]],
+                            ['if', ['==', eq, 0], [ret, 0]],
+                            [
+                                'if',
+                                ['==', eq, 2],
+                                ['if', ['!=', [call, "rt_val_hash", k1], [call, "rt_val_hash", k2]], [ret, 0], [ret, 2]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [v1, val, [load, val, ['i64->ptr', ['-', ['val->i64', el1], 1]], 16]],
+                        [v2, val, [load, val, ['i64->ptr', ['-', ['val->i64', el2], 1]], 16]],
+                        [vw1, i64, ['val->i64', v1]],
+                        [vw2, i64, ['val->i64', v2]]
+                    ],
+                    [
+                        'if',
+                        ['==', vw1, vw2],
+                        ['if', ['!=', ['and', vw1, 3], 1], [ret, 1], [tailcall, "rt_w1d_eq_self_fast", vw1]]
+                    ],
+                    [
+                        'let',
+                        [[tv1, i64, ['and', vw1, 7]]],
+                        [
+                            'if',
+                            ['or', ['!=', tv1, ['and', vw2, 7]], ['==', tv1, 0], ['==', tv1, 3], ['==', tv1, 4], ['==', tv1, 7]],
+                            [ret, 0]
+                        ],
+                        [
+                            'if',
+                            ['and', ['==', tv1, 2], ['!=', ['tc-load', sandbox], 2]],
+                            [
+                                'let',
+                                [[la, i64, [load, i64, ['i64->ptr', vw1], 6]]],
+                                ['if', ['!=', la, [load, i64, ['i64->ptr', vw2], 6]], [ret, 0]],
+                                [tailcall, "rt_w1d_eq_bytes_raw", ['+', vw1, 14], la, ['+', vw2, 14], la]
+                            ]
+                        ],
+                        [tailcall, "rt_w1d_eq_rec", v1, v2, ['or', 'rem', 1], slim]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_hnode_eq_coll",
+            [[hn1, val], [hn2, val], ['rem', i64], [slim, i64], [sb, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [ns1, i64, [shr, ['-', [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', hn1], 5]], 0], 8], 16], 3]],
+                    [ns2, i64, [shr, ['-', [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', hn2], 5]], 0], 8], 16], 3]]
+                ],
+                ['if', ['!=', ns1, ns2], [ret, 0]],
+                [
+                    'let',
+                    [[und, i64, 0], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, ns1],
+                        ['if', ['!=', sb, 0], ['call-void', "rt_w1d_sb_charge", 1]],
+                        [
+                            'let*',
+                            [
+                                [el1, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn1], 5]], i, 8, 16]],
+                                [k1, val, [load, val, ['i64->ptr', ['-', ['val->i64', el1], 1]], 8]],
+                                [v1, val, [load, val, ['i64->ptr', ['-', ['val->i64', el1], 1]], 16]],
+                                [found, i64, 0],
+                                [saw_u, i64, 0],
+                                [j, i64, 0]
+                            ],
+                            [
+                                while,
+                                ['<', j, ns2],
+                                ['if', ['and', ['!=', sb, 0], ['==', ['and', j, 63], 63]], ['call-void', "rt_w1d_sb_charge", 1]],
+                                [
+                                    'let*',
+                                    [
+                                        [el2, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn2], 5]], j, 8, 16]],
+                                        [k2, val, [load, val, ['i64->ptr', ['-', ['val->i64', el2], 1]], 8]],
+                                        [eq, i64, [call, "rt_w1d_key_eq_rem", k1, k2, 1025, slim]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', eq, 1],
+                                        [
+                                            'let*',
+                                            [
+                                                [v2, val, [load, val, ['i64->ptr', ['-', ['val->i64', el2], 1]], 16]],
+                                                [vr, i64, [call, "rt_w1d_eq_rec", v1, v2, ['or', 'rem', 1], slim]]
+                                            ],
+                                            ['if', ['==', vr, 0], [ret, 0]],
+                                            ['if', ['==', vr, 2], ['set!', und, 1]],
+                                            ['set!', found, 1],
+                                            [break]
+                                        ]
+                                    ],
+                                    ['if', ['==', eq, 2], ['set!', saw_u, 1]]
+                                ],
+                                ['set!', j, ['+', j, 1]]
+                            ],
+                            ['if', ['==', found, 0], ['if', ['!=', saw_u, 0], ['set!', und, 1], [ret, 0]]]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    ['if', ['==', und, 0], [ret, 1]],
+                    ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2]],
+                    ['call-void', "rt_err_depth"],
+                    [ret, 0]
+                ]
+            ]
+        ]
+    ].
+
+%% Part 11c of the Group B HAMT map routine bundle: single-pass lockstep structural HAMT equality
+%% (`rt_w1d_hnode_eq`, `rt_w1d_hnode_eq_sb`).
+% local
+xa_air_rt_w1d_hamt_part_11c() ->
+    [
+        [
+            routine,
+            "rt_w1d_hnode_eq",
+            [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'if',
+                ['==', ['val->i64', hn1], ['val->i64', hn2]],
+                [
+                    'let',
+                    [[r, i64, [call, "rt_w1d_hnode_no_nan", hn1]]],
+                    ['if', ['!=', r, 2], [ret, r]],
+                    [tailcall, "rt_w1d_has_nan_eq", ['val->i64', hn1]]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p1, ptr, ['i64->ptr', ['-', ['val->i64', hn1], 5]]],
+                    [p2, ptr, ['i64->ptr', ['-', ['val->i64', hn2], 5]]],
+                    [bm1, i64, [load, i64, p1, 8]],
+                    [bm2, i64, [load, i64, p2, 8]]
+                ],
+                ['if', ['!=', bm1, bm2], [ret, 0]],
+                ['if', ['!=', [shr, bm1, 32], 0], [tailcall, "rt_w1d_hnode_eq_coll", hn1, hn2, 'rem', slim, 0]],
+                [
+                    'let',
+                    [
+                        [ns, i64, [shr, ['-', [shr, [load, i64, p1, 0], 8], 16], 3]],
+                        [has_same, i64, 0],
+                        [und, i64, 0],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, ns],
+                        [
+                            'let*',
+                            [
+                                [el1, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn1], 5]], i, 8, 16]],
+                                [el2, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn2], 5]], i, 8, 16]],
+                                [ew1, i64, ['val->i64', el1]],
+                                [ew2, i64, ['val->i64', el2]]
+                            ],
+                            [
+                                'if',
+                                ['==', ew1, ew2],
+                                ['set!', has_same, 1],
+                                [
+                                    'let',
+                                    [[t1, i64, ['and', ew1, 7]]],
+                                    ['if', ['!=', t1, ['and', ew2, 7]], [ret, 0]],
+                                    [
+                                        'let',
+                                        [
+                                            [
+                                                r,
+                                                i64,
+                                                [
+                                                    'if',
+                                                    ['==', t1, 1],
+                                                    [call, "rt_w1d_hnode_eq_leaf", el1, el2, 'rem', slim],
+                                                    [call, "rt_w1d_hnode_eq", el1, el2, ['or', 'rem', 1], slim]
+                                                ]
+                                            ]
+                                        ],
+                                        ['if', ['==', r, 0], [ret, 0]],
+                                        ['if', ['==', r, 2], ['set!', und, 1]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [
+                        'if',
+                        ['!=', has_same, 0],
+                        [
+                            'let',
+                            [[j, i64, 0]],
+                            [
+                                while,
+                                ['<', j, ns],
+                                [
+                                    'let*',
+                                    [
+                                        [el1, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn1], 5]], j, 8, 16]],
+                                        [el2, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn2], 5]], j, 8, 16]],
+                                        [ew1, i64, ['val->i64', el1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', ew1, ['val->i64', el2]],
+                                        [
+                                            'if',
+                                            ['==', ['and', ew1, 7], 1],
+                                            [
+                                                'let*',
+                                                [
+                                                    [pp, ptr, ['i64->ptr', ['-', ew1, 1]]],
+                                                    [kw, i64, ['val->i64', [load, val, pp, 8]]],
+                                                    [vw, i64, ['val->i64', [load, val, pp, 16]]]
+                                                ],
+                                                ['if', ['==', ['and', kw, 3], 1], ['if', ['==', [call, "rt_w1d_eq_self_fast", kw], 0], [ret, 0]]],
+                                                ['if', ['==', ['and', vw, 3], 1], ['if', ['==', [call, "rt_w1d_eq_self_fast", vw], 0], [ret, 0]]]
+                                            ],
+                                            [
+                                                'let',
+                                                [[r, i64, [call, "rt_w1d_hnode_no_nan", el1]]],
+                                                ['if', ['==', r, 0], [ret, 0]],
+                                                ['if', ['==', r, 2], ['if', ['==', [call, "rt_w1d_has_nan_eq", ew1], 0], [ret, 0]]]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                ['set!', j, ['+', j, 1]]
+                            ]
+                        ]
+                    ],
+                    ['if', ['==', und, 0], [ret, 1]],
+                    ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2]],
+                    ['call-void', "rt_err_depth"],
+                    [ret, 0]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_hnode_eq_sb",
+            [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'if',
+                ['==', ['val->i64', hn1], ['val->i64', hn2]],
+                [
+                    'let',
+                    [[r, i64, [call, "rt_w1d_hnode_no_nan_sb", hn1]]],
+                    ['if', ['!=', r, 2], [ret, r]],
+                    [tailcall, "rt_w1d_has_nan_eq", ['val->i64', hn1]]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p1, ptr, ['i64->ptr', ['-', ['val->i64', hn1], 5]]],
+                    [p2, ptr, ['i64->ptr', ['-', ['val->i64', hn2], 5]]],
+                    [bm1, i64, [load, i64, p1, 8]],
+                    [bm2, i64, [load, i64, p2, 8]]
+                ],
+                ['if', ['!=', bm1, bm2], [ret, 0]],
+                ['if', ['!=', [shr, bm1, 32], 0], [tailcall, "rt_w1d_hnode_eq_coll", hn1, hn2, 'rem', slim, 1]],
+                [
+                    'let',
+                    [
+                        [ns, i64, [shr, ['-', [shr, [load, i64, p1, 0], 8], 16], 3]],
+                        [has_same, i64, 0],
+                        [und, i64, 0],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, ns],
+                        ['call-void', "rt_w1d_sb_charge", 1],
+                        [
+                            'let*',
+                            [
+                                [el1, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn1], 5]], i, 8, 16]],
+                                [el2, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn2], 5]], i, 8, 16]],
+                                [ew1, i64, ['val->i64', el1]],
+                                [ew2, i64, ['val->i64', el2]]
+                            ],
+                            [
+                                'if',
+                                ['==', ew1, ew2],
+                                ['set!', has_same, 1],
+                                [
+                                    'let',
+                                    [[t1, i64, ['and', ew1, 7]]],
+                                    ['if', ['!=', t1, ['and', ew2, 7]], [ret, 0]],
+                                    [
+                                        'let',
+                                        [
+                                            [
+                                                r,
+                                                i64,
+                                                [
+                                                    'if',
+                                                    ['==', t1, 1],
+                                                    [call, "rt_w1d_hnode_eq_leaf", el1, el2, 'rem', slim],
+                                                    [call, "rt_w1d_hnode_eq_sb", el1, el2, ['or', 'rem', 1], slim]
+                                                ]
+                                            ]
+                                        ],
+                                        ['if', ['==', r, 0], [ret, 0]],
+                                        ['if', ['==', r, 2], ['set!', und, 1]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [
+                        'if',
+                        ['!=', has_same, 0],
+                        [
+                            'let',
+                            [[j, i64, 0]],
+                            [
+                                while,
+                                ['<', j, ns],
+                                [
+                                    'let*',
+                                    [
+                                        [el1, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn1], 5]], j, 8, 16]],
+                                        [el2, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn2], 5]], j, 8, 16]],
+                                        [ew1, i64, ['val->i64', el1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', ew1, ['val->i64', el2]],
+                                        [
+                                            'if',
+                                            ['==', ['and', ew1, 7], 1],
+                                            [
+                                                'let*',
+                                                [
+                                                    [pp, ptr, ['i64->ptr', ['-', ew1, 1]]],
+                                                    [kw, i64, ['val->i64', [load, val, pp, 8]]],
+                                                    [vw, i64, ['val->i64', [load, val, pp, 16]]]
+                                                ],
+                                                ['if', ['==', ['and', kw, 3], 1], ['if', ['==', [call, "rt_w1d_eq_self_fast", kw], 0], [ret, 0]]],
+                                                ['if', ['==', ['and', vw, 3], 1], ['if', ['==', [call, "rt_w1d_eq_self_fast", vw], 0], [ret, 0]]]
+                                            ],
+                                            [
+                                                'let',
+                                                [[r, i64, [call, "rt_w1d_hnode_no_nan_sb", el1]]],
+                                                ['if', ['==', r, 0], [ret, 0]],
+                                                ['if', ['==', r, 2], ['if', ['==', [call, "rt_w1d_has_nan_eq", ew1], 0], [ret, 0]]]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                ['set!', j, ['+', j, 1]]
+                            ]
+                        ]
+                    ],
+                    ['if', ['==', und, 0], [ret, 1]],
+                    ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2]],
+                    ['call-void', "rt_err_depth"],
+                    [ret, 0]
                 ]
             ]
         ]
@@ -4626,6 +5040,8 @@ xa_air_rt_w1d_hamt_a_routines() ->
             xa_air_rt_w1d_hamt_part_09(),
             xa_air_rt_w1d_hamt_part_10(),
             xa_air_rt_w1d_hamt_part_11(),
+            xa_air_rt_w1d_hamt_part_11b(),
+            xa_air_rt_w1d_hamt_part_11c(),
             xa_air_rt_w1d_hamt_part_12(),
             xa_air_rt_w1d_hamt_part_13(),
             xa_air_rt_w1d_hamt_part_14(),

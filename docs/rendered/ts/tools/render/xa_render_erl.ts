@@ -225,6 +225,7 @@ export function xarErlHelperNames(): unknown {
     "al_vec",
     "al_at",
     "al_map_get_or",
+    "al_map_fold",
     "al_vec_get_or",
     "al_list_head_or",
     "al_try_parse_lisp",
@@ -3098,6 +3099,7 @@ function xarErlRenderCollectionCall(hn: string, args: unknown, n: bigint, env: u
       })()
     ),
     "al_map_get_or"(3n, "map-get-or", "get-or"),
+    "al_map_fold"(3n, "map-fold"),
     "al_vec_get_or"(3n, "vec-get-or", "pvec-get-or"),
     "al_list_head_or"(2n, "list-head-or"),
     "al_try_parse_lisp"(1n, "try-parse-lisp"),

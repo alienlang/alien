@@ -11,7 +11,7 @@
 
 ;; Builds `src` with the macro cache in `cache` and the given extra flags, returning the ELF path.
 (def- r16t-build ((cache str) (src str) (out str) (extra (list str))) -> str !exec
-  (let ((_b (r16t-ok (append (list "env" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+  (let ((_b (r16t-ok (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
                                    "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "ALIEN_MACRO_CACHE=" cache) "build/alien")
                        (append extra (list "--lib-dir" "lib" "--file" src "--out-elf" out))))))
     out))

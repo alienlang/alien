@@ -41,7 +41,7 @@
 ;; Reserved helper names emitted by this renderer
 (def xar-erl-helper-names ()
   (list "al_truthy" "al_assert" "al_div" "al_mod" "al_wrap" "al_equal" "al_eq"
-        "al_vec" "al_at" "al_map_get_or" "al_vec_get_or" "al_list_head_or" "al_try_parse_lisp"
+        "al_vec" "al_at" "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or" "al_try_parse_lisp"
         "al_put" "al_len" "al_sub" "al_nth" "al_cons" "al_car" "al_cdr"
         "al_str" "al_int" "al_f64" "al_sym" "al_vec_sum" "al_apply" "al_future"
         "al_force" "al_try" "al_while" "al_pairp" "al_null" "al_vecp" "al_futurep"
@@ -2052,6 +2052,7 @@
        (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
          (values (cat "maps:get(" k ", " m ", nil)") u2))))
     ("al_map_get_or" 3 "map-get-or" "get-or")
+    ("al_map_fold" 3 "map-fold")
     ("al_vec_get_or" 3 "vec-get-or" "pvec-get-or")
     ("al_list_head_or" 2 "list-head-or")
     ("al_try_parse_lisp" 1 "try-parse-lisp")

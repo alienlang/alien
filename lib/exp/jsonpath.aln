@@ -240,18 +240,29 @@
         ((JObj m)
          (if (fx>= depth (json-nesting))
            -1
-           (obj-size m (map-keys m) (fx+ depth 1) (fx+ acc (if (fx= (len m) 0) 2 (fx+ 1 (fx* 2 (len m)))))))))))
+           (obj-size m (fx+ depth 1) (fx+ acc (if (fx= (len m) 0) 2 (fx+ 1 (fx* 2 (len m)))))))))))
 
   ;; Adds the sizes of the elements xs[i, n).
   (def- arr-size ((xs (vec JVal)) (i i64) (n i64) (depth i64) (acc i64)) -> i64
     (if (or (fx>= i n) (fx< acc 0)) acc (arr-size xs (fx+ i 1) n depth (json-size (at xs i) depth acc))))
 
-  ;; Adds the sizes of the quoted names ks and their values.
-  (def- obj-size ((m (map str JVal)) (ks (list str)) (depth i64) (acc i64)) -> i64
+  ;; Adds the sizes of every member name and value in m via unordered map-fold on the valid fast path;
+  ;; falls back to canonical map-keys order on error (result < 0) so error codes remain deterministic across runs.
+  (def- obj-size ((m (map str JVal)) (depth i64) (acc i64)) -> i64
+    (let ((r (map-fold (lambda ((a i64) (k str) (v JVal)) -> i64
+                         (if (fx< a 0)
+                           a
+                           (let ((a1 (text/str-size k a)))
+                             (if (fx< a1 0) a1 (json-size v depth a1)))))
+                       acc m)))
+      (if (fx< r 0) (obj-size-sorted m (map-keys m) depth acc) r)))
+
+  ;; Deterministic sorted-key error-path fallback for obj-size when an invalid member or size overflow is hit.
+  (def- obj-size-sorted ((m (map str JVal)) (ks (list str)) (depth i64) (acc i64)) -> i64
     (if (or (null ks) (fx< acc 0))
       acc
       (let ((a1 (text/str-size (car ks) acc)))
-        (obj-size m (cdr ks) depth (if (fx< a1 0) a1 (json-size (get m (car ks)) depth a1))))))
+        (obj-size-sorted m (cdr ks) depth (if (fx< a1 0) a1 (json-size (get m (car ks)) depth a1))))))
 
   ;; Writes the JSON text of v into out (sizes and validity already checked), so the text is built in the one buffer
   ;; jval-stringify sized exactly instead of one list cell per string run and escape (299-580 MB live for 5-16 MB).

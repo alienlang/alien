@@ -482,6 +482,7 @@ def xa_air_rt_bclo_table():
         ["slice_eq", 2],
         ["map_from_pairs", 1],
         ["map_merge", 2],
+        ["map_fold", 3],
         ["f64_vec_from_list", 1],
         ["f64_vec_len", 1],
         ["f64_vec_ref", 2],

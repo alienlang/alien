@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -183,6 +183,7 @@ pub fn xar_erl_helper_names() -> Val {
         "al_vec",
         "al_at",
         "al_map_get_or",
+        "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
         "al_try_parse_lisp",
@@ -3037,6 +3038,7 @@ fn xar_erl_render_collection_call(hn: String, args: Val, n: i64, env: Val, stbl:
             }
         ),
         "al_map_get_or"(3, "map-get-or", "get-or"),
+        "al_map_fold"(3, "map-fold"),
         "al_vec_get_or"(3, "vec-get-or", "pvec-get-or"),
         "al_list_head_or"(2, "list-head-or"),
         "al_try_parse_lisp"(1, "try-parse-lisp"),

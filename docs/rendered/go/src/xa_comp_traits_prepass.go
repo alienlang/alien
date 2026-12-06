@@ -446,7 +446,8 @@ func xaScanPreHoLoop(stk any, best any) any {
 				} else if (alEqual(hn, "funcall") ||
 					alEqual(hn, "pfold") ||
 					alEqual(hn, "pmap") ||
-					alEqual(hn, "pmap-vec")) {
+					alEqual(hn, "pmap-vec") ||
+					alEqual(hn, "map-fold")) {
 					return xaScanPreHoLoop(
 						xaScanPrePushLex(args, lex, rem),
 						func() any { if (best < 2) { return 2 }; return best }(),
