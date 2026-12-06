@@ -919,7 +919,7 @@ All 15 generic combinators and container lookups declare explicit function-level
 
 ## 13. Opt-in Package Tier ([`lib/exp/`](../lib/exp/README.md))
 
-The [`lib/exp/`](../lib/exp/README.md) opt-in package tier contains **388 top-level `.aln` modules** plus 5 full-stack subdirectories (`exp.db.*`, `exp.dw.*`, `exp.web.*`, `exp.mobile.*`, `exp.ml.*`). See **[`lib/exp/README.md`](../lib/exp/README.md)** for the single canonical catalog of all packages and **[`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
+The [`lib/exp/`](../lib/exp/README.md) opt-in package tier contains **390+ top-level `.aln` modules** plus 5 full-stack subdirectories (`exp.db.*`, `exp.dw.*`, `exp.web.*`, `exp.mobile.*`, `exp.ml.*`). See **[`lib/exp/README.md`](../lib/exp/README.md)** for the single canonical catalog of all packages and **[`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
 
 **Overview by domain** (all opt-in via `--lib-dir lib`):
 - **Data, text, parsing & formats**: JSON (`exp.json`, `exp.sjson`), JSONL (`exp.jsonl`), JSON-RPC 2.0 (`exp.jsonrpc`), SSE (`exp.sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
