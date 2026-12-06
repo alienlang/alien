@@ -631,7 +631,7 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
       const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
       const asmRefs = xaAcrRtStockAsmRefs();
       const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
-      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmod0b, null, bcloRefs1, null, null);
+      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmod0b, null, bcloRefs1, null, null, null);
       const cmod0d = nth(0n, s2);
       const sst2 = nth(1n, s2);
       const bcloRefs = nth(2n, s2);

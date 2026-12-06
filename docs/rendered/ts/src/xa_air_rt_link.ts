@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1364,10 +1364,35 @@ export function xaAirRtShakeCoreRoots(): unknown {
 }
 
 /**
- * Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
- * data on static targets), keeping complete signatures and function label map for lowering and lookup.
+ * A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+ * to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
  */
-export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, trimData: unknown, index: unknown): unknown {
+export function xaAirRtStandaloneJitAlts(): unknown {
+  return [
+    cons("rt_b_xa_jit_call", "rt_aot_jit_call"),
+    cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
+    cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
+  ];
+}
+
+/**
+ * Override old entry names for the runtime dependency walk. When using template records,
+ * hide the old canonical record so the existing alias lookup takes precedence.
+ */
+export function xaAirRtStandaloneJitAliases(alts: unknown, recs: unknown, aliases: unknown): unknown {
+  if ((alts === null)) {
+    return cons(recs, aliases);
+  } else {
+    const edge = head(alts);
+    return xaAirRtStandaloneJitAliases(tail(alts), ((recs === null) ? null : mapDel(recs, head(edge))), xaSbPut(head(edge), tail(edge), aliases));
+  }
+}
+
+/**
+ * Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+ * selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+ */
+export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, linkMode: unknown, index: unknown): unknown {
   const forms = xaAirRtFullMergedFormsFor(target);
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
@@ -1378,8 +1403,12 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
   const wl0 = xaRevPrepend(errRoots, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(extraRoots, uRefs)));
   const bcloTbl = xaAirRtBcloTable();
   const visited = (
-    al_truthy(trimData)
-      ? xaAirRtRawWorklistIndexed(wl0, new Map(), aliasM, bodyM, target, bcloTbl, index)
+    al_truthy(linkMode)
+      ? xaAirRtRawWorklistIndexed(wl0, new Map(), (
+        al_eq(linkMode, sym("compact"))
+          ? tail(xaAirRtStandaloneJitAliases(xaAirRtStandaloneJitAlts(), null, aliasM))
+          : aliasM
+      ), bodyM, target, bcloTbl, index)
       : xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl)
   );
   const keptForms0 = xaAirRtRawFilterForms(forms, visited, null);
@@ -1390,7 +1419,7 @@ export function xaAirRtShakenRawFromRefsOpts(target: unknown, uRefs: unknown, ex
   );
   const dr = xaAirRtSplitModItems(keptForms, null, null);
   return [
-    (al_truthy(trimData) ? xaAirRtRawLiveData(head(dr), visited, null) : head(dr)),
+    (al_truthy(linkMode) ? xaAirRtRawLiveData(head(dr), visited, null) : head(dr)),
     tail(dr),
     sigs,
     lblMap
