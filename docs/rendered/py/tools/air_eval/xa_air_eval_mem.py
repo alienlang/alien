@@ -2593,6 +2593,8 @@ def xaire_packed_rt_spec(rname: str):
             return cons(2, strbuf_push_str_bang)
         case "rt_b_strbuf_push_slice" | "rt_fbip_strbuf_push_slice":
             return cons(4, strbuf_push_slice_bang)
+        case "rt_b_strbuf_push_backref" | "rt_fbip_strbuf_push_backref":
+            return cons(3, strbuf_push_backref_bang)
         case "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64":
             return cons(2, strbuf_push_i64_bang)
         case "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear":
