@@ -8,13 +8,15 @@
 ;; still enforce their meaning, at -O1, -O2, GC64K and AArch64 alike.
 
 ;; One program: a module alias, an inline field invariant, a refined-alias field and an inline refinement spec
-;; parameter, all calling private module helpers, plus top-level clause-form aliases and one entry per case.
+;; parameter, all calling module helpers, plus top-level clause-form aliases and one entry per case. The exported
+;; alias `Even` calls an exported helper (R57: an exported refined alias over a private helper is rejected), and its
+;; predicate is enforced at use sites outside the module too, on a `def` parameter and a refined `lambda` binder.
 (def- r55-src () -> str
   (string-join
     (list
       "(module geo"
-      "  (export Even mk Pt make-pt pt-x mk2 inner-ok)"
-      "  (def- even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
+      "  (export Even even-p mk Pt make-pt pt-x mk2 inner-ok)"
+      "  (def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))"
       "  (def- small-p ((n i64)) -> bool (and (>= n 0) (< n 100)))"
       "  (type Even (i64 n (even-p n)))"
       "  (def mk ((x Even)) -> i64 x)"
@@ -29,14 +31,19 @@
       "(def use-small ((x Small)) -> i64 x)"
       "(def use-lim ((x Lim)) -> i64 x)"
       "(def use-wrapped ((x Wrapped)) -> i64 x)"
-      "(def ok () -> (list i64) (append (geo/inner-ok) (list (use-small 2) (use-lim 9) (use-wrapped 0))))"
+      "(def caller ((x geo/Even)) -> i64 x)"
+      "(def lam-caller ((v i64)) -> i64 (funcall (lambda ((x geo/Even)) -> i64 x) v))"
+      "(def ok () -> (list i64)"
+      "  (append (geo/inner-ok) (list (use-small 2) (use-lim 9) (use-wrapped 0) (caller 6) (lam-caller 8))))"
       "(def bad-alias () -> i64 (geo/mk 3))"
       "(def bad-field () -> i64 (geo/pt-x (geo/make-pt 500 6)))"
       "(def bad-field-alias () -> i64 (geo/pt-x (geo/make-pt 5 7)))"
       "(def bad-spec () -> i64 (geo/mk2 700))"
       "(def bad-case () -> i64 (use-small 3))"
       "(def bad-cond () -> i64 (use-lim 10))"
-      "(def bad-match () -> i64 (use-wrapped -1))")
+      "(def bad-match () -> i64 (use-wrapped -1))"
+      "(def bad-caller () -> i64 (caller 3))"
+      "(def bad-lam () -> i64 (lam-caller 3))")
     "\n"))
 
 ;; stdout plus stderr of one `./build/alien --file <path> <tier...> --run <fn>` build and run.
@@ -54,7 +61,7 @@
 
 ;; True when every satisfying call runs and prints its values at this tier under `--check-contracts`.
 (def- r55-ok-p ((path str) (tier (list str))) -> bool (!io !fs !exec)
-  (r55-has (r55-run path (append tier (list "--check-contracts")) "ok") "(4 5 7 2 9 0)"))
+  (r55-has (r55-run path (append tier (list "--check-contracts")) "ok") "(4 5 7 2 9 0 6 8)"))
 
 ;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
 (def- r55-qemu-p () -> bool !exec
@@ -69,7 +76,9 @@
     (r55-traps-p path tier "bad-spec" "requires in geo/mk2")
     (r55-traps-p path tier "bad-case" "requires in use-small")
     (r55-traps-p path tier "bad-cond" "requires in use-lim")
-    (r55-traps-p path tier "bad-match" "requires in use-wrapped")))
+    (r55-traps-p path tier "bad-match" "requires in use-wrapped")
+    (r55-traps-p path tier "bad-caller" "requires in caller")
+    (r55-has (r55-run path tier "bad-lam") "lambda parameter x failed refinement check")))
 
 ;; The satisfying run plus a module-alias and an inline-field contract at one secondary tier.
 (def- r55-tier-some ((path str) (tier (list str))) -> (list bool) (!io !fs !exec)

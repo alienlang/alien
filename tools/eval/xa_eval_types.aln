@@ -1738,7 +1738,7 @@
         (else t)))))
 
 ;; Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
-;; `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
+;; `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter.
 (def xae-defstruct-fields-loop (nstr fields idx genv pts cpts rawi64 fupds)
   (if (null fields)
     genv
@@ -1753,7 +1753,8 @@
                    (list stpt) (if rawi64 "i64raw" (car pts)))
                  genv))
            (g2 (xae-env-define-global updsym
-                 (xae-make-clo-t '(v nv) (list (list '__xae_b_vec-set 'v idx 'nv)) nil g1 (str updsym)
+                 (xae-make-clo-t '(__xa_sv __xa_snv) (list (list '__xae_b_vec-set '__xa_sv idx '__xa_snv)) nil g1
+                   (str updsym)
                    (if (pairp fupds) (car fupds) nil) nil nil
                    (list stpt (car cpts)) nil)
                  g1)))
