@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 768 fns, 0 structs | 192 effectful]
+// [Alien pure view (go) | 765 fns, 0 structs | 191 effectful]
 // effects: sys-exec=38, spawn=8, pmap=2
 package alien
 
@@ -8392,6 +8392,10 @@ func xalXao6EntryName(fn string) any {
 		return "xa-compile-xao7-a64"
 	} else if alEqual(fn, "xa-compile-xao-air-x64") {
 		return "xa-compile-xao7-air-x64"
+	} else if alEqual(fn, "xa-compile-xao-a64-xme") {
+		return "xa-compile-xao7-a64-xme"
+	} else if alEqual(fn, "xa-compile-xao-air-x64-xme") {
+		return "xa-compile-xao7-air-x64-xme"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-a64") {
 		return "xa-compile-stdlib-xao7-a64"
 	} else if alEqual(fn, "xa-compile-stdlib-xao-air-x64") {
@@ -8585,7 +8589,7 @@ func xalExecIfaceJobNt(job []any, ts string) any {
 				return []any{
 					comp,
 					"--call",
-					"xa-xao-iface-with",
+					xalXmeCallFn("xa-xao-iface-with", srcPath),
 					"--aln-file-arg",
 					srcTmp,
 					"--aln-file-arg",
@@ -8595,7 +8599,16 @@ func xalExecIfaceJobNt(job []any, ts string) any {
 					outTmp,
 				}
 			} else {
-				return []any{comp, "--call", "xa-xao-iface", "--aln-file-arg", srcTmp, "--raw", "--out", outTmp}
+				return []any{
+					comp,
+					"--call",
+					xalXmeCallFn("xa-xao-iface", srcPath),
+					"--aln-file-arg",
+					srcTmp,
+					"--raw",
+					"--out",
+					outTmp,
+				}
 			}
 		}()
 		res := sysExec(argv, "")
@@ -8743,13 +8756,16 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		origPath := alVecGetOr(meta, 5, srcPath)
 		modeTag := alVecGetOr(meta, 6, nil)
 		tcMode := alVecGetOr(meta, 7, "")
-		callFn := func() any {
-			if (alEq(modeTag, true) || alEqual(modeTag, "aarch64-linux")) {
-				return "xa-compile-xao-a64"
-			} else {
-				return "xa-compile-xao-air-x64"
-			}
-		}()
+		callFn := xalXmeCallFn(
+			func() any {
+				if (alEq(modeTag, true) || alEqual(modeTag, "aarch64-linux")) {
+					return "xa-compile-xao-a64"
+				} else {
+					return "xa-compile-xao-air-x64"
+				}
+			}(),
+			srcPath,
+		)
 		source := xalReadMatchingSourceNotry(srcPath, alAt(meta, 4))
 		tag := alCat("u", alStr(idx))
 		suffix := alCat(tag, "_", ts, "_", objId, stem, ".aln")
@@ -11885,44 +11901,49 @@ func xalXifOtherOwner(ixs XalIntList, self int64) int64 {
 }
 
 // Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
-// expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
-// top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
-func xalXifTraitCollideUnit(ms []any, i int64, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, paths XalStrList) any {
+// expand across all units through the shared macro prelude and per-unit wave expansion), every unqualified
+// top-level import (`iowners`, which binds a module member in unqualified call position and captures the method),
+// and every binding a module body takes and calls (`sowners`, `xal-scope-owner-map`).
+func xalXifTraitCollideUnit(ms []any, i int64, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, sowners map[string]any, paths XalStrList) any {
 	if (ms == nil) {
 		return nil
 	} else {
 		m := alHead(alHead(ms))
 		k := alMapGetOr(mowners, m, -1)
 		q := alMapGetOr(iowners, m, -1)
+		s := alMapGetOr(sowners, m, nil)
 		j := xalXifOtherOwner(alMapGetOr(owners, m, nil), i)
 		if (k >= 0) {
 			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with the definition of macro ", m, " in ", nth(k, paths))
 		} else if (q >= 0) {
 			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with imported name ", m, " in ", nth(q, paths))
+		} else if pairp(s) {
+			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with ", alTail(s), " in ", nth(alHead(s), paths))
 		} else if (j >= 0) {
 			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with the definition of ", m, " in ", nth(j, paths))
 		} else {
-			return xalXifTraitCollideUnit(alTail(ms), i, owners, mowners, iowners, paths)
+			return xalXifTraitCollideUnit(alTail(ms), i, owners, mowners, iowners, sowners, paths)
 		}
 	}
 }
 
 // Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
 // unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
-// unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
-// across the whole manifest, independent of which interfaces each unit pulls.
-func xalXifTraitCollideCheckWith(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64, iowners map[string]int64) any {
+// unit (`mowners`), like an unqualified top-level import (`iowners`) or like a module-scope binding a module body
+// calls (`sowners`) would capture calls. Rejects every such pair across the whole manifest, independent of which
+// interfaces each unit pulls.
+func xalXifTraitCollideCheckWith(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64, iowners map[string]int64, sowners map[string]any) any {
 	owners := xalXifOwnerMap(0, n, imap, sums, map[any]any{})
-	return xalXifTraitCollideLoop(0, n, imap, owners, mowners, iowners, paths)
+	return xalXifTraitCollideLoop(0, n, imap, owners, mowners, iowners, sowners, paths)
 }
 
-// Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+// Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import or module-scope owners.
 func xalXifTraitCollideCheck(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64) any {
-	return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, map[any]any{})
+	return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, map[any]any{}, map[any]any{})
 }
 
 // Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
-func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, paths XalStrList) any {
+func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, sowners map[string]any, paths XalStrList) any {
 	if (i >= n) {
 		return nil
 	} else {
@@ -11932,12 +11953,13 @@ func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[stri
 			owners,
 			mowners,
 			iowners,
+			sowners,
 			paths,
 		)
 		if alTruthy(e) {
 			return e
 		} else {
-			return xalXifTraitCollideLoop(alWrap((i + 1)), n, imap, owners, mowners, iowners, paths)
+			return xalXifTraitCollideLoop(alWrap((i + 1)), n, imap, owners, mowners, iowners, sowners, paths)
 		}
 	}
 }
@@ -11986,24 +12008,6 @@ func xalSrcMacroNames(src string) XalStrList {
 		} else {
 			panic("non-exhaustive")
 		}
-	}
-}
-
-// Records unit `i` as the owner of every name in `names`.
-func xalPutOwner(names XalStrList, i int64, acc map[string]int64) map[string]int64 {
-	if (names == nil) {
-		return acc
-	} else {
-		return xalPutOwner(alTail(names), i, alPut(acc, alHead(names), i))
-	}
-}
-
-// Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
-func xalMergeOwnerKeys(ks XalStrList, src map[string]int64, dst map[string]int64) map[string]int64 {
-	if (ks == nil) {
-		return dst
-	} else {
-		return xalMergeOwnerKeys(alTail(ks), src, alPut(dst, alHead(ks), alGet(src, alHead(ks))))
 	}
 }
 
@@ -12222,64 +12226,49 @@ func xalImportOpts(opts []any, hasAs bool, hasOnly bool, onlySyms []any) any {
 	}
 }
 
-// Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
-func xalImportNamesLoop(forms []any, modExps map[string]XalStrList, acc XalStrList) XalStrList {
-	if (!pairp(forms)) {
+// `(name . "imported <mod>/<name>")` of each name the unqualified `(import ...)` clauses of a module body bind.
+func xalModImportNames(body []any, modExps map[string]XalStrList, acc []any) []any {
+	if (!pairp(body)) {
 		return acc
 	} else {
-		f := alHead(forms)
-		if (pairp(f) &&
-			symbolp(alHead(f)) &&
-			(!(alHead(f) == nil)) &&
-			alEqual(stringDowncase(alStr(alHead(f))), "import") &&
-			pairp(alTail(f)) &&
-			symbolp(alHead(alTail(f))) &&
-			(!(alHead(alTail(f)) == nil))) {
-			tname := stringDowncase(alStr(alHead(alTail(f))))
-			op := xalImportOpts(alTail(alTail(f)), nil, nil, nil)
-			hasAs := alHead(op)
-			hasOnly := alHead(alTail(op))
-			onlySyms := alTail(alTail(op))
-			if alTruthy(hasAs) {
-				return xalImportNamesLoop(alTail(forms), modExps, acc)
-			} else if alTruthy(hasOnly) {
-				return xalImportNamesLoop(alTail(forms), modExps, xalSymNamesLower(onlySyms, acc))
-			} else {
-				return xalImportNamesLoop(alTail(forms), modExps, xalStrPrepend(alMapGetOr(modExps, tname, nil), acc))
-			}
-		} else {
-			return xalImportNamesLoop(alTail(forms), modExps, acc)
-		}
-	}
-}
-
-// Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
-func xalSrcUnqualImportNames(src string, modExps map[string]XalStrList) XalStrList {
-	if (!((bytesFindByte(src, 0, 124) >= 0) || (stringFind(stringDowncase(src), "import", 0) >= 0))) {
-		return nil
-	} else {
-		n := alLen(src)
-		r := tryParseLisp(alSub(src, xalSkipShebang(src, n), n))
-		if alEq(alAt(r, 0), alSym("ok")) {
-			return xalImportNamesLoop(alAt(r, 1), modExps, nil)
-		} else {
-			panic("non-exhaustive")
-		}
-	}
-}
-
-// Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
-// !caps: !fs-ro
-func xalImportOwnerMap(paths XalStrList, modExps map[string]XalStrList, i int64, acc map[string]int64) any {
-	if (paths == nil) {
-		return acc
-	} else {
-		src := readFile(alHead(paths))
-		return xalImportOwnerMap(
-			alTail(paths),
+		f := alHead(body)
+		return xalModImportNames(
+			alTail(body),
 			modExps,
-			alWrap((i + 1)),
-			func() any { if stringp(src) { return xalPutOwner(xalSrcUnqualImportNames(src, modExps), i, acc) }; return acc }(),
+			func() any {
+				if (alEqual(xalFormHead(f), "import") &&
+					pairp(alTail(f)) &&
+					symbolp(alHead(alTail(f))) &&
+					(!(alHead(alTail(f)) == nil))) {
+					tname := stringDowncase(alStr(alHead(alTail(f))))
+					op := xalImportOpts(alTail(alTail(f)), nil, nil, nil)
+					names := func() any {
+						if alTruthy(alHead(op)) {
+							return nil
+						} else if alTruthy(alHead(alTail(op))) {
+							return xalSymNamesLower(alTail(alTail(op)), nil)
+						} else {
+							return alMapGetOr(modExps, tname, nil)
+						}
+					}()
+					return xalImportedDescs(names, tname, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Pairs each name of `names` with its `imported <mod>/<name>` description.
+func xalImportedDescs(names XalStrList, tname string, acc []any) []any {
+	if (names == nil) {
+		return acc
+	} else {
+		return xalImportedDescs(
+			alTail(names),
+			tname,
+			alCons(alCons(alHead(names), alCat("imported ", tname, "/", alHead(names))), acc),
 		)
 	}
 }
@@ -14970,7 +14959,8 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 									xalPreludeMacroOwners(preTxt, nUser, xalMacroOwnerMap(userPaths, 0, map[any]any{})),
 								)
 								iowners := xalMergeOwnerMap(xmeIowners, xalImportOwnerMap(userPaths, modExps, 0, map[any]any{}))
-								return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners)
+								sowners := xalScopeOwnerMap(userPaths, modExps, 0, map[any]any{})
+								return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners, sowners)
 							} else {
 								return nil
 							}
@@ -16339,8 +16329,39 @@ func xalRunSelfTestT9cTypes() any {
 		paths,
 		map[any]any{},
 		alPut(map[any]any{}, "pt-x", 1),
+		map[any]any{},
 	) == nil) {
 		return "Self-test failed: linker accepted a trait method named like an unqualified import"
+	} else if (xalXifTraitCollideCheckWith(
+		imapNohij,
+		nil,
+		2,
+		paths,
+		map[any]any{},
+		map[any]any{},
+		xalUnitScopeOwners(
+			alAt(tryParseLisp("(module mc (export f) (import mb) (def f () (pt-x 1)))"), 1),
+			alPut(map[any]any{}, "mb", []any{"pt-x"}),
+			1,
+			map[any]any{},
+		),
+	) == nil) {
+		return "Self-test failed: linker accepted a trait method named like a module-scope import its module calls"
+	} else if (!(xalXifTraitCollideCheckWith(
+		imapNohij,
+		nil,
+		2,
+		paths,
+		map[any]any{},
+		map[any]any{},
+		xalUnitScopeOwners(
+			alAt(tryParseLisp("(module mc (export f) (import mb :as b) (def- pt-y () 0) (def f () (b/pt-x 1)))"), 1),
+			alPut(map[any]any{}, "mb", []any{"pt-x"}),
+			1,
+			map[any]any{},
+		),
+	) == nil)) {
+		return "Self-test failed: linker rejected a qualified module import or an uncalled module definition"
 	} else if (!(alEqual(xalSrcUnqualImportNames(
 		"(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
 		alPut(alPut(map[any]any{}, "mb", []any{"bar"}), "mc", []any{"baz"}),

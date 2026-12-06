@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 890 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 889 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1397,6 +1397,8 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     } else if (name == "sys-stat") {
         vec![1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    } else if (name == "sys-random-bytes") {
+        vec![1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"]
     } else if (name == "sys-lstat") {
         vec![1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
     } else if (name == "sys-readlink") {
@@ -16093,9 +16095,9 @@ pub fn xa_mod_imp_types_step(impform: Val, modmap: Val, stbl: Val) -> Val {
     }
 }
 
-/// Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
-/// accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
-/// single-field structs referencing imported types parse accurately before collision checks.
+/// Adds the names a top-level `struct`/`data`/`type`/`trait` declaration defines (type or trait name, constructor,
+/// predicate, field accessors and updaters) to the top-level definition set, tracking unqualified imported types in
+/// source order so single-field structs referencing imported types parse accurately before collision checks.
 pub fn xa_mod_top_decl_defs(forms: Val, modmap: Val, stbl: Val, defs: Val) -> Val {
     if forms.is_none() {
         defs
@@ -16132,6 +16134,11 @@ pub fn xa_mod_top_decl_defs(forms: Val, modmap: Val, stbl: Val, defs: Val) -> Va
             } else if (hn == "type") {
                 let tname = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"));
                 xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(tname, true, defs))
+            } else if ((hn == "trait") &&
+                pairp(nth(1, f)) &&
+                symbolp(head(nth(1, f))) &&
+                (!(head(nth(1, f))).is_none())) {
+                xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(string_downcase((head(nth(1, f))).to_string()), true, defs))
             } else {
                 xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
             }
@@ -16370,7 +16377,8 @@ pub fn xa_mod_unit_iface(forms: Val, ifm: Val) -> Val {
     cons(head(ex), privmap)
 }
 
-/// Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+/// Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
+/// module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.
 pub fn xa_mod_localize_priv_defs(forms: Val, privmap: Val, acc: Val) -> Val {
     if privmap.is_none() {
         forms
@@ -16387,7 +16395,7 @@ pub fn xa_mod_localize_priv_defs(forms: Val, privmap: Val, acc: Val) -> Val {
                 }))) {
             {
                 let fn0 = xa_def_hdr_name(nth(1, f));
-                if ((!fn0.is_none()) && (!(xa_sb_has_p(string_downcase(fn0.to_string()), privmap)).is_none())) {
+                if ((!fn0.is_none()) && (!(xa_mod_priv_hit(string_downcase(fn0.to_string()), privmap)).is_none())) {
                     cons(sym("defun-local"), tail(f))
                 } else {
                     f
@@ -16400,7 +16408,9 @@ pub fn xa_mod_localize_priv_defs(forms: Val, privmap: Val, acc: Val) -> Val {
     }
 }
 
-/// Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+/// Filters a list of generated `defun` forms to only those `xa-mod-priv-hit` does not find module-private in
+/// `privmap` (impl helpers of private traits and specializations of private generics included), returning
+/// `(pub-defs . pub-name-set)`.
 pub fn xa_mod_filter_pub_defs(defs: Val, privmap: Val, dacc: Val, nset: Val) -> Val {
     if defs.is_none() {
         cons(reverse(dacc), nset)
@@ -16408,7 +16418,7 @@ pub fn xa_mod_filter_pub_defs(defs: Val, privmap: Val, dacc: Val, nset: Val) -> 
         let f = head(defs);
         let fn0 = (if (pairp(f) && pairp(tail(f))) { xa_def_hdr_name(nth(1, f)) } else { None });
         let low = (if fn0.is_none() { "" } else { string_downcase(fn0.to_string()) });
-        if ((!privmap.is_none()) && (!fn0.is_none()) && (!(xa_sb_has_p(low, privmap)).is_none())) {
+        if ((!privmap.is_none()) && (!fn0.is_none()) && (!(xa_mod_priv_hit(low, privmap)).is_none())) {
             xa_mod_filter_pub_defs(tail(defs), privmap, dacc, nset)
         } else {
             xa_mod_filter_pub_defs(tail(defs), privmap, cons(f, dacc), (if fn0.is_none() { nset } else { xa_avl_put(low, true, nset) }))
@@ -16528,8 +16538,9 @@ pub fn xa_expand_modules_if(forms: Val, ifm: Val) -> Val {
     xa_expand_modules_if_opt(forms, ifm, None)
 }
 
-/// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
-/// trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+/// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
+/// bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
+/// `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
 pub fn xa_expand_modules_with_mods_ext(forms: Val, outer_types: Val, seed_mods: Val, tr_ifm: Val, partial: Val) -> Val {
     let global_types = xa_mod_prescan_types(forms, outer_types);
     let global_decls = xa_mod_put_tdecls(xa_avl_keys_stk(vec![global_types], None), global_types, None);
@@ -16565,6 +16576,7 @@ pub fn xa_expand_modules_with_mods_ext(forms: Val, outer_types: Val, seed_mods: 
     let rws = head(rwp);
     let top_unqual = tail(rwp);
     let _tic = xa_tr_chk_unqual_imports(forms, tr_ifm, top_unqual);
+    let _msc = xa_mod_chk_scope_traits(forms, tr_ifm, modmap);
     let out = if modmap.is_none() {
         rws
     } else {
@@ -16829,34 +16841,6 @@ pub fn xa_mod_priv_of_fn(fnm: Val) -> Val {
     }
 }
 
-/// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
-/// reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
-/// trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
-pub fn xa_mod_priv_fail(low: Val, privmap: Val, ownmod: Val) -> Val {
-    let hit = xa_avl_get(low, privmap);
-    if hit.is_none() {
-        let tr = xa_tr_helper_trait(low);
-        if (tr.is_none() || (string_find(tr, "/", 0) < 0)) {
-            true
-        } else {
-            xa_mod_priv_fail(tr, privmap, ownmod)
-        }
-    } else {
-        let pmod = tail(hit);
-        if (ownmod.is_none() || (!(pmod == ownmod))) {
-            let sl = xa_mod_last_slash(low, 0, -1);
-            let mem = if (sl < 0) {
-                low
-            } else {
-                (&low[(sl + 1)..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            };
-            panic!("{}", concat("Module error: symbol ", concat(mem, concat(" is not exported by module ", pmod))));
-        } else {
-            true
-        }
-    }
-}
-
 /// Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules.
 pub fn xa_mod_chk_priv_quote(stk: Val, privmap: Val, ownmod: Val) -> Val {
     if stk.is_none() {
@@ -16968,7 +16952,8 @@ pub fn xa_mod_chk_priv_loop(stk: Val, privmap: Val, ownmod: Val) -> Val {
     xa_mod_chk_priv_loop_ex(stk, privmap, ownmod, true)
 }
 
-/// Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol.
+/// Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
+/// and specializations included, through `xa-mod-priv-hit`).
 pub fn xa_mod_chk_export_priv(syms: Val, privmap: Val) -> Val {
     if syms.is_none() {
         true
@@ -16977,7 +16962,7 @@ pub fn xa_mod_chk_export_priv(syms: Val, privmap: Val) -> Val {
         let _ok = if symbolp(s) {
             {
                 let low = string_downcase(s.to_string());
-                if (!(xa_sb_has_p(low, privmap)).is_none()) {
+                if (!(xa_mod_priv_hit(low, privmap)).is_none()) {
                     panic!("{}", concat("Module error: cannot export private module symbol ", s.to_string()));
                 } else {
                     true
@@ -17180,7 +17165,7 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                     };
                     let ownmod = xa_mod_own_of_def(lowfn, hassl, privmap);
                     let _ok = xa_mod_chk_defun_priv_in_ex(f, privmap, ownmod, chk_types_p);
-                    let nf = if (((hn == "defun") || (hn == "def")) && (!(xa_sb_has_p(lowfn, privmap)).is_none())) {
+                    let nf = if (((hn == "defun") || (hn == "def")) && (!(xa_mod_priv_hit(lowfn, privmap)).is_none())) {
                         cons(sym("defun-local"), tail(f))
                     } else {
                         f
