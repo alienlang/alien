@@ -206,6 +206,192 @@
                (cat (nth 1 r-fake) (nth 2 r-fake)))))
     t))
 
+;; Stage a clean synthetic repository exercising expanded doc discovery, table em dashes, migration table exemptions, and skipped dirs.
+(def- r13-make-clean-hygiene-repo ((repo str) (em str)) -> bool !fs
+  (progn
+    (sys-mkdir repo)
+    (sys-mkdir (cat repo "/docs"))
+    (sys-mkdir (cat repo "/docs/rendered"))
+    (sys-mkdir (cat repo "/docs/rendered/py"))
+    (sys-mkdir (cat repo "/bench"))
+    (sys-mkdir (cat repo "/bench/sub"))
+    (sys-mkdir (cat repo "/examples"))
+    (sys-mkdir (cat repo "/examples/demo"))
+    (sys-mkdir (cat repo "/lib"))
+    (sys-mkdir (cat repo "/lib/exp"))
+    (sys-mkdir (cat repo "/tools"))
+    (sys-mkdir (cat repo "/tools/sub"))
+    (sys-mkdir (cat repo "/tests"))
+    (sys-mkdir (cat repo "/tests/sub"))
+    (sys-mkdir (cat repo "/ext"))
+    (sys-mkdir (cat repo "/ext/sub"))
+    (sys-mkdir (cat repo "/build"))
+    (sys-mkdir (cat repo "/node_modules"))
+    (sys-mkdir (cat repo "/node_modules/pkg"))
+    (write-file (cat repo "/README.md")
+      (cat "# Clean Repo\n\n"
+           "See [Docs](docs/README.md).\n\n"
+           "| Col | Empty | Trail |\n"
+           "|---|---|---|\n"
+           "| a | " em " | " em "\n\n"
+           "```text\n"
+           "em inside fence " em " is allowed\n"
+           "```\n"))
+    (write-file (cat repo "/AGENTS.md")
+      (cat "# Agent Rules\n\n"
+           "| Old Path | New Path |\n"
+           "|---|---|\n"
+           "| `scripts/` | `tools/scripts/` |\n"
+           "| `bootstrap/` | `tools/bootstrap/` |\n"
+           "| `src_rendered/` | `docs/rendered/` |\n"
+           "| `verify/acr/` | `bench/verify/acr/` |\n\n"
+           "Valid path: `bench/verify/acr/A.lean`.\n"))
+    (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n")
+    (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean indexed doc.\n")
+    (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview.\n")
+    (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " devvm\n"))
+    (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
+    (write-file (cat repo "/examples/demo/README.md") "# Example Demo\n\nClean.\n")
+    (write-file (cat repo "/lib/exp/README.md") "# Lib Exp\n\nClean.\n")
+    (write-file (cat repo "/tools/sub/README.md") "# Tools Sub\n\nClean.\n")
+    (write-file (cat repo "/tests/sub/README.md") "# Tests Sub\n\nClean.\n")
+    (write-file (cat repo "/ext/sub/README.md") "# Ext Sub\n\nClean.\n")
+    (write-file (cat repo "/build/ignored.md") "# Ignored\n\ndevvm\n")
+    (write-file (cat repo "/node_modules/pkg/README.md") "# Ignored\n\ndevvm\n")
+    (write-file (cat repo "/bench/results.json") "{\"python\": \"CPython 3.12.0\"}\n")
+    t))
+
+;; Verify expanded doc discovery, orphan-doc index, em-dash lint, OSS IP guards, and stale-path guards on synthetic --root fixtures.
+(def- test-sync-doc-hygiene ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+         (repo (cat work "/hyg_repo"))
+         (_mk (r13-make-clean-hygiene-repo repo em))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (and (fx= (nth 0 r-ok) 0)
+                              (r13-contains (nth 1 r-ok) "across 11 docs (0 errors, 0 drift)"))
+               "sync-doc-hygiene clean 11-doc synthetic repo passes"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; 1. Expanded subtree link checking catches broken links under bench/**/*.md.
+         (_wb (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\n[broken](missing.aln)\n"))
+         (r-sub (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-sub) 1)
+                              (r13-contains (nth 2 r-sub) "missing target 'bench/sub/missing.aln'"))
+               "sync-doc-hygiene checks links inside bench/**/*.md"
+               (cat (nth 1 r-sub) (nth 2 r-sub))))
+         (_wb2 (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n"))
+         ;; 2. Orphan docs/*.md check triggers when unlinked and clears once linked from docs/README.md.
+         (_wo (write-file (cat repo "/docs/orphan.md") "# Orphan\n\nBody.\n"))
+         (r-orp (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-orp) 1)
+                              (r13-contains (nth 2 r-orp) "[ORPHAN-DOC] docs/orphan.md is not linked from docs/README.md"))
+               "sync-doc-hygiene flags unindexed docs/*.md"
+               (cat (nth 1 r-orp) (nth 2 r-orp))))
+         (_wi (write-file (cat repo "/docs/README.md")
+                "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n"))
+         (r-idx (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (fx= (nth 0 r-idx) 0)
+               "sync-doc-hygiene passes after linking docs/orphan.md"
+               (cat (nth 1 r-idx) (nth 2 r-idx))))
+         ;; 3. Prose em-dash guard flags prose and non-empty table cells outside fences.
+         (_we (write-file (cat repo "/docs/orphan.md")
+                (cat "# Orphan\n\n"
+                     "Prose " em " dash.\n"
+                     "| cell " em " text |\n")))
+         (r-em (r13-exec (list runner script "--root" repo "--check")))
+         (_5 (r13-assert (and (fx= (nth 0 r-em) 1)
+                              (r13-contains (nth 2 r-em) "[EM-DASH] docs/orphan.md:3:")
+                              (r13-contains (nth 2 r-em) "[EM-DASH] docs/orphan.md:4:"))
+               "sync-doc-hygiene flags prose and non-empty table em dashes"
+               (cat (nth 1 r-em) (nth 2 r-em))))
+         ;; 4. OSS IP guard flags case-insensitive tokens in docs (including fences) and +meta in bench JSON.
+         (_wip (write-file (cat repo "/docs/orphan.md")
+                 (cat "# Orphan\n\n"
+                      "Host: " (cat "DEV" "VM99") " and " (cat "Face" "book.com") "\n"
+                      "Links: " (cat "internal" "meta") " " (cat "/usr/local/" "fbcode/x") " " (cat "fwd" "proxy") "\n"
+                      "Path: " (cat "/ho" "me/u/repo") "\n"
+                      "```text\n"
+                      (cat "agent:" "yariv.web") "\n"
+                      "```\n")))
+         (_wj (write-file (cat repo "/bench/sub/results_extra.json")
+                (cat "{\"py\": \"CPython 3.12" "+meta\"}\n")))
+         (r-ip (r13-exec (list runner script "--root" repo "--check")))
+         (ip-err (nth 2 r-ip))
+         (_6 (r13-assert (and (fx= (nth 0 r-ip) 1)
+                              (r13-contains ip-err "forbidden internal token 'devvm'")
+                              (r13-contains ip-err "forbidden internal token 'facebook.com'")
+                              (r13-contains ip-err "forbidden internal token 'internalmeta'")
+                              (r13-contains ip-err "forbidden internal token '/usr/local/fbcode'")
+                              (r13-contains ip-err "forbidden internal token 'fwdproxy'")
+                              (r13-contains ip-err "forbidden internal token '/home/'")
+                              (r13-contains ip-err "forbidden internal token 'agent:yariv.'")
+                              (r13-contains ip-err "[OSS-IP] bench/sub/results_extra.json:1: forbidden internal token '+meta'"))
+               "sync-doc-hygiene catches all OSS IP tokens in docs and bench JSON"
+               (cat (nth 1 r-ip) ip-err)))
+         (_rmj (sys-unlink (cat repo "/bench/sub/results_extra.json")))
+         ;; 5. Stale pre-migration path guard flags ./scripts/, ./bootstrap/, src_rendered/, and bare verify/acr/.
+         (_ws (write-file (cat repo "/docs/orphan.md")
+                (cat "# Orphan\n\n"
+                     "Run `./scripts/foo.aln` and `./bootstrap/stage0_vm.c`.\n"
+                     "See `src_rendered/py/a.py` and `verify/acr/A.lean`.\n")))
+         (r-sp (r13-exec (list runner script "--root" repo "--check")))
+         (sp-err (nth 2 r-sp))
+         (_7 (r13-assert (and (fx= (nth 0 r-sp) 1)
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:3: pre-migration path './scripts/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:3: pre-migration path './bootstrap/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'src_rendered/'")
+                              (r13-contains sp-err "[STALE-PATH] docs/orphan.md:4: pre-migration path 'verify/acr/'"))
+               "sync-doc-hygiene catches all 4 stale pre-migration paths"
+               (cat (nth 1 r-sp) sp-err)))
+         (_wc (write-file (cat repo "/docs/orphan.md") "# Orphan\n\nClean.\n"))
+         (r-end (r13-exec (list runner script "--root" repo "--check")))
+         (_8 (r13-assert (fx= (nth 0 r-end) 0)
+               "sync-doc-hygiene returns exit 0 once violations are removed"
+               (cat (nth 1 r-end) (nth 2 r-end)))))
+    t))
+
+;; Verify bench_docs_xml/validate-svg rejects em dashes (literal and entities) and internal OSS IP tokens.
+(def- test-svg-hygiene ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((alien-bin (cat root "/build/alien"))
+         (sdir (cat work "/svg_hyg"))
+         (_d0 (sys-mkdir sdir))
+         (_cp (r13-exec (list "cp"
+                              (cat root "/tools/scripts/bench_docs_xml.aln")
+                              (cat root "/tools/scripts/bench_docs_common.aln")
+                              sdir)))
+         (_c0 (r13-assert (fx= (nth 0 _cp) 0) "stage bench_docs_xml modules" (nth 2 _cp)))
+         (chk-f (cat sdir "/chk.aln"))
+         (_wf (write-file chk-f
+                (cat "(import bench_docs_xml :as bxml)\n"
+                     "(def- mk-svg ((body str)) -> str\n"
+                     "  (cat \"<svg xmlns=\\\"http://www.w3.org/2000/svg\\\" viewBox=\\\"0 0 200 40\\\" width=\\\"200\\\" height=\\\"40\\\">\"\n"
+                     "       \"<text x=\\\"5\\\" y=\\\"20\\\">\" body \"</text></svg>\"))\n"
+                     "(def main () -> str\n"
+                     "  (let* ((em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))\n"
+                     "         (r0 (bxml/validate-svg (mk-svg \"Clean\") \"ok.svg\"))\n"
+                     "         (r1 (bxml/validate-svg (mk-svg (cat \"A \" em \" B\")) \"em.svg\"))\n"
+                     "         (r2 (bxml/validate-svg (mk-svg \"A &#8212; B\") \"ent1.svg\"))\n"
+                     "         (r3 (bxml/validate-svg (mk-svg \"A &#x2014; B\") \"ent2.svg\"))\n"
+                     "         (r4 (bxml/validate-svg (mk-svg (cat \"dev\" \"vm1\")) \"ip1.svg\"))\n"
+                     "         (r5 (bxml/validate-svg (mk-svg (cat \"Face\" \"book.com\")) \"ip2.svg\"))\n"
+                     "         (r6 (bxml/validate-svg (mk-svg (cat \"agent:\" \"yariv.ml\")) \"ip3.svg\")))\n"
+                     "    (if (and (eq (car r0) 'ok)\n"
+                     "             (eq (car r1) 'err) (fx>= (string-find (cdr r1) \"em-dash\" 0) 0)\n"
+                     "             (eq (car r2) 'err) (fx>= (string-find (cdr r2) \"em-dash\" 0) 0)\n"
+                     "             (eq (car r3) 'err) (fx>= (string-find (cdr r3) \"em-dash\" 0) 0)\n"
+                     "             (eq (car r4) 'err) (fx>= (string-find (cdr r4) \"'devvm'\" 0) 0)\n"
+                     "             (eq (car r5) 'err) (fx>= (string-find (cdr r5) \"'facebook.com'\" 0) 0)\n"
+                     "             (eq (car r6) 'err) (fx>= (string-find (cdr r6) \"'agent:yariv.'\" 0) 0))\n"
+                     "      \"SVG_HYG_OK\"\n"
+                     "      (cat \"FAIL:\" (str r0) \"|\" (str r1) \"|\" (str r2) \"|\" (str r3) \"|\" (str r4) \"|\" (str r5) \"|\" (str r6)))))\n")))
+         (r-svg (r13-exec (list alien-bin "--lib-dir" (cat root "/lib") "--file" chk-f "--run" "main")))
+         (_1 (r13-assert (and (fx= (nth 0 r-svg) 0)
+                              (r13-contains (nth 1 r-svg) "SVG_HYG_OK"))
+               "bench_docs_xml validate-svg rejects em dashes and OSS IP tokens"
+               (cat (nth 1 r-svg) (nth 2 r-svg)))))
+    t))
+
 ;; Verify tools/scripts/update-bench-docs.aln --check and byte-for-byte regeneration parity in a scratch copy.
 (def- test-update-bench-docs ((root str) (work str)) -> bool (!fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -429,6 +615,8 @@
                (lambda ()
                  (test-setup-deps root work)
                  (test-sync-doc-links root work)
+                 (test-sync-doc-hygiene root work)
+                 (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
                  (test-ml-runner root)
