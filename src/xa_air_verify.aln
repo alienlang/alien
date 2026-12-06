@@ -784,7 +784,7 @@
       (equal sname "execve") (equal sname "exit") (equal sname "wait4") (equal sname "waitid") (equal sname "kill")
       (equal sname "setpgid")
       (equal sname "fcntl") (equal sname "flock") (equal sname "fsync") (equal sname "fdatasync")
-      (equal sname "ftruncate") (equal sname "getcwd") (equal sname "chdir") (equal sname "rename")
+      (equal sname "ftruncate") (equal sname "fallocate") (equal sname "getcwd") (equal sname "chdir") (equal sname "rename")
       (equal sname "mkdir") (equal sname "rmdir") (equal sname "unlink") (equal sname "readlink")
       (equal sname "chmod") (equal sname "umask") (equal sname "getrlimit")
       (equal sname "getuid") (equal sname "getgid") (equal sname "geteuid") (equal sname "getegid")

@@ -340,7 +340,9 @@ xa_be_a64_rt_data_globals_base() ->
         [lbl, "rt_has_avx2_fma"],
         [u64, 1],
         [lbl, "rt_has_sha_ni"],
-        [u64, 0]
+        [u64, 0],
+        [lbl, "rt_has_sse42"],
+        [u64, 2]
     ].
 
 %% Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
@@ -2829,6 +2831,8 @@ xa_be_a64_tramp_sb_ir_p4() ->
         ['ldr-x', 16, 28, 360],
         [br, 16],
         [lbl, "rt_sha256_blocks_shani"],
+        [ret],
+        [lbl, "rt_crc32c_hw"],
         [ret]
     ].
 

@@ -1668,6 +1668,7 @@ xa_be_wasm_unsup_sys_msg(Nm, Wasi) ->
         (Nm =:= "readlinkat") orelse
         (Nm =:= "getcwd") orelse
         (Nm =:= "ftruncate") orelse
+        (Nm =:= "fallocate") orelse
         (Nm =:= "lseek")) of
         true ->
             ("unsupported on " ++ case al_truthy(Wasi) of

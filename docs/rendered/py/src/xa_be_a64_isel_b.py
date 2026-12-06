@@ -2178,6 +2178,8 @@ def xa_be_a64_sys_num(sname):
         return 38
     elif al_equal(sname, "ftruncate"):
         return 46
+    elif al_equal(sname, "fallocate"):
+        return 47
     elif al_equal(sname, "chdir"):
         return 49
     elif al_equal(sname, "fchmod"):

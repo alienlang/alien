@@ -1,12 +1,36 @@
-// [Alien pure view (js) | 15 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 27 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Returns static data forms for fd I/O error messages. */
+/** Returns static data forms: the fd I/O error message and the 4 KiB CRC32C slicing table. */
 function xaAirRtW1fData() {
-  return [[sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"]];
+  return [
+    [sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"],
+    [sym("data"), "rt_d_w1f_crc32c_tab", "raw", xaAirRtW1fCrcTableBytes()]
+  ];
 }
 
 /**
@@ -692,6 +716,89 @@ function xaAirRtW1fFdFtruncateRoutine() {
   ];
 }
 
+/**
+ * Shared fd-fallocate body: Linux fallocate(fd, mode, off, len) with EINTR retry, returning 0 or -errno (-EBADF for
+ * an fd outside 0..2^31-1, -EINVAL for off < 0 or len <= 0, -ENOSYS on the Apple/Windows PAL).
+ */
+function xaAirRtW1fFallocateRoutine() {
+  return [
+    sym("routine"),
+    "rt_w1f_fallocate",
+    [
+      [sym("fd_v"), sym("val")],
+      [sym("off_v"), sym("val")],
+      [sym("len_v"), sym("val")],
+      [sym("mode"), sym("i64")]
+    ],
+    sym("->"),
+    [sym("val")],
+    [sym("call-void"), "rt_w1s_chk_cap", 4n],
+    [
+      sym("if"),
+      [
+        sym("or"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("fd_v")], 7n], 0n],
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
+      ],
+      [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+    ],
+    [
+      sym("let*"),
+      [
+        [sym("fd"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("fd_v")], 3n]],
+        [sym("off"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3n]],
+        [sym("n"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("len_v")], 3n]],
+        [sym("rc"), sym("i64"), -4n]
+      ],
+      [
+        sym("if"),
+        [sym("u>"), sym("fd"), 2147483647n],
+        [sym("ret"), [sym("fix-word"), [sym("shl"), -9n, 3n]]]
+      ],
+      [
+        sym("if"),
+        [sym("or"), [sym("<"), sym("off"), 0n], [sym("<="), sym("n"), 0n]],
+        [sym("ret"), [sym("fix-word"), [sym("shl"), -22n, 3n]]]
+      ],
+      [
+        sym("while"),
+        [sym("=="), sym("rc"), -4n],
+        [
+          sym("set!"),
+          sym("rc"),
+          [sym("sys"), sym("fallocate"), sym("fd"), sym("mode"), sym("off"), sym("n")]
+        ]
+      ],
+      [sym("ret"), [sym("fix-word"), [sym("shl"), sym("rc"), 3n]]]
+    ]
+  ];
+}
+
+/** Returns fd-fallocate routine: mode 0 reserves the range and zero-extends the file size past it. */
+function xaAirRtW1fFdFallocateRoutine() {
+  return [
+    sym("routine"),
+    "rt_b_fd_fallocate",
+    [[sym("fd_v"), sym("val")], [sym("off_v"), sym("val")], [sym("len_v"), sym("val")]],
+    sym("->"),
+    [sym("val")],
+    [sym("tailcall"), "rt_w1f_fallocate", sym("fd_v"), sym("off_v"), sym("len_v"), 0n]
+  ];
+}
+
+/** Returns fd-fallocate-keep-size routine: FALLOC_FL_KEEP_SIZE (1) reserves blocks without moving EOF. */
+function xaAirRtW1fFdFallocateKeepRoutine() {
+  return [
+    sym("routine"),
+    "rt_b_fd_fallocate_keep_size",
+    [[sym("fd_v"), sym("val")], [sym("off_v"), sym("val")], [sym("len_v"), sym("val")]],
+    sym("->"),
+    [sym("val")],
+    [sym("tailcall"), "rt_w1f_fallocate", sym("fd_v"), sym("off_v"), sym("len_v"), 1n]
+  ];
+}
+
 /** Returns fd-fsync-dir routine: opens dir O_RDONLY|O_DIRECTORY|O_CLOEXEC, fsync, close. */
 function xaAirRtW1fFdFsyncDirRoutine() {
   return [
@@ -810,7 +917,386 @@ function xaAirRtW1fFdFlockRoutine() {
   ];
 }
 
-/** Assembles all fd I/O routines into one flat list for the runtime linker. */
+/** Fold 8 reflected CRC32C (polynomial 0x82F63B78) shift steps into c, for the build-time slicing table. */
+function xaAirRtW1fCrcSteps(c, k) {
+  if ((k >= 8n)) {
+    return c;
+  } else {
+    return xaAirRtW1fCrcSteps((((c & 1n) === 1n) ? ((c >> 1n) ^ 2197175160n) : (c >> 1n)), al_wrap((k + 1n)));
+  }
+}
+
+/** Build the 256-entry base CRC32C table T0 (byte -> CRC) as a list, accumulating in reverse. */
+function xaAirRtW1fCrcT0(i, acc) {
+  if ((i >= 256n)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1fCrcT0(al_wrap((i + 1n)), cons(xaAirRtW1fCrcSteps(i, 0n), acc));
+  }
+}
+
+/** Derive the next slicing table Tk[i] = (Tk-1[i] >> 8) ^ T0[Tk-1[i] & 255] from the previous table list. */
+function xaAirRtW1fCrcNext(prev, t0v, acc) {
+  if ((prev === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(prev);
+    return xaAirRtW1fCrcNext(tail(prev), t0v, cons(((x >> 8n) ^ al_at(t0v, (x & 255n))), acc));
+  }
+}
+
+/** Append the little-endian bytes of each u32 in ws onto acc (reversed), for the raw slicing-table data. */
+function xaAirRtW1fCrcLeBytes(ws, acc) {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    const w = head(ws);
+    return xaAirRtW1fCrcLeBytes(tail(ws), cons(
+      ((w >> 24n) & 255n),
+      cons(((w >> 16n) & 255n), cons(((w >> 8n) & 255n), cons((w & 255n), acc)))
+    ));
+  }
+}
+
+/** Return the 4 KiB slicing-by-4 CRC32C table (T0..T3, 256 LE u32 each) as a raw byte list for the portable loop. */
+function xaAirRtW1fCrcTableBytes() {
+  const t0 = xaAirRtW1fCrcT0(0n, null);
+  const t0v = vec(...t0);
+  const t1 = xaAirRtW1fCrcNext(t0, t0v, null);
+  const t2 = xaAirRtW1fCrcNext(t1, t0v, null);
+  const t3 = xaAirRtW1fCrcNext(t2, t0v, null);
+  return reverse(xaAirRtW1fCrcLeBytes(t3, xaAirRtW1fCrcLeBytes(t2, xaAirRtW1fCrcLeBytes(t1, xaAirRtW1fCrcLeBytes(t0, null)))));
+}
+
+/**
+ * Portable CRC32C over raw bytes, chaining a finished CRC like dbt/crc32c-update: slicing-by-4 over the
+ * `rt_d_w1f_crc32c_tab` table, then a byte loop. The fallback on AArch64 and on x86-64 without SSE4.2.
+ */
+function xaAirRtW1fCrc32cSwRoutine() {
+  return [
+    sym("routine"),
+    "rt_crc32c_sw",
+    [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
+    sym("->"),
+    [sym("i64")],
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("let*"),
+      [
+        [sym("crc"), sym("i64"), [sym("xor"), [sym("and"), sym("seed"), 4294967295n], 4294967295n]],
+        [sym("tab"), sym("i64"), [sym("val->i64"), [sym("data"), "rt_d_w1f_crc32c_tab"]]],
+        [sym("pos"), sym("i64"), 0n]
+      ],
+      [
+        sym("while"),
+        [sym("<="), [sym("+"), sym("pos"), 4n], sym("len")],
+        [
+          sym("let"),
+          [
+            [
+              sym("x"),
+              sym("i64"),
+              [
+                sym("xor"),
+                sym("crc"),
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [sym("load"), sym("i32"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("pos")]], 0n]
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("set!"),
+            sym("crc"),
+            [
+              sym("xor"),
+              [
+                sym("xor"),
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [
+                    sym("load"),
+                    sym("i32"),
+                    [sym("i64->ptr"), [sym("+"), sym("tab"), 3072n]],
+                    [sym("shl"), [sym("and"), sym("x"), 255n], 2n]
+                  ]
+                ],
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [
+                    sym("load"),
+                    sym("i32"),
+                    [sym("i64->ptr"), [sym("+"), sym("tab"), 2048n]],
+                    [sym("shl"), [sym("and"), [sym("shr"), sym("x"), 8n], 255n], 2n]
+                  ]
+                ]
+              ],
+              [
+                sym("xor"),
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [
+                    sym("load"),
+                    sym("i32"),
+                    [sym("i64->ptr"), [sym("+"), sym("tab"), 1024n]],
+                    [sym("shl"), [sym("and"), [sym("shr"), sym("x"), 16n], 255n], 2n]
+                  ]
+                ],
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [
+                    sym("load"),
+                    sym("i32"),
+                    [sym("i64->ptr"), sym("tab")],
+                    [sym("shl"), [sym("and"), [sym("shr"), sym("x"), 24n], 255n], 2n]
+                  ]
+                ]
+              ]
+            ]
+          ],
+          [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 4n]]
+        ]
+      ],
+      [
+        sym("while"),
+        [sym("<"), sym("pos"), sym("len")],
+        [
+          sym("let"),
+          [
+            [
+              sym("b"),
+              sym("i64"),
+              [
+                sym("zext"),
+                sym("i64"),
+                [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("base"), sym("pos")]], 0n]
+              ]
+            ]
+          ],
+          [
+            sym("set!"),
+            sym("crc"),
+            [
+              sym("xor"),
+              [sym("shr"), sym("crc"), 8n],
+              [
+                sym("zext"),
+                sym("i64"),
+                [
+                  sym("load"),
+                  sym("i32"),
+                  [sym("i64->ptr"), sym("tab")],
+                  [sym("shl"), [sym("and"), [sym("xor"), sym("crc"), sym("b")], 255n], 2n]
+                ]
+              ]
+            ]
+          ],
+          [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 1n]]
+        ]
+      ],
+      [sym("ret"), [sym("xor"), [sym("and"), sym("crc"), 4294967295n], 4294967295n]]
+    ]
+  ];
+}
+
+/**
+ * CRC32C dispatcher over raw bytes: the SSE4.2 `rt_crc32c_hw` leaf when `rt_has_sse42` is 1, else the portable
+ * `rt_crc32c_sw` loop (bit-identical, neither allocates). A flag still 0 (no static-ELF startup probe) is settled
+ * first by the leaf's probe mode; the AArch64 stub returns its first argument, 0, so it keeps the portable loop.
+ */
+function xaAirRtW1fCrc32cRawRoutine() {
+  return [
+    sym("routine"),
+    "rt_crc32c_raw",
+    [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
+    sym("->"),
+    [sym("i64")],
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("let"),
+      [
+        [
+          sym("f"),
+          sym("i64"),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0n]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("=="), sym("f"), 0n],
+        [sym("set!"), sym("f"), [sym("call"), "rt_crc32c_hw", 0n, 0n, -1n]]
+      ],
+      [
+        sym("if"),
+        [sym("=="), sym("f"), 1n],
+        [sym("tailcall"), "rt_crc32c_hw", [sym("and"), sym("seed"), 4294967295n], sym("base"), sym("len")]
+      ],
+      [sym("tailcall"), "rt_crc32c_sw", sym("seed"), sym("base"), sym("len")]
+    ]
+  ];
+}
+
+/** Pure CRC32C builtin for u8-vec: (crc32c-u8-vec seed buf off len) -> i64. */
+function xaAirRtW1fCrc32cU8VecRoutine() {
+  return [
+    sym("routine"),
+    "rt_b_crc32c_u8_vec",
+    [
+      [sym("seed_v"), sym("val")],
+      [sym("buf_v"), sym("val")],
+      [sym("off_v"), sym("val")],
+      [sym("len_v"), sym("val")]
+    ],
+    sym("->"),
+    [sym("val")],
+    [
+      sym("let"),
+      [[sym("bw"), sym("i64"), [sym("val->i64"), sym("buf_v")]]],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), sym("bw"), 7n], 5n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w1f_bad_u8v"]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("seed_v")], 7n], 0n],
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
+        ],
+        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+      ],
+      [
+        sym("let"),
+        [[sym("vp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("bw"), 5n]]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("vp"), 0n], 248n], 248n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w1f_bad_u8v"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("vlen"), sym("i64"), [sym("load"), sym("i64"), sym("vp"), 8n]],
+            [sym("seed"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("seed_v")], 3n]],
+            [sym("off"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3n]],
+            [sym("blen"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("len_v")], 3n]]
+          ],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("<"), sym("off"), 0n],
+              [sym("<"), sym("blen"), 0n],
+              [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("vlen")]
+            ],
+            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
+          ],
+          [
+            sym("let"),
+            [[sym("base"), sym("i64"), [sym("+"), [sym("-"), sym("bw"), 5n], 16n, sym("off")]]],
+            [
+              sym("if"),
+              [sym("=="), sym("blen"), 0n],
+              [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("seed"), 4294967295n], 3n]]]
+            ],
+            [
+              sym("let"),
+              [[sym("crc"), sym("i64"), [sym("call"), "rt_crc32c_raw", sym("seed"), sym("base"), sym("blen")]]],
+              [sym("ret"), [sym("fix-word"), [sym("shl"), sym("crc"), 3n]]]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Pure CRC32C builtin for str: (crc32c-str seed s off len) -> i64. */
+function xaAirRtW1fCrc32cStrRoutine() {
+  return [
+    sym("routine"),
+    "rt_b_crc32c_str",
+    [
+      [sym("seed_v"), sym("val")],
+      [sym("s_v"), sym("val")],
+      [sym("off_v"), sym("val")],
+      [sym("len_v"), sym("val")]
+    ],
+    sym("->"),
+    [sym("val")],
+    [
+      sym("let"),
+      [[sym("sw"), sym("i64"), [sym("val->i64"), sym("s_v")]]],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), sym("sw"), 7n], 2n],
+        [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
+      ],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("seed_v")], 7n], 0n],
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
+          [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
+        ],
+        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("sw"), 2n]]],
+          [sym("slen"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]],
+          [sym("seed"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("seed_v")], 3n]],
+          [sym("off"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("off_v")], 3n]],
+          [sym("blen"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("len_v")], 3n]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("<"), sym("off"), 0n],
+            [sym("<"), sym("blen"), 0n],
+            [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("slen")]
+          ],
+          [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
+        ],
+        [
+          sym("let"),
+          [[sym("base"), sym("i64"), [sym("+"), [sym("-"), sym("sw"), 2n], 16n, sym("off")]]],
+          [
+            sym("if"),
+            [sym("=="), sym("blen"), 0n],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("seed"), 4294967295n], 3n]]]
+          ],
+          [
+            sym("let"),
+            [[sym("crc"), sym("i64"), [sym("call"), "rt_crc32c_raw", sym("seed"), sym("base"), sym("blen")]]],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("crc"), 3n]]]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Assembles all fd I/O and CRC32C routines into one flat list for the runtime linker. */
 function xaAirRtW1fRoutines() {
   return [
     xaAirRtW1fOpenFlagsRoutine(),
@@ -825,7 +1311,14 @@ function xaAirRtW1fRoutines() {
     xaAirRtW1fFdFdatasyncRoutine(),
     xaAirRtW1fFdFtruncateRoutine(),
     xaAirRtW1fFdFsyncDirRoutine(),
-    xaAirRtW1fFdFlockRoutine()
+    xaAirRtW1fFdFlockRoutine(),
+    xaAirRtW1fFallocateRoutine(),
+    xaAirRtW1fFdFallocateRoutine(),
+    xaAirRtW1fFdFallocateKeepRoutine(),
+    xaAirRtW1fCrc32cSwRoutine(),
+    xaAirRtW1fCrc32cRawRoutine(),
+    xaAirRtW1fCrc32cU8VecRoutine(),
+    xaAirRtW1fCrc32cStrRoutine()
   ];
 }
 

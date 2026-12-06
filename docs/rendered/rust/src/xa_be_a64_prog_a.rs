@@ -375,7 +375,9 @@ pub fn xa_be_a64_rt_data_globals_base() -> Val {
         vec![sym("lbl"), "rt_has_avx2_fma"],
         vec![sym("u64"), 1],
         vec![sym("lbl"), "rt_has_sha_ni"],
-        vec![sym("u64"), 0]
+        vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_has_sse42"],
+        vec![sym("u64"), 2]
     ]
 }
 
@@ -2907,6 +2909,8 @@ fn xa_be_a64_tramp_sb_ir_p4() -> Val {
         vec![sym("ldr-x"), 16, 28, 360],
         vec![sym("br"), 16],
         vec![sym("lbl"), "rt_sha256_blocks_shani"],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_crc32c_hw"],
         vec![sym("ret")]
     ]
 }

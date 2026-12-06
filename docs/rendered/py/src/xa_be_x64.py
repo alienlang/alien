@@ -603,7 +603,10 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         elif al_equal(__xar_case_k, 98):
             return al_equal(rt_name, "rt_big_cmp_abs")
         elif al_equal(__xar_case_k, 99):
-            return (al_equal(rt_name, "rt_cmp") or al_equal(rt_name, "rt_cmp_i"))
+            return (
+                al_equal(rt_name, "rt_cmp") or
+                (al_equal(rt_name, "rt_cmp_i") or al_equal(rt_name, "rt_crc32c_hw"))
+            )
         elif al_equal(__xar_case_k, 101):
             return (al_equal(rt_name, "rt_equal_bool") or al_equal(rt_name, "rt_el_core"))
         elif al_equal(__xar_case_k, 102):
@@ -1003,7 +1006,7 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_cstr_to_num") or
             al_equal(rt_name, "rt_call_clo_vec")):
             return 2
-        elif al_equal(rt_name, "rt_call_clo"):
+        elif (al_equal(rt_name, "rt_call_clo") or al_equal(rt_name, "rt_crc32c_hw")):
             return 3
         elif al_equal(rt_name, "rt_clone_thread"):
             return 4
