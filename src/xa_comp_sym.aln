@@ -27,11 +27,29 @@
 (def xa-sym-widen-ok-p (t1 t2)
   (and (xa-sym-lit-p t1) (equal t2 "sym")))
 
-;; One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
-;; covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
-;; (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+;; Tests whether a generic-pass target type accepts every plain `sym`: `sym` itself, a nullable `(? T)` whose
+;; inner type does, or a closed union listing `sym` (`(or sym str)`), so a singleton union widens into each.
+(def xa-sym-target-accepts-sym-p (db)
+  (cond
+    ((equal db "sym") t)
+    ((and (pairp db) (equal (car db) "?") (pairp (cdr db))) (xa-sym-target-accepts-sym-p (nth 1 db)))
+    ((and (pairp db) (equal (car db) "or") (pairp (cdr db)) (pairp (nth 1 db)))
+     (xa-sym-str-member-p "sym" (nth 1 db)))
+    (t nil)))
+
+;; One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to a `sym`-accepting target (`sym`,
+;; `(? sym)`, `(or sym str)`) inside immutable and covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`,
+;; `future`, `map`); a nullable `(? (or 'ok 'err))` widens only into a nullable target, so it never reaches a
+;; non-nullable `sym`. Strict invariant positions (`pid`, user invariant/contravariant generics) use
+;; `xa-gtyp-inv-eq-loop` and never widen through this helper.
 (def xa-sym-union-widen-ok-p (da db)
-  (and (equal db "sym") (not (null (xa-sym-members-gen da)))))
+  (cond
+    ((and (pairp da) (equal (car da) "?") (pairp (cdr da)))
+     (if (and (pairp db) (equal (car db) "?") (pairp (cdr db)))
+       (xa-sym-union-widen-ok-p (nth 1 da) (nth 1 db))
+       nil))
+    ((null (xa-sym-members-gen da)) nil)
+    (t (xa-sym-target-accepts-sym-p db))))
 
 ;; Container element, key and value types, and every type a fresh unification variable absorbs, infer the
 ;; widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so
@@ -465,21 +483,52 @@
       (xa-sym-case-keys-safe (cdr ks) ms
         (if (and (not (null nm)) (xa-sym-name-member-p nm ms)) (cons nm covered) covered)))))
 
+;; Open-dispatch key scan of a `case` that HAS a catch-all over an inferred closed type: a key outside the
+;; type is dead but legal (a macro-generated dispatch table, or a scrutinee narrowed by `(eq x 'get)`), so only
+;; an always-wrong quoted key (`'get`, and the never-symbol `'nil`, `'t`, `'3`) and a repeated symbol key are
+;; rejected. Returns the extended seen-name list.
+(def xa-sym-case-keys-open (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (cond
+        ((and (null nm) (not (null (xa-sym-quote-expr-name k)))) (xa-sym-quoted-key-err k))
+        ((and (null nm) (xa-sym-type-quote-p k))
+         (error
+           (cat "Type error: unreachable case arm "
+             (cat (xa-sym-key-disp k) (cat " not in " (xa-sym-desc-disp ms))))))
+        ((null nm) (xa-sym-case-keys-open (cdr ks) ms covered))
+        ((xa-sym-str-member-p nm covered) (error (cat "Type error: duplicate case arm '" nm)))
+        (t (xa-sym-case-keys-open (cdr ks) ms (cons nm covered)))))))
+
 ;; Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
-;; `(covered-names . has-catch-all)`; `safe` suppresses the diagnostics for the non-raising probe.
-(def xa-sym-case-scan (cls ms covered hasdef safe)
+;; `(covered-names . has-catch-all)`. `mode` 0 raises every diagnostic, 1 is the non-raising inference probe
+;; and 2 the open-dispatch scan (`xa-sym-case-keys-open`, whose seen names are not a coverage set).
+(def xa-sym-case-scan (cls ms covered hasdef mode)
   (cond
     ((null cls) (cons covered hasdef))
     ((null (pairp (car cls))) (cons covered hasdef))
-    ((xa-sym-case-def-p (car cls)) (xa-sym-case-scan (cdr cls) ms covered t safe))
+    ((xa-sym-case-def-p (car cls)) (xa-sym-case-scan (cdr cls) ms covered t mode))
     ((null (pairp (cdr (car cls)))) (cons covered hasdef))
     (t
      (let ((ks (xa-sym-case-keys (car (car cls)))))
        (xa-sym-case-scan (cdr cls) ms
-         (if safe
-           (xa-sym-case-keys-safe ks ms covered)
-           (xa-sym-case-keys-scan ks ms covered))
-         hasdef safe)))))
+         (cond
+           ((equal mode 1) (xa-sym-case-keys-safe ks ms covered))
+           ((equal mode 2) (xa-sym-case-keys-open ks ms covered))
+           (t (xa-sym-case-keys-scan ks ms covered)))
+         hasdef mode)))))
+
+;; Tests whether a `case` reaches a `t`/`else` catch-all arm, stopping at the first malformed clause exactly as
+;; `xa-sym-case-scan` (and `xa-gtyp-case-has-def-p`) do.
+(def xa-sym-case-any-def-p (cls)
+  (cond
+    ((null (pairp cls)) nil)
+    ((null (pairp (car cls))) nil)
+    ((xa-sym-case-def-p (car cls)) t)
+    ((null (pairp (cdr (car cls)))) nil)
+    (t (xa-sym-case-any-def-p (cdr cls)))))
 
 ;; First member of the scrutinee's closed union no arm covers, or `nil` when every member is matched.
 (def xa-sym-case-missing (ms covered)
@@ -494,10 +543,13 @@
   (null (xa-sym-type-quote-p scrut)))
 
 ;; Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
-;; and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all).
-(def xa-sym-case-verify (ms cls)
-  (let* ((sc (xa-sym-case-scan cls ms nil nil nil))
-         (miss (xa-sym-case-missing ms (car sc))))
+;; and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
+;; `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
+;; get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
+(def xa-sym-case-verify (ms cls strictdef)
+  (let* ((isopen (and (null strictdef) (xa-sym-case-any-def-p cls)))
+         (sc (xa-sym-case-scan cls ms nil nil (if isopen 2 0)))
+         (miss (if isopen nil (xa-sym-case-missing ms (car sc)))))
     (cond
       ((null miss) t)
       ((not (null (cdr sc))) t)
@@ -509,16 +561,19 @@
 ;; Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
 ;; (returning `t`) without turning a speculative inference round into a compile error.
 (def xa-sym-case-exh-p (ms cls)
-  (let ((sc (xa-sym-case-scan cls ms nil nil t)))
+  (let ((sc (xa-sym-case-scan cls ms nil nil 1)))
     (or (not (null (cdr sc))) (null (xa-sym-case-missing ms (car sc))))))
 
 ;; Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-;; whether the form is total; every other scrutinee keeps the caller's `hasdef`.
+;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+;; closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+;; rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+;; catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 (def xa-sym-case-chk-gen (scrut vt cls hasdef)
-  (if (or (not (null hasdef)) (null (xa-sym-case-scrut-ok-p scrut)))
+  (if (null (xa-sym-case-scrut-ok-p scrut))
     hasdef
     (let ((ms (xa-sym-members-gen vt)))
-      (if (null ms) hasdef (xa-sym-case-verify ms cls)))))
+      (if (null ms) hasdef (or (xa-sym-case-verify ms cls nil) hasdef)))))
 
 ;; Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
 (def xa-sym-case-exh-gen (scrut vt cls hasdef)
@@ -538,12 +593,15 @@
     (xa-sym-case-exh-gen scrut vt cls hasdef)))
 
 ;; Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check.
+;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+;; pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+;; annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+;; (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 (def xa-sym-case-exh-mono (scrut cls env state)
   (if (null (xa-sym-case-scrut-ok-p scrut))
     nil
     (let ((ms (xa-sym-members-mono (xa-typ-infer-val scrut env state))))
-      (if (null ms) nil (xa-sym-case-verify ms cls)))))
+      (if (null ms) nil (xa-sym-case-verify ms cls (pairp (cdr ms)))))))
 
 ;;; ============================================================================
 ;;; 6. Mono-Pass Compatibility Helpers (relocated from `xa_comp_mac.aln`)

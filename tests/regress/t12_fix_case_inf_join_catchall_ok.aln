@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T12 fix (Opus-2 R55): `(if c 'get 'post)` INFERS the closed union `(or 'get 'post)`, but a `case` with a
+;; `t` catch-all is an open dispatch, so an arm outside the inferred type is dead yet legal, as before Wave-T12.
+(def f ((c bool)) -> i64
+  (let ((m (if c 'get 'post)))
+    (case m ((get) 1) ((post) 2) ((put) 3) (t 0))))
+(def g ((n i64)) -> i64
+  (let ((k (cond ((< n 0) 'neg) ((= n 0) 'zero) (t 'pos))))
+    (case k ((neg) -1) ((zero) 0) ((pos) 1) ((nan 7) 99) (else 5))))
+(def main () -> (list i64) (list (f t) (f nil) (g -5) (g 0) (g 3)))
