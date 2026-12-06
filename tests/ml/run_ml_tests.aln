@@ -1723,6 +1723,10 @@
         nil "main" "M13_CR4_SOAK_E2E_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr6_graph_topk_multitbe_test" "tests/ml/m13_cr6_graph_topk_multitbe_test.aln"
         nil "main" "M13_CR6_GRAPH_TOPK_MULTITBE_CPU_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr6_warp_layernorm_test" "tests/ml/m13_cr6_warp_layernorm_test.aln"
+        nil "main" "M13_CR6_WARP_LAYERNORM_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr6_bulk_dma_test" "tests/ml/m13_cr6_bulk_dma_test.aln"
+        nil "main" "CR6 bulk DMA passed:" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")

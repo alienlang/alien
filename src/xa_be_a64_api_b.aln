@@ -458,7 +458,7 @@
 
 ;; True if `ins` reads NZCV flags.
 (def xa-be-a64-ccsw-reads-flags-p (ins)
-  (case (car ins) ((bcond bcond-far cset csel csinc csinv csneg ccmp-i) t) (else nil)))
+  (case (car ins) ((bcond bcond-far cset csel csinc csinv csneg ccmp-i fcsel-d) t) (else nil)))
 
 ;; Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
 (def xa-be-a64-ccsw-setup-ok-p (xs d16 d17 df)
@@ -1480,9 +1480,17 @@
   (let ((srcs (list (xa-air-ra-bs-remat-src) (xa-air-ra-bs-remat-src2))))
     (list (xa-be-a64-remat-st-loop srcs (xa-air-ra-target-x64) (xa-air-ra-target-a64)) "remat" (xa-list-len srcs))))
 
+;; Compile one AIR-L function to AArch64 IR with an optional module `sv-m`; runtime stubs tagged `a64-aead-hw`
+;; take their hand-written AESE/PMULL leaf body from `xa-a64-aead-leaf-ir` instead of the AIR body.
+(def xa-be-a64-compile-fn-with-tgt-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+  (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "a64-aead-hw")
+    (let ((fname (xa-air-fn-name air-l-fn0)))
+      (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
+    (xa-be-a64-compile-air-fn-sv air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)))
+
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 ;; RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-(def xa-be-a64-compile-fn-with-tgt-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+(def- xa-be-a64-compile-air-fn-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
   (let* ((rm (xa-be-a64-ra-remat air-l-fn0 fast-ra-p check-p target fn-lbl-map))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))

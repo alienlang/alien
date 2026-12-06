@@ -1318,6 +1318,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_xxh64_low") ||
                 (nm == "rt_b_bytes_aes128_gcm_seal") ||
                 (nm == "rt_b_bytes_aes128_gcm_open") ||
+                (nm == "rt_b_bytes_aes256_gcm_seal") ||
+                (nm == "rt_b_bytes_aes256_gcm_open") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_seal") ||
                 (nm == "rt_b_bytes_chacha20_poly1305_open")) {
                 4

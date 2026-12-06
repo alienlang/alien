@@ -484,9 +484,9 @@ pub fn xa_air_h2l_prop_multi_pred(blocks: Val, nb: Val, sc: Val, kind_map: Val) 
     }
 }
 
-/// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
-/// `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
-/// `f64-unbox-map` directly.
+/// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
+/// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
+/// can read `f64-unbox-map` directly.
 pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val, valtbl: Val) -> Val {
     if ((op == "h.f64.unbox") &&
         (xa_list_len(args) == 1) &&
@@ -525,6 +525,8 @@ pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val
         } else if al_truthy(&(xa_air_h2l_word_pushf_p(cname, args, valtbl, nth(0, head(dsts))))) {
             sym("f64-push")
         } else if al_truthy(&(xa_air_h2l_word_f2b_p(cname, args, valtbl, nth(0, head(dsts))))) {
+            sym("sqrt")
+        } else if al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, nth(0, head(dsts))))) {
             sym("sqrt")
         } else if (((!xa_air_h2l_f64_bin_lop(cname).is_none()) || (!xa_air_h2l_f64_cmp_pred(cname).is_none())) &&
             (xa_list_len(args) == 3) &&

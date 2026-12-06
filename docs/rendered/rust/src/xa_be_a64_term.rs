@@ -3512,7 +3512,7 @@ pub fn xa_be_a64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             } else {
                 cons(concat("invalid tst-bm operand at #", idx.to_string()), errs)
             }
-        } else if __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") {
+        } else if __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("fcsel-d") {
             if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
                 al_truthy(&(xa_be_a64_chk_reg31_p(nth(2, ins)))) &&
                 al_truthy(&(xa_be_a64_chk_reg31_p(nth(3, ins)))) &&

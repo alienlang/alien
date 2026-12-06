@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3515,9 +3515,42 @@ pub fn xa_air_l_rcc_any_f64_p(ptys: Val) -> Val {
     }
 }
 
-/// First pass over the original definitions: parameter representations of live candidates with at most six
-/// parameters, and the raw-return seed set (single `f64` return guard, one result, a body the lowering supports).
-/// Returns `(ptys-map . rset)`.
+/// Raw `f64` parameter budget of the target: the FP argument registers every raw position must fit in, since raw
+/// values never travel in the GC-scanned TC extra-argument area (xmm0..xmm5 on Windows x64, xmm0..xmm7 on x86-64
+/// SysV, d0..d7 on AArch64; wasm32 passes every parameter natively). GPR (`val`) positions past the register limit
+/// still use that area, so the total parameter count is not limited.
+pub fn xa_air_l_rcc_fp_cap(cmod: Val) -> Val {
+    if al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) {
+        6
+    } else {
+        8
+    }
+}
+
+/// Keeps the first `k` raw "f64" positions of a representation list and demotes the later ones to "val".
+pub fn xa_air_l_rcc_cap_ptys(ptys: Val, k: Val, acc: Val) -> Val {
+    if ptys.is_none() {
+        reverse(acc)
+    } else if (head(ptys) == "f64") {
+        xa_air_l_rcc_cap_ptys(tail(ptys), al_wrap((k - 1)), cons((if (k > 0) { "f64" } else { "val" }), acc))
+    } else {
+        xa_air_l_rcc_cap_ptys(tail(ptys), k, cons(head(ptys), acc))
+    }
+}
+
+/// Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+pub fn xa_air_l_rcc_cap_map(ks: Val, pm: Val, k: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let np = xa_air_l_rcc_cap_ptys(xa_sb_get_val(head(ks), pm), k, None);
+        xa_air_l_rcc_cap_map(tail(ks), pm, k, (if al_truthy(&(xa_air_l_rcc_any_f64_p(np))) { xa_sb_put(head(ks), np, acc) } else { acc }))
+    }
+}
+
+/// First pass over the original definitions: parameter representations of live candidates (any parameter count; the
+/// FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
+/// return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
 pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
     if defs.is_none() {
         cons(pm, rset)
@@ -3526,7 +3559,7 @@ pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
         let nm = nth(0, d);
         let live = if stringp(nm) {
             if al_truthy(&(xa_sb_has_p(nm, ctx[0]))) {
-                ((!(al_truthy(&(xa_sb_has_p(nm, ctx[3]))))) && (xa_list_len(nth(1, d)) <= 6))
+                (!(al_truthy(&(xa_sb_has_p(nm, ctx[3])))))
             } else {
                 None
             }
@@ -3571,7 +3604,8 @@ pub fn xa_air_l_rcc_head(e: Val) -> Val {
 }
 
 /// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
-/// (`f64sqrt`, `f64->str`), else 0 (user functions shadow builtins).
+/// (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
+/// builtins).
 pub fn xa_air_l_rcc_f64_op_class(hn: Val, fn_sigs: Val) -> Val {
     if al_truthy(&(xa_sb_has_p(hn, fn_sigs))) {
         0
@@ -3583,7 +3617,11 @@ pub fn xa_air_l_rcc_f64_op_class(hn: Val, fn_sigs: Val) -> Val {
         (hn == "f64>") ||
         (hn == "f64=")) {
         2
-    } else if ((hn == "f64sqrt") || (hn == "f64->str")) {
+    } else if ((hn == "f64sqrt") ||
+        (hn == "f64->str") ||
+        (hn == "f64->int") ||
+        (hn == "int") ||
+        (hn == "f64->bits")) {
         1
     } else {
         0
@@ -3897,19 +3935,104 @@ pub fn xa_air_l_rcc_param_fix(defs: Val, pm: Val, rset: Val, fpars: Val, fn_sigs
     }
 }
 
-/// Proven-f64 parameter name sets of every function in `pm`.
-pub fn xa_air_l_rcc_fpars(defs: Val, pm: Val, acc: Val) -> Val {
+/// Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
+/// xa-air-l-rcc-let-fpar finds.
+pub fn xa_air_l_rcc_fpars(defs: Val, pm: Val, fn_sigs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
         let d = head(defs);
         let nm = nth(0, d);
         let ptys = (if stringp(nm) { xa_sb_get_val(nm, pm) } else { None });
-        xa_air_l_rcc_fpars(tail(defs), pm, if ptys.is_none() {
+        xa_air_l_rcc_fpars(tail(defs), pm, fn_sigs, if ptys.is_none() {
             acc
         } else {
-            xa_sb_put(nm, xa_air_l_rcc_fpar(nth(9, d), ptys, HashMap::new()), acc)
+            xa_sb_put(
+                nm,
+                xa_air_l_rcc_let_fpar(nth(4, d), xa_air_l_rcc_fpar(nth(9, d), ptys, HashMap::new()), fn_sigs, 4),
+                acc
+            )
         })
+    }
+}
+
+/// `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
+/// name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
+/// such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
+/// something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+pub fn xa_air_l_rcc_let_fpar(body: Val, fpar: Val, fn_sigs: Val, iters: i64) -> Val {
+    let r = xa_air_l_rcc_let_scan(vec![body], fpar, fn_sigs, HashMap::new(), HashMap::new());
+    let nf = xa_air_l_rcc_let_merge(map_keys(head(r)), tail(r), fpar);
+    if ((iters <= 0) || (nf.len() == fpar.len())) {
+        nf
+    } else {
+        xa_air_l_rcc_let_fpar(body, nf, fn_sigs, al_wrap((iters - 1)))
+    }
+}
+
+/// Adds the names of `ks` absent from `bad` to `fpar`.
+pub fn xa_air_l_rcc_let_merge(ks: Val, bad: Val, fpar: Val) -> Val {
+    if ks.is_none() {
+        fpar
+    } else if al_truthy(&(xa_sb_has_p(head(ks), bad))) {
+        xa_air_l_rcc_let_merge(tail(ks), bad, fpar)
+    } else {
+        xa_air_l_rcc_let_merge(tail(ks), bad, xa_sb_put(head(ks), true, fpar))
+    }
+}
+
+/// Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
+/// not (`bad`); returns `(good . bad)`.
+pub fn xa_air_l_rcc_let_scan(stk: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val) -> Val {
+    if stk.is_none() {
+        cons(good, bad)
+    } else {
+        let e = head(stk);
+        let hn = (if (pairp(e) && symbolp(head(e))) { symbol_to_string(head(e)) } else { "" });
+        if (!pairp(e)) {
+            xa_air_l_rcc_let_scan(tail(stk), fpar, fn_sigs, good, bad)
+        } else if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+            xa_air_l_rcc_let_scan(tail(stk), fpar, fn_sigs, good, bad)
+        } else if (((hn == "let") || (hn == "let*")) &&
+            pairp(tail(e)) &&
+            al_truthy(&(xa_air_proper_list_p(head(tail(e)))))) {
+            let r = xa_air_l_rcc_let_binds(head(tail(e)), fpar, fn_sigs, good, bad, tail(tail(e)), tail(stk));
+            xa_air_l_rcc_let_scan(nth(2, r), fpar, fn_sigs, nth(0, r), nth(1, r))
+        } else {
+            xa_air_l_rcc_let_scan(xa_air_l_rcc_push_all(e, tail(stk)), fpar, fn_sigs, good, bad)
+        }
+    }
+}
+
+/// Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
+/// onto `stk`; returns `(good bad stk)`.
+pub fn xa_air_l_rcc_let_binds(bs: Val, fpar: Val, fn_sigs: Val, good: Val, bad: Val, body: Val, stk: Val) -> Val {
+    if (!pairp(bs)) {
+        vec![good, bad, xa_air_l_rcc_push_all(body, stk)]
+    } else {
+        let b = head(bs);
+        let v = (if symbolp(b) { b } else { (if (pairp(b) && pairp(head(b))) { head(head(b)) } else { (if pairp(b) { head(b) } else { None }) }) });
+        let nm = (if symbolp(v) { symbol_to_string(v) } else { None });
+        let init = (if (pairp(b) && pairp(tail(b))) { head(tail(b)) } else { None });
+        let ok = if (!nm.is_none()) {
+            if pairp(b) {
+                (if pairp(tail(b)) { xa_air_l_rcc_known_f64_tails_p(vec![init], fpar, fn_sigs) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_l_rcc_let_binds(tail(bs), fpar, fn_sigs, (if (al_truthy(&(ok)) && (!nm.is_none())) { xa_sb_put(nm, true, good) } else { good }), (if ((!al_truthy(&(ok))) && (!nm.is_none())) { xa_sb_put(nm, true, bad) } else { bad }), body, (if pairp(b) { xa_air_l_rcc_push_all(tail(b), stk) } else { stk }))
+    }
+}
+
+/// Pushes every element of a (possibly improper) list onto `stk`.
+pub fn xa_air_l_rcc_push_all(xs: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        xa_air_l_rcc_push_all(tail(xs), cons(head(xs), stk))
+    } else {
+        stk
     }
 }
 
@@ -3948,11 +4071,12 @@ pub fn xa_air_l_rcc_arities(defs: Val, acc: Val) -> Val {
     }
 }
 
-/// Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`) and return
-/// the updated signature table.
-pub fn xa_air_l_rcc_apply(defs: Val, ctx: Val, fn_sigs: Val) -> Val {
+/// Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`, at most
+/// `fcap` raw parameters per function) and return the updated signature table.
+pub fn xa_air_l_rcc_apply(defs: Val, ctx: Val, fcap: Val, fn_sigs: Val) -> Val {
     let sr = xa_air_l_rcc_seed(defs, ctx, HashMap::new(), HashMap::new());
-    let pm0 = head(sr);
+    let pmu = head(sr);
+    let pm0 = xa_air_l_rcc_cap_map(map_keys(pmu), pmu, fcap, HashMap::new());
     let rset0 = tail(sr);
     let rset = if (rset0.len() == 0) {
         rset0
@@ -3962,7 +4086,7 @@ pub fn xa_air_l_rcc_apply(defs: Val, ctx: Val, fn_sigs: Val) -> Val {
     let pm = if (pm0.len() == 0) {
         pm0
     } else {
-        xa_air_l_rcc_param_fix(defs, pm0, rset, xa_air_l_rcc_fpars(defs, pm0, HashMap::new()), fn_sigs, al_wrap((pm0.len() + 8)))
+        xa_air_l_rcc_param_fix(defs, pm0, rset, xa_air_l_rcc_fpars(defs, pmu, fn_sigs, HashMap::new()), fn_sigs, al_wrap((pm0.len() + 8)))
     };
     let names = xa_air_l_rcc_union(map_keys(pm), rset);
     if names.is_none() {
@@ -4074,7 +4198,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
                 xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, HashMap::new())
             };
             vec![
-                xa_air_l_rcc_apply(defs, head(sr), fn_sigs),
+                xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
                 xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
             ]
         }
@@ -4366,7 +4490,12 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             sr
         } else {
-            xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
+            xa_air_ok(
+                xa_air_l_loop_opt_apply(xa_air_l_std_getor_apply(
+                    xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod),
+                    cmod
+                ), cmod)
+            )
         }
     }
 }

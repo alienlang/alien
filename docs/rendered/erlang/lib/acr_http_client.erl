@@ -1,19 +1,12 @@
-% [Alien pure view (erlang) | 8 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 7 fns, 0 structs | 6 effectful]
 -module(acr_http_client).
 -export([format_http_request_wire/7, read_http_response_loop/5, http_request_impl/7, tls_read_http_response_loop/5, https_fetch_pinned_impl/8]).
+-export_type([httpclientresp/0]).
+
+%% Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+-type httpclientresp() :: #{':body' := string(), ':headers' := #{string() => string() | list(string())}, ':reason' := string(), ':status' := integer(), ':version' := string()}.
 
 % module acr_http_client
-
-%% Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-%% to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-% local
-% -spec hrec(#{atom() => U}) -> #{atom() => V}.
-hrec(M) ->
-    E = case (0 =:= 1) of
-        true -> hrec;
-        false -> M
-    end,
-    E.
 
 %% Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
 %% Suppresses Content-Length when Transfer-Encoding is already supplied.
@@ -67,7 +60,7 @@ end, H2)
 %% Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
 %% responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
 % !caps: !io
-% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> {#{atom() => V} | nil, boolean()}.
+% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> {httpclientresp() | nil, boolean()}.
 read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
     Hr = read_header_block(Fd, Buf, 65536, TimeoutMs, 0),
     case (not (al_at(Hr, 0) =:= ok)) of
@@ -101,8 +94,12 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
                         false -> Headers0
                     end,
                     HasTe = maps:is_key("transfer-encoding", Headers),
-                    Te = case al_truthy(HasTe) of
+                    Te0 = case al_truthy(HasTe) of
                         true -> maps:get("transfer-encoding", Headers, nil);
+                        false -> ""
+                    end,
+                    Te = case is_list(Te0) of
+                        true -> Te0;
                         false -> ""
                     end,
                     HasCl = maps:is_key("content-length", Headers),
@@ -122,11 +119,15 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
                                 false -> read_http_response_loop(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
                             end;
                             false -> case al_truthy(NoBody) of
-                                true -> [hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""})];
+                                true -> [#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""}];
                                 false -> case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
                                     true -> [nil];
-                                    false -> Cl = case al_truthy(HasCl) of
-                                        true -> http_parse_nonneg_int(maps:get("content-length", Headers, nil));
+                                    false -> Cl0 = case al_truthy(HasCl) of
+                                        true -> maps:get("content-length", Headers, nil);
+                                        false -> ""
+                                    end,
+                                    Cl = case (al_truthy(HasCl) andalso is_list(Cl0)) of
+                                        true -> http_parse_nonneg_int(Cl0);
                                         false -> -1
                                     end,
                                     Br = case al_truthy(HasTe) of
@@ -148,7 +149,7 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
                                     case (not (al_at(Br, 0) =:= ok)) of
                                         true -> [nil];
                                         false ->
-                                            al_cons(hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)}), case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
+                                            al_cons(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)}, case (al_truthy(HasTe) orelse al_truthy(HasCl)) of
     true ->
         case (al_len(al_at(Br, 2)) =:= 0) of
             true ->
@@ -169,16 +170,16 @@ end)
             end
     end.
 
-%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
 % local
 % !caps: !io
-% -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
+% -spec read_http_response(integer(), string(), integer()) -> httpclientresp() | nil.
 read_http_response(Fd, Method, TimeoutMs) ->
     al_car(read_http_response_loop(Fd, "", Method, TimeoutMs, 16)).
 
 %% Validates the request target and performs the request for acr-http-request, returning the response or nil.
 % !caps: !io
-% -spec http_request_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => V} | nil.
+% -spec http_request_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> httpclientresp() | nil.
 http_request_impl(Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
     ReqPath = case (is_list(Path) andalso (al_len(Path) > 0)) of
         true -> Path;
@@ -195,7 +196,7 @@ http_request_impl(Host, Port, Method, Path, Headers, Body, TimeoutMs) ->
 %% Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
 % local
 % !caps: !io
-% -spec acr_http_send_request(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> #{atom() => V} | nil.
+% -spec acr_http_send_request(string(), integer(), string(), string(), #{K => U} | nil, string(), integer()) -> httpclientresp() | nil.
 acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
     Fd = acr_net:acr_tcp_connect_opt(Host, Port, TimeoutMs),
     case (Fd =:= nil orelse Fd =:= []) of
@@ -215,10 +216,10 @@ acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
     end.
 
 %% Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-%% (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+%% (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
 %% or #('err nil "" conn1).
 % !caps: !io
-% -spec tls_read_http_response_loop(acr_tls:tlsconnection(), string(), string(), integer(), integer()) -> {atom(), #{atom() => V} | nil, string(), acr_tls:tlsconnection()}.
+% -spec tls_read_http_response_loop(acr_tls:tlsconnection(), string(), string(), integer(), integer()) -> {atom(), httpclientresp() | nil, string(), acr_tls:tlsconnection()}.
 tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
     case tls_read_header_block(Conn, Buf, 65536, TimeoutMs, 0) of
         _ -> al_vec([err, nil, "", c1]);
@@ -248,8 +249,12 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                     false -> Headers0
                 end,
                 HasTe = maps:is_key("transfer-encoding", Headers),
-                Te = case al_truthy(HasTe) of
+                Te0 = case al_truthy(HasTe) of
                     true -> maps:get("transfer-encoding", Headers, nil);
+                    false -> ""
+                end,
+                Te = case is_list(Te0) of
+                    true -> Te0;
                     false -> ""
                 end,
                 HasCl = maps:is_key("content-length", Headers),
@@ -271,7 +276,7 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                         false -> case al_truthy(NoBody) of
                             true -> al_vec([
                                 ok,
-                                hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""}),
+                                #{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""},
                                 rest0,
                                 c1
                             ]);
@@ -286,7 +291,7 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                                                 _ -> al_vec([err, nil, "", c2]);
                                                 _ -> al_vec([
                                                     ok,
-                                                    hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                                    #{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body},
                                                     rest1,
                                                     c2
                                                 ]);
@@ -294,7 +299,11 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                                             end
                                     end;
                                     false -> case al_truthy(HasCl) of
-                                        true -> Cl = http_parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                                        true -> Cl0 = maps:get("content-length", Headers, nil),
+                                        Cl = case is_list(Cl0) of
+                                            true -> http_parse_nonneg_int(Cl0);
+                                            false -> -1
+                                        end,
                                         case ((Cl < 0) orelse (Cl > 16777216)) of
                                             true -> al_vec([err, nil, "", c1]);
                                             false ->
@@ -303,7 +312,7 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                                                     _ -> al_vec([err, nil, "", c2]);
                                                     _ -> al_vec([
                                                         ok,
-                                                        hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                                        #{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body},
                                                         rest1,
                                                         c2
                                                     ]);
@@ -319,7 +328,7 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
                                             _ -> al_vec([err, nil, "", c2]);
                                             _ -> al_vec([
                                                 ok,
-                                                hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body}),
+                                                #{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => body},
                                                 rest1,
                                                 c2
                                             ]);
@@ -335,9 +344,9 @@ tls_read_http_response_loop(Conn, Buf, Method, TimeoutMs, Rem1xx) ->
         _ -> nil
     end.
 
-%% Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
+%% Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
 % !caps: (!io !fs-ro)
-% -spec https_fetch_pinned_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), string(), integer()) -> #{atom() => V} | nil.
+% -spec https_fetch_pinned_impl(string(), integer(), string(), string(), #{K => U} | nil, string(), string(), integer()) -> httpclientresp() | nil.
 https_fetch_pinned_impl(Host, Port, Method, Path, Headers, Body, ExpectedPub, TimeoutMs) ->
     ReqPath = case (is_list(Path) andalso (al_len(Path) > 0)) of
         true -> Path;

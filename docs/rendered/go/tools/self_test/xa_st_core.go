@@ -1315,6 +1315,7 @@ func xatCompilerModules() any {
 		"xa_comp_modscope",
 		"xa_comp_word",
 		"xa_comp_aead_x64",
+		"xa_comp_aead_a64",
 		"xa_dwarf_cfi",
 		"xa_dwarf",
 		"xa_dwarf_obj",

@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 93 fns, 2 structs | 21 effectful]
+// [Alien pure view (ts) | 92 fns, 2 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -69,7 +71,16 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+
+  /** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
+  export type HttpHeaders = ReadonlyMap<string, string | readonly string[]>;
+
+  /** Per-server HTTP/1.1 connection and framing configuration. */
+  export type HttpCfg = AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>;
+
+  /** Parsed HTTP/1.1 server request produced by plain TCP and TLS 1.3 request readers. */
+  export type HttpParseReq = AlRecord<{ ":body": string; ":fd": bigint; ":headers": HttpHeaders; ":keep-alive": boolean; ":method": string; ":path": string; ":query": string; ":tls-conn"?: tls.Tlsconnection | null; ":version": string; ":write-timeout-ms": bigint }>;
 
   /**
    * Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
@@ -106,48 +117,10 @@ export namespace acr_http_parse {
     );
   }
 
-  /** Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n. */
-  // local
-  function findUpperLoop(s: string, i: bigint, n: bigint): bigint {
-    if ((i >= n)) {
-      return n;
-    } else if (al_truthy((() => {
-      const b = al_at(s, i);
-      return (al_bool((b >= 65n)) && al_bool((b <= 90n)));
-    })())) {
-      return i;
-    } else {
-      return findUpperLoop(s, al_wrap((i + 1n)), n);
-    }
-  }
-
-  /** Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices. */
-  // local
-  function lowerChunksLoop(s: string, i: bigint, n: bigint, acc: readonly string[]): string {
-    if ((i >= n)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const u = findUpperLoop(s, i, n);
-      if ((u >= n)) {
-        return bytesConcat(reverse(((n > i) ? cons(al_sub(s, i, n), acc) : acc)));
-      } else {
-        const acc1 = ((u > i) ? cons(al_sub(s, i, u), acc) : acc);
-        const lb = bytesByte(al_wrap((al_at(s, u) + 32n)));
-        return lowerChunksLoop(s, al_wrap((u + 1n)), n, cons(lb, acc1));
-      }
-    }
-  }
-
-  /** Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase. */
+  /** Lowercase field bytes without building and concatenating intermediate lists of chunks. */
   // local
   function asciiLower(s: string): string {
-    const n = al_len(s);
-    const u = findUpperLoop(s, 0n, n);
-    if ((u >= n)) {
-      return s;
-    } else {
-      return lowerChunksLoop(s, 0n, n, null);
-    }
+    return bytesAsciiDowncase(s);
   }
 
   /** Advances index i past leading HTTP optional whitespace. */
@@ -572,58 +545,74 @@ export namespace acr_http_parse {
     );
   }
 
-  /** Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies. */
+  /** Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. */
   // local
-  function internHeaderName(raw: string, lo: bigint, hi: bigint): string {
-    const n = al_wrap((hi - lo));
-    if ((n === 4n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "host"))) {
-        return "host";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+  function commonHeaderName(raw: string, lo: bigint, hi: bigint): string | null {
+    switch (al_wrap((hi - lo))) {
+      case 4n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "host"))) {
+          return "host";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 6n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept"))) {
-        return "accept";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 6n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "accept"))) {
+          return "accept";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 10n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "connection"))) {
-        return "connection";
-      } else if (al_truthy(eqCiSliceP(raw, lo, hi, "user-agent"))) {
-        return "user-agent";
-      } else if (al_truthy(eqCiSliceP(raw, lo, hi, "set-cookie"))) {
-        return "set-cookie";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 10n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "user-agent"))) {
+          return "user-agent";
+        } else if (al_truthy(eqCiSliceP(raw, lo, hi, "connection"))) {
+          return "connection";
+        } else if (al_truthy(eqCiSliceP(raw, lo, hi, "set-cookie"))) {
+          return "set-cookie";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 12n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-type"))) {
-        return "content-type";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 12n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "content-type"))) {
+          return "content-type";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 14n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "content-length"))) {
-        return "content-length";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 14n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "content-length"))) {
+          return "content-length";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 15n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
-        return "accept-encoding";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 15n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
+          return "accept-encoding";
+        } else {
+          return null;
+        }
       }
-    } else if ((n === 17n)) {
-      if (al_truthy(eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
-        return "transfer-encoding";
-      } else {
-        return asciiLower(al_sub(raw, lo, hi));
+      case 17n:
+      {
+        if (al_truthy(eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
+          return "transfer-encoding";
+        } else {
+          return null;
+        }
       }
-    } else {
-      return asciiLower(al_sub(raw, lo, hi));
+      default:
+      {
+        return null;
+      }
     }
   }
 
@@ -694,6 +683,19 @@ export namespace acr_http_parse {
   // local
   function tokenRangeP(s: string, lo: bigint, hi: bigint): boolean {
     return ((lo < hi) ? tokenLoop(s, lo, hi) : null);
+  }
+
+  /** Validate unknown field names before normalizing; a known name already proves token syntax. */
+  // local
+  function parseHeaderName(raw: string, lo: bigint, hi: bigint): string | null {
+    const known = commonHeaderName(raw, lo, hi);
+    if (al_truthy(known)) {
+      return known;
+    } else if (al_truthy(tokenRangeP(raw, lo, hi))) {
+      return asciiLower(al_sub(raw, lo, hi));
+    } else {
+      return null;
+    }
   }
 
   /** Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL). */
@@ -770,16 +772,17 @@ export namespace acr_http_parse {
    * a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
    */
   // local
-  function mergeDupsLoop<V>(acc0: ReadonlyMap<string, V>, dups: ReadonlyMap<string, readonly string[]>, keys: readonly string[]): ReadonlyMap<string, V> {
-    const acc = ((0n === 1n) ? sym("acc") : acc0);
+  function mergeDupsLoop(acc: HttpHeaders, dups: ReadonlyMap<string, readonly string[]>, keys: readonly string[]): HttpHeaders {
     if ((keys === null)) {
       return acc;
     } else {
       const k = head(keys);
+      const cur = (acc.get(k) ?? null);
+      const first = (stringp(cur) ? cur : "");
       const nv = (
         al_equal(k, "set-cookie")
-          ? cons((acc.get(k) ?? null), reverse((dups.get(k) ?? null)))
-          : bytesConcat(cons((acc.get(k) ?? null), dupChunksLoop((dups.get(k) ?? null), null)))
+          ? cons(first, reverse((dups.get(k) ?? null)))
+          : bytesConcat(cons(first, dupChunksLoop((dups.get(k) ?? null), null)))
       );
       return mergeDupsLoop(mapPut(acc, k, nv), dups, tail(keys));
     }
@@ -787,45 +790,42 @@ export namespace acr_http_parse {
 
   /**
    * Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-   * fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
-   * Enforces strict RFC 9112 5.1 syntax for both requests and responses (rejecting obs-fold, missing colons,
-   * non-token names including whitespace before ':', and CTL bytes in values); reject-dup-host additionally
-   * rejects duplicate Host fields on requests.
+   * fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+   * The first CR must be followed by LF within the range; token and value checks reject bare LF and
+   * obs-fold. The final field line ends at n because the caller has already found the head delimiter.
    */
   // local
-  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: ReadonlyMap<string, string>, dups: ReadonlyMap<string, readonly string[]>, ndups: bigint, rejectDupHost: boolean): ReadonlyMap<string, string> | null {
+  function parseHeadersLoop(raw: string, pos: bigint, n: bigint, acc: HttpHeaders, dups: ReadonlyMap<string, readonly string[]> | null, rejectDupHost: boolean): HttpHeaders | null {
     if ((pos >= n)) {
-      if ((ndups === 0n)) {
+      if ((dups === null)) {
         return acc;
       } else {
         return mergeDupsLoop(acc, dups, mapKeys(dups));
       }
     } else {
-      const crlf = stringFind(raw, "\r\n", pos);
-      const eol = ((crlf >= 0n) ? crlf : n);
-      const nextPos = ((crlf >= 0n) ? al_wrap((crlf + 2n)) : n);
-      if ((eol === pos)) {
-        return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, rejectDupHost);
+      const cr = bytesFindByte(raw, pos, 13n);
+      const eol = (((cr >= 0n) && (cr < n)) ? cr : n);
+      const nextPos = al_wrap((eol + 2n));
+      if (((eol < n) && ((al_wrap((eol + 1n)) >= n) || (!(al_at(raw, al_wrap((eol + 1n))) === 10n))))) {
+        return null;
+      } else if ((eol === pos)) {
+        return parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost);
       } else {
         const colon = bytesFindByte(raw, pos, 58n);
-        if (((colon < 0n) ||
-          (colon >= eol) ||
-          (!(al_truthy(tokenRangeP(raw, pos, colon)))) ||
-          (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
+        const k = (((colon > pos) && (colon < eol)) ? parseHeaderName(raw, pos, colon) : null);
+        if (((k === null) || (!(al_truthy(noCtlLoop(raw, al_wrap((colon + 1n)), eol)))))) {
           return null;
         } else {
-          const k = internHeaderName(raw, pos, colon);
           const vlo = trimLeftIdx(raw, al_wrap((colon + 1n)), eol);
           const vhi = trimRightIdx(raw, vlo, eol);
           const v = ((vlo < vhi) ? al_sub(raw, vlo, vhi) : "");
-          if (acc.has(k)) {
-            if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
-              return null;
-            } else {
-              return parseHeadersLoop(raw, nextPos, n, acc, mapPut(dups, k, cons(v, (dups.has(k) ? (dups.get(k) ?? null) : null))), al_wrap((ndups + 1n)), rejectDupHost);
-            }
+          if (((acc.get(k) ?? null) === null)) {
+            return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, rejectDupHost);
+          } else if ((al_truthy(rejectDupHost) && al_equal(k, "host"))) {
+            return null;
           } else {
-            return parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v), dups, ndups, rejectDupHost);
+            const extras = ((dups === null) ? new Map() : dups);
+            return parseHeadersLoop(raw, nextPos, n, acc, mapPut(extras, k, cons(v, (extras.get(k) ?? null))), rejectDupHost);
           }
         }
       }
@@ -881,35 +881,55 @@ export namespace acr_http_parse {
     );
   }
 
+  /** Validate the bounded request target while finding its first '?'. Return end when there is no query. */
+  // local
+  function requestQueryOffset(raw: string, pos: bigint, end: bigint): bigint {
+    if ((pos >= end)) {
+      return end;
+    } else {
+      const b = al_at(raw, pos);
+      if (((b <= 32n) || (b === 127n))) {
+        return -1n;
+      } else if ((b === 63n)) {
+        if (al_truthy(atomLoop(raw, al_wrap((pos + 1n)), end))) {
+          return pos;
+        } else {
+          return -1n;
+        }
+      } else {
+        return requestQueryOffset(raw, al_wrap((pos + 1n)), end);
+      }
+    }
+  }
+
   /**
-   * Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
-   * Other methods still require a token, and all targets and versions receive the same checks.
+   * The fixed-width HTTP version places the second space without scanning the target twice.
+   * GET/HEAD prove their method token by matching the literal; other methods still need validation.
    */
   // local
   function parseRequestLineRange(raw: string, start: bigint, n: bigint): ReqLine {
     const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : null));
     const sp1 = ((known === null) ? bytesFindByte(raw, start, 32n) : al_wrap((start + al_len(known))));
-    if (((sp1 <= start) || (sp1 >= n))) {
+    const tlo = al_wrap((sp1 + 1n));
+    const sp2 = al_wrap((n - 9n));
+    if ((!((sp1 > start) &&
+      (tlo < sp2) &&
+      (al_at(raw, sp2) === 32n) &&
+      (al_truthy(known) || al_truthy(tokenRangeP(raw, start, sp1))) &&
+      al_truthy(http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
       return [sym("err"), "bad request line", "", "", ""];
     } else {
-      const sp2 = bytesFindByte(raw, al_wrap((sp1 + 1n)), 32n);
-      if (((sp2 <= al_wrap((sp1 + 1n))) || (al_wrap((sp2 + 1n)) >= n))) {
+      const qidx = requestQueryOffset(raw, tlo, sp2);
+      if ((qidx < 0n)) {
         return [sym("err"), "bad request line", "", "", ""];
       } else {
-        const tlo = al_wrap((sp1 + 1n));
-        if ((!(((!(known === null)) || al_truthy(tokenRangeP(raw, start, sp1))) &&
-          al_truthy(atomLoop(raw, tlo, sp2)) &&
-          al_truthy(http1VersionRangeP(raw, al_wrap((sp2 + 1n)), n))))) {
-          return [sym("err"), "bad request line", "", "", ""];
-        } else {
-          const method = ((known === null) ? internMethod(raw, start, sp1) : known);
-          const qidx = bytesFindByte(raw, tlo, 63n);
-          const hasQ = (al_bool((qidx >= tlo)) && al_bool((qidx < sp2)));
-          const path = (al_truthy(hasQ) ? al_sub(raw, tlo, qidx) : al_sub(raw, tlo, sp2));
-          const query = (al_truthy(hasQ) ? al_sub(raw, al_wrap((qidx + 1n)), sp2) : "");
-          const version = internVersion(raw, al_wrap((sp2 + 1n)), n);
-          return [sym("ok"), method, path, query, version];
-        }
+        return [
+          sym("ok"),
+          ((known === null) ? internMethod(raw, start, sp1) : known),
+          al_sub(raw, tlo, qidx),
+          ((qidx === sp2) ? "" : al_sub(raw, al_wrap((qidx + 1n)), sp2)),
+          internVersion(raw, al_wrap((sp2 + 1n)), n)
+        ];
       }
     }
   }
@@ -987,9 +1007,10 @@ export namespace acr_http_parse {
 
   /** Determines whether an HTTP connection should be kept alive given version and lowercased headers. */
   // local
-  function shouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
-    const conn = (headers.has("connection") ? (headers.get("connection") ?? null) : "");
-    if ((al_len(conn) === 0n)) {
+  function shouldKeepAliveP(version: string, headers: HttpHeaders): boolean {
+    const conn0 = (headers.get("connection") ?? null);
+    const conn = (stringp(conn0) ? conn0 : "");
+    if (((conn === null) || (al_len(conn) === 0n))) {
       return al_bool((!(al_equal(version, "HTTP/1.0"))));
     } else if ((al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive"))) {
       return true;
@@ -1184,10 +1205,14 @@ export namespace acr_http_parse {
    * may carry an explicitly empty value. The header parser has already removed outer OWS.
    */
   // local
-  function requestHostOkP(version: string, method: string, path: string, headers: ReadonlyMap<string, string>): boolean {
+  function requestHostOkP(version: string, method: string, path: string, headers: HttpHeaders): boolean {
     const host = (headers.get("host") ?? null);
-    if ((host === null)) {
-      return al_equal(version, "HTTP/1.0");
+    if ((!stringp(host))) {
+      if ((host === null)) {
+        return al_equal(version, "HTTP/1.0");
+      } else {
+        return null;
+      }
     } else {
       const n = al_len(host);
       if ((n === 0n)) {
@@ -1854,7 +1879,7 @@ export namespace acr_http_parse {
   }
 
   /** Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p). */
-  export function httpShouldKeepAliveP(version: string, headers: ReadonlyMap<string, string>): boolean {
+  export function httpShouldKeepAliveP(version: string, headers: HttpHeaders): boolean {
     return shouldKeepAliveP(version, headers);
   }
 
@@ -1864,8 +1889,8 @@ export namespace acr_http_parse {
   }
 
   /** Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers. */
-  export function httpParseHeaders(raw: string, pos: bigint, n: bigint): ReadonlyMap<string, string> | null {
-    return parseHeadersLoop(raw, pos, n, new Map(), new Map(), 0n, null);
+  export function httpParseHeaders(raw: string, pos: bigint, n: bigint): HttpHeaders | null {
+    return parseHeadersLoop(raw, pos, n, new Map(), null, null);
   }
 
   /** Reads exactly want body bytes starting from buf then fd (exported read-exact-body). */
@@ -1880,22 +1905,12 @@ export namespace acr_http_parse {
     return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0n, null);
   }
 
-  /**
-   * Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-   * to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-   */
-  // local
-  function hrec<U, V>(m: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
-    const e = ((0n === 1n) ? sym("hrec") : m);
-    return e;
-  }
-
   /** Request result carries a cursor into the unread buffer and whether the complete head can be reused. */
-  export type TcpReq<V> = [string, string, ReadonlyMap<string, V> | null, string, bigint, boolean];
+  export type TcpReq = [string, string, HttpParseReq | null, string, bigint, boolean];
 
   /** Reports a framing failure without retaining the rejected input. */
   // local
-  function tcpReqError<V>(tag: string, detail: string): TcpReq<V> {
+  function tcpReqError(tag: string, detail: string): TcpReq {
     return [tag, detail, null, "", 0n, null];
   }
 
@@ -1928,12 +1943,12 @@ export namespace acr_http_parse {
   /** Validates a delimited head and copies the unread suffix only for a framed body. */
   // local
   /** @caps !io */
-  function parseTcpRequest<V>(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
+  function parseTcpRequest(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: HttpCfg): TcpReq {
     const rlineEnd = stringFind(raw, "\r\n", base);
     const rl = parseRequestLineRange(raw, base, rlineEnd);
     const headers = (
       al_eq(al_at(rl, 0n), sym("ok"))
-        ? parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), new Map(), 0n, true)
+        ? parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), null, true)
         : null
     );
     if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
@@ -1945,19 +1960,21 @@ export namespace acr_http_parse {
     } else {
       const method = al_at(rl, 1n);
       const version = al_at(rl, 4n);
-      const te = (headers.get("transfer-encoding") ?? null);
+      const te0 = (headers.get("transfer-encoding") ?? null);
+      const te = (stringp(te0) ? te0 : null);
       const hasTe = al_bool((!(te === null)));
       const ka = (
         (al_truthy(hasTe) && al_equal(version, "HTTP/1.0"))
           ? null
           : shouldKeepAliveP(version, headers)
       );
-      const cl = (headers.get("content-length") ?? null);
+      const cl0 = (headers.get("content-length") ?? null);
+      const cl = (stringp(cl0) ? cl0 : null);
       const framed = (al_truthy(hasTe) ? hasTe : al_bool((!(cl === null))));
       const next = al_wrap((end + 4n));
       const br = (
         al_truthy(framed)
-          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, (cfg.get(sym(":max-body-bytes")) ?? null), rdTmo)
+          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, alRecec62ae6dGetMaxBodyBytes(cfg), rdTmo)
           : null
       );
       if (((!(br === null)) && (!(al_eq(al_at(br, 0n), sym("ok")))))) {
@@ -1966,7 +1983,7 @@ export namespace acr_http_parse {
         return [
           sym("ok"),
           "",
-          hrec(new Map<any, any>([
+          new Map<any, any>([
             [sym(":method"), method],
             [sym(":path"), al_at(rl, 2n)],
             [sym(":query"), al_at(rl, 3n)],
@@ -1975,8 +1992,8 @@ export namespace acr_http_parse {
             [sym(":body"), ((br === null) ? "" : al_at(br, 1n))],
             [sym(":fd"), fd],
             [sym(":keep-alive"), ka],
-            [sym(":write-timeout-ms"), (cfg.get(sym(":write-timeout-ms")) ?? null)]
-          ])),
+            [sym(":write-timeout-ms"), alRec425a5874GetWriteTimeoutMs(cfg)]
+          ]),
           ((br === null) ? raw : al_at(br, 2n)),
           ((br === null) ? next : 0n),
           (
@@ -2004,9 +2021,9 @@ export namespace acr_http_parse {
 
   /** Delimits the current request and dispatches it to the strict parser without copying the head. */
   /** @caps !io */
-  export function readHttpRequest<V>(fd: bigint, buf: string, start: bigint, cfg: ReadonlyMap<string, bigint>): TcpReq<V> {
-    const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
-    const hr = readHeaderRange(fd, buf, start, (cfg.get(sym(":max-header-bytes")) ?? null), rdTmo, start);
+  export function readHttpRequest(fd: bigint, buf: string, start: bigint, cfg: HttpCfg): TcpReq {
+    const rdTmo = alRec74b8636dGetReadTimeoutMs(cfg);
+    const hr = readHeaderRange(fd, buf, start, alRecd206b326GetMaxHeaderBytes(cfg), rdTmo, start);
     if (al_eq(al_at(hr, 0n), sym("ok"))) {
       return parseTcpRequest(fd, al_at(hr, 1n), al_at(hr, 3n), al_at(hr, 2n), rdTmo, cfg);
     } else {
@@ -2019,11 +2036,11 @@ export namespace acr_http_parse {
    * or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
    */
   /** @caps !io */
-  export function tlsReadHttpRequest<V>(conn: tls.Tlsconnection, buf: string, cfg: ReadonlyMap<string, bigint>): [string, string, ReadonlyMap<string, V> | null, string, tls.Tlsconnection] {
-    const maxHdr = (cfg.get(sym(":max-header-bytes")) ?? null);
-    const maxBody = (cfg.get(sym(":max-body-bytes")) ?? null);
-    const rdTmo = (cfg.get(sym(":read-timeout-ms")) ?? null);
-    const wrTmo = (cfg.get(sym(":write-timeout-ms")) ?? null);
+  export function tlsReadHttpRequest(conn: tls.Tlsconnection, buf: string, cfg: HttpCfg): [string, string, HttpParseReq | null, string, tls.Tlsconnection] {
+    const maxHdr = alRecd206b326GetMaxHeaderBytes(cfg);
+    const maxBody = alRecec62ae6dGetMaxBodyBytes(cfg);
+    const rdTmo = alRec74b8636dGetReadTimeoutMs(cfg);
+    const wrTmo = alRec425a5874GetWriteTimeoutMs(cfg);
     const __xar_m = tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0n);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "TlsHdrErr")) {
       const c1 = __xar_m.conn;
@@ -2046,7 +2063,7 @@ export namespace acr_http_parse {
       );
       const headers = (
         al_eq(al_at(rl, 0n), sym("ok"))
-          ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), new Map(), 0n, true)
+          ? parseHeadersLoop(hdrBlock, hdrStart, hblen, new Map(), null, true)
           : null
       );
       if ((!(al_eq(al_at(rl, 0n), sym("ok"))))) {
@@ -2066,7 +2083,8 @@ export namespace acr_http_parse {
             ? null
             : shouldKeepAliveP(version, headers)
         );
-        const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+        const te0 = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+        const te = (stringp(te0) ? te0 : "");
         const hasCl = al_bool(headers.has("content-length"));
         if ((al_truthy(hasTe) && al_truthy(hasCl))) {
           return [sym("bad-request"), "conflicting transfer-encoding and content-length", null, "", c1];
@@ -2092,7 +2110,7 @@ export namespace acr_http_parse {
               return [
                 sym("ok"),
                 "",
-                hrec(new Map<any, any>([
+                new Map<any, any>([
                   [sym(":method"), method],
                   [sym(":path"), path],
                   [sym(":query"), query],
@@ -2103,7 +2121,7 @@ export namespace acr_http_parse {
                   [sym(":tls-conn"), c2],
                   [sym(":keep-alive"), ka],
                   [sym(":write-timeout-ms"), wrTmo]
-                ])),
+                ]),
                 rest1,
                 c2
               ];
@@ -2111,7 +2129,8 @@ export namespace acr_http_parse {
             return null;
           }
         } else if (al_truthy(hasCl)) {
-          const cl = parseNonnegInt((headers.get("content-length") ?? null));
+          const cl0 = (headers.get("content-length") ?? null);
+          const cl = (stringp(cl0) ? parseNonnegInt(cl0) : -1n);
           if ((cl < 0n)) {
             return [sym("bad-request"), "invalid content-length", null, "", c1];
           } else if ((cl > maxBody)) {
@@ -2135,7 +2154,7 @@ export namespace acr_http_parse {
               return [
                 sym("ok"),
                 "",
-                hrec(new Map<any, any>([
+                new Map<any, any>([
                   [sym(":method"), method],
                   [sym(":path"), path],
                   [sym(":query"), query],
@@ -2146,7 +2165,7 @@ export namespace acr_http_parse {
                   [sym(":tls-conn"), c2],
                   [sym(":keep-alive"), ka],
                   [sym(":write-timeout-ms"), wrTmo]
-                ])),
+                ]),
                 rest1,
                 c2
               ];
@@ -2157,7 +2176,7 @@ export namespace acr_http_parse {
           return [
             sym("ok"),
             "",
-            hrec(new Map<any, any>([
+            new Map<any, any>([
               [sym(":method"), method],
               [sym(":path"), path],
               [sym(":query"), query],
@@ -2168,7 +2187,7 @@ export namespace acr_http_parse {
               [sym(":tls-conn"), c1],
               [sym(":keep-alive"), ka],
               [sym(":write-timeout-ms"), wrTmo]
-            ])),
+            ]),
             rest0,
             c1
           ];
@@ -2178,5 +2197,21 @@ export namespace acr_http_parse {
     return null;
   }
 
+}
+
+function alRecec62ae6dGetMaxBodyBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":max-body-bytes")) as bigint;
+}
+
+function alRec425a5874GetWriteTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":write-timeout-ms")) as bigint;
+}
+
+function alRec74b8636dGetReadTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":read-timeout-ms")) as bigint;
+}
+
+function alRecd206b326GetMaxHeaderBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":max-header-bytes")) as bigint;
 }
 

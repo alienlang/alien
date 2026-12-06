@@ -1822,6 +1822,10 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 3, 3, 0, 0}
 	} else if alEqual(op, "l.fcmp") {
 		return []any{"l", "op", 2, 3, 0, 0}
+	} else if alEqual(op, "l.fmin") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "l.fmax") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "l.fence") {
 		return []any{"l", "op", 0, 1, 128, 24}
 	} else if alEqual(op, "l.fp.get") {

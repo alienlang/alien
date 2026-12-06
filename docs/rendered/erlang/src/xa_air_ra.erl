@@ -1697,7 +1697,9 @@ xa_air_ra_bridge_is_x64_2addr_p(Opstr) ->
         (Opstr =:= "l.fadd") orelse
         (Opstr =:= "l.fsub") orelse
         (Opstr =:= "l.fmul") orelse
-        (Opstr =:= "l.fdiv")).
+        (Opstr =:= "l.fdiv") orelse
+        (Opstr =:= "l.fmin") orelse
+        (Opstr =:= "l.fmax")).
 
 %% Resolves an AIR instruction's destination names to their MIR vreg IDs.
 xa_air_ra_bridge_dst_vids(Dsts, Vmap, Acc) ->

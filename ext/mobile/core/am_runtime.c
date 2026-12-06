@@ -27,6 +27,12 @@
 #include "am_runtime.h"
 #include <stdatomic.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__)
+_Static_assert(offsetof(AmExecCtx, depth) == 84U, "AmExecCtx.depth offset changed (sync aot_arm64_mir.aln)");
+_Static_assert(offsetof(AmExecCtx, fuel) == 88U, "AmExecCtx.fuel offset changed (sync aot_arm64_mir.aln)");
+_Static_assert(offsetof(AmExecCtx, trap) == 108U, "AmExecCtx.trap offset changed (sync aot_arm64_mir.aln)");
+#endif
+
 #if !defined(AM_HOST_ALLOC) && !defined(AM_NO_HOST_ALLOC) && defined(__STDC_HOSTED__) && (!defined(__wasm__) || defined(__EMSCRIPTEN__))
 #if __STDC_HOSTED__
 #define AM_HOST_ALLOC 1

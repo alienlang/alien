@@ -6,17 +6,23 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t48_acr_http_fastpath: " label))))
 
-;; Echoes normalized field values in declaration order so the public request map is exercised.
-(def- (echo-headers v w) ((req (map sym v))) -> (map sym w)
-  (let* ((rq (if (fx= 0 1) 'request req)) (headers (get rq ':headers)))
-    (http/acr-http-text 200 (cat (get headers "host") "|" (get headers "x-note")))))
+;; Echoes normalized field values in declaration order so the public request record is exercised.
+(def- echo-headers ((req http/HttpReq)) -> http/HttpHandlerOut
+  (let* ((headers (get req ':headers))
+         (h (get headers "host"))
+         (n (get headers "x-note"))
+         (alt (get headers "x-alt"))
+         (query (get req ':query)))
+    (http/acr-http-text 200 (cat (if (stringp h) h "") "|" (if (stringp n) n "")
+                               (if (stringp alt) (cat "|" alt) "")
+                               (if (equal query "") "" (cat "|" query))))))
 
 ;; A different response distinguishes the winning prefix route from a later exact match.
-(def- (prefix-handler v w) ((req (map sym v))) -> (map sym w)
+(def- prefix-handler ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-text 200 "prefix"))
 
 ;; The representation is deliberately nonempty so HEAD can check both framing and suppression.
-(def- (json-handler v w) ((req (map sym v))) -> (map sym w)
+(def- json-handler ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-json 200 "{}"))
 
 ;; Reads complete wire bytes, distinguishing EOF from a timeout on a response meant to close.
@@ -59,7 +65,7 @@
           (check "keep-alive response bytes" (string-eq-at expected i part))
           (check-response fd expected (fx+ i (len part))))))))
 
-;; Warms the exact-head path before changing one header on the same connection.
+;; Warms the exact-head path before changing one header, including its length and outer OWS.
 (def- check-repeated ((port i64)) -> bool !io
   (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
     (if (null fd)
@@ -73,10 +79,81 @@
         (check-response fd expected 0)
         (write-piece fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n")
         (check-response fd (cat (sub expected 0 (fx- (len expected) 3)) "two") 0)
-        (write-piece fd "GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        (write-piece fd "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note:\tlonger  \r\n\r\n")
+        (check-response fd (cat "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                             "content-length: 8\r\nconnection: keep-alive\r\n\r\nx|longer") 0)
+        (write-piece fd (cat "GET /headers HTTP/1.1\r\nHost: x\r\nX-Note: two\r\n\r\n"
+                            "GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+        (check-response fd (cat (sub expected 0 (fx- (len expected) 3)) "two") 0)
         (let ((wire (read-to-close fd nil)))
           (net/acr-tcp-close fd)
-          (check "404 fallback and close" (string-eq-at wire 0 "HTTP/1.1 404 Not Found\r\n")))))))
+          (check "pipelined 404 fallback and close" (string-eq-at wire 0 "HTTP/1.1 404 Not Found\r\n")))))))
+
+;; Changes the query and both application fields after warming the byte-identical path.
+;; Leave Host last to exercise the header that ends at the head delimiter.
+(def- check-varied ((port i64)) -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+        (first "GET /headers?a HTTP/1.1\r\nX-Note: a\r\nX-Alt: b\r\nHost: x\r\n\r\n")
+        (wire "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: "))
+    (if (null fd)
+      (error "t48: varied connect failed")
+      (let ((response (cat wire "7\r\nconnection: keep-alive\r\n\r\nx|a|b|a")))
+        (write-piece fd first)
+        (check-response fd response 0)
+        (write-piece fd first)
+        (check-response fd response 0)
+        (write-piece fd "GET /headers?b?c HTTP/1.1\r\nx-NOTE: c\r\nx-ALT: d\r\nhOsT: x\r\n\r\n")
+        (check-response fd (cat wire "9\r\nconnection: keep-alive\r\n\r\nx|c|d|b?c") 0)
+        (net/acr-tcp-close fd)))))
+
+;; After an exact repeat, a malformed head must return one 400 and close without serving a suffix.
+(def- check-bad-after-repeat ((port i64) (label str) (bad str)) -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000))
+        (head "GET /json HTTP/1.1\r\nHost: x\r\n\r\n")
+        (ok (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
+                 "content-length: 2\r\nconnection: keep-alive\r\n\r\n{}"))
+        (rejected (cat "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\n"
+                       "content-length: 11\r\nconnection: close\r\n\r\nBad Request")))
+    (if (null fd)
+      (error "t48: repeated connect failed")
+      (progn
+        (write-piece fd head)
+        (check-response fd ok 0)
+        (write-piece fd head)
+        (check-response fd ok 0)
+        (write-piece fd bad)
+        (let ((wire (read-to-close fd nil)))
+          (net/acr-tcp-close fd)
+          (check label (equal wire rejected)))))))
+
+;; Whitespace, line endings, and ambiguous framing must not survive the strict fallback.
+(def- check-invalid-repeated ((port i64)) -> bool !io
+  (let ((prefix "GET /json HTTP/1.1\r\nHost: x\r\n"))
+    (check-bad-after-repeat port "NUL in value" (cat prefix "X-Note: a" (bytes-byte 0) "b\r\n\r\n"))
+    (check-bad-after-repeat port "DEL in value" (cat prefix "X-Note: abcd" (bytes-byte 127) "efgh\r\n\r\n"))
+    (check-bad-after-repeat port "bare CR" (cat prefix "X-Note: a\rConnection: close\r\n\r\n"))
+    (check-bad-after-repeat port "bare LF" (cat prefix "X-Note: a\nConnection: close\r\n\r\n"))
+    (check-bad-after-repeat port "obs-fold" (cat prefix "X-Note: a\r\n\tb\r\n\r\n"))
+    (check-bad-after-repeat port "whitespace before colon" (cat prefix "Transfer-Encoding : chunked\r\n\r\n"))
+    (check-bad-after-repeat port "duplicate Host" (cat prefix "hOsT: y\r\n\r\n"))
+    (check-bad-after-repeat port "duplicate empty CL" (cat prefix "Content-Length:\r\ncOnTeNt-LeNgTh: 0\r\n\r\n"))
+    (check-bad-after-repeat port "bad TE" (cat prefix "Transfer-Encoding: chunkedX\r\n\r\n"))
+    (check-bad-after-repeat port "ambiguous framing with pipelined suffix"
+      (cat prefix "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "GET /json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    (check-bad-after-repeat port "extra request-line space" "GET /json  HTTP/1.1\r\nHost: x\r\n\r\n")))
+
+;; GET and HEAD use the same handler response, but only GET includes its body on the wire.
+(def- check-cached-response-method ((port i64)) -> bool !io
+  (let* ((fields (cat "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\n"
+                      "content-length: 2\r\nconnection: "))
+         (wire (exchange port (cat "GET /json HTTP/1.1\r\nHost: x\r\n\r\n"
+                                   "HEAD /json HTTP/1.1\r\nHost: x\r\n\r\n"
+                                   "GET /json HTTP/1.1\r\nHost: x\r\n\r\n"
+                                   "GET /json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") "")))
+    (check "response cache distinguishes HEAD and closing requests"
+      (equal wire (cat fields "keep-alive\r\n\r\n{}" fields "keep-alive\r\n\r\n"
+                      fields "keep-alive\r\n\r\n{}" fields "close\r\n\r\n{}")))))
 
 ;; Doubles a literal padding block to cheaply generate a header near the default limit.
 (def- padding ((s str) (n i64)) -> str
@@ -135,6 +212,9 @@
          (port (http/acr-http-port srv)))
     (check-wire port)
     (check-repeated port)
+    (check-invalid-repeated port)
+    (check-varied port)
+    (check-cached-response-method port)
     (http/acr-http-stop srv)
     (print-throughput (cli-args))
     (print "PASS t48_acr_http_fastpath")

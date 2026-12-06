@@ -90,7 +90,13 @@ pub fn xa_air_opt_gvn_nonbarrier_fast_p(op: Val) -> Val {
                             (op == "l.fmul") ||
                             (
                                 (op == "l.fdiv") ||
-                                ((op == "l.fsqrt") || ((op == "l.fma") || ((op == "l.fmsub") || (op == "l.fcmp"))))
+                                (
+                                    (op == "l.fsqrt") ||
+                                    (
+                                        (op == "l.fma") ||
+                                        ((op == "l.fmsub") || ((op == "l.fcmp") || ((op == "l.fmin") || (op == "l.fmax"))))
+                                    )
+                                )
                             )
                         )
                     )
@@ -4221,11 +4227,12 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// Public AIR-L Entry Points
 /// Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 /// folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
-/// merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
-/// motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
-/// last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+/// merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
+/// (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
+/// functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
+/// FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(fn0))))
+    xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_fn_core(fn0)))))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass

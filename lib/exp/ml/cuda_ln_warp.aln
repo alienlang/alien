@@ -1,0 +1,640 @@
+;;; CR6-W1: warp-parallel, f64-accumulating CUDA LayerNorm forward and backward kernels.
+;;;
+;;; Row kernels run 32-lane blocks. The forward kernel gives each row nl lanes (32 or 8), so one
+;;; warp normalizes 32 / nl narrow rows at once and amortizes the per-row reductions, divisions and
+;;; certificate; the dX kernel keeps one row per block (nl = 32), the launch geometry of fuse_rt.aln.
+;;; Every statistic accumulates in f64: each lane walks its columns in increasing order, then lane
+;;; partials meet in a fixed halving tree in shared memory (the portable shuffle is 32-bit, and
+;;; splitting an f64 into f32 parts is not exact over the full exponent range). Results are
+;;; deterministic for a given shape and match the pure reference to f64 rounding:
+;;;   * The row sum behind the mean uses the reference's left-to-right order. A parallel sum is used
+;;;     only when an exactness certificate proves every left-to-right prefix sum is exact. Otherwise
+;;;     the row replays the ordered chain, broadcasting each f32 element with shfl.sync.bfly.b32.
+;;;   * The dX sums of g = dy*w and of g*xhat are signed and can cancel catastrophically, so both always
+;;;     use the ordered chain, through 32-wide shared tiles filled before one shared barrier, with the
+;;;     next tile prefetched while the current tile is being added. They match the reference bitwise.
+;;;   * Sums of squares use the lane order and the fixed tree. Their terms are nonnegative and cannot
+;;;     cancel, so a different order changes them only at the f64 rounding level.
+;;; The dW/dB stage splits narrow rows into row phases inside each 128-thread block. The legacy CR5
+;;; kernels (lane 0 computes every statistic, one thread per dW column) stay here as the benchmark baseline.
+
+(module exp.ml.cuda_ln_warp
+  (import exp.ml.gpu_fe :as fe)
+  (import exp.ml.gpu_verify :as gv)
+  (export ln-warp-fwd-ast ln-warp-fwd-lanes ln-warp-fwd-rows-per-block ln-warp-dx-ast
+          ln-warp-affine-partial-ast ln-warp-affine-final-ast ln-warp-tile-rows
+          ln-serial-fwd-ast ln-serial-dx-ast ln-serial-affine-partial-ast ln-serial-affine-final-ast
+          ln-serial-tile-rows ln-warp-unroll ln-warp-red-slots ln-kernel-verified)
+
+  ;; Column strips a lane loads per unrolled row-pass iteration (independent loads in flight).
+  (def ln-warp-unroll () -> i64 8)
+
+  ;; Rows per tile-phase iteration of the dW/dB partial stage (loads pinned in flight per iteration).
+  (def- partial-unroll () -> i64 8)
+
+  ;; Tiles per final-fold iteration (one SM folds every tile, so it needs many loads in flight).
+  (def- fold-unroll () -> i64 16)
+
+  ;; Shared f64 reduction slots of 32 entries: row sum, squares, squares retry.
+  (def ln-warp-red-slots () -> i64 3)
+
+  ;; Interns the per-strip variable name prefix-k, so unrolled strips never share a temporary.
+  (def- nm ((prefix str) (k i64)) -> sym
+    (sym (cat prefix (str k))))
+
+  ;; Lists 0..n-1 so generators can map over unrolled strips.
+  (def- iota ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (iota (fx- n 1) (cons (fx- n 1) acc))))
+
+  ;; Concatenates the generated forms for every strip, in strip order.
+  (def- each-strip ((n i64) (f (fn (i64) (list any)))) -> (list any)
+    (strips-from (iota n nil) f))
+
+  ;; Appends f's forms for each listed strip index, preserving order.
+  (def- strips-from ((ks (list i64)) (f (fn (i64) (list any)))) -> (list any)
+    (if (null ks) nil (append (funcall f (car ks)) (strips-from (cdr ks) f))))
+
+  ;; Maps a form generator over a list (one generated form per element).
+  (def- forms ((xs (list any)) (f (fn (any) any))) -> (list any)
+    (if (null xs) nil (cons (funcall f (car xs)) (forms (cdr xs) f))))
+
+  ;; Builds a balanced, fixed-order sum of n consecutive shared values red[at + lo ..] (at may be an
+  ;; expression; lo and n are literals).
+  (def- tree-sum ((at any) (lo i64) (n i64)) -> any
+    (if (fx= n 1)
+      `(shared-at red (+ ,at ,lo))
+      (let ((h (fx/ n 2)))
+        `(+ ,(tree-sum at lo h) ,(tree-sum at (fx+ lo h) (fx- n h))))))
+
+  ;; Reduces one f64 lane partial to its row total on every lane of the row's L-lane group with a
+  ;; balanced tree whose association depends only on L. L = 32: lanes 0..7 fold groups of 4, then all
+  ;; lanes fold the 8 group sums (two barriers); L = 8: every lane folds its group's 8 values (one
+  ;; barrier). A slot is written at most once per row, and at least one barrier separates its last
+  ;; read from the next row's first write.
+  (def- tree-stmts ((l i64) (v sym) (slot i64)) -> (list any)
+    (let ((b32 (fx* 32 slot)))
+      (if (fx= l 32)
+        (list `(shared-put! red (+ ,b32 lane32) ,v)
+              '(sync-threads)
+              `(if (< lane32 8)
+                 (let ((q i32 (+ ,b32 (* lane32 4))))
+                   (shared-put! red (+ ,(fx+ (fx* 32 (ln-warp-red-slots)) (fx* 8 slot)) lane32)
+                                (+ (+ (shared-at red q) (shared-at red (+ q 1)))
+                                   (+ (shared-at red (+ q 2)) (shared-at red (+ q 3)))))))
+              '(sync-threads)
+              `(set! ,v ,(tree-sum (fx+ (fx* 32 (ln-warp-red-slots)) (fx* 8 slot)) 0 8)))
+        (list `(shared-put! red (+ ,b32 lane32) ,v)
+              '(sync-threads)
+              `(set! ,v ,(tree-sum `(+ ,b32 gb32) 0 l))))))
+
+  ;; Butterfly-sums an f32 over the row's L-lane group with shfl.sync.bfly.b32 (masks below L stay in
+  ;; the group); partners add the same two values (a+b and b+a), so all lanes get bitwise one total.
+  (def- bfly-stmts ((l i64) (v sym)) -> (list any)
+    (forms (bfly-masks (fx/ l 2)) (lambda (m) `(set! ,v (+ ,v (warp-shfl-xor ,v ,m))))))
+
+  ;; Masks m, m/2, ..., 1.
+  (def- bfly-masks ((m i64)) -> (list i64)
+    (if (fx< m 1) nil (cons m (bfly-masks (fx/ m 2)))))
+
+  ;; Declares strip columns c0..c(m-1) (stride nl from the lane's next column c) and offsets j0..j(m-1).
+  (def- strip-binds ((l i64) (m i64)) -> (list any)
+    (each-strip m (lambda (k)
+                    (list `(,(nm "c" k) i64 (+ c ,(fx* l k)))
+                          `(,(nm "j" k) i64 (+ base ,(nm "c" k)))))))
+
+  ;; One block of m in-range strips at column c (raw loads first, then their statements); advances c.
+  (def- strip-block ((l i64) (m i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> (list any)
+    (list `(let* ,(append (strip-binds l m) (each-strip m load-fn))
+             ,@(each-strip m stmts-fn))
+          `(set! c (+ c ,(fx* l m)))))
+
+  ;; Remainder blocks of m, m/2, ..., 1 strips (each taken at most once, in column order).
+  (def- strip-tail ((l i64) (m i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> (list any)
+    (if (fx< m 1) nil
+      (cons `(if (< (+ c ,(fx* l (fx- m 1))) wv) (progn ,@(strip-block l m load-fn stmts-fn)))
+            (strip-tail l (fx/ m 2) load-fn stmts-fn))))
+
+  ;; Emits a lane-strided pass over this group's row: lane li visits columns li, li + L, ... in
+  ;; increasing order, n strips per iteration (then n/2, ..., 1-strip tails) so up to n independent
+  ;; loads are in flight. wv is 0 for a group past the block's last row. load-fn binds the raw loads
+  ;; of strip k (column c_k, element j_k).
+  (def- strided ((l i64) (n i64) (load-fn (fn (i64) (list any))) (stmts-fn (fn (i64) (list any)))) -> any
+    `(let ((c i64 li))
+       (while (< (+ c ,(fx* l (fx- n 1))) wv)
+         ,@(strip-block l n load-fn stmts-fn))
+       ,@(strip-tail l (fx/ n 2) load-fn stmts-fn)))
+
+  ;; Raw load of x at strip k.
+  (def- x-load ((k i64)) -> (list any)
+    (list `(,(nm "xv" k) f32 (at x ,(nm "j" k)))))
+
+  ;; x of strip k widened to f64.
+  (def- xw ((k i64)) -> any
+    `(cast f64 ,(nm "xv" k)))
+
+  ;; Pass A: per-lane sums of x and |x| (the latter narrowed to f32 for the certificate's butterfly).
+  (def- pass-sum-stmts ((l i64)) -> (list any)
+    (list
+      `(let ((ma f64 0.0))
+         ,(strided l (ln-warp-unroll) x-load
+                   (lambda (k) (list `(set! sum (+ sum ,(xw k)))
+                                     `(set! ma (+ ma (abs ,(xw k)))))))
+         (set! m32 (cast f32 ma)))))
+
+  ;; 2^r exactly for r in [-80, 174]: 2^-80 * (2^62)^q * 2^m with r + 80 = 62q + m (all powers of two,
+  ;; no subnormals, no division).
+  (def- pow2-expr ((r any)) -> any
+    `(let* ((a i32 (+ ,r 80)) (q i32 (/ a 62)) (m i32 (- a (* q 62))))
+       (* (* 8.271806125530277e-25
+             (if (< q 1) 1.0 (if (< q 2) 4.611686018427388e18
+               (if (< q 3) 2.1267647932558654e37 (if (< q 4) 9.807971461541689e55 4.523128485832664e74)))))
+          (cast f64 (shl (cast i64 1) (cast i64 m))))))
+
+  ;; Exactness certificate for the parallel row sum. With G a power of two such that mass <= 2^51 G,
+  ;; if every x is a multiple of G then every prefix (and every tree partial) is a multiple of G of
+  ;; magnitude < 2^53 G, hence exact; so the tree sum equals the reference's left-to-right sum.
+  ;; mass is the f32 butterfly of per-lane f64 sums of |x|: within a factor 1 + 2^-21 of the true
+  ;; mass, or +Inf (no certificate). inv-g = 1/G = 2^(48 - e) with e ~ log2(mass); cert is 1 when
+  ;; mass * 2^-50 <= G holds exactly; an all-zero row sums to +0.0 in either order.
+  (def- cert-stmts () -> (list any)
+    (list
+      `(if (= m32 0.0)
+         (set! cert 1)
+         (if (and (>= m32 1.1754943508222875e-38) (<= m32 1.7014118346046923e38))
+           (let ((ig f64 ,(pow2-expr '(- 48 (cast i32 (log2-approx m32))))))
+             (if (<= (* (* (cast f64 m32) 8.881784197001252e-16) ig) 1.0)
+               (progn (set! cert 1) (set! inv-g ig))))))))
+
+  ;; Flags x values that are not integer multiples of G: |x/G| < 2^51, so adding and removing
+  ;; 2^52 (both rounded to nearest) returns |x/G| exactly iff it is an integer.
+  (def- grid-check ((k i64)) -> (list any)
+    (list `(if (= cert 1)
+             (let ((r f64 (abs (* ,(xw k) inv-g))))
+               (if (!= (- (+ r 4503599627370496.0) 4503599627370496.0) r)
+                 (set! bad 1))))))
+
+  ;; Accumulates (x - m)^2 of strip k into the lane's squares (strips in column order).
+  (def- sq-stmts ((m sym) (k i64)) -> (list any)
+    (list `(let ((z f64 (- ,(xw k) ,m)))
+             (set! ss (+ ss (* z z))))))
+
+  ;; Pass B: squares around the tentative mean, plus the certificate's per-element grid check.
+  (def- pass-sq-stmts ((l i64)) -> (list any)
+    (list (strided l (ln-warp-unroll) x-load (lambda (k) (append (sq-stmts 'mu k) (grid-check k))))))
+
+  ;; Replays the reference's left-to-right f64 row sum: each L-column tile is broadcast lane by lane
+  ;; with shfl.sync.bfly (mask li ^ k reads the group's lane k). Padding adds +0.0, an identity for a
+  ;; round-to-nearest sum that starts at +0.0. The tile loop is warp-uniform.
+  (def- ordered-x-sum-stmts ((l i64)) -> (list any)
+    (list
+      `(let ((t0 i64 0) (chain f64 0.0))
+         (while (< t0 width)
+           (let* ((cc i64 (+ t0 li)) (xv f32 0.0))
+             (if (< cc wv) (set! xv (at x (+ base cc))))
+             ,@(forms (iota l nil)
+                      (lambda (k) `(set! chain (+ chain (cast f64 (warp-shfl-xor xv (bit-xor li32 ,k))))))))
+           (set! t0 (+ t0 ,l)))
+         (set! mu (/ chain d)))))
+
+  ;; Pass B retry after an ordered mean: plain squares around the exact reference mean.
+  (def- pass-sq-retry-stmts ((l i64)) -> (list any)
+    (list '(set! ss 0.0) (strided l (ln-warp-unroll) x-load (lambda (k) (sq-stmts 'mu k)))))
+
+  ;; Sets redo to 1 when any row group of the warp has NaN squares, a warp-uniform decision. With
+  ;; L = 32 the squares total is already uniform; with L = 8 the first lane of each group publishes
+  ;; its total to the unused second-stage area of slot 1, and every lane reads all four after a barrier.
+  (def- redo-stmts ((l i64)) -> (list any)
+    (if (fx= l 32)
+      (list '(if (not (= ss ss)) (set! redo 1)))
+      (let ((fb (fx+ (fx* 32 (ln-warp-red-slots)) 8)))
+        (append
+          (list `(if (= li32 0) (shared-put! red (+ ,fb (/ lane32 ,l)) ss))
+                '(sync-threads))
+          (forms (iota (fx/ 32 l) nil)
+                 (lambda (k) `(let ((q f64 (shared-at red ,(fx+ fb k))))
+                                (if (not (= q q)) (set! redo 1)))))))))
+
+  ;; Computes mu and inv-sigma for the group's row with the reference's rounding of every step.
+  ;; A missing certificate or an off-grid element poisons the lane's squares with NaN; if any group's
+  ;; squares are NaN, every group replays the ordered sum (always exact to the reference). A NaN or
+  ;; Inf input row takes the same path and reproduces the reference's NaN.
+  (def- stats-stmts ((l i64)) -> (list any)
+    (list
+      `(let ((sum f64 0.0) (m32 f32 0.0) (ss f64 0.0) (bad i32 0) (cert i32 0) (inv-g f64 1.0) (redo i32 0))
+         ,@(pass-sum-stmts l)
+         ,@(bfly-stmts l 'm32)
+         ,@(tree-stmts l 'sum 0)
+         ,@(cert-stmts)
+         (set! mu (/ sum d))
+         ,@(pass-sq-stmts l)
+         (if (or (= cert 0) (!= bad 0)) (set! ss (sqrt -1.0)))
+         ,@(tree-stmts l 'ss 1)
+         ,@(redo-stmts l)
+         (if (= redo 1)
+           (progn
+             ,@(ordered-x-sum-stmts l)
+             ,@(pass-sq-retry-stmts l)
+             ,@(tree-stmts l 'ss 2)))
+         (set! inv-sigma (/ 1.0 (sqrt (+ (/ ss d) eps)))))))
+
+  ;; Binds one row group's coordinates and statistics around body.
+  (def- row-body ((l i64) (body (list any))) -> any
+    `(let* ((wv i64 (if (< row stop) width 0))
+            (base i64 (* row width))
+            (mu f64 0.0)
+            (inv-sigma f64 0.0))
+       ,@(stats-stmts l)
+       ,@body))
+
+  ;; Forward frame for L lanes per row: block b owns rows [b * rpb, min((b + 1) * rpb, rows)); its
+  ;; 32 / L lane groups take consecutive rows, so the warp walks the block's rows 32 / L at a time.
+  (def- fwd-frame ((l i64) (body (list any))) -> any
+    `(let* ((li i64 ,(if (fx= l 32) 'lane `(% lane ,l))) (li32 i32 ,(if (fx= l 32) 'lane32 `(% lane32 ,l)))
+            (gb32 i32 (- lane32 li32)) (grp i64 (/ lane ,l))
+            (rb i64 (* (cast i64 (bid-x)) (cast i64 rpb)))
+            (stop i64 (min (+ rb (cast i64 rpb)) (cast i64 rows))))
+       (while (< rb stop)
+         (let ((row i64 (+ rb grp)))
+           ,(row-body l body))
+         (set! rb (+ rb ,(fx/ 32 l))))))
+
+  ;; dX frame: block b owns row b with all 32 lanes (one group).
+  (def- dx-frame ((body (list any))) -> any
+    `(let* ((li i64 lane) (li32 i32 lane32) (gb32 i32 0)
+            (row i64 (cast i64 (bid-x))) (stop i64 (+ row 1)))
+       ,(row-body 32 body)))
+
+  ;; Lanes per forward row: 8 for rows up to 128 columns, else 32.
+  (def ln-warp-fwd-lanes ((cols i64)) -> i64
+    (if (fx<= cols 128) 8 32))
+
+  ;; Rows per forward block: one row per lane group, doubled for narrow rows while at least 6912
+  ;; blocks (two full waves of 32 resident one-warp blocks on 108 SMs) remain.
+  (def ln-warp-fwd-rows-per-block ((rows i64) (cols i64)) -> i64
+    (let ((ng (fx/ 32 (ln-warp-fwd-lanes cols))))
+      (if (and (fx<= cols 128) (fx>= (fx/ rows (fx* 2 ng)) 6912)) (fx* 2 ng) ng)))
+
+  ;; Shared memory of the row kernels: 32-entry reduction slots, their 8-entry second-stage slots, and
+  ;; the dX ordered-chain tiles (g in [0, 32), g*xhat in [33, 65)).
+  (def- warp-smem () -> any
+    `((red f64 ,(fx* 40 (ln-warp-red-slots))) (tile f64 65)))
+
+  ;; Raw loads of x, w (and b) for strip k.
+  (def- fwd-loads ((biased bool)) -> (fn (i64) (list any))
+    (lambda (k)
+      (append (x-load k)
+              (list `(,(nm "w" k) f32 (at w ,(nm "c" k))))
+              (if biased (list `(,(nm "b" k) f32 (at b ,(nm "c" k)))) nil))))
+
+  ;; Writes y = ((x - mu) * inv-sigma) * w (+ b), the pure reference's operation order, rounded once.
+  (def- fwd-store ((biased bool)) -> (fn (i64) (list any))
+    (lambda (k)
+      (let ((weighted `(* (* (- ,(xw k) mu) inv-sigma) (cast f64 ,(nm "w" k)))))
+        (list `(put! y ,(nm "j" k) (cast f32 ,(if biased `(+ ,weighted (cast f64 ,(nm "b" k))) weighted)))))))
+
+  ;; Synthesizes the warp-parallel forward kernel; the fused launch passes (cols eps rows rpb lanes)
+  ;; and a grid of ceil(rows / rpb) one-warp blocks. lanes (8 or 32) selects a body specialized for it.
+  (def ln-warp-fwd-ast ((biased bool)) -> any
+    (let ((params (append '((x (slice f32 global)) (w (slice f32 global)))
+                          (if biased '((b (slice f32 global))) nil)
+                          '((y (slice f32 global mut)) (cols i32) (eps f64) (rows i32) (rpb i32) (lanes i32)))))
+      `(def-kernel ,(if biased 'layernorm_warp_f32_bias 'layernorm_warp_f32) ,params
+         (:block (32 1 1) :smem ,(warp-smem))
+         (let* ((lane i64 (cast i64 (tid-x))) (lane32 i32 (tid-x))
+                (width i64 (cast i64 cols)) (d f64 (cast f64 cols)))
+           (if (= lanes 8)
+             ,(fwd-frame 8 (list (strided 8 (ln-warp-unroll) (fwd-loads biased) (fwd-store biased))))
+             ,(fwd-frame 32 (list (strided 32 (ln-warp-unroll) (fwd-loads biased) (fwd-store biased)))))))))
+
+  ;; Loads one dX tile element into the prefetch registers when its column exists.
+  (def- dx-prefetch () -> any
+    '(if (< pc width)
+       (progn (set! pdy (at dy (+ base pc))) (set! pw (at w pc)) (set! px (at x (+ base pc))))))
+
+  ;; Reference-order sums of g = dy*w (exact f64 products) and of g*xhat through the shared tiles.
+  ;; Both are signed and may cancel, so each is one left-to-right chain over the tile entries: lanes
+  ;; 0..15 add the g tile and lanes 16..31 the g*xhat tile (one chain per lane, one barrier per tile),
+  ;; with the next tile's loads issued first; lanes 0 and 16 then publish the totals through red
+  ;; slot 0, dead since the stats barriers. Padding adds +0.0, an identity for a chain that starts
+  ;; at +0.0. The g*xhat tile starts at 33 so the two half-warps read different banks.
+  (def- dx-sums-stmts () -> (list any)
+    (list
+      `(let ((t0 i64 0) (pc i64 lane) (pdy f32 0.0) (pw f32 0.0) (px f32 0.0) (acc f64 0.0)
+             (off i32 (if (< lane32 16) 0 33)))
+         ,(dx-prefetch)
+         (while (< t0 width)
+           (let ((gv f64 0.0) (gx f64 0.0))
+             (if (< pc width)
+               (let ((xh f64 (* (- (cast f64 px) mu) inv-sigma)))
+                 (set! gv (* (cast f64 pdy) (cast f64 pw)))
+                 (set! gx (* gv xh))))
+             (shared-put! tile lane32 gv)
+             (shared-put! tile (+ lane32 33) gx))
+           (sync-threads)
+           (set! pc (+ pc 32))
+           ,(dx-prefetch)
+           ,@(forms (iota 32 nil) (lambda (k) `(set! acc (+ acc (shared-at tile (+ off ,k))))))
+           (sync-threads)
+           (set! t0 (+ t0 32)))
+         (shared-put! red lane32 acc)
+         (sync-threads)
+         (set! s1 (shared-at red 0))
+         (set! s2 (shared-at red 16)))))
+
+  ;; Raw loads of dy, x and w for strip k of the dX write pass.
+  (def- dx-loads ((k i64)) -> (list any)
+    (append (x-load k)
+            (list `(,(nm "dy" k) f32 (at dy ,(nm "j" k)))
+                  `(,(nm "w" k) f32 (at w ,(nm "c" k))))))
+
+  ;; Writes dX = inv-sigma * ((g - m1) - xhat * m2) in the reference's operation order.
+  (def- dx-store ((k i64)) -> (list any)
+    (list `(let ((g f64 (* (cast f64 ,(nm "dy" k)) (cast f64 ,(nm "w" k))))
+                 (h f64 (* (- ,(xw k) mu) inv-sigma)))
+             (put! out ,(nm "j" k) (cast f32 (* inv-sigma (- (- g m1) (* h m2))))))))
+
+  ;; Synthesizes the warp-parallel dX kernel; lane 0 publishes (mu, inv-sigma) for the affine stage.
+  (def ln-warp-dx-ast () -> any
+    `(def-kernel layernorm_warp_dx_f32
+       ((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global))
+        (out (slice f32 global mut)) (stats (slice f64 global mut)) (cols i32) (eps f64))
+       (:block (32 1 1) :smem ,(warp-smem))
+       (let* ((lane i64 (cast i64 (tid-x))) (lane32 i32 (tid-x))
+              (width i64 (cast i64 cols)) (d f64 (cast f64 cols)))
+         ,(dx-frame
+          (list
+            '(if (= lane 0)
+               (let ((slot i64 (* row 2)))
+                 (put! stats slot mu)
+                 (put! stats (+ slot 1) inv-sigma)))
+            `(let ((s1 f64 0.0) (s2 f64 0.0))
+               ,@(dx-sums-stmts)
+               (let ((m1 f64 (/ s1 d)) (m2 f64 (/ s2 d)))
+                 ,(strided 32 (ln-warp-unroll) dx-loads dx-store))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Two-stage dW/dB (launch contract of fuse_rt.aln: 128-thread blocks, grid (ceil(D/128), tiles) for
+  ;; the partial stage and (ceil(D/128)) for the final fold). A block owns nc = min(128, D - c0) columns;
+  ;; when nc < 128 its threads split into np = 128 / nc row (or tile) phases, so narrow rows still keep
+  ;; every thread busy. Phases and unrolled strips accumulate in f64 and fold in a fixed order.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Binds a 128-thread block's column window, phase count, and this thread's phase and column.
+  (def- phase-binds () -> (list any)
+    '((tid i64 (cast i64 (tid-x)))
+      (tid32 i32 (tid-x))
+      (d i64 (cast i64 cols))
+      (c0 i64 (* (cast i64 (bid-x)) 128))
+      (nc i64 (max (min 128 (- d c0)) 1))
+      (np i64 (/ 128 nc))
+      (ph i64 (/ tid nc))
+      (c i64 (+ c0 (- tid (* ph nc))))))
+
+  ;; Zero literal of a scalar load type.
+  (def- zero-of ((ty sym)) -> any
+    (if (or (eq ty 'f32) (eq ty 'f64)) 0.0 0))
+
+  ;; Declares every (var type expr) load of strip k at zero.
+  (def- load-decls ((loads (list any))) -> (list any)
+    (forms loads (lambda (l) `(,(car l) ,(cadr l) ,(zero-of (cadr l))))))
+
+  ;; Assigns every (var type expr) load of strip k.
+  (def- load-sets ((loads (list any))) -> (list any)
+    (forms loads (lambda (l) `(set! ,(car l) ,(car (cddr l))))))
+
+  ;; Emits a block-uniform loop over items base + i, i in [0, count): thread phase ph takes
+  ;; i = ph, ph + np, ... in increasing order, u items per iteration. All u guarded loads are issued,
+  ;; then a barrier pins them in flight (ptxas would otherwise sink each load next to its use),
+  ;; then the guarded statements consume them (a column past D, possible only if the caller's grid
+  ;; over-provisions, is never touched). load-fn lists (var type expr) loads of strip k, whose item
+  ;; index is r_k; count and base are block-uniform.
+  (def- phase-strided ((u i64) (base any) (count any) (load-fn (fn (i64) (list any)))
+                       (stmts-fn (fn (i64) (list any)))) -> any
+    (let ((ok (lambda (k) `(and (and (< ph np) (< c d)) (< (+ r (+ ph (* ,k np))) ,count)))))
+      `(let ((r i64 0))
+         (while (< r ,count)
+           (let* ,(append (each-strip u (lambda (k) (list `(,(nm "r" k) i64 (+ ,base (+ r (+ ph (* ,k np))))))))
+                          (each-strip u (lambda (k) (load-decls (funcall load-fn k)))))
+             ,@(each-strip u (lambda (k) (list `(if ,(funcall ok k) (progn ,@(load-sets (funcall load-fn k)))))))
+             (sync-threads)
+             ,@(each-strip u (lambda (k) (list `(if ,(funcall ok k) (progn ,@(funcall stmts-fn k)))))))
+           (set! r (+ r (* ,u np)))))))
+
+  ;; Publishes each thread's folded strips, then threads of phase 0 fold the phases in order and write.
+  (def- phase-fold ((biased bool) (write-fn (fn (any) (list any)))) -> (list any)
+    (append
+      (list '(shared-put! pg tid32 ga))
+      (if biased (list '(shared-put! pb tid32 ba)) nil)
+      (list '(sync-threads)
+            `(if (and (< tid nc) (< c d))
+               (let ((g f64 0.0) (b f64 0.0) (k i64 0))
+                 (while (< k np)
+                   (let ((at32 i32 (cast i32 (+ tid (* k nc)))))
+                     (set! g (+ g (shared-at pg at32)))
+                     ,@(if biased '((set! b (+ b (shared-at pb at32)))) nil))
+                   (set! k (+ k 1)))
+                 ,@(funcall write-fn nil))))))
+
+  ;; Shared memory of the two affine stages.
+  (def- phase-smem ((biased bool)) -> any
+    (if biased '((pg f64 128) (pb f64 128)) '((pg f64 128))))
+
+  ;; Raw loads of row r_k: dy and x of this thread's column and the row's (mu, inv-sigma).
+  (def- affine-loads ((k i64)) -> (list any)
+    (let ((r (nm "r" k)))
+      (list `(,(nm "dy" k) f32 (at dy (+ (* ,r d) c)))
+            `(,(nm "xv" k) f32 (at x (+ (* ,r d) c)))
+            `(,(nm "mu" k) f64 (at stats (* ,r 2)))
+            `(,(nm "is" k) f64 (at stats (+ (* ,r 2) 1))))))
+
+  ;; Accumulates dy * xhat (and dy) of row r_k, rows in increasing order within a phase.
+  (def- affine-stmts ((biased bool)) -> (fn (i64) (list any))
+    (lambda (k)
+      (list `(let ((v f64 (cast f64 ,(nm "dy" k)))
+                   (h f64 (* (- (cast f64 ,(nm "xv" k)) ,(nm "mu" k)) ,(nm "is" k))))
+               (set! ga (+ ga (* v h)))
+               ,@(if biased '((set! ba (+ ba v))) nil)))))
+
+  ;; Per-tile partial sums: phase ph of a block covers rows start + ph, start + ph + np, ... of its tile.
+  (def ln-warp-affine-partial-ast ((biased bool)) -> any
+    (let ((u (partial-unroll)))
+      `(def-kernel ,(if biased 'layernorm_warp_dw_db_partial_f32 'layernorm_warp_dw_partial_f32)
+         ((dy (slice f32 global)) (x (slice f32 global)) (stats (slice f64 global))
+          (partials (slice f64 global mut)) (rows i32) (cols i32) (tile-rows i32))
+         (:block (128 1 1) :smem ,(phase-smem biased))
+         (let* ,(append (phase-binds)
+                        '((tile i64 (cast i64 (bid-y)))
+                          (start i64 (* tile (cast i64 tile-rows)))
+                          (end i64 (max start (min (+ start (cast i64 tile-rows)) (cast i64 rows))))
+                          (ga f64 0.0) (ba f64 0.0)))
+           ,(phase-strided u 'start '(- end start) affine-loads (affine-stmts biased))
+           ,@(phase-fold biased
+               (lambda (_)
+                 (list `(let ((i i64 (+ (* tile ,(if biased '(* d 2) 'd)) c)))
+                          (put! partials i g)
+                          ,@(if biased '((put! partials (+ i d) b)) nil)))))))))
+
+  ;; Raw loads of tile r_k's partial dW (and dB) for this thread's column.
+  (def- fold-loads ((biased bool)) -> (fn (i64) (list any))
+    (lambda (k)
+      (let ((i `(+ (* ,(nm "r" k) stride) c)))
+        (cons `(,(nm "v" k) f64 (at partials ,i))
+              (if biased (list `(,(nm "h" k) f64 (at partials (+ ,i d)))) nil)))))
+
+  ;; Adds tile r_k's partials, tiles in increasing order within a phase.
+  (def- fold-stmts ((biased bool)) -> (fn (i64) (list any))
+    (lambda (k)
+      (cons `(set! ga (+ ga ,(nm "v" k)))
+            (if biased (list `(set! ba (+ ba ,(nm "h" k)))) nil))))
+
+  ;; Folds the tile partials (phase ph sums tiles ph, ph + np, ...) and rounds once into [dX|dW|dB].
+  (def ln-warp-affine-final-ast ((biased bool)) -> any
+    (let ((u (fold-unroll)))
+      `(def-kernel ,(if biased 'layernorm_warp_dw_db_final_f32 'layernorm_warp_dw_final_f32)
+         ((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (tiles i32))
+         (:block (128 1 1) :smem ,(phase-smem biased))
+         (let* ,(append (phase-binds)
+                        `((md i64 (* (cast i64 rows) d))
+                          (stride i64 ,(if biased '(* d 2) 'd))
+                          (ga f64 0.0) (ba f64 0.0)))
+           ,(phase-strided u 0 '(cast i64 tiles) (fold-loads biased) (fold-stmts biased))
+           ,@(phase-fold biased
+               (lambda (_)
+                 (cons '(put! out (+ md c) (cast f32 g))
+                       (if biased '((put! out (+ (+ md d) c) (cast f32 b))) nil))))))))
+
+  ;; Rows per affine tile: about sqrt(rows) balances the per-thread work of the two stages, at least
+  ;; 4 rows, and at most 512 tiles so the f64 partial scratch stays bounded.
+  (def ln-warp-tile-rows ((rows i64)) -> i64
+    (let* ((root (fx+ 1 (int (f64sqrt (f64 (if (fx> rows 0) rows 0))))))
+           (cap (fx/ (fx+ rows 511) 512)))
+      (cond
+        ((fx> cap root) cap)
+        ((fx> root 4) root)
+        (t 4))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Legacy serial kernels (CR5): lane 0 computes the statistics. Benchmark baseline only.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lane zero computes mean and inverse deviation left to right and publishes them to the warp.
+  (def- serial-row-body ((body (list any))) -> any
+    `(let* ((lane i64 (cast i64 (tid-x)))
+            (width i64 (cast i64 cols))
+            (d f64 (cast f64 cols))
+            (base i64 (* (cast i64 (bid-x)) width)))
+       (if (= lane 0)
+         (let ((i i64 0) (sum f64 0.0) (ss f64 0.0))
+           (while (< i width)
+             (set! sum (+ sum (cast f64 (at x (+ base i)))))
+             (set! i (+ i 1)))
+           (let ((mu f64 (/ sum d)))
+             (set! i 0)
+             (while (< i width)
+               (let ((z f64 (- (cast f64 (at x (+ base i))) mu)))
+                 (set! ss (+ ss (* z z))))
+               (set! i (+ i 1)))
+             (shared-put! parts 0 mu)
+             (shared-put! parts 1 (/ 1.0 (sqrt (+ (/ ss d) eps)))))))
+       (sync-threads)
+       (let ((mu f64 (shared-at parts 0)) (inv-sigma f64 (shared-at parts 1)) (c i64 lane))
+         ,@body)))
+
+  ;; The CR5 serial forward kernel, kept verbatim as the BEFORE side of the CR6 benchmark.
+  (def ln-serial-fwd-ast ((biased bool)) -> any
+    (let* ((params (append '((x (slice f32 global)) (w (slice f32 global)))
+                           (if biased '((b (slice f32 global))) nil)))
+           (weighted '(* (* (- (cast f64 (at x j)) mu) inv-sigma) (cast f64 (at w c))))
+           (result (if biased (list '+ weighted '(cast f64 (at b c))) weighted)))
+      `(def-kernel ,(if biased 'layernorm_f32_bias 'layernorm_f32)
+         ,(append params '((y (slice f32 global mut)) (cols i32) (eps f64)))
+         (:block (32 1 1) :smem ((parts f64 2)))
+         ,(serial-row-body
+            `((while (< c width)
+                (let ((j i64 (+ base c)))
+                  (put! y j (cast f32 ,result)))
+                (set! c (+ c 32))))))))
+
+  ;; The CR5 serial dX kernel (lane 0 also forms both gradient sums), the BEFORE dX baseline.
+  (def ln-serial-dx-ast () -> any
+    `(def-kernel layernorm_dx_f32
+       ((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global))
+        (out (slice f32 global mut)) (stats (slice f64 global mut)) (cols i32) (eps f64))
+       (:block (32 1 1) :smem ((parts f64 4)))
+       ,(serial-row-body
+          '((if (= lane 0)
+              (let ((i i64 0) (s1 f64 0.0) (s2 f64 0.0) (slot i64 (* (cast i64 (bid-x)) 2)))
+                (put! stats slot mu)
+                (put! stats (+ slot 1) inv-sigma)
+                (while (< i width)
+                  (let* ((j i64 (+ base i))
+                         (g f64 (* (cast f64 (at dy j)) (cast f64 (at w i))))
+                         (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
+                    (set! s1 (+ s1 g))
+                    (set! s2 (+ s2 (* g xh))))
+                  (set! i (+ i 1)))
+                (shared-put! parts 2 (/ s1 d))
+                (shared-put! parts 3 (/ s2 d))))
+            (sync-threads)
+            (let ((c1 f64 (shared-at parts 2)) (c2 f64 (shared-at parts 3)))
+              (while (< c width)
+                (let* ((j i64 (+ base c))
+                       (g f64 (* (cast f64 (at dy j)) (cast f64 (at w c))))
+                       (xh f64 (* (- (cast f64 (at x j)) mu) inv-sigma)))
+                  (put! out j (cast f32 (* inv-sigma (- (- g c1) (* xh c2))))))
+                (set! c (+ c 32))))))))
+
+  ;; The CR5 affine tile size (at least 64 rows, at most 512 tiles), the BEFORE side of the dW/dB stage.
+  (def ln-serial-tile-rows ((rows i64)) -> i64
+    (let ((per-tile (fx/ (fx+ rows 511) 512)))
+      (if (fx> per-tile 64) per-tile 64)))
+
+  ;; The CR5 per-tile dW/dB partial kernel (one thread per column, rows in sequence).
+  (def ln-serial-affine-partial-ast ((biased bool)) -> any
+    `(def-kernel ,(if biased 'layernorm_dw_db_partial_f32 'layernorm_dw_partial_f32)
+       ((dy (slice f32 global)) (x (slice f32 global)) (stats (slice f64 global))
+        (partials (slice f64 global mut)) (rows i32) (cols i32) (tile-rows i32))
+       (:block (128 1 1))
+       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
+              (d i64 (cast i64 cols))
+              (tile i64 (cast i64 (bid-y)))
+              (span i64 (cast i64 tile-rows))
+              (start i64 (* tile span))
+              (end i64 (min (+ start span) (cast i64 rows))))
+         (if (< c d)
+           (let ((g f64 0.0) (b f64 0.0) (row i64 start) (j i64 (+ (* start d) c)))
+             (while (< row end)
+               (let* ((slot i64 (* row 2))
+                      (v f64 (cast f64 (at dy j)))
+                      (xh f64 (* (- (cast f64 (at x j)) (at stats slot)) (at stats (+ slot 1)))))
+                 (set! g (+ g (* v xh)))
+                 ,@(if biased '((set! b (+ b v))) nil))
+               (set! j (+ j d))
+               (set! row (+ row 1)))
+             (let ((i i64 (+ (* tile ,(if biased '(* d 2) 'd)) c)))
+               (put! partials i g)
+               ,@(if biased '((put! partials (+ i d) b)) nil)))))))
+
+  ;; The CR5 final fold (one thread per column, tiles in sequence).
+  (def ln-serial-affine-final-ast ((biased bool)) -> any
+    `(def-kernel ,(if biased 'layernorm_dw_db_final_f32 'layernorm_dw_final_f32)
+       ((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (tiles i32))
+       (:block (128 1 1))
+       (let* ((c i64 (+ (* (cast i64 (bid-x)) 128) (cast i64 (tid-x))))
+              (d i64 (cast i64 cols))
+              (md i64 (* (cast i64 rows) d))
+              (stride i64 ,(if biased '(* d 2) 'd))
+              (end i64 (* (cast i64 tiles) stride)))
+         (if (< c d)
+           (let ((g f64 0.0) (b f64 0.0) (i i64 c))
+             (while (< i end)
+               (set! g (+ g (at partials i)))
+               ,@(if biased '((set! b (+ b (at partials (+ i d))))) nil)
+               (set! i (+ i stride)))
+             (put! out (+ md c) (cast f32 g))
+             ,@(if biased '((put! out (+ (+ md d) c) (cast f32 b))) nil))))))
+
+  ;; Parses and verifies a LayerNorm kernel AST, returning (ok . GirKernel) or (err . message).
+  (def ln-kernel-verified ((ast any)) -> (pair sym any)
+    (let ((p (fe/parse-kernel ast)))
+      (if (eq (car p) 'err) p (gv/verify-kernel (cdr p))))))
