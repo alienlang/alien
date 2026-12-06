@@ -132,6 +132,15 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, copy) NSString *committedText;
 @property(nonatomic) BOOL committedChecked;
 @property(nonatomic) int64_t committedScrollY;
+@property(nonatomic, copy) NSString *chromeRole;
+@property(nonatomic, strong) UIVisualEffectView *blurView;
+@property(nonatomic) BOOL isIcon;
+@property(nonatomic) BOOL hasFgColor;
+@property(nonatomic, strong) UIColor *fgColor;
+@property(nonatomic) int32_t lastBgRgba;
+@property(nonatomic) BOOL hasBgRgba;
+@property(nonatomic) int32_t imageFit;
+@property(nonatomic) BOOL hasImageFit;
 @end
 @implementation AMUIKitNode
 @end
@@ -433,6 +442,139 @@ static int ui_destroy(void *c, uint32_t id) {
   [v.nodes removeObjectForKey:@(id)];
   return AM_OK;
 }
+static NSString *sfSymbolForIcon(NSString *name) {
+  static NSDictionary<NSString *, NSString *> *map = nil;
+  if (!map) {
+    map = @{
+      @"heart": @"heart",
+      @"heart.fill": @"heart.fill",
+      @"comment": @"bubble.right",
+      @"share": @"square.and.arrow.up",
+      @"send": @"paperplane",
+      @"bookmark": @"bookmark",
+      @"bookmark.fill": @"bookmark.fill",
+      @"more": @"ellipsis",
+      @"home": @"house",
+      @"home.fill": @"house.fill",
+      @"feed": @"photo.stack.fill",
+      @"worlds": @"globe.americas",
+      @"worlds.fill": @"globe.americas.fill",
+      @"albums": @"square.grid.2x2",
+      @"albums.fill": @"square.grid.2x2.fill",
+      @"studio": @"slider.horizontal.3",
+      @"search": @"magnifyingglass",
+      @"add": @"plus.circle",
+      @"bell": @"bell",
+      @"camera": @"camera",
+      @"verified": @"checkmark.seal.fill",
+      @"sparkles": @"sparkles",
+      @"pin": @"mappin.and.ellipse",
+      @"refresh": @"arrow.clockwise",
+      @"sun": @"sun.max.fill",
+      @"moon": @"moon.stars.fill",
+      @"expand": @"arrow.up.left.and.arrow.down.right",
+    };
+  }
+  return map[name] ?: name;
+}
+
+static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
+  static NSCache<NSString *, UIImage *> *cache = nil;
+  if (!cache) {
+    cache = [NSCache new];
+    cache.countLimit = 64;
+  }
+  return cache;
+}
+
+static BOOL rgbaIsDark(int32_t x) {
+  uint32_t u = (uint32_t)x;
+  double r = (double)((u >> 24) & 0xFF) / 255.0;
+  double g = (double)((u >> 16) & 0xFF) / 255.0;
+  double b = (double)((u >> 8) & 0xFF) / 255.0;
+  return (0.299 * r + 0.587 * g + 0.114 * b) < 0.28;
+}
+
+static BOOL chromeOwnsBackground(NSString *role) {
+  return [role isEqualToString:@"chrome:nav"] ||
+         [role isEqualToString:@"chrome:tabbar"] ||
+         [role isEqualToString:@"chrome:glass_pill"] ||
+         [role isEqualToString:@"chrome:tab_active"];
+}
+
+static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
+  if (!n.blurView)
+    return;
+  CGRect f = n.view.bounds;
+  UIEdgeInsets sa = vc.viewIfLoaded ? vc.view.safeAreaInsets : UIEdgeInsetsZero;
+  if ([n.chromeRole isEqualToString:@"chrome:nav"]) {
+    f.origin.y -= sa.top;
+    f.size.height += sa.top;
+  } else if ([n.chromeRole isEqualToString:@"chrome:tabbar"]) {
+    f.size.height += sa.bottom;
+  }
+  n.blurView.frame = f;
+  if ([n.chromeRole isEqualToString:@"chrome:glass_pill"]) {
+    n.blurView.layer.cornerRadius = n.view.layer.cornerRadius;
+    n.blurView.clipsToBounds = YES;
+  }
+}
+
+static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role) {
+  n.chromeRole = role;
+  UIView *v = n.view;
+  if ([role isEqualToString:@"chrome:root"]) {
+    v.clipsToBounds = NO;
+    if (n.hasBgRgba) {
+      BOOL dark = rgbaIsDark(n.lastBgRgba);
+      UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+      vc.overrideUserInterfaceStyle = st;
+      if (vc.view.window) vc.view.window.overrideUserInterfaceStyle = st;
+      vc.view.backgroundColor = color(n.lastBgRgba);
+      [vc setNeedsStatusBarAppearanceUpdate];
+    }
+  } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
+    v.clipsToBounds = NO;
+    v.backgroundColor = UIColor.clearColor;
+    if (!n.blurView) {
+      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
+      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
+      bv.userInteractionEnabled = NO;
+      [v insertSubview:bv atIndex:0];
+      n.blurView = bv;
+    }
+    syncChromeLayout(vc, n);
+  } else if ([role isEqualToString:@"chrome:glass_pill"]) {
+    v.backgroundColor = UIColor.clearColor;
+    v.layer.borderWidth = 0.5;
+    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+    if (!n.blurView) {
+      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+      UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
+      bv.userInteractionEnabled = NO;
+      [v insertSubview:bv atIndex:0];
+      n.blurView = bv;
+    }
+    syncChromeLayout(vc, n);
+  } else if ([role isEqualToString:@"chrome:tab_active"]) {
+    v.backgroundColor = UIColor.clearColor;
+  } else if ([role isEqualToString:@"chrome:card"]) {
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+  } else if ([role isEqualToString:@"chrome:heart_burst"]) {
+    v.layer.shadowColor = UIColor.blackColor.CGColor;
+    v.layer.shadowOpacity = 0.42f;
+    v.layer.shadowRadius = 10.0;
+    v.layer.shadowOffset = CGSizeMake(0, 4);
+    if (n.kind == AM_VIEW_IMAGE) {
+      UIImageSymbolConfiguration *cfg =
+          [UIImageSymbolConfiguration configurationWithPointSize:68.0 weight:UIImageSymbolWeightSemibold];
+      UIImage *sym = [UIImage systemImageNamed:@"heart.fill" withConfiguration:cfg];
+      ((UIImageView *)v).image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    }
+  }
+}
+
 /* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
 static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGRect frame = n.layoutFrame;
@@ -447,6 +589,7 @@ static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
     n.view.bounds = targetBounds;
   if (!CGPointEqualToPoint(n.view.center, targetCenter))
     n.view.center = targetCenter;
+  syncChromeLayout(vc, n);
   if (n.kind == AM_VIEW_NATIVE && n.nativeHostedView) {
     n.nativeHostedView.frame = n.view.bounds;
   }
@@ -569,17 +712,31 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   UIView *v = n.view;
   switch (p) {
   case AM_PROP_BG_RGBA: {
-    UIColor *bg = color(x);
+    n.lastBgRgba = x;
+    n.hasBgRgba = YES;
+    if ([n.chromeRole isEqualToString:@"chrome:root"]) {
+      BOOL dark = rgbaIsDark(x);
+      UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+      vc.overrideUserInterfaceStyle = st;
+      if (vc.view.window) vc.view.window.overrideUserInterfaceStyle = st;
+      vc.view.backgroundColor = color(x);
+      [vc setNeedsStatusBarAppearanceUpdate];
+    }
+    UIColor *bg = chromeOwnsBackground(n.chromeRole) ? UIColor.clearColor : color(x);
     applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
     break;
   }
   case AM_PROP_FG_RGBA:
+    n.fgColor = color(x);
+    n.hasFgColor = YES;
     if (n.kind == AM_VIEW_TEXT)
-      ((UILabel *)v).textColor = color(x);
+      ((UILabel *)v).textColor = n.fgColor;
     else if (n.kind == AM_VIEW_BUTTON)
-      [(UIButton *)v setTitleColor:color(x) forState:UIControlStateNormal];
+      [(UIButton *)v setTitleColor:n.fgColor forState:UIControlStateNormal];
     else if (n.kind == AM_VIEW_TEXT_FIELD)
-      ((UITextField *)v).textColor = color(x);
+      ((UITextField *)v).textColor = n.fgColor;
+    else if (n.kind == AM_VIEW_IMAGE && n.isIcon)
+      ((UIImageView *)v).tintColor = n.fgColor;
     break;
   case AM_PROP_FONT_SIZE_Q4:
     n.fontSize = x;
@@ -591,6 +748,9 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   case AM_PROP_RADIUS_Q4:
     v.layer.cornerRadius = pt(x);
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+    syncChromeLayout(vc, n);
     break;
   case AM_PROP_BORDER_W_Q4:
     v.layer.borderWidth = pt(x);
@@ -636,7 +796,11 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       v.userInteractionEnabled = n.enabled;
     break;
   case AM_PROP_CLIP:
-    v.clipsToBounds = x != 0;
+    v.clipsToBounds = ([n.chromeRole isEqualToString:@"chrome:root"] ||
+                       [n.chromeRole isEqualToString:@"chrome:nav"] ||
+                       [n.chromeRole isEqualToString:@"chrome:tabbar"])
+                          ? NO
+                          : (x != 0);
     break;
   case AM_PROP_TEXT_REV:
     n.textRev = (uint32_t)x;
@@ -664,6 +828,16 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
       n.contentHeight = x;
       ((UIScrollView *)v).contentSize = CGSizeMake(v.bounds.size.width, pt(x));
       vc.suppressCallbacks = wasSuppressed;
+    }
+    break;
+  case AM_PROP_IMAGE_FIT:
+    n.imageFit = x;
+    n.hasImageFit = YES;
+    if (n.kind == AM_VIEW_IMAGE && !n.isIcon) {
+      UIImageView *iv = (UIImageView *)v;
+      iv.contentMode = (x == 1) ? UIViewContentModeScaleAspectFill
+                       : (x == 2) ? UIViewContentModeScaleToFill
+                                  : UIViewContentModeScaleAspectFit;
     }
     break;
   case AM_PROP_SCALE_Q8:
@@ -722,12 +896,48 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     }
   } else if (p == AM_PROP_PLACEHOLDER && n.kind == AM_VIEW_TEXT_FIELD)
     ((UITextField *)n.view).placeholder = x;
-  else if (p == AM_PROP_ASSET_ID && n.kind == AM_VIEW_IMAGE)
-    ((UIImageView *)n.view).image = [UIImage imageNamed:x];
-  else if (p == AM_PROP_A11Y_LABEL)
+  else if (p == AM_PROP_ASSET_ID && n.kind == AM_VIEW_IMAGE) {
+    UIImageView *iv = (UIImageView *)n.view;
+    if ([x hasPrefix:@"icon:"]) {
+      n.isIcon = YES;
+      NSString *sf = sfSymbolForIcon([x substringFromIndex:5]);
+      CGFloat symPt = [n.chromeRole isEqualToString:@"chrome:heart_burst"] ? 68.0 : 20.0;
+      UIImageSymbolWeight symW = ([sf hasSuffix:@".fill"] ? UIImageSymbolWeightSemibold
+                                                          : UIImageSymbolWeightMedium);
+      UIImageSymbolConfiguration *cfg =
+          [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:symW];
+      UIImage *sym = [UIImage systemImageNamed:sf withConfiguration:cfg];
+      iv.image = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+      iv.contentMode = UIViewContentModeScaleAspectFit;
+      iv.clipsToBounds = NO;
+      iv.tintColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
+    } else {
+      n.isIcon = NO;
+      iv.contentMode = !n.hasImageFit     ? UIViewContentModeScaleAspectFill
+                       : (n.imageFit == 1) ? UIViewContentModeScaleAspectFill
+                       : (n.imageFit == 2) ? UIViewContentModeScaleToFill
+                                           : UIViewContentModeScaleAspectFit;
+      iv.clipsToBounds = YES;
+      iv.tintColor = nil;
+      UIImage *im = [photoAssetCache() objectForKey:x];
+      if (!im) {
+        im = [UIImage imageNamed:x];
+        if (!im) {
+          NSString *bp = [[NSBundle mainBundle] pathForResource:x ofType:@"jpg"];
+          if (!bp) bp = [[NSBundle mainBundle] pathForResource:x ofType:@"png"];
+          if (bp) im = [UIImage imageWithContentsOfFile:bp];
+        }
+        if (im) [photoAssetCache() setObject:im forKey:x];
+      }
+      iv.image = im;
+    }
+  } else if (p == AM_PROP_A11Y_LABEL)
     n.view.accessibilityLabel = x;
-  else if (p == AM_PROP_A11Y_ROLE)
+  else if (p == AM_PROP_A11Y_ROLE) {
     n.view.accessibilityHint = x;
+    if ([x hasPrefix:@"chrome:"])
+      applyChromeRole(vc, n, x);
+  }
   else if (p == AM_PROP_TEST_ID)
     n.view.accessibilityIdentifier = x;
   else if (p == AM_PROP_NATIVE_KIND && n.kind == AM_VIEW_NATIVE) {
@@ -1381,6 +1591,11 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (void)viewDidLoad {
   [super viewDidLoad];
   self.view.backgroundColor = UIColor.systemBackgroundColor;
+}
+- (UIStatusBarStyle)preferredStatusBarStyle {
+  return self.overrideUserInterfaceStyle == UIUserInterfaceStyleDark
+             ? UIStatusBarStyleLightContent
+             : UIStatusBarStyleDarkContent;
 }
 - (int)loadBytecodeData:(NSData *)d {
   return _alienHost && d.length

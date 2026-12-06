@@ -3,18 +3,24 @@ package com.alien.mobile.sdk;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.text.Editable;
 import android.text.Layout;
 import android.text.StaticLayout;
@@ -331,12 +337,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean enabled = true;
         boolean hasBoundTap;
         boolean hasBoundToggle;
+        String chromeRole;
+        boolean isIcon;
+        boolean hasFgColor;
+        int fgColorArgb;
+        boolean hasImageFit;
 
         NodeRecord(View view, int kind) {
             this.view = view;
             this.kind = kind;
         }
     }
+
+    private boolean isDarkSurface = false;
 
     private final AlienNativeRegistries.ViewRegistry<View> nativeViewRegistry =
         new AlienNativeRegistries.ViewRegistry<View>();
@@ -633,6 +646,101 @@ public final class AndroidViewBackend implements AlienViewBackend {
         return ((rgba & 0xFF) << 24) | ((rgba >>> 8) & 0x00FFFFFF);
     }
 
+    private static boolean argbIsDark(int argb) {
+        double r = Color.red(argb) / 255.0;
+        double g = Color.green(argb) / 255.0;
+        double b = Color.blue(argb) / 255.0;
+        return (0.299 * r + 0.587 * g + 0.114 * b) < 0.28;
+    }
+
+    private static boolean chromeOwnsBackground(String role) {
+        return "chrome:nav".equals(role)
+            || "chrome:tabbar".equals(role)
+            || "chrome:tab_active".equals(role)
+            || "chrome:glass_pill".equals(role);
+    }
+
+    private void syncSystemBarsForTheme(boolean dark) {
+        isDarkSurface = dark;
+        int navColor = dark ? 0xFF1D1B20 : 0xFFF3EDF7;
+        rootContainer.setBackgroundColor(navColor);
+        if (context instanceof Activity && Build.VERSION.SDK_INT >= 30) {
+            Window win = ((Activity) context).getWindow();
+            if (win != null && win.getDecorView() != null) {
+                WindowInsetsController ctrl = win.getDecorView().getWindowInsetsController();
+                if (ctrl != null) {
+                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+                }
+            }
+        }
+        int cap = nodes.capacity();
+        for (int i = 0; i < cap; i++) {
+            if (!nodes.isSlotOccupied(i)) continue;
+            NodeRecord r = nodes.valueAt(i);
+            if (r != null && r.chromeRole != null && !"chrome:root".equals(r.chromeRole)) {
+                applyChromeRole(r, r.chromeRole);
+            }
+        }
+    }
+
+    private void applyChromeRole(NodeRecord rec, String role) {
+        rec.chromeRole = role;
+        View v = rec.view;
+        if ("chrome:root".equals(role)) {
+            if (rec.hasBgColor) {
+                syncSystemBarsForTheme(argbIsDark(rec.bgColor));
+            }
+        } else if ("chrome:nav".equals(role)) {
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF1D1B20 : 0xFFF3EDF7;
+            applyBackground(rec);
+            v.setElevation(2f * density);
+        } else if ("chrome:tabbar".equals(role)) {
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF3EDF7;
+            applyBackground(rec);
+            v.setElevation(4f * density);
+        } else if ("chrome:tab_active".equals(role)) {
+            /* Material 3 Active Indicator Stadium Pill */
+            rec.hasBgColor = true;
+            rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
+            rec.hasRadius = true;
+            rec.radiusPx = 16f * density;
+            applyBackground(rec);
+        } else if ("chrome:card".equals(role)) {
+            v.setElevation(2f * density);
+            applyRoundedClip(rec);
+        } else if ("chrome:glass_pill".equals(role)) {
+            rec.hasBgColor = true;
+            rec.bgColor = 0xD91D1B20;
+            rec.hasBorderWidth = true;
+            rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
+            rec.hasBorderColor = true;
+            rec.borderColor = 0x40FFFFFF;
+            applyBackground(rec);
+            v.setElevation(4f * density);
+        } else if ("chrome:heart_burst".equals(role)) {
+            v.setElevation(8f * density);
+        }
+    }
+
+    private static void applyRoundedClip(NodeRecord rec) {
+        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
+        if (rad > 0f && (rec.view instanceof ImageView
+                || "chrome:glass_pill".equals(rec.chromeRole)
+                || "chrome:card".equals(rec.chromeRole))) {
+            rec.view.setOutlineProvider(new ViewOutlineProvider() {
+                @Override
+                public void getOutline(View view, Outline outline) {
+                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), rad);
+                }
+            });
+            rec.view.setClipToOutline(true);
+        }
+    }
+
     private static void applyBackground(NodeRecord rec) {
         if (!rec.hasBgColor && !rec.hasRadius && !rec.hasBorderWidth) {
             rec.bgDrawable = null;
@@ -657,6 +765,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } else {
             rec.view.invalidate();
         }
+        applyRoundedClip(rec);
     }
 
     private static void applyEditTextValueSuppressed(EditText et, TextFieldState st, String target) {
@@ -1902,11 +2011,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
             case AmProtocol.PROP_BG_RGBA:
                 rec.hasBgColor = true;
                 rec.bgColor = rgbaToArgb(value);
-                applyBackground(rec);
+                if ("chrome:root".equals(rec.chromeRole)) {
+                    syncSystemBarsForTheme(argbIsDark(rec.bgColor));
+                }
+                if (!chromeOwnsBackground(rec.chromeRole)) {
+                    applyBackground(rec);
+                }
                 break;
             case AmProtocol.PROP_FG_RGBA:
+                rec.hasFgColor = true;
+                rec.fgColorArgb = rgbaToArgb(value);
                 if (v instanceof TextView) {
-                    ((TextView) v).setTextColor(rgbaToArgb(value));
+                    ((TextView) v).setTextColor(rec.fgColorArgb);
+                } else if (v instanceof ImageView && rec.isIcon) {
+                    ((ImageView) v).setImageTintList(ColorStateList.valueOf(rec.fgColorArgb));
                 }
                 break;
             case AmProtocol.PROP_FONT_SIZE_Q4:
@@ -2017,7 +2135,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             case AmProtocol.PROP_IMAGE_FIT:
                 rec.imageFit = value;
-                if (v instanceof ImageView) {
+                rec.hasImageFit = true;
+                if (v instanceof ImageView && !rec.isIcon) {
                     ImageView iv = (ImageView) v;
                     if (value == AmProtocol.IMAGE_FIT_COVER) {
                         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -2104,18 +2223,39 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_ASSET_ID:
                 rec.assetId = text;
-                if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
+                if (v instanceof ImageView && text.startsWith("icon:")) {
+                    ImageView iv = (ImageView) v;
+                    rec.isIcon = true;
+                    String resName = "ic_" + text.substring(5).replace('.', '_');
+                    int resId = context.getResources().getIdentifier(
+                        resName, "drawable", context.getPackageName());
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    if (resId != 0) {
+                        iv.setImageResource(resId);
+                    }
+                    if (rec.hasFgColor) {
+                        iv.setImageTintList(ColorStateList.valueOf(rec.fgColorArgb));
+                    }
+                } else if (profile == AmProtocol.PROFILE_WAVE3_V1 && rec.kind == AmProtocol.VIEW_IMAGE) {
+                    rec.isIcon = false;
                     stageNodeImageCandidate(rec);
                 } else if (v instanceof ImageView) {
+                    ImageView iv = (ImageView) v;
+                    rec.isIcon = false;
+                    iv.setImageTintList(null);
+                    if (!rec.hasImageFit) {
+                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    }
                     if (text.isEmpty()) {
-                        ((ImageView) v).setImageDrawable(null);
+                        iv.setImageDrawable(null);
                     } else {
                         int resId = context.getResources().getIdentifier(
                             text, "drawable", context.getPackageName());
                         if (resId != 0) {
-                            ((ImageView) v).setImageResource(resId);
+                            iv.setImageResource(resId);
                         }
                     }
+                    applyRoundedClip(rec);
                 }
                 break;
             case AmProtocol.PROP_IMAGE_URI:
@@ -2138,7 +2278,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_A11Y_ROLE:
                 rec.a11yRole = text;
-                if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+                if (text.startsWith("chrome:")) {
+                    applyChromeRole(rec, text);
+                } else if (profile == AmProtocol.PROFILE_WAVE3_V1) {
                     applyWave3Accessibility(rec);
                 } else if (("progress".equalsIgnoreCase(text) || "progressbar".equalsIgnoreCase(text))
                         && v instanceof AlienLayoutViewGroup) {
