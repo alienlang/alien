@@ -2490,7 +2490,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_xlsx_hostile_test.aln",
         "tests/exp_xlsx_oracle_test.aln",
         "tests/exp_raster_test.aln",
-        "tests/exp_raster_hostile_test.aln"
+        "tests/exp_raster_hostile_test.aln",
+        "tests/exp_x509_test.aln",
+        "tests/exp_x509_hostile_test.aln",
+        "tests/exp_x509_oracle_test.aln",
+        "tests/exp_x509_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2628,7 +2632,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geo"]), env_s, wd, None),
         xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), env_s, wd, None),
-        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raster"]), env_s, wd, None)
+        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raster"]), env_s, wd, None),
+        xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["x509"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
