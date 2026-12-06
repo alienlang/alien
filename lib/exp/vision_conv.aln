@@ -185,14 +185,37 @@
   (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str)
     (vision-gaussian-kernel-opts sigma 0 (c/vision-default-limits)))
 
-  ;; Packs column sx over halo rows [hy0, hy1) from u8-vec src into a 4-lane-aligned f64-vec using border mode.
+  ;; Copies one in-bounds column span with a rolling source offset and no border checks.
+  (defmacro pack-col-span-body (self read-lane)
+    `(if (fx>= i end) col
+       (,self src w (fx+ src-i w) (fx+ i 1) end (f64-vec-set col i ,read-lane))))
+
+  ;; Converts the in-bounds part of a byte image column to f64.
+  (def- pack-u8-col-span ((src u8-vec) (w i64) (src-i i64) (i i64) (end i64) (col !f64-vec)) -> !f64-vec
+    (pack-col-span-body pack-u8-col-span (f64 (u8-vec-ref src src-i))))
+
+  ;; Copies the in-bounds part of an f64 image column.
+  (def- pack-f64-col-span ((src f64-vec) (w i64) (src-i i64) (i i64) (end i64) (col !f64-vec)) -> !f64-vec
+    (pack-col-span-body pack-f64-col-span (f64-vec-ref src src-i)))
+
+  ;; Packs a column in up to three spans: top border, in-bounds rows, then bottom border.
+  (defmacro pack-col-body (self span read-lane)
+    `(cond
+       ((fx>= y hy1) col)
+       ((and (fx>= y 0) (fx< y h))
+        (let* ((end (if (fx< h hy1) h hy1))
+               ((next-col !f64-vec) (,span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) col)))
+          (,self src w h sx end hy0 hy1 border next-col)))
+       (t
+        (let* ((sy (local-border-idx y h border))
+               (src-i (fx+ (fx* sy w) sx))
+               (v (if (fx< sy 0) 0.0 ,read-lane)))
+          (,self src w h sx (fx+ y 1) hy0 hy1 border (f64-vec-set col (fx- y hy0) v))))))
+
+  ;; Pads and converts a byte column into the convolution tile's f64 layout.
   (def- pack-u8-col ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
                      (border BorderMode) (col !f64-vec)) -> f64-vec
-    (if (fx>= y hy1)
-      col
-      (let* ((sy (local-border-idx y h border))
-             (v (if (fx< sy 0) 0.0 (f64 (u8-vec-ref src (fx+ (fx* sy w) sx))))))
-        (pack-u8-col src w h sx (fx+ y 1) hy0 hy1 border (f64-vec-set col (fx- y hy0) v)))))
+    (pack-col-body pack-u8-col pack-u8-col-span (f64 (u8-vec-ref src src-i))))
 
   ;; Packs mw = (cw + 2*r) pre-padded halo columns for output columns [x0, x0 + cw) over rows [hy0, hy1).
   (def- pack-u8-halo-cols ((src u8-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (mh4 i64)
@@ -205,14 +228,10 @@
                     (pack-u8-col src w h sx hy0 hy0 hy1 border (f64-vec-make mh4 0.0)))))
         (pack-u8-halo-cols src w h hx0 mw hy0 hy1 mh4 border zcol (fx+ k 1) (vec-set dst k col)))))
 
-  ;; Packs column sx over halo rows [hy0, hy1) from f64-vec src into a 4-lane-aligned f64-vec using border mode.
+  ;; Pads an f64 column for convolution without changing its lane values.
   (def- pack-f64-col ((src f64-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
                       (border BorderMode) (col !f64-vec)) -> f64-vec
-    (if (fx>= y hy1)
-      col
-      (let* ((sy (local-border-idx y h border))
-             (v (if (fx< sy 0) 0.0 (f64-vec-ref src (fx+ (fx* sy w) sx)))))
-        (pack-f64-col src w h sx (fx+ y 1) hy0 hy1 border (f64-vec-set col (fx- y hy0) v)))))
+    (pack-col-body pack-f64-col pack-f64-col-span (f64-vec-ref src src-i)))
 
   ;; Packs mw = (cw + 2*r) pre-padded halo columns from f64-vec src over rows [hy0, hy1).
   (def- pack-f64-halo-cols ((src f64-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (mh4 i64)

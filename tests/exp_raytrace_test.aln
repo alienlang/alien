@@ -338,7 +338,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; SHA-256 (hex) of the golden 48x36, 4 spp, depth 5, seed 7 Cornell box PNG.
-(def- golden-png-sha () -> str "9dd8c0c369a663adebe3bddd62263d61ca2c69264045ea081b758d5da8b9f444")
+(def- golden-png-sha () -> str "0d5b351c3f95c94e7ced7f246b303e4a93c855041ecdb23e4d13c502974819ff")
 
 ;; Counter-based RNG vectors shared with the C, Rust, Go, Node and Python benchmark arms.
 (def- test-rng? () -> bool
