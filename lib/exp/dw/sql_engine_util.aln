@@ -3,7 +3,8 @@
 
 (module exp.dw.sql_engine_util
   (export
-    tok-ref kw-p sym-p esc-sql-str-lp tok-to-sql render-toks-lp toks-to-sql find-matching-rparen find-kw-d0 find-sym-d0 find-setop-d0 encode-f64-canon encode-val-key encode-row-key-lp encode-row-key val-to-f64 val-to-i64-key str-hash-i64 val-type infer-col-type infer-all-types build-cte-coldefs rows-list->pvec dedup-rows-lp count-row-mult intersect-rows-lp except-rows-lp drop-rows take-rows-lp apply-limit-offset cmp-rows-keys split-row-list merge-row-lists sort-rows-by-keys)
+    tok-ref kw-p sym-p esc-sql-str-lp tok-to-sql render-toks-lp toks-to-sql find-matching-rparen find-kw-d0 find-sym-d0 find-setop-d0 encode-f64-canon encode-val-key encode-row-key-lp encode-row-key val-to-f64 val-to-i64-key str-hash-i64 val-type infer-col-type infer-all-types build-cte-coldefs rows-list->pvec dedup-rows-lp count-row-mult intersect-rows-lp except-rows-lp drop-rows take-rows-lp apply-limit-offset cmp-rows-keys split-row-list merge-row-lists sort-rows-by-keys
+    f64-finite-p unify-col-type unify-setop-rows materialize-col-types)
 
   (import result :as res)
   (import exp.dw.schema :as s)
@@ -34,12 +35,25 @@
           (bytes-concat (reverse (cons (sub st i n) acc)))
           (esc-sql-str-lp st (fx+ q 1) n (cons "''" (cons (sub st i q) acc)))))))
 
+  ;; True for a finite f64 (not NaN and not an infinity).
+  (def f64-finite-p ((f f64)) -> bool
+    (and (f64= f f) (not (f64> f 1.7976931348623157e308)) (not (f64< f -1.7976931348623157e308))))
+
+  ;; SQL text the lexer reads back as f: shortest round-trip digits, and an overflowing 1e999 literal for an infinity
+  ;; ((str f) spells it inf, which would re-lex as a column name). NaN has no literal; callers reject it first.
+  (def- flt-to-sql ((f f64)) -> str
+    (cond
+      ((f64-finite-p f) (str f))
+      ((f64> f 0.0) "1e999")
+      ((f64< f 0.0) "-1e999")
+      (t (str f))))
+
   ;; Render one SqlTok losslessly into SQL source text.
   (def tok-to-sql ((tk sp/SqlTok)) -> str
     (match tk
       ((sp/TokIdent nm) nm)
       ((sp/TokNum v) (if (fx= v (s/DW-I61-MIN)) "1152921504606846976" (str v)))
-      ((sp/TokFlt f) (str f))
+      ((sp/TokFlt f) (flt-to-sql f))
       ((sp/TokStr st) (cat "'" (esc-sql-str-lp st 0 (len st) nil) "'"))
       ((sp/TokSym ss) ss)
       (sp/TokEof "")))
@@ -289,12 +303,12 @@
                   (t (let ((d (s/dw-val-cmp va vb))) (if desc (fx- 0 d) d))))))
         (if (fx= c 0) (cmp-rows-keys a b (cdr keys)) c))))
 
-  ;; Split a list into two halves for stable merge sort.
+  ;; Split xs into its first half and the rest, each kept in input order (after the rows already in a and b), so a
+  ;; merge that prefers the first half on ties is stable (an alternating split would reorder equal keys).
   (def split-row-list ((xs (list (pvec s/DwVal))) (a (list (pvec s/DwVal))) (b (list (pvec s/DwVal))))
                        -> (pair (list (pvec s/DwVal)) (list (pvec s/DwVal)))
-    (if (null xs)
-      (cons (reverse a) (reverse b))
-      (split-row-list (cdr xs) b (cons (car xs) a))))
+    (let ((h (fxshr (len xs) 1)))
+      (cons (append a (take-rows-lp xs h nil)) (append b (drop-rows xs h)))))
 
   ;; Merge two sorted row lists stably under sort keys.
   (def merge-row-lists ((xs (list (pvec s/DwVal))) (ys (list (pvec s/DwVal)))
@@ -312,5 +326,123 @@
       xs
       (let ((pr (split-row-list xs nil nil)))
         (merge-row-lists (sort-rows-by-keys (car pr) keys) (sort-rows-by-keys (cdr pr) keys) keys nil))))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Column Type Unification for Set Operations & CTE Materialization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bit of the variant class of a non-NULL DwVal (I32 2, I64 4, F32 8, F64 16, Bool 32, Str 64, Bytes 128,
+  ;; Dec64 256), 0 for NULL.
+  (def- val-class-bit ((v s/DwVal)) -> i64
+    (match v
+      (s/DwValNull 0)
+      ((s/DwValI32 _) 2)
+      ((s/DwValI64 _) 4)
+      ((s/DwValF32 _) 8)
+      ((s/DwValF64 _) 16)
+      ((s/DwValBool _) 32)
+      ((s/DwValStr _) 64)
+      ((s/DwValBytes _) 128)
+      ((s/DwValDec64 _ _) 256)))
+
+  ;; Class bits of column c over rows (mask) and its Dec64 scale (-1 when none, -2 when scales differ).
+  (def- col-classes ((rows (list (pvec s/DwVal))) (c i64) (mask i64) (sc i64)) -> (pair i64 i64)
+    (if (null rows)
+      (cons mask sc)
+      (let* ((v (pvec-ref (car rows) c))
+             (sc2 (match v ((s/DwValDec64 _ s0) (cond ((fx= sc -1) s0) ((fx= sc s0) sc) (t -2))) (_ sc))))
+        (col-classes (cdr rows) c (fxor mask (val-class-bit v)) sc2))))
+
+  ;; True when every class in mask is a subset of allowed.
+  (def- mask-within ((mask i64) (allowed i64)) -> bool
+    (fx= (fxand mask allowed) mask))
+
+  ;; Unified type of a set-operation column with value classes mask (dflt when every value is NULL): a single class
+  ;; keeps its type, integers widen to DwI64 and integers mixed with floats to DwF64 (SQL numeric promotion); nil for
+  ;; any other mixture (Dec64 with mixed scales or other classes, strings with bytes, booleans with anything).
+  (def unify-col-type ((mask i64) (sc i64) (dflt s/DwType)) -> (? s/DwType)
+    (cond
+      ((fx= mask 0) dflt)
+      ((fx= mask 2) (s/DwI32))
+      ((mask-within mask 6) (s/DwI64))
+      ((fx= mask 8) (s/DwF32))
+      ((mask-within mask 30) (s/DwF64))
+      ((fx= mask 32) (s/DwBool))
+      ((fx= mask 64) (s/DwStrView))
+      ((fx= mask 128) (s/DwBytes))
+      ((and (fx= mask 256) (fx>= sc 0)) (s/DwDec64 sc))
+      (t nil)))
+
+  ;; Value v converted to the unified column type ty (integers and F32 to DwValF64, I32 to DwValI64).
+  (def- coerce-val ((v s/DwVal) (ty s/DwType)) -> s/DwVal
+    (match ty
+      (s/DwF64 (match v ((s/DwValI64 x) (s/DwValF64 (f64 x))) ((s/DwValI32 x) (s/DwValF64 (f64 x)))
+                 ((s/DwValF32 x) (s/DwValF64 x)) (_ v)))
+      (s/DwI64 (match v ((s/DwValI32 x) (s/DwValI64 x)) (_ v)))
+      (_ v)))
+
+  ;; Row r with cell i..n converted to tys[i].
+  (def- coerce-row ((r (pvec s/DwVal)) (tys (pvec s/DwType)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n) acc (coerce-row r tys (fx+ i 1) n (pvec-push acc (coerce-val (pvec-ref r i) (pvec-ref tys i))))))
+
+  ;; Rows with every cell converted to the unified type of its column.
+  (def- coerce-rows-lp ((rows (list (pvec s/DwVal))) (tys (pvec s/DwType)) (n i64) (acc (list (pvec s/DwVal))))
+    -> (list (pvec s/DwVal))
+    (if (null rows) (reverse acc) (coerce-rows-lp (cdr rows) tys n (cons (coerce-row (car rows) tys 0 n (pvec-empty)) acc))))
+
+  ;; Unified types of columns [c..n) over the rows of both operands lr and rr, or nil at the first column whose
+  ;; classes cannot be unified.
+  (def- unify-types-lp ((lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal))) (c i64) (n i64) (acc (pvec s/DwType)))
+    -> (? (pvec s/DwType))
+    (if (fx>= c n)
+      acc
+      (let* ((lc (col-classes lr c 0 -1))
+             (cs (col-classes rr c (car lc) (cdr lc)))
+             (ty (unify-col-type (car cs) (cdr cs) (s/DwI64))))
+        (if (null ty) nil (unify-types-lp lr rr (fx+ c 1) n (pvec-push acc ty))))))
+
+  ;; Types and rows of a set-operation result: every column gets the type unified over both operands lr and rr (so
+  ;; INTERSECT and EXCEPT type their output like UNION does) and every value of combined is converted to it, so a
+  ;; column never mixes integer and float variants (which a CTE would then store as zeros); an incompatible mixture
+  ;; is a type error.
+  (def unify-setop-rows ((lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal))) (combined (list (pvec s/DwVal))) (n i64))
+    -> (res/Result (pair (pvec s/DwType) (list (pvec s/DwVal))) s/DwErr)
+    (let ((tys (unify-types-lp lr rr 0 n (pvec-empty))))
+      (if (null tys)
+        (res/Err (s/DwErrTypeError "set operation operands have incompatible column types"))
+        (res/Ok (cons tys (coerce-rows-lp combined tys n nil))))))
+
+  ;; True when exp.dw.column/dw-build-table-from-rows stores every class in mask losslessly in a column of type ty
+  ;; (other values would silently become 0, 0.0, false or "").
+  (def- type-holds-mask ((ty s/DwType) (mask i64) (sc i64)) -> bool
+    (match ty
+      (s/DwI64 (mask-within mask 6))
+      (s/DwTsUs (mask-within mask 6))
+      (s/DwI32 (mask-within mask 2))
+      (s/DwDate32 (mask-within mask 2))
+      (s/DwF64 (mask-within mask 30))
+      (s/DwF32 (mask-within mask 24))
+      (s/DwBool (mask-within mask 32))
+      (s/DwStrDict (mask-within mask 192))
+      (s/DwStrView (mask-within mask 192))
+      (s/DwBytes (mask-within mask 192))
+      ((s/DwDec64 s0) (and (mask-within mask 256) (or (fx= sc -1) (fx= sc s0))))
+      (_ (fx= mask 0))))
+
+  ;; Column types for materializing rows under declared types tys[c..n): a declared type is kept when it holds every
+  ;; value of its column, else the unified type is used when that holds them; nil when neither does.
+  (def materialize-col-types ((rows (list (pvec s/DwVal))) (tys (pvec s/DwType)) (c i64) (n i64) (acc (pvec s/DwType)))
+    -> (? (pvec s/DwType))
+    (if (fx>= c n)
+      acc
+      (let* ((cs (col-classes rows c 0 -1))
+             (decl (pvec-ref tys c))
+             (u (unify-col-type (car cs) (cdr cs) decl))
+             (ty (cond
+                   ((type-holds-mask decl (car cs) (cdr cs)) decl)
+                   ((and (not (null u)) (type-holds-mask u (car cs) (cdr cs))) u)
+                   (t nil))))
+        (if (null ty) nil (materialize-col-types rows tys (fx+ c 1) n (pvec-push acc ty))))))
 
 )
