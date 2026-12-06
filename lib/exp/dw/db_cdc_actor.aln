@@ -15,11 +15,17 @@
     DwHtapCmd HtapPushTx HtapFlushNow HtapQueryAgg HtapQueryCount HtapGetStats HtapStop
     dw-htap-durable-start
     dw-htap-durable-push-tx
+    dw-htap-durable-push-tx-timeout
     dw-htap-durable-flush
+    dw-htap-durable-flush-timeout
     dw-htap-durable-query-agg
+    dw-htap-durable-query-agg-timeout
     dw-htap-durable-query-count
+    dw-htap-durable-query-count-timeout
     dw-htap-durable-stats
-    dw-htap-durable-stop)
+    dw-htap-durable-stats-timeout
+    dw-htap-durable-stop
+    dw-htap-durable-stop-timeout)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -52,12 +58,13 @@
     (HtapOkStats (stats DwHtapStats))
     (HtapErrMsg (msg str)))
 
-  ;; Private correlated reply envelope pairing sender pid, RPC kind, and request token with one DwHtapReply.
+  ;; Private correlated reply envelope pairing sender pid, RPC kind, and unique per-call (tok-ns, tok-rnd) nonce with one DwHtapReply.
   ;; Unexported so external callers cannot forge replies matching durable-rpc-recv in their own mailbox.
   (struct HtapRpcReply
     (apid (pid DwHtapCmd))
     (kind i64)
-    (tok i64)
+    (tok-ns i64)
+    (tok-rnd str)
     (rep DwHtapReply))
 
   ;; Typed command messages accepted by the durable HTAP CDC actor (public untagged + private correlated RPC forms).
@@ -68,12 +75,12 @@
     (HtapQueryCount (filter-col i64) (lo i64) (hi i64) (reply (pid DwHtapReply)))
     (HtapGetStats (reply (pid DwHtapReply)))
     (HtapStop (reply (pid DwHtapReply)))
-    (HtapPushTxT (tok i64) (tx dwb/DwCdcTx) (reply (pid HtapRpcReply)))
-    (HtapFlushNowT (tok i64) (reply (pid HtapRpcReply)))
-    (HtapQueryAggT (tok i64) (group-col i64) (val-col i64) (reply (pid HtapRpcReply)))
-    (HtapQueryCountT (tok i64) (filter-col i64) (lo i64) (hi i64) (reply (pid HtapRpcReply)))
-    (HtapGetStatsT (tok i64) (reply (pid HtapRpcReply)))
-    (HtapStopT (tok i64) (reply (pid HtapRpcReply))))
+    (HtapPushTxT (tok-ns i64) (tok-rnd str) (tx dwb/DwCdcTx) (reply (pid HtapRpcReply)))
+    (HtapFlushNowT (tok-ns i64) (tok-rnd str) (reply (pid HtapRpcReply)))
+    (HtapQueryAggT (tok-ns i64) (tok-rnd str) (group-col i64) (val-col i64) (reply (pid HtapRpcReply)))
+    (HtapQueryCountT (tok-ns i64) (tok-rnd str) (filter-col i64) (lo i64) (hi i64) (reply (pid HtapRpcReply)))
+    (HtapGetStatsT (tok-ns i64) (tok-rnd str) (reply (pid HtapRpcReply)))
+    (HtapStopT (tok-ns i64) (tok-rnd str) (reply (pid HtapRpcReply))))
 
   ;; Internal mutable actor state threaded tail-recursively across message turns.
   (struct HtapDurableSt
@@ -213,68 +220,90 @@
        (let* ((pr (handle-push-tx dst tx))
               (_s (send rp (cdr pr))))
          (htap-durable-loop me (car pr))))
-      ((HtapPushTxT tok tx rp)
+      ((HtapPushTxT tok-ns tok-rnd tx rp)
        (let* ((pr (handle-push-tx dst tx))
-              (_s (send rp (make-htaprpcreply me 1 tok (cdr pr)))))
+              (_s (send rp (make-htaprpcreply me 1 tok-ns tok-rnd (cdr pr)))))
          (htap-durable-loop me (car pr))))
       ((HtapFlushNow rp)
        (let* ((pr (handle-flush-now dst))
               (_s (send rp (cdr pr))))
          (htap-durable-loop me (car pr))))
-      ((HtapFlushNowT tok rp)
+      ((HtapFlushNowT tok-ns tok-rnd rp)
        (let* ((pr (handle-flush-now dst))
-              (_s (send rp (make-htaprpcreply me 2 tok (cdr pr)))))
+              (_s (send rp (make-htaprpcreply me 2 tok-ns tok-rnd (cdr pr)))))
          (htap-durable-loop me (car pr))))
       ((HtapQueryAgg gcol vcol rp)
        (let ((_s (send rp (handle-query-agg dst gcol vcol))))
          (htap-durable-loop me dst)))
-      ((HtapQueryAggT tok gcol vcol rp)
-       (let ((_s (send rp (make-htaprpcreply me 3 tok (handle-query-agg dst gcol vcol)))))
+      ((HtapQueryAggT tok-ns tok-rnd gcol vcol rp)
+       (let ((_s (send rp (make-htaprpcreply me 3 tok-ns tok-rnd (handle-query-agg dst gcol vcol)))))
          (htap-durable-loop me dst)))
       ((HtapQueryCount fcol lo hi rp)
        (let ((_s (send rp (handle-query-count dst fcol lo hi))))
          (htap-durable-loop me dst)))
-      ((HtapQueryCountT tok fcol lo hi rp)
-       (let ((_s (send rp (make-htaprpcreply me 4 tok (handle-query-count dst fcol lo hi)))))
+      ((HtapQueryCountT tok-ns tok-rnd fcol lo hi rp)
+       (let ((_s (send rp (make-htaprpcreply me 4 tok-ns tok-rnd (handle-query-count dst fcol lo hi)))))
          (htap-durable-loop me dst)))
       ((HtapGetStats rp)
        (let ((_s (send rp (handle-get-stats dst))))
          (htap-durable-loop me dst)))
-      ((HtapGetStatsT tok rp)
-       (let ((_s (send rp (make-htaprpcreply me 5 tok (handle-get-stats dst)))))
+      ((HtapGetStatsT tok-ns tok-rnd rp)
+       (let ((_s (send rp (make-htaprpcreply me 5 tok-ns tok-rnd (handle-get-stats dst)))))
          (htap-durable-loop me dst)))
       ((HtapStop rp)
        (let ((_s (send rp (HtapOkVer (htapdurablest-manifest-ver dst)))))
          0))
-      ((HtapStopT tok rp)
-       (let ((_s (send rp (make-htaprpcreply me 6 tok (HtapOkVer (htapdurablest-manifest-ver dst))))))
+      ((HtapStopT tok-ns tok-rnd rp)
+       (let ((_s (send rp (make-htaprpcreply me 6 tok-ns tok-rnd (HtapOkVer (htapdurablest-manifest-ver dst))))))
          0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Public Start & Mailbox-Isolated Typed RPC Client API
   ;;
-  ;; RPC Deadline & Idempotent-Retry Contract:
-  ;;   Each synchronous RPC correlates replies directly on the caller's mailbox via the
-  ;;   unexported HtapRpcReply envelope (zero per-call actor spawn) with a bounded deadline:
-  ;;   10,000 ms for push-tx, 15,000 ms for flush/query-agg/query-count, 5,000 ms for stats/stop.
+  ;; RPC Deadline, Unique Nonce Correlation & Retry Contract:
+  ;;   Each synchronous RPC generates a fresh per-call correlation nonce pairing monotonic
+  ;;   (sys-time-ns) with 128-bit OS entropy (sys-random-bytes 16) inside the unexported
+  ;;   HtapRpcReply envelope (zero per-call actor spawn, independent of request contents).
+  ;;   Default deadlines are 10,000 ms for push-tx, 15,000 ms for flush/query-agg/query-count,
+  ;;   and 5,000 ms for stats/stop (or caller-chosen timeout-ms >= 0 via *-timeout variants).
+  ;;   Before sending, pre-existing stale HtapRpcReply messages from apid are drained, and any
+  ;;   late reply from an earlier timed-out call arriving during wait is discarded without
+  ;;   resetting the deadline, so a late reply can never answer a subsequent call or retry.
   ;;   If a deadline fires, the client returns (Err "htap durable actor request timeout") even
-  ;;   though the actor may still finish the queued operation (ambiguous outcome). Callers may
-  ;;   safely retry: push-tx ignores duplicate already-applied transactions, flush short-circuits
-  ;;   when pending-txs == 0, queries/stats are side-effect free, and stop is terminal.
+  ;;   though the actor may still finish the queued operation (ambiguous outcome). Retry behavior:
+  ;;   push-tx ignores already-applied transactions (tx_id <= last_tx_id, returning current
+  ;;   last_tx_id without bumping pending_txs or re-flushing, and rolls back if auto-flush fails);
+  ;;   flush short-circuits when pending_txs == 0; query-agg/query-count/stats are read-only;
+  ;;   stop is terminal and does not auto-flush pending in-memory txs (call flush first for
+  ;;   durability before shutdown; once stopped, subsequent RPCs time out cleanly).
   ;; ---------------------------------------------------------------------------
 
   ;; Drain any stale HtapRpcReply messages from apid left behind by an earlier timed-out call.
   (def- drain-stale-rpc ((apid (pid DwHtapCmd))) -> bool (!actors)
     (recv-match
-      ((HtapRpcReply p _ _ _) :when (equal p apid) (drain-stale-rpc apid))
+      ((HtapRpcReply p _ _ _ _) :when (equal p apid) (drain-stale-rpc apid))
       ((:after 0) t)))
 
-  ;; Await one correlated HtapRpcReply from apid matching (kind, tok) up to timeout-ms without disturbing
-  ;; unrelated messages or forged DwHtapReply values queued in the caller's mailbox.
-  (def- durable-rpc-recv ((apid (pid DwHtapCmd)) (kind i64) (tok i64) (timeout-ms i64)) -> DwHtapReply (!actors)
+  ;; Wait for one correlated HtapRpcReply matching (apid, kind, tok-ns, tok-rnd) within deadline-ns,
+  ;; discarding late replies from earlier timed-out calls on apid without resetting the deadline.
+  (def- durable-rpc-recv-loop ((apid (pid DwHtapCmd)) (kind i64) (tok-ns i64) (tok-rnd str)
+                               (deadline-ns i64) (wait-ms i64)) -> DwHtapReply (!io !actors)
     (recv-match
-      ((HtapRpcReply p k t0 rep) :when (and (equal p apid) (fx= k kind) (fx= t0 tok)) rep)
-      ((:after timeout-ms) (HtapErrMsg "htap durable actor request timeout"))))
+      ((HtapRpcReply p k tn tr rep)
+       :when (and (equal p apid) (fx= k kind) (= tn tok-ns) (equal tr tok-rnd))
+       rep)
+      ((HtapRpcReply p _ _ _ _)
+       :when (equal p apid)
+       (let* ((left-ns (- deadline-ns (sys-time-ns)))
+              (left-ms (if (> left-ns 0) (/ (+ left-ns 999999) 1000000) 0)))
+         (durable-rpc-recv-loop apid kind tok-ns tok-rnd deadline-ns left-ms)))
+      ((:after wait-ms) (HtapErrMsg "htap durable actor request timeout"))))
+
+  ;; Await one correlated HtapRpcReply from apid matching (kind, tok-ns, tok-rnd) up to timeout-ms
+  ;; without disturbing unrelated messages or forged DwHtapReply values queued in the caller's mailbox.
+  (def- durable-rpc-recv ((apid (pid DwHtapCmd)) (kind i64) (tok-ns i64) (tok-rnd str)
+                          (timeout-ms i64)) -> DwHtapReply (!io !actors)
+    (durable-rpc-recv-loop apid kind tok-ns tok-rnd (+ tok-ns (* timeout-ms 1000000)) timeout-ms))
 
   ;; Guarded existence probe on tdir so EACCES/ELOOP returns DwErrIo instead of raising.
   (def- safe-tdir-exists ((tdir str)) -> (res/Result bool s/DwErr) (!fs-ro !try)
@@ -349,67 +378,119 @@
                                    (list st0))))
                  (res/Ok apid))))))))))
 
+  ;; Push a committed AlienDB DwCdcTx into the live HTAP actor with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-push-tx-timeout ((apid (pid DwHtapCmd)) (tx dwb/DwCdcTx) (timeout-ms i64))
+                                       -> (res/Result i64 str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapPushTxT tok-ns tok-rnd tx (self)))))
+        (match (durable-rpc-recv apid 1 tok-ns tok-rnd timeout-ms)
+          ((HtapOkTx txid) (res/Ok txid))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
+
   ;; Push a committed AlienDB DwCdcTx into the live HTAP actor (returning new visible tx_id).
   ;; 10,000 ms deadline; on timeout the actor may still apply tx, and retrying the same tx is idempotent.
-  (def dw-htap-durable-push-tx ((apid (pid DwHtapCmd)) (tx dwb/DwCdcTx)) -> (res/Result i64 str) (!actors)
-    (let* ((tok (dwb/dwcdctx-tx-id tx))
-           (_d (drain-stale-rpc apid))
-           (_s (send apid (HtapPushTxT tok tx (self)))))
-      (match (durable-rpc-recv apid 1 tok 10000)
-        ((HtapOkTx txid) (res/Ok txid))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor")))))
+  (def dw-htap-durable-push-tx ((apid (pid DwHtapCmd)) (tx dwb/DwCdcTx)) -> (res/Result i64 str) (!io !fs-ro !actors)
+    (dw-htap-durable-push-tx-timeout apid tx 10000))
+
+  ;; Force an immediate crash-safe ALNDWC1 M2 checkpoint & compaction with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-flush-timeout ((apid (pid DwHtapCmd)) (timeout-ms i64))
+                                     -> (res/Result i64 str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapFlushNowT tok-ns tok-rnd (self)))))
+        (match (durable-rpc-recv apid 2 tok-ns tok-rnd timeout-ms)
+          ((HtapOkVer ver) (res/Ok ver))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
 
   ;; Force an immediate crash-safe ALNDWC1 M2 checkpoint & compaction, returning new manifest version.
   ;; 15,000 ms deadline; on timeout the actor may still complete the flush, and retrying short-circuits if pending == 0.
-  (def dw-htap-durable-flush ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!actors)
-    (let* ((_d (drain-stale-rpc apid))
-           (_s (send apid (HtapFlushNowT 0 (self)))))
-      (match (durable-rpc-recv apid 2 0 15000)
-        ((HtapOkVer ver) (res/Ok ver))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor")))))
+  (def dw-htap-durable-flush ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!io !fs-ro !actors)
+    (dw-htap-durable-flush-timeout apid 15000))
+
+  ;; Execute a live merge-on-read vectorized GROUP BY SUM query with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-query-agg-timeout ((apid (pid DwHtapCmd)) (group-col i64) (val-col i64) (timeout-ms i64))
+                                         -> (res/Result (list (pair s/DwVal s/DwVal)) str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapQueryAggT tok-ns tok-rnd group-col val-col (self)))))
+        (match (durable-rpc-recv apid 3 tok-ns tok-rnd timeout-ms)
+          ((HtapOkAgg rows) (res/Ok rows))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
 
   ;; Execute a live merge-on-read vectorized GROUP BY SUM query against the HTAP actor.
   ;; 15,000 ms deadline; read-only operation, safe to retry on timeout.
   (def dw-htap-durable-query-agg ((apid (pid DwHtapCmd)) (group-col i64) (val-col i64))
-                                 -> (res/Result (list (pair s/DwVal s/DwVal)) str) (!actors)
-    (let* ((tok (fx+ (fxshl group-col 16) (fxand val-col 65535)))
-           (_d (drain-stale-rpc apid))
-           (_s (send apid (HtapQueryAggT tok group-col val-col (self)))))
-      (match (durable-rpc-recv apid 3 tok 15000)
-        ((HtapOkAgg rows) (res/Ok rows))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor")))))
+                                 -> (res/Result (list (pair s/DwVal s/DwVal)) str) (!io !fs-ro !actors)
+    (dw-htap-durable-query-agg-timeout apid group-col val-col 15000))
+
+  ;; Execute a live merge-on-read vectorized filtered COUNT query with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-query-count-timeout ((apid (pid DwHtapCmd)) (filter-col i64) (lo i64) (hi i64)
+                                            (timeout-ms i64))
+                                           -> (res/Result i64 str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapQueryCountT tok-ns tok-rnd filter-col lo hi (self)))))
+        (match (durable-rpc-recv apid 4 tok-ns tok-rnd timeout-ms)
+          ((HtapOkCnt cnt) (res/Ok cnt))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
 
   ;; Execute a live merge-on-read vectorized filtered COUNT query against the HTAP actor.
   ;; 15,000 ms deadline; read-only operation, safe to retry on timeout.
   (def dw-htap-durable-query-count ((apid (pid DwHtapCmd)) (filter-col i64) (lo i64) (hi i64))
-                                   -> (res/Result i64 str) (!actors)
-    (let* ((tok (fx+ (fxshl filter-col 16) (fxand (fx+ lo hi) 65535)))
-           (_d (drain-stale-rpc apid))
-           (_s (send apid (HtapQueryCountT tok filter-col lo hi (self)))))
-      (match (durable-rpc-recv apid 4 tok 15000)
-        ((HtapOkCnt cnt) (res/Ok cnt))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor")))))
+                                   -> (res/Result i64 str) (!io !fs-ro !actors)
+    (dw-htap-durable-query-count-timeout apid filter-col lo hi 15000))
+
+  ;; Query live telemetry & durability watermarks of the HTAP actor with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-stats-timeout ((apid (pid DwHtapCmd)) (timeout-ms i64))
+                                     -> (res/Result DwHtapStats str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapGetStatsT tok-ns tok-rnd (self)))))
+        (match (durable-rpc-recv apid 5 tok-ns tok-rnd timeout-ms)
+          ((HtapOkStats st) (res/Ok st))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
 
   ;; Query live telemetry & durability watermarks of the HTAP actor.
   ;; 5,000 ms deadline; read-only operation, safe to retry on timeout.
-  (def dw-htap-durable-stats ((apid (pid DwHtapCmd))) -> (res/Result DwHtapStats str) (!actors)
-    (let* ((_d (drain-stale-rpc apid))
-           (_s (send apid (HtapGetStatsT 0 (self)))))
-      (match (durable-rpc-recv apid 5 0 5000)
-        ((HtapOkStats st) (res/Ok st))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor")))))
+  (def dw-htap-durable-stats ((apid (pid DwHtapCmd))) -> (res/Result DwHtapStats str) (!io !fs-ro !actors)
+    (dw-htap-durable-stats-timeout apid 5000))
+
+  ;; Gracefully stop the durable HTAP CDC actor with an explicit caller deadline (timeout-ms >= 0).
+  (def dw-htap-durable-stop-timeout ((apid (pid DwHtapCmd)) (timeout-ms i64))
+                                    -> (res/Result i64 str) (!io !fs-ro !actors)
+    (if (fx< timeout-ms 0)
+      (res/Err "htap durable actor timeout-ms must be >= 0")
+      (let* ((tok-ns (sys-time-ns))
+             (tok-rnd (sys-random-bytes 16))
+             (_d (drain-stale-rpc apid))
+             (_s (send apid (HtapStopT tok-ns tok-rnd (self)))))
+        (match (durable-rpc-recv apid 6 tok-ns tok-rnd timeout-ms)
+          ((HtapOkVer ver) (res/Ok ver))
+          ((HtapErrMsg msg) (res/Err msg))
+          (_ (res/Err "unexpected reply from HTAP actor"))))))
 
   ;; Gracefully stop the durable HTAP CDC actor, returning its last durable manifest version.
-  ;; 5,000 ms deadline; terminal operation (once stopped, subsequent RPCs time out cleanly).
-  (def dw-htap-durable-stop ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!actors)
-    (let* ((_d (drain-stale-rpc apid))
-           (_s (send apid (HtapStopT 0 (self)))))
-      (match (durable-rpc-recv apid 6 0 5000)
-        ((HtapOkVer ver) (res/Ok ver))
-        ((HtapErrMsg msg) (res/Err msg))
-        (_ (res/Err "unexpected reply from HTAP actor"))))))
+  ;; 5,000 ms deadline; terminal without auto-flushing pending txs (call flush first for durability before stop).
+  (def dw-htap-durable-stop ((apid (pid DwHtapCmd))) -> (res/Result i64 str) (!io !fs-ro !actors)
+    (dw-htap-durable-stop-timeout apid 5000)))

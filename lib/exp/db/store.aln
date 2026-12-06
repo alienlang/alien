@@ -348,7 +348,7 @@
   ;; Build the snapshot for a validated put of row (values vs) at pk into table td, stamped ntx/nlsn. An overwrite
   ;; whose indexed columns are all unchanged (HOT) keeps every secondary index and the PK order tree as they are.
   (def- snap-put-build ((snap DbSnap) (tables (map i64 TableData)) (td TableData) (tid i64) (pk i64) (row dbt/DbRow)
-                        (vs (vec dbt/DbVal)) old-row (ntx i64) (nlsn i64)) -> DbSnap
+                        (vs (vec dbt/DbVal)) (old-row (? dbt/DbRow)) (ntx i64) (nlsn i64)) -> DbSnap
     (let* ((had-old (not (null old-row)))
            (schema (tabledata-schema td))
            (icols (tabledata-idx-cols td))
@@ -356,8 +356,8 @@
            (o0 (tabledata-ord-idxs td))
            (ipr1 (cond
                    ((null icols) nil)
-                   ((and had-old (idx-cols-same-p icols (dbt/dbrow-vals old-row) vs)) nil)
-                   (had-old (reindex-diff-loop icols old-row row h0 o0 nil))
+                   ((and (not (null old-row)) (idx-cols-same-p icols (dbt/dbrow-vals old-row) vs)) nil)
+                   ((not (null old-row)) (reindex-diff-loop icols old-row row h0 o0 nil))
                    (t (index-row-loop schema (dbt/tableschema-indexes schema) row h0 o0))))
            (h1 (if (null ipr1) h0 (car ipr1)))
            (o1 (if (null ipr1) o0 (cdr ipr1)))
