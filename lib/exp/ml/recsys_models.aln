@@ -1017,10 +1017,6 @@
                    (sorted (sort-metric-items items t)))
               (pr-auc-loop sorted 0 0 (f64 n-pos) 0.0)))))))
 
-  ;; Builds a list of n zeros for initializing ECE bin accumulators.
-  (def- zero-f64-list ((n i64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) acc (zero-f64-list (fx- n 1) (cons 0.0 acc))))
-
   ;; Accumulates per-bin sum_p and sum_y into affine f64-vecs for binned ECE.
   (def- ece-accum-loop ((pv f64-vec) (lv f64-vec) (i i64) (n i64) (num-bins i64)
                         (sum-p !f64-vec) (sum-y !f64-vec)) -> (pair f64-vec f64-vec)
@@ -1065,9 +1061,8 @@
           (t
            (let* ((_cp (check-unit-interval "expected-calibration-error" "probabilities" pv 0 n))
                   (_cl (check-unit-interval "expected-calibration-error" "labels" lv 0 n))
-                  (zeros (zero-f64-list num-bins '()))
-                  ((sp !f64-vec) (f64-vec-from-list zeros))
-                  ((sy !f64-vec) (f64-vec-from-list zeros))
+                  ((sp !f64-vec) (f64-vec-make num-bins 0.0))
+                  ((sy !f64-vec) (f64-vec-make num-bins 0.0))
                   (sums (ece-accum-loop pv lv 0 n num-bins sp sy))
                   (total-err (ece-sum-bins (car sums) (cdr sums) 0 num-bins 0.0)))
              (f64/ total-err (f64 n)))))))

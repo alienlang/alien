@@ -1,9 +1,11 @@
-;;; examples/traits_demo.aln -- Wave-T9C lightweight traits & constrained generics showcase
+;;; examples/traits_demo.aln -- Wave-T9C & Wave-T15 traits, associated types & structural records showcase
 ;;; Showcases: (trait (Ord a)) and (trait (Show a)) declarations, (impl ...) blocks for i64, str and
 ;;; a named (struct Score ...), one generic tail-recursive bottom-up merge sort reused at all three
-;;; element types, a constrained (clamp (a Ord)), an effect-polymorphic (map-sorted (a Ord) !e), and
-;;; inline ensures contracts. Every trait call is monomorphized at compile time into a direct call to
-;;; its impl, so the program carries zero runtime dictionary or vtable overhead.
+;;; element types, a constrained (clamp (a Ord)), an effect-polymorphic (map-sorted (a Ord) !e),
+;;; Wave-T15 multi-parameter (trait (Convert a b)), associated-type (trait (Seq c) (:type Elem)),
+;;; structural records with optional keys and row polymorphism, and inline ensures contracts. Every
+;;; trait call is monomorphized at compile time into a direct call to its impl, so the program carries
+;;; zero runtime dictionary or vtable overhead.
 ;;; Run: build/alien --strict-types --caps none --file examples/traits_demo.aln --run main
 
 ;; Named record ordered by points first and tag second, showing traits over a user struct type.
@@ -135,17 +137,81 @@
   (list (make-Score "mu" 30) (make-Score "alpha" 12) (make-Score "zeta" 30)
         (make-Score "beta" 7)))
 
-;; One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+;; ---------------------------------------------------------------------------
+;; Wave-T15 showcase: multi-parameter traits, associated types, structural records
+;; ---------------------------------------------------------------------------
+
+;; Structural record with an optional :note key, checked statically on map literals and updates.
+(type ScoreRec (record (:tag str) (:pts i64) (:note :opt str)))
+
+;; Multi-parameter conversion trait resolved at compile time from argument and expected types.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+
+(impl (Convert i64 str)
+  ;; Converts an integer into a signed decimal string.
+  (def convert ((x i64)) -> str (str x)))
+
+(impl (Convert Score str)
+  ;; Converts a Score struct into a compact tag=pts label.
+  (def convert ((x Score)) -> str (cat (Score-tag x) "=" (str (Score-pts x)))))
+
+;; Renders a ScoreRec structural record, including its optional :note when present.
+(def- format-rec ((x ScoreRec)) -> str
+  (let ((note (get-or x ':note "")))
+    (if (equal note "")
+      (cat (get x ':tag) ":" (str (get x ':pts)))
+      (cat (get x ':tag) ":" (str (get x ':pts)) "[" note "]"))))
+
+;; Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
+(trait (Seq c)
+  (:type Elem)
+  (seq-head ((xs c)) -> (? Elem))
+  (seq-len ((xs c)) -> i64))
+
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  ;; Head element of a list, or nil when empty.
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))
+  ;; Length of a list.
+  (def seq-len ((xs (list a))) -> i64 (len xs)))
+
+(impl (Seq str)
+  (:type Elem i64)
+  ;; Leading byte of a string, or nil when empty.
+  (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0)))
+  ;; Byte length of a string.
+  (def seq-len ((xs str)) -> i64 (len xs)))
+
+;; Returns the leading element of any Seq container, falling back to default d when empty.
+(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)
+  (let ((h (seq-head xs))) (if (null h) d h)))
+
+;; Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
+(def (with-tag r) ((rec (record (:tag str) &open r)) (tag str))
+  -> (record (:tag str) &open r)
+  (put rec ':tag tag))
+
+;; One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
 (def main () -> (list str)
   (let* (((clamped-i64 (list i64)) (list (clamp 42 0 10) (clamp -7 0 10) (clamp 5 0 10)))
          ((clamped-str (list str)) (list (clamp "pear" "fig" "kiwi") (clamp "ant" "fig" "kiwi")))
          ((clamped-score (list Score))
           (list (clamp (make-Score "mu" 30) (make-Score "beta" 7) (make-Score "alpha" 12))))
-         ((step (fn (Score) Score !pure)) double-pts))
+         ((rec0 ScoreRec) (map ':tag "omega" ':pts 42))
+         ((rec1 ScoreRec) (with-tag (put rec0 ':note "top") "prime"))
+         ((conv-n str) (convert 42))
+         ((conv-s str) (convert (make-Score "omega" 42)))
+         ((lead Score) (first-or (merge-sort (roster)) (make-Score "none" 0)))
+         (lead-byte (first-or "Alien" 0)))
     (list (render (merge-sort (nums)))
           (render (merge-sort (fruits)))
           (render (merge-sort (roster)))
           (render clamped-i64)
           (render clamped-str)
           (render clamped-score)
-          (render (map-sorted step (roster))))))
+          (render (map-sorted double-pts (roster)))
+          (cat conv-n "/" conv-s)
+          (format-rec rec1)
+          (cat (show lead) "/" (str (seq-len (roster))))
+          (cat "b0=" (str lead-byte) "/len=" (str (seq-len "Alien"))))))

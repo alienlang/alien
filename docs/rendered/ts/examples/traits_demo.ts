@@ -1,7 +1,11 @@
-// [Alien pure view (ts) | 26 fns, 1 structs | 2 effectful]
+// [Alien pure view (ts) | 35 fns, 1 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -36,6 +40,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
 }
 
 /** Named record ordered by points first and tag second, showing traits over a user struct type. */
@@ -308,12 +316,103 @@ function roster(): readonly Score[] {
   return [makeScore("mu", 30n), makeScore("alpha", 12n), makeScore("zeta", 30n), makeScore("beta", 7n)];
 }
 
-/** One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score. */
+/** Structural record with an optional :note key, checked statically on map literals and updates. */
+export type ScoreRec = AlRecord<{ ":note"?: string | null; ":pts": bigint; ":tag": string }>;
+
+/** Multi-parameter conversion trait resolved at compile time from argument and expected types. */
+/** Alien trait Convert: statically monomorphized, zero runtime dispatch. */
+export interface Convert<A, B> {
+  convert(x: A): B;
+}
+
+export function convertI64StrConvert(x: bigint): string {
+  return al_str(x);
+}
+
+/** Alien impl (Convert i64 str) */
+export const Convert_i64_str: Convert<bigint, string> = { convert: convertI64StrConvert };
+
+export function convertScoreStrConvert(x: Score): string {
+  return (scoreTag(x) + "=" + al_str(scorePts(x)));
+}
+
+/** Alien impl (Convert score str) */
+export const Convert_score_str: Convert<Score, string> = { convert: convertScoreStrConvert };
+
+/** Renders a ScoreRec structural record, including its optional :note when present. */
+// local
+function formatRec(x: ScoreRec): string {
+  const note = al_map_get_or(x, sym(":note"), "");
+  if (al_equal(note, "")) {
+    return (scorerecGetTag(x) + ":" + al_str(scorerecGetPts(x)));
+  } else {
+    return (scorerecGetTag(x) + ":" + al_str(scorerecGetPts(x)) + "[" + note + "]");
+  }
+}
+
+/** Sequence trait with an associated element type Elem, avoiding extra type parameters on callers. */
+/** Alien trait Seq: statically monomorphized, zero runtime dispatch. */
+export interface Seq<C, Elem = unknown> {
+  seqHead(xs: C): Elem | null;
+  seqLen(xs: C): bigint;
+}
+
+export function seqListSeqHead<A>(xs: readonly A[]): A | null {
+  if ((xs === null)) {
+    return null;
+  } else {
+    return head(xs);
+  }
+}
+
+export function seqListSeqLen<A>(xs: readonly A[]): bigint {
+  return al_len(xs);
+}
+
+/** Alien impl (Seq (list a)) */
+export const Seq_list = <A>(): Seq<readonly A[], A> => ({ seqHead: seqListSeqHead, seqLen: seqListSeqLen });
+
+export function seqStrSeqHead(xs: string): bigint | null {
+  if ((al_len(xs) === 0n)) {
+    return null;
+  } else {
+    return al_at(xs, 0n);
+  }
+}
+
+export function seqStrSeqLen(xs: string): bigint {
+  return al_len(xs);
+}
+
+/** Alien impl (Seq str) */
+export const Seq_str: Seq<string, bigint> = { seqHead: seqStrSeqHead, seqLen: seqStrSeqLen };
+
+/** Returns the leading element of any Seq container, falling back to default d when empty. */
+export function firstOr<C, ElemC>(__xar_w0: Seq<C, ElemC>, xs: C, d: ElemC): ElemC {
+  const h = __xar_w0.seqHead(xs);
+  if ((h === null)) {
+    return d;
+  } else {
+    return h;
+  }
+}
+
+/** Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record. */
+export function withTag(rec: ReadonlyMap<unknown, unknown>, tag: string): ReadonlyMap<unknown, unknown> {
+  return mapPut(rec, sym(":tag"), tag);
+}
+
+/** One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos. */
 export function main(): readonly string[] {
   const clampedI64: readonly bigint[] = [clamp(42n, 0n, 10n), clamp(-7n, 0n, 10n), clamp(5n, 0n, 10n)];
   const clampedStr: readonly string[] = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")];
   const clampedScore: readonly Score[] = [clamp(makeScore("mu", 30n), makeScore("beta", 7n), makeScore("alpha", 12n))];
-  const step: ((a0: Score) => Score) = doublePts;
+  const rec0: ScoreRec = new Map<any, any>([[sym(":tag"), "omega"], [sym(":pts"), 42n]]);
+  const rec1: ScoreRec = withTag(mapPut(rec0, sym(":note"), "top"), "prime");
+  const convN: string = Convert_i64_str.convert(42n);
+  const convS: string = Convert_score_str.convert(makeScore("omega", 42n));
+  const lead: Score = firstOr(Seq_list<Score>(), mergeSort(roster()), makeScore("none", 0n));
+  const leadByte = firstOr(Seq_str, "Alien", 0n);
   return [
     render(mergeSort(nums())),
     render(mergeSort(fruits())),
@@ -321,7 +420,19 @@ export function main(): readonly string[] {
     render(clampedI64),
     render(clampedStr),
     render(clampedScore),
-    render(mapSorted(step, roster()))
+    render(mapSorted(doublePts, roster())),
+    (convN + "/" + convS),
+    formatRec(rec1),
+    (show(lead) + "/" + al_str(Seq_list<Score>().seqLen(roster()))),
+    ("b0=" + al_str(leadByte) + "/len=" + al_str(Seq_str.seqLen("Alien")))
   ];
+}
+
+function scorerecGetTag(r: ScoreRec): string {
+  return r.get(sym(":tag")) as string;
+}
+
+function scorerecGetPts(r: ScoreRec): bigint {
+  return r.get(sym(":pts")) as bigint;
 }
 

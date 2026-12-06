@@ -20,7 +20,7 @@
     (requires (and (<= i n) (= n (len idx)) (= n (len dims))))
     (decreases (- n i))
     (cond
-      ((>= i n) t)
+      ((>= i (len idx)) t)
       ((< (i64-vec-ref idx i) 0) nil)
       ((>= (i64-vec-ref idx i) (i64-vec-ref dims i)) nil)
       (t (index-in-bounds-loop idx dims (+ i 1) n))))
@@ -35,7 +35,7 @@
     (requires (and (<= i n) (= n (len idx)) (= n (len strides)) (<= acc 1125899906842623)))
     (ensures (and (>= result -1) (<= result 1125899906842623)))
     (decreases (- n i))
-    (if (>= i n)
+    (if (>= i (len idx))
       acc
       (let ((x (i64-vec-ref idx i))
             (st (i64-vec-ref strides i)))
