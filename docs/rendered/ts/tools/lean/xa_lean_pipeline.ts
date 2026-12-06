@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1007,6 +1007,76 @@ function xalCheckLawReqCalls(laws: readonly unknown[], reqs: ReadonlyMap<string,
   }
 }
 
+/** Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil. */
+// local
+function xalLineTheoremName(s: string, i: bigint, eol: bigint): unknown {
+  const atP = stringEqAt(s, i, "@[");
+  const k = (al_truthy(stringEqAt(s, i, "theorem ")) ? al_wrap((i + 8n)) : (al_truthy(atP) ? (() => {
+    const j = stringFind(s, "] theorem ", i);
+    if (((j >= 0n) && (j < eol))) {
+      return al_wrap((j + 10n));
+    } else {
+      return -1n;
+    }
+  })() : -1n));
+  if ((k < 0n)) {
+    return null;
+  } else {
+    const e = stringFind(s, " ", k);
+    if (((e < 0n) || (e > eol) || (e === k))) {
+      return null;
+    } else {
+      return al_sub(s, k, e);
+    }
+  }
+}
+
+/** Renders one `#print axioms` line per name, in reverse list order onto acc. */
+// local
+function xalAxiomAuditLines(names: readonly string[], acc: readonly string[]): readonly string[] {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xalAxiomAuditLines(tail(names), cons(("#print axioms " + head(names) + "\n"), acc));
+  }
+}
+
+/** Collects, in reverse order, the public theorem names declared at line starts of s from byte i on. */
+// local
+function xalCollectTheoremNames(s: string, i: bigint, acc: readonly string[]): readonly string[] {
+  if ((i >= al_len(s))) {
+    return acc;
+  } else {
+    const nl = bytesFindByte(s, i, 10n);
+    const eol = ((nl < 0n) ? al_len(s) : nl);
+    const nm = xalLineTheoremName(s, i, eol);
+    const acc2 = ((nm === null) ? acc : cons(nm, acc));
+    if ((nl < 0n)) {
+      return acc2;
+    } else {
+      return xalCollectTheoremNames(s, al_wrap((nl + 1n)), acc2);
+    }
+  }
+}
+
+/**
+ * Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+ * so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+ */
+// local
+function xalPreludeAxiomAudits(sPre: string, body: string, usePre: unknown): string {
+  if ((al_truthy(usePre) || (!(al_truthy(xalStrContainsP(body, "\n#print axioms ")))))) {
+    return "";
+  } else {
+    const rnames = xalCollectTheoremNames(sPre, 0n, null);
+    if ((rnames === null)) {
+      return "";
+    } else {
+      return ("-- Axiom audits of the inlined prelude theorems\n" + stringJoin(xalAxiomAuditLines(rnames, null), "") + "\n");
+    }
+  }
+}
+
 /** Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import. */
 export function xalTranslateEmitOpts(modName: unknown, defuns: unknown, tdeclsOrd: unknown, laws: unknown, defMap: unknown, tenv: unknown, usePre: unknown): unknown {
   const cg = xalBuildCallgraphLoop(defuns, defMap, new Map());
@@ -1049,7 +1119,8 @@ export function xalTranslateEmitOpts(modName: unknown, defuns: unknown, tdeclsOr
         } else {
           const sRecT = (al_at(mutTRes, 1n) + al_at(wrapTRes, 1n));
           const sLaws = xalEmitLawsLoop(laws, nf, defMap, cg, tenv, null);
-          const out = bytesConcat([sPre, sTypes, sNonf, sMut, sWrap, sRecT, sLaws, "end ", modName, "\n"]);
+          const body = bytesConcat([sTypes, sNonf, sMut, sWrap, sRecT, sLaws]);
+          const out = bytesConcat([sPre, body, xalPreludeAxiomAudits(sPre, body, usePre), "end ", modName, "\n"]);
           const dcnt = xalProperListLen(defuns);
           const lcnt = xalCountLines(out);
           return [true, out, dcnt, lcnt];
