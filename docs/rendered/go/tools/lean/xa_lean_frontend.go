@@ -864,6 +864,8 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-write-i64-vec") ||
 			alEqual(s, "ffi-alloc-buf") ||
 			alEqual(s, "ffi-free-buf") ||
+			alEqual(s, "ffi-secret-alloc") ||
+			alEqual(s, "ffi-zeroize!") ||
 			alEqual(s, "sys-fd-read-ptr") ||
 			alEqual(s, "sys-fd-read-exact-ptr") ||
 			alEqual(s, "sys-fd-write-ptr") ||
@@ -965,8 +967,8 @@ func xalBuiltinArityProblem(hd any, args any) any {
 }
 
 // Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
-// ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
-// integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+// ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
+// definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
 	return (alEq(op, alSym("bytes-find-non-ascii")) ||
@@ -975,7 +977,7 @@ func xalUnmodeledBytesP(op AlSym) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"), alSym("vec-make"):
+			case alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"), alSym("vec-make"), alSym("f64->bits"), alSym("bits->f64"):
 				return true
 			default:
 				return nil

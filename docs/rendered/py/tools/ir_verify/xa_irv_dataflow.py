@@ -551,7 +551,11 @@ def xav_fpm_merge_keys(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap, acc: XaiFpMap) 
         return xav_fpm_merge_keys(tail(ks), a, b, ((
             lambda m:
                 (acc if al_num_eq(m, 0) else map_put(acc, k, m))
-        )((al_map_get_or(a, k, 0) | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (map_put(acc, k, a.get(k)) if al_truthy(same) else (acc if (k >= 32) else map_put(acc, k, sym("raw"))))))
+        )((al_map_get_or(a, k, 0) | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
+            (lambda va, vb: map_put(acc, k, (va if (va > vb) else vb)))(a.get(k), b.get(k))
+            if ((k in a) and (k in b))
+            else acc
+        ) if ((k >= 40) and (k <= 55)) else (map_put(acc, k, a.get(k)) if al_truthy(same) else (acc if (k >= 32) else map_put(acc, k, sym("raw")))))))
 
 # Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
 def xav_fpm_merge(a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:

@@ -1,7 +1,7 @@
 ;;; All four VP8L inverse transforms, applied in reverse stream order.
 
 (module exp.webp_transform
-  (export decode-transforms bundle-bits)
+  (export decode-transforms decode-transforms-for-rgba bundle-bits)
   (import result :as res)
   (import exp.webp_huffman :as h)
   (import exp.webp_pixels :as p)
@@ -128,13 +128,15 @@
             ((fx= kind 2) (undo-green src 0 n (i32-vec-make n 0)))
             (t (unbundle src tab n w tw shift (fxshr 8 shift) 0 0 0 (i32-vec-make n 0))))))
 
-  ;; Reverses transforms without retaining intermediate output rasters.
-  (def- inverses ((src i32-vec) (trs (list Transform)) (height i64)) -> i32-vec
-    (if (null trs) src (inverses (undo src (car trs) height) (cdr trs) height)))
+  ;; Reverses transforms without retaining intermediate output rasters. The final green pass can be deferred to packing RGBA.
+  (def- inverses ((src i32-vec) (trs (list Transform)) (height i64)) -> (pair i32-vec bool)
+    (cond ((null trs) (cons src nil))
+          ((and (null (cdr trs)) (fx= (transform-kind (car trs)) 2)) (cons src t))
+          (t (inverses (undo src (car trs) height) (cdr trs) height))))
 
   ;; Decodes the bounded color index table sub-image and switches to the packed width.
   (def- read-palette ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
-                      (limit i64)) -> (res/Result i32-vec str)
+                      (limit i64)) -> (res/Result (pair i32-vec bool) str)
     (let ((v (h/read-bits in bit0 8)))
       (if (fx< v 0) (res/Err "webp: truncated color index table")
         (let* ((n (fx+ v 1)) (shift (bundle-bits n)))
@@ -147,7 +149,7 @@
 
   ;; Decodes the predictor or cross-color tiles as a non-recursive VP8L sub-image.
   (def- read-spatial ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
-                      (kind i64) (limit i64)) -> (res/Result i32-vec str)
+                      (kind i64) (limit i64)) -> (res/Result (pair i32-vec bool) str)
     (let ((v (h/read-bits in bit0 3)))
       (if (fx< v 0) (res/Err "webp: truncated spatial transform")
         (let* ((shift (fx+ v 2)) (sw (p/ceil-shift w shift)) (sh (p/ceil-shift height shift)))
@@ -160,7 +162,7 @@
 
   ;; Decodes at most one of each transform; the sub-images cannot introduce additional transforms.
   (def- transforms ((in h/BitInput) (bit0 i64) (w i64) (height i64) (seen i64) (trs (list Transform))
-                     (limit i64)) -> (res/Result i32-vec str)
+                     (limit i64)) -> (res/Result (pair i32-vec bool) str)
     (let* ((flag (h/read-bits in bit0 1)) (q (fx+ bit0 1)))
       (cond
         ((fx< flag 0) (res/Err "webp: truncated transform list"))
@@ -175,6 +177,14 @@
                    ((fx= kind 2) (transforms in advance w height m (cons (make-transform 2 w 0 (i32-vec-make 0 0)) trs) limit))
                    (t (read-spatial in advance w height m trs kind limit))))))))
 
-  ;; Decodes VP8L starting immediately after validated dimensions and version bits.
+  ;; Decodes VP8L and allows the RGBA packer to apply a final subtract-green inverse.
+  (def decode-transforms-for-rgba ((in h/BitInput) (bit0 i64) (w i64) (height i64) (limit i64)) -> (res/Result (pair i32-vec bool) str)
+    (transforms in bit0 w height 0 nil limit))
+
+  ;; Decodes VP8L to fully transformed ARGB for callers that do not pack RGBA bytes.
   (def decode-transforms ((in h/BitInput) (bit0 i64) (w i64) (height i64) (limit i64)) -> (res/Result i32-vec str)
-    (transforms in bit0 w height 0 nil limit)))
+    (match (decode-transforms-for-rgba in bit0 w height limit)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pix)
+       (let* ((src (car pix)) (n (i32-vec-len src)))
+         (res/Ok (if (cdr pix) (undo-green src 0 n (i32-vec-make n 0)) src)))))))

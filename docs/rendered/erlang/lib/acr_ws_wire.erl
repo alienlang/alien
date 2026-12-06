@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 2 effectful]
 -module(acr_ws_wire).
 -export([u16_be_at/2, u32_be_at/2, acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, ws_valid_client_key_p/1, bytes_ct_eq_loop/5, bytes_ct_eq/2, acr_ws_rand_bytes/1, trim_ows/1, wire_atom_p/1, header_has_token_ci/2, head_framing_ok_p/1, parse_headers_loop/4, ws_xor_mask_chunks/4, ws_unmask/4, encode_ws_frame/5, ws_valid_utf8_p/1, encode_close_payload/2, ws_valid_opcode_p/1, ws_valid_close_code_p/1, ws_fast_plen/4]).
 
@@ -286,38 +286,22 @@ bytes_ct_eq(A, B) ->
         false -> bytes_ct_eq_loop(A, B, 0, Na, 0)
     end.
 
-%% Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
+%% Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error.
 % local
 % !caps: !fs-ro
-% -spec kernel_random_uuid() -> string().
-kernel_random_uuid() ->
-    U = read_file("/proc/sys/kernel/random/uuid"),
-    case (al_len(U) =:= 37) of
-        true -> U;
-        false -> error("acr_ws: could not read kernel CSPRNG UUID")
-    end.
-
-%% Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
-% local
-% !caps: !fs-ro
-% -spec rand_bytes_loop(integer(), integer(), list(string())) -> string().
-rand_bytes_loop(Rem, Ctr, Acc) ->
+% -spec rand_bytes_loop(integer(), list(string())) -> string().
+rand_bytes_loop(Rem, Acc) ->
     case (Rem =< 0) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
-            U0 = kernel_random_uuid(),
-            U1 = case (Rem > 16) of
-                true -> kernel_random_uuid();
-                false -> ""
+            K = case (Rem > 256) of
+                true -> 256;
+                false -> Rem
             end,
-            Blk = sha256((U0 ++ ":" ++ U1 ++ ":" ++ al_str(Ctr))),
-            case (Rem =< 32) of
-                true -> bytes_concat(lists:reverse(al_cons(al_sub(Blk, 0, Rem), Acc)));
-                false -> rand_bytes_loop(al_wrap((Rem - 32)), al_wrap((Ctr + 1)), al_cons(Blk, Acc))
-            end
+            rand_bytes_loop(al_wrap((Rem - K)), al_cons(sys_random_bytes(K), Acc))
     end.
 
-%% Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+%% Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 % !caps: !fs-ro
 % -spec acr_ws_rand_bytes(integer()) -> string().
 acr_ws_rand_bytes(N) ->
@@ -325,7 +309,7 @@ acr_ws_rand_bytes(N) ->
         true -> "";
         false -> case (N > 1048576) of
             true -> error("acr_ws: acr-ws-rand-bytes n exceeds maximum");
-            false -> rand_bytes_loop(N, 0, nil)
+            false -> rand_bytes_loop(N, nil)
         end
     end.
 
@@ -865,12 +849,6 @@ al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
-
-al_str(X) when is_integer(X) -> integer_to_list(X);
-al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
-al_str(X) when is_atom(X) -> atom_to_list(X);
-al_str(X) when is_list(X) -> X;
-al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_int(X) when is_integer(X) -> X;
 al_int(X) when is_float(X) -> trunc(X);

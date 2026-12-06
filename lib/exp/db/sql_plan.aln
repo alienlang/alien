@@ -233,13 +233,14 @@
   (def- id-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (id-ch-p (byte s i))) (id-end s (fx+ i 1) n) i))
 
-  ;; True when s is a non-empty signed integer literal.
+  ;; True when s is a non-empty signed 61-bit-safe integer literal (<= 18 digits).
   (def- int-lit-p ((s str)) -> bool
     (let ((n (len s)))
       (if (fx= n 0)
         nil
-        (let ((st-i (if (fx= (byte s 0) 45) 1 0)))
-          (and (fx< st-i n) (digits-loop s st-i n))))))
+        (let* ((st-i (if (fx= (byte s 0) 45) 1 0))
+               (dlen (fx- n st-i)))
+          (and (fx> dlen 0) (fx<= dlen 18) (digits-loop s st-i n))))))
 
   ;; True when all bytes in s[i..n) are ASCII digits.
   (def- digits-loop ((s str) (i i64) (n i64)) -> bool
@@ -366,6 +367,7 @@
           (t nil)))))
 
   ;; Estimate selectivity in (0.0, 1.0] for predicate pr using column NDV / min-max stats.
+  ;; Uses f64 differences to avoid 61-bit fixnum overflow on wide signed ranges.
   (def- pred-selectivity ((pr SimplePred) (ts TableStats)) -> f64
     (let* ((cs (get (tablestats-col-stats ts) (simplepred-col pr)))
            (op (simplepred-op pr)))
@@ -379,20 +381,30 @@
            ((dbt/DbInt mn)
             (match (colstats-max-val cs)
               ((dbt/DbInt mx)
-               (let ((span (fx- mx mn))
-                     (v (simplepred-ival pr)))
+               (let ((span (f64- (f64 mx) (f64 mn)))
+                     (vf (f64 (simplepred-ival pr))))
                  (cond
-                   ((fx<= span 0) 0.5)
+                   ((not (f64> span 0.0)) 0.5)
                    ((or (equal op ">") (equal op ">="))
-                    (let ((rem (fx- mx v)))
-                      (cond ((fx<= rem 0) 0.01) ((fx>= rem span) 1.0) (t (f64/ (f64 rem) (f64 span))))))
+                    (let ((rem (f64- (f64 mx) vf)))
+                      (cond ((not (f64> rem 0.0)) 0.01) ((not (f64< rem span)) 1.0) (t (f64/ rem span)))))
                    ((or (equal op "<") (equal op "<="))
-                    (let ((rem (fx- v mn)))
-                      (cond ((fx<= rem 0) 0.01) ((fx>= rem span) 1.0) (t (f64/ (f64 rem) (f64 span))))))
+                    (let ((rem (f64- vf (f64 mn))))
+                      (cond ((not (f64> rem 0.0)) 0.01) ((not (f64< rem span)) 1.0) (t (f64/ rem span)))))
                    (t 0.35))))
               (_ 0.35)))
            (_ 0.35)))
         (t 0.35))))
+
+  ;; Clamp an estimated row count from f64 into safe [0, 2^60-1] i64 range (0 when base <= 0).
+  (def- clamp-est-rows ((sel f64) (base-rows i64)) -> i64
+    (if (fx<= base-rows 0)
+      0
+      (let ((rf (f64* sel (f64 base-rows))))
+        (cond
+          ((not (f64> rf 1.0)) 1)
+          ((f64> rf 1152921504606846848.0) 1152921504606846975)
+          (t (f64->int rf))))))
 
   ;; Choose the cheapest single-table access path for table tname given predicates and cold zones.
   (def- pick-best-scan-loop ((preds (list SimplePred)) (ts TableStats)
@@ -414,9 +426,9 @@
                  ((not (null cz))
                   (let* ((pruned (zone-pruned-p pr (coldzoneinfo-min-i64 cz) (coldzoneinfo-max-i64 cz)))
                          (sel (if pruned 0.0 (pred-selectivity pr ts)))
-                         (er (if pruned 0 (let ((r (int (f64* sel (f64 (coldzoneinfo-nrows cz))))))
-                                            (if (fx< r 1) 1 r))))
-                         (cost (if pruned 0.05 (f64* 0.25 (f64 (coldzoneinfo-nrows cz))))))
+                         (cnr (if (fx< (coldzoneinfo-nrows cz) 0) 0 (coldzoneinfo-nrows cz)))
+                         (er (if pruned 0 (clamp-est-rows sel cnr)))
+                         (cost (if pruned 0.05 (f64* 0.25 (f64 cnr)))))
                     (PlanColdZoneScan tname col (coldzoneinfo-seg-path cz) pruned er cost)))
                  ;; 3. B+Tree ordered or hash secondary index scan
                  ((or (has (tablestats-ord-idxs ts) col)
@@ -425,7 +437,7 @@
                                   (get (tablestats-ord-idxs ts) col)
                                   (get (tablestats-hash-idxs ts) col)))
                          (sel (pred-selectivity pr ts))
-                         (er (let ((r (int (f64* sel (f64 nrows))))) (if (fx< r 1) 1 r)))
+                         (er (clamp-est-rows sel nrows))
                          (cost (f64+ (approx-log2 nrows 0) (f64* (f64 er) 0.45))))
                     (PlanBtreeRangeScan tname iname col (cat col " " op " " (simplepred-rhs pr)) er cost)))
                  (t best)))
@@ -538,9 +550,14 @@
       (bytes-concat acc)
       (indent-str (fx- depth 1) (cons "  " acc))))
 
-  ;; Format a floating-point cost with 2 decimal places (e.g. 12.34).
+  ;; Format a floating-point cost with 2 decimal places (e.g. 12.34), clamped against negative/overflow.
   (def- fmt-cost ((c f64)) -> str
-    (let* ((scaled (int (f64+ (f64* c 100.0) 0.5)))
+    (let* ((clamped
+             (cond
+               ((or (not (dbt/db-f64-finite-p c)) (f64< c 0.0)) 0.0)
+               ((f64> c 9000000000000000.0) 9000000000000000.0)
+               (t c)))
+           (scaled (f64->int (f64+ (f64* clamped 100.0) 0.5)))
            (whole (fx/ scaled 100))
            (frac (fxmod scaled 100)))
       (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac)))))

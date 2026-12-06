@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AlienOS: Zero-Server WebAssembly Microkernel Demo</title>
+  <link rel="stylesheet" href="./os_demo.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>AlienOS</h1>
+      <span class="badge">wasm32-web · pure Alien microkernel · 0 server</span>
+    </div>
+    <div id="stats-bar" class="stats-bar">Booting alien_os.wasm...</div>
+  </header>
+
+  <section class="scenarios">
+    <button data-tab="frames" data-cmds="uam-demo">Linear IPC + UAM Trap</button>
+    <button class="danger" data-tab="domains" data-cmds="crash nic">Crash NIC Driver (Supervisor Restart)</button>
+    <button data-tab="caps" data-cmds="grant c1 sandbox 3;; check-cap c8 2;; revoke-obj o1;; check-cap c8 1">Cap Attenuation + O(1) Revoke-All</button>
+    <button data-tab="domains" data-cmds="write /etc/motd sandbox pwned;; cat /etc/motd sandbox">Sandbox Write Denied (Cap Check)</button>
+    <button data-tab="audit" data-cmds="mir-demo jtbl-ok;; mir-demo jtbl-test-ri;; mir-demo rt-pal-mprotect;; mir-demo staged-overrun">MIR V1 Policy Simulation</button>
+    <button data-tab="domains" data-cmds="reset">Reboot OS</button>
+  </section>
+
+  <main class="main-grid">
+    <section class="terminal-pane">
+      <div id="term-output" class="term-output"></div>
+      <div class="term-input-row">
+        <span class="prompt">alien-os&gt;</span>
+        <input id="cmd-input" type="text" placeholder="Type 'help', 'ps', 'caps', 'uam-demo', 'crash nic', 'mir-demo'..." autocomplete="off" />
+      </div>
+    </section>
+
+    <aside class="inspector-pane">
+      <nav class="tabs">
+        <button class="active" data-tab="domains">Domains &amp; FS</button>
+        <button data-tab="caps">Capabilities</button>
+        <button data-tab="frames">Frames &amp; IPC</button>
+        <button data-tab="audit">Audit Log</button>
+      </nav>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </main>
+
+  <script type="module" src="./os_demo.mjs"></script>
+</body>
+</html>

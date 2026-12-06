@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -292,6 +292,12 @@ func xaAirRtW1nData() any {
 			"rt_d_msg_f64_int",
 			"string",
 			"f64->int: value is NaN, infinite, or outside the 64-bit integer range\n",
+		},
+		[]any{
+			alSym("data"),
+			"rt_d_msg_bits_f64",
+			"string",
+			"bits->f64 expects an integer from 0 to 18446744073709551615\n",
 		},
 		[]any{alSym("data"), "rt_d_nan", "string", "nan"},
 		[]any{alSym("data"), "rt_d_inf", "string", "inf"},
@@ -6561,11 +6567,226 @@ func xaAirRtW1nFltPart10() any {
 	}
 }
 
+// Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+// below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+// pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+// local
+func xaAirRtW1nBitsRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_b_f64_to_bits",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 5},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_err_not_f64", alSym("w")},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("!="),
+						[]any{
+							alSym("and"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
+								0,
+							},
+							248,
+						},
+						216,
+					},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_err_not_f64", alSym("w")},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("u"),
+							alSym("i64"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
+								8,
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), []any{alSym("shr"), alSym("u"), 60}, 0},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("u"), 3}}},
+					},
+					[]any{alSym("tailcall"), "rt_w1d_alloc_big2", 1, alSym("u")},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_bits_to_f64",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}},
+					[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("w"), 0},
+							[]any{alSym("tailcall"), "rt_w1n_err_bits_f64"},
+						},
+						[]any{
+							alSym("tailcall"),
+							"rt_f64_box",
+							[]any{alSym("bits->f64"), []any{alSym("sar"), alSym("w"), 3}},
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 6},
+					[]any{alSym("tailcall"), "rt_w1n_bits_f64_big", alSym("x")},
+				},
+				[]any{alSym("call-void"), "rt_err_not_num"},
+				[]any{alSym("ret"), []any{nil}},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1n_bits_f64_big",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("obj"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("x")}, 6}},
+					[]any{
+						alSym("sign"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+					},
+					[]any{
+						alSym("nl"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 16},
+					},
+					[]any{alSym("lp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("obj"), 24}}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym(">"), alSym("nl"), 0},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("zext"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i32"),
+									alSym("lp"),
+									[]any{alSym("*"), []any{alSym("-"), alSym("nl"), 1}, 4},
+								},
+							},
+							0,
+						},
+						[]any{alSym("break")},
+						[]any{alSym("set!"), alSym("nl"), []any{alSym("-"), alSym("nl"), 1}},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("nl"), 2},
+					[]any{alSym("tailcall"), "rt_w1n_err_bits_f64"},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), alSym("sign"), 0},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("nl"), 0},
+						[]any{alSym("tailcall"), "rt_w1n_err_bits_f64"},
+					},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{
+							alSym("lo"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{alSym(">="), alSym("nl"), 1},
+								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("lp"), 0}},
+								0,
+							},
+						},
+						[]any{
+							alSym("hi"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{alSym(">="), alSym("nl"), 2},
+								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("lp"), 4}},
+								0,
+							},
+						},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_f64_box",
+						[]any{alSym("bits->f64"), []any{alSym("or"), alSym("lo"), []any{alSym("shl"), alSym("hi"), 32}}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1n_err_bits_f64",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_msg_bits_f64"}},
+			[]any{alSym("ret"), []any{nil}},
+		},
+	}
+}
+
 // Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
-// the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+// the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+// canonical runtime order.
 // local
 func xaAirRtW1nFltRoutines() any {
-	__th_1 := xaAirRtW1nFltPart10()
+	__th_1 := xaAppendFast(xaAirRtW1nFltPart10(), xaAirRtW1nBitsRoutines())
 	__th_2 := xaAppendFast(xaAirRtW1nFltPart9(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtW1nFltPart8(), __th_2)
 	__th_4 := xaAppendFast(xaAirRtW1nFltPart7(), __th_3)

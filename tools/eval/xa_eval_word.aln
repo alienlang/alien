@@ -1,5 +1,5 @@
 ;;; tools/eval/xa_eval_word.aln -- alien-eval handlers for the word-access, multiply-high, float-load, f64-vec-make,
-;;; vec-make, ASCII case and range-hash builtins.
+;;; vec-make, ASCII case, range-hash and IEEE-754 bit-cast builtins.
 ;;; The string word loads check the string and offset before calling the native builtin, so they raise the
 ;;; compiled-code errors ("Expected string", "Index out of bounds"); `fxmulhi` checks fixnum operands like `fxxor`;
 ;;; the strbuf integer and float appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their
@@ -48,6 +48,14 @@
 ;; ASCII-only lowercase map.
 (xae-def-b xae-b-bytes-ascii-downcase "bytes-ascii-downcase" bytes-ascii-downcase str)
 
+;; The unsigned IEEE-754 bit pattern of an f64 and its inverse over [0, 2^64 - 1]. `f64->bits` checks its argument as
+;; compiled code does ("expected an f64 value, got <type>", naming the evaluator value's source type rather than its
+;; internal representation); the native builtins raise the other compiled-code errors ("Expected integer" and the
+;; bits->f64 range error), which the xa-try guard of xae-dispatch-builtin turns into evaluator errors.
+(xae-def-b xae-b-f64-to-bits "f64->bits" f64->bits f64)
+;; Inverse bit cast: the f64 whose pattern is an exact integer in [0, 2^64 - 1].
+(xae-def-b xae-b-bits-to-f64 "bits->f64" bits->f64 any)
+
 ;; XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 ;; builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
 ;; compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
@@ -65,7 +73,7 @@
     '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
       bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
-      bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32!)))
+      bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -91,4 +99,6 @@
     (bytes-xxh64-low (xae-b-bytes-xxh arg-vals "bytes-xxh64-low" 'low))
     (strbuf-push-f64! (xae-b-strbuf-push-f64 arg-vals genv))
     (strbuf-push-f32! (xae-b-strbuf-push-f32 arg-vals genv))
+    (f64->bits (xae-b-f64-to-bits arg-vals genv))
+    (bits->f64 (xae-b-bits-to-f64 arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

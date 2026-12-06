@@ -360,9 +360,41 @@
       (chk "w4-csrf-form-subtype-suffix-403" (fx= (funcall post "application/x-www-form-urlencodedX") 403))
       (chk "w4-csrf-form-json-403" (fx= (funcall post "application/json") 403)))))
 
+;; 9. M4 audit: strict JOSE parsing and canonical encodings. A non-canonical base64url signature, a lowercase alg,
+;; duplicate or string-typed claims and a forged MAC over a re-encoded payload are all rejected; an unknown header
+;; field (kid) never selects a key.
+(def- test-m4-jwt-strict () -> bool
+  (let* ((secret "0123456789abcdef0123456789abcdef")
+         (claims "{\"exp\":2000}")
+         (tok (match (auth/jwt-sign-hs256 secret claims) ((res/Ok tk) tk) ((res/Err e) (error e))))
+         (n (len tok))
+         (alt (cat (sub tok 0 (fx- n 1)) (bytes-byte (fx+ (byte tok (fx- n 1)) 1))))
+         (hdr (sub tok 0 (bytes-find-byte tok 0 46)))
+         (mint (lambda ((h str) (payload str)) -> str
+                 (let ((inp (cat h "." (crypto/base64url-nopad-encode payload))))
+                   (cat inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret inp))))))
+         (err-p (lambda ((tk str)) -> bool (match (auth/jwt-verify-hs256 secret tk 1500 nil nil) ((res/Err _) t) (_ nil)))))
+    (and
+      (chk "m4-jwt-noncanonical-sig-b64" (funcall err-p alt))
+      (chk "m4-jwt-lowercase-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"hs256\"}") claims)))
+      (chk "m4-jwt-duplicate-exp" (funcall err-p (funcall mint hdr "{\"exp\":2000,\"exp\":9999999999}")))
+      (chk "m4-jwt-string-exp" (funcall err-p (funcall mint hdr "{\"exp\":\"9999999999\"}")))
+      (chk "m4-jwt-crit-header" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"crit\":[\"x\"]}") claims)))
+      (chk "m4-jwt-kid-ignored-same-key"
+        (match (auth/jwt-verify-hs256 secret (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"kid\":\"../k\"}") claims)
+                 1500 nil nil)
+          ((res/Ok p) (equal p claims)) (_ nil)))
+      (chk "m4-jwt-other-key-rejected"
+        (match (auth/jwt-verify-hs256 "fedcba9876543210fedcba9876543210" tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+      (chk "m4-csrf-noncanonical-mac"
+        (let* ((ctok (match (auth/csrf-token-make secret "s" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ "")))
+               (m (len ctok))
+               (bad (cat (sub ctok 0 (fx- m 1)) (bytes-byte (fx+ (byte ctok (fx- m 1)) 1)))))
+          (and (auth/csrf-verify secret "s" ctok ctok) (not (auth/csrf-verify secret "s" bad bad))))))))
+
 ;; Run all exp.web.auth tests.
 (def main () -> i64
   (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter)
-           (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct))
+           (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct) (test-m4-jwt-strict))
     0
     1))

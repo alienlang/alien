@@ -113,6 +113,8 @@ def xa_acr_p_hook_info(nm):
             return ["rt_acr_tcp_sendfile", ["io", "fs-ro"], 3]
         elif al_equal(b, "__acr_rt_tcp_close"):
             return ["rt_acr_tcp_close", "io", 1]
+        elif al_equal(b, "__acr_rt_tcp_owner_cas"):
+            return ["rt_acr_tcp_owner_cas", "io", 4]
         elif al_equal(b, "__acr_rt_tcp6_listen"):
             return ["rt_acr_tcp6_listen", "io", 1]
         elif al_equal(b, "__acr_rt_tcp6_listen_reuseport"):

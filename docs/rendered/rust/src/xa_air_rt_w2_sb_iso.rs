@@ -799,44 +799,48 @@ fn xa_air_rt_w2s_guard_part_03() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
-            vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
                 sym("let"),
-                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                vec![vec![sym("av"), sym("i64"), vec![sym("ptr->i64"), sym("argv")]]],
+                vec![sym("call-void"), "rt_restore_heap_regs"],
                 vec![
-                    sym("if"),
-                    vec![sym("=="), sym("sb"), 0],
-                    vec![sym("tailcall"), "rt_w2s_error_uncaught", sym("argc"), sym("argv")]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("<="), sym("argc"), 0],
-                    vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_msg_error"]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym(">"), sym("argc"), 1],
-                    vec![sym("tailcall"), "rt_w2s_error_join_fatal", sym("argc"), sym("argv")]
-                ],
-                vec![
-                    sym("let*"),
-                    vec![
-                        vec![sym("msg"), sym("val"), vec![sym("load"), sym("val"), sym("argv"), 0]],
-                        vec![sym("tg"), sym("i64"), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7]]
-                    ],
-                    vec![sym("if"), vec![sym("=="), sym("tg"), 2], vec![sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                    sym("let"),
+                    vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
                     vec![
                         sym("if"),
-                        vec![
-                            sym("and"),
-                            vec![sym("=="), sym("sb"), 2],
-                            vec![sym("!="), sym("tg"), 0],
-                            vec![sym("!="), sym("tg"), 3],
-                            vec![sym("!="), sym("tg"), 7]
-                        ],
-                        vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_sb_err"]]
+                        vec![sym("=="), sym("sb"), 0],
+                        vec![sym("tailcall"), "rt_w2s_error_uncaught", sym("argc"), vec![sym("i64->ptr"), sym("av")]]
                     ],
-                    vec![sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                    vec![
+                        sym("if"),
+                        vec![sym("<="), sym("argc"), 0],
+                        vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_msg_error"]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("argc"), 1],
+                        vec![sym("tailcall"), "rt_w2s_error_join_fatal", sym("argc"), vec![sym("i64->ptr"), sym("av")]]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("msg"), sym("val"), vec![sym("load"), sym("val"), vec![sym("i64->ptr"), sym("av")], 0]],
+                            vec![sym("tg"), sym("i64"), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7]]
+                        ],
+                        vec![sym("if"), vec![sym("=="), sym("tg"), 2], vec![sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("=="), sym("sb"), 2],
+                                vec![sym("!="), sym("tg"), 0],
+                                vec![sym("!="), sym("tg"), 3],
+                                vec![sym("!="), sym("tg"), 7]
+                            ],
+                            vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_sb_err"]]
+                        ],
+                        vec![sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                    ]
                 ]
             ]
         ],

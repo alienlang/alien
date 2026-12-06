@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_check_inst_bounds/6, xav_amir_check_bounds_loop/6, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/11, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/16, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_root_word_store_err/4]).
+-export([xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/11, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_compute_nhr_set/2, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/7, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/16, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_root_word_store_err/4]).
 
 %% True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 %% `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
@@ -749,9 +749,9 @@ xav_amir_rt_data_lbl_p(Lbl) ->
 
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
 %% FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
-%% `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
-% -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set(), xai_str_set()) -> any().
-xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
+%% `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls); `strict-p` enables Tier B policy.
+% -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set(), xai_str_set(), boolean()) -> any().
+xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR instruction is not a list");
         false ->
@@ -944,7 +944,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
                                                                                                     true -> nil;
                                                                                                     false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rotate immediate out of 0..63 in op 183")
                                                                                                 end;
-                                                                                                false -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op, Alen)
+                                                                                                false -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen)
                                                                                             end
                                                                                         end
                                                                                     end
@@ -970,8 +970,8 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
 
 %% Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds.
 % local
-% -spec xav_amir_check_inst_labels(list(), string(), integer(), xai_str_set(), xai_str_set(), xai_str_set(), any(), integer()) -> any().
-xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op, Alen) ->
+% -spec xav_amir_check_inst_labels(list(), string(), integer(), xai_str_set(), xai_str_set(), xai_str_set(), boolean(), any(), integer()) -> any().
+xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen) ->
     case ((Op =:= 0) andalso (Alen =:= 2) andalso al_truthy(xav_amir_rt_reserved_lbl_p(al_nth(1, Ins)))) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden label definition in a runtime-reserved namespace: " ++ al_str(al_nth(1, Ins)));
         false -> case ((Op =:= 0) andalso
@@ -998,7 +998,17 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op,
                                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rip-relative reference to another function's internal code label: " ++ al_str(al_nth(2, Ins)));
                                 false -> case (not al_truthy(xav_amir_lrip_lbl_ok_p(al_nth(2, Ins), LocalLbls, FnEntries, CodeLbls))) of
                                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden lea-rip of a label outside the user code and static data namespaces: " ++ al_str(al_nth(2, Ins)));
-                                    false -> nil
+                                    false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(al_nth(2, Ins))))) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden lea-rip of effectful builtin closure under --strict-unpriv: " ++ al_str(al_nth(2, Ins)));
+                                        false -> case (al_truthy(StrictP) andalso
+                                            is_list(al_nth(2, Ins)) andalso
+                                            (al_truthy(xav_amir_user_ns_p(al_nth(2, Ins), "xfn_")) orelse
+                                                al_truthy(xav_amir_user_ns_p(al_nth(2, Ins), "xfn:"))) andalso
+                                            (not maps:is_key(xav_lbl_key(al_nth(2, Ins)), FnEntries))) of
+                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit lea-rip under --strict-unpriv: " ++ al_str(al_nth(2, Ins)));
+                                            false -> nil
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1038,7 +1048,13 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op,
                                                     (maps:is_key(K, CodeLbls) andalso (not maps:is_key(K, FnEntries)))
                                                 end) orelse
                                                 al_truthy(xav_amir_forbid_lrip_p(al_nth(1, Ins), LocalLbls)) orelse
-                                                (not al_truthy(xav_amir_lrip_lbl_ok_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))))) of
+                                                (not al_truthy(xav_amir_lrip_lbl_ok_p(al_nth(1, Ins), LocalLbls, FnEntries, CodeLbls))) orelse
+                                                (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(al_nth(1, Ins))))) orelse
+                                                (al_truthy(StrictP) andalso
+                                                    is_list(al_nth(1, Ins)) andalso
+                                                    (al_truthy(xav_amir_user_ns_p(al_nth(1, Ins), "xfn_")) orelse
+                                                        al_truthy(xav_amir_user_ns_p(al_nth(1, Ins), "xfn:"))) andalso
+                                                    (not maps:is_key(xav_lbl_key(al_nth(1, Ins)), FnEntries))))) of
                                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": quad-label data word names a non-entry code label or forbidden runtime label: " ++ al_str(al_nth(1, Ins)));
                                             false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
                                                 (Alen =:= 2) andalso
@@ -1048,7 +1064,50 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op,
                                                     (Alen =:= 2) andalso
                                                     al_truthy(xav_amir_rt_data_lbl_p(al_nth(1, Ins)))) of
                                                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to a runtime data label: " ++ al_str(al_nth(1, Ins)));
-                                                    false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                    false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                                                        (Alen =:= 2) andalso
+                                                        is_list(al_nth(1, Ins)) andalso
+                                                        al_truthy(xav_str_starts_with_p(al_nth(1, Ins), "rt_")) andalso
+                                                        (not al_truthy(xav_amir_rt_callable_p(al_nth(1, Ins))))) of
+                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden branch/call to non-user-callable runtime routine: " ++ al_str(al_nth(1, Ins)));
+                                                        false -> case (al_truthy(StrictP) andalso
+                                                            ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                                                            (Alen =:= 2) andalso
+                                                            is_list(al_nth(1, Ins)) andalso
+                                                            al_truthy(xav_str_starts_with_p(al_nth(1, Ins), "rt_")) andalso
+                                                            (not al_truthy(xav_amir_rt_strict_unpriv_p(al_nth(1, Ins))))) of
+                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden effectful runtime routine under --strict-unpriv: " ++ al_str(al_nth(1, Ins)));
+                                                            false -> case (al_truthy(StrictP) andalso
+                                                                ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso
+                                                                (Alen =:= 2) andalso
+                                                                is_list(al_nth(1, Ins)) andalso
+                                                                (al_truthy(xav_amir_user_ns_p(al_nth(1, Ins), "xfn_")) orelse
+                                                                    al_truthy(xav_amir_user_ns_p(al_nth(1, Ins), "xfn:"))) andalso
+                                                                (not maps:is_key(xav_lbl_key(al_nth(1, Ins)), FnEntries))) of
+                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit call/jump under --strict-unpriv: " ++ al_str(al_nth(1, Ins)));
+                                                                false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
+                                                                    (Alen =:= 3) andalso
+                                                                    is_list(al_nth(2, Ins)) andalso
+                                                                    al_truthy(xav_str_starts_with_p(al_nth(2, Ins), "rt_")) andalso
+                                                                    (not al_truthy(case al_truthy(StrictP) of
+                                                                        true -> xav_amir_rt_strict_unpriv_p(al_nth(2, Ins));
+                                                                        false -> xav_amir_rt_callable_p(al_nth(2, Ins))
+                                                                    end))) of
+                                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden conditional branch to non-user-callable runtime routine: " ++ al_str(al_nth(2, Ins)));
+                                                                    false -> case (al_truthy(StrictP) andalso
+                                                                        ((Op =:= 5) orelse (Op =:= 6)) andalso
+                                                                        (Alen =:= 3) andalso
+                                                                        is_list(al_nth(2, Ins)) andalso
+                                                                        (al_truthy(xav_amir_user_ns_p(al_nth(2, Ins), "xfn_")) orelse
+                                                                            al_truthy(xav_amir_user_ns_p(al_nth(2, Ins), "xfn:"))) andalso
+                                                                        (not maps:is_key(xav_lbl_key(al_nth(2, Ins)), FnEntries))) of
+                                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit conditional branch under --strict-unpriv: " ++ al_str(al_nth(2, Ins)));
+                                                                        false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -1063,12 +1122,12 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op,
     end.
 
 %% Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-% -spec xav_amir_check_bounds_loop(list(), integer(), string(), xai_str_set(), xai_str_set(), xai_str_set()) -> any().
-xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls) ->
+% -spec xav_amir_check_bounds_loop(list(), integer(), string(), xai_str_set(), xai_str_set(), xai_str_set(), boolean()) -> any().
+xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, StrictP) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
         false ->
-            E = xav_amir_check_inst_bounds(al_car(Insts), FnName, Idx, LocalLbls, FnEntries, CodeLbls),
+            E = xav_amir_check_inst_bounds(al_car(Insts), FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP),
             case (not (E =:= nil orelse E =:= [])) of
                 true -> E;
                 false ->
@@ -1078,7 +1137,8 @@ xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls) -
                         FnName,
                         LocalLbls,
                         FnEntries,
-                        CodeLbls
+                        CodeLbls,
+                        StrictP
                     )
             end
     end.
@@ -3540,13 +3600,15 @@ xav_amir_handler_st(S, RspH, Rest) ->
     F0 = al_put(Fc, 36, (al_map_get_or(Fc, 36, 0) bor 2048)),
     F1 = xav_fpm_tc_taint_mask(xav_fpm_del_mask(F0, 3585), 1536, 0),
     F2 = xav_fpm_tc_taint_mask(xav_fpm_taint_mask(F1, 49160, 0), 49160, 0),
-    F3 = case (is_list(Rest) andalso Rest =/= []) of
-        true -> al_put(F2, 35, Rest);
-        false -> case maps:is_key(35, F2) of
-            true -> maps:remove(35, F2);
-            false -> F2
+    F3 = xav_ubnd_clear_all(
+        case (is_list(Rest) andalso Rest =/= []) of
+            true -> al_put(F2, 35, Rest);
+            false -> case maps:is_key(35, F2) of
+                true -> maps:remove(35, F2);
+                false -> F2
+            end
         end
-    end,
+    ),
     xav_amir_mk_st(
         RspH,
         al_nth(1, S),

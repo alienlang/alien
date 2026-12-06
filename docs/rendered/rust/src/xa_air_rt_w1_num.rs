@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -279,6 +279,12 @@ pub fn xa_air_rt_w1n_data() -> Val {
             "rt_d_msg_f64_int",
             "string",
             "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+        ],
+        vec![
+            sym("data"),
+            "rt_d_msg_bits_f64",
+            "string",
+            "bits->f64 expects an integer from 0 to 18446744073709551615\n"
         ],
         vec![sym("data"), "rt_d_nan", "string", "nan"],
         vec![sym("data"), "rt_d_inf", "string", "inf"],
@@ -5580,11 +5586,179 @@ fn xa_air_rt_w1n_flt_part_10() -> Val {
     ]
 }
 
+/// Wave 1 IEEE-754 bit casts, both pure: `f64->bits` returns the unsigned 64-bit pattern of an f64 exactly (a fixnum
+/// below 2^60, else a two-limb BigInt) and `bits->f64` takes any exact integer in [0, 2^64 - 1] back to the f64 with that
+/// pattern, so every pattern (signed zeros, subnormals, infinities, NaN payloads) round-trips bit for bit.
+// local
+fn xa_air_rt_w1n_bits_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_f64_to_bits",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("w"), 7], 5],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_f64", sym("w")], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("!="),
+                        vec![
+                            sym("and"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 0],
+                            248
+                        ],
+                        216
+                    ],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_f64", sym("w")], vec![sym("ret"), vec![None]]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("u"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 8]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), vec![sym("shr"), sym("u"), 60], 0],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("u"), 3]]]
+                    ],
+                    vec![sym("tailcall"), "rt_w1d_alloc_big2", 1, sym("u")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_bits_to_f64",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]],
+                    vec![sym("tg"), sym("i64"), vec![sym("and"), sym("w"), 7]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("tg"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("if"), vec![sym("<"), sym("w"), 0], vec![sym("tailcall"), "rt_w1n_err_bits_f64"]],
+                        vec![sym("tailcall"), "rt_f64_box", vec![sym("bits->f64"), vec![sym("sar"), sym("w"), 3]]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("tg"), 6],
+                    vec![sym("tailcall"), "rt_w1n_bits_f64_big", sym("x")]
+                ],
+                vec![sym("call-void"), "rt_err_not_num"],
+                vec![sym("ret"), vec![None]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_bits_f64_big",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("obj"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("x")], 6]],
+                    vec![sym("sign"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8]],
+                    vec![sym("nl"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 16]],
+                    vec![sym("lp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 24]]]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym(">"), sym("nl"), 0],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![
+                                sym("zext"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i32"), sym("lp"), vec![sym("*"), vec![sym("-"), sym("nl"), 1], 4]]
+                            ],
+                            0
+                        ],
+                        vec![sym("break")],
+                        vec![sym("set!"), sym("nl"), vec![sym("-"), sym("nl"), 1]]
+                    ]
+                ],
+                vec![sym("if"), vec![sym(">"), sym("nl"), 2], vec![sym("tailcall"), "rt_w1n_err_bits_f64"]],
+                vec![
+                    sym("if"),
+                    vec![sym("<"), sym("sign"), 0],
+                    vec![sym("if"), vec![sym(">"), sym("nl"), 0], vec![sym("tailcall"), "rt_w1n_err_bits_f64"]]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![
+                            sym("lo"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("nl"), 1],
+                                vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("lp"), 0]],
+                                0
+                            ]
+                        ],
+                        vec![
+                            sym("hi"),
+                            sym("i64"),
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("nl"), 2],
+                                vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("lp"), 4]],
+                                0
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("tailcall"),
+                        "rt_f64_box",
+                        vec![sym("bits->f64"), vec![sym("or"), sym("lo"), vec![sym("shl"), sym("hi"), 32]]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_err_bits_f64",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_msg_bits_f64"]],
+            vec![sym("ret"), vec![None]]
+        ]
+    ]
+}
+
 /// Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
-/// the Eisel-Lemire and exact decimal parsers and raw struct field accessors, in their canonical runtime order.
+/// the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
+/// canonical runtime order.
 // local
 fn xa_air_rt_w1n_flt_routines() -> Val {
-    let __th_1 = xa_air_rt_w1n_flt_part_10();
+    let __th_1 = xa_append_fast(xa_air_rt_w1n_flt_part_10(), xa_air_rt_w1n_bits_routines());
     let __th_2 = xa_append_fast(xa_air_rt_w1n_flt_part_9(), __th_1);
     let __th_3 = xa_append_fast(xa_air_rt_w1n_flt_part_8(), __th_2);
     let __th_4 = xa_append_fast(xa_air_rt_w1n_flt_part_7(), __th_3);

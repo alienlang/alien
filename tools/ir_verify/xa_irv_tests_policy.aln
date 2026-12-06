@@ -1,0 +1,305 @@
+;;; ============================================================================
+;;; Section 10b: Phase V1 MIR Policy Positive & Negative Self-Test Suite
+;;; ============================================================================
+;;; Covers V1.1 (jump-table ordered slot span + unsigned bounds tracking across
+;;; cmp+jae/ja/jb/be/e, and-ri, shr-ri, movzx-rb, mov-ri, and fail-closed
+;;; rejection of test-ri, sar-ri, shl-ri, signed jge, non-adjacent cmp, OOB
+;;; span, and missing metadata) and V1.2 (Tier A rt_* allowlist, Tier B
+;;; --strict-unpriv FFI/IO/closure rejection, and intra-procedural argument
+;;; provenance + staged-array footprint checks).
+
+;; Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`.
+(def- xav-pol-jtbl-dump ((fname str) (ngc i64) (insts list) (jtbls list)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil (list (list fname ngc 80 t insts jtbls))))
+
+;; Build a 5-element MIR dump fixture (no jump-table metadata).
+(def- xav-pol-dump ((fname str) (ngc i64) (insts list)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil (list (list fname ngc 80 t insts))))
+
+;; Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
+(def- xav-pol-pos-cases () -> list
+  (list
+    ;; P1: cmp+jae proven 0 <= rax < 2 into 2-slot jump table
+    (list "v1-pos-jtbl-cmp-jae" t
+      (xav-pol-jtbl-dump "xfn_v1p1" 0
+        (list (list 0 "xfn_v1p1") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 2) (list 5 "ae" "xjtd_v1p1")
+              (list 15 11 "xjtbl_v1p1") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1p1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1p1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1p1" "xjta_v1p1" "xjtd_v1p1"))))
+    ;; P2: and-ri (op 31) mask=3 proves 0 <= rax < 4 into 4-slot jump table (with duplicate default slots)
+    (list "v1-pos-jtbl-and-mask" t
+      (xav-pol-jtbl-dump "xfn_v1p2" 0
+        (list (list 0 "xfn_v1p2") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 31 0 3) (list 15 11 "xjtbl_v1p2") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1p2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1p2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1p2" "xjta_v1p2" "xjtd_v1p2" "xjtd_v1p2" "xjtd_v1p2"))))
+    ;; P3: shr-ri (op 35) logical right shift by 63 proves 0 <= rax < 2 into 2-slot jump table
+    (list "v1-pos-jtbl-shr-63" t
+      (xav-pol-jtbl-dump "xfn_v1p3" 0
+        (list (list 0 "xfn_v1p3") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 35 0 63) (list 15 11 "xjtbl_v1p3") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1p3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1p3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1p3" "xjta_v1p3" "xjtd_v1p3"))))
+    ;; P4: valid staged-array call to rt_b_vec (argc=2, argv=rbp-24 inside 2-slot window [rbp-24..rbp-8))
+    (list "v1-pos-staged-vec-window" t
+      (xav-pol-dump "xfn_v1p4" 2
+        (list (list 0 "xfn_v1p4") (list 18 5) (list 1 5 4) (list 20 2) (list 12 4 16)
+              (list 142 5 -16 7) (list 142 5 -24 7)
+              (list 4 7 2) (list 14 6 5 -24) (list 9 "rt_b_vec")
+              (list 1 4 5) (list 19 5) (list 21))))
+    ;; P5: pure builtin closure rt_clo_car allowed under --strict-unpriv
+    (list "v1-pos-strict-pure-clo" t
+      (xav-pol-dump "xfn_v1p5" 0
+        (list (list 0 "xfn_v1p5") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 15 0 "rt_clo_car") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21))))
+    ;; P6: FFI builtin rt_ffi_read_u8 allowed under Tier A (strict=nil), tested rejected under Tier B below
+    (list "v1-pos-tierA-ffi" nil
+      (xav-pol-dump "xfn_v1p6" 0
+        (list (list 0 "xfn_v1p6") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
+              (list 1 4 5) (list 19 5) (list 21))))))
+
+;; Negative Phase V1.1 jump-table bounds fixtures: `(name strict-only-p dump expected-substr)`.
+(def- xav-pol-neg-jtbl-cases () -> list
+  (list
+    ;; N1: test-ri (op 13) is flag-only and MUST NOT grant an upper bound (Codex/Opus/Neon #1 PoC)
+    (list "v1-neg-jtbl-test-ri" nil
+      (xav-pol-jtbl-dump "xfn_v1n1" 0
+        (list (list 0 "xfn_v1n1") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 13 0 1) (list 15 11 "xjtbl_v1n1") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n1" "xjta_v1n1" "xjtd_v1n1")))
+      "not proven in [0, 2)")
+    ;; N2: sar-ri (op 36) sign-extends negative values and MUST NOT grant an unsigned bound
+    (list "v1-neg-jtbl-sar-ri" nil
+      (xav-pol-jtbl-dump "xfn_v1n2" 0
+        (list (list 0 "xfn_v1n2") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 36 0 63) (list 15 11 "xjtbl_v1n2") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n2" "xjta_v1n2" "xjtd_v1n2")))
+      "not proven in [0, 2)")
+    ;; N3: signed jge ("ge") allows negative values (>= 2^63 unsigned) -> MUST reject
+    (list "v1-neg-jtbl-signed-jge" nil
+      (xav-pol-jtbl-dump "xfn_v1n3" 0
+        (list (list 0 "xfn_v1n3") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 2) (list 5 "ge" "xjtd_v1n3")
+              (list 15 11 "xjtbl_v1n3") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n3" "xjta_v1n3" "xjtd_v1n3")))
+      "not proven in [0, 2)")
+    ;; N4: off-by-one cmp idx, 3; jae into 2-slot table -> bound 3 > span 2
+    (list "v1-neg-jtbl-oob-span" nil
+      (xav-pol-jtbl-dump "xfn_v1n4" 0
+        (list (list 0 "xfn_v1n4") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 3) (list 5 "ae" "xjtd_v1n4")
+              (list 15 11 "xjtbl_v1n4") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n4") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n4") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n4" "xjta_v1n4" "xjtd_v1n4")))
+      "exceeds table span 2")
+    ;; N5: non-adjacent cmp + clobber mov before jae -> MUST NOT refine bound (Opus #5 PoC)
+    (list "v1-neg-jtbl-nonadj-cmp" nil
+      (xav-pol-jtbl-dump "xfn_v1n5" 0
+        (list (list 0 "xfn_v1n5") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 2) (list 1 0 3) (list 5 "ae" "xjtd_v1n5")
+              (list 15 11 "xjtbl_v1n5") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n5") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n5") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n5" "xjta_v1n5" "xjtd_v1n5")))
+      "not proven in [0, 2)")
+    ;; N6: and-ri mask=3 (bound 4) into 2-slot table -> exceeds span 2
+    (list "v1-neg-jtbl-and-too-wide" nil
+      (xav-pol-jtbl-dump "xfn_v1n6" 0
+        (list (list 0 "xfn_v1n6") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 31 0 3) (list 15 11 "xjtbl_v1n6") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n6") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v1n6") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v1n6" "xjta_v1n6" "xjtd_v1n6")))
+      "exceeds table span 2")
+    ;; N7: missing jump-table metadata (5-element dump) MUST fail closed
+    (list "v1-neg-jtbl-nometa-failclosed" nil
+      (xav-pol-dump "xfn_v1n7" 0
+        (list (list 0 "xfn_v1n7") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 0) (list 15 11 "xjtbl_v1n7") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v1n7") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "missing jump-table metadata")))
+
+;; Negative Phase V1.2 call.rt allowlist, --strict-unpriv, and argument provenance fixtures.
+(def- xav-pol-neg-call-cases () -> list
+  (list
+    ;; N8: raw PAL wrapper rt_pal_mprotect rejected in Tier A
+    (list "v1-neg-call-rt-pal-mprotect" nil
+      (xav-pol-dump "xfn_v1n8" 0
+        (list (list 0 "xfn_v1n8") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 0) (list 4 6 4096) (list 4 2 7) (list 9 "rt_pal_mprotect")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_pal_mprotect")
+    ;; N9: internal GC runner rt_gc_run rejected in Tier A
+    (list "v1-neg-call-rt-gc-run" nil
+      (xav-pol-dump "xfn_v1n9" 0
+        (list (list 0 "xfn_v1n9") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 9 "rt_gc_run") (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_gc_run")
+    ;; N10: internal ACR reactor routine rejected in Tier A
+    (list "v1-neg-call-rt-acr-reactor" nil
+      (xav-pol-dump "xfn_v1n10" 0
+        (list (list 0 "xfn_v1n10") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 9 "rt_acr_reactor_poll") (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_acr_reactor_poll")
+    ;; N11: Tier B --strict-unpriv rejects rt_ffi_read_u8
+    (list "v1-neg-strict-ffi" t
+      (xav-pol-dump "xfn_v1n11" 0
+        (list (list 0 "xfn_v1n11") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_read_u8")
+    ;; N12: Tier B --strict-unpriv rejects rt_b_write_file
+    (list "v1-neg-strict-write-file" t
+      (xav-pol-dump "xfn_v1n12" 0
+        (list (list 0 "xfn_v1n12") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 4 6 7) (list 9 "rt_b_write_file")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_write_file")
+    ;; N13: Tier B --strict-unpriv rejects materializing effectful builtin closure rt_clo_write_file (Codex HIGH!)
+    (list "v1-neg-strict-clo-write-file" t
+      (xav-pol-dump "xfn_v1n13" 0
+        (list (list 0 "xfn_v1n13") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 15 0 "rt_clo_write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_write_file")
+    ;; N14: TC pointer passed in rdi to rt_b_cons rejected
+    (list "v1-neg-prov-tc-to-cons" nil
+      (xav-pol-dump "xfn_v1n14" 0
+        (list (list 0 "xfn_v1n14") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 70 7 0) (list 4 6 7) (list 9 "rt_b_cons")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "thread-context pointer passed in rdi to rt_b_cons")
+    ;; N15: frame pointer passed in rdi to rt_b_cons rejected
+    (list "v1-neg-prov-frame-to-cons" nil
+      (xav-pol-dump "xfn_v1n15" 1
+        (list (list 0 "xfn_v1n15") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 142 5 -16 7) (list 14 7 5 -16) (list 4 6 7) (list 9 "rt_b_cons")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "frame pointer passed in rdi to rt_b_cons")
+    ;; N16: staged-array footprint overrun rt_b_vec(argc=2, argv=rbp-16) overlaps protected rbp-8 (Codex #2 PoC!)
+    (list "v1-neg-prov-staged-overrun" nil
+      (xav-pol-dump "xfn_v1n16" 1
+        (list (list 0 "xfn_v1n16") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 142 5 -16 7) (list 4 7 2) (list 14 6 5 -16) (list 9 "rt_b_vec")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "overlaps protected frame header for rt_b_vec")
+    ;; N17: TC pointer jumped/called directly via indirect call-r rejected
+    (list "v1-neg-prov-tc-callr" nil
+      (xav-pol-dump "xfn_v1n17" 0
+        (list (list 0 "xfn_v1n17") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 70 11 0) (list 59 11)
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden indirect transfer to thread-context pointer in r11")
+    ;; N17b: frame pointer called directly via indirect call-r rejected
+    (list "v1-neg-prov-frame-callr" nil
+      (xav-pol-dump "xfn_v1n17b" 0
+        (list (list 0 "xfn_v1n17b") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 14 11 5 -16) (list 59 11)
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden indirect transfer to frame pointer in r11")
+    ;; N18: local code label passed in r10 to rt_call_clo rejected
+    (list "v1-neg-prov-llbl-r10-callclo" nil
+      (xav-pol-dump "xfn_v1n18" 0
+        (list (list 0 "xfn_v1n18") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 4 6 0) (list 4 2 0) (list 15 10 12) (list 9 "rt_call_clo")
+              (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "local code label passed in r10 to rt_call_clo")
+    ;; N19: unbounded staged-array count (2147483647) fails closed (Neon #1 + Opus #6 PoC!)
+    (list "v1-neg-prov-staged-unbounded-cnt" nil
+      (xav-pol-dump "xfn_v1n19" 1
+        (list (list 0 "xfn_v1n19") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 142 5 -16 7) (list 4 7 2147483647) (list 14 6 5 -16) (list 9 "rt_b_vec")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "has no proven upper bound for rt_b_vec")
+    ;; N20: forged non-frame argv pointer (4096) with nonzero count fails closed (Neon #1 PoC!)
+    (list "v1-neg-prov-staged-forged-base" nil
+      (xav-pol-dump "xfn_v1n20" 1
+        (list (list 0 "xfn_v1n20") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 142 5 -16 7) (list 4 7 4) (list 4 6 4096) (list 9 "rt_b_vec")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "is not a counted frame pointer for rt_b_vec")
+    ;; N21: standalone direct call to rt_arena_unwind_to rejected (Neon #2 + Opus #9 PoC!)
+    (list "v1-neg-call-rt-arena-unwind" nil
+      (xav-pol-dump "xfn_v1n21" 0
+        (list (list 0 "xfn_v1n21") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 1 7 5) (list 70 6 0) (list 9 "rt_arena_unwind_to")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden standalone call to rt_arena_unwind_to")
+    ;; N22: Tier B --strict-unpriv rejects parallel thread-spawning builtins (Neon #7 + Opus #5)
+    (list "v1-neg-strict-par-run" t
+      (xav-pol-dump "xfn_v1n22" 0
+        (list (list 0 "xfn_v1n22") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 9 "rt_b_par_run")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_par_run")
+    ;; N23: Tier B --strict-unpriv rejects cross-unit call to unverified external xfn (Opus #3 PoC!)
+    (list "v1-neg-strict-cross-unit" t
+      (xav-pol-dump "xfn_v1n23" 0
+        (list (list 0 "xfn_v1n23") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 9 "std_xfn:print_line") (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden cross-unit call/jump under --strict-unpriv: std_xfn:print_line")
+    ;; N24: Tier B --strict-unpriv rejects op 47 quad-label naming cross-unit xfn (Opus merge review!)
+    (list "v1-neg-strict-cross-unit-quad" t
+      (xav-pol-dump "xfn_v1n24" 0
+        (list (list 0 "xfn_v1n24") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5) (list 21)
+              (list 47 "xfn_other_unit")))
+      "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit")))
+
+;; Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables.
+(def- xav-run-pol-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64))
+  (if (null cases)
+    (values t cnt nil)
+    (let* ((c (car cases))
+           (nm (nth 0 c))
+           (also-b (nth 1 c))
+           (dump (nth 2 c)))
+      (bind (ok1 m1 _a1 _f1 _i1) (xav-verify-air-form-rt dump rt-a)
+        (cond
+          ((null ok1)
+           (values nil cnt (cat "V1 policy positive failed (Tier A): " nm " -> " m1)))
+          (also-b
+           (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt dump rt-b)
+             (if (null ok2)
+               (values nil cnt (cat "V1 policy positive failed (Tier B): " nm " -> " m2))
+               (xav-run-pol-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1)))))
+          (t (xav-run-pol-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
+
+;; Run all negative Phase V1 policy checks, verifying every PoC fails with its pinned diagnostic substring.
+(def- xav-run-pol-neg-loop ((cases list) (rt-a list) (rt-b list) (cnt i64))
+  (if (null cases)
+    (values t cnt nil)
+    (let* ((c (car cases))
+           (nm (nth 0 c))
+           (strict-only (nth 1 c))
+           (dump (nth 2 c))
+           (want (nth 3 c))
+           (tbls (if strict-only rt-b rt-a)))
+      (bind (ok msg _a _f _i) (xav-verify-air-form-rt dump tbls)
+        (cond
+          (ok (values nil cnt (cat "V1 policy negative unexpectedly passed: " nm)))
+          ((not (xav-str-contains-p msg want))
+           (values nil cnt (cat "V1 policy negative wrong reason: " nm " (want \"" want "\", got \"" msg "\")")))
+          (t (xav-run-pol-neg-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
+
+;; Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives).
+(def xav-run-v1-policy-tests ((rt-a list))
+  (let ((rt-b (xav-make-rt-tables-opts t))
+        (negs (append (xav-pol-neg-jtbl-cases) (xav-pol-neg-call-cases))))
+    (bind (okp np errp) (xav-run-pol-pos-loop (xav-pol-pos-cases) rt-a rt-b 0)
+      (if (null okp)
+        (values nil 0 0 errp)
+        (bind (okn nn errn) (xav-run-pol-neg-loop negs rt-a rt-b 0)
+          (if (null okn)
+            (values nil np nn errn)
+            (values t np nn nil)))))))
