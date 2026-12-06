@@ -498,7 +498,8 @@ static int guest_open(Guest *g) {
     xcrs.xcrs[0].xcr = 0;
     xcrs.xcrs[0].value = xcr0;
     if (ioctl(g->vcpu, KVM_SET_XCRS, &xcrs)) die("KVM_SET_XCRS");
-    if (set_msr(g, 0xc0000081, (UINT64_C(0x18) << 48) | (UINT64_C(0x08) << 32)) || /* STAR */
+    /* AMD SYSRET copies the base RPL: GDT[3] | 3 gives SS=0x23 (GDT[4]) and CS=0x2b (GDT[5]). */
+    if (set_msr(g, 0xc0000081, (UINT64_C(0x1b) << 48) | (UINT64_C(0x08) << 32)) || /* STAR */
         set_msr(g, 0xc0000082, (uint64_t)(uintptr_t)kvm_syscall_entry) ||          /* LSTAR */
         set_msr(g, 0xc0000083, 0) ||                                               /* CSTAR */
         set_msr(g, 0xc0000084, 0x47700))                                           /* SFMASK */
