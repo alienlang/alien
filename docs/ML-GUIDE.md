@@ -1343,7 +1343,11 @@ Across Perf Swarm Round 1 (`9e480be`), M7R2 (`aaebe95`), and the M9 RecSys stack
 
 Memory columns below report two different metrics: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
 
-![Alien-ML Benchmarks: vs. PyTorch & Quantized Inference](assets/bench-ml.svg)
+![Alien-ML vs. PyTorch (CPU)](assets/bench-ml.svg)
+
+<!-- BENCH:ML_BENCH_SUMMARY:START -->
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
+<!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <!-- BENCH:ML_BENCH_TABLE:START -->
 #### Alien-ML vs. PyTorch (`2.5.1+cpu`) (CPU Training, Fusion & Graph Compilation)
@@ -1377,9 +1381,11 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 *Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `3fc64913`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
-<!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
-<!-- BENCH:ML_BENCH_SUMMARY:END -->
+![Alien-ML Quantized Inference (Alien-Only Settings)](assets/bench-ml-inference.svg)
+
+<!-- BENCH:ML_INFER_SUMMARY:START -->
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
+<!-- BENCH:ML_INFER_SUMMARY:END -->
 
 Additional verified speedups and workloads landed in M7R2 and M9 RecSys:
 - **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**: `-88.3%` FP16 GEMM, `-74.3%` BF16 GEMM, `-76.6%` FP32 decode projection, and `-93.9%` scalar broadcast latency, while preserving exhaustive bit-exact `f16`/`bf16` parity.

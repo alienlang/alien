@@ -4,7 +4,7 @@
   (export font-sans arm-color text-primary text-secondary text-muted border-color grid-color
           panel-bg card-bg badge-bg badge-border badge-text u-mdot u-ndash u-mdash u-neq
           utf8-char-len xesc f64-finite-p f64-abs f64-le f64-ge f64-max f64-min f64-ceil
-          f64-log10 int->finite-f64 round-even-int fmt-f64-dec round-even-f64 nice-axis-max
+          int->finite-f64 round-even-int fmt-f64-dec round-even-f64 nice-axis-max
           fmt-tick lmap lfilter-map keep-some md-row fmt-pct-vs-list list-last list-init
           list-min-f64 list-max-f64 sort-by join-oxford valid-nonneg-float valid-pos-float
           valid-nonneg-int pos-f64-p pos-int-p jget-raw jget-bool-tri fmt-ms fmt-bytes-si
@@ -206,37 +206,6 @@
     (if (f64-ge x 1.0)
       (floor-log10-up x 0)
       (floor-log10-down x -1)))
-
-  ;; Scales positive finite y by exact powers of 2 into [sqrt(0.5), sqrt(2)], tracking exponent k.
-  (def- f64-log-reduce-loop (y k)
-    (let ((two64 (f64* 4294967296.0 4294967296.0)))
-      (cond
-        ((f64< y 1.0e-18) (f64-log-reduce-loop (f64* y two64) (fx- k 64)))
-        ((f64< y 1.0e-4) (f64-log-reduce-loop (f64* y 65536.0) (fx- k 16)))
-        ((f64< y 0.7071067811865475) (f64-log-reduce-loop (f64* y 2.0) (fx- k 1)))
-        ((f64> y 1.0e18) (f64-log-reduce-loop (f64/ y two64) (fx+ k 64)))
-        ((f64> y 1.0e4) (f64-log-reduce-loop (f64/ y 65536.0) (fx+ k 16)))
-        ((f64> y 1.4142135623730951) (f64-log-reduce-loop (f64* y 0.5) (fx+ k 1)))
-        (t (cons y k)))))
-
-  ;; Tail-recursively sums the odd-power atanh series t*(1 + t^2/3 + t^4/5 + ...) to f64 precision.
-  (def- atanh-series-loop (t2 term denom iters acc)
-    (if (fx>= iters 12)
-      acc
-      (atanh-series-loop t2 (f64* term t2) (fx+ denom 2) (fx+ iters 1)
-        (f64+ acc (f64/ term (f64 denom))))))
-
-  ;; Computes base-10 logarithm for positive finite x via power-of-2 reduction and atanh series.
-  (def f64-log10 (x)
-    (if (or (not (f64-finite-p x)) (f64-le x 0.0))
-      (error "f64-log10: expected positive finite f64")
-      (let* ((yk (f64-log-reduce-loop x 0))
-             (y (car yk))
-             (k (cdr yk))
-             (tv (f64/ (f64- y 1.0) (f64+ y 1.0)))
-             (lny (f64* 2.0 (atanh-series-loop (f64* tv tv) tv 1 0 0.0)))
-             (lnx (f64+ lny (f64* (f64 k) 0.6931471805599453))))
-        (f64* lnx 0.4342944819032518))))
 
   ;; Computes base^exp via tail-recursive binary exponentiation over arbitrary-precision integers.
   (def- int-pow-loop (base exp acc)
