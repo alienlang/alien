@@ -21,6 +21,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
@@ -285,14 +286,18 @@
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
-;; Builds the sanitizer daemon (falling back to the plain one, reported as [SKIP]) under tmpdir.
+;; Builds the sanitizer daemon under tmpdir. Only a host where no compiler builds sanitized programs (rt-build-daemon's
+;; no-sanitizer result) falls back to the plain daemon, reported as [SKIP]; a sanitized build that fails to compile
+;; fails.
 (def- build-daemon! ((tmpdir str)) -> (pair str bool) (!io !fs !fs-ro !exec)
   (let ((b (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt_asan") t)))
-    (if (eq (car b) 'ok)
-      (cons (cdr b) t)
-      (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
-             (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
-        (cons (expect-ok "build plain daemon" p) nil)))))
+    (cond
+      ((eq (car b) 'ok) (cons (cdr b) t))
+      ((not (eq (car b) 'no-sanitizer)) (cons (expect-ok "build ASan+UBSan daemon" b) t))
+      (t
+       (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
+              (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
+         (cons (expect-ok "build plain daemon" p) nil))))))
 
 ;; Starts the mock-CUDA session, runs R1-R6, and checks the daemon exits cleanly with no reports.
 (def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -318,14 +323,17 @@
                   (if (cdr daemon) " (ASan+UBSan)" " (plain build)")))
       t)))
 
-;; Runs R1-R6 in a scratch directory and prints the pass marker ([SKIP] without a C compiler).
+;; Runs R1-R6 in a scratch directory and prints the pass marker; without cc nothing runs, so it declares a whole-suite
+;; skip (tk/skip-suite!) and prints no marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (if (null (sh/which "cc"))
-    (print "[SKIP] m10_bug_swarm_sol2_r60: cc not found (needed for the daemon and mock CUDA drivers)")
+    (progn
+      (tk/skip-suite! "m10_bug_swarm_sol2_r60" "cc not found (needed for the daemon and mock CUDA drivers)")
+      0)
     (let* ((dir (sh/mktemp-dir "m10-bug-swarm-sol2-r60"))
            (_d (check "mktemp-dir" (stringp dir)))
            (r (xa-try (lambda () (test-wire! dir)))))
       (sh/rm-rf dir)
-      (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0)))))
-  (print "M10_BUG_SWARM_SOL2_R60_PASSED")
-  0)
+      (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0)))
+      (print "M10_BUG_SWARM_SOL2_R60_PASSED")
+      0)))

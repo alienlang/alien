@@ -23,6 +23,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
@@ -932,6 +933,8 @@
   (let ((r (xa-try (lambda () (test-nccl-2gpu! rt-bin)))))
     (if (eq (at r 0) 'ok) 0 (progn (print (cat "[FAIL] N NCCL 2-GPU: " (str (at r 1)))) 1))))
 
+;; Runs every GPU stress/debug section (or one NCCL worker rank for --role nccl-worker); any failed section exits
+;; nonzero via tk/finish!, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((args (cdr (sys-argv)))
          (role (cli-get args "--role" "main")))
@@ -960,6 +963,4 @@
                        ((fx< (gpu-count) 2) (progn (print "[SKIP] N: 2-GPU NCCL (fewer than 2 GPUs)") 0))
                        (t (if (fx= 0 (run-nccl! rt-bin)) 0 1))))
              (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) f7))))
-        (if (fx= fails 0)
-          (progn (print "GPU_STRESS_DEBUG_ALL_PASSED") 0)
-          (progn (print (cat "GPU_STRESS_DEBUG_FAILED sections=" (str fails))) 1))))))
+        (tk/finish! (fx= fails 0) "GPU_STRESS_DEBUG_ALL_PASSED" (cat "GPU_STRESS_DEBUG_FAILED sections=" (str fails)))))))

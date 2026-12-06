@@ -97,14 +97,18 @@
     (check (cat label ": expected " (str expected) " 0-spill lines, got " (str n))
            (fx= n expected))))
 
-;; Certifies an optional newer target: a ptxas that predates it [SKIP]s, otherwise 0 spills are required.
+;; Certifies an optional newer target: only a ptxas that does not know gpu-name ("is not defined for option 'gpu-name'")
+;; [SKIP]s; any other ptxas failure (a PTX syntax/type error or a crash) fails, and a known target needs 0 spills.
 (def- ptxas-cert-optional! ((ptxas str) (ptx str) (tmpdir str) (gpu-name str)) -> bool (!io !exec)
   (let ((r (run-ptxas ptxas ptx tmpdir gpu-name)))
-    (if (eq 'ok (car r))
-      (let ((_z (assert-zero-spills gpu-name (cdr r) 9)))
-        (print (cat "[M10] ptxas 0-spill PASS: 9 kernels compile clean on " gpu-name))
-        t)
-      (let ((_m (print (cat "[SKIP] ptxas " gpu-name ": this ptxas does not support it")))) t))))
+    (cond
+      ((eq 'ok (car r))
+       (let ((_z (assert-zero-spills gpu-name (cdr r) 9)))
+         (print (cat "[M10] ptxas 0-spill PASS: 9 kernels compile clean on " gpu-name))
+         t))
+      ((s/contains (cdr r) "is not defined for option 'gpu-name'")
+       (let ((_m (print (cat "[SKIP] ptxas " gpu-name ": this ptxas does not support it")))) t))
+      (t (check (cat "ptxas " gpu-name ": " (cdr r)) nil)))))
 
 ;; Certifies ptxas 0-spill compile of all 9 kernels for sm_80, sm_86 and sm_90 (sm_100 when supported).
 (def- ptxas-cert! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -808,24 +812,28 @@
     (print "[M10] mock-CUDA ALIEN_ML_PLAN_CGRAPH=0 override PASS")
     t))
 
-;; Compiles the daemon with ASan+UBSan to prove PLAN_FREE leaks zero VRAM.
-;; Uses rt-build-daemon (which already finds a working sanitizer-capable compiler)
-;; so hosts that lack a matching libclang_rt skip gracefully instead of hard-failing.
+;; Compiles the daemon with ASan+UBSan to prove PLAN_FREE leaks zero VRAM. rt-build-daemon builds only with a compiler
+;; exp.san_probe proved can build sanitized programs, so a host without sanitizer runtimes reports
+;; (no-sanitizer . reason) and [SKIP]s, while a real compile error in the sanitized build fails.
 (def- cuda-asan-no-leak! ((mock-so str) (tmpdir str)) -> bool
   (!io !fs !fs-ro !net !exec !try)
   (let* ((asan-bin (sh/path-join tmpdir "alien_ml_rt_asan"))
          (b (rt/rt-build-daemon asan-bin t)))
-    (if (eq (car b) 'err)
-      (let ((_m (print (cat "[SKIP] ASan daemon build: " (str (cdr b)))))) t)
-      (let* ((launcher (build-mock-launcher! tmpdir asan-bin mock-so "1" "m10_mock_cuda_asan"))
-             (sess (expect-ok "asan cuda session" (rt/rt-start launcher "cuda")))
-             (_eg (cuda-emb-eager! sess))
-             (_pc (cuda-plan-capture! sess))
-             (_sc (cuda-shape-change! sess))
-             (_un (cuda-unique-not-safe! sess))
-             (_s (expect-ok "stop asan" (rt/rt-stop sess))))
-        (print "[M10] ASan+UBSan mock-CUDA PLAN_FREE zero-leak PASS")
-        t))))
+    (cond
+      ((eq (car b) 'no-sanitizer)
+       (let ((_m (print (cat "[SKIP] ASan daemon build: " (str (cdr b)))))) t))
+      ((not (eq (car b) 'ok))
+       (check (cat "ASan daemon build: " (str (cdr b))) nil))
+      (t
+       (let* ((launcher (build-mock-launcher! tmpdir asan-bin mock-so "1" "m10_mock_cuda_asan"))
+              (sess (expect-ok "asan cuda session" (rt/rt-start launcher "cuda")))
+              (_eg (cuda-emb-eager! sess))
+              (_pc (cuda-plan-capture! sess))
+              (_sc (cuda-shape-change! sess))
+              (_un (cuda-unique-not-safe! sess))
+              (_s (expect-ok "stop asan" (rt/rt-stop sess))))
+         (print "[M10] ASan+UBSan mock-CUDA PLAN_FREE zero-leak PASS")
+         t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 4: the real embedded PTX executed by exp.ml.ptx_interp, bit-for-bit

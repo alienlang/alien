@@ -23,6 +23,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln --run main
 
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.str :as s)
 (import exp.ml.runtime :as rt)
 (import exp.ml.ann :as ann)
@@ -387,15 +388,15 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Builds every tier, runs the three gates and cleans up.
+;; Builds every tier, runs the three gates and cleans up; without gcc nothing runs, so it declares a whole-suite skip and
+;; prints no pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M12 ML-OPT4 R16: AVX-512DQ-free builds + FE_INVALID/FE_OVERFLOW-clean kernels ===")
   (let* ((gcc-opt (sh/which "gcc"))
          (clang-opt (sh/which "clang")))
     (if (null gcc-opt)
       (progn
-        (print "[SKIP] m12_opt4_dq_and_fptrap_r16_test: gcc not found")
-        (print "M12_OPT4_DQ_FPTRAP_R16_PASSED")
+        (tk/skip-suite! "m12_opt4_dq_and_fptrap_r16_test" "gcc not found")
         0)
       (let* ((tmpdir (sh/mktemp-dir "m12-opt4-r16"))
              (res (xa-try

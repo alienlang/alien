@@ -6,6 +6,7 @@
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.wal :as wal)
+(import exp.testkit :as tk)
 
 ;; Advance the test PRNG while staying inside the signed i61 range.
 (def- rng ((s i64)) -> i64
@@ -301,9 +302,8 @@
              (_ nil)))
          (codec-loop base prefix last-frame 6011 300))))
 
-;; Return nonzero when any disk or codec contract is violated.
+;; Exits nonzero (tk/finish!) when any disk or codec contract is violated.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((backend (report-uring)) (disk (disk-cases)) (codecs (codec-cases)))
-    (if (and backend disk codecs)
-      (progn (print "[OK] storage-wire: all deterministic invariants") 0)
-      1)))
+    (tk/finish! (and backend disk codecs) "[OK] storage-wire: all deterministic invariants"
+                "storage-wire: a deterministic invariant failed")))

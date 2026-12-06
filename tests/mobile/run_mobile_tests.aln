@@ -4,6 +4,7 @@
 
 (import exp.sh :as sh)
 (import exp.str :as s)
+(import exp.san_probe :as sp)
 
 ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
 (def- core-srcs () -> (list str)
@@ -45,7 +46,8 @@
         (progn (print (cat "[PASS] " label)) 0)
         (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1)))))
 
-;; Wave 1C intentionally returns one when only optional Lean is unavailable.
+;; Wave 1C exits 77 (and prints its own Lean [SKIP] line, echoed and counted once) when only optional Lean is
+;; unavailable; any other nonzero status, including 1 next to that [SKIP] line, is a failure.
 (def- run-wave1c () -> i64 (!io !exec)
   (let* ((label "Wave 1C native proof and mutation checks")
          (_ (print (cat "\n=== " label " ===")))
@@ -58,11 +60,8 @@
          (lean-skip (s/contains out "[SKIP] Wave 1C Lean theorem audit: lean not found")))
     (if (> (len out) 0) (print out) nil)
     (if (> (len err) 0) (print-err err) nil)
-    (if (or (= rc 0) (and (= rc 1) lean-skip))
+    (if (or (= rc 0) (and (= rc 77) lean-skip))
       (progn
-        (if lean-skip
-          (print "[SKIP] Lean theorem audit: lean not found")
-          nil)
         (print (cat "[PASS] " label))
         0)
       (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
@@ -186,22 +185,18 @@
   (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g"
         "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"))
 
-;; Link a program instead of guessing the host's sanitizer library filename.
-(def- have-asan? ((clang str) (probe str)) -> bool !exec
-  (let ((r (sh/exec-cmd (cons clang (append (asan-flags) (list "-x" "c" "-" "-o" probe)))
-             "int main(void) { return 0; }\n")))
-    (= (at r 0) 0)))
-
-;; Exercise an iOS fixture under both sanitizers when the local compiler can link them.
-(def- ios-asan ((clang str) (label str) (bin str) (srcs (list str)) (args (list str)))
-  -> i64 (!io !exec)
-  (if (have-asan? clang (cat bin "-probe"))
-    (let ((rc (run (cat label " ASan+UBSan compile")
-                (cons clang (append (asan-flags)
-                              (append (list "-Iext/mobile/core" "-Iext/mobile/ios" "-pthread")
-                                      (append srcs (list "-o" bin))))))))
-      (if (= rc 0) (run (cat label " ASan+UBSan execute") (cons bin args)) 1))
-    (progn (print (cat "[SKIP] " label " ASan+UBSan: clang cannot link the runtimes")) 0)))
+;; Exercise an iOS fixture under ASan+UBSan with the compiler exp.san_probe proves can build and run sanitized
+;; programs (ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC, clang, gcc, cc), or report [SKIP] when none can.
+(def- ios-asan ((label str) (bin str) (srcs (list str)) (args (list str)))
+  -> i64 (!io !fs-ro !exec)
+  (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+    (if (eq (car san) 'ok)
+      (let ((rc (run (cat label " ASan+UBSan compile")
+                  (cons (cdr san) (append (asan-flags)
+                                    (append (list "-Iext/mobile/core" "-Iext/mobile/ios" "-pthread")
+                                            (append srcs (list "-o" bin))))))))
+        (if (= rc 0) (run (cat label " ASan+UBSan execute") (cons bin args)) 1))
+      (progn (print (cat "[SKIP] " label " ASan+UBSan: " (cdr san))) 0))))
 
 ;; Compile and exercise both iOS mock-host programs in dev and release modes.
 (def- ios-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
@@ -266,10 +261,10 @@
                   (list release-bin (cat assets "/counter.ambc")
                         (cat assets "/pulse_feed.ambc")))
                 1))
-         (f8c (ios-asan clang "iOS smoke" (cat dir "/ios-asan")
+         (f8c (ios-asan "iOS smoke" (cat dir "/ios-asan")
                 (cons "ext/mobile/ios/test_ios_smoke.c" (append (core-srcs) adapter))
                 (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
-         (f8d (ios-asan clang "R15 iOS regressions" (cat dir "/r15-asan")
+         (f8d (ios-asan "R15 iOS regressions" (cat dir "/r15-asan")
                 (cons "tests/mobile/test_r15_regress.c" (append (core-srcs) adapter))
                 (list (cat assets "/r15_textfield.ambc"))))
          (cross-dir (cat dir "/cross"))
@@ -794,20 +789,49 @@
          (f18 (alien-regress r48 "R75 exp.mobile/C parity regressions" "test_r75_parity_regress")))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
 
-;; Create a missing caller-owned scratch directory, then fail closed on any gate.
+;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
+;; of first appearance.
+(def- stream-inner ((h i64) (seen (map str bool)) (acc (list str))) -> (list str) (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      (reverse acc)
+      (let ((sk (s/trim ln)))
+        (print ln)
+        (if (and (s/starts-with sk "[SKIP]") (not (has seen sk)))
+          (stream-inner h (put seen sk t) (cons sk acc))
+          (stream-inner h seen acc))))))
+
+;; Runs every gate in a child process (this binary with --inner) whose output is streamed through stream-inner, so the
+;; summary can count the skipped checks: PASSED-WITH-SKIPS whenever any gate skipped, never a bare 100% PASS.
+(def- run-counted ((root str)) -> i64 (!io !exec)
+  (let* ((h (proc-spawn (list (car (sys-argv)) "--inner" root)))
+         (skips (stream-inner h (map) nil))
+         (rc (proc-wait h)))
+    (cond
+      ((not (= rc 0))
+       (print-err (cat "\n[FAIL] Alien-Mobile consolidated suite: failed gate(s) (inner rc=" (str rc) ")"))
+       1)
+      ((null skips)
+       (print "\n[PASS] Alien-Mobile consolidated Wave 1 + Wave 2 suite: all gates passed, 0 skipped")
+       0)
+      (t
+       (print (cat "\n[PASS-WITH-SKIPS] Alien-Mobile consolidated Wave 1 + Wave 2 suite: PASSED-WITH-SKIPS ("
+                   (str (len skips)) " distinct skipped checks above are NOT verified)"))
+       0))))
+
+;; Create a missing caller-owned scratch directory, then fail closed on any gate (the --inner child runs the gates and
+;; exits nonzero on any failure; the parent counts its skips).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
-    (if (not (= (len args) 1))
-      (progn
-        (print-err "usage: run_mobile_tests.aln SCRATCH_DIR (from repository root)")
-        2)
-      (let* ((root (car args))
-             (fails (run-all root)))
-        (if (= fails 0)
-          (progn
-            (print "\n[PASS] Alien-Mobile consolidated Wave 1 + Wave 2 suite: 100% PASS")
-            0)
-          (progn
-            (print-err (cat "\n[FAIL] Alien-Mobile consolidated suite: "
-                            (str fails) " failed gate(s)"))
-            1))))))
+    (cond
+      ((and (= (len args) 2) (equal (car args) "--inner"))
+       (let ((fails (run-all (car (cdr args)))))
+         (if (= fails 0)
+           0
+           (progn
+             (print-err (cat "\n[FAIL] Alien-Mobile consolidated suite: " (str fails) " failed gate(s)"))
+             1))))
+      ((= (len args) 1) (run-counted (car args)))
+      (t
+       (print-err "usage: run_mobile_tests.aln SCRATCH_DIR (from repository root)")
+       2))))
