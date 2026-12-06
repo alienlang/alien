@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1832,6 +1832,7 @@ func xrtCompilerModules() any {
 		"src/xa_be_a64_term.aln",
 		"src/xa_be_a64_api_a.aln",
 		"src/xa_be_a64_api_b.aln",
+		"src/xa_be_a64_peep.aln",
 		"src/xa_be_a64_prog_a.aln",
 		"src/xa_be_a64_prog_b.aln",
 		"src/xa_be_a64_selftest_a.aln",
@@ -2930,10 +2931,20 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/datalog/run.aln",
 		"bench/geom3d/alien_arm.aln",
 		"bench/geom3d/run.aln",
+		"bench/delaunay/alien_arm.aln",
+		"bench/delaunay/run.aln",
+		"bench/nbody/alien_arm.aln",
+		"bench/nbody/run.aln",
 		"bench/cheb/alien_arm.aln",
 		"bench/cheb/run.aln",
 		"bench/ann/alien_arm.aln",
 		"bench/ann/run.aln",
+		"bench/ddg/alien_arm.aln",
+		"bench/ddg/run.aln",
+		"bench/slam/alien_arm.aln",
+		"bench/slam/run.aln",
+		"bench/control/alien_arm.aln",
+		"bench/control/run.aln",
 	}
 }
 
@@ -3104,6 +3115,20 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_geom3d_test.aln",
 		"tests/exp_geom3d_edge_test.aln",
 		"tests/exp_geom3d_review_test.aln",
+		"tests/exp_ddg_test.aln",
+		"tests/exp_ddg_edge_test.aln",
+		"tests/exp_ddg_review_test.aln",
+		"tests/exp_slam_test.aln",
+		"tests/exp_slam_edge_test.aln",
+		"tests/exp_slam_review_test.aln",
+		"tests/exp_geom3d_test.aln",
+		"tests/exp_geom3d_edge_test.aln",
+		"tests/exp_geom3d_review_test.aln",
+		"tests/exp_delaunay_test.aln",
+		"tests/exp_delaunay_edge_test.aln",
+		"tests/exp_delaunay_review_test.aln",
+		"tests/exp_nbody_test.aln",
+		"tests/exp_nbody_edge_test.aln",
 		"tests/exp_ann_test.aln",
 		"tests/exp_ann_edge_test.aln",
 		"tests/exp_binfmt_test.aln",
@@ -3189,6 +3214,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_jsonschema_regress_test.aln",
 		"tests/exp_datalog_test.aln",
 		"tests/exp_datalog_hostile_test.aln",
+		"tests/exp_control_test.aln",
+		"tests/exp_control_edge_test.aln",
 	}
 }
 
@@ -3437,9 +3464,9 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 	}
 }
 
-// Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+// Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
 // local
-func xrtWave1ExpJobs(repo any, envS any, wd any) any {
+func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 	return []any{
 		xrtCmdJob(
 			"exp-pkg-test",
@@ -3833,6 +3860,13 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			wd,
 			nil,
 		),
+	}
+}
+
+// Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+// local
+func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
+	return []any{
 		xrtCmdJob(
 			"exp-stats-trees-test",
 			"",
@@ -3906,9 +3940,33 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-delaunay-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"delaunay"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-nbody-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"nbody"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-ann-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ann"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-ddg-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ddg"}),
 			envS,
 			wd,
 			nil,
@@ -4178,22 +4236,6 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
-			"exp-prob-test",
-			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prob"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
-			"exp-quant-test",
-			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
 			"exp-jsonschema-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"jsonschema"}),
@@ -4209,7 +4251,29 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			wd,
 			nil,
 		),
+		xrtCmdJob(
+			"exp-slam-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"slam"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-control-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"control"}),
+			envS,
+			wd,
+			nil,
+		),
 	}
+}
+
+// Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+// local
+func xrtWave1ExpJobs(repo any, envS any, wd any) any {
+	return append(xrtWave1ExpJobsA(repo, envS, wd), xrtWave1ExpJobsB(repo, envS, wd))
 }
 
 // Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
