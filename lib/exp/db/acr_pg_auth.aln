@@ -11,7 +11,7 @@
     pg-tr-is-tls-p pg-tr-read-at-least pg-tr-write-all pg-tr-close-notify
     pg-try-tls-upgrade
     scram-parse-client-first scram-server-first scram-parse-client-final scram-verify-and-sign
-    pg-auth-scram-handshake
+    pg-auth-scram-handshake pg-auth-scram-handshake-tr
     pg-bin-decode-val pg-bin-encode-val pg-text-encode-val pg-val-type-oid)
 
   (import result :as res)
@@ -200,21 +200,32 @@
        (split-commas s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
       (t (split-commas s (fx+ i 1) start acc))))
 
-  ;; Look up a single-character SCRAM attribute (e.g. "r=") in a parsed attribute list.
-  (def- scram-attr ((attrs (list str)) (prefix str)) -> (? str)
-    (cond
-      ((null attrs) nil)
-      ((string-eq-at (car attrs) 0 prefix) (sub (car attrs) (len prefix) (len (car attrs))))
-      (t (scram-attr (cdr attrs) prefix))))
-
-  ;; Validate printable non-comma ASCII nonce characters per RFC 5802.
+  ;; Validate printable non-comma ASCII nonce characters per RFC 5802 (bounded to 256 bytes).
   (def- valid-nonce-p ((s str) (i i64)) -> bool
-    (if (fx>= i (len s))
-      (fx> (len s) 0)
-      (let ((b (at s i)))
-        (if (or (fx< b 33) (fx> b 126) (fx= b 44))
+    (cond
+      ((or (fx= (len s) 0) (fx> (len s) 256)) nil)
+      ((fx>= i (len s)) t)
+      (t
+       (let ((b (at s i)))
+         (if (or (fx< b 33) (fx> b 126) (fx= b 44))
+           nil
+           (valid-nonce-p s (fx+ i 1)))))))
+
+  ;; True when byte b is an ASCII letter (valid RFC 5802 attribute name).
+  (def- ascii-alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Validate RFC 5802 attribute list: each entry is ALPHA "=" val, no duplicate keys, no mandatory "m=" extension.
+  (def- scram-attrs-valid-p ((attrs (list str)) (seen (map i64 bool))) -> bool
+    (if (null attrs)
+      t
+      (let ((a (car attrs)))
+        (if (or (fx< (len a) 2) (not (ascii-alpha-p (at a 0))) (not (fx= (at a 1) 61)))
           nil
-          (valid-nonce-p s (fx+ i 1))))))
+          (let ((k (at a 0)))
+            (if (or (fx= k 109) (has seen k))
+              nil
+              (scram-attrs-valid-p (cdr attrs) (put seen k t))))))))
 
   ;; Parse SCRAM client-first-message into #(gs2-header, client-first-bare, client-nonce).
   (def scram-parse-client-first ((msg str)) -> (res/Result (vec str) str)
@@ -225,14 +236,19 @@
       (if (fx= (len gs2) 0)
         (res/Err "scram: unsupported or malformed GS2 header")
         (let* ((bare (sub msg 3 (len msg)))
-               (attrs (split-commas bare 0 0 nil))
-               (nonce (scram-attr attrs "r="))
-               (user (scram-attr attrs "n=")))
+               (attrs (split-commas bare 0 0 nil)))
           (cond
-            ((or (null nonce) (null user)) (res/Err "scram: missing n= or r= in client-first-message"))
-            ((not (valid-nonce-p nonce 0)) (res/Err "scram: invalid client nonce"))
-            ((not (null (scram-attr attrs "m="))) (res/Err "scram: mandatory extension not supported"))
-            (t (res/Ok (vec gs2 bare nonce))))))))
+            ((or (fx= (len bare) 0) (fx< (len attrs) 2))
+             (res/Err "scram: missing n= or r= in client-first-message"))
+            ((not (scram-attrs-valid-p attrs (map)))
+             (res/Err "scram: malformed, duplicate, or unsupported attribute in client-first-message"))
+            ((or (not (string-eq-at (car attrs) 0 "n=")) (not (string-eq-at (car (cdr attrs)) 0 "r=")))
+             (res/Err "scram: client-first-message must start with n= then r="))
+            (t
+             (let ((nonce (sub (car (cdr attrs)) 2 (len (car (cdr attrs))))))
+               (if (not (valid-nonce-p nonce 0))
+                 (res/Err "scram: invalid client nonce")
+                 (res/Ok (vec gs2 bare nonce))))))))))
 
   ;; Format RFC 5802 server-first-message from client nonce, server nonce, raw salt, and iterations.
   (def scram-server-first ((c-nonce str) (s-nonce str) (salt str) (iters i64)) -> str
@@ -245,48 +261,68 @@
         (res/Err "scram: missing proof in client-final-message")
         (let* ((without-p (sub msg 0 p-idx))
                (proof-b64 (sub msg (fx+ p-idx 3) (len msg)))
-               (attrs (split-commas without-p 0 0 nil))
-               (c-val (scram-attr attrs "c="))
-               (r-val (scram-attr attrs "r=")))
-          (if (or (null c-val) (null r-val) (fx= (len proof-b64) 0))
-            (res/Err "scram: missing c=, r=, or p= in client-final-message")
-            (res/Ok (vec without-p c-val r-val proof-b64)))))))
+               (attrs (split-commas without-p 0 0 nil)))
+          (cond
+            ((or (fx= (len proof-b64) 0) (fx>= (bytes-find-byte proof-b64 0 44) 0))
+             (res/Err "scram: malformed proof in client-final-message"))
+            ((fx< (len attrs) 2)
+             (res/Err "scram: missing c= or r= in client-final-message"))
+            ((not (scram-attrs-valid-p attrs (map)))
+             (res/Err "scram: malformed, duplicate, or unsupported attribute in client-final-message"))
+            ((or (not (string-eq-at (car attrs) 0 "c=")) (not (string-eq-at (car (cdr attrs)) 0 "r=")))
+             (res/Err "scram: client-final-message must start with c= then r="))
+            (t
+             (let ((c-val (sub (car attrs) 2 (len (car attrs))))
+                   (r-val (sub (car (cdr attrs)) 2 (len (car (cdr attrs))))))
+               (if (or (fx= (len c-val) 0) (not (valid-nonce-p r-val 0)))
+                 (res/Err "scram: invalid c= or r= in client-final-message")
+                 (res/Ok (vec without-p c-val r-val proof-b64))))))))))
+
+  ;; Maximum PBKDF2 iterations accepted by SCRAM-SHA-256 verification to prevent CPU DoS.
+  (def- SCRAM-MAX-ITERS () -> i64 1000000)
 
   ;; Verify RFC 5802 SCRAM-SHA-256 ClientProof in constant time and compute server-final "v=..." message.
   (def scram-verify-and-sign ((password str) (salt str) (iters i64) (auth-msg str) (proof-b64 str))
       -> (res/Result str str)
-    (match (crypto/base64-decode proof-b64)
-      ((res/Err _) (res/Err "scram: invalid base64 ClientProof"))
-      ((res/Ok proof)
-       (if (not (fx= (len proof) 32))
-         (res/Err "scram: ClientProof must be 32 bytes")
-         (match (crypto/pbkdf2-hmac-sha256 password salt iters 32)
-           ((res/Err e) (res/Err e))
-           ((res/Ok salted)
-            (let* ((client-key (crypto/hmac-sha256 salted "Client Key"))
-                   (stored-key (crypto/sha256 client-key))
-                   (client-sig (crypto/hmac-sha256 stored-key auth-msg))
-                   (recovered-key (xor-bytes-loop proof client-sig 0 32 nil))
-                   (recovered-stored (crypto/sha256 recovered-key)))
-              (if (not (crypto/ct-eq recovered-stored stored-key))
-                (res/Err "scram: authentication failed")
-                (let* ((server-key (crypto/hmac-sha256 salted "Server Key"))
-                       (server-sig (crypto/hmac-sha256 server-key auth-msg)))
-                  (res/Ok (cat "v=" (crypto/base64-encode server-sig))))))))))))
+    (cond
+      ((or (fx<= iters 0) (fx> iters (SCRAM-MAX-ITERS)))
+       (res/Err "scram: iteration count out of allowed range [1, 1000000]"))
+      ((fx= (len salt) 0)
+       (res/Err "scram: empty salt rejected"))
+      (t
+       (match (crypto/base64-decode proof-b64)
+         ((res/Err _) (res/Err "scram: invalid base64 ClientProof"))
+         ((res/Ok proof)
+          (if (not (fx= (len proof) 32))
+            (res/Err "scram: ClientProof must be 32 bytes")
+            (match (crypto/pbkdf2-hmac-sha256 password salt iters 32)
+              ((res/Err e) (res/Err e))
+              ((res/Ok salted)
+               (let* ((client-key (crypto/hmac-sha256 salted "Client Key"))
+                      (stored-key (crypto/sha256 client-key))
+                      (client-sig (crypto/hmac-sha256 stored-key auth-msg))
+                      (recovered-key (xor-bytes-loop proof client-sig 0 32 nil))
+                      (recovered-stored (crypto/sha256 recovered-key)))
+                 (if (not (crypto/ct-eq recovered-stored stored-key))
+                   (res/Err "scram: authentication failed")
+                   (let* ((server-key (crypto/hmac-sha256 salted "Server Key"))
+                          (server-sig (crypto/hmac-sha256 server-key auth-msg)))
+                     (res/Ok (cat "v=" (crypto/base64-encode server-sig))))))))))))))
 
-  ;; Read one bounded frontend SASL frame (tag 'p' = 112), returning (tr, body, rem-buf).
-  (def- read-sasl-frame ((tr PgTransport) (buf str) (tmo i64)) -> (? (tuple PgTransport str str)) !io
+  ;; Read one bounded frontend SASL frame (tag 'p' = 112), preserving live PgTransport on framing errors.
+  (def- read-sasl-frame ((tr PgTransport) (buf str) (tmo i64))
+      -> (res/Result (tuple PgTransport str str) (? PgTransport)) !io
     (let ((r1 (pg-tr-read-at-least tr buf 5 tmo)))
       (if (null r1)
-        nil
+        (res/Err nil)
         (let* ((tr1 (car r1)) (head (cdr r1)) (n (be-u32-at head 1)) (end (fx+ n 1)))
           (if (or (not (fx= (at head 0) 112)) (fx< n 4) (fx> end 4096))
-            nil
+            (res/Err tr1)
             (let ((r2 (pg-tr-read-at-least tr1 head end tmo)))
               (if (null r2)
-                nil
+                (res/Err nil)
                 (let ((tr2 (car r2)) (full (cdr r2)))
-                  (vec tr2 (sub full 5 end) (sub full end (len full)))))))))))
+                  (res/Ok (vec tr2 (sub full 5 end) (sub full end (len full))))))))))))
 
   ;; Parse SASLInitialResponse body: NUL-terminated mechanism + i32 len + client-first-message.
   (def- parse-sasl-initial ((body str)) -> (? str)
@@ -298,57 +334,66 @@
             nil
             (sub body data-pos (len body)))))))
 
-  ;; Complete the second round-trip of SCRAM-SHA-256: verify client-final and send AuthenticationSASLFinal.
+  ;; Complete the second round-trip of SCRAM-SHA-256, returning the latest live PgTransport on failure so TLS seqs
+  ;; are never reused when sending ErrorResponse.
   (def- scram-finish-handshake ((tr PgTransport) (buf str) (password str) (gs2 str) (bare str)
                                 (s-first str) (full-nonce str) (salt str) (iters i64) (tmo i64))
-      -> (? (pair PgTransport str)) !io
-    (let ((f2 (read-sasl-frame tr buf tmo)))
-      (if (null f2)
-        nil
-        (let ((tr4 (at f2 0)) (cfinal-raw (at f2 1)) (rem2 (at f2 2)))
-          (match (scram-parse-client-final cfinal-raw)
-            ((res/Err _) nil)
-            ((res/Ok fin)
-             (let ((wo-p (at fin 0)) (c-val (at fin 1)) (r-val (at fin 2)) (p-b64 (at fin 3)))
-               (if (or (not (equal c-val (crypto/base64-encode gs2)))
-                       (not (equal r-val full-nonce)))
-                 nil
-                 (let ((auth-msg (cat bare "," s-first "," wo-p)))
-                   (match (scram-verify-and-sign password salt iters auth-msg p-b64)
-                     ((res/Err _) nil)
-                     ((res/Ok s-final)
-                      (let* ((fin-msg (backend-msg 82 (cat (enc-u32-be 12) s-final)))
-                             (tr5 (pg-tr-write-all tr4 fin-msg tmo)))
-                        (if (null tr5) nil (cons tr5 rem2))))))))))))))
+      -> (res/Result (pair PgTransport str) (? PgTransport)) !io
+    (match (read-sasl-frame tr buf tmo)
+      ((res/Err etr) (res/Err etr))
+      ((res/Ok f2)
+       (let ((tr4 (at f2 0)) (cfinal-raw (at f2 1)) (rem2 (at f2 2)))
+         (match (scram-parse-client-final cfinal-raw)
+           ((res/Err _) (res/Err tr4))
+           ((res/Ok fin)
+            (let ((wo-p (at fin 0)) (c-val (at fin 1)) (r-val (at fin 2)) (p-b64 (at fin 3)))
+              (if (or (not (equal c-val (crypto/base64-encode gs2)))
+                      (not (equal r-val full-nonce)))
+                (res/Err tr4)
+                (let ((auth-msg (cat bare "," s-first "," wo-p)))
+                  (match (scram-verify-and-sign password salt iters auth-msg p-b64)
+                    ((res/Err _) (res/Err tr4))
+                    ((res/Ok s-final)
+                     (let* ((fin-msg (backend-msg 82 (cat (enc-u32-be 12) s-final)))
+                            (tr5 (pg-tr-write-all tr4 fin-msg tmo)))
+                       (if (null tr5) (res/Err nil) (res/Ok (cons tr5 rem2)))))))))))))))
 
-  ;; Run the complete PostgreSQL SCRAM-SHA-256 server handshake over PgTransport.
-  (def pg-auth-scram-handshake ((tr PgTransport) (buf str) (password str) (tmo i64))
-      -> (? (pair PgTransport str)) (!io !fs-ro)
+  ;; Run the PostgreSQL SCRAM-SHA-256 handshake, threading updated PgTransport state on both Ok and Err so TLS
+  ;; write sequence numbers never roll back when sending post-failure ErrorResponse frames.
+  (def pg-auth-scram-handshake-tr ((tr PgTransport) (buf str) (password str) (tmo i64))
+      -> (res/Result (pair PgTransport str) (? PgTransport)) (!io !fs-ro)
     (let* ((sasl-msg (backend-msg 82 (cat (enc-u32-be 10) "SCRAM-SHA-256" (bytes-byte 0) (bytes-byte 0))))
            (tr1 (pg-tr-write-all tr sasl-msg tmo)))
       (if (null tr1)
-        nil
-        (let ((f1 (read-sasl-frame tr1 buf tmo)))
-          (if (null f1)
-            nil
-            (let* ((tr2 (at f1 0)) (init-raw (parse-sasl-initial (at f1 1))) (rem1 (at f1 2)))
-              (if (null init-raw)
-                nil
-                (match (scram-parse-client-first init-raw)
-                  ((res/Err _) nil)
-                  ((res/Ok cf)
-                   (let* ((gs2 (at cf 0)) (bare (at cf 1)) (c-nonce (at cf 2))
-                          (rnd (random-bytes-32))
-                          (salt (sub rnd 0 16))
-                          (s-nonce (crypto/base64-encode (sub rnd 16 32)))
-                          (iters 4096)
-                          (s-first (scram-server-first c-nonce s-nonce salt iters))
-                          (full-nonce (cat c-nonce s-nonce))
-                          (cont-msg (backend-msg 82 (cat (enc-u32-be 11) s-first)))
-                          (tr3 (pg-tr-write-all tr2 cont-msg tmo)))
-                     (if (null tr3)
-                       nil
-                       (scram-finish-handshake tr3 rem1 password gs2 bare s-first full-nonce salt iters tmo))))))))))))
+        (res/Err nil)
+        (match (read-sasl-frame tr1 buf tmo)
+          ((res/Err etr) (res/Err etr))
+          ((res/Ok f1)
+           (let* ((tr2 (at f1 0)) (init-raw (parse-sasl-initial (at f1 1))) (rem1 (at f1 2)))
+             (if (null init-raw)
+               (res/Err tr2)
+               (match (scram-parse-client-first init-raw)
+                 ((res/Err _) (res/Err tr2))
+                 ((res/Ok cf)
+                  (let* ((gs2 (at cf 0)) (bare (at cf 1)) (c-nonce (at cf 2))
+                         (rnd (random-bytes-32))
+                         (salt (sub rnd 0 16))
+                         (s-nonce (crypto/base64-encode (sub rnd 16 32)))
+                         (iters 4096)
+                         (s-first (scram-server-first c-nonce s-nonce salt iters))
+                         (full-nonce (cat c-nonce s-nonce))
+                         (cont-msg (backend-msg 82 (cat (enc-u32-be 11) s-first)))
+                         (tr3 (pg-tr-write-all tr2 cont-msg tmo)))
+                    (if (null tr3)
+                      (res/Err nil)
+                      (scram-finish-handshake tr3 rem1 password gs2 bare s-first full-nonce salt iters tmo))))))))))))
+
+  ;; Run the complete PostgreSQL SCRAM-SHA-256 server handshake over PgTransport (nullable compatibility wrapper).
+  (def pg-auth-scram-handshake ((tr PgTransport) (buf str) (password str) (tmo i64))
+      -> (? (pair PgTransport str)) (!io !fs-ro)
+    (match (pg-auth-scram-handshake-tr tr buf password tmo)
+      ((res/Ok p) p)
+      ((res/Err _) nil)))
 
   ;; ============================================================================
   ;; PostgreSQL Binary & Text Wire Value Codecs (format=0 and format=1)
@@ -402,18 +447,27 @@
                          (if (fx>= sh 0) (pnum/scale-up sig sh) (pnum/scale-down sig (fx- 0 sh)))))))
            (res/Ok (if sign (f64* mag -1.0) mag)))))))
 
+  ;; Decode IEEE-754 big-endian binary32 (4 bytes) into a finite Alien f64.
+  (def- decode-be-f32 ((s str)) -> (res/Result f64 str)
+    (let* ((u (be-u32-at s 0))
+           (e (fxand (fxshr u 23) 255)))
+      (if (fx= e 255)
+        (res/Err "range: binary float4 NaN or Infinity rejected")
+        (res/Ok (pnum/f32-of-bits u)))))
+
   ;; Encode signed 61-bit integer as 8 big-endian two's-complement bytes.
   (def- encode-be-i64 ((n i64)) -> str
     (let ((hi (fxand (fxshr n 32) 4294967295))
           (lo (fxand n 4294967295)))
       (cat (enc-u32-be hi) (enc-u32-be lo))))
 
-  ;; Encode finite f64 as 8 IEEE-754 big-endian bytes.
+  ;; Encode any f64 (including NaN and +/-Inf without hanging) as 8 IEEE-754 big-endian bytes.
   (def- encode-be-f64 ((x f64)) -> str
     (cond
+      ((not (f64= x x)) (cat (enc-u32-be 2146959360) (enc-u32-be 0)))
+      ((not (dbt/db-f64-finite-p x)) (cat (enc-u32-be (if (f64< x 0.0) 4293918720 2146435072)) (enc-u32-be 0)))
       ((f64= x 0.0)
-       (let ((neg (string-eq-at (f64->str x) 0 "-")))
-         (cat (enc-u32-be (if neg 2147483648 0)) (enc-u32-be 0))))
+       (cat (enc-u32-be (if (f64< (f64/ 1.0 x) 0.0) 2147483648 0)) (enc-u32-be 0)))
       (t
        (let ((neg (f64< x 0.0)) (ax (if (f64< x 0.0) (f64* x -1.0) x)))
          (bind ((e i64) (m i64)) (pnum/f64-decompose ax)
@@ -421,6 +475,13 @@
                   (hi (fxor sign-bit (fxor (fxshl e 20) (fxand (fxshr m 32) 1048575))))
                   (lo (fxand m 4294967295)))
              (cat (enc-u32-be hi) (enc-u32-be lo))))))))
+
+  ;; Encode any f64 as 4 IEEE-754 big-endian binary32 bytes.
+  (def- encode-be-f32 ((x f64)) -> str
+    (if (not (f64= x x))
+      (enc-u32-be 2143289344)
+      (let ((bs (encode-be-f64 x)))
+        (enc-u32-be (pnum/f64bits->f32bits (be-u32-at bs 0) (be-u32-at bs 4))))))
 
   ;; Decode one binary (format=1) PostgreSQL Bind parameter according to its OID.
   (def pg-bin-decode-val ((raw str) (oid i64)) -> (res/Result dbt/DbVal str)
@@ -437,6 +498,12 @@
            ((res/Err e) (res/Err e))
            ((res/Ok v) (res/Ok (dbt/DbInt v))))
          (res/Err "protocol: binary int8 parameter must be 8 bytes")))
+      ((fx= oid 700)
+       (if (fx= (len raw) 4)
+         (match (decode-be-f32 raw)
+           ((res/Err e) (res/Err e))
+           ((res/Ok f) (res/Ok (dbt/DbReal f))))
+         (res/Err "protocol: binary float4 parameter must be 4 bytes")))
       ((fx= oid 701)
        (if (fx= (len raw) 8)
          (match (decode-be-f64 raw)
@@ -447,8 +514,12 @@
        (if (and (fx= (len raw) 1) (or (fx= (at raw 0) 0) (fx= (at raw 0) 1)))
          (res/Ok (dbt/DbBool (fx= (at raw 0) 1)))
          (res/Err "protocol: binary bool parameter must be 1 byte (0 or 1)")))
+      ((fx= oid 17)
+       (res/Ok (dbt/DbBytes raw)))
       ((or (fx= oid 25) (fx= oid 1043) (fx= oid 0))
-       (res/Ok (dbt/DbText raw)))
+       (if (dbt/has-nul-byte-p raw)
+         (res/Err "protocol: embedded NUL byte rejected in binary text parameter")
+         (res/Ok (dbt/DbText raw))))
       (t (res/Err "unsupported: binary bind format for requested OID"))))
 
   ;; Encode a DbVal in PostgreSQL text format (nil = SQL NULL).
@@ -470,9 +541,17 @@
          ((fx= oid 16) (bytes-byte (if (fx= n 0) 0 1)))
          ((fx= oid 21) (enc-u16-be n))
          ((fx= oid 23) (enc-u32-be n))
+         ((fx= oid 700) (encode-be-f32 (f64 n)))
+         ((fx= oid 701) (encode-be-f64 (f64 n)))
+         ((or (fx= oid 25) (fx= oid 1043)) (str n))
          (t (encode-be-i64 n))))
-      ((dbt/DbReal r) (encode-be-f64 r))
-      ((dbt/DbBool b) (bytes-byte (if b 1 0)))
+      ((dbt/DbReal r)
+       (cond
+         ((fx= oid 700) (encode-be-f32 r))
+         ((or (fx= oid 25) (fx= oid 1043)) (f64->str r))
+         (t (encode-be-f64 r))))
+      ((dbt/DbBool b)
+       (if (or (fx= oid 25) (fx= oid 1043)) (if b "t" "f") (bytes-byte (if b 1 0))))
       ((dbt/DbText s) s)
       ((dbt/DbBytes bs) bs)))
 
