@@ -37,6 +37,19 @@
       (check (cat "Ed25519 rejects R #" (str i)) (not (c/ed25519-verify pk "" (cat p (sub sig 32 64)))))
       (ed-points (cdr points) status pk sig (fx+ i 1)))))
 
+;; These boundary inputs satisfy the group equation; each single-point case pins its own guard.
+(def- ed-torsion-policy ((identity str) (zero str)) -> bool
+  (let* ((base (hx "5866666666666666666666666666666666666666666666666666666666666666"))
+         (msg "torsion regression")
+         ;; Little-endian SHA-512(identity || base || msg) reduced mod L.
+         (s (hx "897b9046b63f48f0cb0536b61af64d242288800ebd1c512ba606c9b97e532d0a")))
+    (check "Ed25519 rejects identity A and R with S=0"
+      (not (c/ed25519-verify identity msg (cat identity zero))))
+    (check "Ed25519 rejects identity A alone (R=B, S=1)"
+      (not (c/ed25519-verify identity msg (cat base identity))))
+    (check "Ed25519 rejects identity R alone (A=B, canonical nonzero S)"
+      (not (c/ed25519-verify base msg (cat identity s))))))
+
 ;; Check RFC 8032 positive controls and strict decoding, including unreduced S + L.
 (def- ed-tests () -> bool
   (let* ((z (hx "0000000000000000000000000000000000000000000000000000000000000000"))
@@ -54,6 +67,7 @@
         (hx (cat "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
                  "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"))))
     (check "Ed25519 valid point classification" (eq (c/ed25519-point-status pk) 'valid))
+    (ed-torsion-policy one z)
     (ed-points (list one mone z (flip z 31 128) t8 (flip t8 31 128) t8n (flip t8n 31 128)) 'small-order pk sig 1)
     ;; Explicitly distinguish malformed encodings from the eight canonical points.
     (ed-points (list p (flip p 0 3) (flip one 31 128) (flip mone 31 128)) 'invalid pk sig 9)
@@ -220,6 +234,8 @@
     (check (cat name " accepts coefficient q-1") (funcall check-ek (coeff ek 3328)))
     (check (cat name " encaps accepts coefficient q-1")
       (match (funcall encap (coeff ek 3328) m) ((r/Ok _) t) ((r/Err _) nil)))
+    (check (cat name " check-ek rejects coefficient q") (not (funcall check-ek (coeff ek 3329))))
+    (check (cat name " check-ek rejects coefficient 4095") (not (funcall check-ek (coeff ek 4095))))
     (check (cat name " encaps rejects coefficient q")
       (match (funcall encap (coeff ek 3329) m) ((r/Ok _) nil) ((r/Err _) t)))
     (check (cat name " encaps rejects coefficient 4095")
