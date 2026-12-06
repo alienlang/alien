@@ -1709,6 +1709,10 @@ export function xaAirOpInfoLFl(op: unknown): unknown {
     return ["l", "op", 3n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fcmp")) {
     return ["l", "op", 2n, 3n, 0n, 0n];
+  } else if (al_equal(op, "l.fmin")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "l.fmax")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "l.fence")) {
     return ["l", "op", 0n, 1n, 128n, 24n];
   } else if (al_equal(op, "l.fp.get")) {

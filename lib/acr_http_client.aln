@@ -4,7 +4,8 @@
 ;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
 
 (module acr_http_client
-  (export format-http-request-wire
+  (export HttpClientResp
+          format-http-request-wire
           read-http-response-loop
           http-request-impl
           tls-read-http-response-loop
@@ -13,11 +14,13 @@
   (import acr_tls :as tls)
   (import acr_http_parse)
 
-  ;; Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
-  ;; to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
-  (def- (hrec u v) ((m (map sym u))) -> (map sym v)
-    (let ((e (if (fx= 0 1) 'hrec m)))
-      e))
+  ;; Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
+  (type HttpClientResp
+    (record (:status i64)
+            (:reason str)
+            (:version str)
+            (:headers (map str (or str (list str))))
+            (:body str)))
 
   ;; Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
   ;; Suppresses Content-Length when Transfer-Encoding is already supplied.
@@ -54,8 +57,8 @@
 
   ;; Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
   ;; responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
-  (def (read-http-response-loop v) ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
-                                    -> (pair (? (map sym v)) bool) !io
+  (def read-http-response-loop ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+                               -> (pair (? HttpClientResp) bool) !io
     (let ((hr (read-header-block fd buf 65536 timeout-ms 0)))
       (if (not (eq (at hr 0) 'ok))
         (cons nil nil)
@@ -76,7 +79,8 @@
                    (headers0 (http-parse-headers hdr-block hdr-start hblen))
                    (headers (if (null headers0) (map) headers0))
                    (has-te (has headers "transfer-encoding"))
-                   (te (if has-te (get headers "transfer-encoding") ""))
+                   (te0 (if has-te (get headers "transfer-encoding") ""))
+                   (te (if (stringp te0) te0 ""))
                    (has-cl (has headers "content-length"))
                    (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
                    (upgrade (or (fx= status 101)
@@ -90,10 +94,11 @@
                    (read-http-response-loop fd rest0 method timeout-ms (fx- rem-1xx 1))))
                 (no-body
                  ;; Never pool bodyless responses: a forbidden body may arrive after the headers.
-                 (cons (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")) nil))
+                 (cons (map ':status status ':reason reason ':version version ':headers headers ':body "") nil))
                 ((and has-te has-cl) (cons nil nil))
                 (t
-                 (let* ((cl (if has-cl (http-parse-nonneg-int (get headers "content-length")) -1))
+                 (let* ((cl0 (if has-cl (get headers "content-length") ""))
+                        (cl (if (and has-cl (stringp cl0)) (http-parse-nonneg-int cl0) -1))
                         (br (cond
                               (has-te
                                (if (equal (http-ascii-lower (http-trim-ows te)) "chunked")
@@ -108,21 +113,21 @@
                               (t (read-until-eof-loop fd 16777216 timeout-ms 0 nil)))))
                    (if (not (eq (at br 0) 'ok))
                      (cons nil nil)
-                     (cons (hrec (map ':status status ':reason reason ':version version
-                                      ':headers headers ':body (at br 1)))
+                     (cons (map ':status status ':reason reason ':version version
+                                ':headers headers ':body (at br 1))
                            ;; RFC 9112 Section 6.1: an HTTP/1.0 message with Transfer-Encoding has faulty
                            ;; framing, so its connection is closed after processing and never pooled.
                            (and (or has-te has-cl) (fx= (len (at br 2)) 0)
                                 (not (and has-te (equal version "HTTP/1.0")))
                                 (http-should-keep-alive-p version headers)))))))))))))
 
-  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil.
+  (def- read-http-response ((fd i64) (method str) (timeout-ms i64)) -> (? HttpClientResp) !io
     (car (read-http-response-loop fd "" method timeout-ms 16)))
 
   ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
-  (def (http-request-impl k u v) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
-                                   (timeout-ms i64)) -> (? (map sym v)) !io
+  (def (http-request-impl k u) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
+                                (timeout-ms i64)) -> (? HttpClientResp) !io
     (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
       (if (not (and (stringp method)
                     (http-token-range-p method 0 (len method))
@@ -132,8 +137,8 @@
         (acr-http-send-request host port method req-path headers body timeout-ms))))
 
   ;; Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request.
-  (def- (acr-http-send-request k u v) ((host str) (port i64) (method str) (req-path str) (headers (? (map k u)))
-                                       (body str) (timeout-ms i64)) -> (? (map sym v)) !io
+  (def- (acr-http-send-request k u) ((host str) (port i64) (method str) (req-path str) (headers (? (map k u)))
+                                     (body str) (timeout-ms i64)) -> (? HttpClientResp) !io
     (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
       (if (null fd)
         nil
@@ -148,10 +153,10 @@
               resp))))))
 
   ;; Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-  ;; (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+  ;; (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
   ;; or #('err nil "" conn1).
-  (def (tls-read-http-response-loop v) ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
-                                        -> (tuple sym (? (map sym v)) str tls/TLSConnection) !io
+  (def tls-read-http-response-loop ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64))
+                                   -> (tuple sym (? HttpClientResp) str tls/TLSConnection) !io
     (match (tls-read-header-block conn buf 65536 timeout-ms 0)
       ((TlsHdrErr c1 _ _) (vec 'err nil "" c1))
       ((TlsHdrOk c1 hdr-block rest0)
@@ -170,7 +175,8 @@
                   (headers0 (http-parse-headers hdr-block hdr-start hblen))
                   (headers (if (null headers0) (map) headers0))
                   (has-te (has headers "transfer-encoding"))
-                  (te (if has-te (get headers "transfer-encoding") ""))
+                  (te0 (if has-te (get headers "transfer-encoding") ""))
+                  (te (if (stringp te0) te0 ""))
                   (has-cl (has headers "content-length"))
                   (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
                   (upgrade (or (fx= status 101)
@@ -184,7 +190,7 @@
                   (tls-read-http-response-loop c1 rest0 method timeout-ms (fx- rem-1xx 1))))
                (no-body
                 (vec 'ok
-                     (hrec (map ':status status ':reason reason ':version version ':headers headers ':body ""))
+                     (map ':status status ':reason reason ':version version ':headers headers ':body "")
                      rest0 c1))
                ((and has-te has-cl) (vec 'err nil "" c1))
                (has-te
@@ -195,10 +201,11 @@
                     ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
                     ((TlsBufOk c2 body rest1)
                      (vec 'ok
-                          (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                          (map ':status status ':reason reason ':version version ':headers headers ':body body)
                           rest1 c2)))))
                (has-cl
-                (let ((cl (http-parse-nonneg-int (get headers "content-length"))))
+                (let* ((cl0 (get headers "content-length"))
+                       (cl (if (stringp cl0) (http-parse-nonneg-int cl0) -1)))
                   (if (or (fx< cl 0) (fx> cl 16777216))
                     (vec 'err nil "" c1)
                     (match (tls-read-exact-body c1 rest0 cl timeout-ms)
@@ -206,7 +213,7 @@
                       ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
                       ((TlsBufOk c2 body rest1)
                        (vec 'ok
-                            (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                            (map ':status status ':reason reason ':version version ':headers headers ':body body)
                             rest1 c2))))))
                (t
                 (let ((br (if (fx> (len rest0) 0)
@@ -217,13 +224,13 @@
                     ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
                     ((TlsBufOk c2 body rest1)
                      (vec 'ok
-                          (hrec (map ':status status ':reason reason ':version version ':headers headers ':body body))
+                          (map ':status status ':reason reason ':version version ':headers headers ':body body)
                           rest1 c2))))))))))))
 
-  ;; Internal implementation of acr-https-fetch-pinned returning (? (map sym v)).
-  (def (https-fetch-pinned-impl k u v) ((host str) (port i64) (method str) (path str)
-                                         (headers (? (map k u))) (body str) (expected-pub str) (timeout-ms i64))
-                                        -> (? (map sym v)) (!io !fs-ro)
+  ;; Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
+  (def (https-fetch-pinned-impl k u) ((host str) (port i64) (method str) (path str)
+                                      (headers (? (map k u))) (body str) (expected-pub str) (timeout-ms i64))
+                                     -> (? HttpClientResp) (!io !fs-ro)
     (let ((req-path (if (and (stringp path) (fx> (len path) 0)) path "/")))
       (if (not (and (stringp method)
                     (http-token-range-p method 0 (len method))

@@ -1939,6 +1939,8 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "l.fsub") ||
 		alEqual(op, "l.fmul") ||
 		alEqual(op, "l.fdiv") ||
+		alEqual(op, "l.fmin") ||
+		alEqual(op, "l.fmax") ||
 		alEqual(op, "l.fcmp") ||
 		alEqual(op, "l.cvt.i64.f64") ||
 		alEqual(op, "l.cvt.f64.i64") ||
@@ -3351,7 +3353,9 @@ func xaBeX64MirLConstraints(op any, c2 any) any {
 		if (alEqual(op, "l.fadd") ||
 			alEqual(op, "l.fsub") ||
 			alEqual(op, "l.fmul") ||
-			alEqual(op, "l.fdiv")) {
+			alEqual(op, "l.fdiv") ||
+			alEqual(op, "l.fmin") ||
+			alEqual(op, "l.fmax")) {
 			return 8
 		} else {
 			return 0

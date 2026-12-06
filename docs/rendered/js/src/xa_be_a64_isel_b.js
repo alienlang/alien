@@ -3257,6 +3257,8 @@ function xaBeA64LowerInstOpG4(ins, st, opstr, args, dsts, dataMap, locMap, vmap,
         return xaBeA64EmitFmaOp(true, d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.fcmp")) {
         return xaBeA64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+      } else if ((al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax"))) {
+        return xaBeA64EmitFminmax(opstr, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.fence")) {
         const ioOrd = xaAirVIoFenceOrd(args, xaAirInstAttrs(ins));
         if (al_equal(ioOrd, "io-acq")) {

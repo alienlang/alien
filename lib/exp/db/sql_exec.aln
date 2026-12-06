@@ -96,10 +96,11 @@
   ;; Reserve one internal table for index definitions, persisted via ordinary WAL operations.
   (def- catalog-name () -> str "__aliendb_sql_indexes")
 
-  ;; Hide SQL implementation metadata and ALTER TABLE shadow tables from projected tables and PostgreSQL catalogs.
+  ;; Hide SQL implementation metadata, ALTER shadow tables, composite index tables, and matview backing tables.
   (def sql-hidden-table-p ((name str)) -> bool
     (let ((low (string-downcase name)))
-      (or (equal low (catalog-name)) (equal low "__aliendb_w7_catalog") (string-eq-at low 0 "__aliendb_alt_"))))
+      (or (equal low (catalog-name)) (equal low "__aliendb_w7_catalog") (string-eq-at low 0 "__aliendb_alt_")
+          (string-eq-at low 0 "__aliendb_cidx_") (string-eq-at low 0 "__aliendb_mv_"))))
 
   ;; True when any row in rows is a SQL index targeting lowercased table name target-lc.
   (def- table-has-index-loop ((rows (list dbt/DbRow)) (target-lc str)) -> bool
@@ -577,7 +578,8 @@
                (or (w7-ci-eq src i j "create") (w7-ci-eq src i j "explain") (w7-ci-eq src i j "start")
                    (w7-ci-eq src i j "set") (w7-ci-eq src i j "show") (w7-ci-eq src i j "listen")
                    (w7-ci-eq src i j "unlisten") (w7-ci-eq src i j "notify") (w7-ci-eq src i j "alter")
-                   (w7-ci-eq src i j "drop")))
+                   (w7-ci-eq src i j "drop") (w7-ci-eq src i j "refresh") (w7-ci-eq src i j "analyze")
+                   (w7-ci-eq src i j "vacuum") (w7-ci-eq src i j "backup") (w7-ci-eq src i j "checkpoint")))
           (w7-scan-route src i n 0))))
 
   ;; Replace every occurrence of from (non-empty) in s with to.

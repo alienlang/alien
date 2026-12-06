@@ -139,6 +139,8 @@ xa_air_pwf_safe_op_p(Op) ->
         (Op =:= "l.fsqrt") orelse
         (Op =:= "l.fma") orelse
         (Op =:= "l.fmsub") orelse
+        (Op =:= "l.fmin") orelse
+        (Op =:= "l.fmax") orelse
         (Op =:= "l.fcmp") orelse
         (Op =:= "l.cvt.i64.f64") orelse
         (Op =:= "l.cvt.f64.i64") orelse

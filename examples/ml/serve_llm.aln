@@ -299,20 +299,16 @@
      (list (bytes-concat (reverse acc)) 'timeout ctoks))))
 
 ;; Structural record types for acr_http server and client boundaries.
-(type HttpReq
-  (record (:method str) (:path str) (:body str) (:headers :opt (? (map str any))) &open))
+(type HttpReq http/HttpReq)
 (type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))
-(type HttpStreamResp (record (:streamed bool) (:keep-alive bool) (:ok bool)))
+(type HttpStreamResp http/HttpStreamDone)
 (type HttpHandlerResp (or HttpResp HttpStreamResp))
 (type HttpClientResp (record (:status i64) (:body str) &open))
 (type ServerOpts (record (:read-timeout-ms i64)))
 
-;; Finalizes a chunked stream and wraps the acr_http marker as a closed HttpStreamResp record.
-(def- stream-end-resp ((st map)) -> HttpStreamResp (!io !actors)
-  (let ((m (http/acr-http-stream-end st)))
-    (map ':streamed (not (null (get m ':streamed)))
-         ':keep-alive (not (null (get m ':keep-alive)))
-         ':ok (not (null (get m ':ok))))))
+;; Finalizes a chunked stream and returns the acr_http stream-done record.
+(def- stream-end-resp ((st http/HttpStreamHandle)) -> HttpStreamResp (!io !actors)
+  (http/acr-http-stream-end st))
 
 ;; Builds a JSON HTTP response record with Content-Type: application/json; charset=utf-8.
 (def- json-resp ((status i64) (body str)) -> HttpResp
@@ -324,7 +320,7 @@
 
 ;; Writes the remaining SSE frames, stopping at the first failed write and handing the server a
 ;; close-only marker, so a broken or partially written stream is never terminated or kept alive.
-(def- send-sse! ((st map) (frames (list str))) -> HttpStreamResp (!io !actors)
+(def- send-sse! ((st http/HttpStreamHandle) (frames (list str))) -> HttpStreamResp (!io !actors)
   (cond
     ((null frames) (stream-end-resp st))
     ((http/acr-http-stream-chunk st (car frames)) (send-sse! st (cdr frames)))

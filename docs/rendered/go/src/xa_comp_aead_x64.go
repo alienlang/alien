@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7,6 +7,7 @@ type AlPair struct {
 	Tail any
 }
 
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
@@ -331,26 +332,31 @@ func xaRtAeadProbeOnto(acc any) any {
 	)
 }
 
-// Expand one AES-128 round key from xmm0 -> xmm0 (clobbers xmm1, xmm2) and store to `[rsp + off]`.
+// Expand one AES round key into xmm `dst` from lane `shuf` of aeskeygenassist(`src`, rcon) and store it to
+// `[rsp + off]` (clobbers xmm1, xmm2). AES-128 uses dst = src = xmm0 with lane 0xFF.
 // local
-func xaAeadAes128RkStep(acc any, rcon any, off any) any {
-	a1 := xaAeadAeskeygen(acc, 1, 0, rcon)
-	a2 := xaAsm(a1, pshufdXxi(1, 1, 255), movdqaXx(2, 0))
+func xaAeadRkStep(acc any, dst any, src any, rcon any, shuf any, off any) any {
+	a1 := xaAeadAeskeygen(acc, 1, src, rcon)
+	a2 := xaAsm(a1, pshufdXxi(1, 1, shuf), movdqaXx(2, dst))
 	a3 := xaAeadPslldq(a2, 2, 4)
-	a4 := xaAsm(a3, pxorXx(0, 2))
+	a4 := xaAsm(a3, pxorXx(dst, 2))
 	a5 := xaAeadPslldq(a4, 2, 4)
-	a6 := xaAsm(a5, pxorXx(0, 2))
+	a6 := xaAsm(a5, pxorXx(dst, 2))
 	a7 := xaAeadPslldq(a6, 2, 4)
-	return xaAsm(a7, pxorXx(0, 2), pxorXx(0, 1), movdquMx(4, off, 0))
+	return xaAsm(a7, pxorXx(dst, 2), pxorXx(dst, 1), movdquMx(4, off, dst))
 }
 
-// Expand all 11 AES-128 round keys from `xmm0` (key) into `[rsp + 0..175]`.
+// Expand AES-128 round keys 1..10 from `xmm0` (key) into `[rsp + 16..175]`.
 // local
 func xaAeadAes128ExpandLoop(acc any, rcons any, off any) any {
 	if (rcons == nil) {
 		return acc
 	} else {
-		return xaAeadAes128ExpandLoop(xaAeadAes128RkStep(acc, alHead(rcons), off), alTail(rcons), (off + 16))
+		return xaAeadAes128ExpandLoop(
+			xaAeadRkStep(acc, 0, 0, alHead(rcons), 255, off),
+			alTail(rcons),
+			(off + 16),
+		)
 	}
 }
 
@@ -364,31 +370,64 @@ func xaAeadAes128ExpandOnto(acc any) any {
 	)
 }
 
-// Apply 10 AES-128 rounds to `xmm_blk` using round keys at `[rsp + 0..175]` (clobbers xmm15).
+// Expand AES-256 round-key pairs into `[rsp + off]`: even keys take SubWord(RotWord) + rcon of xmm3's last word,
+// odd keys take SubWord of xmm0's last word (FIPS 197 section 5.2, Nk = 8).
 // local
-func xaAeadAes128Enc1Loop(acc any, blk any, rkOff any) any {
-	if (rkOff == 160) {
-		return xaAeadAesenclast(xaAsm(acc, movdquXm(15, 4, 160)), blk, 15)
+func xaAeadAes256ExpandLoop(acc any, rcons any, off any) any {
+	a1 := xaAeadRkStep(acc, 0, 3, alHead(rcons), 255, off)
+	if (alTail(rcons) == nil) {
+		return a1
 	} else {
-		return xaAeadAes128Enc1Loop(
+		return xaAeadAes256ExpandLoop(xaAeadRkStep(a1, 3, 0, 0, 170, (off + 16)), alTail(rcons), (off + 32))
+	}
+}
+
+// Emit AES-256 key expansion from `[rdi]` (32-byte key_ptr) into `[rsp + 0..239]`.
+// local
+func xaAeadAes256ExpandOnto(acc any) any {
+	return xaAeadAes256ExpandLoop(
+		xaAsm(acc, movdquXm(0, 7, 0), movdquXm(3, 7, 16), movdquMx(4, 0, 0), movdquMx(4, 16, 3)),
+		[]any{1, 2, 4, 8, 16, 32, 64},
+		32,
+	)
+}
+
+// Emit the AES-128 (`nr` = 10) or AES-256 (`nr` = 14) key schedule from `[rdi]` into `[rsp + 0 .. 16 * nr + 15]`.
+// local
+func xaAeadExpandOnto(acc any, nr any) any {
+	if (nr == 14) {
+		return xaAeadAes256ExpandOnto(acc)
+	} else {
+		return xaAeadAes128ExpandOnto(acc)
+	}
+}
+
+// Apply the remaining AES rounds to `xmm_blk` using round keys at `[rsp + rk-off .. last]` (clobbers xmm15).
+// local
+func xaAeadEnc1Loop(acc any, blk any, rkOff any, last any) any {
+	if (rkOff == last) {
+		return xaAeadAesenclast(xaAsm(acc, movdquXm(15, 4, last)), blk, 15)
+	} else {
+		return xaAeadEnc1Loop(
 			xaAeadAesenc(xaAsm(acc, movdquXm(15, 4, rkOff)), blk, 15),
 			blk,
 			(rkOff + 16),
+			last,
 		)
 	}
 }
 
-// Encrypt 1 block in `xmm_blk` with round keys at `[rsp + 0..175]`.
+// Encrypt 1 block in `xmm_blk` with `nr` rounds using round keys at `[rsp + 0..]`.
 // local
-func xaAeadAes128Enc1(acc any, blk any) any {
-	return xaAeadAes128Enc1Loop(xaAsm(acc, movdquXm(15, 4, 0), pxorXx(blk, 15)), blk, 16)
+func xaAeadEnc1(acc any, blk any, nr any) any {
+	return xaAeadEnc1Loop(xaAsm(acc, movdquXm(15, 4, 0), pxorXx(blk, 15)), blk, 16, (nr * 16))
 }
 
-// Apply 10 AES-128 rounds in parallel to 4 blocks in `xmm0..xmm3` using `[rsp + 0..175]` (clobbers xmm15).
+// Apply the remaining AES rounds to 4 independent blocks in `xmm0..xmm3` (4 aesenc chains in flight, clobbers xmm15).
 // local
-func xaAeadAes128Enc4Loop(acc any, rkOff any) any {
-	if (rkOff == 160) {
-		a0 := xaAsm(acc, movdquXm(15, 4, 160))
+func xaAeadEnc4Loop(acc any, rkOff any, last any) any {
+	if (rkOff == last) {
+		a0 := xaAsm(acc, movdquXm(15, 4, last))
 		a1 := xaAeadAesenclast(a0, 0, 15)
 		a2 := xaAeadAesenclast(a1, 1, 15)
 		a3 := xaAeadAesenclast(a2, 2, 15)
@@ -399,16 +438,17 @@ func xaAeadAes128Enc4Loop(acc any, rkOff any) any {
 		a2 := xaAeadAesenc(a1, 1, 15)
 		a3 := xaAeadAesenc(a2, 2, 15)
 		a4 := xaAeadAesenc(a3, 3, 15)
-		return xaAeadAes128Enc4Loop(a4, (rkOff + 16))
+		return xaAeadEnc4Loop(a4, (rkOff + 16), last)
 	}
 }
 
-// Encrypt 4 blocks in `xmm0..xmm3` with round keys at `[rsp + 0..175]`.
+// Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds using round keys at `[rsp + 0..]`.
 // local
-func xaAeadAes128Enc4(acc any) any {
-	return xaAeadAes128Enc4Loop(
+func xaAeadEnc4(acc any, nr any) any {
+	return xaAeadEnc4Loop(
 		xaAsm(acc, movdquXm(15, 4, 0), pxorXx(0, 15), pxorXx(1, 15), pxorXx(2, 15), pxorXx(3, 15)),
 		16,
+		(nr * 16),
 	)
 }
 
@@ -418,8 +458,29 @@ func xaRtAeadEcbOnto(acc any) any {
 	a0 := xaAsm(acc, label("rt_aead_aes128_ecb_hw"), subRi(4, 184), movRr(8, 7), movRm(7, 8, 0))
 	a1 := xaAeadAes128ExpandOnto(a0)
 	a2 := xaAsm(a1, movRm(6, 8, 8), movdquXm(3, 6, 0))
-	a3 := xaAeadAes128Enc1(a2, 3)
+	a3 := xaAeadEnc1(a2, 3, 10)
 	return xaAsm(a3, movRm(2, 8, 16), movdquMx(2, 0, 3), addRi(4, 184), xorRr(0, 0), ret())
+}
+
+// Reduce the 256-bit product [xmm13 : xmm12] modulo the reflected GCM polynomial (xmm7) into xmm10
+// with two PCLMULQDQ folds (clobbers xmm12, xmm14).
+// local
+func xaAeadGhashReduce(acc any) any {
+	a8 := xaAsm(acc, movdqaXx(14, 12))
+	a9 := xaAeadPclmul(a8, 14, 7, 0)
+	a10 := xaAsm(a9, pshufdXxi(12, 12, 78), pxorXx(12, 14), movdqaXx(14, 12))
+	a11 := xaAeadPclmul(a10, 14, 7, 0)
+	return xaAsm(a11, pshufdXxi(12, 12, 78), pxorXx(12, 14), movdqaXx(10, 13), pxorXx(10, 12))
+}
+
+// Fold the accumulated Karatsuba middle (xmm14, before the lo/hi correction) into [xmm13 : xmm12], then reduce
+// into xmm10 (clobbers xmm12..xmm15). Reduction is linear, so 4 accumulated products need only one fold.
+// local
+func xaAeadGhashFold(acc any) any {
+	a4 := xaAsm(acc, pxorXx(14, 12), pxorXx(14, 13), movdqaXx(15, 14))
+	a5 := xaAeadPslldq(a4, 15, 8)
+	a6 := xaAeadPsrldq(a5, 14, 8)
+	return xaAeadGhashReduce(xaAsm(a6, pxorXx(12, 15), pxorXx(13, 14)))
 }
 
 // Emit reflected GF(2^128) multiply-reduce: xmm10 = GHASH_mul(xmm10, xmm8=H1, xmm9=H_mid, xmm7=poly).
@@ -430,19 +491,11 @@ func xaAeadGhashMul(acc any) any {
 	a1 := xaAeadPclmul(a0, 12, 8, 0)
 	a2 := xaAeadPclmul(a1, 13, 8, 17)
 	a3 := xaAeadPclmul(a2, 14, 9, 0)
-	a4 := xaAsm(a3, pxorXx(14, 12), pxorXx(14, 13), movdqaXx(15, 14))
-	a5 := xaAeadPslldq(a4, 15, 8)
-	a6 := xaAeadPsrldq(a5, 14, 8)
-	a7 := xaAsm(a6, pxorXx(12, 15), pxorXx(13, 14))
-	a8 := xaAsm(a7, movdqaXx(14, 12))
-	a9 := xaAeadPclmul(a8, 14, 7, 0)
-	a10 := xaAsm(a9, pshufdXxi(12, 12, 78), pxorXx(12, 14), movdqaXx(14, 12))
-	a11 := xaAeadPclmul(a10, 14, 7, 0)
-	return xaAsm(a11, pshufdXxi(12, 12, 78), pxorXx(12, 14), movdqaXx(10, 13), pxorXx(10, 12))
+	return xaAeadGhashFold(a3)
 }
 
 // Emit `H1 = (H_ref << 1) mod P_r` from `xmm8 = H_ref`, and `xmm9 = pshufd(H1, 0x4E) ^ H1`.
-// Clobbers xmm12, xmm13, xmm14.
+// Clobbers xmm12, xmm13, xmm14 and the `[rsp + 256]` scratch.
 // local
 func xaAeadGhashInitH(acc any) any {
 	a0 := xaAsm(acc, pshufdXxi(12, 8, 255))
@@ -452,9 +505,30 @@ func xaAeadGhashInitH(acc any) any {
 	a4 := xaAeadPsrlq(a3, 14, 63)
 	a5 := xaAeadPslldq(a4, 14, 8)
 	a6 := xaAeadPor(a5, 13, 14)
-	a7 := xaAeadLoadXmm128(a6, 14, 0, 192, []any{1, 0, 0, 3254779904})
+	a7 := xaAeadLoadXmm128(a6, 14, 0, 256, []any{1, 0, 0, 3254779904})
 	a8 := xaAeadPand(a7, 12, 14)
 	return xaAsm(a8, movdqaXx(8, 13), pxorXx(8, 12), pshufdXxi(9, 8, 78), pxorXx(9, 8))
+}
+
+// Store xmm10 as H^k' at `[rsp + hoff]` and its Karatsuba middle at `[rsp + hoff + 64]` (clobbers xmm12).
+// local
+func xaAeadStoreHpow(acc any, hoff any) any {
+	return xaAsm(
+		acc,
+		movdquMx(4, hoff, 10),
+		pshufdXxi(12, 10, 78),
+		pxorXx(12, 10),
+		movdquMx(4, (hoff + 64), 12),
+	)
+}
+
+// Precompute H^1'..H^4' (H^(k+1)' = GHASH_mul(H^k', H)) and their Karatsuba middles into `[rsp + 320..447]`.
+// local
+func xaAeadGcmHpowersOnto(acc any) any {
+	a0 := xaAsm(acc, movdquMx(4, 320, 8), movdquMx(4, 384, 9), movdqaXx(10, 8))
+	a1 := xaAeadStoreHpow(xaAeadGhashMul(a0), 336)
+	a2 := xaAeadStoreHpow(xaAeadGhashMul(a1), 352)
+	return xaAeadStoreHpow(xaAeadGhashMul(a2), 368)
 }
 
 // Emit GHASH feed of a single 16-byte big-endian block in `xmm_blk` into `xmm10` (clobbers xmm_blk, xmm12..15).
@@ -463,41 +537,68 @@ func xaAeadGhashBlock(acc any, blk any) any {
 	return xaAeadGhashMul(xaAsm(acc, pshufbXx(blk, 6), pxorXx(10, blk)))
 }
 
-// Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+192..207]`, load to `xmm0`, and GHASH.
+// Accumulate the Karatsuba partial products of byte-swapped `xmm_blk` times H^k' (`[rsp + hoff]`, middle at
+// `[rsp + moff]`) into lo/hi/mid xmm12/xmm13/xmm14; `first` initializes them (clobbers xmm_blk, xmm4, xmm5, xmm15).
+// local
+func xaAeadGhashAcc(acc any, blk any, hoff any, moff any, first any) any {
+	a0 := xaAsm(acc, movdquXm(15, 4, hoff), movdqaXx(4, blk), movdqaXx(5, blk))
+	a1 := xaAeadPclmul(xaAeadPclmul(a0, 4, 15, 0), 5, 15, 17)
+	a2 := xaAsm(a1, pshufdXxi(15, blk, 78), pxorXx(15, blk), movdquXm(blk, 4, moff))
+	a3 := xaAeadPclmul(a2, 15, blk, 0)
+	if alTruthy(first) {
+		return xaAsm(a3, movdqaXx(12, 4), movdqaXx(13, 5), movdqaXx(14, 15))
+	} else {
+		return xaAsm(a3, pxorXx(12, 4), pxorXx(13, 5), pxorXx(14, 15))
+	}
+}
+
+// Emit aggregated 4-block GHASH of big-endian blocks in `xmm0..xmm3`:
+// X = (X ^ C0) * H^4 ^ C1 * H^3 ^ C2 * H^2 ^ C3 * H with a single reduction (clobbers xmm0..xmm5, xmm12..xmm15).
+// local
+func xaAeadGhash4(acc any) any {
+	a0 := xaAsm(acc, pshufbXx(0, 6), pshufbXx(1, 6), pshufbXx(2, 6), pshufbXx(3, 6), pxorXx(0, 10))
+	a1 := xaAeadGhashAcc(a0, 0, 368, 432, true)
+	a2 := xaAeadGhashAcc(a1, 1, 352, 416, nil)
+	a3 := xaAeadGhashAcc(a2, 2, 336, 400, nil)
+	a4 := xaAeadGhashAcc(a3, 3, 320, 384, nil)
+	return xaAeadGhashFold(a4)
+}
+
+// Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+256..271]`, load to `xmm0`, and GHASH.
 // local
 func xaAeadGhashPartial(acc any, lblPfx any) any {
 	return xaAeadGhashBlock(
 		xaAsm(
 			acc,
 			pxorXx(0, 0),
-			movdquMx(4, 192, 0),
+			movdquMx(4, 256, 0),
 			xorRr(2, 2),
 			label(alCat(lblPfx, "_cp")),
 			movzxRm8(0, 6, 0),
 			movRr(10, 4),
-			addRi(10, 192),
+			addRi(10, 256),
 			addRr(10, 2),
 			movMr8(10, 0, 0),
 			addRi(6, 1),
 			addRi(2, 1),
 			cmpRr(2, 1),
 			jcc("b", alCat(lblPfx, "_cp")),
-			movdquXm(0, 4, 192),
+			movdquXm(0, 4, 256),
 		),
 		0,
 	)
 }
 
-// Emit the 4-block AES-CTR + GHASH bulk loop for `rt_aead_aes128_gcm_hw`.
+// Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
 // On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
 // local
-func xaAeadGcmBulk4Onto(acc any) any {
+func xaAeadGcmBulk4Onto(acc any, nr any, p any) any {
 	a0 := xaAsm(
 		acc,
-		label(".Lgcm_bulk4"),
+		label(alCat(p, "_bulk4")),
 		cmpRi(1, 64),
-		jcc("b", ".Lgcm_bulk1"),
-		movdquXm(12, 4, 232),
+		jcc("b", alCat(p, "_bulk1")),
+		movdquXm(12, 4, 304),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
@@ -511,7 +612,7 @@ func xaAeadGcmBulk4Onto(acc any) any {
 		movdqaXx(3, 11),
 		pshufbXx(3, 6),
 	)
-	a1 := xaAeadAes128Enc4(a0)
+	a1 := xaAeadEnc4(a0, nr)
 	a2 := xaAsm(
 		a1,
 		movdquXm(4, 6, 0),
@@ -527,157 +628,168 @@ func xaAeadGcmBulk4Onto(acc any) any {
 		movdquMx(2, 32, 2),
 		movdquMx(2, 48, 3),
 		cmpRi(9, 0),
-		jcc("ne", ".Lgcm_bulk4_next"),
+		jcc("ne", alCat(p, "_bulk4_next")),
 	)
-	a3 := xaAeadGhashBlock(a2, 0)
-	a4 := xaAeadGhashBlock(a3, 1)
-	a5 := xaAeadGhashBlock(a4, 2)
-	a6 := xaAeadGhashBlock(a5, 3)
+	a3 := xaAeadGhash4(a2)
 	return xaAsm(
-		a6,
-		label(".Lgcm_bulk4_next"),
+		a3,
+		label(alCat(p, "_bulk4_next")),
 		addRi(6, 64),
 		addRi(2, 64),
 		subRi(1, 64),
-		jmp(".Lgcm_bulk4"),
+		jmp(alCat(p, "_bulk4")),
 	)
 }
 
-// Emit the 1-block + partial-tail AES-CTR + GHASH epilogue for `rt_aead_aes128_gcm_hw`.
+// Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p`.
 // local
-func xaAeadGcmTailOnto(acc any) any {
+func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 	a0 := xaAsm(
 		acc,
-		label(".Lgcm_bulk1"),
+		label(alCat(p, "_bulk1")),
 		cmpRi(1, 16),
-		jcc("b", ".Lgcm_rem"),
-		movdquXm(12, 4, 232),
+		jcc("b", alCat(p, "_rem")),
+		movdquXm(12, 4, 304),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
 	)
-	a1 := xaAeadAes128Enc1(a0, 0)
+	a1 := xaAeadEnc1(a0, 0, nr)
 	a2 := xaAsm(
 		a1,
 		movdquXm(4, 6, 0),
 		pxorXx(0, 4),
 		movdquMx(2, 0, 0),
 		cmpRi(9, 0),
-		jcc("ne", ".Lgcm_bulk1_next"),
+		jcc("ne", alCat(p, "_bulk1_next")),
 	)
 	a3 := xaAeadGhashBlock(a2, 0)
 	a4 := xaAsm(
 		a3,
-		label(".Lgcm_bulk1_next"),
+		label(alCat(p, "_bulk1_next")),
 		addRi(6, 16),
 		addRi(2, 16),
 		subRi(1, 16),
-		jmp(".Lgcm_bulk1"),
-		label(".Lgcm_rem"),
+		jmp(alCat(p, "_bulk1")),
+		label(alCat(p, "_rem")),
 		cmpRi(1, 0),
-		jcc("e", ".Lgcm_payload_done"),
-		movdquXm(12, 4, 232),
+		jcc("e", alCat(p, "_payload_done")),
+		movdquXm(12, 4, 304),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
 		pshufbXx(0, 6),
 	)
-	a5 := xaAeadAes128Enc1(a4, 0)
+	a5 := xaAeadEnc1(a4, 0, nr)
 	a6 := xaAsm(
 		a5,
-		movdquMx(4, 192, 0),
+		movdquMx(4, 256, 0),
 		pxorXx(1, 1),
-		movdquMx(4, 216, 1),
+		movdquMx(4, 288, 1),
 		xorRr(10, 10),
-		label(".Lgcm_rem_lp"),
+		label(alCat(p, "_rem_lp")),
 		movzxRm8(0, 6, 0),
 		movRr(11, 4),
-		addRi(11, 192),
+		addRi(11, 256),
 		addRr(11, 10),
 		movzxRm8(8, 11, 0),
 		xorRr(8, 0),
 		movMr8(2, 0, 8),
 		cmpRi(9, 0),
-		jcc("ne", ".Lgcm_rem_next"),
+		jcc("ne", alCat(p, "_rem_next")),
 		movRr(11, 4),
-		addRi(11, 216),
+		addRi(11, 288),
 		addRr(11, 10),
 		movMr8(11, 0, 8),
-		label(".Lgcm_rem_next"),
+		label(alCat(p, "_rem_next")),
 		addRi(6, 1),
 		addRi(2, 1),
 		addRi(10, 1),
 		cmpRr(10, 1),
-		jcc("b", ".Lgcm_rem_lp"),
+		jcc("b", alCat(p, "_rem_lp")),
 		cmpRi(9, 0),
-		jcc("ne", ".Lgcm_success"),
-		movdquXm(0, 4, 216),
+		jcc("ne", alCat(p, "_success")),
+		movdquXm(0, 4, 288),
 	)
 	return xaAeadGhashBlock(a6, 0)
 }
 
-// Hash the ciphertext before entering the AES-CTR loop on open. Seal jumps straight to CTR.
+// Hash the ciphertext (4-block aggregated, then 1-block and partial) before entering the AES-CTR loop on open.
+// Seal jumps straight to CTR.
 // local
-func xaAeadGcmAuthOnto(acc any) any {
+func xaAeadGcmAuthOnto(acc any, p any) any {
 	a0 := xaAsm(
 		acc,
 		movRm(9, 8, 64),
 		cmpRi(9, 0),
-		jcc("e", ".Lgcm_ctr_setup"),
+		jcc("e", alCat(p, "_ctr_setup")),
 		movRm(6, 8, 32),
 		movRm(1, 8, 40),
-		label(".Lgcm_auth_lp"),
-		cmpRi(1, 16),
-		jcc("b", ".Lgcm_auth_rem"),
+		label(alCat(p, "_auth4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_auth_lp")),
 		movdquXm(0, 6, 0),
+		movdquXm(1, 6, 16),
+		movdquXm(2, 6, 32),
+		movdquXm(3, 6, 48),
 	)
-	a1 := xaAeadGhashBlock(a0, 0)
+	a1 := xaAeadGhash4(a0)
 	a2 := xaAsm(
 		a1,
+		addRi(6, 64),
+		subRi(1, 64),
+		jmp(alCat(p, "_auth4")),
+		label(alCat(p, "_auth_lp")),
+		cmpRi(1, 16),
+		jcc("b", alCat(p, "_auth_rem")),
+		movdquXm(0, 6, 0),
+	)
+	a3 := xaAeadGhashBlock(a2, 0)
+	a4 := xaAsm(
+		a3,
 		addRi(6, 16),
 		subRi(1, 16),
-		jmp(".Lgcm_auth_lp"),
-		label(".Lgcm_auth_rem"),
+		jmp(alCat(p, "_auth_lp")),
+		label(alCat(p, "_auth_rem")),
 		cmpRi(1, 0),
-		jcc("e", ".Lgcm_lenblk"),
+		jcc("e", alCat(p, "_lenblk")),
 	)
-	return xaAsm(xaAeadGhashPartial(a2, ".Lgcm_auth"), jmp(".Lgcm_lenblk"))
+	return xaAsm(xaAeadGhashPartial(a4, alCat(p, "_auth")), jmp(alCat(p, "_lenblk")))
 }
 
-// Emit AES-NI/PCLMULQDQ GCM. Seal writes the tag; open verifies it before CTR. Return 1 on success.
+// Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+// Leaves r8 = ctx.
 // local
-func xaRtAeadGcmOnto(acc any) any {
-	a0 := xaAsm(acc, label("rt_aead_aes128_gcm_hw"), subRi(4, 248), movMr(4, 208, 7), movRm(7, 7, 0))
-	a1 := xaAeadAes128ExpandOnto(a0)
-	a1b := xaAeadStoreU32s(a1, 0, 232, []any{1, 0, 0, 0})
-	a1c := xaAeadLoadXmm128(a1b, 6, 0, 192, []any{202182159, 134810123, 67438087, 66051})
-	a1d := xaAeadLoadXmm128(a1c, 7, 0, 192, []any{0, 3254779904, 0, 0})
-	a2 := xaAsm(a1d, pxorXx(8, 8))
-	a3 := xaAeadAes128Enc1(a2, 8)
-	a4 := xaAeadGhashInitH(xaAsm(a3, pshufbXx(8, 6)))
+func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
+	a1 := xaAeadExpandOnto(acc, nr)
+	a1b := xaAeadStoreU32s(a1, 0, 304, []any{1, 0, 0, 0})
+	a1c := xaAeadLoadXmm128(a1b, 6, 0, 256, []any{202182159, 134810123, 67438087, 66051})
+	a1d := xaAeadLoadXmm128(a1c, 7, 0, 256, []any{0, 3254779904, 0, 0})
+	a3 := xaAeadEnc1(xaAsm(a1d, pxorXx(8, 8)), 8, nr)
+	a4 := xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8, 6))))
 	a5 := xaAsm(
 		a4,
-		movRm(8, 4, 208),
+		movRm(8, 4, 272),
 		movRm(6, 8, 8),
 		movRm(0, 6, 0),
-		movMr(4, 192, 0),
+		movMr(4, 256, 0),
 		movRm32(0, 6, 8),
-		movMr32(4, 200, 0),
+		movMr32(4, 264, 0),
 		movRi(0, 16777216),
-		movMr32(4, 204, 0),
-		movdquXm(11, 4, 192),
+		movMr32(4, 268, 0),
+		movdquXm(11, 4, 256),
 		movdqaXx(0, 11),
 	)
-	a6 := xaAeadAes128Enc1(a5, 0)
+	a6 := xaAeadEnc1(a5, 0, nr)
 	a7 := xaAsm(
 		a6,
-		movdquMx(4, 176, 0),
+		movdquMx(4, 240, 0),
 		pshufbXx(11, 6),
 		pxorXx(10, 10),
 		movRm(6, 8, 16),
 		movRm(1, 8, 24),
-		label(".Lgcm_aad_lp"),
+		label(alCat(p, "_aad_lp")),
 		cmpRi(1, 16),
-		jcc("b", ".Lgcm_aad_rem"),
+		jcc("b", alCat(p, "_aad_rem")),
 		movdquXm(0, 6, 0),
 	)
 	a8 := xaAeadGhashBlock(a7, 0)
@@ -685,66 +797,84 @@ func xaRtAeadGcmOnto(acc any) any {
 		a8,
 		addRi(6, 16),
 		subRi(1, 16),
-		jmp(".Lgcm_aad_lp"),
-		label(".Lgcm_aad_rem"),
+		jmp(alCat(p, "_aad_lp")),
+		label(alCat(p, "_aad_rem")),
 		cmpRi(1, 0),
-		jcc("e", ".Lgcm_aad_done"),
+		jcc("e", alCat(p, "_aad_done")),
 	)
-	a10 := xaAeadGhashPartial(a9, ".Lgcm_aad")
-	auth := xaAeadGcmAuthOnto(xaAsm(a10, label(".Lgcm_aad_done"), movRm(8, 4, 208)))
+	return xaAsm(xaAeadGhashPartial(a9, alCat(p, "_aad")), label(alCat(p, "_aad_done")), movRm(8, 4, 272))
+}
+
+// Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. Seal writes the tag; open
+// verifies it before CTR. Return 1 on success, 0 on tag mismatch.
+// local
+func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
+	a0 := xaAsm(acc, label(name), subRi(4, 448), movMr(4, 272, 7), movRm(7, 7, 0))
+	auth := xaAeadGcmAuthOnto(xaAeadGcmSetupOnto(a0, nr, p), p)
 	a11 := xaAsm(
 		auth,
-		label(".Lgcm_ctr_setup"),
-		movRm(8, 4, 208),
+		label(alCat(p, "_ctr_setup")),
+		movRm(8, 4, 272),
 		movRm(6, 8, 32),
 		movRm(1, 8, 40),
 		movRm(2, 8, 48),
 		movRm(9, 8, 64),
 	)
-	a12 := xaAeadGcmBulk4Onto(a11)
-	a13 := xaAeadGcmTailOnto(a12)
+	a13 := xaAeadGcmTailOnto(xaAeadGcmBulk4Onto(a11, nr, p), nr, p)
 	a14 := xaAsm(
 		a13,
-		label(".Lgcm_payload_done"),
+		label(alCat(p, "_payload_done")),
 		cmpRi(9, 0),
-		jcc("ne", ".Lgcm_success"),
-		label(".Lgcm_lenblk"),
-		movRm(8, 4, 208),
+		jcc("ne", alCat(p, "_success")),
+		label(alCat(p, "_lenblk")),
+		movRm(8, 4, 272),
 		movRm(0, 8, 40),
 		shlRi(0, 3),
-		movMr(4, 192, 0),
+		movMr(4, 256, 0),
 		movRm(0, 8, 24),
 		shlRi(0, 3),
-		movMr(4, 200, 0),
-		movdquXm(0, 4, 192),
+		movMr(4, 264, 0),
+		movdquXm(0, 4, 256),
 		pxorXx(10, 0),
 	)
 	a15 := xaAeadGhashMul(a14)
 	return xaAsm(
 		a15,
 		pshufbXx(10, 6),
-		movdquXm(0, 4, 176),
+		movdquXm(0, 4, 240),
 		pxorXx(10, 0),
 		movRm(2, 8, 56),
 		cmpRi(9, 0),
-		jcc("e", ".Lgcm_store_tag"),
+		jcc("e", alCat(p, "_store_tag")),
 		movdquXm(0, 2, 0),
 		pxorXx(10, 0),
-		movdquMx(4, 192, 10),
-		movRm(0, 4, 192),
-		movRm(2, 4, 200),
+		movdquMx(4, 256, 10),
+		movRm(0, 4, 256),
+		movRm(2, 4, 264),
 		orRr(0, 2),
-		jcc("e", ".Lgcm_ctr_setup"),
+		jcc("e", alCat(p, "_ctr_setup")),
 		xorRr(0, 0),
-		addRi(4, 248),
+		addRi(4, 448),
 		ret(),
-		label(".Lgcm_store_tag"),
+		label(alCat(p, "_store_tag")),
 		movdquMx(2, 0, 10),
-		label(".Lgcm_success"),
+		label(alCat(p, "_success")),
 		movRi(0, 1),
-		addRi(4, 248),
+		addRi(4, 448),
 		ret(),
 	)
+}
+
+// Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
+// local
+func xaRtAeadGcm128Onto(acc any) any {
+	return xaRtAeadGcmOnto(acc, 10, "rt_aead_aes128_gcm_hw", ".Lgcm")
+}
+
+// Emit the AES-256-GCM leaf `rt_aead_aes256_gcm_hw` (14 rounds).
+// local
+func xaRtAeadGcm256Onto(acc any) any {
+	return xaRtAeadGcmOnto(acc, 14, "rt_aead_aes256_gcm_hw", ".Lg256")
 }
 
 // Emit one AVX2 ChaCha20 column/diagonal quarter-round pair on (a0..d0) and (a1..d1) interleaved.
@@ -1001,6 +1131,8 @@ func xaRtAeadNeededP(rtNames any) any {
 	return ((!(xaSbHasP("rt_b_bytes_aes128_ecb_block", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)))
 }
@@ -1012,8 +1144,9 @@ func xaRtAeadX64Ir() any {
 			__th_1 := nil
 			__th_2 := xaRtAeadProbeOnto(__th_1)
 			__th_3 := xaRtAeadEcbOnto(__th_2)
-			__th_4 := xaRtAeadGcmOnto(__th_3)
-			return xaRtAeadChacha20Onto(__th_4)
+			__th_4 := xaRtAeadGcm128Onto(__th_3)
+			__th_5 := xaRtAeadGcm256Onto(__th_4)
+			return xaRtAeadChacha20Onto(__th_5)
 		}(),
 	)
 }

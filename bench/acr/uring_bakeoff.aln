@@ -162,7 +162,8 @@
            (t1 (sys-time-ns))
            (us (if (> t1 t0) (/ (- t1 t0) 1000) 0)))
       (assert-ok "fresh-status-200" (and (mapp resp) (fx= (get resp ':status) 200)))
-      (assert-ok "fresh-body" (and (stringp (get resp ':body)) (fx>= (string-find (get resp ':body) "\"ok\":true" 0) 0)))
+      (assert-ok "fresh-body"
+        (and (mapp resp) (stringp (get resp ':body)) (fx>= (string-find (get resp ':body) "\"ok\":true" 0) 0)))
       (fresh-client-loop port (fx- rem 1) (cons us lats)))))
 
 ;; Fresh-connection client actor reporting its latency samples to parent.

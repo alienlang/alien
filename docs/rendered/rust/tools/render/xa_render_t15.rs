@@ -1209,7 +1209,11 @@ fn xar_t15_want_subst(ty: Val, vars: Val, bs: Val) -> Val {
     if symbolp(ty) {
         let k = xar_t15_bind_key(ty);
         if vars.contains_key(k) {
-            bs.get(k)
+            if mapp(bs) {
+                bs.get(k)
+            } else {
+                None
+            }
         } else {
             ty
         }
@@ -1248,7 +1252,9 @@ fn xar_t15_walk_args(xs: Val, fs: Val, vars: Val, bs: Val, st: Val, whole: Val, 
             xar_t15_ctor_want(xar_t15_head(whole), tail(whole), want, i)
         };
         let (e, ty) = xar_t15_expr(head(xs), raw_want, st);
-        xar_t15_walk_args(tail(xs), (if pairp(fs) { tail(fs) } else { None }), vars, (if al_truthy(&(formal)) { xar_t15_match(formal, ty, vars, bs, st) } else { bs }), st, whole, want, al_wrap((i + 1)), cons(e, ea), cons(ty, ta))
+        let bs1 = (if al_truthy(&(formal)) { xar_t15_match(formal, ty, vars, bs, st) } else { bs });
+        let bs2 = (if mapp(bs1) { bs1 } else { bs });
+        xar_t15_walk_args(tail(xs), (if pairp(fs) { tail(fs) } else { None }), vars, bs2, st, whole, want, al_wrap((i + 1)), cons(e, ea), cons(ty, ta))
     }
 }
 

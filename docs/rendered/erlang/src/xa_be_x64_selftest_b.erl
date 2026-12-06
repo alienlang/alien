@@ -2071,8 +2071,10 @@ xa_be_x64_mmio_selftest() ->
         al_null(xa_be_x64_chk_one_inst([186, 1], 0, nil)) andalso
         al_null(xa_be_x64_chk_one_inst([186, 2], 0, nil)) andalso
         (not al_null(xa_be_x64_chk_one_inst([186, 3], 0, nil))) andalso
-        (not al_null(xa_be_x64_chk_one_inst([184, 0, 1], 0, nil))) andalso
-        (not al_null(xa_be_x64_chk_one_inst([185, 0, 1], 0, nil)))) of
+        al_null(xa_be_x64_chk_one_inst([184, 0, 1], 0, nil)) andalso
+        al_null(xa_be_x64_chk_one_inst([185, 8, 1], 0, nil)) andalso
+        (xa_inst_size([184, 0, 1], 0) =:= 4) andalso
+        (xa_inst_size([185, 8, 1], 0) =:= 5)) of
         true -> true;
         false -> error("x64 selftest: MMIO volatile load/store and op 186 fence regression")
     end.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 7 structs | 77 effectful]
+// [Alien pure view (go) | 111 fns, 7 structs | 80 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -118,6 +118,26 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
 func alStr(x any) string {
 	switch v := x.(type) {
 	case string:
@@ -205,7 +225,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+// export: httpreq, httpsendfilereq, httpresp, httpstreamhandle, httpstreamdone, httphandlerout, httpserverhandle, httpstartopts, httpclientresp, tlsgatecmd, acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
@@ -215,7 +235,7 @@ func alNarrow[T any](x any) T {
 
 // import acr_http_parse
 
-// import acr_http_client
+// import acr_http_client as hc
 
 // Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
 // request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
@@ -348,8 +368,38 @@ type HttpPoolStop struct {
 
 func (HttpPoolStop) isHttpPoolCmd() {}
 
-// A client response has textual fields, a numeric status, and normalized response headers.
-type HttpResponseValue = any /* string | int64 | map[string]any */
+// Re-export parsed client response record from acr_http_client.
+type HttpClientResp = hc.Httpclientresp
+
+// Response header map accepted by acr-http-response (nil value represents an empty repeated header list).
+type HttpRespHeaders = map[string]any /* string | []string */
+
+// HTTP/1.1 request record passed to server handlers (HTTPS adds optional :tls-conn and gate bindings).
+type HttpReq = map[any]any /* record {:body string; :fd int64; :headers Httpheaders; :keep-alive bool; :method string; :path string; :query string; :tls-conn?: tls.Tlsconnection; :tls-epoch?: int64; :tls-gate?: AlPid[TlsGateCmd]; :tls-owner?: AlPid[TlsGateAns]; :version string; :write-timeout-ms int64} */
+
+// Minimal request record accepted by acr-http-stream-start (satisfied by HttpReq, extended maps, and bare map).
+type HttpStreamReq = map[any]any /* record {:fd int64; :keep-alive bool; :method string; :tls-conn?: tls.Tlsconnection; :tls-epoch?: int64; :tls-gate?: AlPid[TlsGateCmd]; :tls-owner?: AlPid[TlsGateAns]; :version string; :write-timeout-ms int64} open */
+
+// Minimal request record accepted by acr-http-send-file (satisfied by HttpReq and lightweight test maps).
+type HttpSendFileReq = map[any]any /* record {:fd?: int64; :keep-alive?: bool; :method string; :tls-conn?: tls.Tlsconnection; :write-timeout-ms?: int64} open */
+
+// Buffered HTTP/1.1 response record built by acr-http-response / acr-http-json / acr-http-text.
+type HttpResp = map[any]any /* record {:body string; :headers HttpRespHeaders; :status int64} */
+
+// Active chunked/SSE stream handle returned by acr-http-stream-start.
+type HttpStreamHandle = map[any]any /* record {:fd int64; :keep-alive bool; :no-body bool; :ok bool; :raw bool; :timeout-ms int64; :tls-fd?: int64; :tls-gate?: AlPid[TlsGateCmd]; :tls-sid?: int64; :tls-starter?: AlPid[TlsGateAns]} */
+
+// Stream completion marker returned by acr-http-stream-end and zero-copy acr-http-send-file.
+type HttpStreamDone = map[any]any /* record {:keep-alive bool; :ok bool; :streamed bool} */
+
+// Handler return union: either a buffered HttpResp or an HttpStreamDone completion marker.
+type HttpHandlerOut = any /* HttpResp | HttpStreamDone */
+
+// Running HTTP/HTTPS server handle returned by acr-http-start and acr-https-serve*.
+type HttpServerHandle = map[any]any /* record {:acceptors?: int64; :lfd int64; :listeners?: []int64; :port int64; :reaper any; :sup AlPid[sup.Supctl]} */
+
+// Optional server startup configuration record accepted by acr-http-start and acr-https-serve-opts.
+type HttpStartOpts = map[any]any /* record {:accept-poll-ms?: int64; :acceptors?: int64; :handshake-timeout-ms?: int64; :max-body-bytes?: int64; :max-header-bytes?: int64; :max-keep-alive-requests?: int64; :read-timeout-ms?: int64; :reuseport?: bool; :write-timeout-ms?: int64} open */
 
 // Replies are correlated with the pool PID so independent pools can share a caller mailbox.
 type HttpPoolReply interface {
@@ -410,63 +460,45 @@ func tlsConnFd(conn tls.Tlsconnection) int64 {
 	panic("non-exhaustive")
 }
 
-// Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
-// --strict-types their value type is a type parameter: a record is built as a mixed literal, then
-// widened here at zero cost (the constant-false join only steers the type checker).
+// Extracts an integer option from opts (or default-val when absent or nil).
 // local
-func hrec[U any, V any](m map[AlSym]U) map[AlSym]V {
-	e := func() any { if (0 == 1) { return alSym("hrec") }; return m }()
-	return e
-}
-
-// Extracts an integer option from opts map or returns default-val (non-integer values fall back too).
-// local
-func optI64[U any](opts *map[AlSym]U, key AlSym, defaultVal int64) int64 {
-	if (mapp(opts) && alHas(opts, key)) {
-		v := func() any { if (0 == 1) { return alSym("opt") }; return alGet(opts, key) }()
-		if (numberp(v) && (!f64p(v))) {
-			return v
-		} else {
-			return defaultVal
-		}
-	} else {
+func optI64(val *int64, defaultVal int64) int64 {
+	if (val == nil) {
 		return defaultVal
+	} else {
+		return *val
 	}
 }
 
-// Builds an HTTP response map with :status, :headers, and :body fields.
-func acrHttpResponse[K any, U any, V any](status int64, headers *map[K]U, body string) map[AlSym]V {
-	return hrec(
-		map[any]any{
-			alSym(":status"): status,
-			alSym(":headers"): func() any { if mapp(headers) { return headers }; return map[any]any{} }(),
-			alSym(":body"): func() any { if stringp(body) { return body }; return "" }(),
-		},
-	)
+// Builds an HTTP response record with :status, :headers, and :body fields.
+func acrHttpResponse(status int64, headers *HttpRespHeaders, body string) HttpResp {
+	return map[any]any{
+		alSym(":status"): status,
+		alSym(":headers"): func() any { if (headers == nil) { return map[any]any{} }; return headers }(),
+		alSym(":body"): func() any { if stringp(body) { return body }; return "" }(),
+	}
 }
 
 // Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
-func acrHttpJson[V any](status int64, body string) map[AlSym]V {
+func acrHttpJson(status int64, body string) HttpResp {
 	return acrHttpResponse(status, map[any]any{"content-type": "application/json; charset=utf-8"}, body)
 }
 
 // Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
-func acrHttpText[V any](status int64, body string) map[AlSym]V {
+func acrHttpText(status int64, body string) HttpResp {
 	return acrHttpResponse(status, map[any]any{"content-type": "text/plain; charset=utf-8"}, body)
 }
 
 // Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
 // local
-func statusNoBodyP[A any](status A) bool {
-	s := func() any { if (0 == 1) { return alSym("status") }; return status }()
-	return (numberp(s) && (!f64p(s)) && (((s >= 100) && (s < 200)) || (s == 204) || (s == 304)))
+func statusNoBodyP(status int64) bool {
+	return (((status >= 100) && (status < 200)) || (status == 204) || (status == 304))
 }
 
 // Returns t if status is informational (1xx), which a client never takes as the final response to a request.
 // local
-func statusInterimP[A any](status A) bool {
-	s := func() any { if (0 == 1) { return alSym("status") }; return status }()
-	return (numberp(s) && (!f64p(s)) && (s >= 100) && (s < 200))
+func statusInterimP(status int64) bool {
+	return ((status >= 100) && (status < 200))
 }
 
 // Returns t if any header entry in hdrs specifies Connection containing exact token "close".
@@ -493,13 +525,10 @@ func headersClosesConnP[K any, U any](hdrs map[K]U) bool {
 	return headersCloseLoop(hdrs, mapKeys(hdrs))
 }
 
-// Returns t if response map resp explicitly sets a Connection header with exact token "close".
+// Returns t if header map hdrs explicitly sets a Connection header with exact token "close".
 // local
-func respClosesConnP[V any](resp0 map[AlSym]V) bool {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
-	hdrs := alGet(resp, alSym(":headers"))
-	return (mapp(hdrs) &&
-		(alLen(hdrs) > 0) &&
+func hdrsClosesConnP(hdrs HttpRespHeaders) bool {
+	return ((alLen(hdrs) > 0) &&
 		(!((alLen(hdrs) == 1) && alHas(hdrs, "content-type"))) &&
 		alTruthy(headersClosesConnP(hdrs)))
 }
@@ -637,22 +666,16 @@ func formatSimpleResponse(statusLine string, typeLine string, connLine string, b
 	}
 }
 
-// Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
+// Serializes a complete non-chunked HTTP/1.1 response into a single wire string. For HEAD
 // requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 // carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
 // response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
 // local
-func formatHttpResponseWire[V any](resp0 map[AlSym]V, keepAlive bool, headP bool) string {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
-	status0 := alGet(resp, alSym(":status"))
-	status := func() any { if ((status0 == nil) && (!(alHas(resp, alSym(":status"))))) { return 200 }; return status0 }()
-	hdrs := alGet(resp, alSym(":headers"))
-	rawBody := alGet(resp, alSym(":body"))
-	body0 := func() any { if stringp(rawBody) { return rawBody }; return "" }()
+func formatHttpResponseParts(status int64, hdrs HttpRespHeaders, body0 string, keepAlive bool, headP bool) string {
 	noBody := statusNoBodyP(status)
 	body := func() any { if (alTruthy(headP) || alTruthy(noBody)) { return "" }; return body0 }()
 	statusLine := formatStatusLine(status)
-	hlen := func() any { if mapp(hdrs) { return alLen(hdrs) }; return 0 }()
+	hlen := alLen(hdrs)
 	connHdr := func() any { if alTruthy(keepAlive) { return "connection: keep-alive\r\n\r\n" }; return "connection: close\r\n\r\n" }()
 	if (hlen == 0) {
 		return formatSimpleResponse(statusLine, "", connHdr, body, alLen(body0), noBody)
@@ -671,7 +694,7 @@ func formatHttpResponseWire[V any](resp0 map[AlSym]V, keepAlive bool, headP bool
 		keepCl := alOr(
 			alAnd(headP, func() any { return (!alTruthy(noBody)) }),
 			func() any {
-				return (numberp(status) && (!f64p(status)) && (status == 304))
+				return (status == 304)
 			},
 		)
 		ft := formatHeadersTracked(
@@ -704,19 +727,48 @@ func writeHttpWire(fd int64, wire string, timeoutMs int64) bool {
 	return ((!(nw == nil)) && (nw == alLen(wire)))
 }
 
+// Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
+// local
+// !caps: !io
+func writeHttpResponseParts(fd int64, status int64, hdrs HttpRespHeaders, body string, keepAlive bool, timeoutMs int64, headP bool) bool {
+	return writeHttpWire(fd, formatHttpResponseParts(status, hdrs, body, keepAlive, headP), timeoutMs)
+}
+
 // Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
 // local
 // !caps: !io
-func writeHttpResponse[V any](fd int64, resp0 map[AlSym]V, keepAlive bool, timeoutMs int64, headP bool) bool {
-	return writeHttpWire(fd, formatHttpResponseWire(resp0, keepAlive, headP), timeoutMs)
+func writeHttpResponse(fd int64, resp HttpResp, keepAlive bool, timeoutMs int64, headP bool) bool {
+	return writeHttpResponseParts(
+		fd,
+		alNarrow[int64](alGet(resp, alSym(":status"))),
+		alNarrow[HttpRespHeaders](alGet(resp, alSym(":headers"))),
+		alNarrow[string](alGet(resp, alSym(":body"))),
+		keepAlive,
+		timeoutMs,
+		headP,
+	)
+}
+
+// Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
+// local
+// !caps: !io
+func tlsWriteHttpResponseParts(conn tls.Tlsconnection, status int64, hdrs HttpRespHeaders, body string, keepAlive bool, headP bool) *tls.Tlsconnection {
+	wire := formatHttpResponseParts(status, hdrs, body, keepAlive, headP)
+	return tls.acrTlsWrite(conn, wire)
 }
 
 // Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
 // local
 // !caps: !io
-func tlsWriteHttpResponse[V any](conn tls.Tlsconnection, resp0 map[AlSym]V, keepAlive bool, headP bool) *tls.Tlsconnection {
-	wire := formatHttpResponseWire(resp0, keepAlive, headP)
-	return tls.acrTlsWrite(conn, wire)
+func tlsWriteHttpResponse(conn tls.Tlsconnection, resp HttpResp, keepAlive bool, headP bool) *tls.Tlsconnection {
+	return tlsWriteHttpResponseParts(
+		conn,
+		alNarrow[int64](alGet(resp, alSym(":status"))),
+		alNarrow[HttpRespHeaders](alGet(resp, alSym(":headers"))),
+		alNarrow[string](alGet(resp, alSym(":body"))),
+		keepAlive,
+		headP,
+	)
 }
 
 // Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
@@ -1059,49 +1111,29 @@ func tlsGateRequest(gate AlPid[TlsGateCmd], cmd TlsGateCmd, key int64, nonce int
 // connection actor or any other actor, returning whether the gate encrypted and sent it.
 // local
 // !caps: (!io !actors)
-func tlsGateCall[V any](st map[AlSym]V, wire string, finish bool) bool {
-	var me AlPid[TlsGateAns] = self()
-	sid := st[alSym(":tls-sid")]
-	tmo := st[alSym(":timeout-ms")]
-	nonce := sysTimeNs()
-	res := tlsGateRequest(
-		st[alSym(":tls-gate")],
-		TlsGateWrite{ReplyTo: me, Sid: sid, Nonce: nonce, Wire: wire, Finish: finish},
-		sid,
-		nonce,
-		func() any { if (tmo > 0) { return tmo }; return 15000 }(),
-		st[alSym(":tls-fd")],
-	)
-	return alEq(alAt(res, 0), alSym("ok"))
+func tlsGateCall(st HttpStreamHandle, wire string, finish bool) bool {
+	if (alHas(st, alSym(":tls-gate")) && alHas(st, alSym(":tls-sid")) && alHas(st, alSym(":tls-fd"))) {
+		var me AlPid[TlsGateAns] = self()
+		sid := alNarrow[*int64](alGet(st, alSym(":tls-sid")))
+		tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
+		nonce := sysTimeNs()
+		res := tlsGateRequest(
+			alNarrow[*AlPid[TlsGateCmd]](alGet(st, alSym(":tls-gate"))),
+			TlsGateWrite{ReplyTo: me, Sid: sid, Nonce: nonce, Wire: wire, Finish: finish},
+			sid,
+			nonce,
+			func() any { if (tmo > 0) { return tmo }; return 15000 }(),
+			alNarrow[*int64](alGet(st, alSym(":tls-fd"))),
+		)
+		return alEq(alAt(res, 0), alSym("ok"))
+	} else {
+		panic("non-exhaustive")
+	}
 }
 
-// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
-// only the connection actor may start, with the unmodified current request map (anything else is refused
-// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
-// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
-// connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
-// !caps: (!io !actors)
-func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, headers *map[K]U) map[AlSym]V {
-	rq := func() any { if (0 == 1) { return alSym("req") }; return reqOrFd }()
-	isReq := mapp(rq)
-	fd := func() any { if alTruthy(isReq) { return alGet(rq, alSym(":fd")) }; return rq }()
-	noBody := alOr(
-		statusNoBodyP(status),
-		func() any {
-			return alAnd(isReq, func() any { return alEqual(alGet(rq, alSym(":method")), "HEAD") })
-		},
-	)
-	raw := alAnd(
-		isReq,
-		func() any {
-			return ((!alTruthy(noBody)) && alEqual(alGet(rq, alSym(":version")), "HTTP/1.0"))
-		},
-	)
-	ka := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
-	tmo := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":write-timeout-ms"))) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
-	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
-	kaEff := alAnd(ka, func() any { return ((!alTruthy(raw)) && (!alTruthy(headersClosesConnP(hdrs)))) })
+// Format the initial wire head for a chunked, raw HTTP/1.0, or header-only stream response.
+// local
+func streamHeadWire[K any, U any](status int64, hdrs map[K]U, noBody bool, raw bool, kaEff bool) string {
 	statusLine := formatStatusLine(status)
 	hdrsOut := func() any { if alTruthy(raw) { return stripFramingLoop(hdrs, mapKeys(hdrs)) }; return hdrs }()
 	ft := formatHeadersTracked(
@@ -1119,27 +1151,39 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 	hasConn := alAt(ft, 2)
 	h2 := func() any { if (alTruthy(noBody) || alTruthy(raw)) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
-	wire := bytesConcat(reverse(alCons("\r\n", h3)))
-	if (alTruthy(isReq) && alHas(rq, alSym(":tls-conn"))) {
+	return bytesConcat(reverse(alCons("\r\n", h3)))
+}
+
+// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
+// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+// only the connection actor may start, with the unmodified current request record (anything else is refused
+// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
+// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+// connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
+// !caps: (!io !actors)
+func acrHttpStreamStart[K any, U any](rq HttpStreamReq, status int64, headers *map[K]U) HttpStreamHandle {
+	fd := alNarrow[int64](alGet(rq, alSym(":fd")))
+	noBody := alOr(
+		statusNoBodyP(status),
+		func() any {
+			return alEqual(alNarrow[string](alGet(rq, alSym(":method"))), "HEAD")
+		},
+	)
+	raw := ((!alTruthy(noBody)) && alEqual(alNarrow[string](alGet(rq, alSym(":version"))), "HTTP/1.0"))
+	ka := func() any { if alTruthy(statusInterimP(status)) { return nil }; return alNarrow[bool](alGet(rq, alSym(":keep-alive"))) }()
+	tmo := alNarrow[int64](alGet(rq, alSym(":write-timeout-ms")))
+	hdrs := func() any { if (headers == nil) { return map[any]any{} }; return headers }()
+	kaEff := alAnd(ka, func() any { return ((!alTruthy(raw)) && (!alTruthy(headersClosesConnP(hdrs)))) })
+	wire := streamHeadWire(status, hdrs, noBody, raw, kaEff)
+	if alHas(rq, alSym(":tls-conn")) {
 		var me AlPid[TlsGateAns] = self()
-		if ((!(alHas(rq, alSym(":tls-owner")))) ||
-			(!(alEqual(me, alGet(rq, alSym(":tls-owner"))))) ||
-			(!(alTruthy(pidp(alGet(rq, alSym(":tls-gate")))))) ||
-			(!(numberp(alGet(rq, alSym(":tls-epoch"))))) ||
-			f64p(alGet(rq, alSym(":tls-epoch")))) {
-			return hrec(
-				map[any]any{
-					alSym(":fd"): fd,
-					alSym(":keep-alive"): nil,
-					alSym(":timeout-ms"): tmo,
-					alSym(":ok"): nil,
-					alSym(":no-body"): noBody,
-				},
-			)
-		} else {
-			gate := alGet(rq, alSym(":tls-gate"))
-			epoch := alGet(rq, alSym(":tls-epoch"))
-			tlsConn := alGet(rq, alSym(":tls-conn"))
+		if (alHas(rq, alSym(":tls-owner")) &&
+			alEqual(me, alNarrow[*AlPid[TlsGateAns]](alGet(rq, alSym(":tls-owner")))) &&
+			alHas(rq, alSym(":tls-gate")) &&
+			alHas(rq, alSym(":tls-epoch"))) {
+			gate := alNarrow[*AlPid[TlsGateCmd]](alGet(rq, alSym(":tls-gate")))
+			epoch := alNarrow[*int64](alGet(rq, alSym(":tls-epoch")))
+			tlsConn := alNarrow[*tls.Tlsconnection](alGet(rq, alSym(":tls-conn")))
 			rawFd := tlsConnFd(tlsConn)
 			nonce := sysTimeNs()
 			res := tlsGateRequest(
@@ -1150,55 +1194,59 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 				func() any { if (tmo > 0) { return tmo }; return 15000 }(),
 				rawFd,
 			)
-			return hrec(
-				map[any]any{
-					alSym(":fd"): fd,
-					alSym(":keep-alive"): kaEff,
-					alSym(":timeout-ms"): tmo,
-					alSym(":ok"): alEq(alAt(res, 0), alSym("ok")),
-					alSym(":no-body"): noBody,
-					alSym(":raw"): raw,
-					alSym(":tls-gate"): gate,
-					alSym(":tls-sid"): epoch,
-					alSym(":tls-fd"): rawFd,
-					alSym(":tls-starter"): me,
-				},
-			)
+			return map[any]any{
+				alSym(":fd"): fd,
+				alSym(":keep-alive"): kaEff,
+				alSym(":timeout-ms"): tmo,
+				alSym(":ok"): alEq(alAt(res, 0), alSym("ok")),
+				alSym(":no-body"): noBody,
+				alSym(":raw"): raw,
+				alSym(":tls-gate"): gate,
+				alSym(":tls-sid"): epoch,
+				alSym(":tls-fd"): rawFd,
+				alSym(":tls-starter"): me,
+			}
+		} else {
+			return map[any]any{
+				alSym(":fd"): fd,
+				alSym(":keep-alive"): nil,
+				alSym(":timeout-ms"): tmo,
+				alSym(":ok"): nil,
+				alSym(":no-body"): noBody,
+				alSym(":raw"): nil,
+			}
 		}
 	} else {
 		nw := net.acrTcpWriteOpt(fd, wire, tmo)
 		ok := ((!(nw == nil)) && (nw == alLen(wire)))
-		return hrec(
-			map[any]any{
-				alSym(":fd"): fd,
-				alSym(":keep-alive"): kaEff,
-				alSym(":timeout-ms"): tmo,
-				alSym(":ok"): ok,
-				alSym(":no-body"): noBody,
-				alSym(":raw"): raw,
-			},
-		)
+		return map[any]any{
+			alSym(":fd"): fd,
+			alSym(":keep-alive"): kaEff,
+			alSym(":timeout-ms"): tmo,
+			alSym(":ok"): ok,
+			alSym(":no-body"): noBody,
+			alSym(":raw"): raw,
+		}
 	}
 }
 
 // Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
 // handle st (HTTP or HTTPS), returning t on success.
 // !caps: (!io !actors)
-func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
-	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
-	if (!(alTruthy(alGet(st, alSym(":ok"))))) {
+func acrHttpStreamChunk(st HttpStreamHandle, data string) bool {
+	if (!(alTruthy(alNarrow[bool](alGet(st, alSym(":ok")))))) {
 		return nil
 	} else {
 		n := alLen(data)
-		if (alTruthy(alGet(st, alSym(":no-body"))) || (n == 0)) {
+		if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) || (n == 0)) {
 			return true
 		} else {
-			tmo := alGet(st, alSym(":timeout-ms"))
-			frame := func() any { if alTruthy(alGet(st, alSym(":raw"))) { return data }; return alCat(intToHex(n), "\r\n", data, "\r\n") }()
+			tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
+			frame := func() any { if alTruthy(alNarrow[bool](alGet(st, alSym(":raw")))) { return data }; return alCat(intToHex(n), "\r\n", data, "\r\n") }()
 			if alHas(st, alSym(":tls-gate")) {
 				return tlsGateCall(st, frame, nil)
 			} else {
-				fd := alGet(st, alSym(":fd"))
+				fd := alNarrow[int64](alGet(st, alSym(":fd")))
 				nw := net.acrTcpWriteOpt(fd, frame, tmo)
 				return ((!(nw == nil)) && (nw == alLen(frame)))
 			}
@@ -1207,45 +1255,46 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 }
 
 // Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
-// returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
+// returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 // !caps: (!io !actors)
-func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
-	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
-	if (!(alTruthy(alGet(st, alSym(":ok"))))) {
-		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})
+func acrHttpStreamEnd(st HttpStreamHandle) HttpStreamDone {
+	if (!(alTruthy(alNarrow[bool](alGet(st, alSym(":ok")))))) {
+		return map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil}
 	} else if alHas(st, alSym(":tls-gate")) {
 		ok := tlsGateCall(
 			st,
-			func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }(),
+			func() any {
+				if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) ||
+					alTruthy(alNarrow[bool](alGet(st, alSym(":raw"))))) {
+					return ""
+				} else {
+					return "0\r\n\r\n"
+				}
+			}(),
 			true,
 		)
-		return hrec(
-			map[any]any{
-				alSym(":streamed"): true,
-				alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
-				alSym(":ok"): ok,
-			},
-		)
-	} else if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) {
-		return hrec(
-			map[any]any{
-				alSym(":streamed"): true,
-				alSym(":keep-alive"): alGet(st, alSym(":keep-alive")),
-				alSym(":ok"): true,
-			},
-		)
+		return map[any]any{
+			alSym(":streamed"): true,
+			alSym(":keep-alive"): alAnd(ok, func() any { return alNarrow[bool](alGet(st, alSym(":keep-alive"))) }),
+			alSym(":ok"): ok,
+		}
+	} else if (alTruthy(alNarrow[bool](alGet(st, alSym(":no-body")))) ||
+		alTruthy(alNarrow[bool](alGet(st, alSym(":raw"))))) {
+		return map[any]any{
+			alSym(":streamed"): true,
+			alSym(":keep-alive"): alNarrow[bool](alGet(st, alSym(":keep-alive"))),
+			alSym(":ok"): true,
+		}
 	} else {
-		fd := alGet(st, alSym(":fd"))
-		tmo := alGet(st, alSym(":timeout-ms"))
+		fd := alNarrow[int64](alGet(st, alSym(":fd")))
+		tmo := alNarrow[int64](alGet(st, alSym(":timeout-ms")))
 		nw := net.acrTcpWriteOpt(fd, "0\r\n\r\n", tmo)
 		ok := ((!(nw == nil)) && (nw == 5))
-		return hrec(
-			map[any]any{
-				alSym(":streamed"): true,
-				alSym(":keep-alive"): alAnd(ok, func() any { return alGet(st, alSym(":keep-alive")) }),
-				alSym(":ok"): ok,
-			},
-		)
+		return map[any]any{
+			alSym(":streamed"): true,
+			alSym(":keep-alive"): alAnd(ok, func() any { return alNarrow[bool](alGet(st, alSym(":keep-alive"))) }),
+			alSym(":ok"): ok,
+		}
 	}
 }
 
@@ -1293,12 +1342,11 @@ func copyStrHeaders[K any, U any](hdrs map[K]U, keys []K, acc map[string]string)
 // if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
 // non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
 // HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
-// path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+// path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
 // !caps: (!io !actors !fs-ro !try)
-func acrHttpSendFile[K any, U any, V any](req map[AlSym]V, status int64, headers *map[K]U, path string) map[AlSym]V {
-	rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
+func acrHttpSendFile[K any, U any](rq HttpSendFileReq, status int64, headers *map[K]U, path string) HttpHandlerOut {
 	st := sysStat(path)
-	hdrs0 := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
+	hdrs0 := func() any { if (headers == nil) { return map[any]any{} }; return headers }()
 	closes := headersClosesConnP(hdrs0)
 	hdrs := stripFramingLoop(hdrs0, mapKeys(hdrs0))
 	if ((st == nil) || (!((nth(2, st) & 61440) == 32768))) {
@@ -1323,10 +1371,15 @@ func acrHttpSendFile[K any, U any, V any](req map[AlSym]V, status int64, headers
 		}
 	} else {
 		size := alHead(st)
-		fd := alGet(rq, alSym(":fd"))
-		bodyless := alOr(statusNoBodyP(status), func() any { return alEqual(alGet(rq, alSym(":method")), "HEAD") })
-		ka := func() any { if (alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
-		tmo := func() any { if alHas(rq, alSym(":write-timeout-ms")) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
+		fd := alNarrow[*int64](alGet(rq, alSym(":fd")))
+		bodyless := alOr(
+			statusNoBodyP(status),
+			func() any {
+				return alEqual(alNarrow[string](alGet(rq, alSym(":method"))), "HEAD")
+			},
+		)
+		ka := func() any { if (alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alNarrow[*bool](alGet(rq, alSym(":keep-alive"))) }; return nil }()
+		tmo := func() any { if alHas(rq, alSym(":write-timeout-ms")) { return alNarrow[*int64](alGet(rq, alSym(":write-timeout-ms"))) }; return 15000 }()
 		kaEff := alAnd(ka, func() any { return (!alTruthy(closes)) })
 		ft := formatHeadersTracked(
 			hdrs,
@@ -1352,13 +1405,11 @@ func acrHttpSendFile[K any, U any, V any](req map[AlSym]V, status int64, headers
 				return acrHttpText(404, "Not Found")
 			} else {
 				ok := ((!(nw == nil)) && (nw == alWrap((alLen(wire) + bodyCnt))))
-				return hrec(
-					map[any]any{
-						alSym(":streamed"): true,
-						alSym(":keep-alive"): alAnd(ok, func() any { return kaEff }),
-						alSym(":ok"): ok,
-					},
-				)
+				return map[any]any{
+					alSym(":streamed"): true,
+					alSym(":keep-alive"): alAnd(ok, func() any { return kaEff }),
+					alSym(":ok"): ok,
+				}
 			}
 		}
 	}
@@ -1372,26 +1423,26 @@ func routeMethodOkP(routeMethod string, reqMethod string) bool {
 
 // One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
 // The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
-type Route[V any, W any] struct {
+type Route struct {
 	Method string
 	Path string
 	Prefix bool
-	Handler func(map[AlSym]V) map[AlSym]W
+	Handler func(HttpReq) HttpHandlerOut
 }
 
-func makeRoute[V any, W any](method string, path string, prefix bool, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
-	return Route[V, W]{Method: method, Path: path, Prefix: prefix, Handler: handler}
+func makeRoute(method string, path string, prefix bool, handler func(HttpReq) HttpHandlerOut) Route {
+	return Route{Method: method, Path: path, Prefix: prefix, Handler: handler}
 }
 
 // Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
 // !caps: !e
-func acrHttpRoute[V any, W any](method string, path string, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
+func acrHttpRoute(method string, path string, handler func(HttpReq) HttpHandlerOut) Route {
 	return makeRoute(method, path, nil, handler)
 }
 
 // Builds a prefix route matching every request path that starts with path.
 // !caps: !e
-func acrHttpRoutePrefix[V any, W any](method string, path string, handler func(map[AlSym]V) map[AlSym]W) Route[V, W] {
+func acrHttpRoutePrefix(method string, path string, handler func(HttpReq) HttpHandlerOut) Route {
 	return makeRoute(method, path, true, handler)
 }
 
@@ -1402,7 +1453,7 @@ type ExactRoutes = map[string]map[string]int64
 // Two map levels avoid allocating a composite string at dispatch or conflating keys with spaces.
 // local
 // !caps: !e
-func indexRoutes[V any, W any](routes []Route[V, W], rank int64, exact ExactRoutes, dynamic []int64) struct{ Head ExactRoutes; Tail []int64 } {
+func indexRoutes(routes []Route, rank int64, exact ExactRoutes, dynamic []int64) struct{ Head ExactRoutes; Tail []int64 } {
 	if (routes == nil) {
 		return struct{ Head ExactRoutes; Tail []int64 }{Head: exact, Tail: reverse(dynamic)}
 	} else {
@@ -1427,7 +1478,7 @@ func indexRoutes[V any, W any](routes []Route[V, W], rank int64, exact ExactRout
 // Only prefix or wildcard routes declared before an exact match can override it.
 // local
 // !caps: (!io !actors !e)
-func routeDispatchLoop[V any, W any](routes []Route[V, W], dynamic []int64, req map[AlSym]V, method string, path string, exact *int64) map[AlSym]W {
+func routeDispatchLoop(routes []Route, dynamic []int64, req HttpReq, method string, path string, exact *int64) HttpHandlerOut {
 	if ((dynamic == nil) || ((!(exact == nil)) && (alHead(dynamic) >= exact))) {
 		if (exact == nil) {
 			return acrHttpText(404, "Not Found")
@@ -1447,17 +1498,16 @@ func routeDispatchLoop[V any, W any](routes []Route[V, W], dynamic []int64, req 
 
 // Builds a typed handler with constant-time exact lookup and declaration-order fallback.
 // !caps: (!io !actors !e)
-func acrHttpRouterTyped[V any, W any](routes []Route[V, W]) func(map[AlSym]V) map[AlSym]W {
+func acrHttpRouterTyped(routes []Route) func(HttpReq) HttpHandlerOut {
 	if ((!(routes == nil)) && (alTail(routes) == nil) && (!alTruthy(routePrefix(alHead(routes))))) {
 		r := alHead(routes)
 		method := routeMethod(r)
 		path := routePath(r)
 		action := routeHandler(r)
 		anyMethod := alEqual(method, "*")
-		return func(req map[AlSym]V) map[AlSym]W {
-			rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
-			if ((alTruthy(anyMethod) || alEqual(method, alGet(rq, alSym(":method")))) &&
-				alEqual(path, alGet(rq, alSym(":path")))) {
+		return func(req HttpReq) HttpHandlerOut {
+			if ((alTruthy(anyMethod) || alEqual(method, alGet(req, alSym(":method")))) &&
+				alEqual(path, alGet(req, alSym(":path")))) {
 				return action(req)
 			} else {
 				return acrHttpText(404, "Not Found")
@@ -1467,11 +1517,10 @@ func acrHttpRouterTyped[V any, W any](routes []Route[V, W]) func(map[AlSym]V) ma
 		table := indexRoutes(routes, 0, map[any]any{}, nil)
 		exact := alHead(table)
 		dynamic := alTail(table)
-		var entries []Route[V, W] = alApply(vec, routes)
-		return func(req map[AlSym]V) map[AlSym]W {
-			rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
-			method := alGet(rq, alSym(":method"))
-			path := alGet(rq, alSym(":path"))
+		var entries []Route = alApply(vec, routes)
+		return func(req HttpReq) HttpHandlerOut {
+			method := alGet(req, alSym(":method"))
+			path := alGet(req, alSym(":path"))
 			byPath := alGet(exact, method)
 			hit := func() any { if (byPath == nil) { return nil }; return alGet(byPath, path) }()
 			return routeDispatchLoop(entries, dynamic, req, method, path, hit)
@@ -1481,16 +1530,57 @@ func acrHttpRouterTyped[V any, W any](routes []Route[V, W]) func(map[AlSym]V) ma
 
 // Route table built from a legacy untyped route list: its handlers publish no effects, so the
 // table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
-type LegacyRoute[V any, W any] = Route[V, W]
+type LegacyRoute = Route
 
 // Keeps a legacy route's method/path typed: a non-string field can never match a request.
 // local
-func routeFieldStr[A any](field0 A) string {
-	field := func() any { if (0 == 1) { return alSym("field") }; return field0 }()
+func routeFieldStr[A any](field A) string {
 	if stringp(field) {
-		return field
+		return alStr(field)
 	} else {
 		return ""
+	}
+}
+
+// Coerce a runtime-checked map into HttpRespHeaders at the shallow container guard boundary.
+// local
+func coerceRespHdrs(h HttpRespHeaders) HttpRespHeaders {
+	return h
+}
+
+// Normalize any map returned by an untyped/legacy handler into HttpHandlerOut (defaulting missing
+// :headers to an empty map, dropping unknown extra keys, and ignoring a falsy :streamed nil).
+// local
+func normalizeHandlerMap[V any](res map[AlSym]V) HttpHandlerOut {
+	if (alHas(res, alSym(":streamed")) && (!(res[alSym(":streamed")] == nil))) {
+		return map[any]any{
+			alSym(":streamed"): true,
+			alSym(":keep-alive"): (alHas(res, alSym(":keep-alive")) && (!(res[alSym(":keep-alive")] == nil))),
+			alSym(":ok"): func() any { if alHas(res, alSym(":ok")) { return (!(res[alSym(":ok")] == nil)) }; return true }(),
+		}
+	} else {
+		s0 := func() any { if alHas(res, alSym(":status")) { return res[alSym(":status")] }; return 200 }()
+		status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
+		h0 := func() any { if alHas(res, alSym(":headers")) { return res[alSym(":headers")] }; return nil }()
+		hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
+		b0 := func() any { if alHas(res, alSym(":body")) { return res[alSym(":body")] }; return "" }()
+		body := func() any { if stringp(b0) { return b0 }; return "" }()
+		return map[any]any{alSym(":status"): status, alSym(":headers"): hdrs, alSym(":body"): body}
+	}
+}
+
+// Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+// local
+// !caps: !dyn
+func wrapLegacyHandler[H any](handler H) func(HttpReq) HttpHandlerOut {
+	fn0 := func() any { if (0 == 1) { return alSym("handler") }; return handler }()
+	return func(req HttpReq) HttpHandlerOut {
+		res := fn0(req)
+		if (!mapp(res)) {
+			return acrHttpText(500, "Invalid Handler Response")
+		} else {
+			return normalizeHandlerMap(res)
+		}
 	}
 }
 
@@ -1498,19 +1588,29 @@ func routeFieldStr[A any](field0 A) string {
 // normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
 // local
 // !caps: !dyn
-func legacyRoute[R any, V any, W any](route0 R) *LegacyRoute[V, W] {
+func legacyRoute[R any](route0 R) *LegacyRoute {
 	route := func() any { if (0 == 1) { return alSym("route") }; return route0 }()
 	if (!pairp(route)) {
 		return nil
 	} else if alEq(alHead(route), alSym("prefix")) {
-		return makeRoute(routeFieldStr(nth(1, route)), routeFieldStr(nth(2, route)), true, nth(3, route))
+		return makeRoute(
+			routeFieldStr(nth(1, route)),
+			routeFieldStr(nth(2, route)),
+			true,
+			wrapLegacyHandler(nth(3, route)),
+		)
 	} else {
 		pattern := routeFieldStr(nth(1, route))
 		n := alLen(pattern)
 		if ((n > 0) && (alAt(pattern, alWrap((n - 1))) == 42)) {
-			return makeRoute(routeFieldStr(nth(0, route)), alSub(pattern, 0, alWrap((n - 1))), true, nth(2, route))
+			return makeRoute(
+				routeFieldStr(nth(0, route)),
+				alSub(pattern, 0, alWrap((n - 1))),
+				true,
+				wrapLegacyHandler(nth(2, route)),
+			)
 		} else {
-			return makeRoute(routeFieldStr(nth(0, route)), pattern, nil, nth(2, route))
+			return makeRoute(routeFieldStr(nth(0, route)), pattern, nil, wrapLegacyHandler(nth(2, route)))
 		}
 	}
 }
@@ -1519,7 +1619,7 @@ func legacyRoute[R any, V any, W any](route0 R) *LegacyRoute[V, W] {
 // skipping malformed entries exactly as the untyped dispatcher used to skip them.
 // local
 // !caps: !dyn
-func legacyRoutes[R any, V any, W any](routes []R, acc []LegacyRoute[V, W]) []LegacyRoute[V, W] {
+func legacyRoutes[R any](routes []R, acc []LegacyRoute) []LegacyRoute {
 	if (routes == nil) {
 		return reverse(acc)
 	} else {
@@ -1535,54 +1635,45 @@ func legacyRoutes[R any, V any, W any](routes []R, acc []LegacyRoute[V, W]) []Le
 // Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
 // takes the same tables statically.
 // !caps: (!io !actors !dyn)
-func acrHttpRouter[R any, V any, W any](routes []R) func(map[AlSym]V) map[AlSym]W {
+func acrHttpRouter[R any](routes []R) func(HttpReq) HttpHandlerOut {
 	return acrHttpRouterTyped(legacyRoutes(routes, nil))
 }
 
 // Invokes the handler on every request, including cache hits, and reports whether to read again.
 // local
 // !caps: (!io !actors !e)
-func serveTcpRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, req map[AlSym]V, ka bool, headP bool, wrTmo int64) bool {
-	return serveResponse(
-		fd,
-		func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }(),
-		ka,
-		headP,
-		wrTmo,
-	)
+func serveTcpRequest[V any](fd int64, handler func(HttpReq) map[AlSym]V, req HttpReq, ka bool, headP bool, wrTmo int64) bool {
+	return serveResponse(fd, handler(req), ka, headP, wrTmo)
 }
 
 // Writes one handler response and reports whether to read again.
 // An informational response ends the connection: it cannot be followed by another final response.
 // local
 // !caps: !io
-func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTmo int64) bool {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return resp0 }()
+func serveResponse[V any](fd int64, resp map[AlSym]V, ka bool, headP bool, wrTmo int64) bool {
 	if (!mapp(resp)) {
 		writeHttpResponse(fd, acrHttpText(500, "Invalid Handler Response"), nil, wrTmo, nil)
 		return nil
-	} else if alTruthy(alGet(resp, alSym(":streamed"))) {
-		if (alTruthy(ka) && alTruthy(alGet(resp, alSym(":keep-alive")))) {
-			return true
-		} else {
-			panic("non-exhaustive")
-		}
+	} else if (alHas(resp, alSym(":streamed")) && (!(resp[alSym(":streamed")] == nil))) {
+		return (alTruthy(ka) && alHas(resp, alSym(":keep-alive")) && (!(resp[alSym(":keep-alive")] == nil)))
 	} else {
-		status := alGet(resp, alSym(":status"))
+		s0 := func() any { if alHas(resp, alSym(":status")) { return resp[alSym(":status")] }; return 200 }()
+		status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
 		line := func() any {
-			if alEq(status, 200) {
+			if (status == 200) {
 				return "HTTP/1.1 200 OK\r\n"
-			} else if alEq(status, 404) {
+			} else if (status == 404) {
 				return "HTTP/1.1 404 Not Found\r\n"
 			} else {
 				return nil
 			}
 		}()
-		hdrs := alGet(resp, alSym(":headers"))
-		typeLine := func() any { if ((!(line == nil)) && mapp(hdrs) && (alLen(hdrs) == 1)) { return canonicalContentTypeLine(alGet(hdrs, "content-type")) }; return nil }()
+		h0 := func() any { if alHas(resp, alSym(":headers")) { return resp[alSym(":headers")] }; return nil }()
+		hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
+		typeLine := func() any { if ((!(line == nil)) && (alLen(hdrs) == 1)) { return canonicalContentTypeLine(alGet(hdrs, "content-type")) }; return nil }()
+		b0 := func() any { if alHas(resp, alSym(":body")) { return resp[alSym(":body")] }; return "" }()
+		body := func() any { if stringp(b0) { return b0 }; return "" }()
 		if ((!(typeLine == nil)) && (!(line == nil))) {
-			body0 := alGet(resp, alSym(":body"))
-			body := func() any { if stringp(body0) { return body0 }; return "" }()
 			conn := func() any { if alTruthy(ka) { return "connection: keep-alive\r\n\r\n" }; return "connection: close\r\n\r\n" }()
 			wire := formatSimpleResponse(
 				line,
@@ -1597,46 +1688,67 @@ func serveResponse[W any](fd int64, resp0 map[AlSym]W, ka bool, headP bool, wrTm
 			keep := alAnd(
 				ka,
 				func() any {
-					return ((!alTruthy(statusInterimP(status))) && (!alTruthy(respClosesConnP(resp))))
+					return ((!alTruthy(statusInterimP(status))) && (!alTruthy(hdrsClosesConnP(hdrs))))
 				},
 			)
-			return (alTruthy(writeHttpResponse(fd, resp, keep, wrTmo, headP)) && alTruthy(keep))
+			return (alTruthy(writeHttpResponseParts(fd, status, hdrs, body, keep, wrTmo, headP)) && alTruthy(keep))
 		}
 	}
 }
 
-// Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-// content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+// Last canonical response on this connection: #(status body content-type wire head-p headers).
+// The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
 type WireCache = []any
 
-// Placeholder cache that never matches: an empty wire marks it unused.
+// Start each connection with no response to reuse.
 // local
 func emptyWireCache() WireCache {
-	return []any{0, "", "", ""}
+	return []any{0, "", nil, "", nil, nil}
 }
 
-// Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-// A response with the identical status, body string and content-type objects as the cached one reuses its wire
-// bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+// Inspect a fresh response header map only when it is not the cached single-entry map.
+// local
+func repeatContentType[H any](headers0 H, cache WireCache) *string {
+	headers := func() any { if (0 == 1) { return alSym("headers") }; return headers0 }()
+	if ((!(alAt(cache, 5) == nil)) && alEq(headers, alAt(cache, 5))) {
+		return alNarrow[*string](alAt(cache, 2))
+	} else if (mapp(headers) && (alLen(headers) == 1)) {
+		ct := alGet(headers, "content-type")
+		if stringp(ct) {
+			return ct
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Always run the handler. Only reuse response framing when status, body and content-type objects
+// match and both requests agree on HEAD. Returns the next cache, or nil to stop.
 // local
 // !caps: (!io !actors !e)
-func serveRepeatRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, req map[AlSym]V, headP bool, wrTmo int64, cache WireCache) *WireCache {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
-	if ((!mapp(resp)) || alTruthy(alGet(resp, alSym(":streamed")))) {
+func serveKeepAlive[V any](fd int64, handler func(HttpReq) map[AlSym]V, req HttpReq, headP bool, wrTmo int64, cache WireCache) *WireCache {
+	resp := handler(req)
+	if ((!mapp(resp)) ||
+		(alHas(resp, alSym(":streamed")) && (!(alGet(resp, alSym(":streamed")) == nil)))) {
 		if alTruthy(serveResponse(fd, resp, true, headP, wrTmo)) {
 			return cache
 		} else {
 			panic("non-exhaustive")
 		}
 	} else {
-		status := alGet(resp, alSym(":status"))
-		hdrs := alGet(resp, alSym(":headers"))
-		body0 := alGet(resp, alSym(":body"))
-		ct := func() any { if (mapp(hdrs) && (alLen(hdrs) == 1)) { return alGet(hdrs, "content-type") }; return nil }()
-		if ((alLen(alAt(cache, 3)) > 0) &&
-			alEq(status, alAt(cache, 0)) &&
+		s0 := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
+		status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
+		hdrs0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
+		b0 := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
+		body0 := func() any { if stringp(b0) { return b0 }; return "" }()
+		ct := repeatContentType(hdrs0, cache)
+		if ((!(ct == nil)) &&
+			(status == alAt(cache, 0)) &&
 			alEq(body0, alAt(cache, 1)) &&
-			alEq(ct, alAt(cache, 2))) {
+			alEq(ct, alAt(cache, 2)) &&
+			alEq(headP, alAt(cache, 4))) {
 			if alTruthy(writeHttpWire(fd, alAt(cache, 3), wrTmo)) {
 				return cache
 			} else {
@@ -1644,16 +1756,16 @@ func serveRepeatRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[Al
 			}
 		} else {
 			line := func() any {
-				if alEq(status, 200) {
+				if (status == 200) {
 					return "HTTP/1.1 200 OK\r\n"
-				} else if alEq(status, 404) {
+				} else if (status == 404) {
 					return "HTTP/1.1 404 Not Found\r\n"
 				} else {
 					return nil
 				}
 			}()
 			typeLine := func() any { if ((!(line == nil)) && (!(ct == nil))) { return canonicalContentTypeLine(ct) }; return nil }()
-			if ((!(line == nil)) && (!(typeLine == nil)) && stringp(body0) && stringp(ct)) {
+			if ((!(line == nil)) && (!(typeLine == nil)) && stringp(ct)) {
 				wire := formatSimpleResponse(
 					line,
 					typeLine,
@@ -1663,7 +1775,14 @@ func serveRepeatRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[Al
 					nil,
 				)
 				if alTruthy(writeHttpWire(fd, wire, wrTmo)) {
-					return []any{func() any { if alEq(status, 200) { return 200 }; return 404 }(), body0, ct, wire}
+					return []any{
+						func() any { if (status == 200) { return 200 }; return 404 }(),
+						body0,
+						ct,
+						wire,
+						headP,
+						func() any { if mapp(hdrs0) { return coerceRespHdrs(hdrs0) }; return nil }(),
+					}
 				} else {
 					panic("non-exhaustive")
 				}
@@ -1676,18 +1795,18 @@ func serveRepeatRequest[V any, W any](fd int64, handler func(map[AlSym]V) map[Al
 	}
 }
 
-// Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-// back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+// Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+// the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
 // local
 // !caps: (!io !actors !e)
-func connServeRepeated[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, wire string, req map[AlSym]V, headP bool, want int64, rdTmo int64, wrTmo int64, cache WireCache) AlSym {
+func connServeRepeated[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64, wire string, req HttpReq, headP bool, want int64, rdTmo int64, wrTmo int64, cache WireCache) AlSym {
 	chunk := net.acrTcpReadOpt(fd, want, rdTmo)
 	if (chunk == nil) {
 		return alSym("timeout")
 	} else if (alLen(chunk) == 0) {
 		return alSym("eof")
 	} else if ((remReqs > 1) && alEqual(chunk, wire)) {
-		next := serveRepeatRequest(fd, handler, req, headP, wrTmo, cache)
+		next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
 		if (next == nil) {
 			return alSym("done")
 		} else {
@@ -1706,14 +1825,14 @@ func connServeRepeated[V any, W any](fd int64, handler func(map[AlSym]V) map[AlS
 			)
 		}
 	} else {
-		return connServeLoop(fd, chunk, 0, handler, cfg, remReqs)
+		return connServeLoop(fd, chunk, 0, handler, cfg, remReqs, cache)
 	}
 }
 
 // Serves sequential requests, retaining an unread pipeline suffix via its cursor.
 // local
 // !caps: (!io !actors !e)
-func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64) AlSym {
+func connServeLoop[V any](fd int64, buf string, start int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64, cache WireCache) AlSym {
 	if (remReqs <= 0) {
 		return alSym("max-requests")
 	} else {
@@ -1721,7 +1840,7 @@ func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func
 		req0 := alAt(rr, 2)
 		if ((!(alEq(alAt(rr, 0), alSym("ok")))) || (req0 == nil)) {
 			tag := alAt(rr, 0)
-			wrTmo := cfg[alSym(":write-timeout-ms")]
+			wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
 			if alEq(tag, alSym("too-large")) {
 				writeHttpResponse(fd, acrHttpText(431, "Request Header Fields Too Large"), nil, wrTmo, nil)
 			} else if alEq(tag, alSym("body-too-large")) {
@@ -1733,33 +1852,38 @@ func connServeLoop[V any, W any](fd int64, buf string, start int64, handler func
 			}
 			return tag
 		} else {
-			req1 := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
 			nextBuf := alAt(rr, 3)
 			nextStart := alAt(rr, 4)
-			reqKa := alGet(req1, alSym(":keep-alive"))
+			reqKa := alGet(req0, alSym(":keep-alive"))
 			ka := alAnd(reqKa, func() any { return (remReqs > 1) })
-			req := func() any { if alEq(reqKa, ka) { return req1 }; return alPut(req1, alSym(":keep-alive"), ka) }()
-			wrTmo := cfg[alSym(":write-timeout-ms")]
+			req := func() any { if alEq(reqKa, ka) { return req0 }; return alPut(req0, alSym(":keep-alive"), ka) }()
+			wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
 			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
-			if (!(alTruthy(serveTcpRequest(fd, handler, req, ka, headP, wrTmo)))) {
+			if (!alTruthy(ka)) {
+				serveTcpRequest(fd, handler, req, nil, headP, wrTmo)
 				return alSym("done")
-			} else if alTruthy(alAt(rr, 5)) {
-				lim := alWrap((cfg[alSym(":max-header-bytes")] + 4))
-				return connServeRepeated(
-					fd,
-					handler,
-					cfg,
-					alWrap((remReqs - 1)),
-					nextBuf,
-					req,
-					headP,
-					func() any { if (lim < 4096) { return lim }; return 4096 }(),
-					cfg[alSym(":read-timeout-ms")],
-					wrTmo,
-					emptyWireCache(),
-				)
 			} else {
-				return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)))
+				next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
+				if (next == nil) {
+					return alSym("done")
+				} else if alTruthy(alAt(rr, 5)) {
+					lim := alWrap((alGet(cfg, alSym(":max-header-bytes")) + 4))
+					return connServeRepeated(
+						fd,
+						handler,
+						cfg,
+						alWrap((remReqs - 1)),
+						nextBuf,
+						req,
+						headP,
+						func() any { if (lim < 4096) { return lim }; return 4096 }(),
+						alGet(cfg, alSym(":read-timeout-ms")),
+						wrTmo,
+						next,
+					)
+				} else {
+					return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)), next)
+				}
 			}
 		}
 	}
@@ -1801,9 +1925,17 @@ func lingerDrainLoop(fd int64, deadlineNs int64) bool {
 // answer unless the client already closed), and notifies reaper before exiting.
 // local
 // !caps: (!io !actors !e)
-func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpReaperMsg]) AlSym {
+func connActor[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reaper AlPid[HttpReaperMsg]) AlSym {
 	{
-		tag := connServeLoop(fd, "", 0, handler, cfg, cfg[alSym(":max-keep-alive-requests")])
+		tag := connServeLoop(
+			fd,
+			"",
+			0,
+			handler,
+			cfg,
+			alGet(cfg, alSym(":max-keep-alive-requests")),
+			emptyWireCache(),
+		)
 		if (alEq(tag, alSym("eof")) || alEq(tag, alSym("eof-partial"))) {
 			_ = nil
 		} else {
@@ -1949,7 +2081,7 @@ func reaperDrain[M any, A any, H any](active map[AlPid[M]]int64, pending int64, 
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
 // !caps: (!io !actors !e)
-func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func connReaperLoop[V any](handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reaperSelf AlPid[HttpReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
 	msg := recv()
 	if (numberp(msg) && (!f64p(msg))) {
 		cfd := msg
@@ -2095,10 +2227,32 @@ func httpListenerSpecs(listeners []int64, reaper AlPid[HttpReaperMsg], pollMs in
 	return result
 }
 
+// Build an HttpCfg record from optional startup options.
+// local
+func buildHttpCfg(opts *HttpStartOpts) Httpcfg {
+	if (opts == nil) {
+		return map[any]any{
+			alSym(":read-timeout-ms"): 15000,
+			alSym(":write-timeout-ms"): 15000,
+			alSym(":max-header-bytes"): 65536,
+			alSym(":max-body-bytes"): 16777216,
+			alSym(":max-keep-alive-requests"): 1000,
+		}
+	} else {
+		return map[any]any{
+			alSym(":read-timeout-ms"): optI64(alGet(opts, alSym(":read-timeout-ms")), 15000),
+			alSym(":write-timeout-ms"): optI64(alGet(opts, alSym(":write-timeout-ms")), 15000),
+			alSym(":max-header-bytes"): optI64(alGet(opts, alSym(":max-header-bytes")), 65536),
+			alSym(":max-body-bytes"): optI64(alGet(opts, alSym(":max-body-bytes")), 16777216),
+			alSym(":max-keep-alive-requests"): optI64(alGet(opts, alSym(":max-keep-alive-requests")), 1000),
+		}
+	}
+}
+
 // Acquires all listeners before starting actors, returning nil if any bind fails.
 // local
 // !caps: (!io !actors !e)
-func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U, n int64, reuseport bool) *map[AlSym]X {
+func httpStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *HttpStartOpts, n int64, reuseport bool) *HttpServerHandle {
 	lp := func() any { if alTruthy(reuseport) { return net.acrTcpListenReuseportOpt(port) }; return net.acrTcpListenOpt(port) }()
 	if (lp == nil) {
 		return nil
@@ -2120,15 +2274,9 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 		if (listeners == nil) {
 			return nil
 		} else {
-			cfg := map[any]any{
-				alSym(":read-timeout-ms"): optI64(opts, alSym(":read-timeout-ms"), 15000),
-				alSym(":write-timeout-ms"): optI64(opts, alSym(":write-timeout-ms"), 15000),
-				alSym(":max-header-bytes"): optI64(opts, alSym(":max-header-bytes"), 65536),
-				alSym(":max-body-bytes"): optI64(opts, alSym(":max-body-bytes"), 16777216),
-				alSym(":max-keep-alive-requests"): optI64(opts, alSym(":max-keep-alive-requests"), 1000),
-			}
-			pollMs := optI64(opts, alSym(":accept-poll-ms"), 200)
-			reaper := spawn(
+			cfg := buildHttpCfg(opts)
+			pollMs := func() any { if (opts == nil) { return 200 }; return optI64(alGet(opts, alSym(":accept-poll-ms")), 200) }()
+			var reaper AlPid[HttpReaperMsg] = spawn(
 				func() any {
 					return connReaperLoop(handler, cfg, self(), map[any]any{})
 				},
@@ -2136,16 +2284,14 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 			)
 			specs := httpListenerSpecs(acceptListeners, reaper, pollMs, 0)
 			supPid := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
-			handle := hrec(
-				map[any]any{
-					alSym(":lfd"): lfd,
-					alSym(":listeners"): listeners,
-					alSym(":port"): boundPort,
-					alSym(":sup"): supPid,
-					alSym(":reaper"): reaper,
-					alSym(":acceptors"): alLen(acceptListeners),
-				},
-			)
+			handle := map[any]any{
+				alSym(":lfd"): lfd,
+				alSym(":listeners"): listeners,
+				alSym(":port"): boundPort,
+				alSym(":sup"): supPid,
+				alSym(":reaper"): reaper,
+				alSym(":acceptors"): alLen(acceptListeners),
+			}
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
 				acrHttpStop(handle)
@@ -2171,41 +2317,43 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 // Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 // :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
 // !caps: (!io !actors !e)
-func acrHttpStart[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U) R {
-	n := optI64(opts, alSym(":acceptors"), func() any { if (port < 0) { return 1 }; return 4 }())
-	reuseport := (mapp(opts) && alHas(opts, alSym(":reuseport")) && (!(alGet(opts, alSym(":reuseport")) == nil)))
-	srv := func() any {
-		if (0 == 1) {
-			return alSym("server")
-		} else {
-			return httpStartImpl(
-				port,
-				handler,
-				opts,
-				func() any { if (n < 1) { return 1 }; return func() any { if (n > 16) { return 16 }; return n }() }(),
-				reuseport,
-			)
-		}
-	}()
-	return srv
+func acrHttpStart[V any](port int64, handler func(HttpReq) map[AlSym]V, opts *HttpStartOpts) *HttpServerHandle {
+	defN := func() any { if (port < 0) { return 1 }; return 4 }()
+	n := func() any { if (opts == nil) { return defN }; return optI64(alGet(opts, alSym(":acceptors")), defN) }()
+	reuseport := alAnd(
+		(!(opts == nil)),
+		func() any {
+			return alAnd(alHas(opts, alSym(":reuseport")), func() any { return alGet(opts, alSym(":reuseport")) })
+		},
+	)
+	return httpStartImpl(
+		port,
+		handler,
+		opts,
+		func() any { if (n < 1) { return 1 }; return func() any { if (n > 16) { return 16 }; return n }() }(),
+		reuseport,
+	)
 }
 
-// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
+// Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
 // !caps: (!io !actors !e)
-func acrHttpListen[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
+func acrHttpListen[V any](port int64, handler func(HttpReq) map[AlSym]V) *HttpServerHandle {
 	return acrHttpStart(port, handler, map[any]any{})
 }
 
 // Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
 // !caps: (!io !actors !e)
-func acrHttpServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
+func acrHttpServe[V any](port int64, handler func(HttpReq) map[AlSym]V) *HttpServerHandle {
 	return acrHttpStart(port, handler, map[any]any{})
 }
 
 // Returns the bound TCP port number of a running HTTP server handle.
-func acrHttpPort[V any](handle map[AlSym]V) int64 {
-	h := func() any { if (0 == 1) { return alSym("handle") }; return handle }()
-	return alNarrow[int64](alGet(h, alSym(":port")))
+func acrHttpPort(handle *HttpServerHandle) int64 {
+	if (handle == nil) {
+		panic("acr-http-port: nil server handle")
+	} else {
+		return alNarrow[int64](alGet(handle, alSym(":port")))
+	}
 }
 
 // Drains the acceptors, then requests supervisor/reaper shutdown, returning t after bounded acknowledgement waits.
@@ -2213,80 +2361,86 @@ func acrHttpPort[V any](handle map[AlSym]V) int64 {
 // learns how many 'drained reports to await before the listeners close, closing them wakes acceptors parked in
 // accept and makes each drain (accept-loop-actor), and the supervisor's kill follows the reaper's acknowledgement.
 // !caps: (!io !actors)
-func acrHttpStop[V any](handle0 map[AlSym]V) bool {
-	handle := func() any { if (0 == 1) { return alSym("handle") }; return handle0 }()
-	supPid := alGet(handle, alSym(":sup"))
-	lfd := alGet(handle, alSym(":lfd"))
-	reaper := alGet(handle, alSym(":reaper"))
-	me := self()
-	send(
-		reaper,
-		[]any{
-			alSym("drain"),
-			func() any { if alHas(handle, alSym(":acceptors")) { return alGet(handle, alSym(":acceptors")) }; return 1 }(),
-			me,
-		},
-	)
-	if alHas(handle, alSym(":listeners")) {
-		closeHttpListeners(alGet(handle, alSym(":listeners")))
+func acrHttpStop(handle *HttpServerHandle) bool {
+	if (handle == nil) {
+		return nil
 	} else {
-		net.acrTcpClose(lfd)
-	}
-	{
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
-			_ = nil
+		supPid := alGet(handle, alSym(":sup"))
+		lfd := alGet(handle, alSym(":lfd"))
+		reaper := alGet(handle, alSym(":reaper"))
+		var me AlPid[sup.Supnotice] = self()
+		send(
+			reaper,
+			alCons(alSym("drain"), alCons(func() any { if alHas(handle, alSym(":acceptors")) { return alGet(handle, alSym(":acceptors")) }; return 1 }(), alCons(me, nil))),
+		)
+		if alHas(handle, alSym(":listeners")) {
+			closeHttpListeners(alGet(handle, alSym(":listeners")))
 		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if ((alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("reaper-drained")) &&
-					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
-				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reaper) }()) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				_ = true
-			}
+			net.acrTcpClose(lfd)
 		}
-	}
-	send(supPid, []any{alSym("stop"), me})
-	acceptorsStopped := func() any {
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
-			return nil
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("sup-stopped")) &&
-				(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				if alEqual(p, supPid) {
-					return true
+		{
+			__xar_msg := alRecvTimeout(5000) // recv-match
+			if __xar_msg == nil {
+				_ = nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if ((alIsPair(__xar_m) &&
+						(alHead(__xar_m) == alSym("reaper-drained")) &&
+						(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) &&
+					func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, reaper) }()) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					_ = true
 				}
 			}
-			return nil
 		}
-	}()
-	send(reaper, []any{alSym("stop"), me})
-	reaperStopped := func() any {
-		__xar_msg := alRecvTimeout(5000) // recv-match
-		if __xar_msg == nil {
-			return nil
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("reaper-stopped")) &&
-				(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				if alEqual(p, reaper) {
-					return true
+		send(supPid, alCons(alSym("stop"), alCons(me, nil)))
+		acceptorsStopped := func() any {
+			__xar_msg := alRecvTimeout(5000) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("sup-stopped")) &&
+					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, supPid) {
+						return true
+					}
 				}
+				return nil
 			}
-			return nil
-		}
-	}()
-	return true
+		}()
+		send(reaper, alCons(alSym("stop"), alCons(me, nil)))
+		reaperStopped := func() any {
+			__xar_msg := alRecvTimeout(5000) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("reaper-stopped")) &&
+					(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, reaper) {
+						return true
+					}
+				}
+				return nil
+			}
+		}()
+		return true
+	}
+}
+
+// Upgrade a parsed HTTPS request into HttpReq with its effective keep-alive flag and TLS gate binding.
+// local
+func httpsBindReq(req HttpReq, ka bool, owner AlPid[TlsGateAns], gate AlPid[TlsGateCmd], epoch int64) HttpReq {
+	r1 := func() any { if alEq(alNarrow[bool](alGet(req, alSym(":keep-alive"))), ka) { return req }; return alPut(req, alSym(":keep-alive"), ka) }()
+	return alNarrow[HttpReq](alPut(alPut(alPut(r1, alSym(":tls-owner"), owner), alSym(":tls-gate"), gate), alSym(":tls-epoch"), epoch))
 }
 
 // Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
@@ -2294,7 +2448,7 @@ func acrHttpStop[V any](handle0 map[AlSym]V) bool {
 // gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
 // local
 // !caps: (!io !actors !e)
-func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, gate0 *AlPid[TlsGateCmd], epoch int64) *tls.Tlsconnection {
+func httpsConnServeLoop[V any](conn tls.Tlsconnection, buf string, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64, gate0 *AlPid[TlsGateCmd], epoch int64) *tls.Tlsconnection {
 	if (remReqs <= 0) {
 		return conn
 	} else {
@@ -2315,14 +2469,12 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 		} else {
 			var me AlPid[TlsGateAns] = self()
 			gate := func() any { if (gate0 == nil) { return tlsGateSpawn(me) }; return gate0 }()
-			req1 := func() any { if (0 == 1) { return alSym("req") }; return req0 }()
 			nextBuf := alAt(rr, 3)
-			ka := alAnd(alGet(req1, alSym(":keep-alive")), func() any { return (remReqs > 1) })
-			req2 := func() any { if alEq(alGet(req1, alSym(":keep-alive")), ka) { return req1 }; return alPut(req1, alSym(":keep-alive"), ka) }()
-			req := alPut(alPut(alPut(req2, alSym(":tls-owner"), me), alSym(":tls-gate"), gate), alSym(":tls-epoch"), epoch)
+			ka := alAnd(alGet(req0, alSym(":keep-alive")), func() any { return (remReqs > 1) })
+			req := httpsBindReq(req0, ka, me, gate, epoch)
 			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
-			resp := func() any { if (0 == 1) { return alSym("resp") }; return handler(req) }()
-			tmo := cfg[alSym(":write-timeout-ms")]
+			resp := handler(req)
+			tmo := alGet(cfg, alSym(":write-timeout-ms"))
 			nonce := sysTimeNs()
 			closed := tlsGateRequest(
 				gate,
@@ -2340,25 +2492,34 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 				} else if (alTruthy(ka) &&
 					alTruthy(alAt(closed, 2)) &&
 					mapp(resp) &&
-					alTruthy(alGet(resp, alSym(":streamed"))) &&
-					alTruthy(alGet(resp, alSym(":keep-alive")))) {
+					alHas(resp, alSym(":streamed")) &&
+					(!(alGet(resp, alSym(":streamed")) == nil)) &&
+					alHas(resp, alSym(":keep-alive")) &&
+					(!(alGet(resp, alSym(":keep-alive")) == nil))) {
 					return httpsConnServeLoop(cf, nextBuf, handler, cfg, alWrap((remReqs - 1)), gate, alWrap((epoch + 1)))
 				} else {
 					return cf
 				}
 			} else if (!(alEq(outcome, alSym("free")))) {
 				return nil
-			} else if (mapp(resp) && alTruthy(alGet(resp, alSym(":streamed")))) {
+			} else if (!mapp(resp)) {
+				return tlsWriteHttpResponse(c1, acrHttpText(500, "Invalid Handler Response"), nil, nil)
+			} else if (alHas(resp, alSym(":streamed")) && (!(alGet(resp, alSym(":streamed")) == nil))) {
 				return nil
-			} else if mapp(resp) {
+			} else {
+				s0 := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
+				status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
+				h0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
+				hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
+				b0 := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
+				body := func() any { if stringp(b0) { return b0 }; return "" }()
 				ka2 := alAnd(
 					ka,
 					func() any {
-						return ((!(alTruthy(statusInterimP(alGet(resp, alSym(":status")))))) &&
-							(!alTruthy(respClosesConnP(resp))))
+						return ((!alTruthy(statusInterimP(status))) && (!alTruthy(hdrsClosesConnP(hdrs))))
 					},
 				)
-				c2 := tlsWriteHttpResponse(c1, resp, ka2, headP)
+				c2 := tlsWriteHttpResponseParts(c1, status, hdrs, body, ka2, headP)
 				if (c2 == nil) {
 					return nil
 				} else if alTruthy(ka2) {
@@ -2366,8 +2527,6 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 				} else {
 					return c2
 				}
-			} else {
-				return tlsWriteHttpResponse(c1, acrHttpText(500, "Invalid Handler Response"), nil, nil)
 			}
 		}
 	}
@@ -2378,14 +2537,22 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 // keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsConnActor[V any, W any](cfd int64, tcfg *tls.Tlsservercfg, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[HttpsReaperMsg]) AlSym {
-	conn := func() any { if (tcfg == nil) { return nil }; return tls.acrTlsAcceptFdOpts(cfd, tcfg, cfg[alSym(":handshake-timeout-ms")]) }()
+func httpsConnActor[V any](cfd int64, tcfg *tls.Tlsservercfg, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, hsTmo int64, reaper AlPid[HttpsReaperMsg]) AlSym {
+	conn := func() any { if (tcfg == nil) { return nil }; return tls.acrTlsAcceptFdOpts(cfd, tcfg, hsTmo) }()
 	if (conn == nil) {
 		net.acrTcpClose(cfd)
 		send(reaper, alCons(alSym("closed"), alCons(self(), nil)))
 		return alSym("bad-handshake")
 	} else {
-		finalConn := httpsConnServeLoop(conn, "", handler, cfg, cfg[alSym(":max-keep-alive-requests")], nil, 1)
+		finalConn := httpsConnServeLoop(
+			conn,
+			"",
+			handler,
+			cfg,
+			alGet(cfg, alSym(":max-keep-alive-requests")),
+			nil,
+			1,
+		)
 		if (!(finalConn == nil)) {
 			tls.acrTlsCloseNotify(finalConn)
 			lingerDrain(cfd, 20)
@@ -2433,22 +2600,22 @@ func httpsReaperAwaitDowns(active map[AlPid[HttpConnMsg]]int64, deadlineNs int64
 // so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsReaperLoop[V any, W any](tcfg *tls.Tlsservercfg, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
+func httpsReaperLoop[V any](tcfg *tls.Tlsservercfg, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, hsTmo int64, reaperSelf AlPid[HttpsReaperMsg], active map[AlPid[HttpConnMsg]]int64) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-fd"))) {
 		cfd := nth(1, msg)
 		cpid := spawn(
 			func() any {
-				return httpsConnActor(cfd, tcfg, handler, cfg, reaperSelf)
+				return httpsConnActor(cfd, tcfg, handler, cfg, hsTmo, reaperSelf)
 			},
 			nil,
 		)
 		monitor(cpid)
-		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, alPut(active, cpid, cfd))
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alPut(active, cpid, cfd))
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("closed"))) {
 		cpid := nth(1, msg)
 		nextActive := func() any { if alHas(active, cpid) { return alDel(active, cpid) }; return active }()
-		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("down"))) {
 		cpid := nth(1, msg)
 		reason := nth(2, msg)
@@ -2456,21 +2623,21 @@ func httpsReaperLoop[V any, W any](tcfg *tls.Tlsservercfg, handler func(map[AlSy
 			if (!(alEq(reason, alSym("normal")))) {
 				net.acrTcpClose(active[cpid])
 			}
-			return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, alDel(active, cpid))
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, alDel(active, cpid))
 		} else {
-			return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active)
+			return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active)
 		}
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("drain"))) {
 		nextActive := reaperDrain(active, nth(1, msg), nil, (sysTimeNs() + 3000000000), nil)
 		send(nth(2, msg), []any{alSym("reaper-drained"), reaperSelf})
-		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, nextActive)
 	} else if (pairp(msg) && alEq(alHead(msg), alSym("stop"))) {
 		reaperKillAll(active, mapKeys(active))
 		httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000))
 		send(nth(1, msg), []any{alSym("reaper-stopped"), reaperSelf})
 		return alSym("stopped")
 	} else {
-		return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active)
+		return httpsReaperLoop(tcfg, handler, cfg, hsTmo, reaperSelf, active)
 	}
 }
 
@@ -2492,30 +2659,24 @@ func httpsAcceptLoopActor(lfd int64, reaper AlPid[HttpsReaperMsg], pollMs int64)
 	}
 }
 
-// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
+// Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) *map[AlSym]X {
+func httpsStartImpl[V any](port int64, handler func(HttpReq) map[AlSym]V, certDer string, privSeed string, opts *HttpStartOpts) *HttpServerHandle {
 	lp := net.acrTcpListenOpt(port)
 	if (lp == nil) {
 		return nil
 	} else {
 		lfd := alHead(lp)
 		boundPort := alTail(lp)
-		rdTmo := optI64(opts, alSym(":read-timeout-ms"), 15000)
-		cfg := map[any]any{
-			alSym(":read-timeout-ms"): rdTmo,
-			alSym(":write-timeout-ms"): optI64(opts, alSym(":write-timeout-ms"), 15000),
-			alSym(":max-header-bytes"): optI64(opts, alSym(":max-header-bytes"), 65536),
-			alSym(":max-body-bytes"): optI64(opts, alSym(":max-body-bytes"), 16777216),
-			alSym(":max-keep-alive-requests"): optI64(opts, alSym(":max-keep-alive-requests"), 1000),
-			alSym(":handshake-timeout-ms"): optI64(opts, alSym(":handshake-timeout-ms"), rdTmo),
-		}
-		pollMs := optI64(opts, alSym(":accept-poll-ms"), 200)
+		cfg := buildHttpCfg(opts)
+		rdTmo := alGet(cfg, alSym(":read-timeout-ms"))
+		hsTmo := func() any { if (opts == nil) { return rdTmo }; return optI64(alGet(opts, alSym(":handshake-timeout-ms")), rdTmo) }()
+		pollMs := func() any { if (opts == nil) { return 200 }; return optI64(alGet(opts, alSym(":accept-poll-ms")), 200) }()
 		tcfg := tls.acrTlsServerCfgOpts(certDer, privSeed, map[any]any{})
-		reaper := spawn(
+		var reaper AlPid[HttpsReaperMsg] = spawn(
 			func() any {
-				return httpsReaperLoop(tcfg, handler, cfg, self(), map[any]any{})
+				return httpsReaperLoop(tcfg, handler, cfg, hsTmo, self(), map[any]any{})
 			},
 			nil,
 		)
@@ -2547,73 +2708,67 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 				return nil
 			}
 		}()
-		return hrec(
-			map[any]any{
-				alSym(":lfd"): lfd,
-				alSym(":port"): boundPort,
-				alSym(":sup"): supPid,
-				alSym(":reaper"): reaper,
-				alSym(":acceptors"): 1,
-			},
-		)
+		return map[any]any{
+			alSym(":lfd"): lfd,
+			alSym(":port"): boundPort,
+			alSym(":sup"): supPid,
+			alSym(":reaper"): reaper,
+			alSym(":acceptors"): 1,
+		}
 	}
 }
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 // Returned server handle works with acr-http-port and acr-http-stop.
 // !caps: (!io !fs-ro !actors !e)
-func acrHttpsServeOpts[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) R {
-	srv := func() any { if (0 == 1) { return alSym("server") }; return httpsStartImpl(port, handler, certDer, privSeed, opts) }()
-	return srv
+func acrHttpsServeOpts[V any](port int64, handler func(HttpReq) map[AlSym]V, certDer string, privSeed string, opts *HttpStartOpts) *HttpServerHandle {
+	return httpsStartImpl(port, handler, certDer, privSeed, opts)
 }
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
 // !caps: (!io !fs-ro !actors !e)
-func acrHttpsServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string) R {
+func acrHttpsServe[V any](port int64, handler func(HttpReq) map[AlSym]V, certDer string, privSeed string) *HttpServerHandle {
 	return acrHttpsServeOpts(port, handler, certDer, privSeed, map[any]any{})
 }
 
 // Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
 // !caps: (!io !fs-ro !actors !dyn)
-func acrHttpsServeRoutesOpts[E any, U any, R any](port int64, routes []E, certDer string, privSeed string, opts *map[AlSym]U) R {
+func acrHttpsServeRoutesOpts[E any](port int64, routes []E, certDer string, privSeed string, opts *HttpStartOpts) *HttpServerHandle {
 	return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, opts)
 }
 
 // Starts a supervised HTTPS server dispatching routes via acr-http-router with default options.
 // !caps: (!io !fs-ro !actors !dyn)
-func acrHttpsServeRoutes[E any, R any](port int64, routes []E, certDer string, privSeed string) R {
+func acrHttpsServeRoutes[E any](port int64, routes []E, certDer string, privSeed string) *HttpServerHandle {
 	return acrHttpsServeOpts(port, acrHttpRouter(routes), certDer, privSeed, map[any]any{})
 }
 
 // Performs an HTTP/1.1 request to host:port with method, path, headers map, body, and timeout-ms.
-// Supports Content-Length and Transfer-Encoding: chunked responses; returns response map or nil
-// (a gradual result, like acr_net's compat API, so callers keep using it without a nil check).
+// Supports Content-Length and Transfer-Encoding: chunked responses; returns HttpClientResp or nil.
 // Returns nil without connecting when method is not a token or path/host hold SP, CTL, or DEL bytes,
 // so caller-supplied strings can never inject extra header lines or a second pipelined request.
 // !caps: !io
-func acrHttpRequest[K any, U any, R any](host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) R {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return httpRequestImpl(host, port, method, path, headers, body, timeoutMs) }()
-	return resp
+func acrHttpRequest[K any, U any](host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
+	return hc.httpRequestImpl(host, port, method, path, headers, body, timeoutMs)
 }
 
-// Convenience HTTP/1.1 GET client returning response map or nil on error.
+// Convenience HTTP/1.1 GET client returning response record or nil on error.
 // !caps: !io
-func acrHttpGet[R any](host string, port int64, path string) R {
+func acrHttpGet(host string, port int64, path string) *HttpClientResp {
 	return acrHttpRequest(host, port, "GET", path, map[any]any{}, "", 10000)
 }
 
-// Convenience HTTP/1.1 POST client returning response map or nil on error.
+// Convenience HTTP/1.1 POST client returning response record or nil on error.
 // !caps: !io
-func acrHttpPost[K any, U any, R any](host string, port int64, path string, headers *map[K]U, body string) R {
+func acrHttpPost[K any, U any](host string, port int64, path string, headers *map[K]U, body string) *HttpClientResp {
 	return acrHttpRequest(host, port, "POST", path, headers, body, 10000)
 }
 
-// Performs a one-shot pinned HTTPS/1.1 request returning the full HTTP response map or nil.
+// Performs a one-shot pinned HTTPS/1.1 request returning the full HttpClientResp or nil.
 // Pins server identity to the 32-byte Ed25519 public key expected-pub and validates request inputs.
 // !caps: (!io !fs-ro)
-func acrHttpsFetchPinned[K any, U any, R any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) R {
-	resp := func() any { if (0 == 1) { return alSym("resp") }; return httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs) }()
-	return resp
+func acrHttpsFetchPinned[K any, U any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) *HttpClientResp {
+	return hc.httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs)
 }
 
 // Opens a persistent pinned TLS 1.3 HTTPS keep-alive session to host:port.
@@ -2631,11 +2786,11 @@ func acrHttpsConnectPinned(host string, port int64, expectedPub string, timeoutM
 	}
 }
 
-// Internal implementation of acr-https-session-request returning (? (pair HttpsSession (map sym v))).
+// Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
 // Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
 // local
 // !caps: !io
-func httpsSessionRequestImpl[K any, U any, V any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) *struct{ Head HttpsSession; Tail map[AlSym]V } {
+func httpsSessionRequestImpl[K any, U any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) *struct{ Head HttpsSession; Tail HttpClientResp } {
 	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
 	if (!(stringp(method) &&
 		alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
@@ -2647,12 +2802,12 @@ func httpsSessionRequestImpl[K any, U any, V any](sess HttpsSession, method stri
 		host := httpssessionHost(sess)
 		port := httpssessionPort(sess)
 		buf := httpssessionBuf(sess)
-		wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
+		wire := hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
 		c2 := tls.acrTlsWrite(conn, wire)
 		if (c2 == nil) {
 			return nil
 		} else {
-			rr := tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16)
+			rr := hc.tlsReadHttpResponseLoop(c2, buf, method, timeoutMs, 16)
 			resp := alAt(rr, 1)
 			if (alEq(alAt(rr, 0), alSym("ok")) && (!(resp == nil))) {
 				return alCons(makeHttpssession(alAt(rr, 3), host, port, alAt(rr, 2)), resp)
@@ -2665,11 +2820,10 @@ func httpsSessionRequestImpl[K any, U any, V any](sess HttpsSession, method stri
 }
 
 // Sends one HTTP/1.1 keep-alive request on an open pinned HttpsSession.
-// Returns (cons updated-session response-map) on success, or nil on error (closing the session socket).
+// Returns (cons updated-session response-record) on success, or nil on error (closing the session socket).
 // !caps: !io
-func acrHttpsSessionRequest[K any, U any, R any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) R {
-	res := func() any { if (0 == 1) { return alSym("res") }; return httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs) }()
-	return res
+func acrHttpsSessionRequest[K any, U any](sess HttpsSession, method string, path string, headers *map[K]U, body string, timeoutMs int64) *struct{ Head HttpsSession; Tail HttpClientResp } {
+	return httpsSessionRequestImpl(sess, method, path, headers, body, timeoutMs)
 }
 
 // Cleanly closes a persistent pinned HttpsSession with authenticated TLS 1.3 close_notify.
@@ -2680,21 +2834,14 @@ func acrHttpsSessionClose(sess HttpsSession) bool {
 
 // Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
 // !caps: (!io !actors !e)
-func acrHttpServeMulti[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, nAcceptors int64, opts *map[AlSym]U) R {
-	srv := func() any {
-		if (0 == 1) {
-			return alSym("server")
-		} else {
-			return httpStartImpl(
-				port,
-				handler,
-				opts,
-				func() any { if (nAcceptors < 1) { return 1 }; return func() any { if (nAcceptors > 16) { return 16 }; return nAcceptors }() }(),
-				true,
-			)
-		}
-	}()
-	return srv
+func acrHttpServeMulti[V any](port int64, handler func(HttpReq) map[AlSym]V, nAcceptors int64, opts *HttpStartOpts) *HttpServerHandle {
+	return httpStartImpl(
+		port,
+		handler,
+		opts,
+		func() any { if (nAcceptors < 1) { return 1 }; return func() any { if (nAcceptors > 16) { return 16 }; return nAcceptors }() }(),
+		true,
+	)
 }
 
 // Each origin has a bounded list of truly idle sockets with monotonic expiries.
@@ -2770,7 +2917,7 @@ func poolExpireIdle(idle HttpPoolIdle, keys []string, nowNs int64, stop bool) Ht
 func poolExchange(fd int64, wire string, method string, timeoutMs int64) []any {
 	nw := net.acrTcpWriteOpt(fd, wire, timeoutMs)
 	if ((!(nw == nil)) && (nw == alLen(wire))) {
-		result := func() any { if (0 == 1) { return alSym("response") }; return readHttpResponseLoop(fd, "", method, timeoutMs, 16) }()
+		result := hc.readHttpResponseLoop(fd, "", method, timeoutMs, 16)
 		return []any{alHead(result), alTail(result), true}
 	} else {
 		return []any{nil, nil, nil}
@@ -2968,7 +3115,7 @@ func poolHeadersSafeP[K any, U any](headers map[K]U, keys []K) bool {
 // Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
 // local
 // !caps: (!io !actors)
-func poolCallerExchange(pool AlPid[HttpPoolCmd], key string, cached *int64, host string, port int64, method string, wire string, timeoutMs int64) *map[AlSym]HttpResponseValue {
+func poolCallerExchange(pool AlPid[HttpPoolCmd], key string, cached *int64, host string, port int64, method string, wire string, timeoutMs int64) *HttpClientResp {
 	clean := ((!(cached == nil)) && (net.acrTcpReadOpt(cached, 1, 0) == nil))
 	fd := func() any {
 		if alTruthy(clean) {
@@ -3033,7 +3180,7 @@ func poolCallerExchange(pool AlPid[HttpPoolCmd], key string, cached *int64, host
 			}
 		}
 	}
-	return alNarrow[*map[AlSym]HttpResponseValue](alAt(result, 0))
+	return alNarrow[*HttpClientResp](alAt(result, 0))
 }
 
 // Starts a bounded per-origin idle pool; caller actors perform exchanges concurrently.
@@ -3068,7 +3215,7 @@ func acrHttpPoolStart(maxIdlePerHost int64, idleTimeoutMs int64) AlPid[HttpPoolC
 // Validates framing, checks out an idle socket, then performs TCP I/O in the caller.
 // local
 // !caps: (!io !actors)
-func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *map[AlSym]HttpResponseValue {
+func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
 	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
 	if (!(alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
 		alTruthy(wireAtomP(reqPath)) &&
@@ -3076,7 +3223,7 @@ func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port in
 		((headers == nil) || alTruthy(poolHeadersSafeP(headers, mapKeys(headers)))))) {
 		return nil
 	} else {
-		wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
+		wire := hc.formatHttpRequestWire(host, port, method, reqPath, headers, body, true)
 		nonce := net.acrMonotonicNs()
 		key := alCat(host, ":", alStr(port))
 		ioMs := func() any {
@@ -3125,9 +3272,8 @@ func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port in
 
 // Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
 // !caps: (!io !actors)
-func acrHttpPoolRequest[K any, U any, R any](pool AlPid[HttpPoolCmd], host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) R {
-	response := func() any { if (0 == 1) { return alSym("response") }; return poolRequestImpl(pool, host, port, method, path, headers, body, timeoutMs) }()
-	return response
+func acrHttpPoolRequest[K any, U any](pool AlPid[HttpPoolCmd], host string, port int64, method string, path string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
+	return poolRequestImpl(pool, host, port, method, path, headers, body, timeoutMs)
 }
 
 // Returns counts of reused, newly opened, and currently cached sockets.

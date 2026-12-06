@@ -2239,8 +2239,10 @@ def xa_be_x64_mmio_selftest():
         (xa_be_x64_chk_one_inst([186, 1], 0, None) is None) and
         (xa_be_x64_chk_one_inst([186, 2], 0, None) is None) and
         (not (xa_be_x64_chk_one_inst([186, 3], 0, None) is None)) and
-        (not (xa_be_x64_chk_one_inst([184, 0, 1], 0, None) is None)) and
-        (not (xa_be_x64_chk_one_inst([185, 0, 1], 0, None) is None))):
+        (xa_be_x64_chk_one_inst([184, 0, 1], 0, None) is None) and
+        (xa_be_x64_chk_one_inst([185, 8, 1], 0, None) is None) and
+        al_num_eq(xa_inst_size([184, 0, 1], 0), 4) and
+        al_num_eq(xa_inst_size([185, 8, 1], 0), 5)):
         return True
     else:
         raise RuntimeError("x64 selftest: MMIO volatile load/store and op 186 fence regression")
