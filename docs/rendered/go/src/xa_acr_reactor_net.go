@@ -1795,11 +1795,11 @@ func xaAcrReactorTcpTableRoutines() any {
 										},
 										[]any{alSym("if"), []any{alSym("=="), alSym("gen"), 0}, []any{alSym("set!"), alSym("gen"), 1}},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 0, alSym("gen")},
+										[]any{alSym("call-void"), "rt_acr_upb_spill_drop", alSym("ep")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 16, 0},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24, alSym("kind")},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48, 0},
 										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 56, 0},
-										[]any{alSym("call-void"), "rt_acr_upb_spill_drop", alSym("ep")},
 										[]any{
 											alSym("store-rel"),
 											alSym("i64"),

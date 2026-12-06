@@ -1350,11 +1350,11 @@ function xaAcrReactorTcpTableRoutines() {
                     ],
                     [sym("if"), [sym("=="), sym("gen"), 0n], [sym("set!"), sym("gen"), 1n]],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0n, sym("gen")],
+                    [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 16n, 0n],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24n, sym("kind")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 48n, 0n],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], 56n, 0n],
-                    [sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n, [sym("+"), sym("fd"), 1n]],
                     [sym("set!"), sym("h"), [sym("or"), sym("i"), [sym("shl"), sym("gen"), 12n]]]
                   ]

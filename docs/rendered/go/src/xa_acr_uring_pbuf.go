@@ -2392,7 +2392,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 						alSym("if"),
 						[]any{
 							alSym("!="),
-							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 48},
+							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 32},
 							0,
 						},
 						[]any{alSym("ret"), -1000},
@@ -2427,7 +2427,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 								[]any{alSym("=="), alSym("r"), 0},
 								[]any{
 									alSym("!="),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 48},
+									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 32},
 									0,
 								},
 							},
@@ -2924,7 +2924,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 					alSym("if"),
 					[]any{
 						alSym("=="),
-						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48},
+						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32},
 						0,
 					},
 					[]any{alSym("ret"), -1},
@@ -2939,7 +2939,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 							[]any{
 								alSym("a"),
 								alSym("i64"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48},
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32},
 							},
 						},
 						[]any{
@@ -2948,6 +2948,11 @@ func xaAcrUpbAcceptActorRoutines() any {
 								alSym("and"),
 								[]any{alSym("!="), alSym("a"), 0},
 								[]any{alSym("!="), []any{alSym("call"), "rt_acr_tcp_fd_slot_locked", alSym("h")}, 0},
+								[]any{
+									alSym("=="),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24},
+									0,
+								},
 							},
 							[]any{
 								alSym("if"),
@@ -2964,7 +2969,7 @@ func xaAcrUpbAcceptActorRoutines() any {
 										[]any{alSym("<"), alSym("out"), 0},
 										[]any{
 											alSym("progn"),
-											[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48, 0},
+											[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32, 0},
 											[]any{alSym("sys-void"), alSym("munmap"), alSym("a"), 266240},
 										},
 									},
@@ -3433,7 +3438,15 @@ func xaAcrUpbAcceptCloseRoutines() any {
 					[]any{[]any{alSym("ep"), alSym("i64"), []any{alSym("call"), "rt_acr_tcp_fd_slot_locked", alSym("h")}}},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("ep"), 0},
+						[]any{
+							alSym("and"),
+							[]any{alSym("!="), alSym("ep"), 0},
+							[]any{
+								alSym("=="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24},
+								0,
+							},
+						},
 						[]any{
 							alSym("progn"),
 							[]any{alSym("call-void"), "rt_acr_upb_accept_detach_locked", alSym("r"), alSym("a")},
@@ -3443,13 +3456,13 @@ func xaAcrUpbAcceptCloseRoutines() any {
 									[]any{
 										alSym("old"),
 										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48},
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32},
 									},
 								},
 								[]any{
 									alSym("if"),
 									[]any{alSym("=="), alSym("old"), 0},
-									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48, alSym("a")},
+									[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32, alSym("a")},
 									[]any{
 										alSym("progn"),
 										[]any{
@@ -6775,13 +6788,21 @@ func xaAcrUpbSpillRoutines() any {
 				[]any{
 					alSym("if"),
 					[]any{
-						alSym("!="),
+						alSym("or"),
 						[]any{
-							alSym("and"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 8},
-							131071,
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 8},
+								131071,
+							},
+							[]any{alSym("+"), alSym("fd"), 1},
 						},
-						[]any{alSym("+"), alSym("fd"), 1},
+						[]any{
+							alSym("!="),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24},
+							1,
+						},
 					},
 					[]any{
 						alSym("progn"),
@@ -7070,6 +7091,11 @@ func xaAcrUpbSpillRoutines() any {
 				alSym("let"),
 				[]any{
 					[]any{
+						alSym("kind"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 24},
+					},
+					[]any{
 						alSym("p"),
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 32},
@@ -7079,31 +7105,24 @@ func xaAcrUpbSpillRoutines() any {
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 40, 0},
 				[]any{
 					alSym("if"),
-					[]any{alSym("u>"), alSym("p"), 1},
+					[]any{alSym("=="), alSym("kind"), 0},
 					[]any{
-						alSym("sys-void"),
-						alSym("munmap"),
-						alSym("p"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
-					},
-				},
-				[]any{
-					alSym("let"),
-					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("p"), 0},
 						[]any{
-							alSym("a"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48},
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_acr_upb_accept_clear_locked", 0, alSym("p")},
+							[]any{alSym("sys-void"), alSym("munmap"), alSym("p"), 266240},
 						},
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("a"), 0},
+						[]any{alSym("u>"), alSym("p"), 1},
 						[]any{
-							alSym("progn"),
-							[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ep")}, 48, 0},
-							[]any{alSym("call-void"), "rt_acr_upb_accept_clear_locked", 0, alSym("a")},
-							[]any{alSym("sys-void"), alSym("munmap"), alSym("a"), 266240},
+							alSym("sys-void"),
+							alSym("munmap"),
+							alSym("p"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
 						},
 					},
 				},
