@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1690,6 +1690,7 @@ def xa_be_a64_selftest_encoder_bit_pattern_spot():
         else raise_err("a64 mixed GPR/FP parcopy selftest failed")
     )
     _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest()
+    _rotate_check = xa_be_a64_rotate_selftest()
     _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest()
     _r11_peep_check = (
         True
@@ -3604,4 +3605,55 @@ def xa_be_a64_selftest_adversarial_audit_regressions_bjoin(cmod0, sb_tr_ir):
         else None
     )
     return [r15_ok, adv_ok]
+
+# Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order.
+# local
+def xa_be_a64_st_ror64_cnts(ir, acc):
+    if (ir is None):
+        return reverse(acc)
+    elif (pairp(head(ir)) and al_eq(head(head(ir)), sym("ror-i64"))):
+        return xa_be_a64_st_ror64_cnts(tail(ir), cons(nth(3, head(ir)), acc))
+    else:
+        return xa_be_a64_st_ror64_cnts(tail(ir), acc)
+
+# The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
+# and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
+# objdump and clang for sample registers and counts.
+def xa_be_a64_rotate_selftest():
+    pr = xa_air_parse_str(xa_be_x64_rot_selftest_src())
+    full = (
+        xa_be_a64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), None, True)
+        if al_truthy(head(pr))
+        else xa_air_err("rot parse")
+    )
+    fast = (
+        xa_be_a64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), True, True)
+        if al_truthy(head(pr))
+        else xa_air_err("rot parse")
+    )
+    fi = (None if al_truthy(xa_air_err_p(full)) else nth(0, tail(full)))
+    ai = (None if al_truthy(xa_air_err_p(fast)) else nth(0, tail(fast)))
+    if ((not al_truthy(xa_air_err_p(full))) and
+        (not al_truthy(xa_air_err_p(fast))) and
+        al_equal(xa_be_a64_st_ror64_cnts(nth(0, fi), None), [33]) and
+        al_equal(xa_be_a64_st_ror64_cnts(nth(1, fi), None), [1]) and
+        al_equal(xa_be_a64_st_ror64_cnts(nth(2, fi), None), [57]) and
+        al_equal(xa_be_a64_st_ror64_cnts(nth(0, ai), None), [33]) and
+        al_equal(xa_be_a64_st_ror64_cnts(nth(2, ai), None), [57]) and
+        (xa_be_a64_st_ror64_cnts(nth(3, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(4, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(5, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(6, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(7, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(8, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(9, fi), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(8, ai), None) is None) and
+        (xa_be_a64_st_ror64_cnts(nth(9, ai), None) is None) and
+        al_num_eq(xa_be_a64_inst_word([sym("ror-i64"), 0, 1, 33], 0, None), 2478933024) and
+        al_num_eq(xa_be_a64_inst_word([sym("ror-i64"), 28, 28, 1], 0, None), 2480670620) and
+        al_num_eq(xa_be_a64_inst_word([sym("ror-i64"), 5, 30, 63], 0, None), 2480865221) and
+        al_num_eq(xa_be_a64_inst_word([sym("ror-i64"), 17, 16, 32], 0, None), 2479915537)):
+        return True
+    else:
+        raise RuntimeError("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
 

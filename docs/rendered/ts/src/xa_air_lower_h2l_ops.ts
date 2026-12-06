@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 81 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2557,10 +2557,47 @@ function xaAirH2lLowerRtNumber(ins: unknown, dsts: unknown, origArgs: unknown, a
   }
 }
 
+/**
+ * True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
+ * raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
+ */
+export function xaAirH2lF64vRedP(cname: unknown, args: unknown, dst: unknown, valtbl: unknown): unknown {
+  return (
+    al_bool((!(dst === null))) &&
+    (
+      (
+        al_equal(cname, "rt_b_f64_vec_sum") &&
+        (al_bool((xaListLen(args) === 2n)) && al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
+      ) ||
+      (
+        al_equal(cname, "rt_b_f64_vec_dot") &&
+        (
+          al_bool((xaListLen(args) === 3n)) &&
+          (
+            al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+            al_equal(xaAirVOpType(nth(2n, args), valtbl), "val")
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
+ * checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
+ */
+export function xaAirH2lEmitF64vRed(cname: unknown, args: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+  const ur = xaAirH2lEmitFresh("f64", "call.rt", cons([sym("imm-sym"), (cname + "_u")], tail(args)), st);
+  return tail(xaAirH2lBoxF64To(head(ur), dst, facts, attrs, tail(ur)));
+}
+
 /** Specialize runtime container and byte operations before trying the numeric paths. */
 // local
 function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, args: unknown, facts: unknown, src: unknown, attrs: unknown, valtbl: unknown, blocks: unknown, st0: unknown, kmap: unknown, dst: unknown, ak1: unknown, ak2: unknown, cname: unknown, tvk: unknown, tvk0: unknown, blop: unknown, cpred: unknown): unknown {
-  if ((al_equal(cname, "rt_b_numberp") &&
+  if (al_truthy(xaAirH2lF64vRedP(cname, args, dst, valtbl))) {
+    return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0);
+  } else if ((al_equal(cname, "rt_b_numberp") &&
     (xaListLen(args) === 2n) &&
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
     if (al_truthy(xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 59 fns, 0 structs | 10 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -286,6 +286,15 @@ func xavGenAluriOps(ops XaiIntList, regs XaiIntList, imms XaiIntList, acc []any)
 		return acc
 	} else {
 		return xavGenAluriOps(alTail(ops), regs, imms, xavGenAluriRegs(alHead(ops), regs, imms, acc))
+	}
+}
+
+// The integers lo, lo+1, ..., hi-1 in increasing order (operand sweeps for the encoder cross-check).
+func xavIntRange(lo int64, hi int64, acc XaiIntList) XaiIntList {
+	if (lo >= hi) {
+		return reverse(acc)
+	} else {
+		return xavIntRange(alWrap((lo + 1)), hi, alCons(lo, acc))
 	}
 }
 
@@ -644,20 +653,21 @@ func xavBuildEncCodeIr() []any {
 	a_63 := xavGenSseMem(135, xregs, mBases, mDisps, a_62)
 	a_64 := xavGenSseMem(136, xregs, mBases, mDisps, a_63)
 	a_65 := xavGenAluriOps([]any{137}, []any{0, 1, 3, 8, 12, 15}, []any{0, 1, 7, 13, 16, 31}, a_64)
-	a_66 := xavPushInsts(a_65, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
-	a_67 := xavGenSseMem(122, xregs, mBases, mDisps, a_66)
-	a_68 := xavPushInsts(a_67, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
-	a_69 := xavPushInsts(a_68, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
-	a_70 := xavPushInsts(a_69, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
-	a_71 := xavGenSseMem(126, xregs, mBases, mDisps, a_70)
-	a_72 := xavGenSseMem(127, xregs, mBases, mDisps, a_71)
-	a_73 := xavGenSseMem(128, xregs, mBases, mDisps, a_72)
-	a_74 := xavPushInsts(a_73, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
-	a_75 := xavPushInsts(a_74, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
-	a_76 := xavPushInsts(a_75, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
-	a_77 := xavGenR5Ops(ccs, a_76)
-	a_78 := xavPushInsts(a_77, 21(), 0(".Lfar"))
-	return reverse(a_78)
+	a_66 := xavGenAluriOps([]any{183}, xavIntRange(0, 16, nil), xavIntRange(1, 64, nil), a_65)
+	a_67 := xavPushInsts(a_66, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
+	a_68 := xavGenSseMem(122, xregs, mBases, mDisps, a_67)
+	a_69 := xavPushInsts(a_68, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
+	a_70 := xavPushInsts(a_69, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
+	a_71 := xavPushInsts(a_70, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0))
+	a_72 := xavGenSseMem(126, xregs, mBases, mDisps, a_71)
+	a_73 := xavGenSseMem(127, xregs, mBases, mDisps, a_72)
+	a_74 := xavGenSseMem(128, xregs, mBases, mDisps, a_73)
+	a_75 := xavPushInsts(a_74, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
+	a_76 := xavPushInsts(a_75, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
+	a_77 := xavPushInsts(a_76, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
+	a_78 := xavGenR5Ops(ccs, a_77)
+	a_79 := xavPushInsts(a_78, 21(), 0(".Lfar"))
+	return reverse(a_79)
 }
 
 // Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).

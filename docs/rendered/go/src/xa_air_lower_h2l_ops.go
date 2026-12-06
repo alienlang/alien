@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3678,10 +3678,37 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 	}
 }
 
+// True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
+// raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
+func xaAirH2lF64vRedP(cname any, args any, dst any, valtbl any) any {
+	return ((!(dst == nil)) &&
+		((alEqual(cname, "rt_b_f64_vec_sum") &&
+				(xaListLen(args) == 2) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) ||
+			(alEqual(cname, "rt_b_f64_vec_dot") &&
+				(xaListLen(args) == 3) &&
+				alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+				alEqual(xaAirVOpType(nth(2, args), valtbl), "val"))))
+}
+
+// Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
+// checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
+func xaAirH2lEmitF64vRed(cname any, args any, dst any, facts any, attrs any, st any) any {
+	ur := xaAirH2lEmitFresh(
+		"f64",
+		"call.rt",
+		alCons([]any{alSym("imm-sym"), alCat(cname, "_u")}, alTail(args)),
+		st,
+	)
+	return alTail(xaAirH2lBoxF64To(alHead(ur), dst, facts, attrs, alTail(ur)))
+}
+
 // Specialize runtime container and byte operations before trying the numeric paths.
 // local
 func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any, src any, attrs any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, ak2 any, cname any, tvk any, tvk0 any, blop any, cpred any) any {
-	if (alEqual(cname, "rt_b_numberp") &&
+	if alTruthy(xaAirH2lF64vRedP(cname, args, dst, valtbl)) {
+		return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0)
+	} else if (alEqual(cname, "rt_b_numberp") &&
 		(xaListLen(args) == 2) &&
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 		if alTruthy(xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)) {

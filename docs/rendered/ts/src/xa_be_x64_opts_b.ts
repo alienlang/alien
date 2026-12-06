@@ -1053,6 +1053,7 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 132n:
     case 135n:
     case 137n:
+    case 183n:
     case 138n:
     case 139n:
     case 141n:
@@ -1331,6 +1332,7 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 93n:
     case 132n:
     case 137n:
+    case 183n:
     {
       return [op, xaBeX64RcsR(nth(1n, ins), remapM), nth(2n, ins)];
     }
@@ -1579,6 +1581,7 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
         (op === 98n) ||
         (op === 115n) ||
         (op === 137n) ||
+        (op === 183n) ||
         (op === 138n) ||
         (op === 151n))) {
         if (((nth(1n, ins) === 4n) || (nth(1n, ins) === 5n))) {
@@ -1757,6 +1760,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 61n:
     case 62n:
     case 137n:
+    case 183n:
     case 138n:
     case 141n:
     {
@@ -3234,6 +3238,7 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 62n:
     case 70n:
     case 137n:
+    case 183n:
     case 138n:
     case 141n:
     {

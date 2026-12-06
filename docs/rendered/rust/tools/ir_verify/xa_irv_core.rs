@@ -1270,8 +1270,8 @@ pub fn xav_rt_xmm_partial_map() -> XaiStrIntMap {
         "rt_b_str",
         "rt_b_format_sexp"
     ], 15, m1);
-    let m3 = map_put(m2, "rt_b_f64_vec_sum", 31);
-    let m4 = map_put(m3, "rt_b_f64_vec_dot", 63);
+    let m3 = map_put(map_put(m2, "rt_b_f64_vec_sum", 31), "rt_b_f64_vec_sum_u", 31);
+    let m4 = map_put(map_put(m3, "rt_b_f64_vec_dot", 63), "rt_b_f64_vec_dot_u", 63);
     let m5 = map_put(m4, "rt_b_bytes_skip_ws", 255);
     let m6 = map_put(m5, "rt_b_f64_vec_axpy", 511);
     let m7 = map_put(m6, "rt_fbip_f64_vec_axpy", 511);

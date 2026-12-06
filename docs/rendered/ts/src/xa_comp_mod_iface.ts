@@ -2740,6 +2740,7 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 35n:
     case 36n:
     case 137n:
+    case 183n:
     {
       return xaLeanPushShiftimm(op, nth(1n, ins), nth(2n, ins), acc);
     }
