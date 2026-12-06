@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1402,10 +1402,58 @@ def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
         tval = xa_air_rt_emit1("cv_", mty, "l.trunc", [[sym("imm-type"), mty], val], tail(ad))
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), mty], head(head(ad)), tail(head(ad)), head(head(tval))], tail(tval))
 
-# Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
-def xa_air_rt_s_call_leaf(fnm, vals, st):
+# Checks both the mapping base and the byte offset for natural alignment, then bounds.
+# Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+def xa_air_rt_s_mmio_checked(w, len_2, base, idx, val, st):
+    mask = (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))
+    native_p = (
+        raise_err("Alien-S: MMIO is not supported on wasm32")
+        if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+        else True
+    )
+    bits = xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st)
+    low = xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
+    checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], xa_air_rt_s_idx_specs("both", len_2, idx, w))
+    checks_2 = (
+        xa_append_fast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295]]])
+        if (al_truthy(val) and al_num_eq(w, 4))
+        else checks
+    )
+    return xa_air_rt_s_guarded(checks_2, tail(low))
+
+# Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
+def xa_air_rt_s_mmio_load(w, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, None, st)
+    ty = xa_air_rt_s_width_ty(w)
+    ld = xa_air_rt_emit1("mv_", ty, "l.load.vol", [[sym("imm-type"), ty], ptr, idx], st1)
+    if al_num_eq(w, 8):
+        return ld
+    else:
+        return xa_air_rt_emit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(ld))], tail(ld))
+
+# Issues a single volatile register write (never a read/modify/write) after validation.
+def xa_air_rt_s_mmio_put(w, vals, st):
+    ptr = head(nth(0, vals))
+    idx = head(nth(3, vals))
+    val = head(nth(4, vals))
+    st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, val, st)
+    ty = xa_air_rt_s_width_ty(w)
+    v = (
+        cons(val, st1)
+        if al_num_eq(w, 8)
+        else (
+            lambda tr:
+                cons(head(head(tr)), tail(tr))
+        )(xa_air_rt_emit1("cv_", ty, "l.trunc", [[sym("imm-type"), ty], val], st1))
+    )
+    return xa_air_rt_emit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v))
+
+# Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
+def xa_air_rt_s_call_leaf(callee, vals, st):
     ops = xa_air_rt_collect_ops(vals, None)
-    return xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", True], ["eff", 99]], st)
+    return xa_air_rt_emit1_attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", True], ["eff", (227 if al_truthy(tail(callee)) else 99)]], st)
 
 # Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 def xa_air_rt_finish_expr_call(kind, extra, vals, st):
@@ -1442,6 +1490,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_s_load_u64(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-load-w")):
         return xa_air_rt_s_load_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+    elif al_equal(kind, sym("s-mmio-load")):
+        return xa_air_rt_s_mmio_load(extra, vals, st)
     elif al_equal(kind, sym("s-call-leaf")):
         return xa_air_rt_s_call_leaf(extra, vals, st)
     elif al_equal(kind, sym("load")):
@@ -1542,6 +1592,8 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         return xa_air_rt_s_byte_put(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     elif al_equal(kind, sym("s-put-w")):
         return xa_air_rt_s_put_w(nth(0, extra), nth(1, extra), nth(2, extra), head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+    elif al_equal(kind, sym("s-mmio-put")):
+        return xa_air_rt_s_mmio_put(extra, vals, st)
     elif al_equal(kind, sym("store")):
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("store-rel")):
@@ -2224,8 +2276,10 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-load-u64"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
     elif al_equal(hd, "xa-s-load-w"):
         return xa_air_rt_eval_args(sym("s-load-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), None, kstk, st)
-    elif al_equal(hd, "xa-s-call-leaf"):
-        return xa_air_rt_eval_args(sym("s-call-leaf"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+    elif al_equal(hd, "xa-s-mmio-load"):
+        return xa_air_rt_eval_args(sym("s-mmio-load"), nth(1, form), tail(tail(form)), None, kstk, st)
+    elif (al_equal(hd, "xa-s-call-leaf") or al_equal(hd, "xa-s-call-leaf-sync")):
+        return xa_air_rt_eval_args(sym("s-call-leaf"), cons(xa_air_rt_lbl_str(nth(1, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), None, kstk, st)
     elif al_equal(hd, "load"):
         mty = xa_air_rt_parse_ty(nth(1, form))
         fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form))
@@ -2482,6 +2536,8 @@ def xa_air_rt_step_stmt_ctl(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("s-byte-put"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), True, kstk, st)
     elif al_equal(hd, "xa-s-put-w"):
         return xa_air_rt_eval_args(sym("s-put-w"), [nth(1, form), nth(2, form), xa_air_rt_kw_str(nth(3, form))], tail(tail(tail(tail(form)))), True, kstk, st)
+    elif al_equal(hd, "xa-s-mmio-put"):
+        return xa_air_rt_eval_args(sym("s-mmio-put"), nth(1, form), tail(tail(form)), True, kstk, st)
     else:
         return xa_air_rt_step_stmt_mem(hd, form, kstk, st)
 

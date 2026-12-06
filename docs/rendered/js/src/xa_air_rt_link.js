@@ -1335,7 +1335,11 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc));
       } else if ((al_equal(hd, "sdiv") || al_equal(hd, "udiv") || al_equal(hd, "srem") || al_equal(hd, "urem"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
-      } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-load-u64") || al_equal(hd, "xa-s-byte-put"))) {
+      } else if ((al_equal(hd, "xa-s-byte-at") ||
+        al_equal(hd, "xa-s-load-u64") ||
+        al_equal(hd, "xa-s-byte-put") ||
+        al_equal(hd, "xa-s-mmio-load") ||
+        al_equal(hd, "xa-s-mmio-put"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
       } else if ((al_equal(hd, "xa-s-load-w") || al_equal(hd, "xa-s-put-w"))) {
         const mode = xaAirRtKwStr(nth(3n, form));
@@ -1346,7 +1350,7 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
             ? acc
             : cons("rt_prim_oob", acc)
         ));
-      } else if (al_equal(hd, "xa-s-call-leaf")) {
+      } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
       } else if (al_equal(hd, "trap")) {

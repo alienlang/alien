@@ -2270,6 +2270,7 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
       case "l.store":
+      case "l.store.vol":
       case "l.store.rel":
       case "l.store.sc":
       case "l.store.wb":

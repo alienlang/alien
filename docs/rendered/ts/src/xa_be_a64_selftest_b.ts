@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 42 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1778,6 +1778,7 @@ function xaBeA64SelftestEncoderBitPatternSpot(): unknown {
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
   const _rotateCheck = xaBeA64RotateSelftest();
+  const _mmioCheck = xaBeA64MmioSelftest();
   const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();
   const _r11PeepCheck = (
     (_r11PeepFail === null)
@@ -3779,6 +3780,97 @@ export function xaBeA64RotateSelftest(): unknown {
     return true;
   } else {
     throw new Error("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression");
+  }
+}
+
+/** Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list. */
+// local
+function xaBeA64StNonfpMemCnt(ir: unknown, storeP: unknown, n: unknown): unknown {
+  if ((ir === null)) {
+    return n;
+  } else {
+    const ins = head(ir);
+    const op = head(ins);
+    const rn = ((pairp(tail(ins)) && pairp(tail(tail(ins)))) ? nth(2n, ins) : -1n);
+    const hit = (
+      al_truthy((
+        al_truthy(storeP)
+          ? (al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x")))
+          : (al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldur-x")))
+      ))
+        ? (al_bool((!(al_equal(rn, 29n)))) && al_bool((!(al_equal(rn, 28n)))))
+        : null
+    );
+    return xaBeA64StNonfpMemCnt(tail(ir), storeP, (al_truthy(hit) ? al_wrap((n + 1n)) : n));
+  }
+}
+
+/** Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences. */
+export function xaBeA64MmioSelftest(): unknown {
+  const pr = xaAirParseStr(xaBeX64MmioSelftestSrc());
+  const full = (
+    al_truthy(head(pr))
+      ? xaBeA64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr("mmio parse")
+  );
+  const fast = (
+    al_truthy(head(pr))
+      ? xaBeA64CompileModOpts(tail(pr), new Map(), xaCmodNew(), true, true)
+      : xaAirErr("mmio parse")
+  );
+  const fi = (al_truthy(xaAirErrP(full)) ? null : nth(0n, tail(full)));
+  const ai = (al_truthy(xaAirErrP(fast)) ? null : nth(0n, tail(fast)));
+  const rw32 = ((fi === null) ? null : nth(0n, fi));
+  const rw64 = ((fi === null) ? null : nth(1n, fi));
+  const pair64 = ((fi === null) ? null : nth(2n, fi));
+  const leg = ((fi === null) ? null : nth(3n, fi));
+  const rw32F = ((ai === null) ? null : nth(0n, ai));
+  const rw64F = ((ai === null) ? null : nth(1n, ai));
+  if (((!al_truthy(xaAirErrP(full))) &&
+    (!al_truthy(xaAirErrP(fast))) &&
+    (al_truthy(xaBeA64IrHasOpP(rw32, sym("str-w"))) ||
+      al_truthy(xaBeA64IrHasOpP(rw32, sym("stur-w")))) &&
+    (al_truthy(xaBeA64IrHasOpP(rw32, sym("ldr-w"))) ||
+      al_truthy(xaBeA64IrHasOpP(rw32, sym("ldur-w")))) &&
+    al_truthy(xaBeA64IrHasOpP(rw32, sym("dmb-osh"))) &&
+    al_truthy(xaBeA64IrHasOpP(rw32, sym("dmb-oshld"))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32, sym("dmb-ish"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32, sym("dmb-ishld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32, sym("dsb-sy"))))) &&
+    al_truthy(xaBeA64IrHasOpP(rw32F, sym("dmb-osh"))) &&
+    al_truthy(xaBeA64IrHasOpP(rw32F, sym("dmb-oshld"))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32F, sym("dmb-ish"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32F, sym("dmb-ishld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw32F, sym("dsb-sy"))))) &&
+    al_truthy(xaBeA64IrHasOpP(rw64, sym("dsb-sy"))) &&
+    al_truthy(xaBeA64IrHasOpP(rw64F, sym("dsb-sy"))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw64, sym("dmb-osh"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw64, sym("dmb-oshld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw64, sym("dmb-ish"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw64, sym("dmb-ishld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(rw64, sym("stp-off"))))) &&
+    (xaBeA64StNonfpMemCnt(rw64, true, 0n) === 2n) &&
+    (xaBeA64StNonfpMemCnt(rw64, null, 0n) === 2n) &&
+    (!(al_truthy(xaBeA64IrHasOpP(pair64, sym("ldp-off"))))) &&
+    (xaBeA64StNonfpMemCnt(pair64, null, 0n) === 2n) &&
+    al_truthy(xaBeA64IrHasOpP(leg, sym("dmb-ish"))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(leg, sym("dmb-osh"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(leg, sym("dmb-oshld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(leg, sym("dmb-ishld"))))) &&
+    (!(al_truthy(xaBeA64IrHasOpP(leg, sym("dsb-sy"))))) &&
+    al_truthy(xaBeA64RcsKnownOpP(sym("dmb-oshld"))) &&
+    al_truthy(xaBeA64RcsKnownOpP(sym("dmb-osh"))) &&
+    (xaBeA64ChkOneInst([sym("dmb-oshld")], 0n, null) === null) &&
+    (xaBeA64ChkOneInst([sym("dmb-osh")], 0n, null) === null) &&
+    (xaBeA64ChkOneInst([sym("dsb-sy")], 0n, null) === null) &&
+    (xaBeA64InstWord([sym("dmb-oshld")], 0n, null) === 3573756351n) &&
+    (xaBeA64InstWord([sym("dmb-osh")], 0n, null) === 3573756863n) &&
+    (xaBeA64InstWord([sym("dmb-ishld")], 0n, null) === 3573758399n) &&
+    (xaBeA64InstWord([sym("dmb-ish")], 0n, null) === 3573758911n) &&
+    (xaBeA64InstWord([sym("dsb-sy")], 0n, null) === 3573759903n))) {
+    return true;
+  } else {
+    throw new Error("a64 selftest: MMIO volatile load/store and hardware I/O fence regression");
   }
 }
 

@@ -1953,6 +1953,7 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "l.load.sc") ||
 		alEqual(op, "l.loadx") ||
 		alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
 		alEqual(op, "l.store.rel") ||
 		alEqual(op, "l.store.sc") ||
 		alEqual(op, "l.storex") ||

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -191,7 +191,7 @@ def xa_inst_size(ins, pos):
             return al_wrap((3 + tl))
     elif al_equal(__xar_case_k, 103):
         return 2
-    elif al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105):
+    elif al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 186):
         return 3
     elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134):
         return al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
@@ -788,8 +788,26 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_movdqu_xrip_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
     elif al_equal(__xar_case_k, 181):
         return xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 184):
+        raise RuntimeError("xa-enc-inst-raw: op 184 is reserved/unsupported")
+    elif al_equal(__xar_case_k, 185):
+        raise RuntimeError("xa-enc-inst-raw: op 185 is reserved/unsupported")
+    elif al_equal(__xar_case_k, 186):
+        return xa_enc_fence_raw(nth(1, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
+
+# Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
+# Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+def xa_enc_fence_raw(k, acc):
+    if al_num_eq(k, 0):
+        return cons(xa_pk3(15, 174, 232), acc)
+    elif al_num_eq(k, 1):
+        return cons(xa_pk3(15, 174, 248), acc)
+    elif al_num_eq(k, 2):
+        return cons(xa_pk3(15, 174, 240), acc)
+    else:
+        raise RuntimeError(("xa-enc-fence-raw: invalid fence kind (expected 0=lfence, 1=sfence, 2=mfence): " + str(k)))
 
 # Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 def xa_enc_inst_raw(ins, vaddr, lbls, acc):

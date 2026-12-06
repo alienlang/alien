@@ -213,7 +213,7 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 51, 75:
+	case 0, 51, 75, 186:
 		return live
 	case 5, 6:
 		tgt := nth(2, ins)
@@ -362,7 +362,7 @@ func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 		switch __xar_case_k {
 		case 5, 6:
 			return alCons((u | alWrap(alShl(k, 17))), revBody)
-		case 0, 51, 75, 150, 82, 83, 85, 86, 87, 88, 89, 90, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179, 180, 181:
+		case 0, 51, 75, 186, 150, 82, 83, 85, 86, 87, 88, 89, 90, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 179, 180, 181:
 			return xaBeX64LvBodyUd(rem, u, k, callArityM)
 		case 9:
 			tgt := alHead(alTail(ins))
@@ -2539,7 +2539,8 @@ func xaBeX64StubBody(xs any, k any, acc any) any {
 			(op == 51) ||
 			(op == 59) ||
 			(op == 60) ||
-			(op == 75)) {
+			(op == 75) ||
+			(op == 186)) {
 			return nil
 		} else {
 			return xaBeX64StubBody(alTail(xs), alWrap((k + 1)), alCons(ins, acc))
@@ -3459,7 +3460,7 @@ func xaBeX64InvertibleCcP(cc any) any {
 func xaBeX64RotPlainOpP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 50, 51, 53, 59, 60, 75:
+	case 0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 50, 51, 53, 59, 60, 75, 186:
 		return nil
 	default:
 		return true

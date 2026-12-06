@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 23 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -411,6 +411,17 @@ fn xaire_tests_18(acc: XaaeStList) -> XaaeStList {
     xaire_st_check("63d.f64_bits_casts", m63, "xa_bits", None, 10000, None, sym("done"), concat("(values 4617315517961601024 5.0 5.0e-324 #(err \"expected an f64 value, got integer\\n\") ", "#(err \"bits->f64 expects an integer from 0 to 18446744073709551615\\n\"))"), __th_4)
 }
 
+/// Runs self-test case `64.airl_vol_io_fences` covering l.load.vol, l.store.vol, and every
+/// compiler-verified attribute and positional symbol/string spelling of l.fence io-acq/io-rel/io-seq.
+// local
+// !caps: (!io !try)
+fn xaire_tests_19(acc: XaaeStList) -> XaaeStList {
+    let m64 = "(air-module m64\n             (attrs privileged)\n             (func xa_main () -> (i64 i64)\n               (attrs (effects read write sync))\n               (block entry ()\n                 (= (p ptr) (l.alloca (i 16)))\n                 (= (v32 i32) (l.trunc i32 (i 305419896)))\n                 (l.store.vol i32 p (i 0) v32)\n                 (l.fence (ord io-rel))\n                 (l.fence (ord \"io-rel\"))\n                 (l.fence (attr ordering \"io-rel\"))\n                 (l.fence (attr \"ordering\" \"io-rel\"))\n                 (l.fence io-rel)\n                 (l.fence \"io-rel\")\n                 (l.fence (sym io-rel))\n                 (l.fence (sym \"io-rel\"))\n                 (l.fence (str \"io-rel\"))\n                 (l.fence (ord io-rel) (src 1))\n                 (= (r32 i32) (l.load.vol i32 p (i 0)))\n                 (l.fence (ord io-acq))\n                 (l.fence (ord \"io-acq\"))\n                 (l.fence (attr ordering \"io-acq\"))\n                 (l.fence (attr \"ordering\" \"io-acq\"))\n                 (l.fence io-acq)\n                 (l.fence \"io-acq\")\n                 (l.fence (sym io-acq))\n                 (l.fence (sym \"io-acq\"))\n                 (l.fence (str \"io-acq\"))\n                 (l.fence (src 2) (ord io-acq))\n                 (l.store.vol i64 p (i 8) (i -1234567890123))\n                 (l.fence (ord io-seq))\n                 (l.fence (ord \"io-seq\"))\n                 (l.fence (attr ordering \"io-seq\"))\n                 (l.fence (attr \"ordering\" \"io-seq\"))\n                 (l.fence io-seq)\n                 (l.fence \"io-seq\")\n                 (l.fence (sym io-seq))\n                 (l.fence (sym \"io-seq\"))\n                 (l.fence (str \"io-seq\"))\n                 (l.fence \"io-seq\" (src 3))\n                 (\"l.fence\" (ord io-acq))\n                 (\"l.fence\" io-rel)\n                 (= (r64 i64) (l.load.vol i64 p (i 8)))\n                 (= (w32 i64) (l.zext i64 r32))\n                 (ret w32 r64))))";
+    let __th_1 = acc;
+    let __th_2 = xaire_st_check("64a.airl_vol_io_fences", m64, "xa_main", None, 10000, None, sym("done"), "(values 305419896 -1234567890123)", __th_1);
+    xaire_st_check("64b.airl_vol_io_fences_facts", m64, "xa_main", None, 10000, true, sym("done"), "(values 305419896 -1234567890123)", __th_2)
+}
+
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
 // !caps: (!io !try)
@@ -434,7 +445,8 @@ pub fn xaire_run_all_self_tests() -> XaaeStList {
     let __th_17 = xaire_tests_16(__th_16);
     let __th_18 = xaire_tests_17(__th_17);
     let __th_19 = xaire_tests_18(__th_18);
-    reverse(__th_19)
+    let __th_20 = xaire_tests_19(__th_19);
+    reverse(__th_20)
 }
 
 /// Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

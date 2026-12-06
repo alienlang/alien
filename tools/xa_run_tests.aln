@@ -1775,6 +1775,7 @@
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
+                        "tests/run_alien_s_s2_mmio_test.aln" "tests/alien_s_s2_mmio_test.aln"
                         "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
                         "tests/run_air_m2_selftest.aln" "tests/run_air_m3_selftest.aln"
                         "tests/run_air_m4b_selftest.aln"
@@ -1905,6 +1906,10 @@
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
       (vec repo need-cd "alien-s"
            (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil)
+           env-s))
+    (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
+      (vec repo need-cd "alien-s-mmio"
+           (xrt-aln-script repo "tests/run_alien_s_s2_mmio_test.aln" nil)
            env-s))
     (xrt-cmd-job "alien-s-num-selftest" ""
       (xrt-aln-script repo "tests/run_alien_s_num_selftest.aln"

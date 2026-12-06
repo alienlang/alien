@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2681,6 +2681,39 @@ func xaBeA64PeepFinalReloadsLoop(xs any, safeSlotMin any, acc any) any {
 	}
 }
 
+// Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`).
+// local
+func xaBeA64BlkHasVolP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		op := xaAirInstOp(xaAirVInstAt(insts, i))
+		return (alEq(op, alSym("l.load.vol")) ||
+			alEqual(op, "l.load.vol") ||
+			alEq(op, alSym("l.store.vol")) ||
+			alEqual(op, "l.store.vol"))
+	}()) {
+		return true
+	} else {
+		return xaBeA64BlkHasVolP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only.
+// local
+func xaBeA64FnHasVolP(blks any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+		if alTruthy(xaBeA64BlkHasVolP(insts, 0, xaAirVNinsts(insts))) {
+			return true
+		} else {
+			return xaBeA64FnHasVolP(blks, alWrap((i + 1)), n)
+		}
+	}
+}
+
 // MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 // their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
 // spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
@@ -2829,7 +2862,8 @@ func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		swRes := xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, alTail(em))
 		irScm := xaBeA64PeepSinkColdMov(alHead(swRes))
 		irThr := xaBeA64PeepThreadJmpsLate(irScm)
-		irPair := xaBeA64PeepPairLdst(irThr, nil)
+		hasVol := xaBeA64FnHasVolP(blks, 0, nblks)
+		irPair := xaBeA64PeepPairLdstEx(irThr, nil, hasVol)
 		irList := xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)

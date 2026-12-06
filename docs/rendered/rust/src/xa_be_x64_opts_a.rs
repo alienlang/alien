@@ -105,7 +105,7 @@ pub fn xa_be_x64_lv_get(live_in: Val, bid: Val) -> Val {
 pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 51 | 75 => {
+        0 | 51 | 75 | 186 => {
             live
         }
         5 | 6 => {
@@ -287,7 +287,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             5 | 6 => {
                 cons((u | al_wrap((k << 17))), rev_body)
             }
-            0 | 51 | 75 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 => {
+            0 | 51 | 75 | 186 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 => {
                 xa_be_x64_lv_body_ud(rem, u, k, call_arity_m)
             }
             9 => {
@@ -2205,7 +2205,8 @@ pub fn xa_be_x64_stub_body(xs: Val, k: Val, acc: Val) -> Val {
             (op == 51) ||
             (op == 59) ||
             (op == 60) ||
-            (op == 75)) {
+            (op == 75) ||
+            (op == 186)) {
             None
         } else {
             xa_be_x64_stub_body(tail(xs), al_wrap((k + 1)), cons(ins, acc))
@@ -3067,7 +3068,7 @@ pub fn xa_be_x64_invertible_cc_p(cc: Val) -> Val {
 /// branch, call, return, pause, syscall, data or alignment directive.
 pub fn xa_be_x64_rot_plain_op_p(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 53 | 59 | 60 | 75 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 53 | 59 | 60 | 75 | 186 => {
             None
         }
         _ => {

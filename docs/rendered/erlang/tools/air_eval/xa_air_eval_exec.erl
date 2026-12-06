@@ -2146,7 +2146,7 @@ xaire_eval_l_mem(Inst, St) ->
                         end
                     )
             end;
-            AlCase_3 when AlCase_3 =:= "l.store"; AlCase_3 =:= "l.store.rel"; AlCase_3 =:= "l.store.sc"; AlCase_3 =:= "l.store.wb" -> Mr_1 = xaire_extract_mty_and_rest(
+            AlCase_3 when AlCase_3 =:= "l.store"; AlCase_3 =:= "l.store.vol"; AlCase_3 =:= "l.store.rel"; AlCase_3 =:= "l.store.sc"; AlCase_3 =:= "l.store.wb" -> Mr_1 = xaire_extract_mty_and_rest(
                 args,
                 case (op =:= "l.store.wb") of
                     true -> "val";

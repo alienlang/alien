@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -23,6 +23,36 @@ func alEq(a, b any) (eq bool) {
 	}()
 	return a == b
 }
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -73,7 +103,9 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alPut(m any, k, v any) any {
@@ -944,6 +976,7 @@ func xavRunRslotsUbndUnitTests(rtA []any) any {
 		map[any]any{},
 		alPut(map[any]any{}, 0, 2),
 		1,
+		0,
 	)
 	okc, stPost, _errc := xavAmirStepInst(
 	[]any{9, "rt_b_car"},
@@ -1031,15 +1064,2201 @@ func xavRunPolNegLoop(cases []any, rtA []any, rtB []any, cnt int64) (any, any, a
 	}
 }
 
-// Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
+// Build a multi-function MIR dump fixture from an explicit list of function entries.
+// local
+func xavPolFnsDump(fents []any) []any {
+	return []any{alSym("xa-air-mir-dump"), "v1pol", nil, nil, fents}
+}
+
+// Positive V2 hardening regression fixtures (must pass both Tier A and Tier B --strict-unpriv).
+// local
+func xavPolPosV2Cases() []any {
+	return []any{
+		[]any{
+			"v2-pos-setcc-movzx-clears-llbl",
+			true,
+			xavPolDump(
+				"xfn_v2p7",
+				0,
+				[]any{
+					[]any{0, "xfn_v2p7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{12, 4, 16},
+					[]any{15, 11, "xstr_v2p7"},
+					[]any{10, 7, 7},
+					[]any{140, "e", 11},
+					[]any{141, 11},
+					[]any{3, 5, -16, 11},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+		[]any{
+			"v2-pos-f64-to-str-raw-dead-rdi",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2p8a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2p8a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v2p8b"},
+							[]any{9, "rt_f64_to_str_raw"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{"xfn_v2p8b", 0, 80, true, []any{[]any{0, "xfn_v2p8b"}, []any{4, 0, 7}, []any{21}}},
+				},
+			),
+		},
+		[]any{
+			"v2-pos-multi-jtbl-rebounded",
+			true,
+			xavPolJtblDump(
+				"xfn_v2p9",
+				0,
+				[]any{
+					[]any{0, "xfn_v2p9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{31, 0, 3},
+					[]any{15, 11, "xjtbl_v2p9a"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2p9a"},
+					[]any{10, 0, 2},
+					[]any{5, "ae", "xjtd_v2p9b"},
+					[]any{15, 11, "xjtbl_v2p9b"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2p9b"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2p9b"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{
+					[]any{"xjtbl_v2p9a", "xjta_v2p9a", "xjta_v2p9a", "xjtd_v2p9b", "xjtd_v2p9b"},
+					[]any{"xjtbl_v2p9b", "xjta_v2p9b", "xjtd_v2p9b"},
+				},
+			),
+		},
+		[]any{
+			"v2-pos-mv2-caller-reads-rdx",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2p10a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2p10a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v2p10b"},
+							[]any{1, 0, 2},
+							[]any{150, 224, 0},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v2p10b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2p10b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 0, 8},
+							[]any{4, 2, 16},
+							[]any{4, 11, 2},
+							[]any{71, 216, 11},
+							[]any{14, 11, 5, 16},
+							[]any{71, 224, 11},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+	}
+}
+
+// Negative V2 jump-table & bounds hardening regressions.
+// local
+func xavPolNegV2JtblCases() []any {
+	return []any{
+		[]any{
+			"v2-neg-jtbl-clobber-ror64",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n1",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{10, 0, 2},
+					[]any{5, "ae", "xjtd_v2n1"},
+					[]any{183, 0, 1},
+					[]any{15, 11, "xjtbl_v2n1"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n1"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2n1"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v2n1", "xjta_v2n1", "xjtd_v2n1"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v2-neg-jtbl-clobber-movsx",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n2",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n2"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{31, 0, 1},
+					[]any{145, 8, 0, 0},
+					[]any{15, 11, "xjtbl_v2n2"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n2"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2n2"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v2n2", "xjta_v2n2", "xjtd_v2n2"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v2-neg-jtbl-cmp-rr",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n3",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n3"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 1, 2},
+					[]any{22, 0, 1},
+					[]any{5, "ae", "xjtd_v2n3"},
+					[]any{15, 11, "xjtbl_v2n3"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n3"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2n3"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v2n3", "xjta_v2n3", "xjtd_v2n3"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v2-neg-jtbl-neg-cmp-imm",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n4",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{10, 0, -1},
+					[]any{5, "ae", "xjtd_v2n4"},
+					[]any{15, 11, "xjtbl_v2n4"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n4"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2n4"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v2n4", "xjta_v2n4", "xjtd_v2n4"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v2-neg-jtbl-loop-widen",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n5",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n5"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 0},
+					[]any{0, 10},
+					[]any{15, 11, "xjtbl_v2n5"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n5"},
+					[]any{11, 0, 1},
+					[]any{7, 10},
+					[]any{0, "xjtd_v2n5"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{[]any{"xjtbl_v2n5", "xjta_v2n5", "xjtd_v2n5"}},
+			),
+			"not proven in [0, 2)",
+		},
+		[]any{
+			"v2-neg-jtbl-multi-stale",
+			nil,
+			xavPolJtblDump(
+				"xfn_v2n6",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n6"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{31, 0, 3},
+					[]any{15, 11, "xjtbl_v2n6a"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n6a"},
+					[]any{15, 11, "xjtbl_v2n6b"},
+					[]any{44, 11, 11, 0},
+					[]any{60, 11},
+					[]any{0, "xjta_v2n6b"},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{0, "xjtd_v2n6b"},
+					[]any{4, 0, 15},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+				[]any{
+					[]any{"xjtbl_v2n6a", "xjta_v2n6a", "xjta_v2n6a", "xjtd_v2n6b", "xjtd_v2n6b"},
+					[]any{"xjtbl_v2n6b", "xjta_v2n6b", "xjtd_v2n6b"},
+				},
+			),
+			"exceeds table span 2",
+		},
+		[]any{
+			"v2-neg-jtbl-oob-load-no-jmp",
+			nil,
+			xavPolDump(
+				"xfn_v2n7",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n7"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{15, 11, "xjtbl_v2n7"},
+					[]any{44, 0, 11, 7},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"missing jump-table metadata",
+		},
+		[]any{
+			"v2-neg-jtbl-quad-label",
+			nil,
+			xavPolDump(
+				"xfn_v2n8",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n8"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{47, "xjtbl_v2n8"},
+				},
+			),
+			"quad-label data word names a non-entry code label or forbidden runtime label",
+		},
+		[]any{
+			"v2-neg-float-imm-mov",
+			nil,
+			xavPolDump(
+				"xfn_v2n9",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n9"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 1.5},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"invalid mov-ri operand/imm64",
+		},
+	}
+}
+
+// Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions.
+// local
+func xavPolNegV2PolicyCases() []any {
+	return []any{
+		[]any{
+			"v2-neg-strict-syscall",
+			true,
+			xavPolDump(
+				"xfn_v2n10",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n10"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 39},
+					[]any{53},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden raw syscall under --strict-unpriv",
+		},
+		[]any{
+			"v2-neg-strict-cross-xclo-lrip",
+			true,
+			xavPolDump(
+				"xfn_v2n11",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n11"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{15, 0, "std_xclo:write_file"},
+					[]any{11, 0, 4},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file",
+		},
+		[]any{
+			"v2-neg-strict-bare-xclo-lrip",
+			true,
+			xavPolDump(
+				"xfn_v2n12",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n12"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{15, 0, "xclo:write_file"},
+					[]any{11, 0, 4},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file",
+		},
+		[]any{
+			"v2-neg-strict-cross-xclo-quad",
+			true,
+			xavPolDump(
+				"xfn_v2n13",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n13"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 7},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+					[]any{47, "std_xclo:write_file"},
+				},
+			),
+			"quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file",
+		},
+		[]any{
+			"v2-neg-strict-cross-rrip",
+			true,
+			xavPolDump(
+				"xfn_v2n14",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n14"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{16, 0, "std_xq_1"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1",
+		},
+		[]any{
+			"v2-neg-tierA-sha256-shani",
+			nil,
+			xavPolDump(
+				"xfn_v2n15",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n15"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4096},
+					[]any{4, 6, 8192},
+					[]any{4, 2, 1},
+					[]any{9, "rt_sha256_blocks_shani"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_sha256_blocks_shani",
+		},
+		[]any{
+			"v2-neg-tierA-acr-tcp-read-core",
+			nil,
+			xavPolDump(
+				"xfn_v2n16",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n16"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4096},
+					[]any{9, "rt_acr_tcp_read_core"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_acr_tcp_read_core",
+		},
+		[]any{
+			"v2-neg-tierA-ffi-memcpy-raw",
+			nil,
+			xavPolDump(
+				"xfn_v2n17",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n17"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 4096},
+					[]any{4, 6, 8192},
+					[]any{4, 2, 8},
+					[]any{9, "rt_ffi_memcpy_raw"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_ffi_memcpy_raw",
+		},
+		[]any{
+			"v2-neg-rt-b-error-staged",
+			nil,
+			xavPolDump(
+				"xfn_v2n18",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n18"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 999999},
+					[]any{70, 6, 0},
+					[]any{9, "rt_b_error"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"is not a counted frame pointer for rt_b_error",
+		},
+		[]any{
+			"v2-neg-staged-below-rsp",
+			nil,
+			xavPolDump(
+				"xfn_v2n19",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n19"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1000},
+					[]any{4, 7, 100},
+					[]any{14, 6, 5, -8000},
+					[]any{9, "rt_b_fx_sub_v"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"below allocated stack rsp for rt_b_fx_sub_v",
+		},
+		[]any{
+			"v2-neg-staged-raw-slot",
+			nil,
+			xavPolDump(
+				"xfn_v2n20",
+				1,
+				[]any{
+					[]any{0, "xfn_v2n20"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{12, 4, 8},
+					[]any{4, 0, 1},
+					[]any{3, 5, -16, 0},
+					[]any{4, 7, 1},
+					[]any{14, 6, 5, -16},
+					[]any{9, "rt_b_fx_sub_v"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"contains raw/uninit slot for rt_b_fx_sub_v",
+		},
+		[]any{
+			"v2-neg-staged-zero-cnt-frame",
+			nil,
+			xavPolDump(
+				"xfn_v2n21",
+				1,
+				[]any{
+					[]any{0, "xfn_v2n21"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1},
+					[]any{12, 4, 8},
+					[]any{142, 5, -16, 7},
+					[]any{4, 7, 0},
+					[]any{14, 6, 5, 8},
+					[]any{9, "rt_b_vec"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"frame pointer passed in rsi to rt_b_vec",
+		},
+		[]any{
+			"v2-neg-nhr-catch-ret-r12",
+			nil,
+			xavPolDump(
+				"xfn_v2n22",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n22"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 1515870755},
+					[]any{12, 4, 32},
+					[]any{3, 5, -16, 12},
+					[]any{3, 5, -24, 13},
+					[]any{4, 12, 4096},
+					[]any{4, 13, 8192},
+					[]any{4, 7, 7},
+					[]any{4, 2, 7},
+					[]any{70, 9, 208},
+					[]any{10, 9, 0},
+					[]any{5, "e", "rt_unwind_return"},
+					[]any{4, 11, 2},
+					[]any{71, 216, 11},
+					[]any{2, 10, 9, 16},
+					[]any{71, 224, 10},
+					[]any{2, 10, 9, 0},
+					[]any{71, 208, 10},
+					[]any{2, 5, 9, 8},
+					[]any{2, 4, 9, 16},
+					[]any{2, 11, 9, 24},
+					[]any{1, 0, 7},
+					[]any{60, 11},
+				},
+			),
+			"h.catch-ret unwind tail while r12/r13 borrowed",
+		},
+		[]any{
+			"v2-neg-user-call-tc-launder",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2n23a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2n23a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{70, 7, 0},
+							[]any{9, "xfn_v2n23b"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v2n23b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v2n23b"}, []any{4, 0, 0}, []any{3, 7, 320, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"thread-context pointer passed in rdi to xfn_v2n23b",
+		},
+		[]any{
+			"v2-neg-user-call-frame-launder",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2n24a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2n24a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{14, 7, 5, 8},
+							[]any{9, "xfn_v2n24b"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v2n24b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v2n24b"}, []any{4, 0, 0}, []any{3, 7, 0, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"frame pointer passed in rdi to xfn_v2n24b",
+		},
+		[]any{
+			"v2-neg-ret-tc-launder",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{"xfn_v2n25a", 0, 80, true, []any{[]any{0, "xfn_v2n25a"}, []any{70, 0, 0}, []any{21}}},
+					[]any{
+						"xfn_v2n25b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2n25b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v2n25a"},
+							[]any{4, 6, 0},
+							[]any{3, 0, 320, 6},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+			"thread-context pointer passed in rax to <return>",
+		},
+		[]any{
+			"v2-neg-ret-mv-tc-launder",
+			nil,
+			xavPolDump(
+				"xfn_v2n26",
+				0,
+				[]any{
+					[]any{0, "xfn_v2n26"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 0, 7},
+					[]any{70, 2, 0},
+					[]any{4, 11, 2},
+					[]any{71, 216, 11},
+					[]any{14, 11, 5, 16},
+					[]any{71, 224, 11},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rdx to <mv-return>",
+		},
+		[]any{
+			"v2-neg-clob-dead-rdx-deref",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2n27a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2n27a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v2n27b"},
+							[]any{4, 6, 0},
+							[]any{3, 2, 320, 6},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v2n27b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v2n27b"}, []any{70, 2, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"memory access through call-clobbered register rdx",
+		},
+		[]any{
+			"v2-neg-clob-dead-spill-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v2n28a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v2n28a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{9, "xfn_v2n28b"},
+							[]any{3, 5, -16, 6},
+							[]any{2, 10, 5, -16},
+							[]any{4, 7, 0},
+							[]any{3, 10, 320, 7},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v2n28b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v2n28b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"memory access through call-clobbered register r10",
+		},
+	}
+}
+
+// Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
+// reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
+// local
+func xavPolV3Chain(i int64, n int64, acc []any) []any {
+	if (i < 0) {
+		return acc
+	} else {
+		nm := alCat("xfn_v3c", alStr(i))
+		return xavPolV3Chain(
+			alWrap((i - 1)),
+			n,
+			alCons([]any{
+				nm,
+				0,
+				80,
+				true,
+				func() any {
+					if (i == alWrap((n - 1))) {
+						return []any{[]any{0, nm}, []any{1, 0, 6}, []any{21}}
+					} else {
+						return []any{
+							[]any{0, nm},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, alCat("xfn_v3c", alStr(alWrap((i + 1))))},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						}
+					}
+				}(),
+			}, acc),
+		)
+	}
+}
+
+// Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded.
+// local
+func xavPolPosV3Cases() []any {
+	return []any{
+		[]any{
+			"v3-pos-tg-dead-unread",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3p1a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p1a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3p1h"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{4, 7, 7},
+							[]any{15, 11, "xfn_v3p1g"},
+							[]any{7, "rt_tail_guard"},
+						},
+					},
+					[]any{
+						"xfn_v3p1h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3p1h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{"xfn_v3p1g", 0, 80, true, []any{[]any{0, "xfn_v3p1g"}, []any{1, 0, 7}, []any{21}}},
+				},
+			),
+		},
+		[]any{
+			"v3-pos-tailjmp-dead-unread",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3p2a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p2a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3p2h"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{4, 7, 7},
+							[]any{7, "xfn_v3p2g"},
+						},
+					},
+					[]any{
+						"xfn_v3p2h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3p2h"}, []any{70, 6, 0}, []any{70, 1, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{"xfn_v3p2g", 0, 80, true, []any{[]any{0, "xfn_v3p2g"}, []any{1, 0, 7}, []any{21}}},
+				},
+			),
+		},
+		[]any{
+			"v3-pos-clo-arity-guarded",
+			true,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3p3a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p3a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3p3h"},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3p3f"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3p3h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3p3h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{
+						"xfn_v3p3f",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3p3f"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{2, 10, 7, 12},
+							[]any{10, 10, 0},
+							[]any{5, "ne", "rt_type_err"},
+							[]any{1, 10, 7},
+							[]any{2, 0, 10, 4},
+							[]any{59, 0},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+		},
+		[]any{
+			"v3-pos-ffi-allowlisted",
+			nil,
+			xavPolDump(
+				"xfn_v3p4",
+				0,
+				[]any{
+					[]any{0, "xfn_v3p4"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{9, "rt_ffi_null_ptr"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+		},
+	}
+}
+
+// Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
+// local
+func xavPolNegV3Cases() []any {
+	return []any{
+		[]any{
+			"v3-neg-arity-xxh64-rcx",
+			nil,
+			xavPolDump(
+				"xfn_v3n1",
+				0,
+				[]any{
+					[]any{0, "xfn_v3n1"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{4, 7, 7},
+					[]any{4, 6, 7},
+					[]any{4, 2, 7},
+					[]any{70, 1, 0},
+					[]any{9, "rt_b_bytes_xxh64"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"thread-context pointer passed in rcx to rt_b_bytes_xxh64",
+		},
+		[]any{
+			"v3-neg-trap-leaf-rsp-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n2a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n2a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{70, 7, 0},
+							[]any{9, "xfn_v3n2b"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n2b",
+						1,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n2b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 1},
+							[]any{12, 4, 8},
+							[]any{3, 5, -16, 7},
+							[]any{7, ".Lv3n2"},
+							[]any{0, ".Lv3n2"},
+							[]any{2, 0, 4, 0},
+							[]any{3, 0, 0, 0},
+							[]any{9, "rt_type_err"},
+						},
+					},
+				},
+			),
+			"thread-context pointer passed in rdi to xfn_v3n2b",
+		},
+		[]any{
+			"v3-neg-long-chain-liveness",
+			nil,
+			xavPolFnsDump(
+				alCons([]any{
+					"xfn_v3n3",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_v3n3"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{70, 6, 0},
+						[]any{9, "xfn_v3c0"},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				}, xavPolV3Chain(19, 20, nil)),
+			),
+			"thread-context pointer passed in rsi to xfn_v3c0",
+		},
+		[]any{
+			"v3-neg-mvmin-indirect-tail",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n4a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n4a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 0},
+							[]any{9, "xfn_v3n4b"},
+							[]any{1, 0, 2},
+							[]any{150, 224, 0},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n4b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n4b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{10, 7, 0},
+							[]any{5, "e", ".Lv3n4"},
+							[]any{4, 0, 8},
+							[]any{4, 2, 16},
+							[]any{4, 11, 2},
+							[]any{71, 216, 11},
+							[]any{14, 11, 5, 16},
+							[]any{71, 224, 11},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+							[]any{0, ".Lv3n4"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{2, 11, 7, 8},
+							[]any{60, 11},
+						},
+					},
+				},
+			),
+			"call-clobbered register passed in rax to <return>",
+		},
+		[]any{
+			"v3-neg-mv-publish-then-call",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n5a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n5a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 0, 8},
+							[]any{4, 2, 16},
+							[]any{4, 11, 2},
+							[]any{71, 216, 11},
+							[]any{14, 11, 5, 16},
+							[]any{71, 224, 11},
+							[]any{9, "xfn_v3n5b"},
+							[]any{4, 0, 8},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{"xfn_v3n5b", 0, 80, true, []any{[]any{0, "xfn_v3n5b"}, []any{4, 0, 7}, []any{21}}},
+				},
+			),
+			"call-clobbered register returned via published MV return",
+		},
+		[]any{
+			"v3-neg-unwind-deliver-dead-rdi",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n6a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n6a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v3n6b"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{7, "rt_unwind_return"},
+						},
+					},
+					[]any{
+						"xfn_v3n6b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3n6b"}, []any{70, 7, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"catch-return value rdi is a call-clobbered dead register",
+		},
+		[]any{
+			"v3-neg-handler-dead-rsi",
+			nil,
+			xavPolDump(
+				"xfn_v3n7",
+				0,
+				append(
+					[]any{[]any{0, "xfn_v3n7"}, []any{18, 5}, []any{1, 5, 4}, []any{20, 0}},
+					append(
+						xavAmirCatchEnterSeq(12, 9, 11),
+						[]any{
+							[]any{4, 7, 7},
+							[]any{4, 6, 7},
+							[]any{9, "rt_type_err"},
+							[]any{0, 12},
+							[]any{2, 0, 6, 0},
+							[]any{9, "rt_type_err"},
+						},
+					),
+				),
+			),
+			"memory access through call-clobbered register rsi",
+		},
+		[]any{
+			"v3-neg-tg-forward-dead",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n8a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n8a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{9, "xfn_v3n8h"},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{4, 7, 7},
+							[]any{15, 11, "xfn_v3n8g"},
+							[]any{7, "rt_tail_guard"},
+						},
+					},
+					[]any{
+						"xfn_v3n8h",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3n8h"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+					[]any{"xfn_v3n8g", 0, 80, true, []any{[]any{0, "xfn_v3n8g"}, []any{1, 0, 6}, []any{21}}},
+				},
+			),
+			"call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g",
+		},
+		[]any{
+			"v3-neg-rep-movs-dead-rcx",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n9a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n9a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v3n9b"},
+							[]any{4, 6, 4096},
+							[]any{4, 7, 8192},
+							[]any{54},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{"xfn_v3n9b", 0, 80, true, []any{[]any{0, "xfn_v3n9b"}, []any{4, 0, 7}, []any{21}}},
+				},
+			),
+			"rep movs through call-clobbered rcx/rsi/rdi",
+		},
+		[]any{
+			"v3-neg-clob-partial-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n10a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n10a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{9, "xfn_v3n10b"},
+							[]any{3, 5, -16, 6},
+							[]any{38, 0, 5, -16},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n10b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3n10b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"partial, vector or atomic access to a call-clobbered spill slot",
+		},
+		[]any{
+			"v3-neg-clob-xchg-reload",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n11a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n11a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{12, 4, 16},
+							[]any{9, "xfn_v3n11b"},
+							[]any{3, 5, -16, 6},
+							[]any{4, 0, 7},
+							[]any{73, 5, -16, 0},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n11b",
+						0,
+						80,
+						true,
+						[]any{[]any{0, "xfn_v3n11b"}, []any{70, 6, 0}, []any{4, 0, 7}, []any{21}},
+					},
+				},
+			),
+			"partial, vector or atomic access to a call-clobbered spill slot",
+		},
+		[]any{
+			"v3-neg-clo-arity-unguarded",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n12a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n12a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 7, 7},
+							[]any{70, 6, 0},
+							[]any{9, "xfn_v3n12f"},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n12f",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n12f"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{2, 10, 7, 12},
+							[]any{10, 10, 0},
+							[]any{2, 0, 7, 4},
+							[]any{59, 0},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+			"thread-context pointer passed in rsi to xfn_v3n12f",
+		},
+		[]any{
+			"v3-neg-mv-count-overwritten",
+			nil,
+			xavPolFnsDump(
+				[]any{
+					[]any{
+						"xfn_v3n13a",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n13a"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{9, "xfn_v3n13b"},
+							[]any{4, 6, 0},
+							[]any{3, 2, 320, 6},
+							[]any{4, 0, 7},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+					[]any{
+						"xfn_v3n13b",
+						0,
+						80,
+						true,
+						[]any{
+							[]any{0, "xfn_v3n13b"},
+							[]any{18, 5},
+							[]any{1, 5, 4},
+							[]any{20, 0},
+							[]any{4, 0, 8},
+							[]any{70, 2, 0},
+							[]any{4, 1, 16},
+							[]any{4, 8, 16},
+							[]any{150, 216, 4},
+							[]any{14, 11, 5, 16},
+							[]any{71, 224, 11},
+							[]any{150, 216, 1},
+							[]any{1, 4, 5},
+							[]any{19, 5},
+							[]any{21},
+						},
+					},
+				},
+			),
+			"memory access through call-clobbered register rdx",
+		},
+		[]any{
+			"v3-neg-ffi-not-allowlisted",
+			nil,
+			xavPolDump(
+				"xfn_v3n14",
+				0,
+				[]any{
+					[]any{0, "xfn_v3n14"},
+					[]any{18, 5},
+					[]any{1, 5, 4},
+					[]any{20, 0},
+					[]any{9, "rt_ffi_trap_msg"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			"non-user-callable runtime routine: rt_ffi_trap_msg",
+		},
+	}
+}
+
+// Advance deterministic 31-bit LCG state for reproducible adversarial MIR fuzz generation.
+// local
+func xavFuzzNext(s int64) int64 {
+	return (alWrap((alWrap((s * 1103515245)) + 12345)) & 2147483647)
+}
+
+// Pick an element from non-empty list `xs` indexed by `s mod (len xs)`.
+// local
+func xavFuzzPick(xs []any, s int64) any {
+	return nth(alMod(s, xavListLen(xs)), xs)
+}
+
+// Family A generator: craft an unsound jump-table dispatch with randomized index reg, clobber op, or bad guard.
+// local
+func xavFuzzGenJtblNeg(i int64, s int64) []any {
+	s1 := xavFuzzNext(s)
+	s2 := xavFuzzNext(s1)
+	ireg := xavFuzzPick([]any{0, 1, 2, 6, 7, 8, 9, 10}, s)
+	mode := alMod(s1, 5)
+	fname := alCat("xfn_fza_", alStr(i))
+	tlbl := alCat("xjtbl_fza_", alStr(i))
+	albl := alCat("xjta_fza_", alStr(i))
+	dlbl := alCat("xjtd_fza_", alStr(i))
+	span := alWrap((2 + alMod(s2, 4)))
+	clobIns := xavFuzzPick(
+		[]any{
+			[]any{183, ireg, 1},
+			[]any{145, 8, ireg, ireg},
+			[]any{145, 32, ireg, ireg},
+			[]any{140, "e", ireg},
+			[]any{36, ireg, 1},
+			[]any{34, ireg, 1},
+			[]any{11, ireg, 1},
+			[]any{12, ireg, 1},
+			[]any{56, ireg, ireg},
+			[]any{137, ireg, 3},
+			[]any{138, ireg},
+			[]any{61, ireg},
+			[]any{62, ireg},
+		},
+		s2,
+	)
+	badCc := xavFuzzPick([]any{"g", "ge", "l", "le", "ne", "s", "ns", "o", "no"}, s2)
+	guardSeq := func() any {
+		__xar_case_k := mode
+		switch __xar_case_k {
+		case 0:
+			return []any{[]any{10, ireg, span}, []any{5, "ae", dlbl}, clobIns}
+		case 1:
+			return []any{[]any{10, ireg, span}, []any{5, badCc, dlbl}}
+		case 2:
+			return []any{[]any{10, ireg, alWrap((span + 1))}, []any{5, "ae", dlbl}}
+		case 3:
+			return []any{[]any{10, ireg, -1}, []any{5, "ae", dlbl}}
+		default:
+			return []any{[]any{13, ireg, alWrap((span - 1))}}
+		}
+	}()
+	slots := xavFuzzMkSlots(span, albl, dlbl, nil)
+	return xavPolJtblDump(
+		fname,
+		0,
+		append(
+			[]any{[]any{0, fname}, []any{18, 5}, []any{1, 5, 4}, []any{20, 0}},
+			guardSeq,
+			[]any{
+				[]any{15, 11, tlbl},
+				[]any{44, 11, 11, ireg},
+				[]any{60, 11},
+				[]any{0, albl},
+				[]any{4, 0, 7},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+				[]any{0, dlbl},
+				[]any{4, 0, 15},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+		),
+		[]any{alCons(tlbl, slots)},
+	)
+}
+
+// Build a jump-table target list of length `span` alternating `albl` and `dlbl`.
+// local
+func xavFuzzMkSlots(span int64, albl string, dlbl string, acc []any) []any {
+	if (span <= 0) {
+		return acc
+	} else {
+		return xavFuzzMkSlots(
+			alWrap((span - 1)),
+			albl,
+			dlbl,
+			alCons(func() any { if (span == 1) { return dlbl }; return albl }(), acc),
+		)
+	}
+}
+
+// Family B generator: craft a forbidden Tier A internal or Tier B --strict-unpriv transfer/data-word bypass.
+// local
+func xavFuzzGenSymNeg(i int64, s int64) struct{ Head bool; Tail []any } {
+	s1 := xavFuzzNext(s)
+	strictOnly := (alMod(s, 2) == 1)
+	fname := alCat("xfn_fzb_", alStr(i))
+	tierABad := []any{
+		"rt_pal_mprotect",
+		"rt_gc_run",
+		"rt_sha256_blocks_shani",
+		"rt_crc32c_hw",
+		"rt_cstr_to_num",
+		"rt_acr_tcp_read_core",
+		"rt_acr_node_write_frame",
+		"rt_acr_recv_mbox_impl",
+		"rt_ffi_memcpy_raw",
+		"rt_ffi_cleanup_free_node",
+		"rt_w1s_mmap_anon",
+		"rt_w2s_install_jit",
+	}
+	tierBBad := []any{
+		"rt_ffi_read_u8",
+		"rt_b_write_file",
+		"rt_b_sys_exec",
+		"rt_b_par_run",
+		"rt_acr_spawn",
+		"std_xfn:print_line",
+		"o9a_xfn_evil",
+	}
+	tierBLrip := []any{
+		"rt_clo_write_file",
+		"rt_clo_sys_exec",
+		"std_xclo:write_file",
+		"xclo:ext_io",
+		"std_xfn:print_line",
+		"std_xjtbl_1",
+	}
+	opMode := alMod(s1, 4)
+	if alTruthy(strictOnly) {
+		return alCons(true, xavPolDump(
+			fname,
+			0,
+			func() any {
+				__xar_case_k := opMode
+				switch __xar_case_k {
+				case 0:
+					return []any{
+						[]any{0, fname},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{4, 0, 39},
+						[]any{53},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					}
+				case 1:
+					return []any{
+						[]any{0, fname},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{9, xavFuzzPick(tierBBad, s1)},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					}
+				case 2:
+					return []any{
+						[]any{0, fname},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{15, 0, xavFuzzPick(tierBLrip, s1)},
+						[]any{11, 0, 4},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					}
+				default:
+					return []any{
+						[]any{0, fname},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+						[]any{47, xavFuzzPick(tierBLrip, s1)},
+					}
+				}
+			}(),
+		))
+	} else {
+		return alCons(nil, xavPolDump(
+			fname,
+			0,
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 0},
+				[]any{9, xavFuzzPick(tierABad, s1)},
+				[]any{4, 0, 7},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+		))
+	}
+}
+
+// Family C generator: craft an unsound staged-array call violating count, alignment, rsp, header, or raw-slot bounds.
+// local
+func xavFuzzGenStagedNeg(i int64, s int64) []any {
+	s1 := xavFuzzNext(s)
+	fname := alCat("xfn_fzc_", alStr(i))
+	tgt := xavFuzzPick(
+		[]any{
+			"rt_b_vec",
+			"rt_b_list",
+			"rt_b_add",
+			"rt_b_apply",
+			"rt_b_funcall",
+			"rt_b_fx_sub_v",
+			"rt_b_error",
+			"rt_call_clo",
+		},
+		s,
+	)
+	isClo := alEqual(tgt, "rt_call_clo")
+	creg := func() any { if alTruthy(isClo) { return 6 }; return 7 }()
+	breg := func() any { if alTruthy(isClo) { return 2 }; return 6 }()
+	mode := alMod(s1, 6)
+	setup := func() any {
+		__xar_case_k := mode
+		switch __xar_case_k {
+		case 0:
+			return []any{
+				[]any{20, 1},
+				[]any{12, 4, 8},
+				[]any{142, 5, -16, 7},
+				[]any{4, creg, 2},
+				[]any{14, breg, 5, -16},
+			}
+		case 1:
+			return []any{
+				[]any{20, 1},
+				[]any{12, 4, 8},
+				[]any{142, 5, -16, 7},
+				[]any{4, creg, -1},
+				[]any{14, breg, 5, -16},
+			}
+		case 2:
+			return []any{
+				[]any{20, 1},
+				[]any{12, 4, 8},
+				[]any{142, 5, -16, 7},
+				[]any{4, creg, 2147483647},
+				[]any{14, breg, 5, -16},
+			}
+		case 3:
+			return []any{
+				[]any{20, 2},
+				[]any{12, 4, 16},
+				[]any{142, 5, -16, 7},
+				[]any{142, 5, -24, 7},
+				[]any{4, creg, 1},
+				[]any{14, breg, 5, -20},
+			}
+		case 4:
+			return []any{
+				[]any{20, 1},
+				[]any{12, 4, 8},
+				[]any{142, 5, -16, 7},
+				[]any{4, creg, 1},
+				[]any{4, breg, 4096},
+			}
+		default:
+			return []any{
+				[]any{20, 1},
+				[]any{12, 4, 8},
+				[]any{142, 5, -16, 1},
+				[]any{4, creg, 1},
+				[]any{14, breg, 5, -16},
+			}
+		}
+	}()
+	return xavPolDump(
+		fname,
+		1,
+		append(
+			[]any{[]any{0, fname}, []any{18, 5}, []any{1, 5, 4}},
+			setup,
+			[]any{[]any{9, tgt}, []any{4, 0, 7}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
+		),
+	)
+}
+
+// Family D generator: craft a 2-function provenance or call-clobber smuggling attack.
+// local
+func xavFuzzGenProvNeg(i int64, s int64) []any {
+	s1 := xavFuzzNext(s)
+	fa := alCat("xfn_fzd_a_", alStr(i))
+	fb := alCat("xfn_fzd_b_", alStr(i))
+	areg := xavFuzzPick([]any{7, 6, 2, 1, 8, 9}, s)
+	mode := alMod(s1, 4)
+	__xar_case_k := mode
+	switch __xar_case_k {
+	case 0:
+		return xavPolFnsDump(
+			[]any{
+				[]any{
+					fa,
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, fa},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{70, areg, 0},
+						[]any{9, fb},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+				[]any{
+					fb,
+					0,
+					80,
+					true,
+					[]any{[]any{0, fb}, []any{4, 0, 0}, []any{3, areg, 320, 0}, []any{4, 0, 7}, []any{21}},
+				},
+			},
+		)
+	case 1:
+		return xavPolFnsDump(
+			[]any{
+				[]any{
+					fa,
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, fa},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{14, areg, 5, 8},
+						[]any{9, fb},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+				[]any{
+					fb,
+					0,
+					80,
+					true,
+					[]any{[]any{0, fb}, []any{4, 0, 0}, []any{3, areg, 0, 0}, []any{4, 0, 7}, []any{21}},
+				},
+			},
+		)
+	case 2:
+		return xavPolFnsDump(
+			[]any{
+				[]any{fa, 0, 80, true, []any{[]any{0, fa}, []any{70, 0, 0}, []any{21}}},
+				[]any{
+					fb,
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, fb},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{9, fa},
+						[]any{4, 6, 0},
+						[]any{3, 0, 320, 6},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		)
+	default:
+		return xavPolFnsDump(
+			[]any{
+				[]any{
+					fa,
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, fa},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{9, fb},
+						[]any{4, 11, 0},
+						[]any{3, areg, 320, 11},
+						[]any{4, 0, 7},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+				[]any{fb, 0, 80, true, []any{[]any{0, fb}, []any{70, areg, 0}, []any{4, 0, 7}, []any{21}}},
+			},
+		)
+	}
+}
+
+// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+// local
+func xavFuzzGenValidPos(i int64, s int64) []any {
+	s1 := xavFuzzNext(s)
+	fname := alCat("xfn_fze_", alStr(i))
+	tlbl := alCat("xjtbl_fze_", alStr(i))
+	albl := alCat("xjta_fze_", alStr(i))
+	dlbl := alCat("xjtd_fze_", alStr(i))
+	ireg := xavFuzzPick([]any{0, 1, 2, 6, 7, 8, 9, 10}, s)
+	mode := alMod(s1, 4)
+	__xar_case_k := mode
+	switch __xar_case_k {
+	case 0:
+		span := alWrap((2 + alMod(s, 5)))
+		return xavPolJtblDump(
+			fname,
+			0,
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 0},
+				[]any{10, ireg, span},
+				[]any{5, "ae", dlbl},
+				[]any{15, 11, tlbl},
+				[]any{44, 11, 11, ireg},
+				[]any{60, 11},
+				[]any{0, albl},
+				[]any{4, 0, 7},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+				[]any{0, dlbl},
+				[]any{4, 0, 15},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+			[]any{alCons(tlbl, xavFuzzMkSlots(span, albl, dlbl, nil))},
+		)
+	case 1:
+		return xavPolJtblDump(
+			fname,
+			0,
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 0},
+				[]any{31, ireg, 3},
+				[]any{15, 11, tlbl},
+				[]any{44, 11, 11, ireg},
+				[]any{60, 11},
+				[]any{0, albl},
+				[]any{4, 0, 7},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+				[]any{0, dlbl},
+				[]any{4, 0, 15},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+			[]any{alCons(tlbl, xavFuzzMkSlots(4, albl, dlbl, nil))},
+		)
+	case 2:
+		return xavPolDump(
+			fname,
+			2,
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 2},
+				[]any{12, 4, 16},
+				[]any{142, 5, -16, 7},
+				[]any{142, 5, -24, 8},
+				[]any{4, 7, 2},
+				[]any{14, 6, 5, -24},
+				[]any{9, "rt_b_vec"},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+		)
+	default:
+		return xavPolDump(
+			fname,
+			0,
+			[]any{
+				[]any{0, fname},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 0},
+				[]any{12, 4, 16},
+				[]any{15, 11, "xstr_fze"},
+				[]any{10, ireg, 7},
+				[]any{140, "e", 11},
+				[]any{141, 11},
+				[]any{3, 5, -16, 11},
+				[]any{4, 0, 7},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+		)
+	}
+}
+
+// Execute `n` deterministic fuzz seeds across Families A-E, failing closed on any unsound accept or false reject.
+// local
+func xavPolFuzzLoop(i int64, s int64, rtA []any, rtB []any) (bool, int64, *string) {
+	if (i >= 160) {
+		return true, i, nil
+	} else {
+		s1 := xavFuzzNext(s)
+		if (i < 40) {
+			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenJtblNeg(i, s), rtA)
+			if alTruthy(ok) {
+				return nil, i, alCat("V2 fuzz Family A unexpectedly passed seed=", alStr(i))
+			} else {
+				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
+			}
+		} else if (i < 80) {
+			c := xavFuzzGenSymNeg(i, s)
+			ok, _m, _a, _f, _i := xavVerifyAirFormRt(
+	alTail(c),
+	func() any { if alTruthy(alHead(c)) { return rtB }; return rtA }(),
+)
+			if alTruthy(ok) {
+				return nil, i, alCat("V2 fuzz Family B unexpectedly passed seed=", alStr(i))
+			} else {
+				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
+			}
+		} else if (i < 110) {
+			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenStagedNeg(i, s), rtA)
+			if alTruthy(ok) {
+				return nil, i, alCat("V2 fuzz Family C unexpectedly passed seed=", alStr(i))
+			} else {
+				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
+			}
+		} else if (i < 140) {
+			ok, _m, _a, _f, _i := xavVerifyAirFormRt(xavFuzzGenProvNeg(i, s), rtA)
+			if alTruthy(ok) {
+				return nil, i, alCat("V2 fuzz Family D unexpectedly passed seed=", alStr(i))
+			} else {
+				return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
+			}
+		} else {
+			d := xavFuzzGenValidPos(i, s)
+			ok1, m1, _a1, _f1, _i1 := xavVerifyAirFormRt(d, rtA)
+			if (ok1 == nil) {
+				return nil, i, alCat("V2 fuzz Family E failed Tier A seed=", alStr(i), " -> ", m1)
+			} else {
+				ok2, m2, _a2, _f2, _i2 := xavVerifyAirFormRt(d, rtB)
+				if (ok2 == nil) {
+					return nil, i, alCat("V2 fuzz Family E failed Tier B seed=", alStr(i), " -> ", m2)
+				} else {
+					return xavPolFuzzLoop(alWrap((i + 1)), s1, rtA, rtB)
+				}
+			}
+		}
+	}
+}
+
+// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
+// the 160-seed adversarial fuzzer).
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	rtB := xavMakeRtTablesOpts(true)
-	negs := append(xavPolNegJtblCases(), xavPolNegCallCases())
+	poss := append(xavPolPosCases(), append(xavPolPosV2Cases(), xavPolPosV3Cases()))
+	negs := append(
+		xavPolNegJtblCases(),
+		append(
+			xavPolNegCallCases(),
+			append(xavPolNegV2JtblCases(), append(xavPolNegV2PolicyCases(), xavPolNegV3Cases())),
+		),
+	)
 	oku, erru := xavRunRslotsUbndUnitTests(rtA)
 	if (oku == nil) {
 		return nil, 0, 0, erru
 	} else {
-		okp, np, errp := xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0)
+		okp, np, errp := xavRunPolPosLoop(poss, rtA, rtB, 0)
 		if (okp == nil) {
 			return nil, 0, 0, errp
 		} else {
@@ -1047,7 +3266,12 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 			if (okn == nil) {
 				return nil, np, nn, errn
 			} else {
-				return true, np, nn, nil
+				okf, nf, errf := xavPolFuzzLoop(0, 20261206, rtA, rtB)
+				if (okf == nil) {
+					return nil, np, alWrap((nn + nf)), errf
+				} else {
+					return true, np, alWrap((nn + nf)), nil
+				}
 			}
 		}
 	}

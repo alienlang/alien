@@ -2624,7 +2624,7 @@ function xaBeA64LowerInstOpLow(ins, ipos, ctx, st, opstr, args, dsts, dataMap, l
     }
     case 115n:
     {
-      if (al_equal(opstr, "l.store")) {
+      if ((al_equal(opstr, "l.store") || al_equal(opstr, "l.store.vol"))) {
         return xaBeA64EmitStore(args, null, locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.sub")) {
         return xaBeA64EmitAluGpr(
@@ -3258,18 +3258,27 @@ function xaBeA64LowerInstOpG4(ins, st, opstr, args, dsts, dataMap, locMap, vmap,
       } else if (al_equal(opstr, "l.fcmp")) {
         return xaBeA64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.fence")) {
-        const ord = (() => {
-          const h = xaAirVGetAttr(xaAirInstAttrs(ins), "ord");
-          if ((h === null)) {
-            return "sc";
-          } else {
-            return al_str(tail(h));
-          }
-        })();
-        if ((al_equal(ord, "sc") || al_equal(ord, "acqrel"))) {
-          return xaBeA64Emit([sym("dmb-ish")], st);
+        const ioOrd = xaAirVIoFenceOrd(args, xaAirInstAttrs(ins));
+        if (al_equal(ioOrd, "io-acq")) {
+          return xaBeA64Emit([sym("dmb-oshld")], st);
+        } else if (al_equal(ioOrd, "io-rel")) {
+          return xaBeA64Emit([sym("dmb-osh")], st);
+        } else if (al_equal(ioOrd, "io-seq")) {
+          return xaBeA64Emit([sym("dsb-sy")], st);
         } else {
-          return st;
+          const ord = (() => {
+            const h = xaAirVGetAttr(xaAirInstAttrs(ins), "ord");
+            if ((h === null)) {
+              return "sc";
+            } else {
+              return al_str(tail(h));
+            }
+          })();
+          if ((al_equal(ord, "sc") || al_equal(ord, "acqrel"))) {
+            return xaBeA64Emit([sym("dmb-ish")], st);
+          } else {
+            return st;
+          }
         }
       } else {
         throw new Error(("Unsupported AIR-L instruction in xa_be_a64: " + opstr));

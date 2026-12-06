@@ -631,8 +631,9 @@ xav_map_union(A, B) ->
 xav_set_eq_p(A, B) ->
     (A =:= B).
 
-%% Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
-%% or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+%% Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+%% or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+%% spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
 % local
 % -spec xav_rs_enc(any()) -> integer().
 xav_rs_enc(V) ->
@@ -648,7 +649,10 @@ xav_rs_enc(V) ->
                         true -> 4;
                         false -> case (V =:= alloc) of
                             true -> 5;
-                            false -> -1
+                            false -> case (V =:= clob) of
+                                true -> 6;
+                                false -> -1
+                            end
                         end
                     end
                 end
@@ -656,7 +660,7 @@ xav_rs_enc(V) ->
         end
     end.
 
-%% Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+%% Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
 % local
 % -spec xav_rs_dec(integer()) -> any().
 xav_rs_dec(C) ->
@@ -666,10 +670,11 @@ xav_rs_dec(C) ->
         2 -> nfx;
         3 -> uninit;
         5 -> alloc;
+        6 -> clob;
         _ -> true
     end.
 
-%% Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+%% Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
 % local
 % -spec xav_rs_set_lane(integer(), integer(), integer()) -> integer().
 xav_rs_set_lane(W, Slot, C) ->
@@ -841,19 +846,22 @@ xav_rs_del(Rs, Off) ->
 % local
 % -spec xav_rs_merge_code(integer(), integer()) -> integer().
 xav_rs_merge_code(Ca, Cb) ->
-    case ((Ca =:= 4) orelse (Cb =:= 4)) of
-        true -> 4;
-        false -> case ((Ca =:= 5) andalso (Cb =:= 5)) of
-            true -> 5;
-            false -> case ((Ca =:= 5) orelse (Cb =:= 5)) of
-                true -> 4;
-                false -> case ((Ca =:= 3) orelse (Cb =:= 3)) of
-                    true -> 3;
-                    false -> case ((Ca =:= 2) orelse (Cb =:= 2)) of
-                        true -> 2;
-                        false -> case ((Ca =:= 1) andalso (Cb =:= 1)) of
-                            true -> 1;
-                            false -> 0
+    case ((Ca =:= 6) orelse (Cb =:= 6)) of
+        true -> 6;
+        false -> case ((Ca =:= 4) orelse (Cb =:= 4)) of
+            true -> 4;
+            false -> case ((Ca =:= 5) andalso (Cb =:= 5)) of
+                true -> 5;
+                false -> case ((Ca =:= 5) orelse (Cb =:= 5)) of
+                    true -> 4;
+                    false -> case ((Ca =:= 3) orelse (Cb =:= 3)) of
+                        true -> 3;
+                        false -> case ((Ca =:= 2) orelse (Cb =:= 2)) of
+                            true -> 2;
+                            false -> case ((Ca =:= 1) andalso (Cb =:= 1)) of
+                                true -> 1;
+                                false -> 0
+                            end
                         end
                     end
                 end
@@ -880,21 +888,25 @@ xav_rs_merge_word(Wa, Wb, Diff, Sh) ->
         end
     end.
 
-%% Join stack-slot taints. An allocation pointer survives only when both paths agree.
+%% Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+%% both paths agree.
 xav_rslots_merge_val(Va, Vb) ->
-    case ((Va =:= true) orelse (Vb =:= true)) of
-        true -> true;
-        false -> case ((Va =:= alloc) andalso (Vb =:= alloc)) of
-            true -> alloc;
-            false -> case ((Va =:= alloc) orelse (Vb =:= alloc)) of
-                true -> true;
-                false -> case ((Va =:= uninit) orelse (Vb =:= uninit)) of
-                    true -> uninit;
-                    false -> case ((Va =:= nfx) orelse (Vb =:= nfx)) of
-                        true -> nfx;
-                        false -> case ((Va =:= fx) andalso (Vb =:= fx)) of
-                            true -> fx;
-                            false -> nil
+    case ((Va =:= clob) orelse (Vb =:= clob)) of
+        true -> clob;
+        false -> case ((Va =:= true) orelse (Vb =:= true)) of
+            true -> true;
+            false -> case ((Va =:= alloc) andalso (Vb =:= alloc)) of
+                true -> alloc;
+                false -> case ((Va =:= alloc) orelse (Vb =:= alloc)) of
+                    true -> true;
+                    false -> case ((Va =:= uninit) orelse (Vb =:= uninit)) of
+                        true -> uninit;
+                        false -> case ((Va =:= nfx) orelse (Vb =:= nfx)) of
+                            true -> nfx;
+                            false -> case ((Va =:= fx) andalso (Vb =:= fx)) of
+                                true -> fx;
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -1060,13 +1072,13 @@ xav_rslots_merge(A, B) ->
         end
     end.
 
-%% True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+%% True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
 % -spec xav_rs_word_bad_p(integer(), integer(), integer(), integer(), integer()) -> boolean().
 xav_rs_word_bad_p(W, Slot, Rem, Lo, Hi) ->
     case ((W =:= 0) orelse (Rem =< 0) orelse (Slot >= Hi)) of
         true -> nil;
         false -> C = (W band 7),
-        case ((C =:= 4) orelse (C =:= 5) orelse ((C =:= 3) andalso (Slot < Lo))) of
+        case ((C >= 4) orelse ((C =:= 3) andalso (Slot < Lo))) of
             true -> true;
             false -> xav_rs_word_bad_p((W bsr 3), al_wrap((Slot + 1)), al_wrap((Rem - 1)), Lo, Hi)
         end
@@ -1828,20 +1840,27 @@ xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
         end
     end.
 
-%% Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+%% Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 % -spec xav_reg_ok_p(any()) -> boolean().
 xav_reg_ok_p(X) ->
-    (is_number(X) andalso (X >= 0) andalso (X =< 15)).
+    case al_truthy(fixnump(X)) of true -> ((X >= 0) andalso (X =< 15)); false -> nil end.
 
-%% Check that a displacement or immediate fits in a signed 32-bit integer.
+%% Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer.
 % -spec xav_i32_ok_p(any()) -> boolean().
 xav_i32_ok_p(X) ->
-    (is_number(X) andalso (X >= -2147483648) andalso (X =< 2147483647)).
+    case al_truthy(fixnump(X)) of
+        true ->
+            ((X >= -2147483648) andalso (X =< 2147483647));
+        false -> nil
+    end.
 
-%% Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+%% Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 % -spec xav_i64_ok_p(any()) -> boolean().
 xav_i64_ok_p(X) ->
-    (is_number(X) andalso (X >= -9223372036854775808) andalso (X =< 18446744073709551615)).
+    (is_number(X) andalso
+        (not is_float(X)) andalso
+        (X >= -9223372036854775808) andalso
+        (X =< 18446744073709551615)).
 
 %% Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 % -spec xav_lbl_operand_ok_p(any()) -> boolean().
@@ -2152,37 +2171,45 @@ xav_is_term_inst_p(Ins) ->
             end
     end.
 
-%% True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+%% True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+%% address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
 % local
 % -spec xav_inst_needs_ubnd_p(list(), integer()) -> boolean().
 xav_inst_needs_ubnd_p(Ins, Op) ->
     case (Op =:= 60) of
         true -> true;
-        false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
-            al_pairp(al_cdr(Ins)) andalso
-            al_pairp(al_cdr(al_cdr(Ins)))) of
-            true -> Tgt = xav_i2(Ins),
-            case is_list(Tgt) of
-                true ->
-                    case (Tgt =:= "rt_call_clo") of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xav_rt_variadic_name_p(Tgt)
+        false -> case (Op =:= 15) of
+            true -> L = xav_i2(Ins),
+            case is_list(L) of true -> xav_str_contains_p(L, "xjtbl_"); false -> nil end;
+            false -> case (Op =:= 71) of
+                true -> (xav_i1(Ins) =:= 216);
+                false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
+                    al_pairp(al_cdr(Ins)) andalso
+                    al_pairp(al_cdr(al_cdr(Ins)))) of
+                    true -> Tgt = xav_i2(Ins),
+                    case is_list(Tgt) of
+                        true ->
+                            case (Tgt =:= "rt_call_clo") of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xav_rt_variadic_name_p(Tgt)
+                            end;
+                        false -> nil
                     end;
-                false -> nil
-            end;
-            false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso al_pairp(al_cdr(Ins))) of
-                true -> Tgt_1 = xav_i1(Ins),
-                case is_list(Tgt_1) of
-                    true ->
-                        case (Tgt_1 =:= "rt_call_clo") of
-                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                            _ ->
-                                xav_rt_variadic_name_p(Tgt_1)
+                    false -> case (((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) andalso al_pairp(al_cdr(Ins))) of
+                        true -> Tgt_1 = xav_i1(Ins),
+                        case is_list(Tgt_1) of
+                            true ->
+                                case (Tgt_1 =:= "rt_call_clo") of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        xav_rt_variadic_name_p(Tgt_1)
+                                end;
+                            false -> nil
                         end;
-                    false -> nil
-                end;
-                false -> nil
+                        false -> nil
+                    end
+                end
             end
         end
     end.

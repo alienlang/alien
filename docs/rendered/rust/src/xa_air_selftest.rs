@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -808,12 +808,15 @@ pub fn xa_air_v_wb_op_p(opstr: Val) -> Val {
     (
         (opstr == "l.store") ||
         (
-            (opstr == "l.storex") ||
+            (opstr == "l.store.vol") ||
             (
-                (opstr == "l.store.rel") ||
+                (opstr == "l.storex") ||
                 (
-                    (opstr == "l.store.sc") ||
-                    ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "v.store")))
+                    (opstr == "l.store.rel") ||
+                    (
+                        (opstr == "l.store.sc") ||
+                        ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "v.store")))
+                    )
                 )
             )
         )
@@ -825,6 +828,7 @@ pub fn xa_air_v_wb_val_ops(opstr: Val, args: Val) -> Val {
     let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
     let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
     if ((opstr == "l.store") ||
+        (opstr == "l.store.vol") ||
         (opstr == "l.store.rel") ||
         (opstr == "l.store.sc") ||
         (opstr == "l.xchg")) {
@@ -2170,6 +2174,7 @@ pub fn xa_air_v_step_alloc_insts(insts: Val, i: Val, n: Val, rstk: Val, untagged
             };
             xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u2, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
         } else if ((opstr == "l.store") ||
+            (opstr == "l.store.vol") ||
             (opstr == "l.store.rel") ||
             (opstr == "l.store.sc") ||
             (opstr == "l.store.wb")) {
@@ -3567,6 +3572,36 @@ pub fn xa_air_m4a_ow_stage(e6: Val) -> Val {
     e8
 }
 
+/// Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant.
+pub fn xa_air_m4a_mmio_stage(errs: Val) -> Val {
+    let prefix = "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()\n                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) ";
+    let suffix = " (ret))))";
+    let good = vec![
+        vec![
+            "volatile-store-and-fence",
+            concat(prefix, "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)", suffix)
+        ]
+    ];
+    let bad = vec![
+        vec!["volatile-val-store-needs-wb", concat(prefix, "(l.store.vol val dst (i 8) v)", suffix)],
+        vec![
+            "io-order-is-not-atomic-order",
+            concat(prefix, "(l.store.rel i64 p (i 0) n (ord io-rel))", suffix)
+        ],
+        vec!["fence-has-no-result", concat(prefix, "(= (u i64) (l.fence) (ord io-acq))", suffix)],
+        vec!["mixed-fence-orders", concat(prefix, "(l.fence io-acq (ord io-seq))", suffix)],
+        vec!["fence-does-not-ignore-operand", concat(prefix, "(l.fence (i 42) (ord io-seq))", suffix)],
+        vec!["fence-must-name-order", concat(prefix, "(l.fence n)", suffix)],
+        vec!["volatile-store-has-no-order", concat(prefix, "(l.store.vol i64 p (i 0) n (ord sc))", suffix)],
+        vec![
+            "io-order-cannot-hide",
+            concat(prefix, "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))", suffix)
+        ],
+        vec!["term-has-no-order", concat(prefix, "(ret (ord io-seq)))))")]
+    ];
+    xa_air_m4a_check_reject_all(bad, None, xa_air_m4a_check_pass_all(good, None, errs))
+}
+
 /// End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 pub fn xa_air_m4a_selftest() -> Val {
     let e0 = xa_air_m4a_check_tc_slots(vec![
@@ -3588,10 +3623,11 @@ pub fn xa_air_m4a_selftest() -> Val {
         vec!["efw", 66560]
     ], None);
     let e8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(e0))))));
-    if e8.is_none() {
+    let e9 = xa_air_m4a_mmio_stage(e8);
+    if e9.is_none() {
         vec![true, "xa-air-m4a-selftest"]
     } else {
-        vec![None, "xa-air-m4a-selftest", reverse(e8)]
+        vec![None, "xa-air-m4a-selftest", reverse(e9)]
     }
 }
 

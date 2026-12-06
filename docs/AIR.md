@@ -330,7 +330,8 @@ Memory:
 |---|---|
 | `l.load T b OFF` | `b` is `val` or `ptr` |
 | `l.load.imm T b OFF` | immutable field |
-| `l.load.vol T b OFF` | never merged or hoisted |
+| `l.load.vol T b OFF` | volatile read; never merged, discarded, or hoisted |
+| `l.store.vol T b OFF v` | volatile write; never merged, discarded, or hoisted |
 | `l.store T b OFF v` | plain store |
 | `l.loadx` `l.storex` | `b + i*scale` |
 | `l.store.wb o OFF v` | barrier store (§6.4) |
@@ -341,7 +342,7 @@ Memory:
 | `l.tc.load` `l.tc.store` | thread-context slot (Appendix B) |
 | `l.hp.get/set` `l.hl.get/set` `l.fp.get` | pinned registers (privileged) |
 
-Atomics (§8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`), `l.fence`, `l.spin-hint`.
+Atomics (§8): `l.load.acq`, `l.load.sc`, `l.store.rel`, `l.store.sc`, `l.cas`, `l.xchg`, `l.xadd` (each with an ordering: `rlx`, `acq`, `rel`, `acqrel`, `sc`), `l.fence`, `l.spin-hint`. `l.fence` also accepts `io-acq`, `io-rel`, and `io-seq` for the native hardware barriers documented in [Typed Alien-S](ALIEN-S.md#checked-mmio-and-hardware-fences).
 
 Floats: `l.fadd`, `l.fsub`, `l.fmul`, `l.fdiv`, `l.fsqrt`, `l.fma`, `l.fmsub`, `l.fcmp`, `l.cvt.i64.f64`, `l.cvt.f64.i64`, `l.cvt.f32.f64`, `l.cvt.f64.f32`, `l.bitcast`.
 
@@ -403,7 +404,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 Capabilities (§5.6) are tracked as a separate mask.
 
 - Function effects are the union over the body plus callees (a call-graph fixpoint computed before codegen splits).
-- **Memory order.** All ops with `read`, `write`, `sync`, `alloc`, `move` or `hp`, plus all calls, are ordered by an implicit memory token in each block. An `l.load` may merge with an earlier load only if no ordered op that may write sits between them. `l.tc.load` never merges across a call. `l.load.imm` (fields of `immutable` objects) is free of the token. `l.load.vol` is never merged or hoisted (spin loops, futex words).
+- **Memory order.** All ops with `read`, `write`, `sync`, `alloc`, `move` or `hp`, plus all calls, are ordered by an implicit memory token in each block. An `l.load` may merge with an earlier load only if no ordered op that may write sits between them. `l.tc.load` never merges across a call. `l.load.imm` (fields of `immutable` objects) is free of the token. `l.load.vol` and `l.store.vol` are never merged, discarded, or hoisted.
 - **DCE** needs ¬write ∧ ¬trap ∧ ¬sync ∧ ¬div. A call is removable only if the callee is proven total.
 - **CSE/GVN** needs ¬write ∧ ¬alloc ∧ ¬sync ∧ ¬move, plus the memory rule above. Allocations are never merged (identity, `unique`).
 - **Code motion** needs the CSE conditions plus: the op cannot trap (or its check moves with it), and it is not `alloc`. Moving an allocation for any reason drops `unique` and `young`.

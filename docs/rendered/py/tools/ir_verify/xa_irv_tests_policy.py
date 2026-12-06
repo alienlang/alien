@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 9 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 25 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,11 +8,26 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -664,7 +679,7 @@ def xav_run_rslots_ubnd_unit_tests(rt_a: list[Any]):
     f39 = xav_rs_put(0, -328, sym("fx"))
     c0 = xav_rs_put(0, -16, sym("custom"))
     c39 = xav_rs_put(0, -328, sym("custom"))
-    st_pre = xav_amir_mk_st(-16, 0, 3, 4096, 0, 1515543125, 0, None, 0, 0, {}, map_put({}, 0, 2), 1)
+    st_pre = xav_amir_mk_st(-16, 0, 3, 4096, 0, 1515543125, 0, None, 0, 0, {}, map_put({}, 0, 2), 1, 0)
     okc, st_post, _errc = xav_amir_step_inst(
     [9, "rt_b_car"],
     None,
@@ -744,15 +759,1728 @@ def xav_run_pol_neg_loop(cases: list[Any], rt_a: list[Any], rt_b: list[Any], cnt
         else:
             return xav_run_pol_neg_loop(tail(cases), rt_a, rt_b, al_wrap((cnt + 1)))
 
-# Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
+# Build a multi-function MIR dump fixture from an explicit list of function entries.
+# local
+def xav_pol_fns_dump(fents: list[Any]) -> list[Any]:
+    return [sym("xa-air-mir-dump"), "v1pol", None, None, fents]
+
+# Positive V2 hardening regression fixtures (must pass both Tier A and Tier B --strict-unpriv).
+# local
+def xav_pol_pos_v2_cases() -> list[Any]:
+    return [
+        [
+            "v2-pos-setcc-movzx-clears-llbl",
+            True,
+            xav_pol_dump("xfn_v2p7", 0, [
+                [0, "xfn_v2p7"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [12, 4, 16],
+                [15, 11, "xstr_v2p7"],
+                [10, 7, 7],
+                [140, "e", 11],
+                [141, 11],
+                [3, 5, -16, 11],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "v2-pos-f64-to-str-raw-dead-rdi",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2p8a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2p8a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v2p8b"],
+                        [9, "rt_f64_to_str_raw"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v2p8b", 0, 80, True, [[0, "xfn_v2p8b"], [4, 0, 7], [21]]]
+            ])
+        ],
+        [
+            "v2-pos-multi-jtbl-rebounded",
+            True,
+            xav_pol_jtbl_dump("xfn_v2p9", 0, [
+                [0, "xfn_v2p9"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [31, 0, 3],
+                [15, 11, "xjtbl_v2p9a"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2p9a"],
+                [10, 0, 2],
+                [5, "ae", "xjtd_v2p9b"],
+                [15, 11, "xjtbl_v2p9b"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2p9b"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2p9b"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [
+                ["xjtbl_v2p9a", "xjta_v2p9a", "xjta_v2p9a", "xjtd_v2p9b", "xjtd_v2p9b"],
+                ["xjtbl_v2p9b", "xjta_v2p9b", "xjtd_v2p9b"]
+            ])
+        ],
+        [
+            "v2-pos-mv2-caller-reads-rdx",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2p10a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2p10a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v2p10b"],
+                        [1, 0, 2],
+                        [150, 224, 0],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v2p10b",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2p10b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 0, 8],
+                        [4, 2, 16],
+                        [4, 11, 2],
+                        [71, 216, 11],
+                        [14, 11, 5, 16],
+                        [71, 224, 11],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ]
+    ]
+
+# Negative V2 jump-table & bounds hardening regressions.
+# local
+def xav_pol_neg_v2_jtbl_cases() -> list[Any]:
+    return [
+        [
+            "v2-neg-jtbl-clobber-ror64",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n1", 0, [
+                [0, "xfn_v2n1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [10, 0, 2],
+                [5, "ae", "xjtd_v2n1"],
+                [183, 0, 1],
+                [15, 11, "xjtbl_v2n1"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n1"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2n1"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v2n1", "xjta_v2n1", "xjtd_v2n1"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v2-neg-jtbl-clobber-movsx",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n2", 0, [
+                [0, "xfn_v2n2"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [31, 0, 1],
+                [145, 8, 0, 0],
+                [15, 11, "xjtbl_v2n2"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n2"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2n2"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v2n2", "xjta_v2n2", "xjtd_v2n2"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v2-neg-jtbl-cmp-rr",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n3", 0, [
+                [0, "xfn_v2n3"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 1, 2],
+                [22, 0, 1],
+                [5, "ae", "xjtd_v2n3"],
+                [15, 11, "xjtbl_v2n3"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n3"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2n3"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v2n3", "xjta_v2n3", "xjtd_v2n3"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v2-neg-jtbl-neg-cmp-imm",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n4", 0, [
+                [0, "xfn_v2n4"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [10, 0, -1],
+                [5, "ae", "xjtd_v2n4"],
+                [15, 11, "xjtbl_v2n4"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n4"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2n4"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v2n4", "xjta_v2n4", "xjtd_v2n4"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v2-neg-jtbl-loop-widen",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n5", 0, [
+                [0, "xfn_v2n5"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 0],
+                [0, 10],
+                [15, 11, "xjtbl_v2n5"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n5"],
+                [11, 0, 1],
+                [7, 10],
+                [0, "xjtd_v2n5"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [["xjtbl_v2n5", "xjta_v2n5", "xjtd_v2n5"]]),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v2-neg-jtbl-multi-stale",
+            None,
+            xav_pol_jtbl_dump("xfn_v2n6", 0, [
+                [0, "xfn_v2n6"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [31, 0, 3],
+                [15, 11, "xjtbl_v2n6a"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n6a"],
+                [15, 11, "xjtbl_v2n6b"],
+                [44, 11, 11, 0],
+                [60, 11],
+                [0, "xjta_v2n6b"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, "xjtd_v2n6b"],
+                [4, 0, 15],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ], [
+                ["xjtbl_v2n6a", "xjta_v2n6a", "xjta_v2n6a", "xjtd_v2n6b", "xjtd_v2n6b"],
+                ["xjtbl_v2n6b", "xjta_v2n6b", "xjtd_v2n6b"]
+            ]),
+            "exceeds table span 2"
+        ],
+        [
+            "v2-neg-jtbl-oob-load-no-jmp",
+            None,
+            xav_pol_dump("xfn_v2n7", 0, [
+                [0, "xfn_v2n7"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [15, 11, "xjtbl_v2n7"],
+                [44, 0, 11, 7],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "missing jump-table metadata"
+        ],
+        [
+            "v2-neg-jtbl-quad-label",
+            None,
+            xav_pol_dump("xfn_v2n8", 0, [
+                [0, "xfn_v2n8"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [47, "xjtbl_v2n8"]
+            ]),
+            "quad-label data word names a non-entry code label or forbidden runtime label"
+        ],
+        [
+            "v2-neg-float-imm-mov",
+            None,
+            xav_pol_dump("xfn_v2n9", 0, [[0, "xfn_v2n9"], [18, 5], [1, 5, 4], [20, 0], [4, 0, 1.5], [1, 4, 5], [19, 5], [21]]),
+            "invalid mov-ri operand/imm64"
+        ]
+    ]
+
+# Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions.
+# local
+def xav_pol_neg_v2_policy_cases() -> list[Any]:
+    return [
+        [
+            "v2-neg-strict-syscall",
+            True,
+            xav_pol_dump("xfn_v2n10", 0, [
+                [0, "xfn_v2n10"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 39],
+                [53],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden raw syscall under --strict-unpriv"
+        ],
+        [
+            "v2-neg-strict-cross-xclo-lrip",
+            True,
+            xav_pol_dump("xfn_v2n11", 0, [
+                [0, "xfn_v2n11"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [15, 0, "std_xclo:write_file"],
+                [11, 0, 4],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file"
+        ],
+        [
+            "v2-neg-strict-bare-xclo-lrip",
+            True,
+            xav_pol_dump("xfn_v2n12", 0, [
+                [0, "xfn_v2n12"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [15, 0, "xclo:write_file"],
+                [11, 0, 4],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file"
+        ],
+        [
+            "v2-neg-strict-cross-xclo-quad",
+            True,
+            xav_pol_dump("xfn_v2n13", 0, [
+                [0, "xfn_v2n13"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [47, "std_xclo:write_file"]
+            ]),
+            "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file"
+        ],
+        [
+            "v2-neg-strict-cross-rrip",
+            True,
+            xav_pol_dump("xfn_v2n14", 0, [[0, "xfn_v2n14"], [18, 5], [1, 5, 4], [20, 0], [16, 0, "std_xq_1"], [1, 4, 5], [19, 5], [21]]),
+            "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1"
+        ],
+        [
+            "v2-neg-tierA-sha256-shani",
+            None,
+            xav_pol_dump("xfn_v2n15", 0, [
+                [0, "xfn_v2n15"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 4096],
+                [4, 6, 8192],
+                [4, 2, 1],
+                [9, "rt_sha256_blocks_shani"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "non-user-callable runtime routine: rt_sha256_blocks_shani"
+        ],
+        [
+            "v2-neg-tierA-acr-tcp-read-core",
+            None,
+            xav_pol_dump("xfn_v2n16", 0, [
+                [0, "xfn_v2n16"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 4096],
+                [9, "rt_acr_tcp_read_core"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "non-user-callable runtime routine: rt_acr_tcp_read_core"
+        ],
+        [
+            "v2-neg-tierA-ffi-memcpy-raw",
+            None,
+            xav_pol_dump("xfn_v2n17", 0, [
+                [0, "xfn_v2n17"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 4096],
+                [4, 6, 8192],
+                [4, 2, 8],
+                [9, "rt_ffi_memcpy_raw"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "non-user-callable runtime routine: rt_ffi_memcpy_raw"
+        ],
+        [
+            "v2-neg-rt-b-error-staged",
+            None,
+            xav_pol_dump("xfn_v2n18", 0, [
+                [0, "xfn_v2n18"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 999999],
+                [70, 6, 0],
+                [9, "rt_b_error"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "is not a counted frame pointer for rt_b_error"
+        ],
+        [
+            "v2-neg-staged-below-rsp",
+            None,
+            xav_pol_dump("xfn_v2n19", 0, [
+                [0, "xfn_v2n19"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1000],
+                [4, 7, 100],
+                [14, 6, 5, -8000],
+                [9, "rt_b_fx_sub_v"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "below allocated stack rsp for rt_b_fx_sub_v"
+        ],
+        [
+            "v2-neg-staged-raw-slot",
+            None,
+            xav_pol_dump("xfn_v2n20", 1, [
+                [0, "xfn_v2n20"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [12, 4, 8],
+                [4, 0, 1],
+                [3, 5, -16, 0],
+                [4, 7, 1],
+                [14, 6, 5, -16],
+                [9, "rt_b_fx_sub_v"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "contains raw/uninit slot for rt_b_fx_sub_v"
+        ],
+        [
+            "v2-neg-staged-zero-cnt-frame",
+            None,
+            xav_pol_dump("xfn_v2n21", 1, [
+                [0, "xfn_v2n21"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [12, 4, 8],
+                [142, 5, -16, 7],
+                [4, 7, 0],
+                [14, 6, 5, 8],
+                [9, "rt_b_vec"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "frame pointer passed in rsi to rt_b_vec"
+        ],
+        [
+            "v2-neg-nhr-catch-ret-r12",
+            None,
+            xav_pol_dump("xfn_v2n22", 0, [
+                [0, "xfn_v2n22"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1515870755],
+                [12, 4, 32],
+                [3, 5, -16, 12],
+                [3, 5, -24, 13],
+                [4, 12, 4096],
+                [4, 13, 8192],
+                [4, 7, 7],
+                [4, 2, 7],
+                [70, 9, 208],
+                [10, 9, 0],
+                [5, "e", "rt_unwind_return"],
+                [4, 11, 2],
+                [71, 216, 11],
+                [2, 10, 9, 16],
+                [71, 224, 10],
+                [2, 10, 9, 0],
+                [71, 208, 10],
+                [2, 5, 9, 8],
+                [2, 4, 9, 16],
+                [2, 11, 9, 24],
+                [1, 0, 7],
+                [60, 11]
+            ]),
+            "h.catch-ret unwind tail while r12/r13 borrowed"
+        ],
+        [
+            "v2-neg-user-call-tc-launder",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2n23a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2n23a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [70, 7, 0],
+                        [9, "xfn_v2n23b"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v2n23b", 0, 80, True, [[0, "xfn_v2n23b"], [4, 0, 0], [3, 7, 320, 0], [4, 0, 7], [21]]]
+            ]),
+            "thread-context pointer passed in rdi to xfn_v2n23b"
+        ],
+        [
+            "v2-neg-user-call-frame-launder",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2n24a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2n24a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [14, 7, 5, 8],
+                        [9, "xfn_v2n24b"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v2n24b", 0, 80, True, [[0, "xfn_v2n24b"], [4, 0, 0], [3, 7, 0, 0], [4, 0, 7], [21]]]
+            ]),
+            "frame pointer passed in rdi to xfn_v2n24b"
+        ],
+        [
+            "v2-neg-ret-tc-launder",
+            None,
+            xav_pol_fns_dump([
+                ["xfn_v2n25a", 0, 80, True, [[0, "xfn_v2n25a"], [70, 0, 0], [21]]],
+                [
+                    "xfn_v2n25b",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2n25b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v2n25a"],
+                        [4, 6, 0],
+                        [3, 0, 320, 6],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rax to <return>"
+        ],
+        [
+            "v2-neg-ret-mv-tc-launder",
+            None,
+            xav_pol_dump("xfn_v2n26", 0, [
+                [0, "xfn_v2n26"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 7],
+                [70, 2, 0],
+                [4, 11, 2],
+                [71, 216, 11],
+                [14, 11, 5, 16],
+                [71, 224, 11],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "thread-context pointer passed in rdx to <mv-return>"
+        ],
+        [
+            "v2-neg-clob-dead-rdx-deref",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2n27a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2n27a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v2n27b"],
+                        [4, 6, 0],
+                        [3, 2, 320, 6],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v2n27b", 0, 80, True, [[0, "xfn_v2n27b"], [70, 2, 0], [4, 0, 7], [21]]]
+            ]),
+            "memory access through call-clobbered register rdx"
+        ],
+        [
+            "v2-neg-clob-dead-spill-reload",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v2n28a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v2n28a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 16],
+                        [9, "xfn_v2n28b"],
+                        [3, 5, -16, 6],
+                        [2, 10, 5, -16],
+                        [4, 7, 0],
+                        [3, 10, 320, 7],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v2n28b", 0, 80, True, [[0, "xfn_v2n28b"], [70, 6, 0], [4, 0, 7], [21]]]
+            ]),
+            "memory access through call-clobbered register r10"
+        ]
+    ]
+
+# Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
+# reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
+# local
+def xav_pol_v3_chain(i: int, n: int, acc: list[Any]) -> list[Any]:
+    if (i < 0):
+        return acc
+    else:
+        nm = ("xfn_v3c" + str(i))
+        return xav_pol_v3_chain(al_wrap((i - 1)), n, cons(
+            [
+                nm,
+                0,
+                80,
+                True,
+                (
+                    [[0, nm], [1, 0, 6], [21]]
+                    if al_num_eq(i, al_wrap((n - 1)))
+                    else [
+                        [0, nm],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, ("xfn_v3c" + str(al_wrap((i + 1))))],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                )
+            ],
+            acc
+        ))
+
+# Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded.
+# local
+def xav_pol_pos_v3_cases() -> list[Any]:
+    return [
+        [
+            "v3-pos-tg-dead-unread",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3p1a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3p1a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3p1h"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [4, 7, 7],
+                        [15, 11, "xfn_v3p1g"],
+                        [7, "rt_tail_guard"]
+                    ]
+                ],
+                ["xfn_v3p1h", 0, 80, True, [[0, "xfn_v3p1h"], [70, 6, 0], [4, 0, 7], [21]]],
+                ["xfn_v3p1g", 0, 80, True, [[0, "xfn_v3p1g"], [1, 0, 7], [21]]]
+            ])
+        ],
+        [
+            "v3-pos-tailjmp-dead-unread",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3p2a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3p2a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3p2h"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [4, 7, 7],
+                        [7, "xfn_v3p2g"]
+                    ]
+                ],
+                ["xfn_v3p2h", 0, 80, True, [[0, "xfn_v3p2h"], [70, 6, 0], [70, 1, 0], [4, 0, 7], [21]]],
+                ["xfn_v3p2g", 0, 80, True, [[0, "xfn_v3p2g"], [1, 0, 7], [21]]]
+            ])
+        ],
+        [
+            "v3-pos-clo-arity-guarded",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3p3a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3p3a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3p3h"],
+                        [4, 7, 7],
+                        [9, "xfn_v3p3f"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3p3h", 0, 80, True, [[0, "xfn_v3p3h"], [70, 6, 0], [4, 0, 7], [21]]],
+                [
+                    "xfn_v3p3f",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3p3f"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [2, 10, 7, 12],
+                        [10, 10, 0],
+                        [5, "ne", "rt_type_err"],
+                        [1, 10, 7],
+                        [2, 0, 10, 4],
+                        [59, 0],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ],
+        [
+            "v3-pos-ffi-allowlisted",
+            None,
+            xav_pol_dump("xfn_v3p4", 0, [[0, "xfn_v3p4"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_ffi_null_ptr"], [1, 4, 5], [19, 5], [21]])
+        ]
+    ]
+
+# Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
+# local
+def xav_pol_neg_v3_cases() -> list[Any]:
+    return [
+        [
+            "v3-neg-arity-xxh64-rcx",
+            None,
+            xav_pol_dump("xfn_v3n1", 0, [
+                [0, "xfn_v3n1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 7],
+                [4, 6, 7],
+                [4, 2, 7],
+                [70, 1, 0],
+                [9, "rt_b_bytes_xxh64"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "thread-context pointer passed in rcx to rt_b_bytes_xxh64"
+        ],
+        [
+            "v3-neg-trap-leaf-rsp-reload",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n2a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n2a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [70, 7, 0],
+                        [9, "xfn_v3n2b"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v3n2b",
+                    1,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n2b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1],
+                        [12, 4, 8],
+                        [3, 5, -16, 7],
+                        [7, ".Lv3n2"],
+                        [0, ".Lv3n2"],
+                        [2, 0, 4, 0],
+                        [3, 0, 0, 0],
+                        [9, "rt_type_err"]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rdi to xfn_v3n2b"
+        ],
+        [
+            "v3-neg-long-chain-liveness",
+            None,
+            xav_pol_fns_dump(cons(
+                [
+                    "xfn_v3n3",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n3"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [70, 6, 0],
+                        [9, "xfn_v3c0"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                xav_pol_v3_chain(19, 20, None)
+            )),
+            "thread-context pointer passed in rsi to xfn_v3c0"
+        ],
+        [
+            "v3-neg-mvmin-indirect-tail",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n4a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n4a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 0],
+                        [9, "xfn_v3n4b"],
+                        [1, 0, 2],
+                        [150, 224, 0],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v3n4b",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n4b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [10, 7, 0],
+                        [5, "e", ".Lv3n4"],
+                        [4, 0, 8],
+                        [4, 2, 16],
+                        [4, 11, 2],
+                        [71, 216, 11],
+                        [14, 11, 5, 16],
+                        [71, 224, 11],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21],
+                        [0, ".Lv3n4"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [2, 11, 7, 8],
+                        [60, 11]
+                    ]
+                ]
+            ]),
+            "call-clobbered register passed in rax to <return>"
+        ],
+        [
+            "v3-neg-mv-publish-then-call",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n5a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n5a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 0, 8],
+                        [4, 2, 16],
+                        [4, 11, 2],
+                        [71, 216, 11],
+                        [14, 11, 5, 16],
+                        [71, 224, 11],
+                        [9, "xfn_v3n5b"],
+                        [4, 0, 8],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3n5b", 0, 80, True, [[0, "xfn_v3n5b"], [4, 0, 7], [21]]]
+            ]),
+            "call-clobbered register returned via published MV return"
+        ],
+        [
+            "v3-neg-unwind-deliver-dead-rdi",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n6a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n6a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v3n6b"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [7, "rt_unwind_return"]
+                    ]
+                ],
+                ["xfn_v3n6b", 0, 80, True, [[0, "xfn_v3n6b"], [70, 7, 0], [4, 0, 7], [21]]]
+            ]),
+            "catch-return value rdi is a call-clobbered dead register"
+        ],
+        [
+            "v3-neg-handler-dead-rsi",
+            None,
+            xav_pol_dump("xfn_v3n7", 0, append(
+                [[0, "xfn_v3n7"], [18, 5], [1, 5, 4], [20, 0]],
+                append(
+                    xav_amir_catch_enter_seq(12, 9, 11),
+                    [[4, 7, 7], [4, 6, 7], [9, "rt_type_err"], [0, 12], [2, 0, 6, 0], [9, "rt_type_err"]]
+                )
+            )),
+            "memory access through call-clobbered register rsi"
+        ],
+        [
+            "v3-neg-tg-forward-dead",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n8a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n8a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_v3n8h"],
+                        [1, 4, 5],
+                        [19, 5],
+                        [4, 7, 7],
+                        [15, 11, "xfn_v3n8g"],
+                        [7, "rt_tail_guard"]
+                    ]
+                ],
+                ["xfn_v3n8h", 0, 80, True, [[0, "xfn_v3n8h"], [70, 6, 0], [4, 0, 7], [21]]],
+                ["xfn_v3n8g", 0, 80, True, [[0, "xfn_v3n8g"], [1, 0, 6], [21]]]
+            ]),
+            "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g"
+        ],
+        [
+            "v3-neg-rep-movs-dead-rcx",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n9a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n9a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v3n9b"],
+                        [4, 6, 4096],
+                        [4, 7, 8192],
+                        [54],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3n9b", 0, 80, True, [[0, "xfn_v3n9b"], [4, 0, 7], [21]]]
+            ]),
+            "rep movs through call-clobbered rcx/rsi/rdi"
+        ],
+        [
+            "v3-neg-clob-partial-reload",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n10a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n10a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 16],
+                        [9, "xfn_v3n10b"],
+                        [3, 5, -16, 6],
+                        [38, 0, 5, -16],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3n10b", 0, 80, True, [[0, "xfn_v3n10b"], [70, 6, 0], [4, 0, 7], [21]]]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        [
+            "v3-neg-clob-xchg-reload",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n11a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n11a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [12, 4, 16],
+                        [9, "xfn_v3n11b"],
+                        [3, 5, -16, 6],
+                        [4, 0, 7],
+                        [73, 5, -16, 0],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_v3n11b", 0, 80, True, [[0, "xfn_v3n11b"], [70, 6, 0], [4, 0, 7], [21]]]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        [
+            "v3-neg-clo-arity-unguarded",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n12a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n12a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [70, 6, 0],
+                        [9, "xfn_v3n12f"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v3n12f",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n12f"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [2, 10, 7, 12],
+                        [10, 10, 0],
+                        [2, 0, 7, 4],
+                        [59, 0],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]),
+            "thread-context pointer passed in rsi to xfn_v3n12f"
+        ],
+        [
+            "v3-neg-mv-count-overwritten",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_v3n13a",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n13a"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [9, "xfn_v3n13b"],
+                        [4, 6, 0],
+                        [3, 2, 320, 6],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_v3n13b",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_v3n13b"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 0, 8],
+                        [70, 2, 0],
+                        [4, 1, 16],
+                        [4, 8, 16],
+                        [150, 216, 4],
+                        [14, 11, 5, 16],
+                        [71, 224, 11],
+                        [150, 216, 1],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]),
+            "memory access through call-clobbered register rdx"
+        ],
+        [
+            "v3-neg-ffi-not-allowlisted",
+            None,
+            xav_pol_dump("xfn_v3n14", 0, [[0, "xfn_v3n14"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_ffi_trap_msg"], [1, 4, 5], [19, 5], [21]]),
+            "non-user-callable runtime routine: rt_ffi_trap_msg"
+        ]
+    ]
+
+# Advance deterministic 31-bit LCG state for reproducible adversarial MIR fuzz generation.
+# local
+def xav_fuzz_next(s: int) -> int:
+    return (al_wrap((al_wrap((s * 1103515245)) + 12345)) & 2147483647)
+
+# Pick an element from non-empty list `xs` indexed by `s mod (len xs)`.
+# local
+def xav_fuzz_pick(xs: list[Any], s: int):
+    return nth((s % xav_list_len(xs)), xs)
+
+# Family A generator: craft an unsound jump-table dispatch with randomized index reg, clobber op, or bad guard.
+# local
+def xav_fuzz_gen_jtbl_neg(i: int, s: int) -> list[Any]:
+    s1 = xav_fuzz_next(s)
+    s2 = xav_fuzz_next(s1)
+    ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9, 10], s)
+    mode = (s1 % 5)
+    fname = ("xfn_fza_" + str(i))
+    tlbl = ("xjtbl_fza_" + str(i))
+    albl = ("xjta_fza_" + str(i))
+    dlbl = ("xjtd_fza_" + str(i))
+    span = al_wrap((2 + (s2 % 4)))
+    clob_ins = xav_fuzz_pick([
+        [183, ireg, 1],
+        [145, 8, ireg, ireg],
+        [145, 32, ireg, ireg],
+        [140, "e", ireg],
+        [36, ireg, 1],
+        [34, ireg, 1],
+        [11, ireg, 1],
+        [12, ireg, 1],
+        [56, ireg, ireg],
+        [137, ireg, 3],
+        [138, ireg],
+        [61, ireg],
+        [62, ireg]
+    ], s2)
+    bad_cc = xav_fuzz_pick(["g", "ge", "l", "le", "ne", "s", "ns", "o", "no"], s2)
+    guard_seq = (lambda __xar_k: ([[10, ireg, span], [5, "ae", dlbl], clob_ins] if al_equal(__xar_k, 0) else ([[10, ireg, span], [5, bad_cc, dlbl]] if al_equal(__xar_k, 1) else ([[10, ireg, al_wrap((span + 1))], [5, "ae", dlbl]] if al_equal(__xar_k, 2) else ([[10, ireg, -1], [5, "ae", dlbl]] if al_equal(__xar_k, 3) else [[13, ireg, al_wrap((span - 1))]])))))(mode)
+    slots = xav_fuzz_mk_slots(span, albl, dlbl, None)
+    return xav_pol_jtbl_dump(fname, 0, append(
+        [[0, fname], [18, 5], [1, 5, 4], [20, 0]],
+        guard_seq,
+        [
+            [15, 11, tlbl],
+            [44, 11, 11, ireg],
+            [60, 11],
+            [0, albl],
+            [4, 0, 7],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, dlbl],
+            [4, 0, 15],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ]
+    ), [cons(tlbl, slots)])
+
+# Build a jump-table target list of length `span` alternating `albl` and `dlbl`.
+# local
+def xav_fuzz_mk_slots(span: int, albl: str, dlbl: str, acc: list[Any]) -> list[Any]:
+    if (span <= 0):
+        return acc
+    else:
+        return xav_fuzz_mk_slots(al_wrap((span - 1)), albl, dlbl, cons((dlbl if al_num_eq(span, 1) else albl), acc))
+
+# Family B generator: craft a forbidden Tier A internal or Tier B --strict-unpriv transfer/data-word bypass.
+# local
+def xav_fuzz_gen_sym_neg(i: int, s: int) -> tuple[bool, list[Any]]:
+    s1 = xav_fuzz_next(s)
+    strict_only = al_bool(al_num_eq((s % 2), 1))
+    fname = ("xfn_fzb_" + str(i))
+    tier_a_bad = [
+        "rt_pal_mprotect",
+        "rt_gc_run",
+        "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
+        "rt_cstr_to_num",
+        "rt_acr_tcp_read_core",
+        "rt_acr_node_write_frame",
+        "rt_acr_recv_mbox_impl",
+        "rt_ffi_memcpy_raw",
+        "rt_ffi_cleanup_free_node",
+        "rt_w1s_mmap_anon",
+        "rt_w2s_install_jit"
+    ]
+    tier_b_bad = [
+        "rt_ffi_read_u8",
+        "rt_b_write_file",
+        "rt_b_sys_exec",
+        "rt_b_par_run",
+        "rt_acr_spawn",
+        "std_xfn:print_line",
+        "o9a_xfn_evil"
+    ]
+    tier_b_lrip = [
+        "rt_clo_write_file",
+        "rt_clo_sys_exec",
+        "std_xclo:write_file",
+        "xclo:ext_io",
+        "std_xfn:print_line",
+        "std_xjtbl_1"
+    ]
+    op_mode = (s1 % 4)
+    if al_truthy(strict_only):
+        return cons(
+            True,
+            xav_pol_dump(fname, 0, (lambda __xar_k: ([[0, fname], [18, 5], [1, 5, 4], [20, 0], [4, 0, 39], [53], [4, 0, 7], [1, 4, 5], [19, 5], [21]] if al_equal(__xar_k, 0) else ([
+                [0, fname],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [9, xav_fuzz_pick(tier_b_bad, s1)],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ] if al_equal(__xar_k, 1) else ([
+                [0, fname],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [15, 0, xav_fuzz_pick(tier_b_lrip, s1)],
+                [11, 0, 4],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ] if al_equal(__xar_k, 2) else [
+                [0, fname],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [47, xav_fuzz_pick(tier_b_lrip, s1)]
+            ]))))(op_mode))
+        )
+    else:
+        return cons(
+            None,
+            xav_pol_dump(fname, 0, [
+                [0, fname],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [9, xav_fuzz_pick(tier_a_bad, s1)],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        )
+
+# Family C generator: craft an unsound staged-array call violating count, alignment, rsp, header, or raw-slot bounds.
+# local
+def xav_fuzz_gen_staged_neg(i: int, s: int) -> list[Any]:
+    s1 = xav_fuzz_next(s)
+    fname = ("xfn_fzc_" + str(i))
+    tgt = xav_fuzz_pick([
+        "rt_b_vec",
+        "rt_b_list",
+        "rt_b_add",
+        "rt_b_apply",
+        "rt_b_funcall",
+        "rt_b_fx_sub_v",
+        "rt_b_error",
+        "rt_call_clo"
+    ], s)
+    is_clo = al_equal(tgt, "rt_call_clo")
+    creg = (6 if al_truthy(is_clo) else 7)
+    breg = (2 if al_truthy(is_clo) else 6)
+    mode = (s1 % 6)
+    setup = (lambda __xar_k: ([[20, 1], [12, 4, 8], [142, 5, -16, 7], [4, creg, 2], [14, breg, 5, -16]] if al_equal(__xar_k, 0) else ([[20, 1], [12, 4, 8], [142, 5, -16, 7], [4, creg, -1], [14, breg, 5, -16]] if al_equal(__xar_k, 1) else ([[20, 1], [12, 4, 8], [142, 5, -16, 7], [4, creg, 2147483647], [14, breg, 5, -16]] if al_equal(__xar_k, 2) else ([[20, 2], [12, 4, 16], [142, 5, -16, 7], [142, 5, -24, 7], [4, creg, 1], [14, breg, 5, -20]] if al_equal(__xar_k, 3) else ([[20, 1], [12, 4, 8], [142, 5, -16, 7], [4, creg, 1], [4, breg, 4096]] if al_equal(__xar_k, 4) else [[20, 1], [12, 4, 8], [142, 5, -16, 1], [4, creg, 1], [14, breg, 5, -16]]))))))(mode)
+    return xav_pol_dump(fname, 1, append([[0, fname], [18, 5], [1, 5, 4]], setup, [[9, tgt], [4, 0, 7], [1, 4, 5], [19, 5], [21]]))
+
+# Family D generator: craft a 2-function provenance or call-clobber smuggling attack.
+# local
+def xav_fuzz_gen_prov_neg(i: int, s: int) -> list[Any]:
+    s1 = xav_fuzz_next(s)
+    fa = ("xfn_fzd_a_" + str(i))
+    fb = ("xfn_fzd_b_" + str(i))
+    areg = xav_fuzz_pick([7, 6, 2, 1, 8, 9], s)
+    mode = (s1 % 4)
+    __xar_case_k = mode
+    if al_equal(__xar_case_k, 0):
+        return xav_pol_fns_dump([
+            [
+                fa,
+                0,
+                80,
+                True,
+                [[0, fa], [18, 5], [1, 5, 4], [20, 0], [70, areg, 0], [9, fb], [4, 0, 7], [1, 4, 5], [19, 5], [21]]
+            ],
+            [fb, 0, 80, True, [[0, fb], [4, 0, 0], [3, areg, 320, 0], [4, 0, 7], [21]]]
+        ])
+    elif al_equal(__xar_case_k, 1):
+        return xav_pol_fns_dump([
+            [
+                fa,
+                0,
+                80,
+                True,
+                [
+                    [0, fa],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [14, areg, 5, 8],
+                    [9, fb],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [fb, 0, 80, True, [[0, fb], [4, 0, 0], [3, areg, 0, 0], [4, 0, 7], [21]]]
+        ])
+    elif al_equal(__xar_case_k, 2):
+        return xav_pol_fns_dump([
+            [fa, 0, 80, True, [[0, fa], [70, 0, 0], [21]]],
+            [
+                fb,
+                0,
+                80,
+                True,
+                [
+                    [0, fb],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [9, fa],
+                    [4, 6, 0],
+                    [3, 0, 320, 6],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ]
+        ])
+    else:
+        return xav_pol_fns_dump([
+            [
+                fa,
+                0,
+                80,
+                True,
+                [
+                    [0, fa],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [9, fb],
+                    [4, 11, 0],
+                    [3, areg, 320, 11],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ],
+            [fb, 0, 80, True, [[0, fb], [70, areg, 0], [4, 0, 7], [21]]]
+        ])
+
+# Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+# local
+def xav_fuzz_gen_valid_pos(i: int, s: int) -> list[Any]:
+    s1 = xav_fuzz_next(s)
+    fname = ("xfn_fze_" + str(i))
+    tlbl = ("xjtbl_fze_" + str(i))
+    albl = ("xjta_fze_" + str(i))
+    dlbl = ("xjtd_fze_" + str(i))
+    ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9, 10], s)
+    mode = (s1 % 4)
+    __xar_case_k = mode
+    if al_equal(__xar_case_k, 0):
+        span = al_wrap((2 + (s % 5)))
+        return xav_pol_jtbl_dump(fname, 0, [
+            [0, fname],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [10, ireg, span],
+            [5, "ae", dlbl],
+            [15, 11, tlbl],
+            [44, 11, 11, ireg],
+            [60, 11],
+            [0, albl],
+            [4, 0, 7],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, dlbl],
+            [4, 0, 15],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ], [cons(tlbl, xav_fuzz_mk_slots(span, albl, dlbl, None))])
+    elif al_equal(__xar_case_k, 1):
+        return xav_pol_jtbl_dump(fname, 0, [
+            [0, fname],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [31, ireg, 3],
+            [15, 11, tlbl],
+            [44, 11, 11, ireg],
+            [60, 11],
+            [0, albl],
+            [4, 0, 7],
+            [1, 4, 5],
+            [19, 5],
+            [21],
+            [0, dlbl],
+            [4, 0, 15],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ], [cons(tlbl, xav_fuzz_mk_slots(4, albl, dlbl, None))])
+    elif al_equal(__xar_case_k, 2):
+        return xav_pol_dump(fname, 2, [
+            [0, fname],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [12, 4, 16],
+            [142, 5, -16, 7],
+            [142, 5, -24, 8],
+            [4, 7, 2],
+            [14, 6, 5, -24],
+            [9, "rt_b_vec"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ])
+    else:
+        return xav_pol_dump(fname, 0, [
+            [0, fname],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [12, 4, 16],
+            [15, 11, "xstr_fze"],
+            [10, ireg, 7],
+            [140, "e", 11],
+            [141, 11],
+            [3, 5, -16, 11],
+            [4, 0, 7],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ])
+
+# Execute `n` deterministic fuzz seeds across Families A-E, failing closed on any unsound accept or false reject.
+# local
+def xav_pol_fuzz_loop(i: int, s: int, rt_a: list[Any], rt_b: list[Any]) -> tuple[bool, int, str | None]:
+    if (i >= 160):
+        return (True, i, None)
+    else:
+        s1 = xav_fuzz_next(s)
+        if (i < 40):
+            ok, _m, _a, _f, _i = xav_verify_air_form_rt(xav_fuzz_gen_jtbl_neg(i, s), rt_a)
+            if al_truthy(ok):
+                return (None, i, ("V2 fuzz Family A unexpectedly passed seed=" + str(i)))
+            else:
+                return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+        elif (i < 80):
+            c = xav_fuzz_gen_sym_neg(i, s)
+            ok, _m, _a, _f, _i = xav_verify_air_form_rt(tail(c), (rt_b if al_truthy(head(c)) else rt_a))
+            if al_truthy(ok):
+                return (None, i, ("V2 fuzz Family B unexpectedly passed seed=" + str(i)))
+            else:
+                return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+        elif (i < 110):
+            ok, _m, _a, _f, _i = xav_verify_air_form_rt(xav_fuzz_gen_staged_neg(i, s), rt_a)
+            if al_truthy(ok):
+                return (None, i, ("V2 fuzz Family C unexpectedly passed seed=" + str(i)))
+            else:
+                return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+        elif (i < 140):
+            ok, _m, _a, _f, _i = xav_verify_air_form_rt(xav_fuzz_gen_prov_neg(i, s), rt_a)
+            if al_truthy(ok):
+                return (None, i, ("V2 fuzz Family D unexpectedly passed seed=" + str(i)))
+            else:
+                return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+        else:
+            d = xav_fuzz_gen_valid_pos(i, s)
+            ok1, m1, _a1, _f1, _i1 = xav_verify_air_form_rt(d, rt_a)
+            if (ok1 is None):
+                return (None, i, ("V2 fuzz Family E failed Tier A seed=" + str(i) + " -> " + m1))
+            else:
+                ok2, m2, _a2, _f2, _i2 = xav_verify_air_form_rt(d, rt_b)
+                if (ok2 is None):
+                    return (None, i, ("V2 fuzz Family E failed Tier B seed=" + str(i) + " -> " + m2))
+                else:
+                    return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
+
+# Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
+# the 160-seed adversarial fuzzer).
 def xav_run_v1_policy_tests(rt_a: list[Any]):
     rt_b = xav_make_rt_tables_opts(True)
-    negs = append(xav_pol_neg_jtbl_cases(), xav_pol_neg_call_cases())
+    poss = append(xav_pol_pos_cases(), append(xav_pol_pos_v2_cases(), xav_pol_pos_v3_cases()))
+    negs = append(
+        xav_pol_neg_jtbl_cases(),
+        append(
+            xav_pol_neg_call_cases(),
+            append(xav_pol_neg_v2_jtbl_cases(), append(xav_pol_neg_v2_policy_cases(), xav_pol_neg_v3_cases()))
+        )
+    )
     oku, erru = xav_run_rslots_ubnd_unit_tests(rt_a)
     if (oku is None):
         return (None, 0, 0, erru)
     else:
-        okp, np, errp = xav_run_pol_pos_loop(xav_pol_pos_cases(), rt_a, rt_b, 0)
+        okp, np, errp = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0)
         if (okp is None):
             return (None, 0, 0, errp)
         else:
@@ -760,5 +2488,9 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
             if (okn is None):
                 return (None, np, nn, errn)
             else:
-                return (True, np, nn, None)
+                okf, nf, errf = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b)
+                if (okf is None):
+                    return (None, np, al_wrap((nn + nf)), errf)
+                else:
+                    return (True, np, al_wrap((nn + nf)), None)
 

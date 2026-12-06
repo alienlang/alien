@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/3, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_mem_base/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/2, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_opts/2]).
 
@@ -956,7 +956,10 @@ xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname
         true -> nil;
         false ->
             Ins = al_car(Insts),
-            Uvs = xav_air_opnds_vars_loop(al_nth(2, Ins), nil),
+            Uvs = case (al_nth(1, Ins) =:= "l.fence") of
+                true -> nil;
+                false -> xav_air_opnds_vars_loop(al_nth(2, Ins), nil)
+            end,
             E1 = xav_air_check_uses_list(Uvs, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname),
             case (not (E1 =:= nil orelse E1 =:= [])) of
                 true -> E1;
@@ -1533,6 +1536,7 @@ xav_air_op_rows() ->
         ["l.store.wb", 3, 4, nil],
         ["l.store.rel", 4, 4, nil],
         ["l.store.sc", 4, 4, nil],
+        ["l.store.vol", 4, 4, nil],
         ["l.sub", 2, 2, nil],
         ["l.sub.ovf", 2, 2, nil],
         ["l.sub.c", 2, 2, nil],
@@ -2349,8 +2353,9 @@ xav_air_type0_op_p(Op) ->
     ((Op =:= "l.load") orelse
         (Op =:= "l.load.imm") orelse
         (Op =:= "l.load.vol") orelse
-        (Op =:= "l.store") orelse
         (Op =:= "l.loadx") orelse
+        (Op =:= "l.store") orelse
+        (Op =:= "l.store.vol") orelse
         (Op =:= "l.storex") orelse
         (Op =:= "l.load.acq") orelse
         (Op =:= "l.load.sc") orelse
@@ -2380,6 +2385,7 @@ xav_air_mem_base_op_p(Op) ->
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
             ((Op =:= "l.store") orelse
+                (Op =:= "l.store.vol") orelse
                 (Op =:= "l.storex") orelse
                 (Op =:= "l.store.wb") orelse
                 (Op =:= "l.store.rel") orelse
@@ -2529,7 +2535,10 @@ xav_air_mem_value_err(Dsts, Op, Mty, Rem, ValTy) ->
                 end
             end
         end;
-        false -> case ((Op =:= "l.store") orelse (Op =:= "l.store.rel") orelse (Op =:= "l.store.sc")) of
+        false -> case ((Op =:= "l.store") orelse
+            (Op =:= "l.store.vol") orelse
+            (Op =:= "l.store.rel") orelse
+            (Op =:= "l.store.sc")) of
             true -> case xav_air_no_dst_err(Dsts, Op) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -3656,16 +3665,23 @@ xav_air_check_inst_types(Ins, Env, Pfx) ->
                         false -> case xav_air_dsts_valid_err(Dsts, Op) of
                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                case xav_air_op_typing_err(Dsts, Op, Args, ValTy, al_at(Env, 1), al_at(Env, 6)) of
+                                case case ((is_list(Cls) andalso Cls =/= []) orelse (Op =:= "l.fence")) of
+                                    true -> xav_air_fence_order_err(Op, Args, xav_air_order_clauses(Cls, nil));
+                                    false -> nil
+                                end of
                                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                     _ ->
-                                        case xav_air_ptr_opnds_err(Op, Args, Args, ValTy, 0) of
+                                        case xav_air_op_typing_err(Dsts, Op, Args, ValTy, al_at(Env, 1), al_at(Env, 6)) of
                                             AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                             _ ->
-                                                case (al_truthy(xav_air_has_ptr_dst_p(Dsts)) andalso
-                                                    (not al_truthy(xav_air_ptr_dst_ok_p(Op, FfiI2pP)))) of
-                                                    true -> (Op ++ " cannot define a ptr destination");
-                                                    false -> nil
+                                                case xav_air_ptr_opnds_err(Op, Args, Args, ValTy, 0) of
+                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                    _ ->
+                                                        case (al_truthy(xav_air_has_ptr_dst_p(Dsts)) andalso
+                                                            (not al_truthy(xav_air_ptr_dst_ok_p(Op, FfiI2pP)))) of
+                                                            true -> (Op ++ " cannot define a ptr destination");
+                                                            false -> nil
+                                                        end
                                                 end
                                         end
                                 end
@@ -3764,6 +3780,78 @@ end);
         end
     end.
 
+%% Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates.
+% local
+% -spec xav_air_order_clauses(any(), any()) -> list().
+xav_air_order_clauses(Cls, Acc) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Acc;
+        false ->
+            C = al_car(Cls),
+            Hd = case (is_list(C) andalso C =/= []) of
+                true -> xav_air_id(al_car(C));
+                false -> nil
+            end,
+            K = case ((Hd =:= "attr") andalso al_pairp(al_cdr(C))) of
+                true -> xav_air_id(al_nth(1, C));
+                false -> nil
+            end,
+            case ((Hd =:= "ord") andalso al_pairp(al_cdr(C)) andalso al_null(al_cdr(al_cdr(C)))) of
+                true -> xav_air_order_clauses(al_cdr(Cls), al_cons(al_nth(1, C), Acc));
+                false -> case (((K =:= "ord") orelse (K =:= "ordering")) andalso
+                    al_pairp(al_cdr(al_cdr(C))) andalso
+                    al_null(al_cdr(al_cdr(al_cdr(C))))) of
+                    true -> xav_air_order_clauses(al_cdr(Cls), al_cons(al_nth(2, C), Acc));
+                    false -> case ((Hd =:= "ord") orelse (K =:= "ord") orelse (K =:= "ordering")) of
+                        true -> xav_air_order_clauses(al_cdr(Cls), al_cons(nil, Acc));
+                        false -> xav_air_order_clauses(al_cdr(Cls), Acc)
+                    end
+                end
+            end
+    end.
+
+%% Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops.
+% local
+% -spec xav_air_fence_order_err(string(), any(), list()) -> string() | nil.
+xav_air_fence_order_err(Op, Args, Orders) ->
+    FenceP = (Op =:= "l.fence"),
+    Raw = case (is_list(Orders) andalso Orders =/= []) of
+        true -> al_car(Orders);
+        false -> case (al_truthy(FenceP) andalso (is_list(Args) andalso Args =/= [])) of
+            true -> al_car(Args);
+            false -> nil
+        end
+    end,
+    Ord = case (al_truthy(FenceP) andalso
+        (Orders =:= nil orelse Orders =:= []) andalso
+        (is_list(Raw) andalso Raw =/= []) andalso
+        al_pairp(al_cdr(Raw)) andalso
+        al_null(al_cdr(al_cdr(Raw))) andalso
+        al_truthy(member(xav_air_id(al_car(Raw)), ["sym", "str"]))) of
+        true -> xav_air_id(al_nth(1, Raw));
+        false -> xav_air_id(Raw)
+    end,
+    IoP = member(Ord, ["io-acq", "io-rel", "io-seq"]),
+    case ((is_list(Orders) andalso Orders =/= []) andalso
+        (al_pairp(al_cdr(Orders)) orelse
+            (al_truthy(FenceP) andalso (is_list(Args) andalso Args =/= [])))) of
+        true -> "multiple ordering clauses";
+        false -> case al_truthy(FenceP) of
+            true -> case (al_truthy(IoP) orelse al_truthy(member(Ord, ["acq", "rel", "acqrel", "sc"]))) of
+                true -> nil;
+                false -> "invalid or missing l.fence ordering"
+            end;
+            false -> case al_truthy(IoP) of
+                true -> "I/O ordering is only valid on l.fence";
+                false -> case ((is_list(Orders) andalso Orders =/= []) andalso
+                    (not al_truthy(member(Op, ["l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"])))) of
+                    true -> "ordering attributes are only valid on atomic ops and l.fence";
+                    false -> nil
+                end
+            end
+        end
+    end.
+
 %% Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
 %% function, rt_call_clo(_vec), or an rt_b_* builtin.
 % -spec xav_air_rt_returns_val_p(string() | nil, #{string() => any()}) -> boolean().
@@ -3855,24 +3943,27 @@ xav_air_check_term_types(Term, Env, Pfx) ->
     Nargs = xav_list_len(Args),
     E = case (Info =:= nil orelse Info =:= []) of
         true -> ("unknown AIR terminator '" ++ Op ++ "'");
-        false -> case ((Nargs < al_at(Info, 0)) orelse ((al_at(Info, 1) >= 0) andalso (Nargs > al_at(Info, 1)))) of
-            true -> ("AIR terminator '" ++ Op ++ "' arity mismatch (got " ++ al_str(Nargs) ++ " operands)");
-            false -> case (Op =:= "br") of
-                true -> xav_air_opnd_in_err(xav_air_nth_opnd(Args, 0), "b1", ValTy, "br condition");
-                false -> case (Op =:= "switch") of
-                    true -> xav_air_opnd_in_err(xav_air_nth_opnd(Args, 0), "val-or-raw-int", ValTy, "switch scrutinee");
-                    false -> case (Op =:= "h.catch-ret") of
-                        true -> xav_air_opnds_in_err(Args, "val", ValTy, Op, 0);
-                        false -> case (Op =:= "ret") of
-                            true -> xav_air_opnds_match_err(Args, al_at(Env, 4), ValTy, "ret", 0, al_at(Env, 5));
-                            false -> case ((Op =:= "tailcall") orelse
-                                (Op =:= "tailcall.u") orelse
-                                (Op =:= "tailcall.clo") orelse
-                                (Op =:= "tailcall.rt")) of
-                                true -> xav_air_tailcall_types_err(Op, Args, al_nth(3, Term), Env);
-                                false -> case (Op =:= "jump") of
-                                    true -> nil;
-                                    false -> xav_air_ptr_opnds_err(Op, Args, Args, ValTy, 0)
+        false -> case (al_pairp(al_nth(3, Term)) andalso al_pairp(xav_air_order_clauses(al_nth(3, Term), nil))) of
+            true -> "ordering attributes are not valid on terminators";
+            false -> case ((Nargs < al_at(Info, 0)) orelse ((al_at(Info, 1) >= 0) andalso (Nargs > al_at(Info, 1)))) of
+                true -> ("AIR terminator '" ++ Op ++ "' arity mismatch (got " ++ al_str(Nargs) ++ " operands)");
+                false -> case (Op =:= "br") of
+                    true -> xav_air_opnd_in_err(xav_air_nth_opnd(Args, 0), "b1", ValTy, "br condition");
+                    false -> case (Op =:= "switch") of
+                        true -> xav_air_opnd_in_err(xav_air_nth_opnd(Args, 0), "val-or-raw-int", ValTy, "switch scrutinee");
+                        false -> case (Op =:= "h.catch-ret") of
+                            true -> xav_air_opnds_in_err(Args, "val", ValTy, Op, 0);
+                            false -> case (Op =:= "ret") of
+                                true -> xav_air_opnds_match_err(Args, al_at(Env, 4), ValTy, "ret", 0, al_at(Env, 5));
+                                false -> case ((Op =:= "tailcall") orelse
+                                    (Op =:= "tailcall.u") orelse
+                                    (Op =:= "tailcall.clo") orelse
+                                    (Op =:= "tailcall.rt")) of
+                                    true -> xav_air_tailcall_types_err(Op, Args, al_nth(3, Term), Env);
+                                    false -> case (Op =:= "jump") of
+                                        true -> nil;
+                                        false -> xav_air_ptr_opnds_err(Op, Args, Args, ValTy, 0)
+                                    end
                                 end
                             end
                         end

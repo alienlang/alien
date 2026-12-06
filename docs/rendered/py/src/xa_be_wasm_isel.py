@@ -2094,7 +2094,7 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
                     cons(xa_be_wasm_set(d0, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))
             )(xa_be_wasm_op(head(args), 126, None, fx, mc, acc))
         ),
-        ("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(ins, fx, mc, acc)),
+        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(ins, fx, mc, acc)),
         ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store(ins, fx, mc, acc)),
         "l.loadx"(xa_be_wasm_emit_loadx(ins, fx, mc, acc)),
         "l.storex"(xa_be_wasm_emit_storex(ins, fx, mc, acc)),
@@ -2160,7 +2160,14 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
         "l.rotr32"(xa_be_wasm_emit_rotr32(ins, fx, mc, acc)),
         "l.cycles"(xa_be_wasm_emit_nullary_call(ins, "rt_wasm_clock_ns", xa_obj_wasm_i64_const(1, None), fx, mc, acc)),
         "l.cpu.has"(cons(xa_be_wasm_set(d0, 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)),
-        ("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
+        "l.fence"(
+            (
+                raise_err("unsupported on wasm32: native hardware I/O fence")
+                if al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))
+                else cons(acc, mc)
+            )
+        ),
+        ("l.spin-hint"("l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
         "l.sys"(xa_be_wasm_emit_sys(ins, bi, ii, fx, mc, acc)),
         ("call"("call.u", "call.rt"))(xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc)),
         "call.clo"("h.mv.call")(xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc)),
@@ -2724,7 +2731,13 @@ def xa_be_wasm_op_supported_p(op):
                                                                     al_bool((al_len(op) >= 2)) and
                                                                     (
                                                                         al_equal(al_sub(op, 0, 2), "l.") and
-                                                                        (al_bool((not (xa_air_op_info(op) is None))) and al_bool((not al_equal(op, "l.alloca.dyn"))))
+                                                                        (
+                                                                            al_bool((not (xa_air_op_info(op) is None))) and
+                                                                            (
+                                                                                al_bool((not al_equal(op, "l.alloca.dyn"))) and
+                                                                                (al_bool((not al_equal(op, "l.load.vol"))) and al_bool((not al_equal(op, "l.store.vol"))))
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2780,7 +2793,7 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
+        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
             lambda s:
                 (
                     lambda imp:
@@ -2807,7 +2820,7 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
             ("closure of " + xa_air_v_callee_name(args))
             if (xa_be_a64_clo_lbl(xa_air_v_callee_name(args), mc.get("flm-any")) is None)
             else None
-        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None))))))
+        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None)))))))
         if (not (m is None)):
             return m
         else:

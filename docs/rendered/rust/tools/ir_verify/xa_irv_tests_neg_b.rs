@@ -1437,7 +1437,7 @@ fn xav_air_neg_group_23() -> Vec<Val> {
             vec![3, 2, 16, 4],
             vec![3, 2, 24, 0],
             vec![71, 208, 2],
-            vec![9, "rt_error"],
+            vec![9, "rt_type_err"],
             vec![1, 4, 5],
             vec![19, 5],
             vec![21],
@@ -1472,7 +1472,7 @@ fn xav_air_neg_group_23() -> Vec<Val> {
             vec![15, 0, 12],
             vec![3, 2, 24, 0],
             vec![71, 208, 2],
-            vec![9, "rt_error"],
+            vec![9, "rt_type_err"],
             vec![1, 4, 5],
             vec![19, 5],
             vec![21],
@@ -1718,6 +1718,7 @@ fn xav_air_neg_group_23() -> Vec<Val> {
             vec![19, 5],
             vec![21],
             vec![0, 12],
+            vec![4, 6, 7],
             vec![9, "rt_b_cons"],
             vec![2, 3, 5, -16],
             vec![2, 14, 5, -24],
@@ -2415,7 +2416,7 @@ fn xav_air_neg_group_25() -> Vec<Val> {
             xav_amir_catch_enter_seq(12, 9, 11),
             vec![vec![4, 7, 1094795585], vec![70, 9, 208], vec![10, 9, 0], vec![5, "e", "rt_unwind_return"]],
             xav_amir_catch_ret_tail_seq(2),
-            vec![vec![0, 12], vec![3, 5, -40, 0], vec![9, "rt_b_cons"], vec![9, "rt_type_err"]]
+            vec![vec![0, 12], vec![4, 6, 7], vec![3, 5, -40, 0], vec![9, "rt_b_cons"], vec![9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r34-h2-tail-mv-raw",
@@ -2509,6 +2510,7 @@ fn xav_air_neg_group_25() -> Vec<Val> {
                 vec![4, 7, 1094795585],
                 vec![9, "rt_unwind_return"],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![3, 5, -40, 0],
                 vec![9, "rt_b_cons"],
                 vec![9, "rt_type_err"]
@@ -2697,7 +2699,7 @@ fn xav_air_neg_group_26() -> Vec<Val> {
             vec![
                 vec![4, 1, 1094795585],
                 vec![3, 5, -48, 1],
-                vec![9, "rt_b_error"],
+                vec![9, "rt_type_err"],
                 vec![0, 12],
                 vec![2, 0, 5, -48],
                 vec![3, 5, -40, 0],
@@ -2819,8 +2821,9 @@ fn xav_air_neg_group_26() -> Vec<Val> {
             xav_amir_catch_enter_seq(12, 9, 11),
             vec![
                 vec![142, 5, -8, 4],
-                vec![9, "rt_b_error"],
+                vec![9, "rt_type_err"],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![9, "rt_b_cons"],
                 vec![3, 5, -48, 0],
                 vec![9, "rt_b_cons"],
@@ -2932,6 +2935,7 @@ fn xav_air_neg_group_26() -> Vec<Val> {
                 vec![19, 5],
                 vec![21],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![9, "rt_b_cons"],
                 vec![9, "rt_type_err"]
             ]
@@ -3037,7 +3041,7 @@ fn xav_air_neg_group_27() -> Vec<Val> {
             vec![18, 5],
             vec![1, 5, 4],
             vec![20, 0],
-            vec![15, 0, 12],
+            vec![15, 11, 12],
             vec![1, 4, 5],
             vec![19, 5],
             vec![21],
@@ -3114,7 +3118,7 @@ fn xav_air_neg_group_27() -> Vec<Val> {
             xav_amir_catch_exit_seq(),
             vec![vec![1, 8, 5], vec![4, 6, 7], vec![0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            vec![vec![0, 12], vec![3, 8, 8, 6], vec![9, "rt_type_err"]]
+            vec![vec![0, 12], vec![4, 8, 7], vec![4, 6, 7], vec![3, 8, 8, 6], vec![9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-tcb-overwrite",
@@ -3133,7 +3137,7 @@ fn xav_air_neg_group_27() -> Vec<Val> {
             xav_amir_catch_exit_seq(),
             vec![vec![70, 8, 0], vec![4, 6, 7], vec![0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            vec![vec![0, 12], vec![3, 8, 0, 6], vec![9, "rt_type_err"]]
+            vec![vec![0, 12], vec![4, 8, 7], vec![4, 6, 7], vec![3, 8, 0, 6], vec![9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-stale-rslots",
@@ -3165,6 +3169,7 @@ fn xav_air_neg_group_27() -> Vec<Val> {
             xav_amir_catch_ret_tail_seq(2),
             vec![
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![2, 0, 5, -48],
                 vec![3, 5, -40, 0],
                 vec![9, "rt_b_cons"],
@@ -3203,6 +3208,7 @@ fn xav_air_neg_group_27() -> Vec<Val> {
             xav_amir_catch_ret_tail_seq(2),
             vec![
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![2, 0, 5, -48],
                 vec![3, 5, -16, 0],
                 vec![9, "rt_b_cons"],
@@ -3225,6 +3231,8 @@ fn xav_air_neg_group_27() -> Vec<Val> {
                 vec![4, 8, 7],
                 vec![9, "rt_type_err"],
                 vec![0, 12],
+                vec![4, 8, 7],
+                vec![4, 6, 7],
                 vec![3, 8, 8, 6],
                 vec![9, "rt_type_err"]
             ]
@@ -3548,7 +3556,15 @@ fn xav_air_neg_group_28() -> Vec<Val> {
             xav_amir_catch_enter_seq(12, 9, 11),
             vec![vec![4, 6, 7], vec![1, 7, 5], vec![15, 11, "rt_unwind_return"], vec![59, 11]],
             xav_amir_catch_exit_seq(),
-            vec![vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![3, 0, 8, 6], vec![9, "rt_type_err"]]
+            vec![
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 12],
+                vec![4, 6, 7],
+                vec![3, 0, 8, 6],
+                vec![9, "rt_type_err"]
+            ]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h3-callr-unwind-tcb",
@@ -3559,7 +3575,15 @@ fn xav_air_neg_group_28() -> Vec<Val> {
             xav_amir_catch_enter_seq(12, 9, 11),
             vec![vec![4, 6, 7], vec![70, 7, 0], vec![15, 11, "rt_unwind_return"], vec![59, 11]],
             xav_amir_catch_exit_seq(),
-            vec![vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![3, 0, 0, 6], vec![9, "rt_type_err"]]
+            vec![
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 12],
+                vec![4, 6, 7],
+                vec![3, 0, 0, 6],
+                vec![9, "rt_type_err"]
+            ]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h3-callr-unwind-raw",
@@ -3585,6 +3609,7 @@ fn xav_air_neg_group_28() -> Vec<Val> {
                 vec![19, 5],
                 vec![21],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![3, 5, -40, 0],
                 vec![9, "rt_b_cons"],
                 vec![9, "rt_type_err"]
@@ -3666,6 +3691,7 @@ fn xav_air_neg_group_28() -> Vec<Val> {
                                     vec![19, 5],
                                     vec![21],
                                     vec![0, 12],
+                                    vec![4, 6, 7],
                                     vec![3, 5, -40, 0],
                                     vec![9, "rt_b_cons"],
                                     vec![9, "rt_type_err"]
@@ -3723,6 +3749,7 @@ fn xav_air_neg_group_28() -> Vec<Val> {
                                     vec![19, 5],
                                     vec![21],
                                     vec![0, 12],
+                                    vec![4, 6, 7],
                                     vec![3, 5, -40, 0],
                                     vec![9, "rt_b_cons"],
                                     vec![9, "rt_type_err"]
@@ -3761,7 +3788,15 @@ fn xav_air_neg_group_28() -> Vec<Val> {
             xav_amir_catch_enter_seq(12, 9, 11),
             vec![vec![4, 6, 7], vec![1, 7, 5], vec![15, 11, ".Lm4b_ur_noar"], vec![59, 11]],
             xav_amir_catch_exit_seq(),
-            vec![vec![1, 4, 5], vec![19, 5], vec![21], vec![0, 12], vec![3, 0, 8, 6], vec![9, "rt_type_err"]]
+            vec![
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 12],
+                vec![4, 6, 7],
+                vec![3, 0, 8, 6],
+                vec![9, "rt_type_err"]
+            ]
         ),
         xav_amir_neg(
             "air-mir-neg-r35-h3-call-sb-longjmp",
@@ -3973,6 +4008,7 @@ fn xav_air_neg_group_29() -> Vec<Val> {
                 vec![4, 7, 7],
                 vec![9, "rt_unwind_return"],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![9, "rt_b_cons"],
                 vec![9, "rt_type_err"]
             ]
@@ -4141,6 +4177,7 @@ fn xav_air_neg_group_29() -> Vec<Val> {
             vec![19, 5],
             vec![21],
             vec![0, 12],
+            vec![4, 6, 7],
             vec![3, 5, -16, 0],
             vec![9, "rt_b_cons"],
             vec![4, 0, 1094795585],
@@ -4316,6 +4353,7 @@ fn xav_air_neg_group_29() -> Vec<Val> {
             vec![19, 5],
             vec![21],
             vec![0, 12],
+            vec![4, 6, 7],
             vec![3, 5, -16, 0],
             vec![9, "rt_b_cons"],
             vec![9, "rt_type_err"]
@@ -5082,6 +5120,7 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             ],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
@@ -5171,10 +5210,12 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             ],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
                 vec![0, 12],
+                vec![4, 6, 7],
                 vec![3, 5, -16, 0],
                 vec![9, "rt_b_cons"],
                 vec![9, "rt_type_err"]
@@ -5275,6 +5316,9 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             vec![3, 0, 8, 6],
             vec![9, "rt_type_err"],
             vec![0, 12],
+            vec![4, 1, 7],
+            vec![4, 2, 7],
+            vec![4, 9, 7],
             vec![1, 11, 0],
             vec![1, 0, 5],
             vec![59, 11],
@@ -5290,10 +5334,15 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             vec![vec![15, 7, 13], vec![13, 7, 7], vec![5, "ne", 20], vec![7, "rt_unwind_return"], vec![0, 20]],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
                 vec![0, 12],
+                vec![4, 1, 7],
+                vec![4, 2, 7],
+                vec![4, 7, 7],
+                vec![4, 9, 7],
                 vec![1, 11, 0],
                 vec![1, 0, 5],
                 vec![59, 11],
@@ -5335,10 +5384,15 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             ],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
                 vec![0, 12],
+                vec![4, 1, 7],
+                vec![4, 2, 7],
+                vec![4, 7, 7],
+                vec![4, 9, 7],
                 vec![1, 11, 0],
                 vec![1, 0, 5],
                 vec![59, 11],
@@ -5394,6 +5448,7 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             vec![4, 6, 7],
             vec![9, "rt_type_err"],
             vec![0, 12],
+            vec![4, 6, 7],
             vec![3, 5, -16, 0],
             vec![9, "rt_b_cons"],
             vec![9, "rt_type_err"]
@@ -6220,6 +6275,7 @@ fn xav_air_neg_group_33() -> Vec<Val> {
             ],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
@@ -6664,6 +6720,7 @@ fn xav_air_neg_group_34() -> Vec<Val> {
             ],
             xav_amir_catch_exit_seq(),
             vec![
+                vec![4, 0, 7],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21],
@@ -8851,6 +8908,36 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![20, 1515870755],
             vec![12, 4, 24],
             vec![9, "rt_err_type"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-3",
+            "xfn_s2_684",
+            0,
+            true,
+            vec![0, "xfn_s2_684"],
+            vec![1, 0, 7],
+            vec![186, 3],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-float",
+            "xfn_s2_685",
+            0,
+            true,
+            vec![0, "xfn_s2_685"],
+            vec![1, 0, 7],
+            vec![186, 1.5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-extra-arg",
+            "xfn_s2_686",
+            0,
+            true,
+            vec![0, "xfn_s2_686"],
+            vec![1, 0, 7],
+            vec![186, 1, 2],
+            vec![21]
         )
     ]
 }

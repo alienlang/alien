@@ -3031,7 +3031,7 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 			panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))
 		}
 	case 115:
-		if alEqual(opstr, "l.store") {
+		if (alEqual(opstr, "l.store") || alEqual(opstr, "l.store.vol")) {
 			return xaBeA64EmitStore(args, nil, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "l.sub") {
 			return xaBeA64EmitAluGpr(
@@ -3737,18 +3737,27 @@ func xaBeA64LowerInstOpG4(ins any, st any, opstr any, args any, dsts any, dataMa
 		} else if alEqual(opstr, "l.fcmp") {
 			return xaBeA64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "l.fence") {
-			ord := func() any {
-				h := xaAirVGetAttr(xaAirInstAttrs(ins), "ord")
-				if (h == nil) {
-					return "sc"
-				} else {
-					return alStr(alTail(h))
-				}
-			}()
-			if (alEqual(ord, "sc") || alEqual(ord, "acqrel")) {
-				return xaBeA64Emit([]any{alSym("dmb-ish")}, st)
+			ioOrd := xaAirVIoFenceOrd(args, xaAirInstAttrs(ins))
+			if alEqual(ioOrd, "io-acq") {
+				return xaBeA64Emit([]any{alSym("dmb-oshld")}, st)
+			} else if alEqual(ioOrd, "io-rel") {
+				return xaBeA64Emit([]any{alSym("dmb-osh")}, st)
+			} else if alEqual(ioOrd, "io-seq") {
+				return xaBeA64Emit([]any{alSym("dsb-sy")}, st)
 			} else {
-				return st
+				ord := func() any {
+					h := xaAirVGetAttr(xaAirInstAttrs(ins), "ord")
+					if (h == nil) {
+						return "sc"
+					} else {
+						return alStr(alTail(h))
+					}
+				}()
+				if (alEqual(ord, "sc") || alEqual(ord, "acqrel")) {
+					return xaBeA64Emit([]any{alSym("dmb-ish")}, st)
+				} else {
+					return st
+				}
 			}
 		} else {
 			panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))

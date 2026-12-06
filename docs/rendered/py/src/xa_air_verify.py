@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -550,20 +550,23 @@ def xa_air_v_mem_op_p(opstr):
                 (
                     al_equal(opstr, "l.store") or
                     (
-                        al_equal(opstr, "l.store.wb") or
+                        al_equal(opstr, "l.store.vol") or
                         (
-                            al_equal(opstr, "v.load") or
+                            al_equal(opstr, "l.store.wb") or
                             (
-                                al_equal(opstr, "v.store") or
+                                al_equal(opstr, "v.load") or
                                 (
-                                    al_equal(opstr, "l.load.acq") or
+                                    al_equal(opstr, "v.store") or
                                     (
-                                        al_equal(opstr, "l.load.sc") or
+                                        al_equal(opstr, "l.load.acq") or
                                         (
-                                            al_equal(opstr, "l.store.rel") or
+                                            al_equal(opstr, "l.load.sc") or
                                             (
-                                                al_equal(opstr, "l.store.sc") or
-                                                (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                                                al_equal(opstr, "l.store.rel") or
+                                                (
+                                                    al_equal(opstr, "l.store.sc") or
+                                                    (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                                                )
                                             )
                                         )
                                     )
@@ -744,14 +747,17 @@ def xa_air_v_ptr_mem_store_op_p(opstr):
     return (
         al_equal(opstr, "l.store") or
         (
-            al_equal(opstr, "l.storex") or
+            al_equal(opstr, "l.store.vol") or
             (
-                al_equal(opstr, "l.store.rel") or
+                al_equal(opstr, "l.storex") or
                 (
-                    al_equal(opstr, "l.store.sc") or
+                    al_equal(opstr, "l.store.rel") or
                     (
-                        al_equal(opstr, "l.tc.store") or
-                        (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                        al_equal(opstr, "l.store.sc") or
+                        (
+                            al_equal(opstr, "l.tc.store") or
+                            (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                        )
                     )
                 )
             )
@@ -939,7 +945,9 @@ def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, s
 
 # Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 def xa_air_v_atomic_ord_bad_p(opstr, ostr):
-    if al_equal(opstr, "l.load.acq"):
+    if al_truthy(xa_air_io_ord_p(ostr)):
+        return al_bool((not al_equal(opstr, "l.fence")))
+    elif al_equal(opstr, "l.load.acq"):
         return (
             al_equal(ostr, "rel") or
             (
@@ -1047,28 +1055,55 @@ def xa_air_v_val_tag_num(bname, valtbl, blocks):
             else:
                 return nth(1, ki)
 
+# Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+def xa_air_v_explicit_ord(opstr, args, attrs):
+    oa1 = xa_air_v_get_attr(attrs, "ord")
+    oa2 = (xa_air_v_get_attr(attrs, "ordering") if (oa1 is None) else oa1)
+    if ((oa2 is None) and
+        al_equal(opstr, "l.fence") and
+        pairp(args) and
+        (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) or
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")))):
+        return cons(True, xa_air_v_op_arg1(head(args)))
+    else:
+        return oa2
+
+# Returns the hardware I/O fence order for both canonical attributes and positional spelling.
+def xa_air_v_io_fence_ord(args, attrs):
+    oa = xa_air_v_explicit_ord("l.fence", args, attrs)
+    ord = (None if (oa is None) else str(tail(oa)))
+    if al_truthy(xa_air_io_ord_p(ord)):
+        return ord
+    else:
+        return None
+
+# Count both spellings so extra ordering clauses cannot be silently ignored.
+def xa_air_v_ord_attr_count(attrs):
+    return al_wrap((xa_air_v_count_tag(attrs, "ord", 0) + xa_air_v_count_tag(attrs, "ordering", 0)))
+
 # Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 def xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, errs):
     if al_num_eq((flags & 8), 0):
-        return errs
+        if (pairp(attrs) and (xa_air_v_ord_attr_count(attrs) > 0)):
+            return xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                src,
+                "Ordering attributes are only valid on atomic ops and l.fence"
+            )
+        else:
+            return errs
     else:
-        ord_cnt = al_wrap((xa_air_v_count_tag(attrs, "ord", 0) + xa_air_v_count_tag(attrs, "ordering", 0)))
-        e0 = (
-            xa_air_v_push_err(errs, fn_name, blk_name, src, ("Duplicate ord attribute on atomic op " + opstr))
-            if (ord_cnt > 1)
-            else errs
-        )
-        oa1 = xa_air_v_get_attr(attrs, "ord")
-        oa2 = (xa_air_v_get_attr(attrs, "ordering") if (oa1 is None) else oa1)
-        oa = (
-            cons(True, xa_air_v_op_arg1(head(args)))
-            if ((oa2 is None) and
-                al_equal(opstr, "l.fence") and
-                pairp(args) and
-                (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) or
-                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-str"))))
-            else oa2
-        )
+        ord_cnt = xa_air_v_ord_attr_count(attrs)
+        e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Duplicate ord attribute on atomic op " + opstr)) if (ord_cnt > 1) else (xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            src,
+            "l.fence cannot mix a positional ordering and an ordering attribute"
+        ) if (al_equal(opstr, "l.fence") and pairp(args) and (ord_cnt > 0)) else errs))
+        oa = xa_air_v_explicit_ord(opstr, args, attrs)
         e1 = ((
             xa_air_v_push_err(
                 e0,
@@ -1597,10 +1632,13 @@ def xa_air_v_typing_mem_op_p(opstr) -> bool:
                             (
                                 al_equal(opstr, "l.store") or
                                 (
-                                    al_equal(opstr, "l.store.rel") or
+                                    al_equal(opstr, "l.store.vol") or
                                     (
-                                        al_equal(opstr, "l.store.sc") or
-                                        (al_equal(opstr, "l.storex") or al_equal(opstr, "l.store.wb"))
+                                        al_equal(opstr, "l.store.rel") or
+                                        (
+                                            al_equal(opstr, "l.store.sc") or
+                                            (al_equal(opstr, "l.storex") or al_equal(opstr, "l.store.wb"))
+                                        )
                                     )
                                 )
                             )
@@ -1688,7 +1726,10 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
             return e3
         else:
             return xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
-    elif (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.rel") or al_equal(opstr, "l.store.sc")):
+    elif (al_equal(opstr, "l.store") or
+        al_equal(opstr, "l.store.vol") or
+        al_equal(opstr, "l.store.rel") or
+        al_equal(opstr, "l.store.sc")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -3267,7 +3308,12 @@ def xa_air_v_check_inst_typing_sys(inst, valtbl, blocks, data_map, fn_map, priv_
 # Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
 def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
     opstr = str(xa_air_inst_op(inst))
-    if al_truthy(xa_air_v_typing_mem_op_p(opstr)):
+    if al_equal(opstr, "l.fence"):
+        if (xa_air_inst_dsts(inst) is None):
+            return errs
+        else:
+            return xa_air_v_push_err(errs, fn_name, blk_name, xa_air_inst_src(inst), "l.fence cannot have dsts")
+    elif al_truthy(xa_air_v_typing_mem_op_p(opstr)):
         return xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     elif al_truthy(xa_air_v_typing_conv_op_p(opstr)):
         return xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
@@ -3958,7 +4004,13 @@ def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, f
                     )(nth(2, info))
             )(str(nth(1, info)))
         )
-        e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1)
+        attrs = xa_air_term_attrs(term)
+        e1a = (
+            xa_air_v_push_err(e1, fn_name, blk_name, src, "Ordering attributes are not valid on terminators")
+            if (pairp(attrs) and (xa_air_v_ord_attr_count(attrs) > 0))
+            else e1
+        )
+        e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1a)
         e2 = (
             xa_air_v_push_err(
                 e2a,

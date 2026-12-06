@@ -489,20 +489,21 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let a_64 = xav_gen_sse_mem(136, xregs, m_bases, m_disps, a_63);
     let a_65 = xav_gen_aluri_ops(vec![137], vec![0, 1, 3, 8, 12, 15], vec![0, 1, 7, 13, 16, 31], a_64);
     let a_66 = xav_gen_aluri_ops(vec![183], xav_int_range(0, 16, None), xav_int_range(1, 64, None), a_65);
-    let a_67 = xav_push_insts(a_66, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15));
-    let a_68 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_67);
-    let a_69 = xav_push_insts(a_68, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12));
-    let a_70 = xav_push_insts(a_69, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15));
-    let a_71 = xav_push_insts(a_70, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0));
-    let a_72 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_71);
-    let a_73 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_72);
-    let a_74 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_73);
-    let a_75 = xav_push_insts(a_74, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12));
-    let a_76 = xav_push_insts(a_75, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15));
-    let a_77 = xav_push_insts(a_76, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0));
-    let a_78 = xav_gen_r5_ops(ccs, a_77);
-    let a_79 = xav_push_insts(a_78, 21(), 0(".Lfar"));
-    reverse(a_79)
+    let a_67 = xav_push_insts(a_66, 186(0), 186(1), 186(2));
+    let a_68 = xav_push_insts(a_67, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15));
+    let a_69 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_68);
+    let a_70 = xav_push_insts(a_69, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12));
+    let a_71 = xav_push_insts(a_70, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15));
+    let a_72 = xav_push_insts(a_71, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0));
+    let a_73 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_72);
+    let a_74 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_73);
+    let a_75 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_74);
+    let a_76 = xav_push_insts(a_75, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12));
+    let a_77 = xav_push_insts(a_76, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15));
+    let a_78 = xav_push_insts(a_77, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0));
+    let a_79 = xav_gen_r5_ops(ccs, a_78);
+    let a_80 = xav_push_insts(a_79, 21(), 0(".Lfar"));
+    reverse(a_80)
 }
 
 /// Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -692,12 +692,15 @@ def xa_air_v_wb_op_p(opstr):
     return (
         al_equal(opstr, "l.store") or
         (
-            al_equal(opstr, "l.storex") or
+            al_equal(opstr, "l.store.vol") or
             (
-                al_equal(opstr, "l.store.rel") or
+                al_equal(opstr, "l.storex") or
                 (
-                    al_equal(opstr, "l.store.sc") or
-                    (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "v.store")))
+                    al_equal(opstr, "l.store.rel") or
+                    (
+                        al_equal(opstr, "l.store.sc") or
+                        (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "v.store")))
+                    )
                 )
             )
         )
@@ -708,6 +711,7 @@ def xa_air_v_wb_val_ops(opstr, args):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
     rem = (tail(args) if al_truthy(has_ty) else args)
     if (al_equal(opstr, "l.store") or
+        al_equal(opstr, "l.store.vol") or
         al_equal(opstr, "l.store.rel") or
         al_equal(opstr, "l.store.sc") or
         al_equal(opstr, "l.xchg")):
@@ -1895,6 +1899,7 @@ def xa_air_v_step_alloc_insts(insts, i, n, rstk, untagged, valtbl, data_map, fn_
             u2 = (xa_sb_put(xa_air_v_dst_name(head(dsts)), [hdr, {}, prefilled], u1) if pairp(dsts) else u1)
             return xa_air_v_step_alloc_insts(insts, al_wrap((i + 1)), n, rstk, u2, valtbl, data_map, fn_map, priv_p, ordered_vars, emit_p, fn_name, blk_name, e1)
         elif (al_equal(opstr, "l.store") or
+            al_equal(opstr, "l.store.vol") or
             al_equal(opstr, "l.store.rel") or
             al_equal(opstr, "l.store.sc") or
             al_equal(opstr, "l.store.wb")):
@@ -3161,6 +3166,32 @@ def xa_air_m4a_ow_stage(e6):
     e8 = xa_air_m4a_check_pass_all(ow_pos, None, e7)
     return e8
 
+# Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant.
+def xa_air_m4a_mmio_stage(errs):
+    prefix = "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()\n                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) "
+    suffix = " (ret))))"
+    good = [
+        [
+            "volatile-store-and-fence",
+            (prefix + "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)" + suffix)
+        ]
+    ]
+    bad = [
+        ["volatile-val-store-needs-wb", (prefix + "(l.store.vol val dst (i 8) v)" + suffix)],
+        ["io-order-is-not-atomic-order", (prefix + "(l.store.rel i64 p (i 0) n (ord io-rel))" + suffix)],
+        ["fence-has-no-result", (prefix + "(= (u i64) (l.fence) (ord io-acq))" + suffix)],
+        ["mixed-fence-orders", (prefix + "(l.fence io-acq (ord io-seq))" + suffix)],
+        ["fence-does-not-ignore-operand", (prefix + "(l.fence (i 42) (ord io-seq))" + suffix)],
+        ["fence-must-name-order", (prefix + "(l.fence n)" + suffix)],
+        ["volatile-store-has-no-order", (prefix + "(l.store.vol i64 p (i 0) n (ord sc))" + suffix)],
+        [
+            "io-order-cannot-hide",
+            (prefix + "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))" + suffix)
+        ],
+        ["term-has-no-order", (prefix + "(ret (ord io-seq)))))")]
+    ]
+    return xa_air_m4a_check_reject_all(bad, None, xa_air_m4a_check_pass_all(good, None, errs))
+
 # End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 def xa_air_m4a_selftest():
     e0 = xa_air_m4a_check_tc_slots([
@@ -3182,8 +3213,9 @@ def xa_air_m4a_selftest():
         ["efw", 66560]
     ], None)
     e8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(e0))))))
-    if (e8 is None):
+    e9 = xa_air_m4a_mmio_stage(e8)
+    if (e9 is None):
         return [True, "xa-air-m4a-selftest"]
     else:
-        return [None, "xa-air-m4a-selftest", reverse(e8)]
+        return [None, "xa-air-m4a-selftest", reverse(e9)]
 

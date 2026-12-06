@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -806,12 +806,15 @@ function xaAirVWbOpP(opstr) {
   return (
     al_equal(opstr, "l.store") ||
     (
-      al_equal(opstr, "l.storex") ||
+      al_equal(opstr, "l.store.vol") ||
       (
-        al_equal(opstr, "l.store.rel") ||
+        al_equal(opstr, "l.storex") ||
         (
-          al_equal(opstr, "l.store.sc") ||
-          (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "v.store")))
+          al_equal(opstr, "l.store.rel") ||
+          (
+            al_equal(opstr, "l.store.sc") ||
+            (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "v.store")))
+          )
         )
       )
     )
@@ -823,6 +826,7 @@ function xaAirVWbValOps(opstr, args) {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
   const rem = (al_truthy(hasTy) ? tail(args) : args);
   if ((al_equal(opstr, "l.store") ||
+    al_equal(opstr, "l.store.vol") ||
     al_equal(opstr, "l.store.rel") ||
     al_equal(opstr, "l.store.sc") ||
     al_equal(opstr, "l.xchg"))) {
@@ -2127,6 +2131,7 @@ function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, dataMap, fnMa
       const u2 = (pairp(dsts) ? xaSbPut(xaAirVDstName(head(dsts)), [hdr, new Map(), prefilled], u1) : u1);
       return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u2, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
     } else if ((al_equal(opstr, "l.store") ||
+      al_equal(opstr, "l.store.vol") ||
       al_equal(opstr, "l.store.rel") ||
       al_equal(opstr, "l.store.sc") ||
       al_equal(opstr, "l.store.wb"))) {
@@ -3501,6 +3506,33 @@ function xaAirM4aOwStage(e6) {
   return e8;
 }
 
+/** Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant. */
+function xaAirM4aMmioStage(errs) {
+  const prefix = "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()\n                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) ";
+  const suffix = " (ret))))";
+  const good = [
+    [
+      "volatile-store-and-fence",
+      (prefix + "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)" + suffix)
+    ]
+  ];
+  const bad = [
+    ["volatile-val-store-needs-wb", (prefix + "(l.store.vol val dst (i 8) v)" + suffix)],
+    ["io-order-is-not-atomic-order", (prefix + "(l.store.rel i64 p (i 0) n (ord io-rel))" + suffix)],
+    ["fence-has-no-result", (prefix + "(= (u i64) (l.fence) (ord io-acq))" + suffix)],
+    ["mixed-fence-orders", (prefix + "(l.fence io-acq (ord io-seq))" + suffix)],
+    ["fence-does-not-ignore-operand", (prefix + "(l.fence (i 42) (ord io-seq))" + suffix)],
+    ["fence-must-name-order", (prefix + "(l.fence n)" + suffix)],
+    ["volatile-store-has-no-order", (prefix + "(l.store.vol i64 p (i 0) n (ord sc))" + suffix)],
+    [
+      "io-order-cannot-hide",
+      (prefix + "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))" + suffix)
+    ],
+    ["term-has-no-order", (prefix + "(ret (ord io-seq)))))")]
+  ];
+  return xaAirM4aCheckRejectAll(bad, null, xaAirM4aCheckPassAll(good, null, errs));
+}
+
 /** End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases. */
 function xaAirM4aSelftest() {
   const e0 = xaAirM4aCheckTcSlots([
@@ -3522,10 +3554,11 @@ function xaAirM4aSelftest() {
     ["efw", 66560n]
   ], null);
   const e8 = xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))));
-  if ((e8 === null)) {
+  const e9 = xaAirM4aMmioStage(e8);
+  if ((e9 === null)) {
     return [true, "xa-air-m4a-selftest"];
   } else {
-    return [null, "xa-air-m4a-selftest", reverse(e8)];
+    return [null, "xa-air-m4a-selftest", reverse(e9)];
   }
 }
 
