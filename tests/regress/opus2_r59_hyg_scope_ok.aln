@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R59 (Neon R58 HIGH-1) negative space: the new walker scopes (a lambda's inline spec binders and return
+;; guard, a definition's `ensures` and `->` return, struct and ADT field specs) add only the names those positions
+;; really bind, so nested refined lambdas whose aliases call no such name still compile and run in every tier.
+(def pos-p ((n i64)) -> bool (> n 0))
+(type Pos (i64 p (pos-p p)))
+(def f ((x i64)) -> i64
+  (ensures (progn (funcall (lambda ((a Pos)) -> i64 a) 5) t))
+  (+ x 1))
+(def g ((x i64)) -> (i64 q (progn (funcall (lambda ((a Pos)) -> i64 a) q) t)) x)
+(struct Rec (len i64) (tag (i64 t0 (progn (funcall (lambda ((a Pos)) -> i64 a) 3) t))))
+(data Box (Mk (len i64) (tag (i64 t1 (progn (funcall (lambda ((a Pos)) -> i64 a) 4) t)))))
+(def h ((v i64)) -> i64
+  (funcall (lambda ((x (i64 len (progn (funcall (lambda ((a Pos)) -> i64 a) len) t)))) -> i64 (* 2 x)) v))
+(def main () -> (list i64)
+  (list (f 1) (g 6) (rec-tag (make-rec 1 7)) (match (Mk 2 8) ((Mk l w) w)) (h 9)))

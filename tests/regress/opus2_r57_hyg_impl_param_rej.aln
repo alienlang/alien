@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 HIGH-4): alien-eval evaluated an `impl` method's synthesized `requires` in its parameter scope
+;; with no capture check, so the caller's `even-p` argument accepted the odd 3 as "Even" under --check-contracts. The
+;; evaluator now rejects the capture with the compiler's exact diagnostic. (Since R61 a refined trait parameter is
+;; checked at the trait itself, `opus2_r61_trait_r2_rej`, so the trait here declares the base type `i64`.)
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 n (even-p n)))
+(trait (Tr a) (go ((s a) (y i64) (even-p (fn (i64) bool))) -> i64))
+(impl (Tr i64) (def go ((s i64) (y Even) (even-p (fn (i64) bool))) -> i64 (+ s y)))
+(def main () -> i64 (go 1 3 (lambda ((n i64)) -> bool t)))
