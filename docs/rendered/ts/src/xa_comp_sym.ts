@@ -154,14 +154,18 @@ export function xaSymWdContNodeP(tp: unknown): unknown {
   return (
     pairp(tp)
       ? (
-        al_truthy(xaProperListP(tp))
+        (al_equal(head(tp), "g") || al_equal(head(tp), "m"))
           ? (
-            (xaListLen(tp) >= 3n)
+            pairp(tail(tp))
               ? (
-                (al_equal(head(tp), "g") || al_equal(head(tp), "m"))
+                pairp(tail(tail(tp)))
                   ? (
-                    stringp(nth(1n, tp))
-                      ? (al_truthy(xaSymWdCtorP(nth(1n, tp))) ? pairp(nth(2n, tp)) : null)
+                    al_truthy(xaProperListP(tp))
+                      ? (
+                        stringp(nth(1n, tp))
+                          ? (al_truthy(xaSymWdCtorP(nth(1n, tp))) ? pairp(nth(2n, tp)) : null)
+                          : null
+                      )
                       : null
                   )
                   : null
@@ -178,11 +182,7 @@ export function xaSymWdContNodeP(tp: unknown): unknown {
 export function xaSymWdOptNodeP(tp: unknown): unknown {
   return (
     pairp(tp)
-      ? (
-        al_truthy(xaProperListP(tp))
-          ? (al_bool((xaListLen(tp) >= 2n)) && al_equal(head(tp), "?"))
-          : null
-      )
+      ? (al_equal(head(tp), "?") ? (pairp(tail(tp)) ? xaProperListP(tp) : null) : null)
       : null
   );
 }
@@ -192,8 +192,8 @@ export function xaSymWdValuesNodeP(tp: unknown): unknown {
   return (
     pairp(tp)
       ? (
-        al_truthy(xaProperListP(tp))
-          ? (al_bool((xaListLen(tp) >= 2n)) && (al_equal(head(tp), "values") && pairp(nth(1n, tp))))
+        al_equal(head(tp), "values")
+          ? (pairp(tail(tp)) ? (al_truthy(xaProperListP(tp)) ? pairp(nth(1n, tp)) : null) : null)
           : null
       )
       : null

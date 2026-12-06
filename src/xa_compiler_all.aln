@@ -13131,37 +13131,18 @@
     m
     (xa-air-v-set-del-dsts (cdr dsts) (xa-air-v-set-del (xa-air-v-dst-name (car dsts)) m))))
 
-;; Merges keys from the first map into an accumulator map during verifier set union.
-(def xa-air-v-set-union-loop (keys m1 acc)
-  (if (null keys)
-    acc
-    (let* ((k (car keys))
-           (h (xa-sb-get k m1)))
-      (if (null h)
-        (xa-air-v-set-union-loop (cdr keys) m1 acc)
-        (xa-air-v-set-union-loop (cdr keys) m1 (xa-sb-put k (cdr h) acc))))))
-
-;; Inserts only keys absent from the accumulator map so first-map values win on union.
-(def xa-air-v-set-union-missing-loop (keys m2 acc)
-  (if (null keys)
-    acc
-    (let ((k (car keys)))
-      (if (xa-sb-has-p k acc)
-        (xa-air-v-set-union-missing-loop (cdr keys) m2 acc)
-        (let ((h (xa-sb-get k m2)))
-          (if (null h)
-            (xa-air-v-set-union-missing-loop (cdr keys) m2 acc)
-            (xa-air-v-set-union-missing-loop (cdr keys) m2 (xa-sb-put k (cdr h) acc))))))))
-
-;; Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
+;; Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+;; (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
 (def xa-air-v-set-union (m1 m2 ordered-keys)
   (cond
     ((or (null m1) (fx= (map-len m1) 0)) (if (null m2) (map) m2))
-    ((or (null m2) (fx= (map-len m2) 0)) m1)
-    ((fx<= (map-len m1) (map-len m2))
-     (xa-air-v-set-union-loop (map-keys m1) m1 m2))
-    (t
-     (xa-air-v-set-union-missing-loop (map-keys m2) m2 m1))))
+    ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
+    ((and (fx>= (map-len m1) (map-len m2)) (xa-air-v-set-keys-sub-p m2 m1)) m1)
+    (t (map-merge m2 m1))))
+
+;; True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+(def xa-air-v-set-keys-sub-p (m1 m2)
+  (or (eq m1 m2) (fx= (map-len (map-merge m2 m1)) (map-len m2))))
 
 ;; Retains keys present in both maps while keeping values from the first map.
 (def xa-air-v-set-inter-loop (keys m1 m2 acc)
@@ -13173,24 +13154,16 @@
         (xa-air-v-set-inter-loop (cdr keys) m1 m2 (xa-sb-put k (cdr h1) acc))
         (xa-air-v-set-inter-loop (cdr keys) m1 m2 acc)))))
 
-;; Computes the intersection of two map-backed verifier sets by scanning the smaller map.
+;; Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+;; all lie in `m2`, else a scan of the smaller map's keys.
 (def xa-air-v-set-inter (m1 m2 ordered-keys)
   (cond
     ((or (null m1) (fx= (map-len m1) 0)) (map))
     ((or (null m2) (fx= (map-len m2) 0)) (map))
     ((fx<= (map-len m1) (map-len m2))
-     (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map)))
+     (if (xa-air-v-set-keys-sub-p m1 m2) m1 (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map))))
     (t
      (xa-air-v-set-inter-loop (map-keys m2) m1 m2 (map)))))
-
-;; Checks whether every key present in the first map also exists in the second.
-(def xa-air-v-set-subset-loop (keys m1 m2)
-  (if (null keys)
-    t
-    (let ((k (car keys)))
-      (if (and (xa-sb-has-p k m1) (not (xa-sb-has-p k m2)))
-        nil
-        (xa-air-v-set-subset-loop (cdr keys) m1 m2)))))
 
 ;; Tests set equality between two map-backed sets via cardinality and key containment.
 (def xa-air-v-set-eq-p (m1 m2 ordered-keys)
@@ -13199,7 +13172,7 @@
     (cond
       ((not (fx= n1 n2)) nil)
       ((fx= n1 0) t)
-      (t (xa-air-v-set-subset-loop (map-keys m1) m1 m2)))))
+      (t (xa-air-v-set-keys-sub-p m1 m2)))))
 
 ;; True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 ;; `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
@@ -110866,26 +110839,25 @@ oF U2 ^ !oF0 xA8w
     (let ((k (car ks)))
       (xa-air-opt-l-sbpos-map-inter-loop (cdr ks) other (if (has other k) (put acc k t) acc)))))
 
-;; Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+;; True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+(def xa-air-opt-l-sbpos-sub-p (m1 m2)
+  (or (eq m1 m2) (fx= (map-len (map-merge m2 m1)) (map-len m2))))
+
+;; Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+;; the result as is; otherwise the smaller map's keys are scanned.
 (def xa-air-opt-l-sbpos-map-inter (m1 m2)
   (let ((n1 (map-len m1))
         (n2 (map-len m2)))
     (cond
+      ((eq m1 m2) m1)
       ((or (fx= n1 0) (fx= n2 0)) (map))
-      ((fx<= n1 n2) (xa-air-opt-l-sbpos-map-inter-loop (map-keys m1) m2 (map)))
+      ((fx<= n1 n2) (if (xa-air-opt-l-sbpos-sub-p m1 m2) m1 (xa-air-opt-l-sbpos-map-inter-loop (map-keys m1) m2 (map))))
+      ((xa-air-opt-l-sbpos-sub-p m2 m1) m2)
       (t (xa-air-opt-l-sbpos-map-inter-loop (map-keys m2) m1 (map))))))
-
-;; True when every key in `ks` is present in `other`.
-(def xa-air-opt-l-sbpos-keys-in-p (ks other)
-  (cond
-    ((null ks) t)
-    ((not (has other (car ks))) nil)
-    (t (xa-air-opt-l-sbpos-keys-in-p (cdr ks) other))))
 
 ;; True when two boolean fact maps contain the exact same key set.
 (def xa-air-opt-l-sbpos-map-eq-p (m1 m2)
-  (and (fx= (map-len m1) (map-len m2))
-       (xa-air-opt-l-sbpos-keys-in-p (map-keys m1) m2)))
+  (and (fx= (map-len m1) (map-len m2)) (xa-air-opt-l-sbpos-sub-p m1 m2)))
 
 ;; Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
 (def xa-air-opt-l-sbpos-bot ()
@@ -110894,7 +110866,7 @@ oF U2 ^ !oF0 xA8w
 ;; Lattice meet of two dataflow states (`'top` is the identity element).
 (def xa-air-opt-l-sbpos-meet (s1 s2)
   (cond
-    ((eq s1 'top) s2)
+    ((or (eq s1 'top) (eq s1 s2)) s2)
     ((eq s2 'top) s1)
     (t
      (list (and (nth 0 s1) (nth 0 s2))
@@ -110968,7 +110940,11 @@ oF U2 ^ !oF0 xA8w
            (pt (xa-air-v-param-type p))
            (ok (or (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
                    (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-fix)))
-           (nf (if ok (put cur-fix pn t) (if (has cur-fix pn) (del cur-fix pn) cur-fix))))
+           (nf
+             (cond
+               (ok (put cur-fix pn t))
+               ((has cur-fix pn) (del cur-fix pn))
+               (t cur-fix))))
       (xa-air-opt-l-sbpos-bind-params-loop (cdr params) (cdr eargs) old-fix nf))))
 
 ;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
@@ -111248,11 +111224,11 @@ oF U2 ^ !oF0 xA8w
 
 ;; True when any instruction in `insts[i..n)` references SSA name `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-insts-use2-p (insts i n v1 v2)
-  (if (fx>= i n)
-    nil
-    (if (xa-air-opt-l-sbpos-ops-use2-p (xa-air-inst-args (vec-ref insts i)) v1 v2)
-      t
-      (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-opt-l-sbpos-ops-use2-p (xa-air-inst-args (vec-ref insts i)) v1 v2)
+     t)
+    (t (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
 
 ;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-entries-hit-p (es pfx pn v1 v2)
@@ -111266,11 +111242,11 @@ oF U2 ^ !oF0 xA8w
 
 ;; True when any instruction in `insts[i..n)` defines a name hitting `pfx`/`v1`/`v2`.
 (def- xa-air-opt-l-sbpos-insts-def-hit-p (insts i n pfx pn v1 v2)
-  (if (fx>= i n)
-    nil
-    (if (xa-air-opt-l-sbpos-entries-hit-p (xa-air-inst-dsts (vec-ref insts i)) pfx pn v1 v2)
-      t
-      (xa-air-opt-l-sbpos-insts-def-hit-p insts (fx+ i 1) n pfx pn v1 v2))))
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-opt-l-sbpos-entries-hit-p (xa-air-inst-dsts (vec-ref insts i)) pfx pn v1 v2)
+     t)
+    (t (xa-air-opt-l-sbpos-insts-def-hit-p insts (fx+ i 1) n pfx pn v1 v2))))
 
 ;; True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
 (def- xa-air-opt-l-sbpos-ssa-clash-p (blocks i nb pfx pn v1 v2)
@@ -111285,17 +111261,18 @@ oF U2 ^ !oF0 xA8w
 
 ;; True when any block other than `skip-b` references `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-used-other-p (blocks i nb skip-b v1 v2)
-  (if (fx>= i nb)
-    nil
-    (if (fx= i skip-b)
-      (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2)
-      (let* ((blk (vec-ref blocks i))
-             (insts (xa-air-blk-insts blk))
-             (term (xa-air-blk-term blk)))
-        (if (or (xa-air-opt-l-sbpos-insts-use2-p insts 0 (vec-len insts) v1 v2)
-                (and (not (null term)) (xa-air-opt-l-sbpos-ops-use2-p (xa-air-term-args term) v1 v2)))
-          t
-          (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))))))
+  (cond
+    ((fx>= i nb) nil)
+    ((fx= i skip-b)
+     (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))
+    (t
+     (let* ((blk (vec-ref blocks i))
+            (insts (xa-air-blk-insts blk))
+            (term (xa-air-blk-term blk)))
+       (if (or (xa-air-opt-l-sbpos-insts-use2-p insts 0 (vec-len insts) v1 v2)
+               (and (not (null term)) (xa-air-opt-l-sbpos-ops-use2-p (xa-air-term-args term) v1 v2)))
+         t
+         (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))))))
 
 ;; Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.
 (def- xa-air-opt-l-sbpos-lead-gated-call-p (insts i n)
@@ -116222,10 +116199,52 @@ oF U2 ^ !oF0 xA8w
 ;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
 ;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
 (def xa-air-opt-gvn-filter-pure (pm)
-  (let ((m (vec-ref pm 0)))
-    (if (fx= (map-len m) 0)
-      pm
-      (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty)))))
+  (if (fx= (map-len (vec-ref pm 0)) 0) pm (xa-air-opt-gvn-av-of (xa-air-opt-gvn-av-safe pm))))
+
+;; GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+;; (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+(def xa-air-opt-gvn-av-of (spm)
+  (vec (vec-ref spm 0) (vec-ref spm 1) (vec-ref spm 2) spm))
+
+;; The empty GVN availability state.
+(def xa-air-opt-gvn-av-empty ()
+  (xa-air-opt-gvn-av-of (xa-air-opt-pmap-empty)))
+
+;; True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
+(def xa-air-opt-gvn-safe-p (key ent)
+  (and (not (null ent)) (not (xa-air-opt-gvn-key-mem-p key)) (xa-air-opt-gvn-entry-safe-across-call-p ent)))
+
+;; Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
+(def xa-air-opt-gvn-av-safe (av)
+  (let ((m (vec-ref av 0)))
+    (cond
+      ((fx> (vec-len av) 3) (vec-ref av 3))
+      ((fx= (map-len m) 0) av)
+      (t (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty))))))
+
+;; Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+(def xa-air-opt-gvn-av-add (av key ent)
+  (let ((f (xa-air-opt-pmap-add av key ent))
+        (s (xa-air-opt-gvn-av-safe av)))
+    (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
+      (cond
+        ((not (xa-air-opt-gvn-safe-p key ent)) s)
+        ((eq (vec-ref s 0) (vec-ref av 0)) f)
+        (t (xa-air-opt-pmap-add s key ent))))))
+
+;; Inserts an entry into a GVN state only when its key is absent.
+(def xa-air-opt-gvn-av-put (av key ent)
+  (if (has (vec-ref av 0) key) av (xa-air-opt-gvn-av-add av key ent)))
+
+;; Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+;; subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+(def xa-air-opt-gvn-av-inter (a1 a2)
+  (let ((f (xa-air-opt-pmap-inter a1 a2)))
+    (cond
+      ((eq f a1) a1)
+      ((fx= (vec-ref f 2) 0) (xa-air-opt-gvn-av-empty))
+      (t (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
+           (xa-air-opt-pmap-inter (xa-air-opt-gvn-av-safe a1) (xa-air-opt-gvn-av-safe a2)))))))
 
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
@@ -116306,7 +116325,7 @@ oF U2 ^ !oF0 xA8w
                                (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                                (t nil))))
                ;; Availability entries are always non-nil; don't probe the same key twice.
-               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-pmap-add av key (xa-air-opt-gvn-def dst facts)) av)
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-gvn-av-add av key (xa-air-opt-gvn-def dst facts)) av)
                  subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl)))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
@@ -116322,7 +116341,7 @@ oF U2 ^ !oF0 xA8w
         (if (null truth)
           av
           (let* ((def (get (vec-ref av 0) key))
-                 (av1 (xa-air-opt-pmap-put av (cat "?" key) (list (car def) (nth 1 def) (nth 2 def) truth)))
+                 (av1 (xa-air-opt-gvn-av-put av (cat "?" key) (list (car def) (nth 1 def) (nth 2 def) truth)))
                  (nkey (xa-air-opt-gvn-neg-key key)))
             (if (null nkey)
               av1
@@ -116330,7 +116349,7 @@ oF U2 ^ !oF0 xA8w
                      ;; A precomputed complement has its own SSA definition. Otherwise retain the branch's provenance
                      ;; so later recomputation of the complement can still fold.
                      (origin (if (null ndef) def ndef)))
-                (xa-air-opt-pmap-put av1 (cat "?" nkey)
+                (xa-air-opt-gvn-av-put av1 (cat "?" nkey)
                   (list (car origin) (nth 1 origin) (nth 2 origin)
                     (if (eq truth 'true) 'false 'true)))))))))))
 
@@ -116341,17 +116360,17 @@ oF U2 ^ !oF0 xA8w
     av
     (let ((state (get exit-m (car preds))))
       (if (null state)
-        (xa-air-opt-pmap-empty)
+        (xa-air-opt-gvn-av-empty)
         (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname
-          (xa-air-opt-pmap-inter av (xa-air-opt-gvn-in-edge state bname)))))))
+          (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
 
 ;; Starts handler or loop-entry paths without facts not proven on each incoming edge.
 (def xa-air-opt-gvn-in (preds exit-m bname)
   (if (not (pairp preds))
-    (xa-air-opt-pmap-empty)
+    (xa-air-opt-gvn-av-empty)
     (let ((state (get exit-m (car preds))))
       (if (null state)
-        (xa-air-opt-pmap-empty)
+        (xa-air-opt-gvn-av-empty)
         (let ((av0 (xa-air-opt-gvn-in-edge state bname)))
           (if (null (cdr preds))
             av0
@@ -221567,19 +221586,22 @@ oF U2 ^ !oF0 xA8w
         ((and (not (stringp d)) (null (xa-gtyp-het-closed-p (list d) subst 0))) (cons 'bad hn))
         (t (cons (cons d hds) (fx+ hn 1)))))))
 
-;; One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
-(def xa-gtyp-quote-join1 (acc hasany val dyn)
-  (let* ((subst (car dyn))
-         (d2 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref val subst)))))
+;; Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined.
+(def xa-gtyp-quote-wd (val subst)
+  (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref val subst))))
+
+;; One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+;; `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+(def xa-gtyp-quote-join1 (acc hasany d2 dyn)
+  (let ((subst (car dyn)))
     (cond
       ((eq acc 'init) (list d2 (null d2) dyn))
-      ((equal acc "__het__") (list "__het__" hasany dyn))
       ((equal d2 "__err__") (list acc hasany dyn))
       ((equal acc "__err__") (list d2 hasany dyn))
       ((null d2) (list acc t dyn))
       ((null acc) (list d2 t dyn))
       (t
-       (let ((d1 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref acc subst)))))
+       (let ((d1 (xa-gtyp-quote-wd acc subst)))
          (cond
            ((and (equal d1 "nil") (equal d2 "nil")) (list "nil" hasany dyn))
            ((equal d1 "nil") (list (xa-gtyp-mk-opt-k d2 t) hasany dyn))
@@ -221631,7 +221653,7 @@ oF U2 ^ !oF0 xA8w
           (cond
             ((not (eq flat 'fallback)) (xa-gtyp-quote-cont flat kstk dyn))
             ((xa-proper-list-p qv)
-             (xa-gtyp-quote-eval (car qv) (cons (list 3 'init nil nil 0 (cdr qv)) kstk) dyn))
+             (xa-gtyp-quote-eval (car qv) (cons (list 3 'init nil nil 0 (cdr qv) nil) kstk) dyn))
             (t
              (xa-gtyp-quote-eval (car qv) (cons (list 1 (cdr qv)) kstk) dyn)))))))
     ((vecp qv) (xa-gtyp-quote-cont "vec" kstk dyn))
@@ -221656,6 +221678,75 @@ oF U2 ^ !oF0 xA8w
     ((null (xa-gtyp-het-closed-p (list (car xs)) subst 0)) nil)
     (t (xa-gtyp-quote-close-hds (cdr xs) subst))))
 
+;; Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+;; next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+(def xa-gtyp-quote-elem-next (acc hasany nhds nhn todo rem dyn nrm)
+  (if (null todo)
+    (xa-gtyp-quote-cont
+      (cond
+        ((equal acc "__err__") (list "g" "list" (list (list "uv" (cdr dyn)))))
+        ((or hasany (null acc)) "list")
+        (t (list "g" "list" (list acc))))
+      rem
+      (if (equal acc "__err__") (cons (car dyn) (+ (cdr dyn) 1)) dyn))
+    (xa-gtyp-quote-eval (car todo) (cons (list 3 acc hasany nhds nhn (cdr todo) nrm) rem) dyn)))
+
+;; Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+;; type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+;; substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+(def xa-gtyp-quote-cont-elem (fr rem val dyn)
+  (let* ((acc (nth 1 fr))
+         (hasany (nth 2 fr))
+         (hds (nth 3 fr))
+         (hn (nth 4 fr))
+         (todo (nth 5 fr))
+         (nrm (nth 6 fr))
+         (was-het (equal acc "__het__"))
+         (sval (if (or (eq acc 'init) was-het (null val)) nil (xa-gtyp-strip-vec-tp val))))
+    (if (and (not (null sval)) (equal sval acc))
+      (let ((hr (if (or (eq hds 'bad) (xa-gtyp-or-member-p val hds))
+                  (cons hds hn)
+                  (xa-gtyp-quote-add-hds-raw val (car dyn) hds hn))))
+        (xa-gtyp-quote-elem-next acc hasany (car hr) (cdr hr) todo rem dyn nrm))
+      (let* ((subst (car dyn))
+             (d2 (if was-het nil (xa-gtyp-quote-wd val subst))))
+        (if (and (not was-het) (not (eq acc 'init)) (not (null acc)) (not (equal acc "__err__")) (equal d2 acc)
+                 (or (and (pairp nrm) (eq (car nrm) subst)) (equal (xa-gtyp-quote-wd acc subst) acc)))
+          (let ((hr (xa-gtyp-quote-add-hds-raw val subst hds hn)))
+            (xa-gtyp-quote-elem-next acc hasany (car hr) (cdr hr) todo rem dyn (list subst)))
+          (xa-gtyp-quote-join-elem acc hasany hds hn todo rem val dyn
+            (if was-het (list "__het__" hasany dyn) (xa-gtyp-quote-join1 acc hasany d2 dyn))))))))
+
+;; Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+;; and finishes the list type or evaluates the next element.
+(def xa-gtyp-quote-join-elem (acc hasany hds hn todo rem val dyn jr)
+  (let* ((was-het (equal acc "__het__"))
+         (nacc (nth 0 jr))
+         (nhasany (nth 1 jr))
+         (dyn1 (nth 2 jr))
+         (hr (if (equal nacc "__het__")
+               (let ((h0 (if (or was-het (eq hds 'bad) (xa-gtyp-quote-close-hds hds (car dyn1))) hds 'bad)))
+                 (xa-gtyp-quote-add-hds val (car dyn1) h0 hn))
+               (xa-gtyp-quote-add-hds-raw val (car dyn1) hds hn)))
+         (nhds (car hr))
+         (nhn (cdr hr)))
+    (cond
+      ((and (equal nacc "__het__") (eq nhds 'bad))
+       (xa-gtyp-quote-cont (list "h" "list") rem dyn1))
+      ((null todo)
+       (cond
+         ((equal nacc "__het__")
+          (xa-gtyp-quote-cont (list "h" "list" (reverse nhds)) rem dyn1))
+         ((equal nacc "__err__")
+          (let ((gid (cdr dyn1)))
+            (xa-gtyp-quote-cont (list "g" "list" (list (list "uv" gid))) rem (cons (car dyn1) (+ gid 1)))))
+         ((or nhasany (null nacc))
+          (xa-gtyp-quote-cont "list" rem dyn1))
+         (t
+          (xa-gtyp-quote-cont (list "g" "list" (list nacc)) rem dyn1))))
+      (t
+       (xa-gtyp-quote-eval (car todo) (cons (list 3 nacc nhasany nhds nhn (cdr todo) nil) rem) dyn1)))))
+
 ;; Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types.
 (def xa-gtyp-quote-cont (val kstk dyn)
   (if (null kstk)
@@ -221664,55 +221755,7 @@ oF U2 ^ !oF0 xA8w
            (rem (cdr kstk))
            (kind (car fr)))
       (cond
-        ((equal kind 3)
-         (let* ((acc (nth 1 fr))
-                (hasany (nth 2 fr))
-                (hds (nth 3 fr))
-                (hn (nth 4 fr))
-                (todo (nth 5 fr))
-                (sval (if (or (eq acc 'init) (equal acc "__het__") (null val)) nil (xa-gtyp-strip-vec-tp val))))
-           (if (and (not (null sval)) (equal sval acc))
-             (let* ((hr (if (or (eq hds 'bad) (xa-gtyp-or-member-p val hds))
-                          (cons hds hn)
-                          (xa-gtyp-quote-add-hds-raw val (car dyn) hds hn)))
-                    (nhds (car hr))
-                    (nhn (cdr hr)))
-               (if (null todo)
-                 (xa-gtyp-quote-cont
-                   (cond
-                     ((equal acc "__err__") (list "g" "list" (list (list "uv" (cdr dyn)))))
-                     ((or hasany (null acc)) "list")
-                     (t (list "g" "list" (list acc))))
-                   rem
-                   (if (equal acc "__err__") (cons (car dyn) (+ (cdr dyn) 1)) dyn))
-                 (xa-gtyp-quote-eval (car todo) (cons (list 3 acc hasany nhds nhn (cdr todo)) rem) dyn)))
-             (let* ((was-het (equal acc "__het__"))
-                    (jr (xa-gtyp-quote-join1 acc hasany val dyn))
-                    (nacc (nth 0 jr))
-                    (nhasany (nth 1 jr))
-                    (dyn1 (nth 2 jr))
-                    (hr (if (equal nacc "__het__")
-                          (let ((h0 (if (or was-het (eq hds 'bad) (xa-gtyp-quote-close-hds hds (car dyn1))) hds 'bad)))
-                            (xa-gtyp-quote-add-hds val (car dyn1) h0 hn))
-                          (xa-gtyp-quote-add-hds-raw val (car dyn1) hds hn)))
-                    (nhds (car hr))
-                    (nhn (cdr hr)))
-               (cond
-                 ((and (equal nacc "__het__") (eq nhds 'bad))
-                  (xa-gtyp-quote-cont (list "h" "list") rem dyn1))
-                 ((null todo)
-                  (cond
-                    ((equal nacc "__het__")
-                     (xa-gtyp-quote-cont (list "h" "list" (reverse nhds)) rem dyn1))
-                    ((equal nacc "__err__")
-                     (let ((gid (cdr dyn1)))
-                       (xa-gtyp-quote-cont (list "g" "list" (list (list "uv" gid))) rem (cons (car dyn1) (+ gid 1)))))
-                    ((or nhasany (null nacc))
-                     (xa-gtyp-quote-cont "list" rem dyn1))
-                    (t
-                     (xa-gtyp-quote-cont (list "g" "list" (list nacc)) rem dyn1))))
-                 (t
-                  (xa-gtyp-quote-eval (car todo) (cons (list 3 nacc nhasany nhds nhn (cdr todo)) rem) dyn1)))))))
+        ((equal kind 3) (xa-gtyp-quote-cont-elem fr rem val dyn))
         ((equal kind 0)
          (let* ((ctor (nth 1 fr))
                 (ndone (cons val (nth 2 fr)))
@@ -242094,19 +242137,19 @@ oF U2 ^ !oF0 xA8w
 ;; widening may descend into. Only the argument list is rewritten; the tag, the constructor name and any
 ;; trailing per-slot literal metadata are copied verbatim, so no name slot can be mistaken for a type.
 (def xa-sym-wd-cont-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 3)
-    (or (equal (car tp) "g") (equal (car tp) "m"))
+  (and (pairp tp) (or (equal (car tp) "g") (equal (car tp) "m"))
+    (pairp (cdr tp)) (pairp (cdr (cdr tp))) (xa-proper-list-p tp)
     (stringp (nth 1 tp))
     (xa-sym-wd-ctor-p (nth 1 tp))
     (pairp (nth 2 tp))))
 
 ;; Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
 (def xa-sym-wd-opt-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "?")))
+  (and (pairp tp) (equal (car tp) "?") (pairp (cdr tp)) (xa-proper-list-p tp)))
 
 ;; Tests whether a type term is a multi-value `("values" (T ...) ...)` node, whose slots are covariant.
 (def xa-sym-wd-values-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "values")
+  (and (pairp tp) (equal (car tp) "values") (pairp (cdr tp)) (xa-proper-list-p tp)
     (pairp (nth 1 tp))))
 
 ;; Explicit-stack pre-scan over exactly the nodes the rewriter descends into, so a term that would not change
@@ -253295,10 +253338,80 @@ oF U2 ^ !oF0 xA8w
         (xa-append-fast (reverse (cons (list '__xa_mod_priv_meta (nth 1 f) authcounts) acc)) (cdr forms))
         (xa-mod-update-privmeta (cdr forms) authcounts (cons f acc))))))
 
+;; Builtins the O(1) table dispatchers of xa-umac-tbl-fns call beyond the original string-scan ones.
+(def xa-umac-tbl-deps ()
+  (list "map-put" "map-get" "map-has" "make-map" "nth" "list" "cons" "car" "cdr" "null" "fx>=" "fx<" "fx>" "fx+"
+    "string-find" "sub" "cat"))
+
+;; True when no macro-time helper form of `helpers` defines a function named like a builtin of xa-umac-tbl-deps: the
+;; helpers share the sandbox bundle's namespace, so a shadowed builtin keeps the original string-scan dispatchers.
+(def xa-umac-tbl-fast-p (helpers)
+  (if (null helpers)
+    t
+    (let* ((f (car helpers))
+           (hn (if (and (pairp f) (symbolp (car f)) (not (null (car f))) (pairp (cdr f))) (string-downcase (str (car f))) ""))
+           (hd (if (equal hn "") nil (xa-def-hdr-name (nth 1 f))))
+           (nm (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) nil)))
+      (if (and (not (null nm)) (xa-umac-tbl-any-dep-p (xa-mres-form-names hn f nm)))
+        nil
+        (xa-umac-tbl-fast-p (cdr helpers))))))
+
+;; True when any name of `names` is one of xa-umac-tbl-deps.
+(def xa-umac-tbl-any-dep-p (names)
+  (cond
+    ((null names) nil)
+    ((xa-sym-str-member-p (car names) (xa-umac-tbl-deps)) t)
+    (t (xa-umac-tbl-any-dep-p (cdr names)))))
+
+;; The walker's lookup dispatchers. With `fast-p`: literal `__xam_ptbl`/`__xam_mtbl`/`__xam_rtbl`/`__xam_ral` data,
+;; `__xam_tables` (three maps each batch builds once into slot 0 of its gensym-owner map via `__xam_gm0`) and O(1)
+;; `__xam_priv_mod`, `__xam_mac_mod` and `__xam_mres_sym` (names holding a newline or tab keep the string scan, so
+;; results are identical). Without it, the original string-scan dispatchers and identity `__xam_gm0`/`__xam_mm`.
+(def xa-umac-tbl-fns (pstr mstr mtbl fast-p)
+  (if fast-p
+    (xa-umac-tbl-fns-fast pstr mstr mtbl)
+    (list
+      '(def __xam_gm0 (gm) gm)
+      '(def __xam_mm (m gm) m)
+      (list 'def '__xam_priv_mod '(s gm) (if (equal (len pstr) 0) nil (list '__xam_tbl_get pstr 's)))
+      (list 'def '__xam_mac_mod '(h gm) (if (equal (len mstr) 0) nil (list '__xam_tbl_get mstr 'h)))
+      (list 'def '__xam_mres_sym '(m s)
+        (if (equal (len (car mtbl)) 0)
+          nil
+          (list 'if (list 'fx< (list 'string-find (car mtbl) (list 'cat "\n" (list 'cat 'm (list 'cat "/" (list 'cat 's "\n"))))
+                                     0)
+                          0)
+                nil
+                (list '__xam_mres_find (list 'cat 'm (list 'cat "/" 's)) (list 'quote (cdr mtbl)))))))))
+
+;; Fast half of xa-umac-tbl-fns: table data, the per-batch map builder and the O(1) dispatchers.
+(def xa-umac-tbl-fns-fast (pstr mstr mtbl)
+  (let* ((rstr (car mtbl))
+         (ral (list 'quote (cdr mtbl)))
+         (q-res (list 'if (list 'fx>= (list 'string-find 'q "\n" 0) 0)
+                  (list 'if (list 'fx< (list 'string-find '(__xam_rtbl) (list 'cat "\n" (list 'cat 'q "\n")) 0) 0)
+                    nil
+                    (list '__xam_mres_find 'q '(__xam_ral)))
+                  '(if (map-has (cdr mm) q) (map-get (cdr mm) q) nil))))
+    (list
+      '(def __xam_gm0 (gm) (map-put gm 0 (__xam_tables)))
+      '(def __xam_mm (m gm) (cons m (nth 2 (map-get gm 0))))
+      (list 'def '__xam_ptbl nil pstr)
+      (list 'def '__xam_mtbl nil mstr)
+      (list 'def '__xam_rtbl nil rstr)
+      (list 'def '__xam_ral nil ral)
+      '(def __xam_tables ()
+         (list (__xam_tbl_map (__xam_ptbl) 0 (make-map)) (__xam_tbl_map (__xam_mtbl) 0 (make-map))
+               (__xam_al_map (__xam_ral) (make-map))))
+      (list 'def '__xam_priv_mod '(s gm) (if (equal (len pstr) 0) nil '(__xam_tbl_lk 0 (__xam_ptbl) s gm)))
+      (list 'def '__xam_mac_mod '(h gm) (if (equal (len mstr) 0) nil '(__xam_tbl_lk 1 (__xam_mtbl) h gm)))
+      (list 'def '__xam_mres_sym '(mm s)
+        (if (equal (len rstr) 0) nil (list 'let (list (list 'q '(cat (car mm) (cat "/" s)))) q-res))))))
+
 ;; Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`,
 ;; `__xam_mac_mod` and `__xam_mres_sym` (over the resolution data `mtbl`, see xa-umac-mres-table) dispatchers,
 ;; consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`.
-(def xa-umac-compile-ready (ready idx fns-acc disp-acc is-acc ids-acc privmap hasauth authcounts pre-mset mmod-acc mtbl)
+(def xa-umac-compile-ready (ready idx fns-acc disp-acc is-acc ids-acc privmap hasauth authcounts pre-mset mmod-acc mtbl fast-p)
   (if (null ready)
     (let* ((is-fn (list 'def '__xam_is (list 'h)
                     (cons 'or (reverse is-acc))))
@@ -253309,19 +253422,8 @@ oF U2 ^ !oF0 xA8w
            (pks (if (null privmap) nil (xa-avl-keys-stk (list privmap) nil)))
            (pstr (if (null pks) "" (xa-umac-priv-pack pks privmap nil)))
            (mstr (if (null mmod-acc) "" (xa-join-rev (cons "\n" mmod-acc))))
-           (pmod-fn (list 'def '__xam_priv_mod (list 's)
-                      (if (equal (len pstr) 0) nil (list '__xam_tbl_get pstr 's))))
-           (mmod-fn (list 'def '__xam_mac_mod (list 'h)
-                      (if (equal (len mstr) 0) nil (list '__xam_tbl_get mstr 'h))))
-           (mres-fn (list 'def '__xam_mres_sym (list 'm 's)
-                      (if (equal (len (car mtbl)) 0)
-                        nil
-                        (list 'if (list 'fx< (list 'string-find (car mtbl) (list 'cat "\n" (list 'cat 'm (list 'cat "/" (list 'cat 's "\n"))))
-                                                   0)
-                                        0)
-                              nil
-                              (list '__xam_mres_find (list 'cat 'm (list 'cat "/" 's)) (list 'quote (cdr mtbl))))))))
-      (cons (xa-append-fast (reverse fns-acc) (list is-fn disp-fn ids-fn pmod-fn mmod-fn mres-fn)) authcounts))
+           (tbl-fns (xa-umac-tbl-fns pstr mstr mtbl fast-p)))
+      (cons (xa-append-fast (reverse fns-acc) (cons is-fn (cons disp-fn (cons ids-fn tbl-fns)))) authcounts))
     (let* ((mf (car ready))
            (mname (string-downcase (str (nth 1 mf))))
            (fn-sym (sym (cat "__xam_m" (str idx))))
@@ -253341,7 +253443,7 @@ oF U2 ^ !oF0 xA8w
            (ownm (if (and (not (null mhit)) (> (cdr mhit) 0)) ownm0 nil))
            (ac2 (if (null ownm) authcounts (xa-avl-put mkey (- (cdr mhit) 1) authcounts)))
            (nmmod (if (null ownm) mmod-acc (cons ownm (cons "\t" (cons mname (cons "\n" mmod-acc)))))))
-      (xa-umac-compile-ready (cdr ready) (+ idx 1) (cons fdef fns-acc) (cons dcl disp-acc) (cons icl is-acc) (cons idcl ids-acc) privmap hasauth ac2 pre-mset nmmod mtbl))))
+      (xa-umac-compile-ready (cdr ready) (+ idx 1) (cons fdef fns-acc) (cons dcl disp-acc) (cons icl is-acc) (cons idcl ids-acc) privmap hasauth ac2 pre-mset nmmod mtbl fast-p))))
 
 ;;; ---- Expansion-site resolution of module macro output ----
 ;;; A module macro's output can name the module's own functions with symbols its definition-time hygiene cannot
@@ -253490,8 +253592,11 @@ oF U2 ^ !oF0 xA8w
       (cons "(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n")
       (cons "(def __xam_ok_bi (sh) (and (fx> (len sh) 7) (equal (sub sh 0 7) \"__xa_b_\") (let ((bn (sub sh 7 (len sh)))) (and (fx< (string-find bn \"|\" 0) 0) (fx>= (string-find \"|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|shm-ring-attach|shm-ring-call|shm-ring-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|\" (cat \"|\" (cat bn \"|\")) 0) 0)))))\n")
       (cons "(def __xam_tbl_get (tbl k) (let* ((pat (cat \"\\n\" (cat k \"\\t\"))) (pos (string-find tbl pat 0))) (if (fx< pos 0) nil (let* ((vs (fx+ pos (string-find (cat pat \"\\n\") \"\\n\" 1))) (ve (string-find tbl \"\\n\" vs))) (if (fx< ve 0) nil (sub tbl vs ve))))))\n")
+      (cons "(def __xam_tbl_map (tbl i mp) (let ((e (string-find tbl \"\\n\" (fx+ i 1)))) (if (fx< e 0) mp (let ((tb (string-find tbl \"\\t\" (fx+ i 1)))) (__xam_tbl_map tbl e (if (or (fx< tb 0) (fx> tb e) (map-has mp (sub tbl (fx+ i 1) tb))) mp (map-put mp (sub tbl (fx+ i 1) tb) (sub tbl (fx+ tb 1) e))))))))\n")
+      (cons "(def __xam_al_map (al mp) (if (null al) mp (__xam_al_map (cdr al) (if (map-has mp (car (car al))) mp (map-put mp (car (car al)) (cdr (car al)))))))\n")
+      (cons "(def __xam_tbl_lk (slot tbl k gm) (if (or (fx>= (string-find k \"\\n\" 0) 0) (fx>= (string-find k \"\\t\" 0) 0)) (__xam_tbl_get tbl k) (let ((mp (nth slot (map-get gm 0)))) (if (map-has mp k) (map-get mp k) nil))))\n")
       (cons "(def __xam_sym_in_l (stk target) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) target) t (__xam_sym_in_l rem target))) ((pairp x) (__xam_sym_in_l (cons (car x) (cons (cdr x) rem)) target)) ((vecp x) (__xam_sym_in_l (__xam_push_vec x 0 (len x) rem) target)) (t (__xam_sym_in_l rem target))))))\n")
-      (cons "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((let ((pm (__xam_priv_mod s))) (and (not (null pm)) (not (equal pm (__xam_mac_mod hn))) (null (__xam_sym_in_l (list args) s)))) (let ((pm (__xam_priv_mod s))) (error (cat \"Module error: symbol \" (cat (sub s (fx+ (len pm) 1) (len s)) (cat \" is not exported by module \" pm)))))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (__xam_ok_bi sh)))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) ((or (null x) (numberp x) (f64p x) (stringp x)) (__xam_chk_out_l rem args mid am hn gm)) (t (error (cat \"Macro output cannot contain a value with no source syntax: \" (format-sexp x))))))))\n")
+      (cons "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((let ((pm (__xam_priv_mod s gm))) (and (not (null pm)) (not (equal pm (__xam_mac_mod hn gm))) (null (__xam_sym_in_l (list args) s)))) (let ((pm (__xam_priv_mod s gm))) (error (cat \"Module error: symbol \" (cat (sub s (fx+ (len pm) 1) (len s)) (cat \" is not exported by module \" pm)))))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (__xam_ok_bi sh)))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) ((or (null x) (numberp x) (f64p x) (stringp x)) (__xam_chk_out_l rem args mid am hn gm)) (t (error (cat \"Macro output cannot contain a value with no source syntax: \" (format-sexp x))))))))\n")
       (cons "(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n")
       (cons "(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n")
       (cons "(def __xam_has_mac (x) (__xam_has_loop (list x)))\n")
@@ -253511,9 +253616,9 @@ oF U2 ^ !oF0 xA8w
       (cons "(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n")
       (cons "(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n")
       (cons "(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n")
-      (cons "(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (__xam_mres_out (car cr) hn lex) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (let ((aft (cdr args)) (blex (__xam_bind_ps (car args) lex))) (if (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) \"->\") (pairp (cdr aft))) (__xam_ev_list (cdr (cdr aft)) blex mid tot (cons (list 1 (list hd (car args) (car aft) (nth 1 aft))) kstk)) (__xam_ev_list aft blex mid tot (cons (list 1 (list hd (car args))) kstk)))) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n")
+      (cons "(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (__xam_mres_out (car cr) hn lex (cdr cr)) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (let ((aft (cdr args)) (blex (__xam_bind_ps (car args) lex))) (if (and (pairp aft) (symbolp (car aft)) (equal (str (car aft)) \"->\") (pairp (cdr aft))) (__xam_ev_list (cdr (cdr aft)) blex mid tot (cons (list 1 (list hd (car args) (car aft) (nth 1 aft))) kstk)) (__xam_ev_list aft blex mid tot (cons (list 1 (list hd (car args))) kstk)))) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n")
       (cons "(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) ((fx= k 17) (__xam_qq_vec (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n")
-      (cons "(def __xam_exp_top_mac (f step mid tot lex) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let* ((hn (string-downcase (str (car f)))) (cr (__xam_chk_out (__xam_call hn (cdr f) mid) (cdr f) mid hn (cdr tot)))) (__xam_exp_top_mac (__xam_mres_out (car cr) hn lex) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) lex)))) (list f mid tot)))\n")
+      (cons "(def __xam_exp_top_mac (f step mid tot lex) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let* ((hn (string-downcase (str (car f)))) (cr (__xam_chk_out (__xam_call hn (cdr f) mid) (cdr f) mid hn (cdr tot)))) (__xam_exp_top_mac (__xam_mres_out (car cr) hn lex (cdr cr)) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) lex)))) (list f mid tot)))\n")
       (cons "(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n")
       (cons "(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n")
       (cons "(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n")
@@ -253525,7 +253630,7 @@ oF U2 ^ !oF0 xA8w
       (cons "(def __xam_lsl (s i acc) (let ((j (string-find s \"/\" i))) (if (fx< j 0) acc (__xam_lsl s (fx+ j 1) j))))\n")
       (cons "(def __xam_def_ctx (own hdr) (if (not (null own)) own (let ((s (if (pairp hdr) (car hdr) hdr))) (if (or (null s) (null (symbolp s))) nil (let* ((nm (string-downcase (str s))) (i (__xam_lsl nm 0 -1))) (if (or (fx<= i 0) (fx= (string-find (cat nm \"/\") \"/\" (fx+ i 1)) (fx+ i 1)) (fx= (string-find nm \"__xam_\" 0) 0) (fx= (string-find nm \"__xa_mh_\" (fx+ i 1)) (fx+ i 1))) nil (sub nm 0 i)))))))\n")
       (cons "(def __xam_ctx (m) (if (null m) (make-map) (map-put (make-map) 0 m)))\n")
-      (cons "(def __xam_mres_out (ex hn lex) (let ((m (if (map-has lex 0) (map-get lex 0) nil))) (if (and (not (null m)) (equal m (__xam_mac_mod hn))) (__xam_mr ex lex m) ex)))\n")
+      (cons "(def __xam_mres_out (ex hn lex gm) (let ((m (if (map-has lex 0) (map-get lex 0) nil))) (if (and (not (null m)) (equal m (__xam_mac_mod hn gm))) (__xam_mr ex lex (__xam_mm m gm)) ex)))\n")
       (cons "(def __xam_mres_find (k al) (cond ((null al) nil) ((equal (car (car al)) k) (cdr (car al))) (t (__xam_mres_find k (cdr al)))))\n")
       (cons "(def __xam_mr_sym (s sc m) (if (null s) s (let ((nm (string-downcase (str s)))) (if (map-has sc nm) s (let ((q (__xam_mres_sym m nm))) (if (null q) s q))))))\n")
       (cons "(def __xam_mr_opq (hn) (or (equal hn \"quote\") (equal hn \"__xa_vec_lit\") (equal hn \"unquote\") (equal hn \"unquote-splicing\") (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"impl\") (equal hn \"defmacro\") (equal hn \"module\") (equal hn \"import\") (equal hn \"export\") (equal hn \"export-c\") (equal hn \"extern-c\") (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\") (and (fx= (string-find hn \"__xa_\" 0) 0) (fx>= (string-find hn \"meta\" 0) 0))))\n")
@@ -253552,7 +253657,7 @@ oF U2 ^ !oF0 xA8w
       (cons "(def __xam_mr_run (wk vs m) (if (null wk) (car vs) (let* ((it (car wk)) (rem (cdr wk)) (k (car it))) (cond ((fx= k 0) (__xam_mr_run (__xam_mr_ex (nth 1 it) (nth 2 it) m rem) vs m)) ((fx= k 1) (__xam_mr_run rem (cons (nth 1 it) vs) m)) ((fx= k 2) (__xam_mr_run rem (__xam_mr_pop (nth 1 it) vs (nth 2 it)) m)) ((fx= k 3) (__xam_mr_run (__xam_mr_qq (nth 1 it) (nth 2 it) (nth 3 it) rem) vs m)) ((fx= k 4) (__xam_mr_run rem (cons (cons (car (cdr vs)) (car vs)) (cdr (cdr vs))) m)) ((fx= k 5) (__xam_mr_run (__xam_mr_xs (nth 1 it) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem)) vs m)) (t (__xam_mr_run (cons (list 1 (car (nth 1 it))) (__xam_mr_xs (cdr (nth 1 it)) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem))) vs m))))))\n")
       (cons "(def __xam_mr (x sc m) (__xam_mr_run (list (list 0 x sc)) nil m))\n")
       (cons "(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n")
-      (cons "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n")
+      (cons "(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_gm0 (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map))))) nil))\n")
       (cons "(def __xam_flat_l (stk out) (if (null stk) out (let ((x (car stk)) (rem (cdr stk))) (cond ((pairp x) (__xam_flat_l (cons (cdr x) (cons (car x) rem)) (cons 0 out))) ((vecp x) (__xam_flat_l (__xam_push_vec x 0 (len x) rem) (cons (fx+ (len x) 1) out))) (t (__xam_flat_l rem (cons (list x) out)))))))\n")
       (cons "(def __xam_expand_batch_flat (pairs start-id start-tot seed-mgs) (let ((r (__xam_expand_batch pairs start-id start-tot seed-mgs))) (list (__xam_flat_l (list (car r)) nil) (nth 1 r) (nth 2 r))))\n"))))
 
@@ -254036,7 +254141,8 @@ oF U2 ^ !oF0 xA8w
              (authcounts (if hasauth (nth 3 pm-info) nil))
              (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
              (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
-                        (xa-umac-mres-table forms ready pre-mset)))
+                        (xa-umac-mres-table forms ready pre-mset)
+                        (xa-umac-tbl-fast-p helpers)))
              (mac-fns (car cr-macs))
              (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
              (walker (xa-std-parse-lisp (xa-umac-walker-src)))
@@ -254859,7 +254965,8 @@ oF U2 ^ !oF0 xA8w
                   (authcounts (if hasauth (nth 3 pm-info) nil))
                   (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
                   (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
-                        (xa-umac-mres-table forms ready pre-mset)))
+                        (xa-umac-mres-table forms ready pre-mset)
+                        (xa-umac-tbl-fast-p helpers)))
                   (mac-fns (car cr-macs))
                   (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
                   (walker (xa-std-parse-lisp (xa-umac-walker-src)))
