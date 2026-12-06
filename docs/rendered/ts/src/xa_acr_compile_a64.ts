@@ -1033,7 +1033,7 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
     if ((nth(0n, ver) === null)) {
       throw new Error(("acr-compile-a64: optional AIR verification failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
-      const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b);
+      const cmod0p = xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP());
       const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
       const raTgt = xaAirRaTargetA64();
       const svM = xaBeA64ComputeSvLbls(userLfuncs, fnLblMap);
@@ -1245,7 +1245,14 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP1, pfx, null, null));
+  const s1 = xaAirM4bStage1UserMt(
+    forms,
+    "all",
+    true,
+    true,
+    o2P,
+    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP())
+  );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
   const cmod0b = nth(2n, s1);
@@ -1334,8 +1341,8 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
       const initIr = tail(ipr);
       const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
       const trampIr = xaAppendFast(xaObjA64RtTramps(pthreadP, (al_truthy(libP1) ? libP1 : hasFfi)), tail(pswap));
-      const expIr = xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, null);
-      const cbIr = xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap);
+      const expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null);
+      const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b));
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
       const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
       const entryIr = (al_truthy(libP1) ? xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));

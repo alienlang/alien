@@ -1713,6 +1713,8 @@ function xaAirOpInfoLFl(op) {
     return ["l", "op", 1n, 1n, 0n, 0n];
   } else if (al_equal(op, "l.fma")) {
     return ["l", "op", 3n, 3n, 0n, 0n];
+  } else if (al_equal(op, "l.fmsub")) {
+    return ["l", "op", 3n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fcmp")) {
     return ["l", "op", 2n, 3n, 0n, 0n];
   } else if (al_equal(op, "l.fence")) {
@@ -1916,8 +1918,6 @@ function xaAirOpInfoV(op) {
   } else if (al_equal(op, "v.broadcast")) {
     return ["l", "op", 1n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.cmpeq")) {
-    return ["l", "op", 2n, 2n, 0n, 0n];
-  } else if (al_equal(op, "v.cmpgt")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.movemask")) {
     return ["l", "op", 1n, 2n, 0n, 0n];

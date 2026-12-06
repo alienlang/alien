@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1364,6 +1364,23 @@ pub fn xaire_eval_l_float(op: String, args: XaaeAnyList, d0ty: Val) -> Val {
                 )
             )
         }
+        "l.fmsub" => {
+            xaire_req_min_arity(
+                3,
+                "l.fmsub",
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(
+                        b(xaire_req_f64(nth(1, args), op)),
+                        c(xaire_req_f64(nth(2, args), op))
+                    ),
+                    {
+                        let nb = xaire_f64_neg_bits(b);
+                        (true, xaire_mk_f64((if al_truthy(&(is_f32)) { xaire_f32_fma(a, nb, c) } else { xaire_f64_fma(a, nb, c) })))
+                    }
+                )
+            )
+        }
         "l.cvt.i64.f64" => {
             xaire_req_min_arity(
                 1,
@@ -1494,36 +1511,14 @@ pub fn xaire_simd_lane_cmpeq(ety: String, a: Val, b: Val) -> Val {
     }
 }
 
-/// Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise).
-pub fn xaire_simd_lane_cmpgt(ety: String, a: Val, b: Val) -> Val {
-    if ((ety == "f64") || (ety == "f32")) {
-        let fa = xaire_simd_lane_to_f64(ety, a);
-        let fb = xaire_simd_lane_to_f64(ety, b);
-        let gtp = ((fa == fa) && ((fb == fb) && (fa > fb)));
-        if al_truthy(&(gtp)) {
-            if (ety == "f32") {
-                4294967295
-            } else {
-                18446744073709551615i128
-            }
-        } else {
-            0
-        }
-    } else if (a > b) {
-        -1
-    } else {
-        0
-    }
-}
-
-/// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+/// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
 pub fn xaire_simd_map2(op: String, ety: String, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList) -> XaaeAnyList {
     if (xs.is_none() || ys.is_none()) {
         reverse(acc)
     } else {
         let a = head(xs);
         let b = head(ys);
-        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { (if (op == "v.cmpgt") { xaire_simd_lane_cmpgt(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) }) });
+        let r = (if (op == "v.add") { xaire_simd_lane_add(ety, a, b) } else { (if (op == "v.mul") { xaire_simd_lane_mul(ety, a, b) } else { xaire_simd_lane_cmpeq(ety, a, b) }) });
         xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
     }
 }
@@ -2269,7 +2264,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
                     )
                 }
             }
-            "v.add" | "v.mul" | "v.cmpeq" | "v.cmpgt" | "v.or" => {
+            "v.add" | "v.mul" | "v.cmpeq" | "v.or" => {
                 if (xaire_list_len(args) < 2) {
                     xaire_trap("arity", concat(op, " expects 2 vectors"))
                 } else {

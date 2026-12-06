@@ -1235,6 +1235,42 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("str-rq")):
         return xa_be_a64_ldst_reg_word(1017145344, a1, a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("casal-x")):
+        return xa_be_a64_dproc2_word(3370187776, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("casal-w")):
+        return xa_be_a64_dproc2_word(2296445952, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("casal-h")):
+        return xa_be_a64_dproc2_word(1222704128, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("casal-b")):
+        return xa_be_a64_dproc2_word(148962304, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldaddal-x")):
+        return xa_be_a64_dproc2_word(4175429632, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldaddal-w")):
+        return xa_be_a64_dproc2_word(3101687808, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldaddal-h")):
+        return xa_be_a64_dproc2_word(2027945984, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldaddal-b")):
+        return xa_be_a64_dproc2_word(954204160, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("swpal-x")):
+        return xa_be_a64_dproc2_word(4175462400, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("swpal-w")):
+        return xa_be_a64_dproc2_word(3101720576, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("swpal-h")):
+        return xa_be_a64_dproc2_word(2027978752, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("swpal-b")):
+        return xa_be_a64_dproc2_word(954236928, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldsetal-x")):
+        return xa_be_a64_dproc2_word(4175441920, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldsetal-w")):
+        return xa_be_a64_dproc2_word(3101700096, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldclral-x")):
+        return xa_be_a64_dproc2_word(4175433728, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("ldclral-w")):
+        return xa_be_a64_dproc2_word(3101691904, a2, a3, a1)
+    elif al_equal(__xar_case_k, sym("fmsub-d")):
+        return xa_be_a64_dproc3_word(524320768, a1, a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("fmsub-s")):
+        return xa_be_a64_dproc3_word(520126464, a1, a2, a3, a4)
     else:
         raise RuntimeError(("Unknown AArch64 opcode: " + str(op)))
 

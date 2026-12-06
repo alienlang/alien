@@ -1160,7 +1160,15 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 	ty := xarCanonOrNilTy(ty0)
 	effTp := xarEffTpset(tpset, stbl)
 	boxSet := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__cpp_box_types") }()
-	if symbolp(ty) {
+	if alTruthy(xarT12SymLitP(ty)) {
+		return xarT12SymUnionAlsym([]any{xarT12SymLitName(ty)})
+	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
+		return xarT12RefineDecorate(
+			xarCppRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
+			xarT12RefineNote(ty),
+			"cpp",
+		)
+	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
 		if ((!(effTp == nil)) && alHas(effTp, nm)) {
@@ -1245,14 +1253,23 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarCppRenderTypeTp(alHead(args), kw, env, stblNobox, tpset) }; return "AlVal" }()
 			vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
-			if (vlen < 0) {
+			slen := xarT12LenIdent(
+				func() any { if alEqual(hn, "list") { return "" }; return xarT12VecTailLenSym(args, stbl, effTp) }(),
+				kw,
+			)
+			if (alLen(slen) > 0) {
+				return alCat("std::vector<", elem, ">", xarT12LenCmtS(slen))
+			} else if (vlen < 0) {
 				return alCat("std::vector<", elem, ">")
 			} else {
 				return alCat("std::vector<", elem, ">", xarLenCmt(vlen))
 			}
 		} else if alTruthy(xarPrimVecHeadP(hn)) {
 			vlen := xarPrimVecLen(args)
-			if (vlen < 0) {
+			slen := xarT12LenIdent(xarT12PrimVecLenSym(args, stbl, effTp), kw)
+			if (alLen(slen) > 0) {
+				return alCat("std::vector<", xarCppPrimVecElem(hn), ">", xarT12LenCmtS(slen))
+			} else if (vlen < 0) {
 				return xarCppRenderTypeTp(alHead(ty), kw, env, stbl, tpset)
 			} else {
 				return alCat("std::vector<", xarCppPrimVecElem(hn), ">", xarLenCmt(vlen))
@@ -1285,18 +1302,23 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 				return "AlVal"
 			}
 		} else if alEqual(hn, "or") {
-			ts := xarDedupStrs(
-				xarStripBlkCmtsList(
-					xarCppRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, nil),
-					nil,
-				),
-			)
-			if (ts == nil) {
-				return "AlVal"
-			} else if (alTail(ts) == nil) {
-				return alHead(ts)
+			sn := xarT12SymUnionNames(xarFlattenOrArgs(args))
+			if (!(sn == nil)) {
+				return xarT12SymUnionAlsym(sn)
 			} else {
-				return alCat("AlVal /* ", stringJoin(ts, " | "), " */")
+				ts := xarDedupStrs(
+					xarStripBlkCmtsList(
+						xarCppRenderTypeList(xarFlattenOrArgs(args), kw, env, stbl, tpset, nil),
+						nil,
+					),
+				)
+				if (ts == nil) {
+					return "AlVal"
+				} else if (alTail(ts) == nil) {
+					return alHead(ts)
+				} else {
+					return alCat("AlVal /* ", stringJoin(ts, " | "), " */")
+				}
 			}
 		} else if alEqual(hn, "pid") {
 			if pairp(args) {

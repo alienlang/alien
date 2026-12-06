@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -733,7 +733,7 @@ pub fn xao_opt_rec_lambda(expr: Val, laws: Val, max_iters: Val, node_cap: Val, i
         (expr, None, true, None, None)
     } else {
         let psh = xao_shadow_add_params(params, shadow);
-        let piv0 = xao_intvars_update_binder_params(params, int_vars);
+        let piv0 = xao_intvars_update_binder_params_al(params, int_vars, xao_tctx_aliases(epset));
         let piv = xao_drop_setq_iv_list(body, has_setq, piv0);
         let (obody0, ok, chg0, certs0) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, psh, piv, has_setq, epset, None, None, true, None);
         let hijack = if al_truthy(&(chg0)) {
@@ -848,6 +848,48 @@ pub fn xao_shadow_struct_fields(sn: String, fields: Vec<Val>, acc: XaoUniqShadow
             let m1: XaoUniqShadowSet = xao_put_sym_both(acc, string_to_symbol(concat(sn, "-", fstr)));
             let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat(sn, "-with-", fstr)));
             xao_shadow_struct_fields(sn, tail(fields), m2)
+        }
+    }
+}
+
+/// A one-field struct body `(S (a b))` is ambiguous when `b` is a bare symbol that names no recognized field type
+/// and no type parameter: it reads either as one typed field `a : b` or as two untyped fields `a` and `b`. Returns
+/// the second reading's extra field specs, whose generated names may not exist at runtime, or nil when the parse is
+/// unambiguous.
+// local
+fn xao_struct_ambiguous_extra(r2: Val, tpset: XaoStrSet) -> Val {
+    if (pairp(r2) && tail(r2).is_none() && pairp(head(r2)) && (!pairp(head(head(r2))))) {
+        let f0 = head(r2);
+        if (al_truthy(&(xao_list_len_eq(f0, 2))) &&
+            al_truthy(&(xao_non_nil_sym_p(head(tail(f0))))) &&
+            (!al_truthy(&(xao_known_field_type_p(head(tail(f0)))))) &&
+            (!tpset.contains_key(string_downcase(head(tail(f0)).to_string())))) {
+            tail(f0)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Register the accessor and updater names of an AMBIGUOUS struct field reading as shadow-only (`'type`) entries:
+/// they still block a same-named builtin rewrite, but they never assert that the name is a defined total value, so
+/// a reference to one is not treated as non-trapping and cannot be dropped by an `if-same` style rewrite.
+// local
+fn xao_shadow_struct_fields_uncertain(sn: String, fields: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniqShadowSet {
+    if fields.is_none() {
+        acc
+    } else {
+        let fld = head(fields);
+        let fsym = (if pairp(fld) { head(fld) } else { fld });
+        if (!symbolp(fsym)) {
+            xao_shadow_struct_fields_uncertain(sn, tail(fields), acc)
+        } else {
+            let fstr = fsym.to_string();
+            let m1: XaoUniqShadowSet = xao_put_sym_type(acc, string_to_symbol(concat(sn, "-", fstr)));
+            let m2: XaoUniqShadowSet = xao_put_sym_type(m1, string_to_symbol(concat(sn, "-with-", fstr)));
+            xao_shadow_struct_fields_uncertain(sn, tail(fields), m2)
         }
     }
 }
@@ -1068,6 +1110,25 @@ pub fn xao_decl_result_taint_kind(ty: Val) -> Val {
     }
 }
 
+/// Alias-aware result taint: a declared `(type ...)` alias of `int` or `num`, plain, refined or generic, taints the
+/// result exactly like the builtin spelling, so a call or field read through an alias can never reach a fixnum-only
+/// or trusted custom rewrite as an untyped value.
+pub fn xao_decl_result_taint_kind_al(ty: Val, aliases: Val) -> Val {
+    let k = xao_decl_result_taint_kind(ty);
+    if (!k.is_none()) {
+        k
+    } else {
+        let rk = xao_declared_type_kind_al(ty, aliases);
+        if al_eq(rk, sym("exact-int")) {
+            sym("ret-exact-int")
+        } else if al_eq(rk, sym("num")) {
+            sym("ret-num")
+        } else {
+            None
+        }
+    }
+}
+
 /// Record a taint kind under both the exact and the lowercased spelling of a name, matching how shadow entries are
 /// keyed, so a call site spelled either way is covered.
 // local
@@ -1097,30 +1158,30 @@ fn xao_defun_decl_ret_type(f: Val) -> Val {
 /// Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 /// The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 // local
-fn xao_taints_fields(pfx: String, fields: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+fn xao_taints_fields(pfx: String, fields: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
     if fields.is_none() {
         acc
     } else {
         let fld = head(fields);
         if (!(pairp(fld) && symbolp(head(fld)) && pairp(tail(fld)))) {
-            xao_taints_fields(pfx, tail(fields), acc)
+            xao_taints_fields(pfx, tail(fields), acc, aliases)
         } else {
-            xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol(concat(pfx, "-", head(fld).to_string())), xao_decl_result_taint_kind(head(tail(fld)))))
+            xao_taints_fields(pfx, tail(fields), xao_taints_put_sym(acc, string_to_symbol(concat(pfx, "-", head(fld).to_string())), xao_decl_result_taint_kind_al(head(tail(fld)), aliases)), aliases)
         }
     }
 }
 
 /// Record the field taints of every variant of an ADT declaration.
 // local
-fn xao_taints_data_variants(vs: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+fn xao_taints_data_variants(vs: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
     if vs.is_none() {
         acc
     } else {
         let v = head(vs);
         if (pairp(v) && symbolp(head(v)) && al_truthy(&(xao_proper_list_p(tail(v))))) {
-            xao_taints_data_variants(tail(vs), xao_taints_fields(head(v).to_string(), tail(v), acc))
+            xao_taints_data_variants(tail(vs), xao_taints_fields(head(v).to_string(), tail(v), acc, aliases), aliases)
         } else {
-            xao_taints_data_variants(tail(vs), acc)
+            xao_taints_data_variants(tail(vs), acc, aliases)
         }
     }
 }
@@ -1128,12 +1189,12 @@ fn xao_taints_data_variants(vs: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
 /// Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
 /// bodyless Wave-T9C spec `(m (params) -> R ...)`.
 // local
-fn xao_taints_trait_member(m: Val, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+fn xao_taints_trait_member(m: Val, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
     if (!(pairp(m) && al_truthy(&(xao_proper_list_p(m))) && pairp(tail(m)))) {
         acc
     } else if al_truthy(&(xao_defun_head_p(head(m)))) {
         if (xao_proper_list_len(m) >= 4) {
-            xao_taints_put_sym(acc, xao_fn_hdr_name(head(tail(m))), xao_decl_result_taint_kind(xao_defun_decl_ret_type(m)))
+            xao_taints_put_sym(acc, xao_fn_hdr_name(head(tail(m))), xao_decl_result_taint_kind_al(xao_defun_decl_ret_type(m), aliases))
         } else {
             acc
         }
@@ -1144,7 +1205,7 @@ fn xao_taints_trait_member(m: Val, acc: XaoSymAnyMap) -> XaoSymAnyMap {
             (!head(rest).is_none()) &&
             (string_downcase(head(rest).to_string()) == "->") &&
             pairp(tail(rest))) {
-            xao_taints_put_sym(acc, head(m), xao_decl_result_taint_kind(head(tail(rest))))
+            xao_taints_put_sym(acc, head(m), xao_decl_result_taint_kind_al(head(tail(rest)), aliases))
         } else {
             acc
         }
@@ -1155,11 +1216,11 @@ fn xao_taints_trait_member(m: Val, acc: XaoSymAnyMap) -> XaoSymAnyMap {
 
 /// Record the return taints of every member of a trait or impl block.
 // local
-fn xao_taints_members(ms: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+fn xao_taints_members(ms: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
     if ms.is_none() {
         acc
     } else {
-        xao_taints_members(tail(ms), xao_taints_trait_member(head(ms), acc))
+        xao_taints_members(tail(ms), xao_taints_trait_member(head(ms), acc, aliases), aliases)
     }
 }
 
@@ -1178,55 +1239,84 @@ fn xao_taints_prefix_all(ks: Vec<Val>, sub: XaoSymAnyMap, mpfx: String, acc: Xao
 /// and struct/ADT field accessors, module-qualified names included. The optimizer keeps no type for a call result,
 /// so without this index an `int` field or an `int`-returning callee would reach a fixnum-only or trusted custom
 /// rewrite as an untyped value; with it, every such operand fails closed exactly like an `int` parameter.
-pub fn xao_collect_taint_decls(forms: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+pub fn xao_collect_taint_decls_al(forms: Vec<Val>, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
     if forms.is_none() {
         acc
     } else {
         let f = head(forms);
         if (!(pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(&(xao_proper_list_p(f))))) {
-            xao_collect_taint_decls(tail(forms), acc)
+            xao_collect_taint_decls_al(tail(forms), acc, aliases)
         } else {
             let hd = head(f);
             if (al_truthy(&(xao_defun_head_p(hd))) &&
                 (xao_proper_list_len(f) >= 4) &&
                 al_truthy(&(xao_fn_hdr_valid_p(head(tail(f)))))) {
-                xao_collect_taint_decls(tail(forms), xao_taints_put_sym(acc, xao_fn_hdr_name(head(tail(f))), xao_decl_result_taint_kind(xao_defun_decl_ret_type(f))))
+                xao_collect_taint_decls_al(tail(forms), xao_taints_put_sym(acc, xao_fn_hdr_name(head(tail(f))), xao_decl_result_taint_kind_al(xao_defun_decl_ret_type(f), aliases)), aliases)
             } else if (al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct"))) {
                 let sn_sym = xao_type_hdr_name(head(tail(f)));
                 if sn_sym.is_none() {
-                    xao_collect_taint_decls(tail(forms), acc)
+                    xao_collect_taint_decls_al(tail(forms), acc, aliases)
                 } else {
                     let tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), HashMap::new());
-                    xao_collect_taint_decls(tail(forms), xao_taints_fields(sn_sym.to_string(), xao_extract_struct_fields_with(tail(tail(f)), tpset), acc))
+                    let fields = xao_extract_struct_fields_with(tail(tail(f)), tpset);
+                    let acc1 = if (xao_struct_ambiguous_extra(tail(tail(f)), tpset)).is_none() {
+                        acc
+                    } else {
+                        xao_taints_fields(sn_sym.to_string(), tail(tail(f)), acc, aliases)
+                    };
+                    xao_collect_taint_decls_al(tail(forms), xao_taints_fields(sn_sym.to_string(), fields, acc1, aliases), aliases)
                 }
             } else if al_eq(hd, sym("data")) {
                 if al_truthy(&(xao_proper_list_p(tail(tail(f))))) {
-                    xao_collect_taint_decls(tail(forms), xao_taints_data_variants(tail(tail(f)), acc))
+                    xao_collect_taint_decls_al(tail(forms), xao_taints_data_variants(tail(tail(f)), acc, aliases), aliases)
                 } else {
-                    xao_collect_taint_decls(tail(forms), acc)
+                    xao_collect_taint_decls_al(tail(forms), acc, aliases)
                 }
             } else if (al_eq(hd, sym("module")) && symbolp(head(tail(f)))) {
                 let mpfx = string_downcase(head(tail(f)).to_string());
-                let sub = xao_collect_taint_decls(tail(tail(f)), HashMap::new());
-                xao_collect_taint_decls(tail(forms), xao_taints_prefix_all(map_keys(sub), sub, mpfx, acc))
+                let mal = xao_taint_module_aliases(tail(tail(f)), aliases);
+                let sub = xao_collect_taint_decls_al(tail(tail(f)), HashMap::new(), mal);
+                xao_collect_taint_decls_al(tail(forms), xao_taints_prefix_all(map_keys(sub), sub, mpfx, acc), aliases)
             } else if al_truthy(&(xao_opt_trait_form_p(f))) {
-                xao_collect_taint_decls(tail(forms), xao_taints_members(tail(tail(f)), acc))
+                xao_collect_taint_decls_al(tail(forms), xao_taints_members(tail(tail(f)), acc, aliases), aliases)
             } else if al_truthy(&(xao_opt_impl_form_p(f))) {
-                xao_collect_taint_decls(tail(forms), xao_taints_members(tail(tail(f)), acc))
+                xao_collect_taint_decls_al(tail(forms), xao_taints_members(tail(tail(f)), acc, aliases), aliases)
             } else if al_truthy(&(xao_opt_param_impl_form_p(f))) {
-                xao_collect_taint_decls(tail(forms), xao_taints_members(tail(tail(tail(f))), acc))
+                xao_collect_taint_decls_al(tail(forms), xao_taints_members(tail(tail(tail(f))), acc, aliases), aliases)
             } else {
-                xao_collect_taint_decls(tail(forms), acc)
+                xao_collect_taint_decls_al(tail(forms), acc, aliases)
             }
         }
     }
 }
 
+/// A module body's own `(type ...)` declarations are in scope for its taints, so collect them over the enclosing
+/// scope; a malformed declaration set falls back to the enclosing aliases rather than dropping the scope.
+// local
+fn xao_taint_module_aliases(body: Vec<Val>, aliases: Val) -> Val {
+    let r = xao_collect_type_aliases_loop(body, (if aliases.is_none() { HashMap::new() } else { aliases }));
+    if al_truthy(&(head(r))) {
+        tail(r)
+    } else {
+        aliases
+    }
+}
+
+/// Index declared `int`/`num` result positions with no alias scope.
+pub fn xao_collect_taint_decls(forms: Vec<Val>, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+    xao_collect_taint_decls_al(forms, acc, None)
+}
+
 /// Index the declared `int`/`num` result positions of a module body under both their plain and module-qualified
 /// spellings, so a call inside the module and a qualified call outside it fail closed alike.
-pub fn xao_collect_module_taints(body: Vec<Val>, mpfx: String, acc: XaoSymAnyMap) -> XaoSymAnyMap {
-    let sub = xao_collect_taint_decls(body, HashMap::new());
+pub fn xao_collect_module_taints_al(body: Vec<Val>, mpfx: String, acc: XaoSymAnyMap, aliases: Val) -> XaoSymAnyMap {
+    let sub = xao_collect_taint_decls_al(body, HashMap::new(), aliases);
     xao_taints_prefix_all(map_keys(sub), sub, mpfx, xao_taints_merge(map_keys(sub), sub, acc))
+}
+
+/// Index a module body's declared result positions with no alias scope.
+pub fn xao_collect_module_taints(body: Vec<Val>, mpfx: String, acc: XaoSymAnyMap) -> XaoSymAnyMap {
+    xao_collect_module_taints_al(body, mpfx, acc, None)
 }
 
 /// Merge one taint map into another, keeping every entry of both.
@@ -1281,10 +1371,15 @@ pub fn xao_collect_top_shadow(forms: Vec<Val>, acc: XaoUniqShadowSet) -> XaoUniq
                     let sn = sn_sym.to_string();
                     let tpset = xao_tparams_set(xao_type_hdr_tparams(head(tail(f))), HashMap::new());
                     let fields = xao_extract_struct_fields_with(tail(tail(f)), tpset);
+                    let extra = xao_struct_ambiguous_extra(tail(tail(f)), tpset);
                     let m1: XaoUniqShadowSet = xao_put_sym_type(acc, sn_sym);
                     let m2: XaoUniqShadowSet = xao_put_sym_both(m1, string_to_symbol(concat("make-", sn)));
                     let m3: XaoUniqShadowSet = xao_put_sym_both(m2, string_to_symbol(concat(sn, "-p")));
-                    let m4: XaoUniqShadowSet = xao_shadow_struct_fields(sn, fields, m3);
+                    let m4: XaoUniqShadowSet = if extra.is_none() {
+                        xao_shadow_struct_fields(sn, fields, m3)
+                    } else {
+                        xao_shadow_struct_fields_uncertain(sn, extra, xao_shadow_struct_fields(sn, vec![head(fields)], m3))
+                    };
                     xao_collect_top_shadow(tail(forms), m4)
                 }
             } else if al_eq(hd, sym("data")) {
@@ -1913,12 +2008,24 @@ pub fn xao_opt_one_defun_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val
         } else {
             head(xao_split_ret_refinement_with_ctx(rawret, tpset, tctx, top_shadow))
         };
-        let rok = (if rawret.is_none() { true } else { xao_type_expr_p_with_eff(rbase, tpset, tctx, true) });
+        let rok = if al_truthy(&(if rawret.is_none() {
+                true
+            } else {
+                if (!(al_truthy(&(xao_inline_refine_type_p(rawret, tpset, tctx))))) {
+                    xao_type_expr_p_with_eff(rbase, tpset, tctx, true)
+                } else {
+                    None
+                }
+            })) {
+            (!(al_truthy(&(xao_def_length_clash_p(params, rawret, tpset, xao_env_al(aliases))))))
+        } else {
+            None
+        };
         if rok.is_none() {
             (f, 1, 0, 0, None)
         } else {
             let allow_big = xao_user_struct_base_with_p(rbase, tpset);
-            let (psh, piv0) = xao_split_param_info(params, top_shadow, xao_env_taints(aliases), allow_big);
+            let (psh, piv0) = xao_split_param_info_al(params, top_shadow, xao_env_taints(aliases), allow_big, xao_env_al(aliases));
             let setq_vars = xao_collect_setq_vars_list(body, None);
             let has_setq = (!setq_vars.is_none());
             let piv = (if al_truthy(&(has_setq)) { xao_intvars_del_mut_syms(setq_vars, piv0) } else { piv0 });
@@ -2021,7 +2128,7 @@ pub fn xao_opt_one_top_form_a(f: Val, laws: Val, max_iters: Val, node_cap: Val, 
             let (mobody, mcnts, mcrecs) = xao_opt_program_loop_ex_a(tail(tail(f)), laws, max_iters, node_cap, impure_fns, mod_shadow, mod_exps, require_lean_cert, bmap, allow_par, xao_pack_tdecls(
     al_at(mar, 1),
     al_at(mar, 2),
-    xao_collect_module_taints(tail(tail(f)), string_downcase(head(tail(f)).to_string()), xao_env_taints(aliases))
+    xao_collect_module_taints_al(tail(tail(f)), string_downcase(head(tail(f)).to_string()), xao_env_taints(aliases), al_at(mar, 1))
 ));
             (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
         }
@@ -2079,7 +2186,11 @@ pub fn xao_opt_program_seq_loop(forms: Val, laws: Val, max_iters: Val, node_cap:
     if (al_at(ar, 0)).is_none() {
         (forms, vec![xao_count_defuns(forms, 0), 0, 0], None)
     } else {
-        xao_opt_program_seq_loop_m_a(forms, xao_ensure_law_index(laws), max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, HashMap::new()), require_lean_cert, bmap, allow_par, xao_pack_tdecls(al_at(ar, 1), al_at(ar, 2), xao_collect_taint_decls(forms, HashMap::new())), acc, crecs, dcnt, rcnt, vcnt)
+        xao_opt_program_seq_loop_m_a(forms, xao_ensure_law_index(laws), max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, HashMap::new()), require_lean_cert, bmap, allow_par, xao_pack_tdecls(
+            al_at(ar, 1),
+            al_at(ar, 2),
+            xao_collect_taint_decls_al(forms, HashMap::new(), al_at(ar, 1))
+        ), acc, crecs, dcnt, rcnt, vcnt)
     }
 }
 
@@ -2285,7 +2396,11 @@ pub fn xao_opt_program_loop(forms: Vec<Val>, laws: Val, max_iters: i64, node_cap
     if (al_at(ar, 0)).is_none() {
         (forms, vec![xao_count_defuns(forms, 0), 0, 0], None)
     } else {
-        xao_opt_program_loop_ex_a(forms, laws, max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, HashMap::new()), require_lean_cert, bmap, true, xao_pack_tdecls(al_at(ar, 1), al_at(ar, 2), xao_collect_taint_decls(forms, HashMap::new())))
+        xao_opt_program_loop_ex_a(forms, laws, max_iters, node_cap, impure_fns, top_shadow, xao_collect_mod_exports(forms, HashMap::new()), require_lean_cert, bmap, true, xao_pack_tdecls(
+            al_at(ar, 1),
+            al_at(ar, 2),
+            xao_collect_taint_decls_al(forms, HashMap::new(), al_at(ar, 1))
+        ))
     }
 }
 
@@ -2301,7 +2416,11 @@ fn xao_optimize_program_cert_with_shadow_ex_t(forms: Vec<Val>, laws: Val, max_it
     if (al_at(ar, 0)).is_none() {
         (forms, vec![xao_count_defuns(forms, 0), 0, 0, orig_nodes, orig_nodes, 0], None)
     } else {
-        let aliases = xao_pack_tdecls(al_at(ar, 1), al_at(ar, 2), xao_collect_taint_decls(forms, HashMap::new()));
+        let aliases = xao_pack_tdecls(
+            al_at(ar, 1),
+            al_at(ar, 2),
+            xao_collect_taint_decls_al(forms, HashMap::new(), al_at(ar, 1))
+        );
         let impure_fns = xao_find_impure_defuns_with(forms, aliases);
         let law_idx = xao_ensure_law_index(laws);
         let bmap = xao_builtin_law_names_map();

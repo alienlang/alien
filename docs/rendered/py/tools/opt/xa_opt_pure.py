@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -259,16 +259,81 @@ def xao_num_type_p(ty):
 def xao_int_type_p(ty):
     return al_or(xao_i64_type_p(ty), lambda: xao_exact_int_type_p(ty))
 
+# Unwrap a Wave-T12 refinement type `(Base binder pred ...)` to its base, bounded so a malformed or cyclic
+# annotation cannot loop; any other annotation is returned unchanged.
+# local
+def xao_decl_type_base(ty, depth: int):
+    if ((depth < 32) and al_truthy(xao_refine_type_form_p(ty, None, None))):
+        return xao_decl_type_base(head(ty), al_wrap((depth + 1)))
+    else:
+        return ty
+
 # Map a declared binder or parameter annotation to the type-environment kind it forces, or nil when the annotation
 # decides nothing: `int` binds the exact-integer kind (no fix61 facts) and `num` the fail-closed numeric kind, so
-# neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference.
+# neither can ever be refined into a fixnum fact by the surrounding RHS or call-site inference. A Wave-T12
+# refinement is classified by its base, so `(int p (>= p 0))` keeps the exact-integer kind of `int`.
 def xao_declared_type_kind(ty):
-    if al_truthy(xao_exact_int_type_p(ty)):
+    base = xao_decl_type_base(ty, 0)
+    if al_truthy(xao_exact_int_type_p(base)):
         return sym("exact-int")
-    elif al_truthy(xao_num_type_p(ty)):
+    elif al_truthy(xao_num_type_p(base)):
         return sym("num")
     else:
         return None
+
+# Resolve a declared annotation to the fail-closed kind it forces, following `(type ...)` aliases (0-parameter and
+# generic, substituting the arguments at the use site) and unwrapping Wave-T12 refinements, with the usual cycle
+# and depth guards, so `(type PosInt (int p (>= p 0)))`, a plain `(type MyInt int)` and `(type (Id a) a)` applied
+# as `(Id num)` all keep the fail-closed kind of their base instead of looking like an unknown type.
+# local
+def xao_decl_kind_resolve(ty, subst, aliases, visiting, depth: int):
+    base = xao_decl_type_base(ty, 0)
+    if al_truthy(xao_exact_int_type_p(base)):
+        return sym("exact-int")
+    elif al_truthy(xao_num_type_p(base)):
+        return sym("num")
+    elif (depth >= 24):
+        return None
+    elif al_truthy(xao_non_nil_sym_p(base)):
+        s = string_downcase(str(base))
+        if ((not (subst is None)) and (s in subst)):
+            return xao_decl_kind_resolve(subst.get(s), None, aliases, visiting, al_wrap((depth + 1)))
+        elif ((aliases is None) or (s in visiting) or (not (s in aliases))):
+            return None
+        else:
+            entry = aliases.get(s)
+            if (al_eq(al_at(entry, 0), sym("alias")) and (al_at(entry, 1) is None)):
+                eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else aliases)
+                return xao_decl_kind_resolve(al_at(entry, 2), None, eal, map_put(visiting, s, True), al_wrap((depth + 1)))
+            else:
+                return None
+    elif (pairp(base) and
+        al_truthy(xao_proper_list_p(base)) and
+        al_truthy(xao_non_nil_sym_p(head(base))) and
+        (not (aliases is None))):
+        s = string_downcase(str(head(base)))
+        args = tail(base)
+        if ((s in visiting) or (not (s in aliases))):
+            return None
+        else:
+            entry = aliases.get(s)
+            if (al_eq(al_at(entry, 0), sym("alias")) and
+                (not (al_at(entry, 1) is None)) and
+                al_num_eq(xao_proper_list_len(args), xao_proper_list_len(al_at(entry, 1)))):
+                eal = (al_at(entry, 3) if ((al_len(entry) > 3) and (not (al_at(entry, 3) is None))) else aliases)
+                return xao_decl_kind_resolve(al_at(entry, 2), xao_tyuse_bind(al_at(entry, 1), args, subst, {}), eal, map_put(visiting, s, True), al_wrap((depth + 1)))
+            else:
+                return None
+    else:
+        return None
+
+# Alias-aware declared kind: same contract as xao-declared-type-kind, but an annotation naming a declared alias is
+# followed to its target first, so an `int` or `num` reached through an alias still fails closed.
+def xao_declared_type_kind_al(ty, aliases):
+    if (aliases is None):
+        return xao_declared_type_kind(ty)
+    else:
+        return xao_decl_kind_resolve(ty, None, aliases, {}, 0)
 
 # Check whether a type annotation names a list type (bare list or parameterized (list T)).
 def xao_list_type_p(ty):
@@ -414,25 +479,30 @@ def xao_intvars_del_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
 
 # Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 # a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
-def xao_intvars_update_binder_params_loop(params: list[Any], iv: XaoSymAnyMap, after_rest: bool) -> XaoSymAnyMap:
+def xao_intvars_update_binder_params_loop(params: list[Any], iv: XaoSymAnyMap, after_rest: bool, aliases) -> XaoSymAnyMap:
     if (params is None):
         return iv
     else:
         p = head(params)
         if al_truthy(xao_rest_kw_p(p)):
-            return xao_intvars_update_binder_params_loop(tail(params), iv, True)
+            return xao_intvars_update_binder_params_loop(tail(params), iv, True, aliases)
         else:
             ps = xao_param_sym(p)
             pt = xao_param_type(p)
-            dk = xao_declared_type_kind(pt)
+            dk = xao_declared_type_kind_al(pt, aliases)
             if (ps is None):
-                return xao_intvars_update_binder_params_loop(tail(params), iv, after_rest)
+                return xao_intvars_update_binder_params_loop(tail(params), iv, after_rest, aliases)
             else:
-                return xao_intvars_update_binder_params_loop(tail(params), (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, sym("non-int")) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))), after_rest)
+                return xao_intvars_update_binder_params_loop(tail(params), (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, sym("non-int")) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))), after_rest, aliases)
 
 # Update the type environment on lambda or bind/mv-let entry: drop outer facts and mark rest or non-int binders as `'non-int`.
 def xao_intvars_update_binder_params(params: list[Any], iv: XaoSymAnyMap) -> XaoSymAnyMap:
-    return xao_intvars_update_binder_params_loop(params, iv, None)
+    return xao_intvars_update_binder_params_loop(params, iv, None, None)
+
+# Alias-aware lambda binder environment update: a binder annotated with a declared alias of `int` or `num` keeps
+# that fail-closed kind instead of reading as an unknown, non-integer type.
+def xao_intvars_update_binder_params_al(params: list[Any], iv: XaoSymAnyMap, aliases) -> XaoSymAnyMap:
+    return xao_intvars_update_binder_params_loop(params, iv, None, aliases)
 
 # Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
 # top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
@@ -646,6 +716,419 @@ def xao_uniq_typed_vec_ctor_p(s: str) -> bool:
 # local
 def xao_valid_vec_len_p(x) -> bool:
     return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 1048576)))))
+
+# Wave-T12 #5: a vector length slot is either today's literal index or a symbolic length variable bound by the
+# enclosing generic header (`tpset`) or by an alias substitution; a free length symbol stays rejected.
+# local
+def xao_vec_len_ctx_p(x, tpset, subst, depth: int) -> bool:
+    if al_truthy(xao_valid_vec_len_p(x)):
+        return True
+    elif ((depth >= 32) or (not al_truthy(xao_non_nil_sym_p(x)))):
+        return None
+    else:
+        s = string_downcase(str(x))
+        if ((not (subst is None)) and (s in subst)):
+            bnd = subst.get(s)
+            return xao_vec_len_ctx_p(al_at(bnd, 0), tpset, al_at(bnd, 1), al_wrap((depth + 1)))
+        elif ((not (tpset is None)) and (s in tpset)):
+            return True
+        else:
+            return None
+
+# A SYMBOLIC length index is only meaningful at the top level of a parameter or return type, where the enclosing
+# generic header binds it; a literal index keeps its existing freedom, including nested container positions.
+# local
+def xao_vec_len_pos_ok_p(x, intarg) -> bool:
+    return (True if (intarg is None) else xao_valid_vec_len_p(x))
+
+# One header binder is either the element type or the length of a vector type, never both, so `(vec N N)` is
+# malformed and the def carrying it is kept verbatim.
+# local
+def xao_vec_elem_len_clash_p(elem, lenx) -> bool:
+    return (
+        (
+            al_equal(string_downcase(str(elem)), string_downcase(str(lenx)))
+            if al_truthy(xao_non_nil_sym_p(lenx))
+            else None
+        )
+        if al_truthy(xao_non_nil_sym_p(elem))
+        else None
+    )
+
+# Record a header binder occurrence; only names bound by the enclosing generic header matter, since a free symbol
+# is rejected elsewhere.
+# local
+def xao_tyuse_note(s: str, tpset, acc):
+    if ((not (tpset is None)) and (s in tpset)):
+        return map_put(acc, s, True)
+    else:
+        return acc
+
+# Follow a symbol through the alias-argument substitution so a binder passed into a generic alias is scored in the
+# position the alias actually uses it in, not the position it was written in.
+# local
+def xao_tyuse_resolve(ty, subst, depth: int):
+    if ((depth < 16) and
+        al_truthy(xao_non_nil_sym_p(ty)) and
+        (not (subst is None)) and
+        (string_downcase(str(ty)) in subst)):
+        return xao_tyuse_resolve(subst.get(string_downcase(str(ty))), subst, al_wrap((depth + 1)))
+    else:
+        return ty
+
+# Score a vector length slot: resolve it through the substitution first, so `(VN n)` expanding to `(i64-vec n)`
+# counts `n` as a length use.
+# local
+def xao_tyuse_len_note(x, subst, tpset, lset):
+    r = xao_tyuse_resolve(x, subst, 0)
+    if al_truthy(xao_non_nil_sym_p(r)):
+        return xao_tyuse_note(string_downcase(str(r)), tpset, lset)
+    else:
+        return lset
+
+# Queue every argument of an applied type for scanning in the enclosing substitution scope.
+# local
+def xao_tyuse_push(args, subst, depth: int, stk):
+    if (not pairp(args)):
+        return stk
+    else:
+        return xao_tyuse_push(tail(args), subst, depth, cons([head(args), subst, depth], stk))
+
+# Bind a generic alias's parameters to the concrete arguments at this use site, resolving each argument in the
+# caller's own substitution so nested alias applications stay accurate.
+# local
+def xao_tyuse_bind(aparams, args, subst, acc):
+    if ((not pairp(aparams)) or (not pairp(args))):
+        return acc
+    else:
+        return xao_tyuse_bind(tail(aparams), tail(args), subst, map_put(acc, head(aparams), xao_tyuse_resolve(head(args), subst, 0)))
+
+# Explicit-stack scan of a signature's surface types collecting, per header binder, whether it is used as a vector
+# LENGTH index and whether it is used as an element or ordinary type, expanding declared generic aliases on the
+# way. Returns `(lset . eset)`, or nil when the fuel runs out so the caller can fail safe.
+# local
+def xao_tyuse_loop(stk, tpset, aliases, fuel: int, lset, eset):
+    if (fuel <= 0):
+        return None
+    elif (stk is None):
+        return cons(lset, eset)
+    else:
+        it = head(stk)
+        ty = al_at(it, 0)
+        subst = al_at(it, 1)
+        depth = al_at(it, 2)
+        rem = tail(stk)
+        if al_truthy(xao_non_nil_sym_p(ty)):
+            s = string_downcase(str(ty))
+            if ((not (subst is None)) and (s in subst) and (depth < 24)):
+                return xao_tyuse_loop(cons([subst.get(s), None, al_wrap((depth + 1))], rem), tpset, aliases, al_wrap((fuel - 1)), lset, eset)
+            else:
+                return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), lset, xao_tyuse_note(s, tpset, eset))
+        elif (pairp(ty) and al_truthy(xao_proper_list_p(ty)) and al_truthy(xao_non_nil_sym_p(head(ty)))):
+            s = string_downcase(str(head(ty)))
+            args = tail(ty)
+            argc = xao_proper_list_len(args)
+            entry = (aliases.get(s) if ((not (aliases is None)) and (s in aliases)) else None)
+            if al_equal(s, "quote"):
+                return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), lset, eset)
+            elif ((al_equal(s, "vec") or al_equal(s, "!vec")) and al_num_eq(argc, 2)):
+                return xao_tyuse_loop(cons([head(args), subst, depth], rem), tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(tail(args)), subst, tpset, lset), eset)
+            elif ((al_truthy(xao_typed_vec_ctor_p(s)) or al_truthy(xao_uniq_typed_vec_ctor_p(s))) and
+                al_num_eq(argc, 1)):
+                return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), xao_tyuse_len_note(head(args), subst, tpset, lset), eset)
+            elif ((not (entry is None)) and
+                al_eq(al_at(entry, 0), sym("alias")) and
+                (depth < 24) and
+                al_num_eq(argc, xao_proper_list_len(al_at(entry, 1)))):
+                return xao_tyuse_loop(cons([al_at(entry, 2), xao_tyuse_bind(al_at(entry, 1), args, subst, {}), al_wrap((depth + 1))], rem), tpset, aliases, al_wrap((fuel - 1)), lset, eset)
+            else:
+                return xao_tyuse_loop(xao_tyuse_push(args, subst, depth, rem), tpset, aliases, al_wrap((fuel - 1)), lset, xao_tyuse_note(s, tpset, eset))
+        else:
+            return xao_tyuse_loop(rem, tpset, aliases, al_wrap((fuel - 1)), lset, eset)
+
+# Return true when any scanned binder is used both ways.
+# local
+def xao_tyuse_clash_loop(ks: list[str], eset) -> bool:
+    if (ks is None):
+        return None
+    elif (head(ks) in eset):
+        return True
+    else:
+        return xao_tyuse_clash_loop(tail(ks), eset)
+
+# Collect the declared type of every parameter spec (bare, typed or refined) for the signature scan.
+# local
+def xao_tyuse_param_types(params, acc):
+    if (not pairp(params)):
+        return acc
+    else:
+        pt = xao_param_type(head(params))
+        return xao_tyuse_param_types(tail(params), (acc if (pt is None) else cons(pt, acc)))
+
+# A header binder that is both a vector length index and an element or ordinary type makes the whole signature
+# unclassifiable (`alien-verify` rejects it), so alien-opt must keep such a def verbatim rather than optimize
+# around an annotation it cannot read. Fails safe: an exhausted scan budget also reports a clash.
+def xao_def_length_clash_p(params, rawret, tpset, aliases) -> bool:
+    if ((tpset is None) or (map_keys(tpset) is None)):
+        return None
+    else:
+        tys = xao_tyuse_param_types(params, (None if (rawret is None) else [rawret]))
+        r = xao_tyuse_loop(xao_tyuse_push(tys, None, 0, None), tpset, aliases, 4096, {}, {})
+        if (r is None):
+            return True
+        else:
+            return xao_tyuse_clash_loop(map_keys(head(r)), tail(r))
+
+# Wave-T12 #4: a singleton symbol literal type `'ok` reads as `(quote ok)`; only a real symbol qualifies, so
+# `'nil`, `'t`, `'3`, `'"s"` and `'(a b)` are not singleton symbol types.
+# local
+def xao_sym_lit_type_p(x) -> bool:
+    return (
+        (
+            (
+                (
+                    (al_bool((not al_eq(head(tail(x)), True))) and al_bool((al_len(str(head(tail(x)))) > 0)))
+                    if al_truthy(xao_non_nil_sym_p(head(tail(x))))
+                    else None
+                )
+                if al_eq(head(x), sym("quote"))
+                else None
+            )
+            if al_truthy(xao_list_len_eq(x, 2))
+            else None
+        )
+        if pairp(x)
+        else None
+    )
+
+# A singleton symbol type declares one exact symbol value, so it is legal only in parameter, return, union member
+# and struct or ADT field positions, never nested inside a container type argument.
+# local
+def xao_sym_lit_type_pos_p(intarg) -> bool:
+    return (al_bool((intarg is None)) or (al_eq(intarg, sym("or")) or al_eq(intarg, sym("field"))))
+
+# Membership test for one quoted symbol among the remaining members of a union type.
+# local
+def xao_sym_lit_member_p(s, rest) -> bool:
+    if (not pairp(rest)):
+        return None
+    elif (al_truthy(xao_sym_lit_type_p(head(rest))) and al_eq(head(tail(head(rest))), s)):
+        return True
+    else:
+        return xao_sym_lit_member_p(s, tail(rest))
+
+# Does this union member tree contain a singleton symbol literal? A nested union carrying one cannot be checked
+# for coverage or duplicates by a flat scan, so a union mixing nesting with singletons is treated as malformed.
+# local
+def xao_union_has_sym_lit_p(args, depth: int) -> bool:
+    if ((not pairp(args)) or (depth >= 16)):
+        return None
+    elif al_truthy(xao_sym_lit_type_p(head(args))):
+        return True
+    elif (pairp(head(args)) and
+        al_truthy(xao_proper_list_p(head(args))) and
+        al_truthy(xao_non_nil_sym_p(head(head(args)))) and
+        al_equal(string_downcase(str(head(head(args)))), "or") and
+        al_truthy(xao_union_has_sym_lit_p(tail(head(args)), al_wrap((depth + 1))))):
+        return True
+    else:
+        return xao_union_has_sym_lit_p(tail(args), depth)
+
+# A nested union inside a union whose members include singleton symbol literals is rejected, matching the
+# verifier, which only reads a FLAT closed union of singleton symbols.
+# local
+def xao_union_nested_sym_p(args) -> bool:
+    if (not pairp(args)):
+        return None
+    elif (pairp(head(args)) and
+        al_truthy(xao_proper_list_p(head(args))) and
+        al_truthy(xao_non_nil_sym_p(head(head(args)))) and
+        al_equal(string_downcase(str(head(head(args)))), "or") and
+        al_truthy(xao_union_has_sym_lit_p(tail(head(args)), 0))):
+        return True
+    else:
+        return xao_union_nested_sym_p(tail(args))
+
+# A union repeating one singleton symbol literal is rejected by the Wave-T12 grammar, so alien-opt treats it as
+# malformed and keeps the declaration verbatim rather than optimizing around it.
+# local
+def xao_or_dup_sym_lit_p(args) -> bool:
+    if (not pairp(args)):
+        return None
+    elif (al_truthy(xao_sym_lit_type_p(head(args))) and
+        al_truthy(xao_sym_lit_member_p(head(tail(head(args))), tail(args)))):
+        return True
+    else:
+        return xao_or_dup_sym_lit_p(tail(args))
+
+# Wave-T12 #6: every predicate of a refinement type is a contract form, so a non-pair in the predicate tail means
+# the form is an ordinary applied type rather than a refinement.
+# local
+def xao_refine_preds_p(ps) -> bool:
+    if (ps is None):
+        return True
+    elif (not pairp(ps)):
+        return None
+    elif (pairp(head(ps)) and (not al_truthy(xao_fl_form_p(head(ps))))):
+        return xao_refine_preds_p(tail(ps))
+    else:
+        return None
+
+# A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
+# qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
+# shadow only the declaration whose own target is being read right now, which `visiting` carries: in
+# `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
+# refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+# local
+def xao_refine_binder_p(b, cur_al, visiting) -> bool:
+    return (
+        (
+            (
+                (
+                    lambda s:
+                        (
+                            al_bool((al_len(s) > 0)) and
+                            (
+                                al_bool((not al_truthy(xao_str_has_slash(s)))) and
+                                (
+                                    al_bool((not al_equal(s, "_"))) and
+                                    (
+                                        al_bool((not al_truthy(xao_builtin_type_name_p(s)))) and
+                                        (
+                                            al_bool((not al_truthy(xao_builtin_type_ctor_p(s)))) and
+                                            (
+                                                al_bool((cur_al is None)) or
+                                                (
+                                                    al_bool((not (s in cur_al))) or
+                                                    (al_bool((not (visiting is None))) and al_bool((s in visiting)))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                )(string_downcase(str(b)))
+                if (not al_truthy(xao_sym_bang_p(b)))
+                else None
+            )
+            if (not al_eq(b, True))
+            else None
+        )
+        if al_truthy(xao_non_nil_sym_p(b))
+        else None
+    )
+
+# A refinement type expression is `(Base binder pred ...)` of length >= 3; alien-opt recognizes the shape only to
+# accept it, keeps every predicate verbatim and never reasons about any of them.
+# local
+def xao_refine_type_form_p(expr, cur_al, visiting) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            xao_refine_preds_p(tail(tail(expr)))
+                            if al_truthy(xao_refine_binder_p(head(tail(expr)), cur_al, visiting))
+                            else None
+                        )
+                        if al_truthy(xao_non_nil_sym_p(head(expr)))
+                        else None
+                    )
+                    if (xao_proper_list_len(tail(tail(expr))) <= 64)
+                    else None
+                )
+                if (xao_proper_list_len(expr) >= 3)
+                else None
+            )
+            if al_truthy(xao_proper_list_p(expr))
+            else None
+        )
+        if pairp(expr)
+        else None
+    )
+
+# A refinement TYPE is confined to an alias target and to struct or ADT fields. Written directly as a parameter
+# or return type it is shape-identical to a parameterized type application, so alien-verify and alien-lean reject
+# it and alien-opt must treat the def carrying one as unclassifiable and keep it verbatim. No declaration target
+# is being read at a parameter or return position, so no binder is exempt from the shadowing rule here.
+def xao_inline_refine_type_p(ty, tpset, tctx) -> bool:
+    al = xao_tctx_aliases(tctx)
+    return (
+        (
+            (
+                (
+                    (
+                        lambda s:
+                            (
+                                al_or(xao_refine_base_known_p(s, tpset, al), lambda: xao_builtin_type_ctor_p(s))
+                                if (not al_truthy(xao_decl_generic_head_p(s, al)))
+                                else None
+                            )
+                    )(string_downcase(str(head(ty))))
+                    if al_truthy(xao_refine_type_form_p(ty, al, None))
+                    else None
+                )
+                if al_truthy(xao_non_nil_sym_p(head(ty)))
+                else None
+            )
+            if al_truthy(xao_proper_list_p(ty))
+            else None
+        )
+        if pairp(ty)
+        else None
+    )
+
+# A refinement rides on a parameter, return or field declaration; a nested container position cannot discharge the
+# predicate, so refinements stay rejected there exactly as a length index is.
+# local
+def xao_refine_type_pos_p(intarg) -> bool:
+    return (al_bool((intarg is None)) or al_eq(intarg, sym("field")))
+
+# A head naming a declared generic alias or nominal type is an ordinary type application with arguments, never a
+# refinement over a 0-arity base.
+# local
+def xao_decl_generic_head_p(s: str, cur_al) -> bool:
+    return (
+        al_bool((not (cur_al is None))) and
+        (al_bool((s in cur_al)) and al_bool((not (al_at(cur_al.get(s), 1) is None))))
+    )
+
+# A refinement base is 0-arity: a builtin type name, an in-scope type parameter, or a declared 0-arity alias or
+# nominal type. Anything else is only a base when the file may name user types at all.
+# local
+def xao_refine_base_known_p(s: str, tpset, cur_al) -> bool:
+    return al_or(
+        xao_builtin_type_name_p(s),
+        lambda: (
+            (al_bool((not (tpset is None))) and al_bool((s in tpset))) or
+            (
+                al_bool((not (cur_al is None))) and
+                (al_bool((s in cur_al)) and al_bool((al_at(cur_al.get(s), 1) is None)))
+            )
+        )
+    )
+
+# Every predicate heads with a comparison, boolean or type-test operator. Required only of a refinement over an
+# UNDECLARED user base, where the shape is otherwise indistinguishable from a malformed applied type, so a
+# previously rejected form such as `(MyType a (!vec i64))` keeps failing closed.
+# local
+def xao_refine_preds_strict_p(ps) -> bool:
+    if (ps is None):
+        return True
+    elif (not pairp(ps)):
+        return None
+    elif al_truthy(xao_ret_pred_head_p(head(ps))):
+        return xao_refine_preds_strict_p(tail(ps))
+    else:
+        return None
+
+# Guard the refinement reading of an applied form: a known 0-arity base accepts any contract predicate, while an
+# undeclared user base must neither be an expression, effect or definition head nor carry non-predicate arguments.
+# local
+def xao_refine_head_ok_p(s: str, tpset, cur_al) -> bool:
+    return xao_refine_base_known_p(s, tpset, cur_al)
 
 # Recognize built-in parameterized type constructors including length-indexed typed vectors.
 def xao_builtin_type_ctor_p(s):
@@ -1053,7 +1536,10 @@ def xao_type_expr_loop_eff_ctx(stk, tpset, epset, allow_user, aliases):
         if al_truthy(xao_fl_form_p(expr)):
             return None
         elif (expr is None):
-            if (al_eq(intarg, sym("or")) or al_eq(intarg, sym("uarg")) or al_eq(intarg, sym("field"))):
+            if (al_eq(intarg, sym("or")) or
+                al_eq(intarg, sym("or-nested")) or
+                al_eq(intarg, sym("uarg")) or
+                al_eq(intarg, sym("field"))):
                 return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
             else:
                 return None
@@ -1148,10 +1634,23 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
+    elif al_equal(s, "quote"):
+        if (al_truthy(xao_sym_lit_type_pos_p(intarg)) and al_truthy(xao_sym_lit_type_p(expr))):
+            return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
+        else:
+            return None
+    elif (al_truthy(xao_refine_type_pos_p(intarg)) and
+        al_truthy(xao_builtin_type_ctor_p(s)) and
+        al_truthy(xao_refine_type_form_p(expr, cur_al, visiting)) and
+        al_truthy(xao_refine_preds_strict_p(tail(tail(expr))))):
+        return xao_type_expr_loop_eff_ctx(cons([hd, intarg, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
     elif al_equal(s, "!vec"):
         if ((intarg is None) and al_num_eq(argc, 1)):
             return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), True, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
-        elif ((intarg is None) and al_num_eq(argc, 2) and al_truthy(xao_valid_vec_len_p(head(tail(args))))):
+        elif ((intarg is None) and
+            al_num_eq(argc, 2) and
+            al_truthy(xao_vec_len_ctx_p(head(tail(args)), tpset, subst, 0)) and
+            (not al_truthy(xao_vec_elem_len_clash_p(head(args), head(tail(args)))))):
             return xao_type_expr_loop_eff_ctx(cons([head(args), True, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
         else:
             return None
@@ -1161,19 +1660,26 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         else:
             return None
     elif al_truthy(xao_uniq_typed_vec_ctor_p(s)):
-        if ((intarg is None) and al_num_eq(argc, 1) and al_truthy(xao_valid_vec_len_p(head(args)))):
+        if ((intarg is None) and
+            al_num_eq(argc, 1) and
+            al_truthy(xao_vec_len_ctx_p(head(args), tpset, subst, 0))):
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
     elif al_equal(s, "vec"):
         if al_num_eq(argc, 1):
             return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), True, subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
-        elif (al_num_eq(argc, 2) and al_truthy(xao_valid_vec_len_p(head(tail(args))))):
+        elif (al_num_eq(argc, 2) and
+            al_truthy(xao_vec_len_ctx_p(head(tail(args)), tpset, subst, 0)) and
+            al_truthy(xao_vec_len_pos_ok_p(head(tail(args)), intarg)) and
+            (not al_truthy(xao_vec_elem_len_clash_p(head(args), head(tail(args)))))):
             return xao_type_expr_loop_eff_ctx(cons([head(args), True, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
         else:
             return None
     elif al_truthy(xao_typed_vec_ctor_p(s)):
-        if (al_num_eq(argc, 1) and al_truthy(xao_valid_vec_len_p(head(args)))):
+        if (al_num_eq(argc, 1) and
+            al_truthy(xao_vec_len_ctx_p(head(args), tpset, subst, 0)) and
+            al_truthy(xao_vec_len_pos_ok_p(head(args), intarg))):
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
@@ -1187,8 +1693,12 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         else:
             return None
     elif al_equal(s, "or"):
-        if ((argc >= 2) and al_truthy(xao_or_has_non_nil_ctx_p(args, subst, visiting, depth, cur_al))):
-            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), sym("or"), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
+        if ((argc >= 2) and
+            ((argc <= 512) or (not al_truthy(xao_union_has_sym_lit_p(args, 0)))) and
+            (not al_truthy(xao_or_dup_sym_lit_p(args))) and
+            (not al_truthy(xao_union_nested_sym_p(args))) and
+            al_truthy(xao_or_has_non_nil_ctx_p(args, subst, visiting, depth, cur_al))):
+            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(args), (sym("or") if al_truthy(xao_sym_lit_type_pos_p(intarg)) else sym("or-nested")), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
         else:
             return None
     elif (al_equal(s, "map") or al_equal(s, "pair")):
@@ -1224,6 +1734,11 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(head(args)), True, subst, visiting, depth, cur_al, cons([head(tail(args)), True, subst, visiting, depth, cur_al], rem)), tpset, epset, allow_user, aliases)
         else:
             return None
+    elif (al_truthy(xao_refine_type_pos_p(intarg)) and
+        al_truthy(xao_refine_type_form_p(expr, cur_al, visiting)) and
+        (not al_truthy(xao_decl_generic_head_p(s, cur_al))) and
+        al_truthy(xao_refine_head_ok_p(s, tpset, cur_al))):
+        return xao_type_expr_loop_eff_ctx(cons([hd, intarg, subst, visiting, depth, cur_al], rem), tpset, epset, allow_user, aliases)
     elif ((not (cur_al is None)) and (s in cur_al)):
         entry = cur_al.get(s)
         aparams = al_at(entry, 1)
@@ -1812,6 +2327,8 @@ def xao_or_looks_like_pred_loop(stk, val_env) -> bool:
                 al_truthy(xao_list_len_eq(tail(e), 2)) and
                 al_truthy(xao_valid_vec_len_p(nth(2, e)))):
                 return xao_or_looks_like_pred_loop(cons(head(tail(e)), rem), val_env)
+            elif al_truthy(xao_sym_lit_type_p(e)):
+                return xao_or_looks_like_pred_loop(rem, val_env)
             elif (al_truthy(xao_ret_pred_head_p(e)) or
                 al_truthy(xao_pure_op_p(hd)) or
                 al_truthy(xao_special_opaque_head_p(hd)) or
@@ -1938,7 +2455,9 @@ def xao_split_ret_refinement_with_ctx(rawret, tpset, epset, val_env):
         (not al_truthy(xao_fl_form_p(head(tail(rawret)))))):
         t0 = head(rawret)
         p0 = head(tail(rawret))
-        if (symbolp(t0) and (not (t0 is None))):
+        if al_truthy(xao_sym_lit_type_p(p0)):
+            return cons(rawret, None)
+        elif (symbolp(t0) and (not (t0 is None))):
             ts = string_downcase(str(t0))
             if (al_equal(ts, "values") or
                 al_equal(ts, "fn") or
@@ -2086,27 +2605,32 @@ def xao_prefix_ret_type(prefix):
 
 # Tail-recursive parameter info collector tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 # `int` parameters bind the exact-integer kind and `num` parameters the fail-closed numeric kind, never a fixnum fact.
-def xao_split_param_info_loop(params, shadow, iv, allow_big, after_rest: bool):
+def xao_split_param_info_loop(params, shadow, iv, allow_big, after_rest: bool, aliases):
     if (params is None):
         return (shadow, iv)
     else:
         p = head(params)
         if al_truthy(xao_rest_kw_p(p)):
-            return xao_split_param_info_loop(tail(params), shadow, iv, allow_big, True)
+            return xao_split_param_info_loop(tail(params), shadow, iv, allow_big, True, aliases)
         else:
             ps = xao_param_sym(p)
             pt = xao_param_type(p)
-            dk = xao_declared_type_kind(pt)
+            dk = xao_declared_type_kind_al(pt, aliases)
             if (ps is None):
-                return xao_split_param_info_loop(tail(params), shadow, iv, allow_big, after_rest)
+                return xao_split_param_info_loop(tail(params), shadow, iv, allow_big, after_rest, aliases)
             else:
                 sh1 = map_put(shadow, ps, True)
                 iv1 = (map_put(iv, ps, sym("non-int")) if al_truthy(after_rest) else (map_put(iv, ps, dk) if (not (dk is None)) else (map_put(iv, ps, (sym("int") if al_truthy(allow_big) else sym("fix"))) if al_truthy(xao_i64_type_p(pt)) else (map_put(iv, ps, sym("non-int")) if al_truthy(xao_non_int_type_p(pt)) else map_del(iv, ps)))))
-                return xao_split_param_info_loop(tail(params), sh1, iv1, allow_big, after_rest)
+                return xao_split_param_info_loop(tail(params), sh1, iv1, allow_big, after_rest, aliases)
+
+# Extend lexical shadow and known integer/non-int type maps from a defun's parameter list, following declared
+# `(type ...)` aliases so an `int` or `num` parameter spelled through an alias keeps its fail-closed kind.
+def xao_split_param_info_al(params, shadow, iv, allow_big, aliases):
+    return xao_split_param_info_loop(params, shadow, iv, allow_big, None, aliases)
 
 # Extend lexical shadow and known integer/non-int type maps from a defun's parameter list (skipping `&rest`).
 def xao_split_param_info(params, shadow, iv, allow_big):
-    return xao_split_param_info_loop(params, shadow, iv, allow_big, None)
+    return xao_split_param_info_loop(params, shadow, iv, allow_big, None, None)
 
 # Return true if a form head introduces a top-level function definition (defun, defun-local, def, def-).
 def xao_defun_head_p(sym_2):
@@ -2367,7 +2891,11 @@ def xao_valid_def_param_with_p(p, tpset, epset) -> bool:
         ((head(p) is None) or (symbolp(head(p)) and (not al_truthy(xao_rest_kw_p(head(p))))))):
         n = xao_proper_list_len(p)
         return (
-            xao_type_expr_p_with_eff(head(tail(p)), tpset, epset, True)
+            (
+                xao_type_expr_p_with_eff(head(tail(p)), tpset, epset, True)
+                if (not al_truthy(xao_inline_refine_type_p(head(tail(p)), tpset, epset)))
+                else None
+            )
             if (al_num_eq(n, 2) or al_num_eq(n, 3))
             else None
         )

@@ -1864,7 +1864,7 @@ pub fn xao_bind_mv_values_loop(vars: Val, vals: Val, shadow: Val, eval_iv: Val, 
         let v = head(vars);
         let ps = xao_param_sym(v);
         let pt = xao_param_type(v);
-        let dk = xao_declared_type_kind(pt);
+        let dk = xao_declared_type_kind_al(pt, xao_tctx_aliases(tctx));
         let has_val = pairp(vals);
         let tk = (if al_truthy(&(has_val)) { xao_expr_taint_kind(head(vals), shadow, eval_iv) } else { None });
         let nvals = (if al_truthy(&(has_val)) { tail(vals) } else { None });
@@ -1881,19 +1881,19 @@ pub fn xao_bind_mv_values_loop(vars: Val, vals: Val, shadow: Val, eval_iv: Val, 
 
 /// Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
 /// with declared `int` and `num` binders keeping their own fail-closed kind.
-pub fn xao_bind_mv_single_loop(vars: Val, rhs_ni: bool, rhs_tk: Val, target_iv: Val) -> Val {
+pub fn xao_bind_mv_single_loop(vars: Val, rhs_ni: bool, rhs_tk: Val, target_iv: Val, aliases: Val) -> Val {
     if vars.is_none() {
         target_iv
     } else {
         let v = head(vars);
         let ps = xao_param_sym(v);
         let pt = xao_param_type(v);
-        let dk = xao_declared_type_kind(pt);
+        let dk = xao_declared_type_kind_al(pt, aliases);
         if ps.is_none() {
-            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv)
+            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv, aliases)
         } else {
             let iv1 = (if (!dk.is_none()) { map_put(target_iv, ps, dk) } else { (if (!rhs_tk.is_none()) { map_put(target_iv, ps, rhs_tk) } else { (if (al_truthy(&(rhs_ni)) || al_truthy(&(xao_non_int_type_p(pt)))) { map_put(target_iv, ps, sym("non-int")) } else { map_del(target_iv, ps) }) }) });
-            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1)
+            xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1, aliases)
         }
     }
 }
@@ -1906,7 +1906,7 @@ pub fn xao_bind_update_mv_intvars(vars: Val, rhs: Val, shadow: Val, eval_iv: Val
         (!shadow.contains_key(sym("values")))) {
         xao_bind_mv_values_loop(vars, tail(rhs), shadow, eval_iv, target_iv, tctx)
     } else {
-        xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv)
+        xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv, xao_tctx_aliases(tctx))
     }
 }
 
@@ -2220,7 +2220,7 @@ pub fn xao_bind_update_intvars_into_ctx(b: Val, shadow: Val, eval_iv: Val, targe
     } else {
         let has_rhs = (if pairp(b) { xao_list_len_eq(b, 2) } else { None });
         let bt = xao_bind_var_type(b);
-        let dk = xao_declared_type_kind(bt);
+        let dk = xao_declared_type_kind_al(bt, xao_tctx_aliases(tctx));
         let tk = (if al_truthy(&(has_rhs)) { xao_expr_taint_kind(head(tail(b)), shadow, eval_iv) } else { None });
         if (!dk.is_none()) {
             map_put(target_iv, vs, dk)
@@ -2544,7 +2544,10 @@ pub fn xao_vstep_lambda(from: Val, to: Val, rule_name: Val, dir: Val, law_map: V
         } else {
             let psh = xao_shadow_add_params(ps1, shadow);
             let muts = xao_collect_setq_vars_list(body1, None);
-            let piv = xao_intvars_del_mut_syms(muts, xao_intvars_update_binder_params(ps1, int_vars));
+            let piv = xao_intvars_del_mut_syms(
+                muts,
+                xao_intvars_update_binder_params_al(ps1, int_vars, xao_tctx_aliases(tctx))
+            );
             let d = xao_find_single_diff_prefix(body1, body2, piv, None);
             if (!d.is_none()) {
                 {

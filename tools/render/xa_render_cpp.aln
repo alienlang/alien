@@ -491,6 +491,10 @@
         (eff-tp (xar-eff-tpset tpset stbl))
         (box-set (if (null stbl) nil (get stbl "__cpp_box_types"))))
     (cond
+      ((xar-t12-sym-lit-p ty) (xar-t12-sym-union-alsym (list (xar-t12-sym-lit-name ty))))
+      ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
+       (xar-t12-refine-decorate (xar-cpp-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
+         (xar-t12-refine-note ty) "cpp"))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
          (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
@@ -541,15 +545,21 @@
              ((equal hn "future") "AlVal")
              ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
               (let ((elem (if (pairp args) (xar-cpp-render-type-tp (car args) kw env stbl-nobox tpset) "AlVal"))
-                    (vlen (if (equal hn "list") -1 (xar-vec-tail-len args))))
-                (if (fx< vlen 0)
-                  (cat "std::vector<" elem ">")
-                  (cat "std::vector<" elem ">" (xar-len-cmt vlen)))))
+                    (vlen (if (equal hn "list") -1 (xar-vec-tail-len args)))
+                    (slen (xar-t12-len-ident
+                            (if (equal hn "list") "" (xar-t12-vec-tail-len-sym args stbl eff-tp)) kw)))
+                (cond
+                  ((fx> (len slen) 0) (cat "std::vector<" elem ">" (xar-t12-len-cmt-s slen)))
+                  ((fx< vlen 0) (cat "std::vector<" elem ">"))
+                  (t (cat "std::vector<" elem ">" (xar-len-cmt vlen))))))
              ((xar-prim-vec-head-p hn)
-              (let ((vlen (xar-prim-vec-len args)))
-                (if (fx< vlen 0)
-                  (xar-cpp-render-type-tp (car ty) kw env stbl tpset)
-                  (cat "std::vector<" (xar-cpp-prim-vec-elem hn) ">" (xar-len-cmt vlen)))))
+              (let ((vlen (xar-prim-vec-len args))
+                    (slen (xar-t12-len-ident (xar-t12-prim-vec-len-sym args stbl eff-tp) kw)))
+                (cond
+                  ((fx> (len slen) 0)
+                   (cat "std::vector<" (xar-cpp-prim-vec-elem hn) ">" (xar-t12-len-cmt-s slen)))
+                  ((fx< vlen 0) (xar-cpp-render-type-tp (car ty) kw env stbl tpset))
+                  (t (cat "std::vector<" (xar-cpp-prim-vec-elem hn) ">" (xar-len-cmt vlen))))))
              ((equal hn "map")
               (let ((kt (if (pairp args) (xar-cpp-render-type-tp (car args) kw env stbl-nobox tpset) "AlVal"))
                     (vt (if (and (pairp args) (pairp (cdr args))) (xar-cpp-render-type-tp (cadr args) kw env stbl-nobox tpset) "AlVal")))
@@ -577,13 +587,16 @@
                 (xar-cpp-render-type-tp (car args) kw env stbl tpset)
                 "AlVal"))
              ((equal hn "or")
-              (let ((ts (xar-dedup-strs
-                          (xar-strip-blk-cmts-list
-                            (xar-cpp-render-type-list (xar-flatten-or-args args) kw env stbl tpset nil) nil))))
-                (cond
-                  ((null ts) "AlVal")
-                  ((null (cdr ts)) (car ts))
-                  (t (cat "AlVal /* " (string-join ts " | ") " */")))))
+              (let ((sn (xar-t12-sym-union-names (xar-flatten-or-args args))))
+                (if (not (null sn))
+                  (xar-t12-sym-union-alsym sn)
+                  (let ((ts (xar-dedup-strs
+                              (xar-strip-blk-cmts-list
+                                (xar-cpp-render-type-list (xar-flatten-or-args args) kw env stbl tpset nil) nil))))
+                    (cond
+                      ((null ts) "AlVal")
+                      ((null (cdr ts)) (car ts))
+                      (t (cat "AlVal /* " (string-join ts " | ") " */")))))))
              ((equal hn "pid")
               (if (pairp args)
                 (cat "AlPid<" (xar-cpp-render-type-tp (car args) kw env stbl tpset) ">")
