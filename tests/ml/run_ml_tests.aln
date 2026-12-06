@@ -1489,10 +1489,14 @@
                    t24))
             (t26 (if (or all-p (equal section "m12"))
                    (run-suite-list repo-dir alien (m12-recsys-suites) t25)
-                   t25)))
+                   t25))
+            (t27 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test" "tests/ml/m11_bug_swarm_neon2_r42_test.aln"
+                     nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes) t26)
+                   t26)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t26)
-         t26)))))
+         (run-cli repo-dir alien tmp-dir t27)
+         t27)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
