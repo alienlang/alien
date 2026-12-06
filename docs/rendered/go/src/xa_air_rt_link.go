@@ -2206,9 +2206,6 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_aead_aes128_ecb_hw",
 		"rt_aead_aes128_gcm_hw",
 		"rt_aead_chacha20_avx2",
-		"rt_ffi_bmi2_probe",
-		"rt_ffi_leb128_dec_bmi2",
-		"rt_ffi_leb128_enc_bmi2",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",
@@ -2236,7 +2233,6 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_val_empty_str",
 		"rt_user_cli_list",
 		"rt_cli_call_args",
-		"rt_ffi_state_root",
 		"rt_static_roots_end",
 		"rt_str_empty",
 		"rt_jit_symtab",
@@ -2318,11 +2314,8 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_mmap_tab",
 		"rt_uring_tab",
 	}
-	all := xaAppendFast(
-		xaAirRtJitFilterKeys(mapKeys(lmap), nil),
-		xaAppendFast(tramps, xaAppendFast(globals, xaAirRtJitFilterKeys(mapKeys(bclo), nil))),
-	)
-	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
+	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
+	return xaAirRtJitSymsDedup(xaAirRtJitFilterKeys(all, nil), map[any]any{}, nil)
 }
 
 // Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.

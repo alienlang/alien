@@ -962,7 +962,7 @@
        (strip-build-meta-loop src nxt n nxt acc2)))
     (t (strip-build-meta-loop src (fx+ i 1) n seg acc))))
 
-;; Remove '+meta' and other vendor build metadata suffixes from tool version strings.
+;; Remove vendor +build metadata suffixes from tool version strings.
 (def- strip-build-meta (ver)
   (s/trim (strip-build-meta-loop ver 0 (len ver) 0 nil)))
 

@@ -1,0 +1,231 @@
+;;; AlienOS Layer-0 kernel image build: AIR-L call-leaf inliner.
+;;; Appended after src/xa_compiler_all.aln and tests/alien_s_os_selftest.aln by bench/alien_os/run_kvm_bench.aln.
+;;; Typed Alien-S `call-leaf` lowers to `call.rt` between nogc module leaves; this pass copies a small callee
+;;; body into its caller (renaming every SSA value and block, substituting parameters by the call operands and
+;;; turning each `ret` into a jump to a continuation block). Trap blocks are copied verbatim, so every S1 bounds
+;;; check survives; the result is re-verified (AIR verifier, zero safepoints, noguard) before codegen.
+
+;; Number of instructions in a function (inlining budget measure).
+(def xa-os-il-fn-size (blocks i n acc)
+  (if (>= i n)
+    acc
+    (xa-os-il-fn-size blocks (+ i 1) n (+ acc (vec-len (xa-air-blk-insts (vec-ref blocks i)))))))
+
+;; True when no instruction of `insts` carries refinement facts (which may name SSA values).
+(def xa-os-il-insts-ok-p (insts i n)
+  (cond
+    ((>= i n) t)
+    ((not (null (xa-air-inst-facts (vec-ref insts i)))) nil)
+    (t (xa-os-il-insts-ok-p insts (+ i 1) n))))
+
+;; True when no block parameter carries facts (the third element), which may name SSA values.
+(def xa-os-il-params-ok-p (ps)
+  (cond
+    ((null ps) t)
+    ((not (null (nth 2 (car ps)))) nil)
+    (t (xa-os-il-params-ok-p (cdr ps)))))
+
+;; Checks that every callee block is rewritable: no facts, only jump/br/switch/ret/trap/unreachable terminators,
+;; and no edge back to the entry block (whose parameters are substituted away).
+(def xa-os-il-blocks-ok-p (blocks i n entry)
+  (if (>= i n)
+    t
+    (let* ((b (vec-ref blocks i))
+           (insts (xa-air-blk-insts b))
+           (tm (xa-air-blk-term b))
+           (op (xa-air-term-op tm)))
+      (cond
+        ((not (xa-os-il-insts-ok-p insts 0 (vec-len insts))) nil)
+        ((not (xa-os-il-params-ok-p (xa-air-blk-params b))) nil)
+        ((not (or (equal op "jump") (equal op "br") (equal op "switch") (equal op "ret") (equal op "trap")
+                  (equal op "unreachable")))
+         nil)
+        ((xa-os-il-refs-blk-p (xa-air-term-args tm) entry) nil)
+        (t (xa-os-il-blocks-ok-p blocks (+ i 1) n entry))))))
+
+;; True when an operand tree contains a blk-ref to block `name`.
+(def xa-os-il-refs-blk-p (ops name)
+  (cond
+    ((not (pairp ops)) nil)
+    ((and (eq (car ops) 'blk-ref) (equal (nth 1 ops) name)) t)
+    (t (or (xa-os-il-refs-blk-p (car ops) name) (xa-os-il-refs-blk-p (cdr ops) name)))))
+
+;; Parameter names in order.
+(def xa-os-il-param-names (ps acc)
+  (if (null ps) (reverse acc) (xa-os-il-param-names (cdr ps) (cons (nth 0 (car ps)) acc))))
+
+;; Returns the callee record when `fname` names a small, single-result, rewritable module leaf, else nil.
+(def xa-os-il-candidate (fmap fname caller max-insts)
+  (let ((f (if (and (stringp fname) (not (equal fname caller))) (get fmap fname) nil)))
+    (if (null f)
+      nil
+      (let* ((blocks (xa-air-fn-blocks f))
+             (n (vec-len blocks))
+             (entry (if (> n 0) (vec-ref blocks 0) nil)))
+        (if (and entry
+                 (= (length (xa-air-fn-rets f)) 1)
+                 (equal (xa-os-il-param-names (xa-air-blk-params entry) nil)
+                        (xa-os-il-param-names (xa-air-fn-params f) nil))
+                 (<= (xa-os-il-fn-size blocks 0 n 0) max-insts)
+                 (xa-os-il-blocks-ok-p blocks 0 n (xa-air-blk-name entry)))
+          f
+          nil)))))
+
+;; Renames an operand tree: parameter vars become the call operands, other vars and block names get `pfx`.
+(def xa-os-il-rename (op pfx subst)
+  (cond
+    ((not (pairp op)) op)
+    ((eq (car op) 'var)
+     (let ((hit (get subst (nth 1 op))))
+       (if hit hit (list 'var (cat pfx (nth 1 op))))))
+    ((eq (car op) 'blk-ref)
+     (list 'blk-ref (cat pfx (nth 1 op)) (xa-os-il-rename-list (nth 2 op) pfx subst nil)))
+    ((eq (car op) 'sw-arm) (list 'sw-arm (nth 1 op) (xa-os-il-rename (nth 2 op) pfx subst)))
+    (t op)))
+
+;; Renames every operand of a list.
+(def xa-os-il-rename-list (ops pfx subst acc)
+  (if (null ops)
+    (reverse acc)
+    (xa-os-il-rename-list (cdr ops) pfx subst (cons (xa-os-il-rename (car ops) pfx subst) acc))))
+
+;; Renames SSA destinations / block parameters `((name type ...) ...)`.
+(def xa-os-il-rename-defs (ds pfx acc)
+  (if (null ds)
+    (reverse acc)
+    (xa-os-il-rename-defs (cdr ds) pfx (cons (cons (cat pfx (nth 0 (car ds))) (cdr (car ds))) acc))))
+
+;; Copies one callee instruction under the renaming.
+(def xa-os-il-copy-inst (ins pfx subst)
+  (xa-air-mk-inst (xa-os-il-rename-defs (xa-air-inst-dsts ins) pfx nil) (xa-air-inst-op ins)
+                  (xa-os-il-rename-list (xa-air-inst-args ins) pfx subst nil) nil (xa-air-inst-src ins)
+                  (xa-air-inst-attrs ins)))
+
+;; Copies every instruction of a vector under the renaming.
+(def xa-os-il-copy-insts (insts i n pfx subst acc)
+  (if (>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-os-il-copy-insts insts (+ i 1) n pfx subst (cons (xa-os-il-copy-inst (vec-ref insts i) pfx subst) acc))))
+
+;; Copies a callee terminator; `ret v` becomes `jump cont (v)`.
+(def xa-os-il-copy-term (tm pfx subst cont)
+  (let ((args (xa-os-il-rename-list (xa-air-term-args tm) pfx subst nil)))
+    (if (equal (xa-air-term-op tm) "ret")
+      (xa-air-mk-term "jump" (list (list 'blk-ref cont args)) (xa-air-term-src tm) nil)
+      (xa-air-mk-term (xa-air-term-op tm) args (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+
+;; Copies every callee block (the entry block loses its parameters, which are substituted).
+(def xa-os-il-copy-blocks (blocks i n pfx subst cont acc)
+  (if (>= i n)
+    acc
+    (let* ((b (vec-ref blocks i))
+           (insts (xa-air-blk-insts b))
+           (nb (xa-air-mk-blk 0 (cat pfx (xa-air-blk-name b))
+                              (if (= i 0) nil (xa-os-il-rename-defs (xa-air-blk-params b) pfx nil))
+                              (xa-os-il-copy-insts insts 0 (vec-len insts) pfx subst nil)
+                              (xa-os-il-copy-term (xa-air-blk-term b) pfx subst cont) (xa-air-blk-attrs b))))
+      (xa-os-il-copy-blocks blocks (+ i 1) n pfx subst cont (cons nb acc)))))
+
+;; Maps callee parameter names to the call operands.
+(def xa-os-il-subst (params args m)
+  (if (or (null params) (null args)) m (xa-os-il-subst (cdr params) (cdr args) (put m (nth 0 (car params)) (car args)))))
+
+;; Index of the first inlinable call in `insts` at or after `i`, or -1.
+(def xa-os-il-find-call (insts i n fmap caller max-insts)
+  (if (>= i n)
+    -1
+    (let ((ins (vec-ref insts i)))
+      (if (and (equal (xa-air-inst-op ins) "call.rt")
+               (= (length (xa-air-inst-dsts ins)) 1)
+               (xa-os-il-candidate fmap (nth 1 (car (xa-air-inst-args ins))) caller max-insts)
+               (= (length (cdr (xa-air-inst-args ins)))
+                  (length (xa-air-fn-params (get fmap (nth 1 (car (xa-air-inst-args ins))))))))
+        i
+        (xa-os-il-find-call insts (+ i 1) n fmap caller max-insts)))))
+
+;; Vector slice [lo, hi) as a fresh vector.
+(def xa-os-il-vslice (v lo hi acc)
+  (if (>= lo hi) (xa-air-list-to-vec (reverse acc)) (xa-os-il-vslice v (+ lo 1) hi (cons (vec-ref v lo) acc))))
+
+;; True when no name in `names` starts with `pfx`.
+(def xa-os-il-fresh-p (names pfx)
+  (cond
+    ((null names) t)
+    ((and (>= (len (car names)) (len pfx)) (equal (sub (car names) 0 (len pfx)) pfx)) nil)
+    (t (xa-os-il-fresh-p (cdr names) pfx))))
+
+;; First counter >= k whose "il#k#" prefix is unused by the caller's values and blocks and by the callee's.
+(def xa-os-il-pick (names k)
+  (if (xa-os-il-fresh-p names (cat "il#" (str k) "#")) k (xa-os-il-pick names (+ k 1))))
+
+;; Every SSA value and block name of a function.
+(def xa-os-il-names (f)
+  (append (map-keys (xa-air-fn-valtbl f)) (map-keys (xa-air-fn-blkidx f))))
+
+;; Splits block `b` at call index `ci` (copies are prefixed "il#k#" with a prefix no existing name uses), returning (new-blocks-rev . next-counter) with the callee spliced in.
+(def xa-os-il-split (b ci fmap k)
+  (let* ((insts (xa-air-blk-insts b))
+         (ins (vec-ref insts ci))
+         (callee (get fmap (nth 1 (car (xa-air-inst-args ins)))))
+         (pfx (cat "il#" (str k) "#"))
+         (cont (cat pfx "cont"))
+         (cblocks (xa-air-fn-blocks callee))
+         (subst (xa-os-il-subst (xa-air-fn-params callee) (cdr (xa-air-inst-args ins)) (map)))
+         (head (xa-air-mk-blk 0 (xa-air-blk-name b) (xa-air-blk-params b) (xa-os-il-vslice insts 0 ci nil)
+                              (xa-air-mk-term "jump" (list (list 'blk-ref (cat pfx (xa-air-blk-name (vec-ref cblocks 0))) nil))
+                                              (xa-air-inst-src ins) nil)
+                              (xa-air-blk-attrs b)))
+         (body (xa-os-il-copy-blocks cblocks 0 (vec-len cblocks) pfx subst cont nil))
+         (tail (xa-air-mk-blk 0 cont (list (list (nth 0 (car (xa-air-inst-dsts ins))) (nth 1 (car (xa-air-inst-dsts ins))) nil))
+                              (xa-os-il-vslice insts (+ ci 1) (vec-len insts) nil) (xa-air-blk-term b) (xa-air-blk-attrs b))))
+    (cons tail (append body (list head)))))
+
+;; Inlines every eligible call of one block of function `caller` (re-scanning the continuation), accumulating
+;; blocks in reverse.
+(def xa-os-il-block (b fmap caller max-insts k acc changed)
+  (let* ((insts (xa-air-blk-insts b))
+         (ci (xa-os-il-find-call insts 0 (vec-len insts) fmap (xa-air-fn-name caller) max-insts)))
+    (if (< ci 0)
+      (list (cons b acc) k changed)
+      (let* ((callee (get fmap (nth 1 (car (xa-air-inst-args (vec-ref insts ci))))))
+             (k2 (xa-os-il-pick (append (xa-os-il-names caller) (xa-os-il-names callee)) k))
+             (parts (xa-os-il-split b ci fmap k2)))
+        (xa-os-il-block (car parts) fmap caller max-insts (+ k2 1) (append (cdr parts) acc) t)))))
+
+;; Inlines into every block of one function; returns (fn next-counter changed).
+(def xa-os-il-fn (f fmap max-insts k)
+  (let* ((blocks (xa-air-fn-blocks f))
+         (r (xa-os-il-blocks f blocks 0 (vec-len blocks) fmap max-insts k nil nil)))
+    (if (nth 2 r)
+      (list (xa-air-opt-rebuild-fn f (xa-air-list-to-vec (reverse (nth 0 r)))) (nth 1 r) t)
+      (list f (nth 1 r) nil))))
+
+;; Walks the blocks of one function for xa-os-il-fn.
+(def xa-os-il-blocks (f blocks i n fmap max-insts k acc changed)
+  (if (>= i n)
+    (list acc k changed)
+    (let ((r (xa-os-il-block (vec-ref blocks i) fmap f max-insts k acc changed)))
+      (xa-os-il-blocks f blocks (+ i 1) n fmap max-insts (nth 1 r) (nth 0 r) (nth 2 r)))))
+
+;; One inlining round over all functions against the start-of-round callee bodies.
+(def xa-os-il-round (fns fmap max-insts k acc changed)
+  (if (null fns)
+    (list (reverse acc) k changed)
+    (let ((r (xa-os-il-fn (car fns) fmap max-insts k)))
+      (xa-os-il-round (cdr fns) fmap max-insts (nth 1 r) (cons (nth 0 r) acc) (or changed (nth 2 r))))))
+
+;; Name -> function record map.
+(def xa-os-il-fmap (fns m)
+  (if (null fns) m (xa-os-il-fmap (cdr fns) (put m (xa-air-fn-name (car fns)) (car fns)))))
+
+;; Repeats rounds (callees first absorb their own leaves) until nothing changes or `rounds` is exhausted.
+(def xa-os-il-rounds (fns max-insts k rounds)
+  (if (<= rounds 0)
+    fns
+    (let ((r (xa-os-il-round fns (xa-os-il-fmap fns (map)) max-insts k nil nil)))
+      (if (nth 2 r) (xa-os-il-rounds (nth 0 r) max-insts (nth 1 r) (- rounds 1)) (nth 0 r)))))
+
+;; Inlines module leaves of at most `max-insts` instructions and recomputes the effect summaries.
+(def xa-os-il-mod (m max-insts)
+  (let ((fns (xa-os-il-rounds (xa-air-mod-funcs m) max-insts 0 4)))
+    (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts fns t) (xa-air-mod-attrs m))))

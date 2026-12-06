@@ -1,8 +1,9 @@
 ;;; lib/exp/web/oidc.aln -- Pure OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party
 ;;; 100% pure (--caps none --strict-types). Strict discovery parsing (duplicate-key rejecting, exact issuer match,
 ;;; https-only endpoints), PKCE S256 authorization URLs, constant-time state callbacks, token response parsing and
-;;; ID Token validation (OIDC Core 1.0 section 3.1.3.7) over pinned exp.webauth JWS verification or a
-;;; caller-supplied signature verifier hook. No cryptographic primitive is implemented here.
+;;; ID Token validation (OIDC Core 1.0 section 3.1.3.7) over pinned exp.webauth JWS verification, a parsed
+;;; exp.webauth JWKS (RS/PS/ES 256/384/512, EdDSA) or a caller-supplied signature verifier hook. No cryptographic
+;;; primitive is implemented here.
 
 (module exp.web.oidc
   (export
@@ -26,7 +27,8 @@
     OidcIdTokenClaims oidcidtokenclaims-iss oidcidtokenclaims-sub oidcidtokenclaims-aud oidcidtokenclaims-azp
     oidcidtokenclaims-exp oidcidtokenclaims-iat oidcidtokenclaims-nbf oidcidtokenclaims-auth-time
     oidcidtokenclaims-nonce oidcidtokenclaims-acr oidcidtokenclaims-raw-json
-    OidcSigVerifier oidc-verify-id-token oidc-verify-id-token-with-hook)
+    OidcSigVerifier oidc-verify-id-token oidc-verify-id-token-with-hook
+    oidc-verify-id-token-jwks oidc-verify-id-token-jwks-json)
 
   (import result :as res)
   (import exp.json :as json)
@@ -783,4 +785,67 @@
         (let ((dots (jws-dots token)))
           (if (null dots)
             (res/Err "oidc: id_token must have three nonempty segments")
-            (builtin-verify token dots key cfg)))))))
+            (builtin-verify token dots key cfg))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. ID Token Validation over a JWKS (RFC 7517 / 7518 / 8037, OIDC Core 1.0 section 10.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff alg is one of the asymmetric JWS algorithms exp.webauth verifies against a JWKS.
+  (def- jwks-alg-p ((alg str)) -> bool
+    (or (equal alg "RS256") (equal alg "RS384") (equal alg "RS512") (equal alg "PS256") (equal alg "PS384")
+        (equal alg "PS512") (equal alg "ES256") (equal alg "ES384") (equal alg "ES512") (equal alg "EdDSA")))
+
+  ;; JWKS allow-list policy (nil when usable): non-empty, never none, never HMAC (a public JWK must never be usable
+  ;; as an HMAC secret), and only algorithms exp.webauth can verify against a public key.
+  (def- jwks-algs-error ((algs (list str))) -> (? str)
+    (cond
+      ((null algs) "oidc: allowed-algs must not be empty")
+      ((equal (wt/ascii-lower (car algs)) "none") "oidc: allowed-algs must not contain none")
+      ((and (fx>= (len (car algs)) 2) (equal (wt/ascii-lower (sub (car algs) 0 2)) "hs"))
+       "oidc: allowed-algs must not contain HMAC algorithms for JWKS verification (key confusion refused)")
+      ((not (jwks-alg-p (car algs))) (cat "oidc: unsupported JWKS algorithm: " (sanitize-text (car algs))))
+      ((null (cdr algs)) nil)
+      (t (jwks-algs-error (cdr algs)))))
+
+  ;; OIDC Core 1.0 section 10.1: a JWKS holding more than one key requires a JOSE kid. Malformed tokens yield nil
+  ;; here so the shared hook path reports the precise structural error.
+  (def- jwks-kid-error ((token str) (ks webauth/Jwks) (algs (list str))) -> (? str)
+    (if (fx<= (webauth/jwks-key-count ks) 1)
+      nil
+      (let ((dots (jws-dots token)))
+        (if (null dots)
+          nil
+          (match (header-check (sub token 0 (car dots)) algs)
+            ((res/Err _) nil)
+            ((res/Ok ak) (if (null (cdr ak)) "oidc: kid is required when the JWKS holds more than one key" nil)))))))
+
+  ;; Verify an ID Token against a parsed JWKS and a pinned asymmetric allow-list: the JOSE header never selects the
+  ;; key type, untrusted header key material is refused, then every OIDC Core 1.0 section 3.1.3.7 claim is enforced.
+  (def oidc-verify-id-token-jwks ((token str) (ks webauth/Jwks) (allowed-algs (list str)) (cfg OidcVerifyCfg))
+    -> (res/Result OidcIdTokenClaims str)
+    (let ((pre (token-pre-error token cfg))
+          (ae (jwks-algs-error allowed-algs)))
+      (cond
+        ((not (null pre)) (res/Err pre))
+        ((not (null ae)) (res/Err ae))
+        ((fx< (webauth/jwks-key-count ks) 1) (res/Err "oidc: JWKS holds no usable signing key"))
+        (t
+         (let ((ke (jwks-kid-error token ks allowed-algs)))
+           (if (not (null ke))
+             (res/Err ke)
+             (let (((verify OidcSigVerifier)
+                    (lambda ((alg str) (kid (? str)) (inp str) (sig str)) -> (res/Result bool str)
+                      (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig))))
+               (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))))
+
+  ;; Parse a strict RFC 7517 JWKS JSON document (fail closed on any malformed, private or symmetric key) and verify
+  ;; an ID Token against it with oidc-verify-id-token-jwks.
+  (def oidc-verify-id-token-jwks-json ((token str) (jwks-json str) (allowed-algs (list str)) (cfg OidcVerifyCfg))
+    -> (res/Result OidcIdTokenClaims str)
+    (let ((ae (jwks-algs-error allowed-algs)))
+      (if (not (null ae))
+        (res/Err ae)
+        (match (webauth/jwks-parse jwks-json)
+          ((res/Err e) (res/Err (cat "oidc: malformed JWKS: " (sanitize-text e))))
+          ((res/Ok ks) (oidc-verify-id-token-jwks token ks allowed-algs cfg)))))))

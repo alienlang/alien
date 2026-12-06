@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2790,6 +2790,138 @@ function xaDumpAirMirO2To(forms, outPath) {
 /** @caps (!fs-rw !jit !io !try) */
 function xaDumpAirM4bMirTo(forms, outPath) {
   const src = xaDumpAirMirSexpCore(forms, true, null);
+  const _ = writeFile(outPath, src);
+  return "OK";
+}
+
+/** Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression. */
+function xaDumpAirA64Inst(ins) {
+  const op = head(ins);
+  const args = tail(ins);
+  if ((args === null)) {
+    return xaCat3("(", al_str(op), ")\n");
+  } else {
+    return xaIrSexpArgsLoop(args, cons(al_str(op), cons("(", null)));
+  }
+}
+
+/** Serialize a list of symbolic AArch64 MIR instructions into an S-expression list body. */
+function xaDumpAirA64InstsLoop(insts, acc) {
+  if ((insts === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    return xaDumpAirA64InstsLoop(tail(insts), cons(xaDumpAirA64Inst(head(insts)), acc));
+  }
+}
+
+/** Serialize a symbolic AArch64 MIR instruction sequence as a parenthesized S-expression list. */
+function xaDumpAirA64Insts(insts) {
+  if ((insts === null)) {
+    return "()";
+  } else {
+    return xaDumpAirA64InstsLoop(insts, cons("(\n", null));
+  }
+}
+
+/** Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`. */
+function xaDumpAirA64FnsLoop(funcs, fnLblMap, dataMap, cmod, target, svM, acc) {
+  if ((funcs === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    const afn = head(funcs);
+    const oldData = xaCmodXcmdata(cmod);
+    const res = xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, null, true, target, svM);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newCmod = nth(1n, payload);
+      const meta = nth(2n, payload);
+      const nGcSlots = nth(1n, meta);
+      const totBytes = nth(2n, meta);
+      const noguardP = xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard");
+      const flbl = xaBeA64FnLbl(xaAirFnName(afn), fnLblMap);
+      const jtbls = xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map(), null);
+      const entry = xaCat5(
+        xaCat5("(", xaIrSexpEsc(flbl), " ", al_str(nGcSlots), " "),
+        al_str(totBytes),
+        (al_truthy(noguardP) ? " t\n" : " nil\n"),
+        xaDumpAirA64Insts(irList),
+        xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n")
+      );
+      return xaDumpAirA64FnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, target, svM, cons(entry, acc));
+    }
+  }
+}
+
+/**
+ * Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
+ * `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+ */
+/** @caps (!jit !io !try) */
+function xaDumpAirA64MirSexpCore(forms, o2) {
+  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2, null, null, true);
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const modData = xaAirModData(hmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const lmod = xaAirOptCompileHmod(null, hmod);
+  const lfuncs = xaAirModFuncs(lmod);
+  const svM = xaBeA64ComputeSvLbls(lfuncs, fnLblMap);
+  const sh = xaAirPrintMod(hmod);
+  const sl = xaAirPrintMod(lmod);
+  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, xaAirRaTargetA64(), svM, cons("(\n", null));
+  const modeStr = (al_truthy(o2) ? "\"a64-o2\"" : "\"a64\"");
+  return xaCat5(xaCat4("(xa-air-a64-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", (smir + ")\n"));
+}
+
+/** Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`). */
+/** @caps (!fs-rw !jit !io !try) */
+function xaDumpAirA64MirTo(forms, outPath) {
+  const src = xaDumpAirA64MirSexpCore(forms, null);
+  const _ = writeFile(outPath, src);
+  return "OK";
+}
+
+/** Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing. */
+/** @caps (!fs-rw !jit !io !try) */
+function xaDumpAirA64MirO2To(forms, outPath) {
+  const src = xaDumpAirA64MirSexpCore(forms, true);
+  const _ = writeFile(outPath, src);
+  return "OK";
+}
+
+/** Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list. */
+function xaDumpAirA64SLbls(routines, m) {
+  if ((routines === null)) {
+    return m;
+  } else {
+    const hdr = xaAirRtParseRoutineHdr(head(routines));
+    const nm = nth(0n, hdr);
+    const arity = xaListLen(nth(1n, hdr));
+    return xaDumpAirA64SLbls(tail(routines), xaSbPut(nm, [nm, null, arity], m));
+  }
+}
+
+/** Expand, lower, optimize, AIR-verify (Layer-0 privileged leaves), and dump a Typed Alien-S module's AArch64 MIR. */
+/** @caps (!fs-rw !jit !io !try) */
+function xaDumpAirA64SMirTo(sForms, outPath) {
+  const routines = xaAirRtSExpandMod(sForms);
+  const m0 = xaAirRtLowerMod("alien_s_a64", routines, "aarch64");
+  const opt = xaAirOptLMod(m0);
+  const lmod = (al_truthy(xaAirErrP(opt)) ? (() => { throw new Error(tail(opt)); })() : tail(opt));
+  const vr = xaAirVerifyModOpts(lmod, true);
+  const _chk = ((head(vr) === null) ? (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, vr), "")); })() : true);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaDumpAirA64SLbls(routines, new Map());
+  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, new Map(), xaCmodNew(), xaAirRaTargetA64(), null, cons("(\n", null));
+  const src = xaCat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n");
   const _ = writeFile(outPath, src);
   return "OK";
 }

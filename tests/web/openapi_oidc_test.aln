@@ -1,6 +1,7 @@
 ;;; tests/web/openapi_oidc_test.aln -- Pure (--caps none --strict-types) unit + adversarial suite for exp.web.openapi
 ;;; and exp.web.oidc (XSS / code injection in generated artifacts, OIDC mix-up, downgrade, alg=none, alg confusion,
-;;; duplicate JSON keys, audience/azp, nonce, state, temporal claims, PKCE and the custom signature verifier hook).
+;;; duplicate JSON keys, audience/azp, nonce, state, temporal claims, PKCE, the custom signature verifier hook and
+;;; live ES256 / EdDSA JWKS verification with real exp.webauth signers).
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/openapi_oidc_test.aln --run main
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/openapi_oidc_test.aln --run main
@@ -9,6 +10,7 @@
 (import exp.json :as json)
 (import exp.crypto :as crypto)
 (import exp.webauth :as webauth)
+(import exp.x509_crypto :as xc)
 (import exp.web.types :as wt)
 (import exp.web.html :as html)
 (import exp.web.rpc_dsl :as rpc)
@@ -889,11 +891,289 @@
                                  (has-p al "getpet_2-request getpet_2-parse")))
       (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest")))))
 
+;; ---------------------------------------------------------------------------
+;; 10. ID Token: live JWKS verification (real ES256 / EdDSA keys, OIDC Core 3.1.3.7 + 10.1)
+;; ---------------------------------------------------------------------------
+
+;; Decode a hex fixture or fail.
+(def- hexb ((h str)) -> str
+  (ok-str "hex" (crypto/hex-decode h)))
+
+;; P-256 private scalar A.
+(def- es-priv-a () -> str
+  (hexb "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+
+;; P-256 private scalar B (RFC 6979 A.2.5 key).
+(def- es-priv-b () -> str
+  (hexb "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+
+;; Ed25519 seed A (RFC 8032 test 1).
+(def- ed-seed-a () -> str
+  (hexb "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+
+;; Ed25519 seed B (RFC 8032 test 2).
+(def- ed-seed-b () -> str
+  (hexb "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+
+;; Optional "kid" JSON member.
+(def- kid-member ((kid (? str))) -> str
+  (if (null kid) "" (cat ",\"kid\":" (json/quote-str kid))))
+
+;; Public P-256 JWK (alg ES256) for a private scalar.
+(def- es-jwk ((priv str) (kid (? str))) -> str
+  (let ((pub (match (xc/p256-public-key priv) ((res/Ok p) p) ((res/Err e) (error (cat "FAIL: p256-pub: " e))))))
+    (cat "{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"alg\":\"ES256\"" (kid-member kid) ",\"x\":\""
+         (b64 (sub pub 1 33)) "\",\"y\":\"" (b64 (sub pub 33 65)) "\"}")))
+
+;; Public Ed25519 OKP JWK (alg EdDSA) for a seed.
+(def- ed-jwk ((seed str) (kid (? str))) -> str
+  (cat "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\"" (kid-member kid) ",\"x\":\""
+       (b64 (ok-str "ed-pub" (crypto/ed25519-public-key seed))) "\"}"))
+
+;; JWKS document from JWK member strings.
+(def- jwks-of ((keys (list str))) -> str
+  (cat "{\"keys\":[" (string-join keys ",") "]}"))
+
+;; Real ES256 compact JWS (deterministic RFC 6979 P-256) under an arbitrary protected header (e.g. with a kid).
+(def- es-sign-hdr ((priv str) (hdr str) (payload str)) -> str
+  (let ((inp (cat (b64 hdr) "." (b64 payload))))
+    (match (xc/p256-sign priv inp)
+      ((res/Ok rs) (cat inp "." (b64 (cat (car rs) (cdr rs)))))
+      ((res/Err e) (error (cat "FAIL: p256-sign: " e))))))
+
+;; Real EdDSA compact JWS under an arbitrary protected header.
+(def- ed-sign-hdr ((seed str) (hdr str) (payload str)) -> str
+  (let ((inp (cat (b64 hdr) "." (b64 payload))))
+    (cat inp "." (b64 (ok-str "ed-sign" (crypto/ed25519-sign seed inp))))))
+
+;; Protected header JSON with alg and kid.
+(def- jhdr ((alg str) (kid str)) -> str
+  (cat "{\"alg\":" (json/quote-str alg) ",\"kid\":" (json/quote-str kid) ",\"typ\":\"JWT\"}"))
+
+;; Flip one base64url character inside the signature segment.
+(def- flip-sig ((tok str)) -> str
+  (let ((n (len tok)))
+    (cat (sub tok 0 (fx- n 2)) (if (fx= (byte tok (fx- n 2)) 65) "B" "A") (sub tok (fx- n 1) n))))
+
+;; Replace the payload segment, keeping header and signature.
+(def- swap-payload ((tok str) (payload str)) -> str
+  (let* ((d1 (bytes-find-byte tok 0 46))
+         (d2 (bytes-find-byte tok (fx+ d1 1) 46)))
+    (cat (sub tok 0 (fx+ d1 1)) (b64 payload) (sub tok d2 (len tok)))))
+
+;; Multi-key production JWKS: two P-256 keys (rotation) and one Ed25519 key, all with kids.
+(def- multi-jwks () -> str
+  (jwks-of (list (es-jwk (es-priv-a) "ec-1") (ed-jwk (ed-seed-a) "ed-1") (es-jwk (es-priv-b) "ec-2"))))
+
+;; Parsed multi-key JWKS.
+(def- multi-ks () -> webauth/Jwks
+  (match (webauth/jwks-parse (multi-jwks)) ((res/Ok k) k) ((res/Err e) (error (cat "FAIL: jwks-parse: " e)))))
+
+;; Verify against the parsed multi-key JWKS under the default policy.
+(def- vks ((tok str) (algs (list str))) -> (res/Result oidc/OidcIdTokenClaims str)
+  (oidc/oidc-verify-id-token-jwks tok (multi-ks) algs (vcfg)))
+
+;; Verify against a JWKS JSON document under the default policy.
+(def- vjs ((tok str) (doc str) (algs (list str))) -> (res/Result oidc/OidcIdTokenClaims str)
+  (oidc/oidc-verify-id-token-jwks-json tok doc algs (vcfg)))
+
+;; ES256 kid=ec-1 token (key A) over arbitrary claims.
+(def- es1 ((c str)) -> str
+  (es-sign-hdr (es-priv-a) (jhdr "ES256" "ec-1") c))
+
+;; Positive paths: real exp.webauth signers against single-key and multi-key JWKS, parsed and JSON variants.
+(def- test-jwks-positive () -> bool
+  (let* ((es-one (jwks-of (list (es-jwk (es-priv-a) nil))))
+         (ed-one (jwks-of (list (ed-jwk (ed-seed-a) nil))))
+         (es-tok (ok-str "jwt-sign-es256" (webauth/jwt-sign-es256 (es-priv-a) (good-claims))))
+         (ed-tok (ok-str "jwt-sign-ed25519" (webauth/jwt-sign-ed25519 (ed-seed-a) (good-claims))))
+         (ed-ks (match (webauth/jwks-parse ed-one) ((res/Ok k) k) ((res/Err e) (error e))))
+         (all (list "ES256" "EdDSA"))
+         (n (now)))
+    (and
+      (chk "jwks-multi-key-count" (fx= (webauth/jwks-key-count (multi-ks)) 3))
+      (chk "jwks-es256-json-ok"
+        (match (vjs es-tok es-one (list "ES256"))
+          ((res/Ok cl) (and (equal (oidc/oidcidtokenclaims-sub cl) "user-42") (equal (oidc/oidcidtokenclaims-aud cl) (list (cid)))
+                            (equal (oidc/oidcidtokenclaims-nonce cl) (nonce)) (equal (oidc/oidcidtokenclaims-iss cl) (iss))
+                            (fx= (oidc/oidcidtokenclaims-exp cl) (fx+ n 600)) (equal (oidc/oidcidtokenclaims-raw-json cl) (good-claims))))
+          ((res/Err e) (error (cat "FAIL: jwks-es256-json-ok: " e)))))
+      (chk "jwks-ed25519-json-ok"
+        (match (vjs ed-tok ed-one (list "EdDSA"))
+          ((res/Ok cl) (equal (oidc/oidcidtokenclaims-sub cl) "user-42"))
+          ((res/Err e) (error (cat "FAIL: jwks-ed25519-json-ok: " e)))))
+      (chk "jwks-ed25519-parsed-ok" (ok-p (oidc/oidc-verify-id-token-jwks ed-tok ed-ks (list "EdDSA") (vcfg))))
+      (chk "jwks-single-key-multi-alg-ok" (ok-p (vjs es-tok es-one all)))
+      (chk "jwks-multi-es-kid-ok"
+        (match (vks (es1 (good-claims)) all)
+          ((res/Ok cl) (equal (oidc/oidcidtokenclaims-sub cl) "user-42"))
+          ((res/Err e) (error (cat "FAIL: jwks-multi-es-kid-ok: " e)))))
+      (chk "jwks-multi-ed-kid-ok" (ok-p (vks (ed-sign-hdr (ed-seed-a) (jhdr "EdDSA" "ed-1") (good-claims)) all)))
+      (chk "jwks-multi-rotated-kid-ok" (ok-p (vks (es-sign-hdr (es-priv-b) (jhdr "ES256" "ec-2") (good-claims)) all)))
+      (chk "jwks-multi-json-parity" (ok-p (vjs (es1 (good-claims)) (multi-jwks) all)))
+      (chk "jwks-multi-aud-azp-ok" (ok-p (vks (es1 (claims (iss) "[\"client-abc\",\"api\"]" (fx+ n 600) (fx- n 10) (nonce)
+                                                    ",\"azp\":\"client-abc\""))
+                                          all)))
+      (chk "jwks-no-typ-ok" (ok-p (vks (es-sign-hdr (es-priv-a) "{\"alg\":\"ES256\",\"kid\":\"ec-1\"}" (good-claims)) all))))))
+
+;; Key, kid and algorithm attacks: wrong key, wrong / unknown kid, missing kid on multi-key JWKS, alg=none, HS256
+;; confusion with public JWK bytes, unsupported or empty allow-lists, header-borne key material, tampering.
+(def- test-jwks-keys-algs () -> bool
+  (let* ((es-one (jwks-of (list (es-jwk (es-priv-a) nil))))
+         (ed-one (jwks-of (list (ed-jwk (ed-seed-a) nil))))
+         (mixed (jwks-of (list (es-jwk (es-priv-a) "ec-1") (ed-jwk (ed-seed-a) "ed-1"))))
+         (es-tok (ok-str "jwt-sign-es256" (webauth/jwt-sign-es256 (es-priv-a) (good-claims))))
+         (ed-tok (ok-str "jwt-sign-ed25519" (webauth/jwt-sign-ed25519 (ed-seed-a) (good-claims))))
+         (es-b-tok (ok-str "jwt-sign-es256-b" (webauth/jwt-sign-es256 (es-priv-b) (good-claims))))
+         (ed-b-tok (ok-str "jwt-sign-ed25519-b" (webauth/jwt-sign-ed25519 (ed-seed-b) (good-claims))))
+         (all (list "ES256" "EdDSA"))
+         (good (es1 (good-claims)))
+         (none-tok (cat (b64 "{\"alg\":\"none\",\"kid\":\"ec-1\",\"typ\":\"JWT\"}") "." (b64 (good-claims)) "."))
+         (none-sig-tok (cat (b64 "{\"alg\":\"none\",\"kid\":\"ec-1\"}") "." (b64 (good-claims)) "." (b64 "x")))
+         (hs-hdr "{\"alg\":\"HS256\",\"kid\":\"ec-1\",\"typ\":\"JWT\"}")
+         (hs-jwks-key (hs256-raw (multi-jwks) hs-hdr (good-claims)))
+         (hs-x-key (hs256-raw (es-jwk (es-priv-a) "ec-1") hs-hdr (good-claims)))
+         (zero-sig (cat (b64 (jhdr "ES256" "ec-1")) "." (b64 (good-claims)) "." (b64 (make-pad-byte 64 0 (strbuf-new 64))))))
+    (and
+      (chk "jwks-wrong-key-es256" (err-has-p (vjs es-b-tok es-one (list "ES256")) "verification failed"))
+      (chk "jwks-wrong-key-ed25519" (err-has-p (vjs ed-b-tok ed-one (list "EdDSA")) "verification failed"))
+      (chk "jwks-wrong-key-claimed-kid" (err-has-p (vks (es-sign-hdr (es-priv-b) (jhdr "ES256" "ec-1") (good-claims)) all)
+                                          "verification failed"))
+      (chk "jwks-wrong-kid-other-ec" (err-has-p (vks (es-sign-hdr (es-priv-a) (jhdr "ES256" "ec-2") (good-claims)) all)
+                                       "verification failed"))
+      (chk "jwks-unknown-kid" (err-has-p (vks (es-sign-hdr (es-priv-a) (jhdr "ES256" "nope") (good-claims)) all)
+                                "no matching JWKS key"))
+      (chk "jwks-kid-kty-mismatch" (err-has-p (vks (es-sign-hdr (es-priv-a) (jhdr "ES256" "ed-1") (good-claims)) all)
+                                     "no matching JWKS key"))
+      (chk "jwks-ed-token-ec-kid" (err-p (vks (ed-sign-hdr (ed-seed-a) (jhdr "EdDSA" "ec-1") (good-claims)) all)))
+      (chk "jwks-multi-missing-kid-es" (err-has-p (vks es-tok all) "kid"))
+      (chk "jwks-multi-missing-kid-ed" (err-has-p (vks ed-tok all) "kid is required"))
+      (chk "jwks-multi-missing-kid-json" (err-has-p (vjs es-tok (multi-jwks) all) "kid is required"))
+      (chk "jwks-mixed-missing-kid-oidc-10-1" (err-has-p (vjs es-tok mixed (list "ES256")) "kid is required"))
+      (chk "jwks-alg-not-allowed" (err-has-p (vks (ed-sign-hdr (ed-seed-a) (jhdr "EdDSA" "ed-1") (good-claims)) (list "ES256"))
+                                    "not allowed"))
+      (chk "jwks-alg-none-unsigned" (err-p (vks none-tok all)))
+      (chk "jwks-alg-none-signed" (err-has-p (vks none-sig-tok all) "none"))
+      (chk "jwks-allowed-none" (err-has-p (vks none-sig-tok (list "none")) "none"))
+      (chk "jwks-allowed-None-case" (err-has-p (vks good (list "ES256" "None")) "none"))
+      (chk "jwks-allowed-none-json" (err-has-p (vjs good (multi-jwks) (list "ES256" "none")) "none"))
+      (chk "jwks-hs256-confusion-jwks-key" (err-has-p (vks hs-jwks-key all) "not allowed"))
+      (chk "jwks-hs256-confusion-jwk-key" (err-has-p (vks hs-x-key (list "ES256")) "not allowed"))
+      (chk "jwks-allowed-hs256" (err-has-p (vks hs-x-key (list "HS256")) "HMAC"))
+      (chk "jwks-allowed-hs256-lower" (err-has-p (vks hs-x-key (list "hs256")) "HMAC"))
+      (chk "jwks-allowed-mixed-hs" (err-has-p (vks good (list "ES256" "HS256")) "HMAC"))
+      (chk "jwks-allowed-hs512-json" (err-has-p (vjs hs-jwks-key (multi-jwks) (list "HS512")) "HMAC"))
+      (chk "jwks-allowed-empty" (err-has-p (vks good nil) "empty"))
+      (chk "jwks-allowed-empty-json" (err-has-p (vjs good (multi-jwks) nil) "empty"))
+      (chk "jwks-allowed-unsupported" (err-has-p (vks good (list "ES256K")) "unsupported"))
+      (chk "jwks-allowed-blank" (err-p (vks good (list ""))))
+      (chk "jwks-psychic-zero-sig" (err-p (vks zero-sig all)))
+      (chk "jwks-tampered-sig-es" (err-p (vks (flip-sig good) all)))
+      (chk "jwks-tampered-sig-ed" (err-p (vjs (flip-sig ed-tok) ed-one (list "EdDSA"))))
+      (chk "jwks-payload-swap" (err-has-p (vks (swap-payload good (claims (iss) "\"client-abc\"" (fx+ (now) 9000)
+                                                                    (now) (nonce) ",\"acr\":\"admin\""))
+                                                all)
+                                 "verification failed"))
+      (chk "jwks-header-jwk" (err-has-p (vks (es-sign-hdr (es-priv-a) (cat "{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"jwk\":"
+                                                                           (es-jwk (es-priv-b) nil) "}")
+                                               (good-claims))
+                                    all)
+                               "untrusted"))
+      (chk "jwks-header-jku" (err-has-p (vks (es-sign-hdr (es-priv-a) "{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"jku\":\"https://evil/k\"}"
+                                               (good-claims))
+                                    all)
+                               "untrusted"))
+      (chk "jwks-header-crit" (err-p (vks (es-sign-hdr (es-priv-a) "{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"crit\":[\"x\"]}"
+                                            (good-claims))
+                                 all)))
+      (chk "jwks-at-jwt-typ" (err-has-p (vks (es-sign-hdr (es-priv-a) "{\"alg\":\"ES256\",\"kid\":\"ec-1\",\"typ\":\"at+jwt\"}"
+                                               (good-claims))
+                                    all)
+                               "typ"))
+      (chk "jwks-empty-kid" (err-p (vks (es-sign-hdr (es-priv-a) (jhdr "ES256" "") (good-claims)) all)))
+      (chk "jwks-two-segments" (err-p (vks (sub good 0 (bytes-find-byte good (fx+ (bytes-find-byte good 0 46) 1) 46)) all))))))
+
+;; Malformed / hostile JWKS documents fail closed before any signature work.
+(def- test-jwks-malformed () -> bool
+  (let* ((good (es1 (good-claims)))
+         (pub (match (xc/p256-public-key (es-priv-a)) ((res/Ok p) p) ((res/Err e) (error e))))
+         (x (b64 (sub pub 1 33)))
+         (y (b64 (sub pub 33 65)))
+         (ec-body (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec-1\",\"x\":\"" x "\",\"y\":\"" y "\""))
+         (bad (lambda ((doc str)) -> bool (err-p (vjs good doc (list "ES256")))))
+         (malformed (lambda ((doc str)) -> bool (err-has-p (vjs good doc (list "ES256")) "malformed JWKS"))))
+    (and
+      (chk "jwks-json-ok-baseline" (ok-p (vjs good (cat "{\"keys\":[{" ec-body "}]}") (list "ES256"))))
+      (chk "jwks-json-empty" (funcall malformed ""))
+      (chk "jwks-json-truncated" (funcall malformed "{\"keys\":["))
+      (chk "jwks-json-array" (funcall malformed "[]"))
+      (chk "jwks-json-no-keys" (funcall malformed "{}"))
+      (chk "jwks-json-empty-keys" (funcall bad "{\"keys\":[]}"))
+      (chk "jwks-json-keys-not-array" (funcall malformed "{\"keys\":{}}"))
+      (chk "jwks-json-dup-keys" (funcall malformed (cat "{\"keys\":[{" ec-body "}],\"keys\":[{" ec-body "}]}")))
+      (chk "jwks-json-dup-member" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"x\":\"" y "\"}]}")))
+      (chk "jwks-json-oct" (funcall malformed "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"ec-1\",\"k\":\"c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0\"}]}"))
+      (chk "jwks-json-private-d" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"d\":\"" (b64 (es-priv-a)) "\"}]}")))
+      (chk "jwks-json-off-curve" (funcall malformed (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec-1\",\"x\":\"" x
+                                                     "\",\"y\":\"" x "\"}]}")))
+      (chk "jwks-json-alg-hs256" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"alg\":\"HS256\"}]}")))
+      (chk "jwks-json-enc-only" (funcall bad (cat "{\"keys\":[{" ec-body ",\"use\":\"enc\"}]}")))
+      (chk "jwks-json-not-json" (funcall malformed "not json at all")))))
+
+;; OIDC Core 3.1.3.7 claim rules enforced on the JWKS path after a valid real signature.
+(def- test-jwks-claims () -> bool
+  (let* ((n (now))
+         (exp (fx+ n 600))
+         (iat (fx- n 10))
+         (all (list "ES256" "EdDSA"))
+         (v (lambda ((c str)) -> (res/Result oidc/OidcIdTokenClaims str) (vks (es1 c) all)))
+         (ved (lambda ((c str)) -> (res/Result oidc/OidcIdTokenClaims str)
+                (vjs (ok-str "ed" (webauth/jwt-sign-ed25519 (ed-seed-a) c)) (jwks-of (list (ed-jwk (ed-seed-a) nil))) all))))
+    (and
+      (chk "jwks-expired" (err-has-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 600) (fx- n 900) (nonce) "")) "expired"))
+      (chk "jwks-expired-ed" (err-has-p (funcall ved (claims (iss) "\"client-abc\"" (fx- n 600) (fx- n 900) (nonce) "")) "expired"))
+      (chk "jwks-exp-within-leeway" (ok-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 10) (fx- n 200) (nonce) ""))))
+      (chk "jwks-exp-missing" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\","
+                                                          "\"iat\":" (str iat) ",\"nonce\":\"n-0123456789abcdef\"}"))
+                                  "exp"))
+      (chk "jwks-iat-future" (err-p (funcall v (claims (iss) "\"client-abc\"" exp (fx+ n 300) (nonce) ""))))
+      (chk "jwks-iat-too-old" (err-p (funcall v (claims (iss) "\"client-abc\"" exp (fx- n 7200) (nonce) ""))))
+      (chk "jwks-nbf-future" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) (cat ",\"nbf\":" (str (fx+ n 120)))))
+                               "not yet valid"))
+      (chk "jwks-wrong-nonce" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat "n-ffffffffffffffff" "")) "nonce"))
+      (chk "jwks-wrong-nonce-ed" (err-has-p (funcall ved (claims (iss) "\"client-abc\"" exp iat "n-ffffffffffffffff" "")) "nonce"))
+      (chk "jwks-missing-nonce" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\","
+                                                            "\"exp\":" (str exp) ",\"iat\":" (str iat) "}"))
+                                    "nonce"))
+      (chk "jwks-wrong-iss" (err-has-p (funcall v (claims "https://evil.example.com" "\"client-abc\"" exp iat (nonce) "")) "iss"))
+      (chk "jwks-wrong-aud" (err-has-p (funcall v (claims (iss) "\"other-client\"" exp iat (nonce) "")) "aud"))
+      (chk "jwks-wrong-aud-ed" (err-has-p (funcall ved (claims (iss) "\"other-client\"" exp iat (nonce) "")) "aud"))
+      (chk "jwks-multi-aud-no-azp" (err-has-p (funcall v (claims (iss) "[\"client-abc\",\"api\"]" exp iat (nonce) "")) "azp"))
+      (chk "jwks-azp-mismatch" (err-has-p (funcall v (claims (iss) "[\"client-abc\",\"api\"]" exp iat (nonce) ",\"azp\":\"api\""))
+                                 "azp"))
+      (chk "jwks-azp-mismatch-single-aud" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"azp\":\"evil\""))
+                                            "azp"))
+      (chk "jwks-missing-sub" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"aud\":\"client-abc\",\"exp\":"
+                                                          (str exp) ",\"iat\":" (str iat) ",\"nonce\":\"n-0123456789abcdef\"}"))
+                                  "sub"))
+      (chk "jwks-dup-claim" (err-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"nonce\":\"evil\""))))
+      (chk "jwks-max-age-exceeded"
+        (err-has-p (oidc/oidc-verify-id-token-jwks (es1 (claims (iss) "\"client-abc\"" exp iat (nonce)
+                                                      (cat ",\"auth_time\":" (str (fx- n 1000)))))
+                     (multi-ks) all (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 30 300 3600))
+          "max_age"))
+      (chk "jwks-cfg-now-zero" (err-has-p (oidc/oidc-verify-id-token-jwks (es1 (good-claims)) (multi-ks) all
+                                            (oidc/make-oidcverifycfg (iss) (cid) (nonce) 0 30 nil 3600))
+                                 "fail-closed"))
+      (chk "jwks-cfg-empty-nonce-json" (err-p (oidc/oidc-verify-id-token-jwks-json (es1 (good-claims)) (multi-jwks) all
+                                                (oidc/make-oidcverifycfg (iss) (cid) "" n 30 nil 3600)))))))
+
 ;; Run every group; any failure raises with its label.
 (def main () -> i64
   (if (and (test-discovery) (test-discovery-loopback) (test-client-cfg) (test-auth-url) (test-auth-url-query)
            (test-callback) (test-token-resp) (test-id-token-sig) (test-id-token-claims) (test-id-token-time)
-           (test-id-token-hook) (test-openapi-json) (test-openapi-escape) (test-openapi-ts) (test-openapi-aln)
+           (test-id-token-hook) (test-jwks-positive) (test-jwks-keys-algs) (test-jwks-malformed) (test-jwks-claims)
+           (test-openapi-json) (test-openapi-escape) (test-openapi-ts) (test-openapi-aln)
            (test-openapi-html) (test-openapi-validate) (test-review-oidc) (test-review-openapi-paths)
            (test-review-openapi-utf8) (test-review-openapi-names))
     0
