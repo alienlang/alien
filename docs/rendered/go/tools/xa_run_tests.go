@@ -4011,6 +4011,14 @@ func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, script
 			wd,
 			nil,
 		),
+		xrtCmdJob(
+			"update-bench-docs --check",
+			"",
+			xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", []any{"--check"}),
+			envS,
+			wd,
+			nil,
+		),
 	}
 }
 
@@ -4117,6 +4125,14 @@ func xrtDarwinTestBody(st XrtState, cfg any) XrtState {
 				"sync-doc-links --check",
 				"",
 				xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", []any{"--check"}),
+				envp,
+				wd,
+				nil,
+			),
+			xrtCmdJob(
+				"update-bench-docs --check",
+				"",
+				xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", []any{"--check"}),
 				envp,
 				wd,
 				nil,
