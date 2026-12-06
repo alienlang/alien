@@ -24,8 +24,9 @@
 ;;;       when total VRAM is below 120 GB (so the failure is guaranteed; [SKIP] on larger devices), in-place
 ;;;       mutation of a bound input; with --perf the perf report (TOPK_F32 B = 1..12, N = 100,000, K = 100 vs
 ;;;       the CPU path; multi-input DLRM-style and jagged HSTU PLAN_RUN staged vs bound).
-;;;   (6) --asan: Clang ASan + UBSan -Werror daemon (ALIEN_ML_ASAN_CC, else clang on PATH) re-running gates
-;;;       (3) and (4), with the C harness built by the same sanitizer compiler.
+;;;   (6) --asan: ASan + UBSan -Werror daemon (the compiler exp.san_probe finds: ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC,
+;;;       clang, gcc, cc; [SKIP] when none links the sanitizers) re-running gates (3) and (4), with the C harness built
+;;;       by the same sanitizer compiler.
 ;;; Options, each a flag of the built binary or an environment variable set to 1: --skip-gpu
 ;;; (ALIEN_ML_SKIP_GPU) skips gate (5), --require-gpu (ALIEN_ML_REQUIRE_GPU) fails without a usable GPU,
 ;;; --gpu-only (ALIEN_ML_M13_GPU_ONLY) runs gate (5) alone, --perf (ALIEN_ML_M13_PERF) adds the perf
@@ -42,6 +43,7 @@
 ;;;     /tmp/m13_perf --call xa-cli-main -- --asan
 (import exp.ml.runtime :as rt)
 (import exp.sh :as sh)
+(import exp.san_probe :as sp)
 (import exp.str :as s)
 
 ;; Raises a tagged error when ok is false.
@@ -1270,13 +1272,12 @@
              (_s4 (expect-ok "stop" (rt/rt-stop gpub))))
         t))))
 
-;; Gate 6: Clang ASan + UBSan -Werror daemon on the CPU and mock CUDA gates.
+;; Gate 6: ASan + UBSan -Werror daemon on the CPU and mock CUDA gates, built with the compiler exp.san_probe proves can
+;; build and run sanitized programs ([SKIP] when none can); a build error in the sanitized daemon fails.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((clang (let ((e (sh/getenv "ALIEN_ML_ASAN_CC"))
-                     (c (sh/which "clang")))
-                 (cond ((and (stringp e) (sh/exec-p e)) e) ((stringp c) c) (t "")))))
+  (let ((clang (let ((c (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate"))) (if (stringp c) c ""))))
     (if (fx= (len clang) 0)
-      (let ((_m (print "[SKIP] ASan gate: clang not found"))) t)
+      t
       (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
              (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
                                    "-fno-omit-frame-pointer" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"

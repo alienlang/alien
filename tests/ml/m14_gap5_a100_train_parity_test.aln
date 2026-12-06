@@ -8,6 +8,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.math_pure :as mp)
 (import exp.ml.num :as num)
@@ -1636,12 +1637,13 @@
       (let ((v (s/parse-int-strict raw)))
         (if (null v) (error (cat "invalid --device value: " raw)) v)))))
 
-;; Handles a missing GPU / CUDA runtime by skipping cleanly unless --require-gpu is active.
+;; Handles a missing GPU / CUDA runtime by declaring a whole-suite skip (tk/skip-suite!, no pass marker) unless
+;; --require-gpu is active, which fails instead.
 (def- skip-or-fail! ((require-gpu bool) (reason str)) -> i64 !io
   (if require-gpu
     (error (cat "M14_GAP5_A100_TRAIN_PARITY FAILED (--require-gpu): " reason))
     (progn
-      (print (cat "[SKIP] m14_gap5_a100_train_parity: " reason))
+      (tk/skip-suite! "m14_gap5_a100_train_parity" reason)
       0)))
 
 ;; Runs all GPU parity suites inside one session and asserts active_handles == 0 before teardown.
@@ -1693,9 +1695,10 @@
       (skip-or-fail! require-gpu "CPU backend requested (ALIEN_ML_BACKEND=cpu)")
       (let* ((dev (resolve-device args))
              (resolved (resolve-rt-bin args)))
-        (if (eq (car resolved) 'ok)
-          (run-daemon! (cdr resolved) dev require-gpu)
-          (skip-or-fail! require-gpu (str (cdr resolved))))))))
+        (cond
+          ((eq (car resolved) 'ok) (run-daemon! (cdr resolved) dev require-gpu))
+          ((eq (car resolved) 'no-cc) (skip-or-fail! require-gpu (str (cdr resolved))))
+          (t (error (cat "M14_GAP5_A100_TRAIN_PARITY FAILED: alien-ml-rt build failed: " (str (cdr resolved))))))))))
 
 ;; Supports direct execution via alien-run and test runners.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)

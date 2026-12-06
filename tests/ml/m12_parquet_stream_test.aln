@@ -1,6 +1,7 @@
 ;;; Real PyArrow format parity, malformed input rejection, and streaming trainer integration.
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 (import exp.ml.featprep :as fp)
 (import exp.ml.parquet :as pq)
@@ -468,15 +469,16 @@
 (def- daemon-bin! ((env str)) -> str (!fs !fs-ro !exec)
   (if (fx> (len env) 0) env (ok "build daemon" (rt/rt-build-daemon "." nil))))
 
-;; Generates fixtures with the optional reference interpreter, then runs the native-only path.
+;; Generates fixtures with the optional reference interpreter, then runs the native-only path; without the interpreter,
+;; timeout, NumPy or PyArrow nothing runs, so it declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((python (sh/getenv-or "ALIEN_PARQUET_PYTHON" "/usr/bin/python3"))
          (daemon-env (sh/getenv-or "ALIEN_PARQUET_DAEMON" "")))
     (cond
-      ((not (sh/exec-p python)) (progn (print "[SKIP] m12 PyArrow fixtures: Python interpreter not found") 0))
-      ((null (sh/which "timeout")) (progn (print "[SKIP] m12 PyArrow fixtures: timeout not found") 0))
+      ((not (sh/exec-p python)) (progn (tk/skip-suite! "m12 PyArrow fixtures" "Python interpreter not found") 0))
+      ((null (sh/which "timeout")) (progn (tk/skip-suite! "m12 PyArrow fixtures" "timeout not found") 0))
       ((not (fx= (at (sh/exec-timeout 20 nil (list python "-c" "import numpy, pyarrow") "") 0) 0))
-       (progn (print "[SKIP] m12 PyArrow fixtures: NumPy or PyArrow not found (set ALIEN_PARQUET_PYTHON)") 0))
+       (progn (tk/skip-suite! "m12 PyArrow fixtures" "NumPy or PyArrow not found (set ALIEN_PARQUET_PYTHON)") 0))
       ((and (fx> (len daemon-env) 0) (not (sh/exec-p daemon-env))) (error "m12: ALIEN_PARQUET_DAEMON is not executable"))
       (t
        (let* ((daemon (daemon-bin! daemon-env))

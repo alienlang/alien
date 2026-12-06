@@ -20,6 +20,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.num :as num)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.runtime :as rt)
@@ -1257,7 +1258,8 @@
              nil)
            t))))))
 
-;; Starts a session for backend on device, or returns nil after a skip log.
+;; Starts a session for backend on device. A CUDA session that cannot start returns nil after a skip log; a CPU session
+;; needs no optional hardware, so a CPU daemon that fails to start (or crashes) is a failure, never a skip.
 (def start-session! (daemon backend device) (!io !fs !fs-ro !net !exec !try)
   (if (equal backend "cuda")
     (let ((r (rt/rt-start-device daemon "cuda" device)))
@@ -1266,10 +1268,11 @@
         (cdr r)))
     (let ((r (rt/rt-start daemon "cpu")))
       (if (eq (car r) 'err)
-        (progn (print (cat "[SKIP] CPU session: " (str (cdr r)))) nil)
+        (error (cat "hybrid-tbe: CPU session failed to start: " (str (cdr r))))
         (cdr r)))))
 
-;; Main entrypoint: --backend cpu|cuda, --daemon <path>, --device <n>.
+;; Main entrypoint: --backend cpu|cuda, --daemon <path>, --device <n>. A run that executes no gate (daemon absent, CUDA
+;; preflight or session unavailable) declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
          (backend (cli-flag-or argv "--backend" "cpu"))
@@ -1284,10 +1287,12 @@
        (error (cat "invalid --backend: " backend " (expected cpu or cuda)")))
       ((null device) (error (cat "invalid --device: " device-str)))
       ((not (sh/file-p daemon))
-       (skip-log (cat "hybrid-tbe " backend) daemon)
+       (tk/skip-suite! (cat "hybrid-tbe " backend)
+                       (if (equal daemon "") "no alien-ml-rt daemon (C11 compiler not found)" (cat daemon " not found")))
        (print "[SUMMARY] hybrid-tbe: 0 passed, 1 skipped (daemon binary absent)")
        0)
       ((and (equal backend "cuda") (not (cuda-preflight! device)))
+       (tk/skip-suite! "hybrid-tbe cuda" "CUDA preflight failed (see the [SKIP] line above)")
        (print "[SUMMARY] hybrid-tbe: 0 passed, 1 skipped (CUDA preflight)")
        0)
       (t
@@ -1296,6 +1301,7 @@
          (if (null sess)
            (progn
              (sh/rm-rf tmpdir)
+             (tk/skip-suite! (cat "hybrid-tbe " backend) "session unavailable (see the [SKIP] line above)")
              (print "[SUMMARY] hybrid-tbe: skipped (session unavailable)")
              0)
            (let* ((inner (xa-try (lambda ()

@@ -35,6 +35,15 @@
   (print (cat "[SKIP] " msg))
   (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1)))
 
+;; Records each distinct `[SKIP]` line of a fixture's output (from tk/skip-scan) as a skip of tag, so a sub-check that a
+;; passing fixture skipped is counted (and fails --strict) instead of vanishing behind its PASS.
+(def- record-subskips ((tly Tally) (tag str) (lines StrList)) -> Tally !io
+  (if (null lines)
+    tly
+    (let* ((ln (car lines))
+           (why (if (s/starts-with ln "[SKIP] ") (sub ln 7 (len ln)) ln)))
+      (record-subskips (record-skip tly (cat tag ": " why)) tag (cdr lines)))))
+
 ;; Return the first executable file path from candidates, or nil if none exist.
 (def- find-first-exec ((cands StrList)) !fs-ro
   (cond
@@ -48,12 +57,16 @@
     explicit
     (find-first-exec (list (sh/path-join "build" name)))))
 
-;; Resolve qemu-aarch64: an explicit --qemu path wins; otherwise probe /usr/bin, /bin and /usr/local/bin, then PATH
-;; (apt's qemu-user installs /usr/bin/qemu-aarch64). Returns nil when none is found.
+;; Resolve qemu-aarch64: an explicit --qemu path wins, then $QEMU_AARCH64 (the variable make test-acr-a64 and the other
+;; AArch64 tests honor), then /usr/bin, /bin and /usr/local/bin, then PATH (apt's qemu-user installs
+;; /usr/bin/qemu-aarch64). Returns nil when none is found; an unusable explicit or env path is returned as is so the
+;; caller reports it instead of silently picking another qemu.
 (def- resolve-qemu (explicit) (!fs-ro !exec)
-  (if (and (stringp explicit) (fx> (len explicit) 0))
-    explicit
-    (sh/which "qemu-aarch64")))
+  (let ((env (sh/getenv-or "QEMU_AARCH64" "")))
+    (cond
+      ((and (stringp explicit) (fx> (len explicit) 0)) explicit)
+      ((fx> (len env) 0) env)
+      (t (sh/which "qemu-aarch64")))))
 
 ;; Truncate verbose command output for concise failure diagnostics.
 (def- short-diag ((out str) (err str)) -> str
@@ -100,7 +113,8 @@
         (if (and (fx= rc 0) (s/contains out (cat "PASS " name)))
           (progn
             (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-            (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))))
+            (record-subskips (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))) label
+                             (tk/skip-scan out)))
           (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))))
 
 ;; Run AArch64 fairness ablation proof on t02 comparing preemptive vs --coop under ALIEN_ACR_WORKERS=1.
@@ -217,8 +231,10 @@
       ((and (fx= rc 0) (s/contains out (cat "PASS " name)))
        (let ((fallback-p (and (equal name "t56_acr_io_uring_reactor") (s/contains out "backend=epoll-fallback"))))
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
-         (record-pass tly (cat label (if fallback-p " [fallback]" "") " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
-      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+         (record-subskips (record-pass tly (cat label (if fallback-p " [fallback]" "") " (" (str ms) " ms) -> " (s/rstrip-nl out)))
+                          label (tk/skip-scan out))))
+      ;; Without PASS, exit 0 is a skip only when the fixture skipped and printed no failure line (tk/fail-lines).
+      ((and (fx= rc 0) (s/contains out "[SKIP] ") (null (tk/fail-lines out)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
@@ -269,7 +285,11 @@
               (w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
               (w2 (list (cons "ALIEN_ACR_WORKERS" "2")))
               (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
-              (t0 (mk-tally))
+              ;; build/alien runs every lib fixture below: without it they would silently drop out of the summary.
+              (t0 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                    (mk-tally)
+                    (record-fail (mk-tally) "AArch64 lib fixtures: build/alien CLI not found (pass --cli)"
+                                 "the lib fixtures need build/alien and are not run")))
               (t1 (run-a64-selftest t0 acr-comp))
               (t2 (run-a64-case t1 acr-comp qemu work-dir "t01_basic_ping_pong" "O1" o1 nil w2 60 verbose))
               (t3 (run-a64-case t2 acr-comp qemu work-dir "t01_basic_ping_pong" "O2" o2 nil w2 60 verbose))
@@ -716,13 +736,19 @@
                      " FAIL=" (str (at t120 1)) " SKIP=" (str (at t120 2)) " ==="))
          (if (fx= (at t120 1) 0) 0 1))))))
 
+;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
+;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.
+(def- script-args () -> (list str) !io
+  (let ((a (cdr (sys-argv))))
+    (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
+
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
   (list
     (list "acr-compiler" 'str nil nil "Override build/alien-compiler ELF path")
     (list "stock-compiler" 'str nil nil "Path to alien-compiler binary (default: build/alien-compiler)")
     (list "cli" 'str nil nil "Path to alien CLI binary (default: build/alien)")
-    (list "qemu" 'str nil "" "Path to qemu-aarch64 (default: /usr/bin, /bin, /usr/local/bin, then PATH)")
+    (list "qemu" 'str nil "" "Path to qemu-aarch64 (default: $QEMU_AARCH64, then /usr/bin, /bin, /usr/local/bin, then PATH)")
     (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
     (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
     (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))
@@ -730,10 +756,15 @@
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the AArch64 suite.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((specs (cli-specs))
-         (parsed (cli/parse-args (cli-args) specs)))
+         (parsed (cli/parse-args (script-args) specs)))
     (cond
       ((not (cli/ok-p parsed))
        (print-err (cat "run-acr-a64-tests: " (cdr parsed)))
+       2)
+      ;; The suite takes no fixture arguments: an unexpected positional argument is a usage error, never ignored.
+      ((not (null (get-or (cdr parsed) "_pos" nil)))
+       (print-err (cat "run-acr-a64-tests: unexpected argument(s): " (string-join (get (cdr parsed) "_pos") " ")
+                       " (no fixture filtering; see --help)"))
        2)
       ((get (cdr parsed) "help")
        (print (cli/format-usage "tests/acr/run-acr-a64-tests.aln"

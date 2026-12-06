@@ -11,6 +11,7 @@
 
 (import exp.lsp :as lsp)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 
 ;; Raises a labelled failure unless ok holds.
 (def- check ((label str) (ok bool) (detail str)) -> bool
@@ -376,24 +377,30 @@
       (check "self-test" (and (= (nth 0 st) 0) (has-text (nth 1 st) " 0 failed")) (cut (cat (nth 1 st) (nth 2 st))))
       (check "usage error exits 2" (= (nth 0 bad) 2) (str (nth 0 bad))))))
 
-;; Missing optional tools, as [SKIP] lines.
-(def- missing-tools ((repo str)) -> (list str) !fs-ro
-  (append (if (sh/file-p "/usr/bin/timeout") nil (list "[SKIP] exp_lsp_e2e: /usr/bin/timeout not found"))
-          (if (or (sh/file-p "/usr/bin/head") (sh/file-p "/bin/head")) nil (list "[SKIP] exp_lsp_e2e: head not found"))
-          (if (sh/file-p (cat repo "/build/alien-fmt")) nil (list "[SKIP] exp_lsp_e2e: build/alien-fmt not found"))))
+;; Missing optional host tools, as the names a [SKIP] line reports.
+(def- missing-tools () -> (list str) !fs-ro
+  (append (if (sh/file-p "/usr/bin/timeout") nil (list "/usr/bin/timeout"))
+          (if (or (sh/file-p "/usr/bin/head") (sh/file-p "/bin/head")) nil (list "head"))))
 
-;; Suite entry: run from the repository root.
+;; Suite entry: run from the repository root. build/alien-fmt is a required native tool (built by make tools), so its
+;; absence fails; a missing optional host tool declares a whole-suite skip (tk/skip-suite!) and returns no pass marker,
+;; and a failed session exits nonzero.
 (def main () -> str (!io !fs !exec !try)
   (let* ((repo (let ((d (sh/cwd))) (if (stringp d) d ".")))
-         (skips (missing-tools repo)))
-    (if (not (null skips))
-      (progn (print (string-join skips "\n")) "ALL_TESTS_PASSED")
-      (let* ((bo (sys-exec (list (cat repo "/build/alien-run") "--build-only" (cat repo "/tools/scripts/alien-lsp.aln")) ""))
-             (bin (chomp (nth 1 bo)))
-             (tmp (sh/mktemp-dir "exp_lsp_e2e")))
-        (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
-        (check "temporary directory" (stringp tmp) "mktemp failed")
-        (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
-                       (med2-session bin repo tmp) (cli-modes repo tmp))))
-          (sh/rm-rf tmp)
-          (if ok "ALL_TESTS_PASSED" "FAILED"))))))
+         (skips (missing-tools)))
+    (cond
+      ((not (sh/file-p (cat repo "/build/alien-fmt")))
+       (error "exp_lsp_e2e: build/alien-fmt not found (a required native tool: run from the repository root after make tools)"))
+      ((not (null skips))
+       (tk/skip-suite! "exp_lsp_e2e" (cat (string-join skips ", ") " not found"))
+       "SKIPPED")
+      (t
+       (let* ((bo (sys-exec (list (cat repo "/build/alien-run") "--build-only" (cat repo "/tools/scripts/alien-lsp.aln")) ""))
+              (bin (chomp (nth 1 bo)))
+              (tmp (sh/mktemp-dir "exp_lsp_e2e")))
+         (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
+         (check "temporary directory" (stringp tmp) "mktemp failed")
+         (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
+                        (med2-session bin repo tmp) (cli-modes repo tmp))))
+           (sh/rm-rf tmp)
+           (if ok "ALL_TESTS_PASSED" (error "exp_lsp_e2e: FAILED (see the failed checks above)"))))))))

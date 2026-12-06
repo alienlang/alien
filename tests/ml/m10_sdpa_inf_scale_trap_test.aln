@@ -12,6 +12,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_sdpa_inf_scale_trap_test.aln --run main
 
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 
 ;; Raises a descriptive error unless cond-val holds.
@@ -138,13 +139,14 @@
       (print (cat "  [PASS] control: sqrt(-1) kills the " tag " trapping daemon (traps are live)"))
       t)))
 
-;; Entry point: builds the normal and trapping daemons, runs every case, and cleans up the temp dir.
+;; Entry point: builds the normal and trapping daemons, runs every case, and cleans up the temp dir; a host without gcc
+;; or clang runs nothing and declares a whole-suite skip (tk/skip-suite!) instead of printing the pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((gcc (sh/sys-which "gcc"))
          (cc (if (null gcc) (sh/sys-which "clang") gcc)))
     (print "=== M10 AVX-512 SDPA padding lanes: +-Inf scale under FP traps ===")
     (if (null cc)
-      (print "[SKIP] SDPA inf-scale FP-trap checks: gcc/clang not found")
+      (tk/skip-suite! "SDPA inf-scale FP-trap checks" "gcc/clang not found")
       (let* ((tmpdir (sh/mktemp-dir "m10-sdpa-inf-trap"))
              (res (xa-try
                     (lambda ()
@@ -158,6 +160,6 @@
         (sh/rm-rf tmpdir)
         (if (and (vecp res) (eq (at res 0) 'ok))
           t
-          (error (cat "M10_SDPA_INF_SCALE_TRAP FAILED: " (format-sexp res))))))
-    (print "M10_SDPA_INF_SCALE_TRAP_PASSED")
+          (error (cat "M10_SDPA_INF_SCALE_TRAP FAILED: " (format-sexp res))))
+        (print "M10_SDPA_INF_SCALE_TRAP_PASSED")))
     0))

@@ -11,6 +11,7 @@
 (import exp.db.acr_pg_srv :as pgsrv)
 (import acr_pg :as pg)
 (import acr_net :as net)
+(import exp.testkit :as tk)
 
 ;; Print a PASS/FAIL line for one named check and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -436,4 +437,4 @@
                             (_s (pgsrv/pg-srv-stop srv)))
                        r))))
               (_st (sh/db-shard-stop shard)))
-         (if ok (progn (print "[PASS] ALL pg_ext_r55 scenarios passed") 0) (progn (print "[FAIL] pg_ext_r55") 1)))))))
+         (tk/finish! ok "[PASS] ALL pg_ext_r55 scenarios passed" "pg_ext_r55"))))))

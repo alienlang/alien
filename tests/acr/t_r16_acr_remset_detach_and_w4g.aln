@@ -684,7 +684,18 @@
        "  return 93;\n"
        "}\n"))
 
-;; Run seccomp mremap EPERM/ENOSYS/ENOMEM checks natively when cc is available; prints [SKIP] if skipped.
+;; True when cc compiles a program that includes only the kernel headers the seccomp helper needs, which tells a host
+;; without <linux/seccomp.h> or <linux/filter.h> (a [SKIP]) apart from a broken helper (a failure).
+(def- seccomp-headers-p ((cc str) (pfx str)) -> bool (!fs !exec)
+  (let* ((cpath (cat pfx "_hdr.c"))
+         (bpath (cat pfx "_hdr.bin"))
+         (_w (write-file cpath "#include <linux/filter.h>\n#include <linux/seccomp.h>\nint main(void) { return 0; }\n"))
+         (r (sys-exec (list cc "-O2" cpath "-o" bpath) "")))
+    (sys-exec (list "rm" "-f" "--" cpath bpath) "")
+    (fx= (nth 0 r) 0)))
+
+;; Run seccomp mremap EPERM/ENOSYS/ENOMEM checks natively when cc is available; prints [SKIP] if skipped. A helper that
+;; fails to compile although cc and the kernel headers work is a failure, never a skip.
 (def- run-native-seccomp-checks ((exe str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((cc (find-exec "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc"))))
     (if (fx= (len cc) 0)
@@ -699,8 +710,10 @@
           (sys-unlink cpath)
           (if (not (fx= (nth 0 cr) 0))
             (progn
-              (sys-unlink bpath)
-              (print "[SKIP] t_r16 seccomp mremap check: cc failed to build helper")
+              (sys-exec (list "rm" "-f" "--" bpath) "")
+              (if (seccomp-headers-p cc pfx)
+                (error (cat "t_r16 seccomp mremap check: cc built the kernel-header probe but not the helper: " (nth 2 cr)))
+                (print "[SKIP] t_r16 seccomp mremap check: <linux/seccomp.h> or <linux/filter.h> not found"))
               "seccomp=skip")
             (let* ((sh-cmd "exec /usr/bin/timeout 120 /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"${TMPDIR:-/tmp}\" ALIEN_ACR_WORKERS=2 \"$@\"")
                    (tr (xa-try

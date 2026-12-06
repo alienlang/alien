@@ -477,7 +477,8 @@ func xatSelectedPhases(cfg any) any {
 	}
 }
 
-// Pretty-print each `tool|label` record from `skips.log` in the final test summary.
+// Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+// printed verbatim).
 // !caps: (!io)
 func xatPrintSkipsLoop(s any, idx any, n any) any {
 	if (idx >= n) {
@@ -492,7 +493,17 @@ func xatPrintSkipsLoop(s any, idx any, n any) any {
 		} else {
 			tool := alSub(line, 0, bar)
 			label := alSub(line, alWrap((bar + 1)), alLen(line))
-			print(alCat("  [SKIP] ", label, func() any { if alEqual(tool, "Darwin") { return " on Darwin" }; return alCat(": ", tool, " not found") }()))
+			print(
+				alCat("  [SKIP] ", label, func() any {
+					if alEqual(tool, "Darwin") {
+						return " on Darwin"
+					} else if alEqual(tool, "=") {
+						return ""
+					} else {
+						return alCat(": ", tool, " not found")
+					}
+				}()),
+			)
 		}
 		return xatPrintSkipsLoop(s, alWrap((end + 1)), n)
 	}

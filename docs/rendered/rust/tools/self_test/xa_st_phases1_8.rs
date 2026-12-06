@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 0 structs | 60 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 61 effectful]
 // effects: sys-exec=23, spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2539,10 +2539,31 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
     }
 }
 
-/// Run `alien-eval --self-test` when the evaluator binary is present.
-// !caps: (!fs-ro !exec)
-pub fn xat_verify_eval_bin(eval_bin: Val) -> Val {
+/// Forward each `[SKIP]` line a child self-test printed to the phase's skips.log under tool tag "=" (printed verbatim),
+/// so a skipped child check makes the phase PASS-WITH-SKIPS instead of vanishing behind its PASS.
+// !caps: (!io !fs)
+pub fn xat_forward_child_skips(lines: Val, td: Val) -> Val {
+    if lines.is_none() {
+        None
+    } else {
+        let ln = xat_trim(head(lines));
+        let sk = xat_td_of(td);
+        if (al_truthy(&(xat_startswith(ln, "[SKIP] "))) && (!(sk == ""))) {
+            print(concat("  ", ln));
+            append_file(
+                concat(sk, "/skips.log"),
+                concat("=|", (&ln[7..ln.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), "\n")
+            );
+        }
+        xat_forward_child_skips(tail(lines), td)
+    }
+}
+
+/// Run `alien-eval --self-test` when the evaluator binary is present; a missing binary is logged as a skip.
+// !caps: (!io !fs !fs-ro !exec)
+pub fn xat_verify_eval_bin(eval_bin: Val, td: Val) -> Val {
     if ((eval_bin == "") || xat_stat_exists(eval_bin).is_none()) {
+        xat_skip("alien-eval", "Phase 6 alien-eval --self-test", td);
         (None, "eval:skip")
     } else {
         let (ok, out, err) = xat_exec_check(vec![eval_bin, "--self-test"], "", "Phase6 eval --self-test");
@@ -2554,16 +2575,19 @@ pub fn xat_verify_eval_bin(eval_bin: Val) -> Val {
     }
 }
 
-/// Run `alien-link --self-test` plus cold, warm, and 1-file-edit incremental XAO link verification.
-// !caps: (!fs !exec)
+/// Run `alien-link --self-test` (with this phase's compiler, its [SKIP] lines forwarded) plus cold, warm, and 1-file-edit
+/// incremental XAO link verification; a missing linker binary is logged as a skip.
+// !caps: (!io !fs !exec)
 pub fn xat_verify_linker_bin(linker_bin: Val, comp: Val, td: Val) -> Val {
     if ((linker_bin == "") || xat_stat_exists(linker_bin).is_none()) {
+        xat_skip("alien-link", "Phase 6 alien-link --self-test and XAO links", td);
         (None, "linker:skip")
     } else {
-        let (ok0, out0, err0) = xat_exec_check(vec![linker_bin, "--self-test"], "", "Phase6 linker --self-test");
+        let (ok0, out0, err0) = xat_exec_check(vec![linker_bin, "--self-test", "--compiler", comp], "", "Phase6 linker --self-test");
         if ok0.is_none() {
             (out0, "linker:FAIL")
         } else {
+            let _sk = xat_forward_child_skips(xat_split_lines_loop(out0, 0, out0.len(), None), td);
             let xa = xat_put_file(
                 td,
                 "xao_a.aln",
@@ -2833,10 +2857,11 @@ pub fn xat_verify_linker_xmod(linker_bin: Val, comp: Val, td: Val) -> Val {
     }
 }
 
-/// Verify the standalone `alien` CLI compiles and runs a program.
+/// Verify the standalone `alien` CLI compiles and runs a program; a missing CLI binary is logged as a skip.
 // !caps: (!io !fs !exec)
 pub fn xat_verify_cli_bin(cli_bin: Val, comp: Val, td: Val) -> Val {
     if ((cli_bin == "") || xat_stat_exists(cli_bin).is_none()) {
+        xat_skip("alien", "Phase 6 alien CLI ELF run", td);
         (None, "cli:skip")
     } else {
         let src = xat_put_file(
@@ -2866,7 +2891,7 @@ pub fn xat_run_phase6(cfg: Val, td: Val) -> Val {
         xat_verify_os_builtins(td),
         || xat_bind_err(
             e_ev(s_ev),
-            xat_verify_eval_bin(cfg.get("eval")),
+            xat_verify_eval_bin(cfg.get("eval"), td),
             xat_bind_err(
                 e_lk(s_lk),
                 xat_verify_linker_bin(cfg.get("linker"), comp, td),

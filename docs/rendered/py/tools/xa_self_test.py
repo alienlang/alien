@@ -337,7 +337,8 @@ def xat_selected_phases(cfg):
     else:
         return xat_all_phase_nums()
 
-# Pretty-print each `tool|label` record from `skips.log` in the final test summary.
+# Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+# printed verbatim).
 # !caps: (!io)
 def xat_print_skips_loop(s, idx, n):
     if (idx >= n):
@@ -352,7 +353,7 @@ def xat_print_skips_loop(s, idx, n):
         else:
             tool = al_sub(line, 0, bar)
             label = al_sub(line, al_wrap((bar + 1)), al_len(line))
-            print(("  [SKIP] " + label + (" on Darwin" if al_equal(tool, "Darwin") else (": " + tool + " not found"))))
+            print(("  [SKIP] " + label + (" on Darwin" if al_equal(tool, "Darwin") else ("" if al_equal(tool, "=") else (": " + tool + " not found")))))
         return xat_print_skips_loop(s, al_wrap((end + 1)), n)
 
 # Runs selected phases sequentially, threading Phase 1 parity output into Phase 3.
