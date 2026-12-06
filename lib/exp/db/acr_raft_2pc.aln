@@ -413,7 +413,8 @@
                 ((res/Ok _) (res/Ok commit))))))))))
 
   ;; Submit a new tx ID. A false 'prepared hook votes NO; a false 'decided hook defers phase two to recovery.
-  ;; Ok nil means a durable abort. Err may be in doubt; recover before interpreting the balances.
+  ;; Ok nil means a durable abort. Err may be in doubt; recover before interpreting the balances. The ID is checked
+  ;; again after recovery, so an ID equal to a recovered unresolved tail can never reuse its immutable records.
   (def (raft2pc-coord-transfer-with-hooks !e) ((dir str) (gs (list Raft2pcShard)) (tx i64)
        (ms (list pc/TwoPcMut)) (hook (fn (sym) bool !e))) -> (res/Result bool str) (!fs !fs-ro !io !try !actors !e)
     (with-journal dir (lambda ((cs pc/CoordState) (j Journal))
@@ -428,7 +429,10 @@
                 ((res/Ok next)
                  (match (verify-journal next)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok now) (execute next now gs ids ms tx hook))))))))))))
+                   ((res/Ok now)
+                    (if (fx<= tx (journal-last now))
+                      (res/Err "transaction ID was consumed by the recovered tail; submit a new ID")
+                      (execute next now gs ids ms tx hook)))))))))))))
 
   ;; Run a fault-injection hook exactly between successful PREPARE and the decision.
   (def (raft2pc-coord-transfer-with-hook !e) ((dir str) (gs (list Raft2pcShard)) (tx i64)

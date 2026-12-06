@@ -153,9 +153,13 @@
            (if (f64< den 1.0e-30) 1.0 (f64- 1.0 (f64/ ab den)))))
         ((VecOpIP) (f64- 0.0 ab)))))
 
-  ;; Packed little-endian f32 lanes of a byte string (a whole number of lanes, at least one).
+  ;; Packed little-endian f32 lanes of a byte string (a whole number of lanes, at least one, every lane finite: a NaN or
+  ;; infinite lane would make every distance NaN and poison index builds and ORDER BY, so such a value reads as malformed).
   (def- bytes-vector ((bs str)) -> (? f32-vec)
-    (if (or (fx= (len bs) 0) (not (fx= (fxand (len bs) 3) 0))) nil (bytes-to-f32-vec bs 0 (fxshr (len bs) 2))))
+    (if (or (fx= (len bs) 0) (not (fx= (fxand (len bs) 3) 0))) nil
+      (let* ((v (bytes-to-f32-vec bs 0 (fxshr (len bs) 2)))
+             (d (f32-vec-dot v v)))
+        (if (f64= (f64- d d) 0.0) v nil))))
 
   ;; The vector held by column ci of row (nil for NULL, an out-of-range column or a malformed value).
   (def vec-sql-row-vector ((row dbt/DbRow) (ci i64)) -> (? f32-vec)
@@ -368,9 +372,14 @@
   (def- (hit-ids a) ((xs (list (pair i64 a)))) -> (list i64)
     (if (null xs) nil (cons (car (car xs)) (hit-ids (cdr xs)))))
 
-  ;; Primary keys of HNSW slot hits, in order.
+  ;; Primary keys of HNSW slot hits, in order (a slot outside a hand-built or stale slot map is skipped, never trapped).
   (def- slot-pks ((slots i64-vec) (xs (list (pair i64 f64)))) -> (list i64)
-    (if (null xs) nil (cons (i64-vec-ref slots (car (car xs))) (slot-pks slots (cdr xs)))))
+    (cond ((null xs) nil)
+          ((slot-ok slots (car (car xs))) (cons (i64-vec-ref slots (car (car xs))) (slot-pks slots (cdr xs))))
+          (t (slot-pks slots (cdr xs)))))
+
+  ;; True when slot u has an entry in the slot -> primary key map.
+  (def- slot-ok ((slots i64-vec) (u i64)) -> bool (and (fx>= u 0) (fx< u (i64-vec-len slots))))
 
   ;; Build the index a spec describes over the vector column of its table in snap.
   (def vec-sql-build-index ((snap st/DbSnap) (sp VecIndexSpec)) -> (res/Result VecBinding str)
@@ -641,7 +650,7 @@
              (if filtered
                (vec/hnsw-search-filtered ix qv k ef
                  (lambda ((u i64)) -> bool
-                   (let* ((row (get rows (i64-vec-ref slots u))))
+                   (let* ((row (if (slot-ok slots u) (get rows (i64-vec-ref slots u)) nil)))
                      (and (not (null row)) (row-ok row cols (vecquery-preds q))))))
                (vec/hnsw-search ix qv k ef)))))
         ((VecAttFlat ix) (if filtered nil (hit-ids (vec/flat-vec-search ix qv k))))

@@ -96,9 +96,31 @@
   (def- qform-vec ((mc i64) (q f32-vec) (dim i64) (rw i64) (dst !f32-vec)) -> !f32-vec
     (qform-into q 0 (f32-vec-len q) dim (metric-ns mc) (f64- 0.0 (metric-ds mc)) 0 rw dst))
 
-  ;; Prepare every vector of a batch for metric mc.
-  (def- prep-all ((mc i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
-    (if (fx< i 0) (apply vec acc) (prep-all mc vs (fx- i 1) (cons (prep mc (vec-ref vs i)) acc))))
+  ;; True when every lane of v is finite (its f64 self-dot is finite, since squares of f32 lanes never overflow f64).
+  (def- finite-vec-p ((v f32-vec)) -> bool
+    (let* ((d (f32-vec-dot v v))) (f64= (f64- d d) 0.0)))
+
+  ;; Lane i of v when it is in range and finite, else 0.0.
+  (def- fit-lane ((v f32-vec) (i i64)) -> f64
+    (if (fx>= i (f32-vec-len v)) 0.0
+      (let* ((x (f32-vec-ref v i))) (if (f64= (f64- x x) 0.0) x 0.0))))
+
+  ;; Copy of v fitted to exactly dim lanes (truncated or zero padded, non-finite lanes zeroed) so a malformed build
+  ;; vector can never trap a slab write or poison a centroid; well-formed vectors are returned unchanged.
+  (def- fit-vec ((v f32-vec) (dim i64)) -> f32-vec
+    (if (and (fx= (f32-vec-len v) dim) (finite-vec-p v)) v (fit-loop v 0 (imax 0 dim) (f32-vec-make (imax 0 dim) 0.0))))
+
+  ;; Fill lanes i..dim-1 of dst with the fitted lanes of v.
+  (def- fit-loop ((v f32-vec) (i i64) (dim i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i dim) dst (fit-loop v (fx+ i 1) dim (f32-vec-set dst i (fit-lane v i)))))
+
+  ;; True when a query has exactly dim finite lanes (anything else is answered with no results, fail-closed).
+  (def- query-ok ((q f32-vec) (dim i64)) -> bool
+    (and (fx= (f32-vec-len q) dim) (finite-vec-p q)))
+
+  ;; Fit (to dim lanes) and prepare every vector of a build batch for metric mc.
+  (def- prep-all ((mc i64) (dim i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
+    (if (fx< i 0) (apply vec acc) (prep-all mc dim vs (fx- i 1) (cons (prep mc (fit-vec (vec-ref vs i) dim)) acc))))
 
   ;; Fresh zeroed n-lane f64-vec.
   (def- f64-zeros ((n i64)) -> !f64-vec
@@ -327,7 +349,7 @@
   (def bq1-build ((metric vec/VecDist) (dim i64) (ids i64-vec) (data (vec f32-vec)) (nlist i64) (nprobe i64) (oversample i64))
       -> Bq1Index
     (let* ((mc (metric-code metric))
-           (vs (prep-all mc data (fx- (len data) 1) nil))
+           (vs (prep-all mc dim data (fx- (len data) 1) nil))
            (n (len vs))
            (nb (fxshr (fx+ dim 7) 3))
            (rw (row-width dim))
@@ -382,7 +404,7 @@
   ;; Top-k (external id . exact distance) ascending: rank the coarse centroids, Hamming-scan the nprobe nearest lists
   ;; into k*oversample candidates, then rerank them exactly.
   (def bq1-search ((ix Bq1Index) (query f32-vec) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (bq1index-n ix) 0)) nil
+    (if (or (fx<= k 0) (fx= (bq1index-n ix) 0) (not (query-ok query (bq1index-dim ix)))) nil
       (let* ((mc (bq1index-mc ix))
              (rw (bq1index-rw ix))
              (q (prep mc query))
@@ -429,7 +451,10 @@
   ;; Batch search loop reusing one affine scratch across all queries.
   (def- bq1-batch-loop ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (pb i64) (raw bool)
                         (i i64) (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
-    (if (fx>= i (len qs)) out
+    (cond
+      ((fx>= i (len qs)) out)
+      ((not (query-ok (vec-ref qs i) (bq1index-dim ix))) (bq1-batch-loop ix qs k kk r bb pb raw (fx+ i 1) s ei eu out))
+      (t
       (let* ((mc (bq1index-mc ix))
              (q (prep mc (vec-ref qs i)))
              ((s1 !f64-vec) (bq1-coarse s ix q r kk bb pb ei eu)))
@@ -437,7 +462,7 @@
           (bq1-emit-next ix qs k kk r bb pb raw (beam-off) i 0 s1 ei eu out)
           (let* ((rw (bq1index-rw ix))
                  (qf (qform-vec mc q (bq1index-dim ix) rw (f32-vec-make rw 0.0))))
-            (bq1-batch-rerank ix qs k kk r bb pb i 0 qf (i32-vec-make (imax r 1) 0) s1 ei eu out))))))
+            (bq1-batch-rerank ix qs k kk r bb pb i 0 qf (i32-vec-make (imax r 1) 0) s1 ei eu out)))))))
 
   ;; Shared driver for BQ1 batch search (raw = nil reranks top k*oversample exactly; raw = t returns Hamming top-k).
   (def- bq1-batch-run ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (raw bool)) -> i64-vec
@@ -478,7 +503,7 @@
   (def pq8-build ((metric vec/VecDist) (dim i64) (m i64) (ids i64-vec) (data (vec f32-vec)) (iters i64) (rerank i64))
       -> Pq8Index
     (let* ((mc (metric-code metric))
-           (vs (prep-all mc data (fx- (len data) 1) nil))
+           (vs (prep-all mc dim data (fx- (len data) 1) nil))
            (n (len vs))
            (mm (imax 1 (imin m (imax 1 dim))))
            (ds (fx/ (fx+ dim (fx- mm 1)) mm))
@@ -522,7 +547,7 @@
 
   ;; Top-k (external id . distance) ascending by ADC, reranked exactly when the index keeps its f32 slab.
   (def pq8-search ((ix Pq8Index) (query f32-vec) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (pq8index-n ix) 0)) nil
+    (if (or (fx<= k 0) (fx= (pq8index-n ix) 0) (not (query-ok query (pq8index-dim ix)))) nil
       (let* ((mc (pq8index-mc ix))
              (q (prep mc query))
              (m (pq8index-m ix))
@@ -600,9 +625,11 @@
   ;; Batch search loop over queries i.. reusing one affine scratch across all queries.
   (def- pq8-batch-loop ((ix Pq8Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (i i64)
                         (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
-    (if (fx>= i (len qs)) out
-      (pq8-batch-lut ix qs (prep (pq8index-mc ix) (vec-ref qs i)) k kk r bb i 0 s
-        (f64-zeros (fx* (pq8index-m ix) 256)) ei eu out)))
+    (cond
+      ((fx>= i (len qs)) out)
+      ((not (query-ok (vec-ref qs i) (pq8index-dim ix))) (pq8-batch-loop ix qs k kk r bb (fx+ i 1) s ei eu out))
+      (t (pq8-batch-lut ix qs (prep (pq8index-mc ix) (vec-ref qs i)) k kk r bb i 0 s
+           (f64-zeros (fx* (pq8index-m ix) 256)) ei eu out))))
 
   ;; Batch search: nq*k external ids, row-major and -1 padded.
   (def pq8-search-batch ((ix Pq8Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
@@ -647,6 +674,16 @@
                           (bytes-from-tvec (pq8index-ids ix) 0 (pq8index-n ix))
                           (bytes-from-tvec (pq8index-flat ix) 0 (f32-vec-len (pq8index-flat ix)))))))
 
+  ;; Signed 8-byte header field at off, or -1 when it lies outside the 61-bit fixnum range (bytes-i64-at returns a
+  ;; BigInt there, and a forged field must be rejected by the range checks, never trap a fixnum comparison).
+  (def- field-at ((b str) (off i64)) -> i64
+    (let* ((x (bytes-i64-at b off))) (if (fixnump x) x -1)))
+
+  ;; True when lanes i.. of v are all 61-bit fixnums (decoded list offsets and external ids must be, or every later
+  ;; fixnum comparison or caller arithmetic on them would trap).
+  (def- fix-lanes-p ((v i64-vec) (i i64)) -> bool
+    (or (fx>= i (i64-vec-len v)) (and (fixnump (i64-vec-ref v i)) (fix-lanes-p v (fx+ i 1)))))
+
   ;; Error for a malformed AVQ1 blob.
   (def- corrupt ((why str)) -> dbt/DbErr (dbt/DbErrCorruptCkpt (cat "avq1: " why)))
 
@@ -657,7 +694,7 @@
       ((not (equal (sub data 0 4) "AVQ1")) (res/Err (corrupt "bad magic")))
       ((not (fx= (bytes-u32-at data (fx- (len data) 4)) (bytes-crc32c data 0 (fx- (len data) 4))))
        (res/Err (corrupt "crc mismatch")))
-      ((not (fx= (bytes-i64-at data 4) kind)) (res/Err (corrupt "wrong index kind")))
+      ((not (fx= (field-at data 4) kind)) (res/Err (corrupt "wrong index kind")))
       (t (res/Ok (sub data 0 (fx- (len data) 4))))))
 
   ;; True when header field x is a sane non-negative count below 2^31.
@@ -675,12 +712,12 @@
 
   ;; Validate the BQ1 header fields of a body of at least 60 bytes, then decode the payload sections.
   (def- bq1-header ((b str)) -> (res/Result Bq1Index dbt/DbErr)
-    (let* ((mc (bytes-i64-at b 12))
-           (dim (bytes-i64-at b 20))
-           (n (bytes-i64-at b 28))
-           (os (bytes-i64-at b 36))
-           (nl (bytes-i64-at b 44))
-           (np (bytes-i64-at b 52)))
+    (let* ((mc (field-at b 12))
+           (dim (field-at b 20))
+           (n (field-at b 28))
+           (os (field-at b 36))
+           (nl (field-at b 44))
+           (np (field-at b 52)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok os) (fx>= nl 1) (fx<= nl 256)
                     (fx>= np 1) (fx<= np nl) (slab-ok n dim)))
         (res/Err (corrupt "bad header"))
@@ -703,10 +740,13 @@
            (o5 (fx+ o4 (fx* 8 n)))
            (o6 (fx+ o5 (fx* 4 (fx* n rw)))))
       (if (not (fx= o6 (len b))) (res/Err (corrupt "bad length"))
-        (let* ((offs (bytes-to-i64-vec b o2 (fx+ nl 1))))
-          (if (not (offs-ok offs 0 nl n)) (res/Err (corrupt "bad list offsets"))
-            (res/Ok (make-bq1index (metric-of mc) mc dim nb n (imax 1 os) nl np (bytes-to-f32-vec b o1 (fx* nl rw)) offs
-                      (bytes-to-i64-vec b o4 n) (u8-of (sub b o3 o4)) rw (bytes-to-f32-vec b o5 (fx* n rw)))))))))
+        (let* ((offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
+               (ids (bytes-to-i64-vec b o4 n)))
+          (cond
+            ((not (and (fix-lanes-p offs 0) (offs-ok offs 0 nl n))) (res/Err (corrupt "bad list offsets")))
+            ((not (fix-lanes-p ids 0)) (res/Err (corrupt "external id outside the 61-bit range")))
+            (t (res/Ok (make-bq1index (metric-of mc) mc dim nb n (imax 1 os) nl np (bytes-to-f32-vec b o1 (fx* nl rw)) offs
+                         ids (u8-of (sub b o3 o4)) rw (bytes-to-f32-vec b o5 (fx* n rw))))))))))
 
   ;; Decode a PQ8 index, rejecting truncation, bad sizes or a broken seal.
   (def pq8-decode ((data str)) -> (res/Result Pq8Index dbt/DbErr)
@@ -716,11 +756,11 @@
 
   ;; Validate the PQ8 header fields of a body of at least 52 bytes, then decode the payload sections.
   (def- pq8-header ((b str)) -> (res/Result Pq8Index dbt/DbErr)
-    (let* ((mc (bytes-i64-at b 12))
-           (dim (bytes-i64-at b 20))
-           (n (bytes-i64-at b 28))
-           (m (bytes-i64-at b 36))
-           (rr (bytes-i64-at b 44)))
+    (let* ((mc (field-at b 12))
+           (dim (field-at b 20))
+           (n (field-at b 28))
+           (m (field-at b 36))
+           (rr (field-at b 44)))
       (if (not (and (field-ok mc) (fx<= mc 2) (field-ok dim) (fx>= dim 1) (field-ok n) (field-ok m) (fx>= m 1) (fx<= m dim)
                     (field-ok rr) (slab-ok n dim)))
         (res/Err (corrupt "bad header"))
@@ -737,6 +777,8 @@
            (o3 (fx+ o2 (fx* n m)))
            (o4 (fx+ o3 (fx* 8 n)))
            (o5 (fx+ o4 (fx* 4 nf))))
-      (if (not (fx= o5 (len b))) (res/Err (corrupt "bad length"))
-        (res/Ok (make-pq8index (metric-of mc) mc dim m ds srw n rr (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw))
-                  (u8-of (sub b o2 o3)) (bytes-to-i64-vec b o3 n) rw (bytes-to-f32-vec b o4 nf)))))))
+      (cond
+        ((not (fx= o5 (len b))) (res/Err (corrupt "bad length")))
+        ((not (fix-lanes-p (bytes-to-i64-vec b o3 n) 0)) (res/Err (corrupt "external id outside the 61-bit range")))
+        (t (res/Ok (make-pq8index (metric-of mc) mc dim m ds srw n rr (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw))
+                     (u8-of (sub b o2 o3)) (bytes-to-i64-vec b o3 n) rw (bytes-to-f32-vec b o4 nf))))))))
