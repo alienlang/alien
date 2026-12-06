@@ -1,0 +1,333 @@
+;;; Simultaneous polynomial roots in ascending power order. Roots are sorted by
+;;; real component, then imaginary component, including exact deflated zeros.
+(module exp.poly_roots
+  (import result :as res)
+  (import exp.fft_plan :as fp)
+  (import exp.ml.num :as num)
+  (import exp.ml.math_pure :as mp)
+  (export PolyLimits make-polylimits polylimits-max-degree polylimits-max-iterations poly-default-limits
+    poly-horner-real poly-horner-complex poly-roots-real poly-roots-complex poly-root-residual)
+
+  ;; Caller limits remain exact integers so oversized inputs can return Err.
+  (struct PolyLimits (max-degree int) (max-iterations int))
+
+  ;; Default work bounds for simultaneous Aberth iterations.
+  (def poly-default-limits () -> PolyLimits (make-polylimits 256 160))
+
+  ;; Absolute value for finite scalar components in the inner loops.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Largest component without squaring; also the scaling factor for division.
+  (def- magnitude-max ((x f64) (y f64)) -> f64
+    (let ((a (fabs x)) (b (fabs y))) (if (f64> a b) a b)))
+
+  ;; Computes Euclidean magnitude without squaring large or tiny components.
+  (def- magnitude ((x f64) (y f64)) -> f64
+    (let ((s (magnitude-max x y)))
+      (if (f64= s 0.0) 0.0
+        (let ((u (f64/ x s)) (v (f64/ y s))) (f64* s (f64sqrt (f64+ (f64* u u) (f64* v v))))))))
+
+  ;; Divides complex scalars after normalizing the divisor to avoid overflow in its norm.
+  (def- divide ((a f64) (b f64) (c f64) (d f64)) -> (pair f64 f64)
+    (let* ((s (magnitude-max c d)) (u (f64/ c s)) (v (f64/ d s))
+           (x (f64/ a s)) (y (f64/ b s)) (n (f64+ (f64* u u) (f64* v v))))
+      (cons (f64/ (f64+ (f64* x u) (f64* y v)) n) (f64/ (f64- (f64* y u) (f64* x v)) n))))
+
+  ;; Tests both lanes for exact zero, including signed zeros.
+  (def- zero-at ((re f64-vec) (im f64-vec) (i i64)) -> bool
+    (and (f64= (at re i) 0.0) (f64= (at im i) 0.0)))
+
+  ;; Removes all leading coefficient zeros, leaving -1 for the zero polynomial.
+  (def- last-nonzero ((re f64-vec) (im f64-vec) (i i64)) -> i64
+    (if (or (fx< i 0) (not (zero-at re im i))) i (last-nonzero re im (fx- i 1))))
+
+  ;; Counts roots at the origin without perturbing the remaining polynomial.
+  (def- first-nonzero ((re f64-vec) (im f64-vec) (i i64)) -> i64
+    (if (zero-at re im i) (first-nonzero re im (fx+ i 1)) i))
+
+  ;; Computes both value and derivative of a possibly reversed coefficient sequence, plus its absolute majorant.
+  (struct Horner (re f64) (im f64) (dr f64) (di f64) (bound f64))
+
+  ;; One complex Horner pass. The solver supplies |z| <= 1 (or uses the reversed sequence at 1/z).
+  (def- horner ((re f64-vec) (im f64-vec) (weights f64-vec) (i i64) (end i64) (step i64)
+                 (x f64) (y f64) (r f64) (p f64) (q f64) (u f64) (v f64) (b f64)) -> Horner
+    (if (fx= i end) (make-horner p q u v b)
+      (horner re im weights (fx+ i step) end step x y r
+        (f64+ (at re i) (f64- (f64* x p) (f64* y q)))
+        (f64+ (at im i) (f64+ (f64* x q) (f64* y p)))
+        (f64+ p (f64- (f64* x u) (f64* y v)))
+        (f64+ q (f64+ (f64* x v) (f64* y u)))
+        (f64+ (at weights i) (f64* r b)))))
+
+  ;; Direct real Horner, without allocations proportional to degree.
+  (def- real-eval ((c f64-vec) (x f64) (i i64) (acc f64)) -> f64
+    (if (fx< i 0) acc (real-eval c x (fx- i 1) (f64+ (at c i) (f64* x acc)))))
+
+  ;; Evaluates an ordinary polynomial at a finite real point; reports non-finite inputs or overflow.
+  (def poly-horner-real ((c f64-vec) (x f64)) -> (res/Result f64 str)
+    (if (not (and (fx> (len c) 0) (fp/f64-vec-all-finite-p c) (fp/f64-finite-p x))) (res/Err "poly: invalid Horner input")
+      (let ((y (real-eval c x (fx- (len c) 1) 0.0)))
+        (if (fp/f64-finite-p y) (res/Ok y) (res/Err "poly: Horner overflow")))))
+
+  ;; Direct complex Horner for clients requesting the (unscaled) value.
+  (def- complex-eval ((re f64-vec) (im f64-vec) (x f64) (y f64) (i i64) (p f64) (q f64)) -> (pair f64 f64)
+    (if (fx< i 0) (cons p q)
+      (complex-eval re im x y (fx- i 1)
+        (f64+ (at re i) (f64- (f64* x p) (f64* y q))) (f64+ (at im i) (f64+ (f64* x q) (f64* y p))))))
+
+  ;; Evaluates an ordinary complex polynomial without rescaling its output.
+  (def poly-horner-complex ((re f64-vec) (im f64-vec) (x f64) (y f64)) -> (res/Result (pair f64 f64) str)
+    (if (not (and (fx> (len re) 0) (fx= (len re) (len im)) (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im)
+               (fp/f64-finite-p x) (fp/f64-finite-p y))) (res/Err "poly: invalid Horner input")
+      (let ((z (complex-eval re im x y (fx- (len re) 1) 0.0 0.0)))
+        (if (and (fp/f64-finite-p (car z)) (fp/f64-finite-p (cdr z))) (res/Ok z) (res/Err "poly: Horner overflow")))))
+
+  ;; Maximum component identifies exceptional coefficient scales before building magnitude weights.
+  (def- component-scale ((v f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len v)) s (component-scale v (fx+ i 1) (magnitude-max s (at v i)))))
+
+  ;; Shifts by an exact power of two and fails if a nonzero coefficient component loses information.
+  (def- copy-scaled ((v f64-vec) (lo i64) (shift i64) (out !f64-vec) (i i64)) -> (? f64-vec)
+    (if (fx= i (len out)) out
+      (let* ((x (at v (fx+ i lo))) (y (if (fx= shift 0) x (mp/exp2 (f64 shift))))
+             (z (if (fx= shift 0) y (f64* x y))))
+        (if (and (not (f64= x 0.0)) (f64= z 0.0)) nil
+          (copy-scaled v lo shift (put out i z) (fx+ i 1))))))
+
+  ;; Stores absolute coefficient magnitudes for dynamic error bounds and the Newton polygon.
+  (def- weights-of ((re f64-vec) (im f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (len out)) out
+      (weights-of re im (put out i (magnitude (at re i) (at im i))) (fx+ i 1))))
+
+  ;; A deflated coefficient table, scaled only by a power of two when needed.
+  (struct Poly (re f64-vec) (im f64-vec) (weights f64-vec))
+
+  ;; Preserves all coefficients unless their dynamic range cannot be retained in binary64.
+  (def- prepare ((re f64-vec) (im f64-vec) (lo i64) (hi i64)) -> (? Poly)
+    (let* ((m (magnitude-max (component-scale re lo 0.0) (component-scale im lo 0.0)))
+           (shift (cond ((f64> m 1.0e+288) -128) ((f64< m 1.0e-288) 128) (t 0)))
+           (n (fx+ (fx- hi lo) 1))
+           (a (copy-scaled re lo shift (f64-vec-make n 0.0) 0))
+           (b (copy-scaled im lo shift (f64-vec-make n 0.0) 0)))
+      (if (or (null a) (null b)) nil
+        (make-poly a b (weights-of a b (f64-vec-make n 0.0) 0)))))
+
+  ;; Switches to inverted Horner when |z|>1, so powers cannot overflow even on huge circles.
+  (def- eval-scaled ((p Poly) (x f64) (y f64) (outer bool)) -> Horner
+    (let* ((re (poly-re p)) (im (poly-im p)) (w (poly-weights p)) (n (fx- (len re) 1)))
+      (if outer
+        (let* ((s (magnitude-max x y)) (a (f64/ x s)) (b (f64/ y s))
+               (q (f64+ (f64* a a) (f64* b b))) (u (f64/ (f64/ a q) s)) (v (f64/ (f64/ (f64- 0.0 b) q) s)))
+          (horner re im w 0 (fx+ n 1) 1 u v (magnitude u v) 0.0 0.0 0.0 0.0 0.0))
+        (horner re im w n -1 -1 x y (magnitude x y) 0.0 0.0 0.0 0.0 0.0))))
+
+  ;; Detects |z|>1 without overflowing a square at extreme coordinates.
+  (def- outside-unit-p ((x f64) (y f64)) -> bool
+    (or (f64> (magnitude-max x y) 1.0) (f64> (f64+ (f64* x x) (f64* y y)) 1.0)))
+
+  ;; Relative backward error |P(z)| / sum |c_k||z|^k; the common inversion factor cancels.
+  (def- residual ((h Horner)) -> f64
+    (if (f64> (horner-bound h) 0.0) (f64/ (magnitude (horner-re h) (horner-im h)) (horner-bound h)) 0.0))
+
+  ;; Computes the scaled residual for independent verification, including exact zero roots.
+  (def poly-root-residual ((re f64-vec) (im f64-vec) (x f64) (y f64)) -> (res/Result f64 str)
+    (if (not (and (fx> (len re) 0) (fx<= (len re) 257) (fx= (len re) (len im))
+               (fp/f64-finite-p x) (fp/f64-finite-p y) (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im)))
+      (res/Err "poly: invalid residual input")
+      (let ((n (last-nonzero re im (fx- (len re) 1))))
+        (if (fx< n 0) (res/Err "poly: zero polynomial has no relative residual")
+          (let ((lo (first-nonzero re im 0)))
+            (if (and (fx> lo 0) (f64= x 0.0) (f64= y 0.0)) (res/Ok 0.0)
+              (let ((p (prepare re im lo n)))
+                (if (null p) (res/Err "poly: unsupported coefficient range")
+                  (let ((r (residual (robust-horner p x y (outside-unit-p x y)))))
+                    (if (fp/f64-finite-p r) (res/Ok r) (res/Err "poly: residual overflow")))))))))))
+
+  ;; Adds a nonzero Newton polygon vertex, dropping slopes that are not decreasing.
+  (def- hull-add ((h !i64-vec) (logs f64-vec) (w f64-vec) (n i64) (i i64)) -> (pair i64-vec i64)
+    (if (fx< n 2) (build-hull (put h n i) logs w (fx+ n 1) (fx+ i 1))
+      (let* ((a (at h (fx- n 2))) (b (at h (fx- n 1)))
+             (cross1 (f64* (f64- (at logs b) (at logs a)) (f64 (fx- i b))))
+             (cross2 (f64* (f64- (at logs i) (at logs b)) (f64 (fx- b a)))))
+        (if (num/f64-le cross1 cross2) (hull-add h logs w (fx- n 1) i)
+          (build-hull (put h n i) logs w (fx+ n 1) (fx+ i 1))))))
+
+  ;; Retains only nonzero Newton polygon vertices. The hull is at most degree+1 entries.
+  (def- build-hull ((h !i64-vec) (logs f64-vec) (w f64-vec) (n i64) (i i64)) -> (pair i64-vec i64)
+    (cond ((fx= i (len w)) (cons h n))
+      ((f64= (at w i) 0.0) (build-hull h logs w n (fx+ i 1)))
+      (t (hull-add h logs w n i))))
+
+  ;; Computes log magnitudes once for initialization, skipping exactly zero coefficients.
+  (def- logs-of ((w f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (len w)) out
+      (logs-of w (put out i (if (f64> (at w i) 0.0) (mp/log2 (at w i)) 0.0)) (fx+ i 1))))
+
+  ;; Writes a phase-offset circle with equal angular spacing and no real-axis symmetry lock.
+  (def- seed-circle ((z !f64-vec) (a i64) (b i64) (i i64) (r f64) (phase f64)) -> !f64-vec
+    (if (fx= i b) z
+      (let* ((theta (f64+ phase (f64* 6.283185307179586 (f64/ (f64 (fx- i a)) (f64 (fx- b a))))))
+             (j (fx+ i i)))
+        (seed-circle (put (put z j (f64* r (mp/cos theta))) (fx+ j 1) (f64* r (mp/sin theta))) a b (fx+ i 1) r phase))))
+
+  ;; Seeds Bini circles, one root per horizontal unit of each upper-hull edge.
+  (def- seed ((h i64-vec) (logs f64-vec) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= k n) out
+      (let* ((a (at h (fx- k 1))) (b (at h k)) (lr (f64/ (f64- (at logs a) (at logs b)) (f64 (fx- b a))))
+             (r (mp/exp2 (if (f64> lr 1023.0) 1023.0 (if (f64< lr -1073.0) -1073.0 lr))))
+             (phase (f64+ 0.2718281828459045 (f64* 0.6180339887498949 (f64 k)))))
+        (seed h logs n (fx+ k 1) (seed-circle out a b a r phase)))))
+
+  ;; The ordinary-scale branch uses one division and no allocation per pair.
+  (def- repel ((z f64-vec) (i i64) (j i64) (x f64) (y f64) (outer bool) (s f64) (t0 f64)) -> (pair f64 f64)
+    (cond ((fx= j (len z)) (cons s t0))
+      ((fx= i j) (repel z i (fx+ j 2) x y outer s t0))
+      (t (let* ((a (at z j)) (b (at z (fx+ j 1))) (u (f64- x a)) (v (f64- y b))
+                (m (f64+ (f64* u u) (f64* v v))))
+           (cond ((and (f64> m 1.0e-200) (f64< m 1.0e+200) (f64< (magnitude-max x y) 1.0e+100))
+                  (let* ((r (f64/ 1.0 m)) (ur (f64* u r)) (vr (f64* v r))
+                         (p (if outer (f64+ (f64* x ur) (f64* y vr)) ur))
+                         (q (if outer (f64- (f64* y ur) (f64* x vr)) (f64- 0.0 vr))))
+                    (repel z i (fx+ j 2) x y outer (f64+ s p) (f64+ t0 q))))
+             ((and (f64= u 0.0) (f64= v 0.0)) (repel z i (fx+ j 2) x y outer s t0))
+             (t (repel-scaled z i j x y a b outer s t0)))))))
+
+  ;; Handles extremely large or close pairs without overflow in their squared distance.
+  (def- repel-scaled ((z f64-vec) (i i64) (j i64) (x f64) (y f64) (a f64) (b f64) (outer bool) (s f64) (t0 f64)) -> (pair f64 f64)
+    (let* ((u (f64- x a)) (v (f64- y b)) (m (magnitude-max (magnitude-max x y) (magnitude-max a b)))
+           (overflow (not (and (fp/f64-finite-p u) (fp/f64-finite-p v))))
+           (scale (if overflow m 1.0))
+           (dr (if overflow (f64- (f64/ x m) (f64/ a m)) u))
+           (di (if overflow (f64- (f64/ y m) (f64/ b m)) v))
+           (q (divide (f64/ (if outer x 1.0) scale) (if outer (f64/ y scale) 0.0) dr di)))
+      (repel z i (fx+ j 2) x y outer (f64+ s (car q)) (f64+ t0 (cdr q)))))
+
+  ;; Computes the logarithmic derivative for P or its inversion; outer derivative is multiplied by z.
+  (def- derivative-scaled ((h Horner) (n i64) (x f64) (y f64) (outer bool)) -> (pair f64 f64)
+    (if outer
+      (let ((w (divide (horner-dr h) (horner-di h) x y)))
+        (cons (f64- (f64* (f64 n) (horner-re h)) (car w)) (f64- (f64* (f64 n) (horner-im h)) (cdr w))))
+      (cons (horner-dr h) (horner-di h))))
+
+  ;; Error-free residual of an addition (TwoSum), evaluated in binary64.
+  (def- add-error ((a f64) (b f64) (s f64)) -> f64
+    (let ((v (f64- s a))) (f64+ (f64- a (f64- s v)) (f64- b v))))
+
+  ;; High word of a binary64 split for compensated products in the bounded Horner domain.
+  (def- split-high ((x f64)) -> f64
+    (let ((t0 (f64* 134217729.0 x))) (f64- t0 (f64- t0 x))))
+
+  ;; Error-free residual of a product away from subnormal underflow.
+  (def- mul-error ((a f64) (b f64) (p f64)) -> f64
+    (let* ((u (split-high a)) (v (split-high b)) (x (f64- a u)) (y (f64- b v)))
+      (f64+ (f64* x y) (f64+ (f64* x v) (f64+ (f64* u y) (f64- (f64* u v) p))))))
+
+  ;; Tracks complex Horner rounding errors separately; this recovers ill-conditioned simple roots.
+  (def- compensated ((re f64-vec) (im f64-vec) (i i64) (end i64) (step i64)
+                      (x f64) (y f64) (p f64) (q f64) (er f64) (ei f64)) -> (pair f64 f64)
+    (if (fx= i end) (cons (f64+ p er) (f64+ q ei))
+      (let* ((a (f64* x p)) (b (f64* (f64- 0.0 y) q)) (c (f64* x q)) (d (f64* y p))
+             (r (f64+ a b)) (s (f64+ c d)) (cr (at re i)) (ci (at im i))
+             (u (f64+ r cr)) (v (f64+ s ci))
+             (rr (f64+ (f64+ (mul-error x p a) (mul-error (f64- 0.0 y) q b)) (f64+ (add-error a b r) (add-error r cr u))))
+             (ri (f64+ (f64+ (mul-error x q c) (mul-error y p d)) (f64+ (add-error c d s) (add-error s ci v)))))
+        (compensated re im (fx+ i step) end step x y u v
+          (f64+ rr (f64- (f64* x er) (f64* y ei))) (f64+ ri (f64+ (f64* x ei) (f64* y er)))))))
+
+  ;; Re-evaluates the value, but not the well-scaled derivative or majorant, when cancellation matters.
+  (def- refine-value ((p Poly) (h Horner) (x f64) (y f64) (outer bool)) -> Horner
+    (let* ((re (poly-re p)) (im (poly-im p)) (n (fx- (len re) 1))
+           (w (if outer (divide 1.0 0.0 x y) (cons x y)))
+           (v (if outer (compensated re im 0 (fx+ n 1) 1 (car w) (cdr w) 0.0 0.0 0.0 0.0)
+                (compensated re im n -1 -1 x y 0.0 0.0 0.0 0.0))))
+      (make-horner (car v) (cdr v) (horner-dr h) (horner-di h) (horner-bound h))))
+
+  ;; Normal Horner handles well-conditioned roots; a compensated value protects cancellation-prone roots.
+  (def- robust-horner ((p Poly) (x f64) (y f64) (outer bool)) -> Horner
+    (let* ((h (eval-scaled p x y outer)) (bound (horner-bound h)))
+      (if (f64< (residual h) 1.0e-10)
+        (let* ((d (derivative-scaled h (fx- (len (poly-re p)) 1) x y outer))
+               (s (f64* (magnitude-max (car d) (cdr d)) (if outer 1.0 (magnitude-max x y)))))
+          (if (f64< s (f64* 1.0e-4 bound)) (refine-value p h x y outer) h)) h)))
+
+  ;; Aberth correction P/(P' - P * sum 1/(z-zj)), written without first dividing by P'.
+  (def- correction ((h Horner) (d (pair f64 f64)) (s (pair f64 f64))) -> (pair f64 f64)
+    (let ((p (horner-re h)) (q (horner-im h)) (a (car s)) (b (cdr s)))
+      (divide p q (f64- (car d) (f64- (f64* p a) (f64* q b))) (f64- (cdr d) (f64+ (f64* p b) (f64* q a))))))
+
+  ;; Performs a simultaneous sweep, applying the relative correction without first forming z times a large step.
+  (def- sweep ((p Poly) (z f64-vec) (out !f64-vec) (i i64) (tol f64) (done bool)) -> (pair f64-vec bool)
+    (if (fx= i (len z)) (cons out done)
+      (let* ((j (fx+ i 1)) (x (at z i)) (y (at z j)) (outer (outside-unit-p x y)) (h (robust-horner p x y outer))
+             (r (residual h)) (rel (if outer 1.0 (magnitude-max x y))))
+        (if (and (f64= (horner-re h) 0.0) (f64= (horner-im h) 0.0))
+          (sweep p z (put (put out i x) j y) (fx+ i 2) tol done)
+          (let* ((d (derivative-scaled h (fx- (len (poly-re p)) 1) x y outer))
+                 (s (repel z i 0 x y outer 0.0 0.0)) (q (correction h d s))
+                 (u (car q)) (v (cdr q)) (corr (magnitude-max u v))
+                 (nx (if outer (f64+ (f64* x (f64- 1.0 u)) (f64* y v)) (f64- x u)))
+                 (ny (if outer (f64- (f64* y (f64- 1.0 u)) (f64* x v)) (f64- y v)))
+                 (small (and (num/f64-le r tol) (num/f64-le corr (f64* 1.7763568394002505e-15 rel)))))
+            (cond (small (sweep p z (put (put out i x) j y) (fx+ i 2) tol done))
+              ((and (fp/f64-finite-p nx) (fp/f64-finite-p ny)
+                 (or (not (f64= nx 0.0)) (not (f64= ny 0.0))))
+               (sweep p z (put (put out i nx) j ny) (fx+ i 2) tol nil))
+              (t (sweep p z (put (put out i x) j y) (fx+ i 2) tol nil))))))))
+
+  ;; Verifies every returned root against the requested backward-error inequality.
+  (def- verified ((p Poly) (z f64-vec) (i i64) (tol f64)) -> bool
+    (if (fx= i (len z)) t
+      (let* ((x (at z i)) (y (at z (fx+ i 1))) (h (robust-horner p x y (outside-unit-p x y))))
+        (and (num/f64-le (residual h) tol) (verified p z (fx+ i 2) tol)))))
+
+  ;; Stops on relative step convergence or a finite budget, allowing backward-stable multiple roots at the budget.
+  (def- iterate ((p Poly) (z f64-vec) (tol f64) (left i64)) -> (res/Result f64-vec str)
+    (if (fx= left 0)
+      (if (verified p z 0 tol) (res/Ok z) (res/Err "poly: Aberth did not converge within iteration budget"))
+      (let ((s (sweep p z (f64-vec-make (len z) 0.0) 0 tol t)))
+        (if (cdr s) (if (verified p (car s) 0 tol) (res/Ok (car s)) (res/Err "poly: failed backward error check"))
+          (iterate p (car s) tol (fx- left 1))))))
+
+  ;; Inserts into a short lexicographically sorted list, preserving multiplicity.
+  (def- insert ((z (pair f64 f64)) (xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (or (null xs) (f64< (car z) (car (car xs))) (and (f64= (car z) (car (car xs))) (num/f64-le (cdr z) (cdr (car xs)))))
+      (cons z xs) (cons (car xs) (insert z (cdr xs)))))
+
+  ;; Gathers interleaved complex lanes into the public lexicographic pair sequence.
+  (def- sorted ((z f64-vec) (i i64) (xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (fx= i (len z)) xs
+      (sorted z (fx+ i 2) (insert (cons (at z i) (at z (fx+ i 1))) xs))))
+
+  ;; Prepends exact deflated zeros before the final lexicographic sort.
+  (def- zeros ((n i64) (xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+    (if (fx= n 0) xs (zeros (fx- n 1) (cons (cons 0.0 0.0) xs))))
+
+  ;; Solves after shape, finiteness, and budget validation; monomials require no iteration.
+  (def- solve ((re f64-vec) (im f64-vec) (n i64) (tol f64) (iters i64)) -> (res/Result (list (pair f64 f64)) str)
+    (let* ((lo (first-nonzero re im 0)) (d (fx- n lo)) (p (if (fx= d 0) nil (prepare re im lo n))))
+      (cond ((fx= d 0) (res/Ok (zeros n nil)))
+        ((null p) (res/Err "poly: unsupported coefficient range"))
+        (t (let* ((w (poly-weights p)) (logs (logs-of w (f64-vec-make (len w) 0.0) 0))
+                  (h (build-hull (i64-vec-make (len w) 0) logs w 0 0))
+                  ((z !f64-vec) (seed (car h) logs (cdr h) 1 (f64-vec-make (fx+ d d) 0.0))))
+             (match (iterate p z tol iters)
+               ((res/Err msg) (res/Err msg)) ((res/Ok out) (res/Ok (sorted out 0 (zeros lo nil))))))))))
+
+  ;; Validates integer limits while they are still lossless; no wide integer reaches a fixnum intrinsic.
+  (def- limits-p ((l PolyLimits) (n i64) (tol f64)) -> bool
+    (let ((d (polylimits-max-degree l)) (k (polylimits-max-iterations l)))
+      (and (fixnump d) (fixnump k) (fx>= d 1) (fx<= d 256) (fx>= k 1) (fx<= k 1024)
+        (fx<= n (fx+ d 1)) (f64> tol 0.0) (f64< tol 1.0))))
+
+  ;; Finds all roots of a real or complex polynomial, or reports failed residual/convergence checks.
+  (def poly-roots-complex ((re f64-vec) (im f64-vec) (tol f64) (l PolyLimits)) -> (res/Result (list (pair f64 f64)) str)
+    (let ((n (len re)) (k (polylimits-max-iterations l)))
+      (if (not (and (fixnump k) (limits-p l n tol) (fx>= n 2) (fx= n (len im))
+                 (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im))) (res/Err "poly: invalid or oversized coefficient table")
+        (let ((d (last-nonzero re im (fx- n 1))))
+          (if (fx<= d 0) (res/Err "poly: constant or zero polynomial") (solve re im d tol (fx+ k 0)))))))
+
+  ;; Real convenience front end, validating degree before allocating the imaginary lanes.
+  (def poly-roots-real ((re f64-vec) (tol f64) (l PolyLimits)) -> (res/Result (list (pair f64 f64)) str)
+    (if (not (limits-p l (len re) tol)) (res/Err "poly: invalid degree, tolerance or limits")
+      (poly-roots-complex re (f64-vec-make (len re) 0.0) tol l))))

@@ -1771,7 +1771,8 @@
                          "bench/html5/alien_arm.aln" "bench/html5/run.aln"
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
                          "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
-        "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"))
+        "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"
+        "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1824,6 +1825,7 @@
                         "tests/exp_sqlite_test.aln" "tests/exp_sqlite_scale_test.aln" "tests/exp_sqlite_oracle_test.aln"
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
                         "tests/exp_stats_test.aln" "tests/exp_stats_numeric_review_test.aln" "tests/exp_trees_test.aln"
+                        "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
                         "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
                         "tests/exp_arrow_ipc_oracle_test.aln" "tests/exp_arrow_ipc_scale_test.aln" "tests/exp_arrow_ipc_regress_test.aln"
@@ -2066,6 +2068,8 @@
     (xrt-cmd-job "exp-git-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
+    (xrt-cmd-job "exp-cheb-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-combopt-test" ""

@@ -2743,7 +2743,9 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/datalog/datalog_alien.aln",
     "bench/datalog/run.aln",
     "bench/geom3d/alien_arm.aln",
-    "bench/geom3d/run.aln"
+    "bench/geom3d/run.aln",
+    "bench/cheb/alien_arm.aln",
+    "bench/cheb/run.aln"
   ];
 }
 
@@ -2886,6 +2888,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_stats_test.aln",
     "tests/exp_stats_numeric_review_test.aln",
     "tests/exp_trees_test.aln",
+    "tests/exp_cheb_test.aln",
+    "tests/exp_cheb_edge_test.aln",
+    "tests/exp_cheb_review_test.aln",
     "tests/exp_combopt_test.aln",
     "tests/exp_combopt_edge_test.aln",
     "tests/exp_combopt_milp_review_test.aln",
@@ -3126,6 +3131,7 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
     xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null),
     xrtCmdJob("exp-flatbuffers-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), envS, wd, null),
+    xrtCmdJob("exp-cheb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), envS, wd, null),
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
     xrtCmdJob("exp-combopt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), envS, wd, null),
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
