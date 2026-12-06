@@ -16481,17 +16481,8 @@ def xae_mod_build_privmap_loop(mns: XaeStrList, modmap: dict[str, list[Any]], ac
         defmap = al_at(mrec, 1)
         return xae_mod_build_privmap_loop(tail(mns), modmap, xae_mod_add_privs_for(mn, map_keys(defmap), expmap, acc))
 
-# Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
-def xae_mod_priv_of_fn(fnm: str):
-    low = string_downcase(fnm)
-    sl = xae_mod_last_slash(low, 0, -1)
-    if (sl < 0):
-        return None
-    else:
-        return al_sub(low, 0, sl)
-
 # Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
-# A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
+# Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
 def xae_mod_chk_priv_stk(stk: list[Any], privmap: XaeStrMap, ownmod) -> bool:
     if (al_num_eq(al_len(privmap), 0) or (stk is None)):
         return True
@@ -16499,14 +16490,12 @@ def xae_mod_chk_priv_stk(stk: list[Any], privmap: XaeStrMap, ownmod) -> bool:
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            low0 = string_downcase(str(x))
-            tr = (xae_xat_helper_trait(low0) if (privmap.get(low0) is None) else None)
-            low = (tr if ((not (tr is None)) and (string_find(tr, "/", 0) >= 0)) else low0)
-            pmod = privmap.get(low)
-            if ((not (pmod is None)) and ((ownmod is None) or (not al_equal(pmod, ownmod)))):
+            hit = xae_mod_priv_hit(string_downcase(str(x)), privmap)
+            if ((not (hit is None)) and ((ownmod is None) or (not al_equal(tail(hit), ownmod)))):
+                low = head(hit)
                 sl = xae_mod_last_slash(low, 0, -1)
                 mem = (low if (sl < 0) else al_sub(low, al_wrap((sl + 1)), al_len(low)))
-                return xae_raise(("Module error: symbol " + mem + " is not exported by module " + pmod))
+                return xae_raise(("Module error: symbol " + mem + " is not exported by module " + tail(hit)))
             else:
                 return xae_mod_chk_priv_stk(rem, privmap, ownmod)
         elif pairp(x):
@@ -16598,6 +16587,9 @@ def xae_mod_enforce_privs_loop(forms: list[Any], privmap: XaeStrMap, hasauth: bo
                 own = (xae_mod_priv_of_fn(lowt) if al_truthy(hassl) else None)
                 _ok = xae_mod_chk_priv_stk([tail(tail(f))], privmap, own)
                 return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
+            elif al_equal(hn, "export"):
+                _ok = xae_mod_chk_export_priv(tail(f), privmap)
+                return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
             else:
                 _ok = xae_mod_chk_priv_stk([f], privmap, None)
                 return xae_mod_enforce_privs_loop(tail(forms), privmap, hasauth, authcounts, cons(f, acc))
@@ -16669,9 +16661,9 @@ def xae_mod_imp_types_step(impform, modmap, typs):
                 typmap = al_at(mrec, 2)
                 return xae_mod_imp_add_types(map_keys(typmap), al_at(mrec, 0), typmap, al_at(opts, 1), al_at(opts, 2), typs)
 
-# Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
-# updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
-# structs referencing imported types parse accurately before collision checks.
+# Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+# accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+# single-field structs referencing imported types parse accurately before collision checks.
 def xae_mod_top_decl_defs(forms, modmap, toptypes, defs):
     if (forms is None):
         return defs
@@ -16700,12 +16692,18 @@ def xae_mod_top_decl_defs(forms, modmap, toptypes, defs):
             elif al_equal(hn, "type"):
                 aname = al_at(xae_parse_type_alias_hdr(head(tail(f))), 0)
                 return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, aname, True))
+            elif (al_equal(hn, "trait") and
+                pairp(head(tail(f))) and
+                symbolp(head(head(tail(f)))) and
+                (not (head(head(tail(f))) is None))):
+                return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, string_downcase(str(head(head(tail(f))))), True))
             else:
                 return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
         else:
             return xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
 
-# Runs module collection, rewriting, and privacy/auth map construction, returning `#(rewritten-forms privmap top-unqual authcounts)`.
+# Runs module collection, rewriting, and privacy/auth map construction, returning
+# `#(rewritten-forms privmap top-unqual authcounts modmap)`.
 def xae_expand_modules_with_privs_u(forms):
     outer_types = xae_mod_prescan_types(forms, {})
     mod_exptyps = xae_mod_prescan_mod_exptyps(forms, {})
@@ -16717,7 +16715,7 @@ def xae_expand_modules_with_privs_u(forms):
     env0 = [None, topdefs, al_at(col, 2), al_at(col, 3), {}, {}, modmap, None, tail(topmfl), head(topmfl), {}]
     rwp = xae_mod_rw_top_list_u(outer_types, forms, env0, None, None)
     authcounts = ({} if al_num_eq(al_len(modmap), 0) else xae_mod_build_authcounts(head(rwp), {}))
-    return [head(rwp), privmap, tail(rwp), authcounts]
+    return [head(rwp), privmap, tail(rwp), authcounts, modmap]
 
 # Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
 def xae_prescan_collect_loop(forms, smap, sd_seen, al_seen, al_names):
@@ -19307,7 +19305,7 @@ def xae_mac_chk_fn_clash(forms, mset):
 def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual, privmap, hasauth, authcounts):
     seen2 = xae_trait_macro_names(forms, seen_macs)
     _tchk = (
-        ((xae_trait_chk_macros(forms, seen2) if (al_len(seen2) > 0) else True), (xae_trait_chk_unqual_imports(forms, unqual) if (al_len(unqual) > 0) else True))[-1]
+        ((xae_trait_chk_macros(forms, seen2) if (al_len(seen2) > 0) else True), (xae_trait_chk_unqual_imports(forms, unqual) if (al_len(unqual) > 0) else True), (xae_trait_chk_unqual_names(forms, unqual) if (al_len(unqual) > 0) else True))[-1]
         if al_truthy(xae_has_trait_p(forms))
         else True
     )
@@ -19328,44 +19326,17 @@ def xae_mac_run_waves_acc(forms, start_id, pass_num, seen_macs, unqual, privmap,
             nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None)
             return xae_mac_run_waves_acc(nforms, nid, al_wrap((pass_num + 1)), seen2, unqual, privmap, hasauth, ac2)
 
-# Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
-def xae_mod_chk_all_privs_pre(forms, privmap):
-    if (al_num_eq(al_len(privmap), 0) or (forms is None)):
+# Rejects a top-level `(export ...)` of a private module symbol (impl helpers and specializations included, through
+# `xae-mod-priv-hit`) with the compiler's `xa-mod-chk-export-priv` diagnostic.
+def xae_mod_chk_export_priv(syms, privmap: XaeStrMap) -> bool:
+    if (not pairp(syms)):
         return True
+    elif (symbolp(head(syms)) and
+        (not (head(syms) is None)) and
+        (not (xae_mod_priv_hit(string_downcase(str(head(syms))), privmap) is None))):
+        return xae_raise(("Module error: cannot export private module symbol " + str(head(syms))))
     else:
-        f = head(forms)
-        if (pairp(f) and symbolp(head(f))):
-            hn = string_downcase(str(head(f)))
-            if (al_equal(hn, "__xa_mod_top") and
-                pairp(tail(f)) and
-                pairp(tail(tail(f))) and
-                (tail(tail(tail(f))) is None)):
-                xae_mod_chk_priv_stk([nth(2, f)], privmap, head(tail(f)))
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif ((al_equal(hn, "def") or
-                    al_equal(hn, "defun") or
-                    al_equal(hn, "def-") or
-                    al_equal(hn, "defun-local") or
-                    al_equal(hn, "defmacro")) and
-                pairp(tail(f)) and
-                (not (xae_def_hdr_name(head(tail(f))) is None))):
-                chk = (cons(tail(head(tail(f))), tail(tail(f))) if pairp(head(tail(f))) else tail(tail(f)))
-                xae_mod_chk_priv_stk([chk], privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            elif ((al_equal(hn, "struct") or
-                    al_equal(hn, "defstruct") or
-                    al_equal(hn, "data") or
-                    al_equal(hn, "type")) and
-                pairp(tail(f)) and
-                (not (xae_def_hdr_name(head(tail(f))) is None))):
-                xae_mod_chk_priv_stk([tail(tail(f))], privmap, xae_mod_priv_of_fn(str(xae_def_hdr_name(head(tail(f))))))
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            else:
-                xae_mod_chk_priv_stk([f], privmap, None)
-                return xae_mod_chk_all_privs_pre(tail(forms), privmap)
-        else:
-            xae_mod_chk_priv_stk([f], privmap, None)
-            return xae_mod_chk_all_privs_pre(tail(forms), privmap)
+        return xae_mod_chk_export_priv(tail(syms), privmap)
 
 # Normalize f64 literals in code position -> (quote <f64>) before macro expansion
 # (matching the compiler's xa-norm-vec-lits AST view while keeping vecp as vecp).
@@ -21441,6 +21412,22 @@ def xae_trait_chk_unqual_imports(forms, unqual) -> bool:
         else:
             return xae_trait_chk_unqual_imports(tail(forms), unqual)
 
+# Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
+def xae_sym_set_loop(stk: list[Any], acc: XaeStrSet) -> XaeStrSet:
+    if (stk is None):
+        return acc
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            return xae_sym_set_loop(rem, (acc if (x is None) else map_put(acc, string_downcase(str(x)), True)))
+        elif pairp(x):
+            return xae_sym_set_loop(cons(head(x), cons(tail(x), rem)), acc)
+        elif vecp(x):
+            return xae_sym_set_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), acc)
+        else:
+            return xae_sym_set_loop(rem, acc)
+
 # Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 # compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -21451,17 +21438,27 @@ def xae_eval_program(forms0, genv):
     hasmac = xae_has_defmacro_p(forms)
     _pv0 = (xae_pvi_forms(forms) if al_truthy(hasmac) else xae_prevalidate(forms))
     hasm = xae_mod_has_forms_p(forms)
-    mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}, {}])
+    mres = (xae_expand_modules_with_privs_u(forms) if al_truthy(hasm) else [forms, {}, {}, {}, {}])
     expanded0 = al_at(mres, 0)
     privmap = al_at(mres, 1)
     unqual = al_at(mres, 2)
     authcounts = al_at(mres, 3)
-    _pchk0 = (xae_mod_chk_all_privs_pre(expanded0, privmap) if al_truthy(hasm) else True)
+    _pchk0 = (
+        xae_mod_chk_all_privs_pre(expanded0, privmap)
+        if (al_truthy(hasm) or (al_len(privmap) > 0))
+        else True
+    )
     _tic = (
         xae_trait_chk_unqual_imports(expanded0, unqual)
         if ((al_len(unqual) > 0) and al_truthy(xae_has_trait_p(expanded0)))
         else True
     )
+    scope = (
+        xae_mod_scope_binds_all(forms, al_at(mres, 4), {})
+        if (al_truthy(hasm) and (al_len(al_at(mres, 4)) > 0))
+        else {}
+    )
+    _msc = (xae_mod_chk_scope_binds(forms, scope) if al_truthy(xae_has_trait_p(forms)) else True)
     _tmac = (
         xae_trait_chk_macros(expanded0, xae_trait_macro_names(expanded0, {}))
         if (al_truthy(hasmac) and al_truthy(xae_has_trait_p(expanded0)))
@@ -21475,9 +21472,10 @@ def xae_eval_program(forms0, genv):
     if al_truthy(xae_has_defmacro_p(expanded0))
     else (expanded0, authcounts)
 )
+    _mscw = (xae_mod_chk_scope_binds(expanded1, scope) if (al_len(scope) > 0) else True)
     expanded = (
         xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, True, authcounts2, None)
-        if al_truthy(hasm)
+        if (al_truthy(hasm) or (al_len(privmap) > 0))
         else expanded1
     )
     _pv1 = (xae_prevalidate(expanded) if al_truthy(hasmac) else True)

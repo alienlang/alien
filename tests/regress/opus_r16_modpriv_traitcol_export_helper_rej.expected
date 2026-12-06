@@ -1,0 +1,1 @@
+COMPILE-ERROR: Module error: cannot export private module symbol __xat_impl_mz2ford_i64_cmp
