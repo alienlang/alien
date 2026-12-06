@@ -1,0 +1,249 @@
+;;; Exact bounded-variable dual simplex for conjunctions of affine upper bounds.
+;;; Strict rows have bound b - delta; numeric budgets abort without a truth claim.
+(module exp.smt_lra
+  (import result :as r)
+  (import exp.rational :as q)
+  (export Lra LraAnswer LraModel LraConflict Coeff make-coeff coeff-var coeff-factor
+    lra-new lra-add-bound lra-push lra-pop lra-check lra-check-budget)
+
+  ;; Coefficients use antichain rows sorted by increasing original coordinate.
+  (struct Coeff (var int) (factor q/Rat))
+
+  ;; Each row creates a slack with a single (possibly strict) upper bound.
+  (struct Bound (terms (list Coeff)) (rhs q/Rat) (strict bool) (label int))
+
+  ;; Snapshots share all appended bounds and restore in constant time.
+  (struct Lra (n i64) (limit i64) (bounds (pvec Bound)))
+
+  ;; Concrete values are ordered by original coordinate; a core gives signed premise labels.
+  (data LraAnswer (LraModel (values (vec q/Rat))) (LraConflict (premises (list int))))
+
+  ;; Lexicographic exact number r + epsilon*d, for positive infinitesimal epsilon.
+  (struct Delta (base q/Rat) (eps q/Rat))
+
+  ;; The basic variable equals a sparse linear combination of nonbasic variables.
+  (struct Row (basic i64) (terms (list Coeff)))
+
+  ;; A failed row yields its original bounds, not internal tableau indices.
+  (data Outcome (Feasible (table (pvec Row))) (Infeasible (core (list Bound))))
+
+  ;; Budgets are threaded through core minimization as well as the main run.
+  (struct Attempt (answer Outcome) (pivots i64) (work i64))
+
+  ;; Narrows a validated tableau index without casting a wide value.
+  (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Checks both dimensions before any storage is reserved.
+  (def lra-new ((n int) (max-rows int)) -> (r/Result Lra str)
+    (if (and (fixnump n) (fixnump max-rows) (<= 0 n) (<= n 16384) (<= 0 max-rows) (<= max-rows 16384))
+      (r/Ok (make-lra (fx+ n 0) (fx+ max-rows 0) (pvec-empty)))
+      (r/Err "LRA: invalid dimensions")))
+
+  ;; Saves the append-only row prefix without copying.
+  (def lra-push ((x Lra)) -> Lra x)
+
+  ;; Selects the prior immutable row prefix.
+  (def lra-pop ((checkpoint Lra)) -> Lra checkpoint)
+
+  ;; Bounds arithmetic intermediates while permitting integers much wider than machine words.
+  (def- small? ((x q/Rat)) -> bool
+    (and (> (q/rat-den x) 0)
+      (or (fixnump (q/rat-num x)) (not (q/idigits-over (q/rat-num x) 1233)))
+      (or (fixnump (q/rat-den x)) (not (q/idigits-over (q/rat-den x) 1233)))))
+
+  ;; Verifies strictly sorted IDs, coefficients, and the proper-list terminator in one pass.
+  (def- terms-ok? ((terms (list Coeff)) (prev i64) (n i64)) -> bool
+    (cond ((null terms) t) ((not (pairp terms)) nil)
+      (t (let* ((x (car terms)) (i (coeff-var x)))
+           (and (fixnump i) (> i prev) (< i n) (small? (coeff-factor x))
+             (not (q/rat-zero-p (coeff-factor x))) (terms-ok? (cdr terms) (ix i) n))))))
+
+  ;; Registers sum(terms) <= rhs, or sum(terms) < rhs when strict is true.
+  (def lra-add-bound ((x Lra) (terms (list Coeff)) (rhs q/Rat) (strict bool) (label int)) -> (r/Result Lra str)
+    (let* ((m (fx+ (pvec-len (lra-bounds x)) 1)) (n (lra-n x)))
+      (cond
+        ((or (fx> m (lra-limit x)) (fx> (fx* m (fx+ n m)) 262144)) (r/Err "LRA: tableau limit"))
+        ((not (and (fixnump label) (not (= label 0)) (small? rhs) (terms-ok? terms -1 n)))
+         (r/Err "LRA: invalid bound"))
+        (t (r/Ok (make-lra n (lra-limit x) (pvec-push (lra-bounds x) (make-bound terms rhs strict label))))))))
+
+  ;; A slack is fixed at this bound whenever nonbasic.
+  (def- upper ((b Bound)) -> Delta
+    (make-delta (bound-rhs b) (q/rat-from-int (if (bound-strict b) -1 0))))
+
+  ;; A nonbasic original coordinate remains at its initial zero, with no bound.
+  (def- nonbasic ((bs (pvec Bound)) (n i64) (v i64)) -> Delta
+    (if (fx< v n) (make-delta (q/rat-zero) (q/rat-zero)) (upper (pvec-ref bs (fx- v n)))))
+
+  ;; Order is independent of the eventual concrete epsilon.
+  (def- delta>? ((a Delta) (b Delta)) -> bool
+    (let ((c (q/rat-cmp (delta-base a) (delta-base b))))
+      (or (fx> c 0) (and (fx= c 0) (q/rat-lt (delta-eps b) (delta-eps a))))))
+
+  ;; Evaluates a basic expression from nonbasic values, checking each exact sum.
+  (def- dot ((ts (list Coeff)) (bs (pvec Bound)) (n i64) (v Delta)) -> (r/Result Delta str)
+    (if (null ts) (r/Ok v)
+      (let* ((c (car ts)) (p (nonbasic bs n (ix (coeff-var c)))) (a (coeff-factor c))
+             (r0 (q/rat-add (delta-base v) (q/rat-mul a (delta-base p))))
+             (r1 (q/rat-add (delta-eps v) (q/rat-mul a (delta-eps p)))))
+        (if (and (small? r0) (small? r1)) (dot (cdr ts) bs n (make-delta r0 r1))
+          (r/Err "LRA: rational growth limit")))))
+
+  ;; Bland: select the least original variable ID among violated basic variables.
+  (def- leaving ((t0 (pvec Row)) (bs (pvec Bound)) (n i64) (i i64) (best i64) (id i64)) -> (r/Result i64 str)
+    (if (fx= i (pvec-len t0)) (r/Ok best)
+      (let* ((row (pvec-ref t0 i)) (v (row-basic row)))
+        (if (or (fx< v n) (fx>= v id)) (leaving t0 bs n (fx+ i 1) best id)
+          (match (dot (row-terms row) bs n (make-delta (q/rat-zero) (q/rat-zero)))
+            ((r/Err why) (r/Err why))
+            ((r/Ok x)
+             (if (delta>? x (upper (pvec-ref bs (fx- v n))))
+               (leaving t0 bs n (fx+ i 1) i v) (leaving t0 bs n (fx+ i 1) best id))))))))
+
+  ;; Bland: rows are sorted. A bounded nonbasic slack can only decrease from its upper bound.
+  (def- entering ((ts (list Coeff)) (n i64)) -> (list Coeff)
+    (cond ((null ts) nil)
+      ((or (< (coeff-var (car ts)) n) (fx> (q/rat-sign (coeff-factor (car ts))) 0)) ts)
+      (t (entering (cdr ts) n))))
+
+  ;; Zero for absent columns; pivot callers separately establish nonzero for the leaving row.
+  (def- column ((ts (list Coeff)) (v int)) -> q/Rat
+    (cond ((or (null ts) (> (coeff-var (car ts)) v)) (q/rat-zero))
+      ((= (coeff-var (car ts)) v) (coeff-factor (car ts)))
+      (t (column (cdr ts) v))))
+
+  ;; Merges a + scale*b, eliminating the pivot column and all exact zeros.
+  (def- merge-row ((as (list Coeff)) (bs (list Coeff)) (scale q/Rat) (skip int) (out (list Coeff))) -> (r/Result (list Coeff) str)
+    (cond
+      ((and (pairp as) (= (coeff-var (car as)) skip)) (merge-row (cdr as) bs scale skip out))
+      ((and (pairp bs) (= (coeff-var (car bs)) skip)) (merge-row as (cdr bs) scale skip out))
+      ((and (null bs) (or (null as) (> (coeff-var (car as)) skip))) (r/Ok (append (reverse out) as)))
+      ((or (null bs) (and (pairp as) (< (coeff-var (car as)) (coeff-var (car bs)))))
+       (merge-row (cdr as) bs scale skip (cons (car as) out)))
+      (t
+       (let* ((b (car bs)) (v (coeff-var b)) (both (and (pairp as) (= (coeff-var (car as)) v)))
+              (d (q/rat-mul scale (coeff-factor b)))
+              (s (if both (q/rat-add (coeff-factor (car as)) d) d)))
+         (if (small? s)
+           (merge-row (if both (cdr as) as) (cdr bs) scale skip
+             (if (q/rat-zero-p s) out (cons (make-coeff v s) out)))
+           (r/Err "LRA: rational growth limit"))))))
+
+  ;; Solves the leaving equation for its entering variable and inserts the new nonbasic column.
+  (def- pivot-row ((row Row) (c Coeff)) -> (r/Result Row str)
+    (match (q/rat-inv (coeff-factor c))
+      ((r/Err why) (r/Err why))
+      ((r/Ok inv)
+       (match (merge-row (list (make-coeff (row-basic row) inv)) (row-terms row) (q/rat-neg inv) (coeff-var c) nil)
+         ((r/Err why) (r/Err why))
+         ((r/Ok ts) (r/Ok (make-row (ix (coeff-var c)) ts)))))))
+
+  ;; Substitutes the pivot row into every remaining row that mentions its new basic coordinate.
+  (def- substitute ((old (pvec Row)) (row Row) (leave i64) (i i64) (out (pvec Row))) -> (r/Result (pvec Row) str)
+    (cond
+      ((fx= i (pvec-len old)) (r/Ok out))
+      ((fx= i leave) (substitute old row leave (fx+ i 1) (pvec-push out row)))
+      (t (let* ((other (pvec-ref old i)) (v (row-basic row)) (factor (column (row-terms other) v)))
+           (if (q/rat-zero-p factor) (substitute old row leave (fx+ i 1) (pvec-push out other))
+             (match (merge-row (row-terms other) (row-terms row) factor v nil)
+               ((r/Err why) (r/Err why))
+               ((r/Ok ts) (substitute old row leave (fx+ i 1) (pvec-push out (make-row (row-basic other) ts))))))))))
+
+  ;; Without an entering variable, negative coefficients on upper-bounded slacks give a lower bound
+  ;; strictly greater than the leaving variable's own upper bound. That is a Farkas conflict.
+  (def- conflict ((bs (pvec Bound)) (n i64) (ts (list Coeff)) (out (list Bound))) -> (list Bound)
+    (if (null ts) out
+      (conflict bs n (cdr ts) (cons (pvec-ref bs (fx- (ix (coeff-var (car ts))) n)) out))))
+
+  ;; Runs one feasibility attempt, charging the full potential tableau footprint per iteration.
+  (def- simplex ((bs (pvec Bound)) (n i64) (table (pvec Row)) (pivots i64) (work i64)) -> (r/Result Attempt str)
+    (let* ((m (pvec-len table)) (cost (fx+ 1 (fx* m (fx+ n m)))))
+      (if (fx< work cost) (r/Err "LRA: tableau work limit")
+        (match (leaving table bs n 0 -1 (fx+ n m))
+          ((r/Err why) (r/Err why))
+          ((r/Ok leave)
+           (let ((left (fx- work cost)))
+             (if (fx< leave 0) (r/Ok (make-attempt (Feasible table) pivots left))
+               (let* ((row (pvec-ref table leave)) (col (entering (row-terms row) n)))
+                 (cond
+                   ((null col)
+                    (r/Ok (make-attempt (Infeasible (conflict bs n (row-terms row)
+                      (list (pvec-ref bs (fx- (row-basic row) n))))) pivots left)))
+                   ((fx= pivots 0) (r/Err "LRA: pivot limit"))
+                   (t (match (pivot-row row (car col))
+                        ((r/Err why) (r/Err why))
+                        ((r/Ok pr)
+                         (match (substitute table pr leave 0 (pvec-empty))
+                           ((r/Err why) (r/Err why))
+                           ((r/Ok next) (simplex bs n next (fx- pivots 1) left)))))))))))))))
+
+  ;; Initializes the identity slack basis, with original coordinates zero and unrestricted.
+  (def- initial-table ((bs (pvec Bound)) (n i64) (i i64) (out (pvec Row))) -> (pvec Row)
+    (if (fx= i (pvec-len bs)) out
+      (initial-table bs n (fx+ i 1) (pvec-push out (make-row (fx+ n i) (bound-terms (pvec-ref bs i)))))))
+
+  ;; Builds small projection problems for dropping individual Farkas premises.
+  (def- collect ((xs (list Bound)) (out (pvec Bound))) -> (pvec Bound)
+    (if (null xs) out (collect (cdr xs) (pvec-push out (car xs)))))
+
+  ;; Monotonic deletion yields a subset-minimal set, sharing the original pivot and work budgets.
+  (def- minimize ((n i64) (keep (list Bound)) (todo (list Bound)) (pivots i64) (work i64)
+                   (out (list int))) -> (r/Result (pair LraAnswer int) str)
+    (if (null todo) (r/Ok (cons (LraConflict out) pivots))
+      (let ((bs (collect (cdr todo) (collect keep (pvec-empty)))))
+        (match (simplex bs n (initial-table bs n 0 (pvec-empty)) pivots work)
+          ((r/Err why) (r/Err why))
+          ((r/Ok trial)
+           (match (attempt-answer trial)
+             ((Infeasible core) (minimize n keep (cdr todo) (attempt-pivots trial) (attempt-work trial) out))
+             ((Feasible ignored) (minimize n (cons (car todo) keep) (cdr todo) (attempt-pivots trial) (attempt-work trial)
+               (cons (bound-label (car todo)) out)))))))))
+
+  ;; Records basic values. A missing index is evaluated directly as a nonbasic coordinate.
+  (def- basic-values ((bs (pvec Bound)) (n i64) (table (pvec Row)) (i i64) (out (map i64 Delta))) -> (r/Result (map i64 Delta) str)
+    (if (fx= i (pvec-len table)) (r/Ok out)
+      (let ((row (pvec-ref table i)))
+        (match (dot (row-terms row) bs n (make-delta (q/rat-zero) (q/rat-zero)))
+          ((r/Err why) (r/Err why))
+          ((r/Ok v) (basic-values bs n table (fx+ i 1) (put out (row-basic row) v)))))))
+
+  ;; Protects every strict and non-strict bound when replacing the infinitesimal by a rational.
+  (def- epsilon ((bs (pvec Bound)) (vs (map i64 Delta)) (n i64) (i i64) (d q/Rat)) -> (r/Result q/Rat str)
+    (if (fx= i (pvec-len bs)) (r/Ok d)
+      (let* ((y (upper (pvec-ref bs i))) (x (get-or vs (fx+ n i) y))
+             (rise (q/rat-sub (delta-eps x) (delta-eps y))))
+        (if (fx<= (q/rat-sign rise) 0) (epsilon bs vs n (fx+ i 1) d)
+          (match (q/rat-div (q/rat-sub (delta-base y) (delta-base x)) (q/rat-mul (q/rat-from-int 2) rise))
+            ((r/Err why) (r/Err why))
+            ((r/Ok limit) (epsilon bs vs n (fx+ i 1) (q/rat-min d limit))))))))
+
+  ;; Reads concrete original coordinates from the selected positive epsilon.
+  (def- concrete ((vs (map i64 Delta)) (d q/Rat) (i i64) (out (!vec q/Rat))) -> (!vec q/Rat)
+    (if (fx= i (len out)) out
+      (let* ((x (get-or vs i (make-delta (q/rat-zero) (q/rat-zero))))
+             (v (q/rat-add (delta-base x) (q/rat-mul (delta-eps x) d))))
+        (concrete vs d (fx+ i 1) (put out i v)))))
+
+  ;; Returns both a checked answer and the unused pivot quota so refinements can share a budget.
+  (def lra-check-budget ((x Lra) (max-pivots int)) -> (r/Result (pair LraAnswer int) str)
+    (if (not (and (fixnump max-pivots) (<= 0 max-pivots) (<= max-pivots 33554432))) (r/Err "LRA: invalid pivot limit")
+      (let ((bs (lra-bounds x)) (n (lra-n x)))
+        (match (simplex bs n (initial-table bs n 0 (pvec-empty)) (fx+ max-pivots 0) 32000000)
+          ((r/Err why) (r/Err why))
+          ((r/Ok trial)
+           (match (attempt-answer trial)
+             ((Infeasible core) (minimize n nil core (attempt-pivots trial) (attempt-work trial) nil))
+             ((Feasible table)
+              (match (basic-values bs n table 0 (map))
+                ((r/Err why) (r/Err why))
+                ((r/Ok vs)
+                 (match (epsilon bs vs n 0 (q/rat-one))
+                   ((r/Err why) (r/Err why))
+                   ((r/Ok d) (r/Ok (cons (LraModel (concrete vs d 0 (vec-make n (q/rat-zero))))
+                                   (attempt-pivots trial))))))))))))))
+
+  ;; Checks a bound snapshot, ignoring the unused pivot quota.
+  (def lra-check ((x Lra) (max-pivots int)) -> (r/Result LraAnswer str)
+    (match (lra-check-budget x max-pivots)
+      ((r/Err why) (r/Err why)) ((r/Ok out) (r/Ok (car out)))))
+)

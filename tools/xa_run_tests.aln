@@ -1789,6 +1789,7 @@
                         "tests/air_m6_features_test.aln" "tests/air_m6_selfhost.aln"
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
                         "tests/exp_bio_test.aln" "tests/exp_bio_edge_test.aln"
+                        "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln"
                         "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
                         "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln"
                         "tests/exp_script_raises_test.aln" "tests/exp_pkg_test.aln"
@@ -2063,6 +2064,7 @@
     (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
     (xrt-cmd-job "exp-cp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cp")) env-s wd nil)
+    (xrt-cmd-job "exp-smt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "smt")) env-s wd nil)
     (xrt-cmd-job "exp-timeseries-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "timeseries")) env-s wd nil)
     (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)
