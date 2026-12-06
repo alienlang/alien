@@ -7516,6 +7516,22 @@ func xaAirRtPalCompatProcess() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret"), -38},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_pal_sys_enosys6",
+			[]any{
+				[]any{alSym("a0"), alSym("i64")},
+				[]any{alSym("a1"), alSym("i64")},
+				[]any{alSym("a2"), alSym("i64")},
+				[]any{alSym("a3"), alSym("i64")},
+				[]any{alSym("a4"), alSym("i64")},
+				[]any{alSym("a5"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), -38},
+		},
 	}
 }
 
