@@ -1460,10 +1460,16 @@ function xaAirH2lEmitFx(op, aOp, bOp, dst, attrs, aFix, bFix, aConst, bConst, st
   } else if ((!(cmpop === null))) {
     return xaAirH2lEmitDst(dst, "b1", cmpop, [waOp, wbOp], attrs, st1);
   } else if (al_equal(op, "h.fx.mul")) {
-    const rr = ((!(aConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [[sym("imm-i"), tail(aConst)], wbOp], st1) : ((!(bConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [waOp, [sym("imm-i"), tail(bConst)]], st1) : (() => {
+    const rr = (((!(aConst === null)) && al_truthy(xaAirH2lMulUntagP(wbOp, tail(aConst), bFix))) ? (() => {
+      const sr = xaAirH2lEmitFresh("i64", "l.sar", [wbOp, [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("imm-i"), (tail(aConst) * 8n)], [sym("var"), head(sr)]], tail(sr));
+    })() : ((!(aConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [[sym("imm-i"), tail(aConst)], wbOp], st1) : (((!(bConst === null)) && al_truthy(xaAirH2lMulUntagP(waOp, tail(bConst), aFix))) ? (() => {
+      const sr = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
+      return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(sr)], [sym("imm-i"), (tail(bConst) * 8n)]], tail(sr));
+    })() : ((!(bConst === null)) ? xaAirH2lEmitFresh("i64", "l.mul", [waOp, [sym("imm-i"), tail(bConst)]], st1) : (() => {
       const aur = xaAirH2lEmitFresh("i64", "l.sar", [waOp, [sym("imm-i"), 3n]], st1);
       return xaAirH2lEmitFresh("i64", "l.mul", [[sym("var"), head(aur)], wbOp], tail(aur));
-    })()));
+    })()))));
     return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(rr)]], t0Attrs, tail(rr));
   } else if (al_equal(op, "h.fx.shl")) {
     const sr = (

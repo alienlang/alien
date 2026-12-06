@@ -1974,6 +1974,31 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
         );
       }
     }
+    case 26n:
+    {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      const isFxAnd = al_or(xavAmirFxHasP(aux, d), () => xavAmirFxHasP(aux, s));
+      if (al_truthy(isFxAnd)) {
+        return [xavVkSet(vk, d, 1n), rslots, xavNfxClr(nfx, d)];
+      } else {
+        return xavUpdateVkind(
+          ins,
+          prevIns,
+          prevVk,
+          prevNfx,
+          rsp,
+          framed,
+          nslots,
+          vk,
+          rslots,
+          null,
+          nfx,
+          codeLbls,
+          fpm
+        );
+      }
+    }
     case 37n:
     {
       const d = nth(1n, ins);

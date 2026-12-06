@@ -1788,6 +1788,30 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
                 )
             }
         }
+        26 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            let is_fx_and = al_or(xav_amir_fx_has_p(aux, d), || xav_amir_fx_has_p(aux, s));
+            if al_truthy(&(is_fx_and)) {
+                (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
+            } else {
+                xav_update_vkind(
+                    ins,
+                    prev_ins,
+                    prev_vk,
+                    prev_nfx,
+                    rsp,
+                    framed,
+                    nslots,
+                    vk,
+                    rslots,
+                    None,
+                    nfx,
+                    code_lbls,
+                    fpm
+                )
+            }
+        }
         37 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
