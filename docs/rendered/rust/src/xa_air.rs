@@ -870,7 +870,10 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 0,
                 vec!["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
             ]
-        } else if ((s == "aarch64-apple-darwin") || (s == "arm64-apple-darwin") || (s == "arm64-macos")) {
+        } else if ((s == "aarch64-apple-darwin") ||
+            (s == "arm64-apple-darwin") ||
+            (s == "arm64-macos") ||
+            (s == "aarch64-darwin")) {
             vec![
                 "aarch64-apple-darwin",
                 "aarch64",
@@ -903,7 +906,10 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 xa_tgt_cap_deny_ios(),
                 vec!["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
             ]
-        } else if ((s == "aarch64-linux-android") || (s == "arm64-android") || (s == "android-arm64")) {
+        } else if ((s == "aarch64-linux-android") ||
+            (s == "aarch64-android") ||
+            (s == "arm64-android") ||
+            (s == "android-arm64")) {
             vec![
                 "aarch64-linux-android",
                 "aarch64",

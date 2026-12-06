@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -165,10 +165,88 @@ function xaBeA64RtVariadicP(rtName) {
   }
 }
 
+/**
+ * Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
+ * omit safepoint flags and avoid forcing counted GC frames.
+ */
+// local
+function xaBeA64FfiNogcP(nm) {
+  return (
+    al_equal(nm, "rt_ffi_find_json_special") ||
+    (
+      al_equal(nm, "rt_ffi_skip_json_ws") ||
+      (
+        al_equal(nm, "rt_ffi_span_eq") ||
+        (
+          al_equal(nm, "rt_ffi_memeq") ||
+          (
+            al_equal(nm, "rt_ffi_copy_at") ||
+            (
+              al_equal(nm, "rt_ffi_memcpy") ||
+              (
+                al_equal(nm, "rt_ffi_memset") ||
+                (
+                  al_equal(nm, "rt_ffi_read_u8") ||
+                  (
+                    al_equal(nm, "rt_ffi_write_u8") ||
+                    (
+                      al_equal(nm, "rt_ffi_read_i64_fx") ||
+                      (
+                        al_equal(nm, "rt_ffi_read_i32") ||
+                        (
+                          al_equal(nm, "rt_ffi_read_u32") ||
+                          (
+                            al_equal(nm, "rt_ffi_write_i32") ||
+                            (
+                              al_equal(nm, "rt_ffi_write_i64") ||
+                              (
+                                al_equal(nm, "rt_ffi_write_f64") ||
+                                (
+                                  al_equal(nm, "rt_ffi_scan_copy_json_str") ||
+                                  (
+                                    al_equal(nm, "rt_ffi_parse_i64_to") ||
+                                    (
+                                      al_equal(nm, "rt_ffi_parse_f64_to") ||
+                                      (
+                                        al_equal(nm, "rt_ffi_read_leb128_to") ||
+                                        (
+                                          al_equal(nm, "rt_ffi_read_zigzag_to") ||
+                                          (
+                                            al_equal(nm, "rt_ffi_read_zigzag_array") ||
+                                            (
+                                              al_equal(nm, "rt_ffi_write_leb128") ||
+                                              (
+                                                al_equal(nm, "rt_ffi_write_zigzag") ||
+                                                (al_equal(nm, "rt_ffi_write_zigzag_from") || al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint. */
 /** @param {string} rtName @returns {boolean} */
 function xaBeA64RtNogcP(rtName) {
-  if (al_truthy(xaWordRtNogcP(rtName))) {
+  if ((al_truthy(xaWordRtNogcP(rtName)) || al_truthy(xaBeA64FfiNogcP(rtName)))) {
     return true;
   } else {
     switch (al_len(rtName)) {

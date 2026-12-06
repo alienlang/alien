@@ -12448,7 +12448,7 @@
         ((or (equal s "aarch64-linux") (equal s "arm64-linux") (equal s "aarch64"))
          (list "aarch64-linux" "aarch64" "linux" "elf64" "" 0 0
                (list "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")))
-        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos"))
+        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos") (equal s "aarch64-darwin"))
          (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
                (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
@@ -12457,7 +12457,7 @@
         ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
          (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
-        ((or (equal s "aarch64-linux-android") (equal s "arm64-android") (equal s "android-arm64"))
+        ((or (equal s "aarch64-linux-android") (equal s "aarch64-android") (equal s "arm64-android") (equal s "android-arm64"))
          (list "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android)
                (list "aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
         ((or (equal s "x86-64-linux-android") (equal s "x86_64-linux-android") (equal s "android-x64"))
@@ -54271,14 +54271,17 @@
     ;; Returns `(fix-word -8)` (-1) on truncation or >10-byte / 64-bit overflow without modifying `out`.
     (routine "rt_ffi_read_leb128_core" ((s i64) (pos i64) (end i64) (out i64) (zz i64)) -> (val)
       (attrs noguard)
-      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
-             (bf i64 (load i64 fp 0)))
-        (if (== bf 0)
-          (progn
-            (set! bf (call "rt_ffi_bmi2_probe" 0))
-            (store i64 fp 0 bf)))
-        (if (== bf 1)
-          (tailcall "rt_ffi_leb128_dec_bmi2" s pos end out (if (== zz 0) -1 -2))))
+      (impl
+        (x86-64
+          (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+                 (bf i64 (load i64 fp 0)))
+            (if (== bf 0)
+              (progn
+                (set! bf (call "rt_ffi_bmi2_probe" 0))
+                (store i64 fp 0 bf)))
+            (if (== bf 1)
+              (tailcall "rt_ffi_leb128_dec_bmi2" s pos end out (if (== zz 0) -1 -2)))))
+        (portable (progn)))
       (if (>= pos end) (ret (fix-word -8)))
       (let ((b0 i64 (zext i64 (load i8 (i64->ptr s) pos))))
         (if (< b0 128)
@@ -54347,8 +54350,11 @@
         (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
                 (<= ws 0) (<= wo 0) (<= wf (- 0 wo)) (u> wp we) (u> we 2147483648))
           (tailcall "rt_ffi_read_leb128_slow" sv pv ev ov ofv 0))
-        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -1))
+        (impl
+          (x86-64
+            (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+              (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -1)))
+          (portable (progn)))
         (tailcall "rt_ffi_read_leb128_core" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) 0)))
 
     (routine "rt_ffi_read_zigzag_to" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
@@ -54359,8 +54365,11 @@
         (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
                 (<= ws 0) (<= wo 0) (<= wf (- 0 wo)) (u> wp we) (u> we 2147483648))
           (tailcall "rt_ffi_read_leb128_slow" sv pv ev ov ofv 1))
-        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -2))
+        (impl
+          (x86-64
+            (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+              (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -2)))
+          (portable (progn)))
         (tailcall "rt_ffi_read_leb128_core" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) 1)))
    ))
 
@@ -54369,14 +54378,17 @@
   '(
     (routine "rt_ffi_write_leb128_core" ((out i64) (pos i64) (cap i64) (u i64)) -> (val)
       (attrs noguard)
-      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
-             (bf i64 (load i64 fp 0)))
-        (if (== bf 0)
-          (progn
-            (set! bf (call "rt_ffi_bmi2_probe" 0))
-            (store i64 fp 0 bf)))
-        (if (== bf 1)
-          (tailcall "rt_ffi_leb128_enc_bmi2" u -1 out pos cap)))
+      (impl
+        (x86-64
+          (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+                 (bf i64 (load i64 fp 0)))
+            (if (== bf 0)
+              (progn
+                (set! bf (call "rt_ffi_bmi2_probe" 0))
+                (store i64 fp 0 bf)))
+            (if (== bf 1)
+              (tailcall "rt_ffi_leb128_enc_bmi2" u -1 out pos cap))))
+        (portable (progn)))
       (if (>= pos cap) (ret (fix-word -8)))
       (if (u< u 128)
         (progn
@@ -54427,8 +54439,11 @@
         (if (or (!= (and (or (or wo wp) (or wc wv)) 7) 0)
                 (<= wo 0) (< wv 0) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_leb128_slow" ov pv cv vv 0))
-        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-          (tailcall "rt_ffi_leb128_enc_bmi2" (shr wv 3) -1 (shr wo 3) (shr wp 3) (shr wc 3)))
+        (impl
+          (x86-64
+            (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+              (tailcall "rt_ffi_leb128_enc_bmi2" (shr wv 3) -1 (shr wo 3) (shr wp 3) (shr wc 3))))
+          (portable (progn)))
         (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (shr wv 3))))
 
     (routine "rt_ffi_write_zigzag" ((ov val) (pv val) (cv val) (vv val)) -> (val)
@@ -54439,8 +54454,11 @@
                 (<= wo 0) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_leb128_slow" ov pv cv vv 1))
         (let ((v i64 (sar wv 3)))
-          (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-            (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3)))
+          (impl
+            (x86-64
+              (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+                (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3))))
+            (portable (progn)))
           (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (xor (shl v 1) (sar v 63))))))
 
     (routine "rt_ffi_write_zigzag_from_slow" ((sv val) (sfv val) (ov val) (pv val) (cv val)) -> (val)
@@ -54471,8 +54489,11 @@
                 (<= ws 0) (<= wo 0) (<= wsf (- 0 ws)) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_zigzag_from_slow" sv sfv ov pv cv))
         (let ((v i64 (load i64 (i64->ptr (+ (shr ws 3) (sar wsf 3))) 0)))
-          (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-            (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3)))
+          (impl
+            (x86-64
+              (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+                (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3))))
+            (portable (progn)))
           (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (xor (shl v 1) (sar v 63))))))
    ))
 
@@ -54484,14 +54505,17 @@
     ;; Lazily probes BMI1+BMI2 on first use and dispatches to the PEXT hardware leaf when available.
     (routine "rt_ffi_read_zigzag_arr_core" ((s i64) (pos i64) (end i64) (dst i64) (cnt i64)) -> (val)
       (attrs noguard)
-      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
-             (bf i64 (load i64 fp 0)))
-        (if (== bf 0)
-          (progn
-            (set! bf (call "rt_ffi_bmi2_probe" 0))
-            (store i64 fp 0 bf)))
-        (if (== bf 1)
-          (tailcall "rt_ffi_leb128_dec_bmi2" s pos end dst cnt)))
+      (impl
+        (x86-64
+          (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+                 (bf i64 (load i64 fp 0)))
+            (if (== bf 0)
+              (progn
+                (set! bf (call "rt_ffi_bmi2_probe" 0))
+                (store i64 fp 0 bf)))
+            (if (== bf 1)
+              (tailcall "rt_ffi_leb128_dec_bmi2" s pos end dst cnt))))
+        (portable (progn)))
       (let ((p i64 pos) (d i64 dst) (rem i64 cnt) (safe i64 (- end 10)))
         (while (and (> rem 0) (<= p safe))
           (let ((w i64 (load i64 (i64->ptr s) p)))
@@ -54566,8 +54590,11 @@
         (if (or (!= (and (or (or ws wp) (or we (or wd wc))) 7) 0)
                 (<= ws 0) (<= wd 0) (u> wp we) (u> we 2147483648) (u> wc 268435456))
           (tailcall "rt_ffi_read_zigzag_arr_slow" sv pv ev dv cv))
-        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (shr wd 3) (shr wc 3)))
+        (impl
+          (x86-64
+            (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+              (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (shr wd 3) (shr wc 3))))
+          (portable (progn)))
         (tailcall "rt_ffi_read_zigzag_arr_core" (shr ws 3) (shr wp 3) (shr we 3) (shr wd 3) (shr wc 3))))
    ))
 
@@ -54577,14 +54604,17 @@
     ;; Encode `cnt` consecutive raw signed 64-bit integers from `src[0..cnt)` as zigzag LEB128 into `out[pos..cap)`.
     (routine "rt_ffi_write_zigzag_arr_core" ((src i64) (cnt i64) (out i64) (pos i64) (cap i64)) -> (val)
       (attrs noguard)
-      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
-             (bf i64 (load i64 fp 0)))
-        (if (== bf 0)
-          (progn
-            (set! bf (call "rt_ffi_bmi2_probe" 0))
-            (store i64 fp 0 bf)))
-        (if (== bf 1)
-          (tailcall "rt_ffi_leb128_enc_bmi2" src cnt out pos cap)))
+      (impl
+        (x86-64
+          (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+                 (bf i64 (load i64 fp 0)))
+            (if (== bf 0)
+              (progn
+                (set! bf (call "rt_ffi_bmi2_probe" 0))
+                (store i64 fp 0 bf)))
+            (if (== bf 1)
+              (tailcall "rt_ffi_leb128_enc_bmi2" src cnt out pos cap))))
+        (portable (progn)))
       (let ((s i64 src) (rem i64 cnt) (p i64 pos))
         (while (> rem 0)
           (let* ((sv i64 (load i64 (i64->ptr s) 0))
@@ -54637,8 +54667,11 @@
         (if (or (!= (and (or (or ws wc) (or wo (or wp wcap))) 7) 0)
                 (<= ws 0) (<= wo 0) (u> wc 268435456) (u> wp wcap) (u> wcap 2147483648))
           (tailcall "rt_ffi_write_zigzag_arr_slow" sv cv ov pv capv))
-        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
-          (tailcall "rt_ffi_leb128_enc_bmi2" (shr ws 3) (shr wc 3) (shr wo 3) (shr wp 3) (shr wcap 3)))
+        (impl
+          (x86-64
+            (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+              (tailcall "rt_ffi_leb128_enc_bmi2" (shr ws 3) (shr wc 3) (shr wo 3) (shr wp 3) (shr wcap 3))))
+          (portable (progn)))
         (tailcall "rt_ffi_write_zigzag_arr_core" (shr ws 3) (shr wc 3) (shr wo 3) (shr wp 3) (shr wcap 3))))
    ))
 
@@ -165028,9 +165061,25 @@ oF U2 ^ !oF0 xA8w
     (28 (equal rt-name "rt_b_xa_jit_sandbox_isolated"))
     (else nil)))
 
+;; Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
+;; omit safepoint flags and avoid forcing counted GC frames.
+(def- xa-be-a64-ffi-nogc-p (nm)
+  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
+      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
+      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
+      (equal nm "rt_ffi_parse_f64_to")
+      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
+      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
+
 ;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 (def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
-  (if (xa-word-rt-nogc-p rt-name) t (case (len rt-name)
+  (if (or (xa-word-rt-nogc-p rt-name) (xa-be-a64-ffi-nogc-p rt-name)) t (case (len rt-name)
     (6 (equal rt-name "rt_cmp"))
     (7 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_lt") (equal rt-name "rt_b_gt")
            (equal rt-name "rt_b_le") (equal rt-name "rt_b_ge")))
