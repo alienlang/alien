@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4205,8 +4205,8 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
     }
 }
 
-/// True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
-/// scalar kind, or an exact boxed struct.
+/// True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
+/// `xa-air-l-sacc-gk-ok-p` accepts.
 pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
     if rgs.is_none() {
         true
@@ -4214,10 +4214,63 @@ pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
         None
     } else if (!tail(rgs).is_none()) {
         None
-    } else if stringp(head(rgs)) {
-        xa_air_l_kind_testable_p(head(rgs))
     } else {
-        (pairp(head(rgs)) && al_eq(head(head(rgs)), sym("struct")))
+        xa_air_l_sacc_gk_ok_p(head(rgs))
+    }
+}
+
+/// True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
+/// (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
+/// or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
+/// nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+pub fn xa_air_l_sacc_gk_ok_p(gk: Val) -> Val {
+    if stringp(gk) {
+        al_or(xa_air_l_gk_int_p(gk), || xa_air_l_kind_testable_p(xa_air_l_gk_expand(gk)))
+    } else if (!pairp(gk)) {
+        None
+    } else if al_truthy(&(xa_air_l_gk_or_p(gk))) {
+        xa_air_l_sacc_gks_ok_p(tail(gk))
+    } else if al_eq(head(gk), sym("opt")) {
+        xa_air_l_sacc_gk_ok_p(xa_air_l_gk_opt_inner(gk))
+    } else {
+        if al_eq(head(gk), sym("struct")) {
+            true
+        } else {
+            if al_eq(head(gk), sym("raw-f64-struct")) {
+                true
+            } else {
+                if al_eq(head(gk), sym("raw-i64-struct")) {
+                    true
+                } else {
+                    if al_eq(head(gk), sym("adt")) {
+                        true
+                    } else {
+                        if al_eq(head(gk), sym("pvec")) {
+                            true
+                        } else {
+                            if al_eq(head(gk), sym("tup")) {
+                                true
+                            } else {
+                                al_or(xa_air_l_gk_tvec_p(gk), || xa_air_l_gk_symlit_p(gk))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+pub fn xa_air_l_sacc_gks_ok_p(ms: Val) -> Val {
+    if ms.is_none() {
+        true
+    } else if (!pairp(ms)) {
+        None
+    } else if al_truthy(&(xa_air_l_sacc_gk_ok_p(head(ms)))) {
+        xa_air_l_sacc_gks_ok_p(tail(ms))
+    } else {
+        None
     }
 }
 

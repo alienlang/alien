@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 144 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1034,19 +1034,56 @@ export function xaAirM4bInlineCandidates(names: unknown, funs: unknown, counts: 
   }
 }
 
-/** Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references. */
+/**
+ * Thin inlinee screen over every definition the private screen did not pick: called at least once, non-recursive, at
+ * most 8 parameters, none unique, and a single-form body of at most 16 AST nodes (accessor-style getters and the thin
+ * wrappers a module exports over its private kernels). Maps a private name to 0 and any other name to -1; the lowered
+ * body must still fit the thin AIR budget (`xa-air-m4b-thin-fits-p`).
+ */
+// local
+function xaAirM4bInlineThinCands(names: unknown, funs: unknown, counts: unknown, utbl: unknown, privs: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const rec = xaSbGetVal(name, funs);
+    const body = nth(3n, rec);
+    const cost = (
+      ((!acc.has(name)) &&
+        (xaO2CcGet(name, counts) > 0n) &&
+        numberp(nth(1n, rec)) &&
+        (nth(1n, rec) <= 8n) &&
+        pairp(body) &&
+        (tail(body) === null) &&
+        (tail(xaUqUtblGet(name, utbl)) === null))
+        ? xaO2InlineAstLoop(body, name, funs, 0n, 0n, 0n)
+        : null
+    );
+    return xaAirM4bInlineThinCands(tail(names), funs, counts, utbl, privs, (
+      (al_truthy(cost) && (nth(1n, cost) === 0n) && (head(cost) <= 16n))
+        ? mapPut(acc, name, (al_truthy(xaSbHasP(name, privs)) ? 0n : -1n))
+        : acc
+    ));
+  }
+}
+
+/**
+ * Reuse the -O2 inliner's call-site cost estimate for private callees (count >= 1) and add the thin screen's entries
+ * (0 for private, -1 for exported names). Dead-definition removal separately proves there are no references.
+ */
 export function xaAirM4bInlinePlan(cmod: unknown): unknown {
   const locals = xaCmodXcmlocals(cmod);
   const names = xaCmodXcmfunord(cmod);
   const exports = xaBuildNameSet(xaCmodXcmexports(cmod), null);
   const private_ = xaAirM4bInlinePrivate(names, locals, exports, null);
-  if ((private_ === null)) {
-    return new Map();
-  } else {
-    const funs = xaCmodXcmfuns(cmod);
-    const counts = xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, new Map()));
-    return xaAirM4bInlineCandidates(private_, funs, counts, xaCmodUtbl(cmod), new Map());
-  }
+  const funs = xaCmodXcmfuns(cmod);
+  const utbl = xaCmodUtbl(cmod);
+  const counts = xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, new Map()));
+  return xaAirM4bInlineThinCands(names, funs, counts, utbl, xaBuildNameSet(private_, null), (
+    (private_ === null)
+      ? new Map()
+      : xaAirM4bInlineCandidates(private_, funs, counts, utbl, new Map())
+  ));
 }
 
 /** Collect only private definitions which are not named in an explicit export list. */
@@ -1087,7 +1124,7 @@ export function xaAirM4bInlineSafeInsts(insts: unknown, i: unknown, n: unknown, 
                 ? (
                   (!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt))))
                     ? (
-                      al_truthy(xaAirOptHInlineDataOkP(xaAirInstArgs(ins), kinds))
+                      al_truthy(xaAirM4bInlineDataOkP(xaAirInstArgs(ins), kinds))
                         ? xaAirM4bInlineSafeInsts(insts, al_wrap((i + 1n)), n, vt, kinds)
                         : null
                     )
@@ -1099,6 +1136,24 @@ export function xaAirM4bInlineSafeInsts(insts: unknown, i: unknown, n: unknown, 
         )
         : null
     );
+  }
+}
+
+/**
+ * `xa-air-opt-h-inline-data-ok-p` that also admits a boxed `f64` literal (immutable shared data, as the single M4b data
+ * list makes every label module-wide), so an `f64` kernel comparing against `0.0` stays inlinable.
+ */
+// local
+function xaAirM4bInlineDataOkP(args: unknown, kinds: unknown): unknown {
+  if ((args === null)) {
+    return true;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("imm-data")) &&
+    al_equal((kinds.get(al_str(xaAirVOpArg1(head(args)))) ?? null), "f64"))) {
+    return xaAirM4bInlineDataOkP(tail(args), kinds);
+  } else if (al_truthy(xaAirOptHInlineDataOkP([head(args)], kinds))) {
+    return xaAirM4bInlineDataOkP(tail(args), kinds);
+  } else {
+    return null;
   }
 }
 
@@ -1121,7 +1176,7 @@ export function xaAirM4bInlineReturningBlock(blk: unknown, sigs: unknown, nrets:
       dsts,
       "call",
       args,
-      null,
+      xaAirM4bInlineCallFacts(sig, nrets, tret),
       xaAirTermSrc(term),
       ((nrets > 1n) ? [["mv-exact", true]] : null)
     );
@@ -1134,6 +1189,21 @@ export function xaAirM4bInlineReturningBlock(blk: unknown, sigs: unknown, nrets:
     );
   } else {
     return null;
+  }
+}
+
+/**
+ * The fact a normalized single-value `val` tail call's result carries: the one its target's single return guard proves
+ * (as `xa-air-l-emit-call1` gives every direct call), so a join of an inlined chain keeps the result's `f64` kind.
+ */
+// local
+function xaAirM4bInlineCallFacts(sig: unknown, nrets: unknown, tret: unknown): unknown {
+  const rg = (((nrets === 1n) && al_equal(tret, "val")) ? nth(3n, sig) : null);
+  const f = ((pairp(rg) && (tail(rg) === null)) ? xaAirLRetguardFact(head(rg)) : null);
+  if ((f === null)) {
+    return null;
+  } else {
+    return [f];
   }
 }
 
@@ -1224,6 +1294,90 @@ export function xaAirM4bInlineAirCandidates(fns: unknown, plan: unknown, sigs: u
   }
 }
 
+/**
+ * Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
+ * or a wrapper forwarding to its module's private kernel).
+ */
+// local
+function xaAirM4bThinFitsP(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  return (
+    al_bool((al_len(blocks) <= 8n)) &&
+    al_bool((xaAirOptHInlineCountInstsBlks(blocks, 0n, al_len(blocks), 0n) <= 8n))
+  );
+}
+
+/**
+ * Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
+ * thin cap, other ones stay only when the private screen picked them (plan count >= 1). Returns `(cands . thin)`.
+ */
+// local
+function xaAirM4bInlineThinSplit(names: unknown, cands: unknown, plan: unknown, acc: unknown, thin: unknown): unknown {
+  if ((names === null)) {
+    return cons(acc, thin);
+  } else {
+    const nm = head(names);
+    const fn = (cands.get(nm) ?? null);
+    const tp = xaAirM4bThinFitsP(fn);
+    return xaAirM4bInlineThinSplit(tail(names), cands, plan, ((al_truthy(tp) || ((plan.get(nm) ?? null) > 0n)) ? mapPut(acc, nm, fn) : acc), (al_truthy(tp) ? mapPut(thin, nm, true) : thin));
+  }
+}
+
+/** The entries of map `m` whose names `keep` holds. */
+// local
+function xaAirM4bInlineSubMap(names: unknown, m: unknown, keep: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else if (keep.has(head(names))) {
+    return xaAirM4bInlineSubMap(tail(names), m, keep, mapPut(acc, head(names), (m.get(head(names)) ?? null)));
+  } else {
+    return xaAirM4bInlineSubMap(tail(names), m, keep, acc);
+  }
+}
+
+/**
+ * Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
+ * while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
+ * in one pass.
+ */
+// local
+function xaAirM4bInlineThinChain(names: unknown, cands: unknown, thin: unknown, tcands: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const nm = head(names);
+    const fn = (cands.get(nm) ?? null);
+    const nf = (thin.has(nm) ? head(xaAirM4bInlineAirFns([fn], tcands, thin, null)) : fn);
+    const nbs = xaAirFnBlocks(nf);
+    return xaAirM4bInlineThinChain(tail(names), cands, thin, tcands, mapPut(acc, nm, (
+      ((!(al_eq(nf, fn))) &&
+        (al_len(nbs) <= 12n) &&
+        (xaAirOptHInlineCountInstsBlks(nbs, 0n, al_len(nbs), 0n) <= 16n))
+        ? nf
+        : fn
+    )));
+  }
+}
+
+/**
+ * Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed.
+ * Returns `(cands . thin)`.
+ */
+// local
+function xaAirM4bInlineFinalCands(cands0: unknown, plan: unknown): unknown {
+  const ct = xaAirM4bInlineThinSplit(mapKeys(cands0), cands0, plan, new Map(), new Map());
+  const cands = head(ct);
+  const thin = tail(ct);
+  if ((al_len(thin) === 0n)) {
+    return ct;
+  } else {
+    return cons(
+      xaAirM4bInlineThinChain(mapKeys(cands), cands, thin, xaAirM4bInlineSubMap(mapKeys(cands), cands, thin, new Map()), new Map()),
+      thin
+    );
+  }
+}
+
 /** Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee. */
 export function xaAirM4bInlineCallCandidate(ins: unknown, caller: unknown, candidates: unknown): unknown {
   const args = xaAirInstArgs(ins);
@@ -1248,7 +1402,11 @@ export function xaAirM4bInlineCallCandidate(ins: unknown, caller: unknown, candi
   }
 }
 
-/** Split the original block once per selected call. Never rescan a cloned body, including mutual recursion. */
+/**
+ * Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+ * `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold)`: at most 3 private and 16 thin sites per caller,
+ * and no thin site in a cold block (`cold` marks the original block being scanned), where inlining buys nothing.
+ */
 export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curName: unknown, params: unknown, attrs: unknown, term: unknown, caller: unknown, candidates: unknown, acc: unknown, ctx: unknown): unknown {
   if ((i >= n)) {
     return [
@@ -1257,11 +1415,14 @@ export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curNam
       nth(1n, ctx),
       nth(2n, ctx),
       nth(3n, ctx),
-      nth(5n, ctx)
+      nth(5n, ctx),
+      nth(7n, ctx)
     ];
   } else {
     const site = al_at(ins, i);
-    const cand = ((nth(5n, ctx) < 3n) ? xaAirM4bInlineCallCandidate(site, caller, candidates) : null);
+    const cand0 = xaAirM4bInlineCallCandidate(site, caller, candidates);
+    const thinP = (al_truthy(cand0) ? al_bool((nth(6n, ctx)).has(xaAirFnName(cand0))) : null);
+    const cand = ((cand0 === null) ? null : (al_truthy(thinP) ? (((nth(7n, ctx) < 16n) && (!(al_truthy(nth(8n, ctx))))) ? cand0 : null) : ((nth(5n, ctx) < 3n) ? cand0 : null)));
     if ((cand === null)) {
       return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, curName, params, attrs, term, caller, candidates, cons(site, acc), ctx);
     } else {
@@ -1307,7 +1468,10 @@ export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curNam
         mapPut(nth(0n, abn), head(post), true),
         tail(post),
         out,
-        al_wrap((nth(5n, ctx) + 1n))
+        (al_truthy(thinP) ? nth(5n, ctx) : al_wrap((nth(5n, ctx) + 1n))),
+        nth(6n, ctx),
+        (al_truthy(thinP) ? al_wrap((nth(7n, ctx) + 1n)) : nth(7n, ctx)),
+        nth(8n, ctx)
       ];
       return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, head(post), postParams, null, term, caller, candidates, null, next);
     }
@@ -1336,7 +1500,7 @@ export function xaAirM4bInlinePostParams(dsts: unknown, facts: unknown, acc: unk
 /** Walk only original blocks and preserve the original function when no call was changed. */
 export function xaAirM4bInlineBlocks(blocks: unknown, i: unknown, n: unknown, caller: unknown, candidates: unknown, ctx: unknown): unknown {
   if ((i >= n)) {
-    if ((nth(5n, ctx) === 0n)) {
+    if (((nth(5n, ctx) === 0n) && (nth(7n, ctx) === 0n))) {
       return caller;
     } else {
       return xaAirOptRebuildFn(caller, xaAirListToVec(reverse(nth(4n, ctx))));
@@ -1345,20 +1509,324 @@ export function xaAirM4bInlineBlocks(blocks: unknown, i: unknown, n: unknown, ca
     const blk = al_at(blocks, i);
     const ins = xaAirBlkInsts(blk);
     const r = xaAirM4bInlineBlock(ins, 0n, al_len(ins), xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), xaAirBlkTerm(blk), caller, candidates, null, ctx);
-    return xaAirM4bInlineBlocks(blocks, al_wrap((i + 1n)), n, caller, candidates, [nth(1n, r), nth(2n, r), nth(3n, r), nth(4n, r), nth(0n, r), nth(5n, r)]);
+    return xaAirM4bInlineBlocks(blocks, al_wrap((i + 1n)), n, caller, candidates, [
+      nth(1n, r),
+      nth(2n, r),
+      nth(3n, r),
+      nth(4n, r),
+      nth(0n, r),
+      nth(5n, r),
+      nth(6n, ctx),
+      nth(6n, r),
+      (
+        (al_wrap((i + 1n)) < n)
+          ? xaAirVHasAttrP(xaAirBlkAttrs(al_at(blocks, al_wrap((i + 1n)))), "cold")
+          : null
+      )
+    ]);
   }
 }
 
-/** Rewrite callers with a small per-function expansion budget, retaining original exported definitions. */
-export function xaAirM4bInlineAirFns(fns: unknown, candidates: unknown, acc: unknown): unknown {
+/**
+ * Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+ * exported definitions.
+ */
+export function xaAirM4bInlineAirFns(fns: unknown, candidates: unknown, thin: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
     const fn = head(fns);
     const blocks = xaAirFnBlocks(fn);
     const nb = al_len(blocks);
-    const nf = xaAirM4bInlineBlocks(blocks, 0n, nb, fn, candidates, [xaAirFnValtbl(fn), 0n, xaAirOptHInlineSeedBnames(blocks, 0n, nb, new Map()), 0n, null, 0n]);
-    return xaAirM4bInlineAirFns(tail(fns), candidates, cons(nf, acc));
+    const nf = xaAirM4bInlineBlocks(blocks, 0n, nb, fn, candidates, [
+      xaAirFnValtbl(fn),
+      0n,
+      xaAirOptHInlineSeedBnames(blocks, 0n, nb, new Map()),
+      0n,
+      null,
+      0n,
+      thin,
+      0n,
+      ((nb > 0n) ? xaAirVHasAttrP(xaAirBlkAttrs(al_at(blocks, 0n)), "cold") : null)
+    ]);
+    return xaAirM4bInlineAirFns(tail(fns), candidates, thin, cons((al_eq(nf, fn) ? fn : xaAirM4bMergeJumps(nf)), acc));
+  }
+}
+
+/** Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`. */
+// local
+function xaAirM4bMjCount(ops: unknown, cnt: unknown): unknown {
+  if ((ops === null)) {
+    return cnt;
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("blk-ref")))) {
+    const o = (cnt.get(nth(1n, head(ops))) ?? null);
+    return xaAirM4bMjCount(tail(ops), mapPut(cnt, nth(1n, head(ops)), ((o === null) ? 1n : al_wrap((o + 1n)))));
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("sw-arm")))) {
+    return xaAirM4bMjCount(cons(nth(2n, head(ops)), tail(ops)), cnt);
+  } else {
+    return xaAirM4bMjCount(tail(ops), cnt);
+  }
+}
+
+/** True when an instruction of `insts` from `i` on opens or closes a catch or arena region or names a block (`h.case`). */
+// local
+function xaAirM4bMjRegionP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
+    return (
+      al_equal(op, "h.catch.enter") ||
+      (
+        al_equal(op, "h.catch.exit") ||
+        (al_equal(op, "h.arena.enter") || (al_equal(op, "h.arena.exit") || al_equal(op, "h.case")))
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirM4bMjRegionP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * True when no instruction of `insts` from `i` on is pinned (`h.refine` or a flag-4 op): the AIR verifier keeps those
+ * in the leading prefix of their own block, justified by its entry edge.
+ */
+// local
+function xaAirM4bMjUnpinnedP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const op = xaAirInstOp(al_vec_ref(insts, i));
+    const info = xaAirOpInfo(op);
+    return (
+      al_bool((info === null)) ||
+      (al_equal(al_str(op), "h.refine") || al_bool((!((xaAirVOpFlags(info) & 4n) === 0n))))
+    );
+  })())) {
+    return null;
+  } else {
+    return xaAirM4bMjUnpinnedP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * Predecessor-edge count of every block name, and whether some instruction opens a region or names a block (such a
+ * function is left alone). Returns `(cnt . region)`.
+ */
+// local
+function xaAirM4bMjScan(blocks: unknown, b: unknown, nb: unknown, cnt: unknown, region: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(cnt, region);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirM4bMjScan(blocks, al_wrap((b + 1n)), nb, ((term === null) ? cnt : xaAirM4bMjCount(xaAirTermArgs(term), cnt)), (al_truthy(region) ? region : xaAirM4bMjRegionP(insts, 0n, al_len(insts))));
+  }
+}
+
+/** True when every fact of `pfs` (a block parameter's facts) is `equal` to one of `afs` (its argument's facts). */
+// local
+function xaAirM4bMjFactsInP(pfs: unknown, afs: unknown): unknown {
+  if ((pfs === null)) {
+    return true;
+  } else if (al_truthy(xaAirM4bMjMemP(head(pfs), afs))) {
+    return xaAirM4bMjFactsInP(tail(pfs), afs);
+  } else {
+    return null;
+  }
+}
+
+/** True when `x` is `equal` to an element of `xs`. */
+// local
+function xaAirM4bMjMemP(x: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(x, head(xs))) {
+    return true;
+  } else {
+    return xaAirM4bMjMemP(x, tail(xs));
+  }
+}
+
+/**
+ * Facts value `nm` is known to carry: its value-table facts, plus the kind an `h.check` defining it proves (the check
+ * traps otherwise), which AIR-H facts only record later.
+ */
+// local
+function xaAirM4bMjArgFacts(nm: unknown, vt: unknown, blocks: unknown): unknown {
+  const ve = xaAirVValEntry(nm, vt);
+  const fs = nth(2n, ve);
+  const ins = (
+    (pairp(ve) && al_equal(nth(5n, ve), "h.check") && numberp(nth(3n, ve)) && numberp(nth(4n, ve)))
+      ? al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, nth(3n, ve))), nth(4n, ve))
+      : null
+  );
+  const a0 = ((ins === null) ? null : head(xaAirInstArgs(ins)));
+  const k = ((pairp(a0) && al_eq(xaAirVOpTag(a0), sym("imm-kind"))) ? al_str(xaAirVOpArg1(a0)) : null);
+  if ((k === null)) {
+    return fs;
+  } else if (al_equal(k, "fix")) {
+    return cons("fix", fs);
+  } else {
+    return cons(["kind", k], fs);
+  }
+}
+
+/**
+ * Bind the parameters `ps` of a block being absorbed to its edge arguments `args` (resolved through the substitution
+ * built so far) in `subst`; nil when an argument is not a variable or is not known (`xa-air-m4b-mj-arg-facts`) to carry
+ * a fact its parameter carries, so no fact is ever lost.
+ */
+// local
+function xaAirM4bMjBind(ps: unknown, args: unknown, vt: unknown, blocks: unknown, subst: unknown): unknown {
+  const a = (pairp(args) ? xaAirOptSubstResolve(head(args), subst, 0n) : null);
+  if (((ps === null) && (args === null))) {
+    return subst;
+  } else if (((ps === null) || (args === null))) {
+    return null;
+  } else if ((!(al_eq(xaAirVOpTag(a), sym("var"))))) {
+    return null;
+  } else if ((!(al_truthy(xaAirM4bMjFactsInP(nth(2n, head(ps)), xaAirM4bMjArgFacts(xaAirVOpArg1(a), vt, blocks)))))) {
+    return null;
+  } else {
+    return xaAirM4bMjBind(tail(ps), tail(args), vt, blocks, mapPut(subst, nth(0n, head(ps)), a));
+  }
+}
+
+/**
+ * Index of the block that terminator `term` of block `self` may absorb: the target of an unconditional `jump` that no
+ * other edge enters, holding no pinned instruction, and neither the entry, a handler nor a loop header; else nil.
+ */
+// local
+function xaAirM4bMjTarget(term: unknown, self: unknown, entry: unknown, blocks: unknown, blkidx: unknown, cnt: unknown, absorbed: unknown): unknown {
+  const targs = (
+    ((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "jump"))
+      ? xaAirTermArgs(term)
+      : null
+  );
+  const r = (
+    (pairp(targs) &&
+      (tail(targs) === null) &&
+      pairp(head(targs)) &&
+      al_eq(head(head(targs)), sym("blk-ref")))
+      ? head(targs)
+      : null
+  );
+  const nm = ((r === null) ? null : nth(1n, r));
+  const ci = ((nm === null) ? null : (blkidx.get(nm) ?? null));
+  const c = ((ci === null) ? null : al_vec_ref(blocks, ci));
+  if (((!(c === null)) &&
+    (!(al_equal(nm, self))) &&
+    (!(al_equal(nm, entry))) &&
+    al_equal((cnt.get(nm) ?? null), 1n) &&
+    (!absorbed.has(ci)) &&
+    (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(c), "handler")))) &&
+    (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(c), "loop-header")))) &&
+    al_truthy(xaAirM4bMjUnpinnedP(xaAirBlkInsts(c), 0n, al_len(xaAirBlkInsts(c)))))) {
+    return ci;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Absorb the chain of single-entry jump targets that follows block `self` (reversed instructions `insts-rev`, current
+ * terminator `term`), at most `fuel` blocks. Returns `(insts-rev term absorbed subst)`.
+ */
+// local
+function xaAirM4bMjChain(self: unknown, instsRev: unknown, term: unknown, blocks: unknown, blkidx: unknown, entry: unknown, cnt: unknown, vt: unknown, absorbed: unknown, subst: unknown, fuel: unknown): unknown {
+  const ci = ((fuel <= 0n) ? null : xaAirM4bMjTarget(term, self, entry, blocks, blkidx, cnt, absorbed));
+  const c = ((ci === null) ? null : al_vec_ref(blocks, ci));
+  const s2 = (
+    (c === null)
+      ? null
+      : xaAirM4bMjBind(xaAirBlkParams(c), nth(2n, head(xaAirTermArgs(term))), vt, blocks, subst)
+  );
+  if ((s2 === null)) {
+    return [instsRev, term, absorbed, subst];
+  } else {
+    return xaAirM4bMjChain(self, xaAirOptVecToRevList(xaAirBlkInsts(c), 0n, al_len(xaAirBlkInsts(c)), instsRev), xaAirBlkTerm(c), blocks, blkidx, entry, cnt, vt, mapPut(absorbed, ci, true), s2, al_wrap((fuel - 1n)));
+  }
+}
+
+/**
+ * Visit the blocks of `rpo` in order, each absorbing its chain (absorbed blocks are skipped; a block's only
+ * predecessor precedes it in RPO). Returns `(rewritten-map absorbed subst)`.
+ */
+// local
+function xaAirM4bMjLoop(rpo: unknown, blocks: unknown, blkidx: unknown, entry: unknown, cnt: unknown, vt: unknown, out: unknown, absorbed: unknown, subst: unknown): unknown {
+  if ((rpo === null)) {
+    return [out, absorbed, subst];
+  } else if (absorbed.has(head(rpo))) {
+    return xaAirM4bMjLoop(tail(rpo), blocks, blkidx, entry, cnt, vt, out, absorbed, subst);
+  } else {
+    const b = head(rpo);
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAirM4bMjChain(xaAirBlkName(blk), xaAirOptVecToRevList(insts, 0n, al_len(insts), null), xaAirBlkTerm(blk), blocks, blkidx, entry, cnt, vt, absorbed, subst, 64n);
+    return xaAirM4bMjLoop(tail(rpo), blocks, blkidx, entry, cnt, vt, (
+      al_eq(nth(1n, r), xaAirBlkTerm(blk))
+        ? out
+        : mapPut(out, b, xaAirMkBlk(
+          b,
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          xaAirListToVec(reverse(nth(0n, r))),
+          nth(1n, r),
+          xaAirBlkAttrs(blk)
+        ))
+    ), nth(2n, r), nth(3n, r));
+  }
+}
+
+/** Blocks `b`..`nb`-1 with the rewritten ones of `out`, dropping the absorbed ones. */
+// local
+function xaAirM4bMjKeep(blocks: unknown, b: unknown, nb: unknown, out: unknown, absorbed: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else if (absorbed.has(b)) {
+    return xaAirM4bMjKeep(blocks, al_wrap((b + 1n)), nb, out, absorbed, acc);
+  } else {
+    return xaAirM4bMjKeep(blocks, al_wrap((b + 1n)), nb, out, absorbed, cons(
+      (() => {
+        const o = (out.get(b) ?? null);
+        if ((o === null)) {
+          return al_vec_ref(blocks, b);
+        } else {
+          return o;
+        }
+      })(),
+      acc
+    ));
+  }
+}
+
+/**
+ * In a function the M4b inliner rewrote, merge every block that a single unconditional `jump` enters into the block
+ * ending in that jump, binding its parameters to the edge arguments. Inlining splits the caller around each clone; this
+ * removes the split, the clone's entry-to-body hand-off and a single-return continuation, so the f64 join analysis
+ * (`xa-air-h2l-fp-select`) sees no single-entry parameter that would keep an inlined helper's float boxed. A function
+ * with a catch, arena or `h.case` region is left unchanged.
+ */
+// local
+function xaAirM4bMergeJumps(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const blkidx = xaAirFnBlkidx(fn);
+  const sc = xaAirM4bMjScan(blocks, 0n, nb, new Map(), null);
+  const r = (
+    al_truthy(tail(sc))
+      ? [null, new Map(), null]
+      : xaAirM4bMjLoop(head(xaAirOptBlksRpo(blocks, blkidx)), blocks, blkidx, xaAirBlkName(al_vec_ref(blocks, 0n)), head(sc), xaAirFnValtbl(fn), new Map(), new Map(), new Map())
+  );
+  if ((al_len(nth(1n, r)) === 0n)) {
+    return fn;
+  } else {
+    const kept = xaAirM4bMjKeep(blocks, 0n, nb, nth(0n, r), nth(1n, r), null);
+    return xaAirOptRebuildFn(fn, xaAirOptApplySubstBlks(kept, 0n, al_len(kept), nth(2n, r), null));
   }
 }
 
@@ -3010,6 +3478,145 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
   }
 }
 
+/** The candidates of `cands` the private screen picked (plan count >= 1). */
+// local
+function xaAirM4bInlinePrivateCands(names: unknown, cands: unknown, plan: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else if (((plan.get(head(names)) ?? null) > 0n)) {
+    return xaAirM4bInlinePrivateCands(tail(names), cands, plan, mapPut(acc, head(names), (cands.get(head(names)) ?? null)));
+  } else {
+    return xaAirM4bInlinePrivateCands(tail(names), cands, plan, acc);
+  }
+}
+
+/** The private names (plan entry >= 0) among `names`: only those may be dropped once nothing references them. */
+// local
+function xaAirM4bInlineShakeable(names: unknown, plan: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else if (((plan.get(head(names)) ?? null) >= 0n)) {
+    return xaAirM4bInlineShakeable(tail(names), plan, mapPut(acc, head(names), true));
+  } else {
+    return xaAirM4bInlineShakeable(tail(names), plan, acc);
+  }
+}
+
+/** True when a block of `bs` from `i` on is a loop header. */
+// local
+function xaAirM4bBlksLoopP(bs: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(bs, i)), "loop-header"))) {
+    return true;
+  } else {
+    return xaAirM4bBlksLoopP(bs, al_wrap((i + 1n)), n);
+  }
+}
+
+/**
+ * AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
+ * an inlined site leaves behind are merged or fall through after legalization).
+ */
+// local
+function xaAirM4bFnInsts(fn: unknown): unknown {
+  const bs = xaAirFnBlocks(fn);
+  return xaAirOptHInlineCountInstsBlks(bs, 0n, al_len(bs), 0n);
+}
+
+/** Summed AIR-H instruction count of `fns`. */
+// local
+function xaAirM4bFnsInsts(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirM4bFnsInsts(tail(fns), al_wrap((acc + xaAirM4bFnInsts(head(fns)))));
+  }
+}
+
+/**
+ * One thin pass over `fns`: rewrite each function whose loop-carrying status equals `loops` with the thin callees `tc`,
+ * keeping a rewrite only while the summed instruction growth fits `room`. Returns `(fns room changed)`.
+ */
+// local
+function xaAirM4bThinPass(fns: unknown, tc: unknown, thin: unknown, loops: unknown, room: unknown, changed: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return [reverse(acc), room, changed];
+  } else {
+    const fn = head(fns);
+    const bs = xaAirFnBlocks(fn);
+    const take = (al_bool((room > 0n)) && al_eq(loops, xaAirM4bBlksLoopP(bs, 0n, al_len(bs))));
+    const nf = (al_truthy(take) ? head(xaAirM4bInlineAirFns([fn], tc, thin, null)) : fn);
+    const d = (al_eq(nf, fn) ? 0n : al_wrap((xaAirM4bFnInsts(nf) - xaAirM4bFnInsts(fn))));
+    const ok = (al_bool((!(al_eq(nf, fn)))) && al_bool((d <= room)));
+    return xaAirM4bThinPass(tail(fns), tc, thin, loops, (al_truthy(ok) ? al_wrap((room - d)) : room), (al_truthy(changed) ? changed : ok), cons((al_truthy(ok) ? nf : fn), acc));
+  }
+}
+
+/**
+ * Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
+ * summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
+ * mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
+ * rewritten functions, or nil when nothing changed.
+ */
+// local
+function xaAirM4bInlineThinPhase(fns: unknown, tc: unknown, thin: unknown, rtEst: unknown): unknown {
+  if ((al_len(tc) === 0n)) {
+    return null;
+  } else {
+    const room = al_wrap(al_div(al_wrap((6n * al_wrap((xaAirM4bFnsInsts(fns, 0n) + rtEst)))), 100n));
+    const p1 = xaAirM4bThinPass(fns, tc, thin, true, room, null, null);
+    const p2 = xaAirM4bThinPass(nth(0n, p1), tc, thin, null, nth(1n, p1), nth(2n, p1), null);
+    if (al_truthy(nth(2n, p2))) {
+      return nth(0n, p2);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
+ * unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
+ */
+// local
+function xaAirM4bInlineApply(cmod: unknown, fns: unknown, pc: unknown, shk: unknown, kinds: unknown): unknown {
+  const rw = ((al_len(pc) === 0n) ? fns : xaAirM4bInlineAirFns(fns, pc, new Map(), null));
+  const shaken = xaAirM4bInlineShakeFns(rw, shk, xaAirM4bInlineLiveFns(rw, shk, new Map()), new Map(), null);
+  return cons(
+    xaCmodUpd(cmod, _funord, xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), tail(shaken), null)),
+    xaAirOptHInlineM4bFns(head(shaken), kinds)
+  );
+}
+
+/**
+ * Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
+ * their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
+ * private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+ */
+// local
+function xaAirM4bInlinePhases(cmod: unknown, fns: unknown, ct: unknown, plan: unknown, kinds: unknown): unknown {
+  const cands = head(ct);
+  const thin = tail(ct);
+  const rtEst = (al_truthy(xaAirM4bHfuncsJitP(fns)) ? 18000n : 6000n);
+  const fnsT = xaAirM4bInlineThinPhase(fns, xaAirM4bInlineSubMap(mapKeys(cands), cands, thin, new Map()), thin, rtEst);
+  const thinOk = al_bool((!(fnsT === null)));
+  const fns1 = (al_truthy(thinOk) ? fnsT : fns);
+  const pc = xaAirM4bInlinePrivateCands(mapKeys(cands), cands, plan, new Map());
+  const tshk = (al_truthy(thinOk) ? xaAirM4bInlineShakeable(mapKeys(thin), plan, new Map()) : new Map());
+  const shk = xaAirM4bInlineShakeable(mapKeys(pc), plan, tshk);
+  const base = xaAirM4bCountFnsInsts(fns1, 0n);
+  const r = ((al_len(pc) === 0n) ? null : xaAirM4bInlineApply(cmod, fns1, pc, shk, kinds));
+  const delta = ((r === null) ? 0n : al_wrap((xaAirM4bCountFnsInsts(tail(r), 0n) - base)));
+  if (((!(r === null)) && ((delta <= 0n) || ((delta * 100n) <= al_wrap((base + rtEst)))))) {
+    return r;
+  } else if (al_truthy(thinOk)) {
+    return xaAirM4bInlineApply(cmod, fnsT, new Map(), tshk, kinds);
+  } else {
+    return cons(cmod, xaAirOptHInlineM4bFns(fns, kinds));
+  }
+}
+
 /**
  * Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
  * (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
@@ -3024,26 +3631,11 @@ export function xaAirM4bO2InlineSinglePass(cmod: unknown, plan: unknown, chk: un
   const fns = head(hd);
   const data = tail(hd);
   const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
-  const cands = xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, new Map());
+  const ct = xaAirM4bInlineFinalCands(xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, new Map()), plan);
   const picked = (
-    (al_len(cands) === 0n)
+    (al_len(head(ct)) === 0n)
       ? cons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
-      : (() => {
-        const origInsts = xaAirM4bCountFnsInsts(fns, 0n);
-        const rw = xaAirM4bInlineAirFns(fns, cands, null);
-        const live = xaAirM4bInlineLiveFns(rw, cands, new Map());
-        const shaken = xaAirM4bInlineShakeFns(rw, cands, live, new Map(), null);
-        const hfuncsInl = xaAirOptHInlineM4bFns(head(shaken), kinds);
-        const inlInsts = xaAirM4bCountFnsInsts(hfuncsInl, 0n);
-        const delta = al_wrap((inlInsts - origInsts));
-        const rtEst = (al_truthy(xaAirM4bHfuncsJitP(fns)) ? 18000n : 6000n);
-        if (((delta <= 0n) || ((delta * 100n) <= al_wrap((origInsts + rtEst))))) {
-          const ord = xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), tail(shaken), null);
-          return cons(xaCmodUpd(cmod, _funord, ord), hfuncsInl);
-        } else {
-          return cons(cmod, xaAirOptHInlineM4bFns(fns, kinds));
-        }
-      })()
+      : xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds)
   );
   const finalCmod = head(picked);
   const finalFns = tail(picked);

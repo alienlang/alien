@@ -468,9 +468,12 @@
            (dsts (xa-air-inst-dsts ins))
            (orig-args (xa-air-inst-args ins))
            (args (xa-air-h2l-subst-ops orig-args subst))
-           (ckind (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl))
+           (ckind (if (and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap))
+                    'skip
+                    (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl)))
            (nmb
              (cond
+               ((eq ckind 'skip) must-box)
                ((eq ckind 'unbox)
                 (xa-air-h2l-mark-f64-arg (nth 0 args) (nth 0 orig-args) b nil nil nil def-blk kmap pbox must-box))
                ((eq ckind 'sqrt)
@@ -711,6 +714,9 @@
            (orig-args (xa-air-inst-args ins))
            (args (xa-air-h2l-subst-ops orig-args subst))
            (ck (cond
+                 ;; A check the kind map proves emits nothing (`xa-air-h2l-check-known-p`), so it is no use either.
+                 ((and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap))
+                  'skip)
                  ((not (equal op "h.refine"))
                   (xa-air-h2l-is-f64-consumer-op-p op args (xa-air-inst-dsts ins) (xa-air-inst-attrs ins) valtbl))
                  ((xa-air-h2l-refine-narrows-p orig-args kmap) nil)
@@ -2321,21 +2327,23 @@
 (def xa-air-h2l-bce-deny-add (ks deny)
   (if (null ks) deny (xa-air-h2l-bce-deny-add (cdr ks) (xa-sb-put (car ks) t deny))))
 
-;; True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
-(def xa-air-h2l-vs-dom-by-p (x b idom n)
+;; True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
+;; `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+(def xa-air-h2l-vs-dom-below-p (x b d idom n)
   (cond
     ((fx= x b) t)
-    ((fx<= n 0) nil)
-    (t (let ((d (xa-sb-get-val x idom))) (if (null d) nil (xa-air-h2l-vs-dom-by-p d b idom (fx- n 1)))))))
+    ((or (fx= x d) (fx<= n 0)) nil)
+    (t (let ((i (xa-sb-get-val x idom))) (if (null i) nil (xa-air-h2l-vs-dom-below-p i b d idom (fx- n 1)))))))
 
 ;; True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
 ;; blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
-;; before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+;; before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
+;; dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
 (def xa-air-h2l-vs-fwd-edge-p (ps d b idom seen-d)
   (cond
     ((null ps) seen-d)
     ((fx= (car ps) d) (if seen-d nil (xa-air-h2l-vs-fwd-edge-p (cdr ps) d b idom t)))
-    ((xa-air-h2l-vs-dom-by-p (car ps) b idom 100000) (xa-air-h2l-vs-fwd-edge-p (cdr ps) d b idom seen-d))
+    ((xa-air-h2l-vs-dom-below-p (car ps) b d idom 100000) (xa-air-h2l-vs-fwd-edge-p (cdr ps) d b idom seen-d))
     (t nil)))
 
 ;; Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator

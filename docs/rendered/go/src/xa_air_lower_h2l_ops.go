@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3258,6 +3258,15 @@ func xaAirH2lEmitF64ToStr(ins any, args any, origArgs any, dsts any, facts any, 
 	}
 }
 
+// True when the H->L kind map proves variable `x-op` is an `f64` or a fixnum, the exact kinds a `h.check` of that kind
+// tests (its result is already substituted by its source): the same map licenses every consumer's unchecked fast path,
+// and an inlined `f64` helper's parameter guard on a typed-vector element read is the case AIR-H facts cannot see.
+func xaAirH2lCheckKnownP(kind any, xOp any, kmap any) any {
+	return (alEq(xaAirVOpTag(xOp), alSym("var")) &&
+		(alEqual(kind, "f64") || alEqual(kind, "fix")) &&
+		alEqual(xaSbGetVal(xaAirVOpArg1(xOp), kmap), kind))
+}
+
 // Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
 // facts or attributes when an unchanged instruction can be forwarded verbatim.
 func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
@@ -3371,6 +3380,9 @@ func xaAirH2lInstH(ins any, op0 any, op any, dsts any, origArgs any, args any, f
 				return xaAirH2lEmitFacts(dsts, "h.const", []any{a0}, facts, attrs, st0)
 			}
 		}
+	} else if (alEqual(op, "h.check") &&
+		alTruthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), xaAirH2lStKmap(st0)))) {
+		return st0
 	} else if alEqual(op, "h.check") {
 		kind := xaAirVOpArg1(nth(0, args))
 		xOp := nth(1, args)

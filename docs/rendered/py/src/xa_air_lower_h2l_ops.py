@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2422,6 +2422,18 @@ def xa_air_h2l_emit_f64_to_str(ins, args, orig_args, dsts, facts, attrs, kmap, k
     else:
         return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st)
 
+# True when the H->L kind map proves variable `x-op` is an `f64` or a fixnum, the exact kinds a `h.check` of that kind
+# tests (its result is already substituted by its source): the same map licenses every consumer's unchecked fast path,
+# and an inlined `f64` helper's parameter guard on a typed-vector element read is the case AIR-H facts cannot see.
+def xa_air_h2l_check_known_p(kind, x_op, kmap):
+    return (
+        al_eq(xa_air_v_op_tag(x_op), sym("var")) and
+        (
+            (al_equal(kind, "f64") or al_equal(kind, "fix")) and
+            al_equal(xa_sb_get_val(xa_air_v_op_arg1(x_op), kmap), kind)
+        )
+    )
+
 # Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
 # facts or attributes when an unchanged instruction can be forwarded verbatim.
 def xa_air_h2l_inst(ins, valtbl, blocks, st):
@@ -2517,6 +2529,9 @@ def xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, facts, src, attrs, su
                 return xa_air_h2l_emit_facts(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, attrs, st0)
             else:
                 return xa_air_h2l_emit_facts(dsts, "h.const", [a0], facts, attrs, st0)
+    elif (al_equal(op, "h.check") and
+        al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), xa_air_h2l_st_kmap(st0)))):
+        return st0
     elif al_equal(op, "h.check"):
         kind = xa_air_v_op_arg1(nth(0, args))
         x_op = nth(1, args)

@@ -708,8 +708,13 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         let dsts = xa_air_inst_dsts(ins);
         let orig_args = xa_air_inst_args(ins);
         let args = xa_air_h2l_subst_ops(orig_args, subst);
-        let ckind = xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl);
-        let nmb = (if al_eq(ckind, sym("unbox")) { xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("sqrt")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-to-str")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-set")) { {
+        let ckind = if ((op == "h.check") &&
+                al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) {
+            sym("skip")
+        } else {
+            xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
+        };
+        let nmb = (if al_eq(ckind, sym("skip")) { must_box } else { (if al_eq(ckind, sym("unbox")) { xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("sqrt")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-to-str")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-set")) { {
             let mb1 = xa_air_h2l_mark_vars_stk(vec![nth(1, orig_args), nth(2, orig_args)], subst, must_box);
             xa_air_h2l_mark_f64_arg(nth(3, args), nth(3, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
         } } else { (if al_eq(ckind, sym("f64-push")) { {
@@ -718,7 +723,7 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         } } else { (if al_eq(ckind, sym("bin")) { {
             let mb1 = xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), true, def_blk, kmap, pbox, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, mb1)
-        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) });
+        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) });
         xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
     }
 }
@@ -1043,7 +1048,8 @@ pub fn xa_air_h2l_fp_scan_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl: 
         let op = xa_air_inst_op(ins).to_string();
         let orig_args = xa_air_inst_args(ins);
         let args = xa_air_h2l_subst_ops(orig_args, subst);
-        let ck = (if (!(op == "h.refine")) { xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) } else { (if al_truthy(&(xa_air_h2l_refine_narrows_p(orig_args, kmap))) { None } else { sym("skip") }) });
+        let ck = (if ((op == "h.check") &&
+            al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) { sym("skip") } else { (if (!(op == "h.refine")) { xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) } else { (if al_truthy(&(xa_air_h2l_refine_narrows_p(orig_args, kmap))) { None } else { sym("skip") }) }) });
         let nbad = (if (al_eq(ck, sym("skip")) ||
             al_eq(ck, sym("unbox")) ||
             al_eq(ck, sym("sqrt")) ||
@@ -3501,25 +3507,27 @@ pub fn xa_air_h2l_bce_deny_add(ks: Val, deny: Val) -> Val {
     }
 }
 
-/// True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
-pub fn xa_air_h2l_vs_dom_by_p(x: Val, b: Val, idom: Val, n: Val) -> Val {
+/// True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
+/// `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+pub fn xa_air_h2l_vs_dom_below_p(x: Val, b: Val, d: Val, idom: Val, n: Val) -> Val {
     if (x == b) {
         true
-    } else if (n <= 0) {
+    } else if ((x == d) || (n <= 0)) {
         None
     } else {
-        let d = xa_sb_get_val(x, idom);
-        if d.is_none() {
+        let i = xa_sb_get_val(x, idom);
+        if i.is_none() {
             None
         } else {
-            xa_air_h2l_vs_dom_by_p(d, b, idom, al_wrap((n - 1)))
+            xa_air_h2l_vs_dom_below_p(i, b, d, idom, al_wrap((n - 1)))
         }
     }
 }
 
 /// True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
 /// blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
-/// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+/// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
+/// dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
 pub fn xa_air_h2l_vs_fwd_edge_p(ps: Val, d: Val, b: Val, idom: Val, seen_d: Val) -> Val {
     if ps.is_none() {
         seen_d
@@ -3529,7 +3537,7 @@ pub fn xa_air_h2l_vs_fwd_edge_p(ps: Val, d: Val, b: Val, idom: Val, seen_d: Val)
         } else {
             xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, true)
         }
-    } else if al_truthy(&(xa_air_h2l_vs_dom_by_p(head(ps), b, idom, 100000))) {
+    } else if al_truthy(&(xa_air_h2l_vs_dom_below_p(head(ps), b, d, idom, 100000))) {
         xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, seen_d)
     } else {
         None

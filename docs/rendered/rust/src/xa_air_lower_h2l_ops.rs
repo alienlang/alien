@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2944,6 +2944,16 @@ pub fn xa_air_h2l_emit_f64_to_str(ins: Val, args: Val, orig_args: Val, dsts: Val
     }
 }
 
+/// True when the H->L kind map proves variable `x-op` is an `f64` or a fixnum, the exact kinds a `h.check` of that kind
+/// tests (its result is already substituted by its source): the same map licenses every consumer's unchecked fast path,
+/// and an inlined `f64` helper's parameter guard on a typed-vector element read is the case AIR-H facts cannot see.
+pub fn xa_air_h2l_check_known_p(kind: Val, x_op: Val, kmap: Val) -> Val {
+    (
+        al_eq(xa_air_v_op_tag(x_op), sym("var")) &&
+        (((kind == "f64") || (kind == "fix")) && (xa_sb_get_val(xa_air_v_op_arg1(x_op), kmap) == kind))
+    )
+}
+
 /// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
 /// facts or attributes when an unchanged instruction can be forwarded verbatim.
 pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
@@ -3046,6 +3056,9 @@ fn xa_air_h2l_inst_h(ins: Val, op0: Val, op: Val, dsts: Val, orig_args: Val, arg
                 xa_air_h2l_emit_facts(dsts, "h.const", vec![a0], facts, attrs, st0)
             }
         }
+    } else if ((op == "h.check") &&
+        al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), xa_air_h2l_st_kmap(st0))))) {
+        st0
     } else if (op == "h.check") {
         let kind = xa_air_v_op_arg1(nth(0, args));
         let x_op = nth(1, args);

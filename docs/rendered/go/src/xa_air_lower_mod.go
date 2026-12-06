@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4890,8 +4890,8 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	}
 }
 
-// True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
-// scalar kind, or an exact boxed struct.
+// True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
+// `xa-air-l-sacc-gk-ok-p` accepts.
 func xaAirLSaccRgOkP(rgs any) any {
 	if (rgs == nil) {
 		return true
@@ -4899,10 +4899,69 @@ func xaAirLSaccRgOkP(rgs any) any {
 		return nil
 	} else if (!(alTail(rgs) == nil)) {
 		return nil
-	} else if stringp(alHead(rgs)) {
-		return xaAirLKindTestableP(alHead(rgs))
 	} else {
-		return (pairp(alHead(rgs)) && alEq(alHead(alHead(rgs)), alSym("struct")))
+		return xaAirLSaccGkOkP(alHead(rgs))
+	}
+}
+
+// True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
+// (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
+// or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
+// nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+func xaAirLSaccGkOkP(gk any) any {
+	if stringp(gk) {
+		return alOr(xaAirLGkIntP(gk), func() any { return xaAirLKindTestableP(xaAirLGkExpand(gk)) })
+	} else if (!pairp(gk)) {
+		return nil
+	} else if alTruthy(xaAirLGkOrP(gk)) {
+		return xaAirLSaccGksOkP(alTail(gk))
+	} else if alEq(alHead(gk), alSym("opt")) {
+		return xaAirLSaccGkOkP(xaAirLGkOptInner(gk))
+	} else {
+		return alOr(
+			alEq(alHead(gk), alSym("struct")),
+			func() any {
+				return alOr(
+					alEq(alHead(gk), alSym("raw-f64-struct")),
+					func() any {
+						return alOr(
+							alEq(alHead(gk), alSym("raw-i64-struct")),
+							func() any {
+								return alOr(
+									alEq(alHead(gk), alSym("adt")),
+									func() any {
+										return alOr(
+											alEq(alHead(gk), alSym("pvec")),
+											func() any {
+												return alOr(
+													alEq(alHead(gk), alSym("tup")),
+													func() any {
+														return alOr(xaAirLGkTvecP(gk), func() any { return xaAirLGkSymlitP(gk) })
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+func xaAirLSaccGksOkP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if (!pairp(ms)) {
+		return nil
+	} else if alTruthy(xaAirLSaccGkOkP(alHead(ms))) {
+		return xaAirLSaccGksOkP(alTail(ms))
+	} else {
+		return nil
 	}
 }
 
