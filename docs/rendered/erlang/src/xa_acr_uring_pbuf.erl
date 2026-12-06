@@ -498,7 +498,7 @@ xa_acr_upb_accept_table_routines() ->
             [[r, i64], [a, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 'let',
                 [[head, i64, [load, i64, ['i64->ptr', a], 40]], ['end', i64, [load, i64, ['i64->ptr', a], 48]]],
@@ -566,7 +566,7 @@ xa_acr_upb_accept_table_routines() ->
             [[r, i64], [a, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 while,
                 ['==', 1, 1],
@@ -3114,7 +3114,7 @@ xa_acr_upb_spill_routines() ->
             [[ep, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 'let',
                 [[p, i64, [load, i64, ['i64->ptr', ep], 32]]],
