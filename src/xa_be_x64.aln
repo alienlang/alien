@@ -515,10 +515,11 @@
     (100 (if (equal rt-name "rt_div2") 2 -1))
     (101 (if (equal rt-name "rt_equal_bool") 2 -1))
     (102 (cond
+           ((equal rt-name "rt_ffi_state_get") 0)
            ((or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_box")
                 (equal rt-name "rt_f64_box_slow") (equal rt-name "rt_f64_to_str_raw")
                 (equal rt-name "rt_fbip_reverse") (equal rt-name "rt_ffi_alloc_buf")
-                (equal rt-name "rt_ffi_secret_alloc")) 1)
+                (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_ffi_secret_alloc")) 1)
            ((or (equal rt-name "rt_ffi_free_buf") (equal rt-name "rt_ffi_zeroize")) 2)
            ((or (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
                 (equal rt-name "rt_fbip_ffi_read_f64_vec_into")) 3)

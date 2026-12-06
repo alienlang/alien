@@ -2078,6 +2078,8 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-alloc-buf") ||
           al_equal(nm, "ffi-free-buf") ||
           al_equal(nm, "ffi-read-u8") ||
+          al_equal(nm, "ffi-state-get") ||
+          al_equal(nm, "ffi-state-set") ||
           al_equal(nm, "ffi-secret-alloc") ||
           al_equal(nm, "ffi-zeroize!") ||
           al_equal(nm, "ffi-write-u8") ||

@@ -1067,12 +1067,15 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 102):
-        if (al_equal(rt_name, "rt_f64_unbox") or
+        if al_equal(rt_name, "rt_ffi_state_get"):
+            return 0
+        elif (al_equal(rt_name, "rt_f64_unbox") or
             al_equal(rt_name, "rt_f64_box") or
             al_equal(rt_name, "rt_f64_box_slow") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
             al_equal(rt_name, "rt_fbip_reverse") or
             al_equal(rt_name, "rt_ffi_alloc_buf") or
+            al_equal(rt_name, "rt_ffi_state_set") or
             al_equal(rt_name, "rt_ffi_secret_alloc")):
             return 1
         elif (al_equal(rt_name, "rt_ffi_free_buf") or al_equal(rt_name, "rt_ffi_zeroize")):

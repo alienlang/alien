@@ -637,6 +637,7 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                             ]
                         ]
                     ],
+                    [store, i64, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, 7],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 0],
                     ['call-void', "rt_lib_free_orphans_raw"],
                     ['call-void', "rt_lib_free_perm_slabs"],
