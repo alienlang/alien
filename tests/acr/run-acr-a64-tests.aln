@@ -830,10 +830,23 @@
                                           (cons "ALIEN_ACR_URING_SEND_POOL_CAP" "0") (cons "ALIEN_ACR_MSG_POOL_CAP" "0")
                                           (cons "T67_POOL0" "1"))
                         " pool=0")
-                      (record-skip t134 "t67_acr_msg_mag_uring_send pool=0 [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t135 0))
-                     " FAIL=" (str (at t135 1)) " SKIP=" (str (at t135 2)) " ==="))
-         (if (fx= (at t135 1) 0) 0 1))))))
+                      (record-skip t134 "t67_acr_msg_mag_uring_send pool=0 [aarch64]: build/alien CLI not found")))
+              ;; Wave 11E: gRPC bidi/interceptors/health, HTTP/HTTPS-PSK/H2 pool, durable Raft WAL & §6 membership.
+              (t136 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t135 acr-comp alien-cli qemu "t_w11e_grpc_bidi_health" "4" 180 verbose
+                        (list "--strict-types"))
+                      (record-skip t135 "t_w11e_grpc_bidi_health [aarch64]: build/alien CLI not found")))
+              (t137 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t136 acr-comp alien-cli qemu "t_w11e_http_pool_psk" "4" 180 verbose
+                        (list "--strict-types"))
+                      (record-skip t136 "t_w11e_http_pool_psk [aarch64]: build/alien CLI not found")))
+              (t138 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t137 acr-comp alien-cli qemu "t_w11e_raft_wal_membership" "4" 180 verbose
+                        (list "--strict-types"))
+                      (record-skip t137 "t_w11e_raft_wal_membership [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t138 0))
+                     " FAIL=" (str (at t138 1)) " SKIP=" (str (at t138 2)) " ==="))
+         (if (fx= (at t138 1) 0) 0 1))))))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)
