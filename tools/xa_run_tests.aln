@@ -1766,7 +1766,8 @@
                          "bench/peg/fixtures.aln" "bench/peg/peg_alien.aln" "bench/peg/run.aln"
                          "bench/scicomp/run.aln" "bench/scicomp/bench_scicomp.aln"
                          "bench/raytrace/run.aln" "bench/raytrace/raytrace_alien.aln"
-                         "bench/vision/vision_alien.aln" "bench/vision/run.aln"))
+                         "bench/vision/vision_alien.aln" "bench/vision/run.aln"
+                         "bench/pathfind/driver.aln" "bench/pathfind/run.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1844,7 +1845,8 @@
                         "tests/exp_raytrace_test.aln" "tests/exp_raytrace_hostile_test.aln"
                         "tests/exp_raytrace_regress_test.aln"
                         "tests/exp_vision_test.aln" "tests/exp_vision_regress_test.aln"
-                        "tests/exp_vision_hostile_test.aln" "tests/exp_vision_oracle_test.aln")))
+                        "tests/exp_vision_hostile_test.aln" "tests/exp_vision_oracle_test.aln"
+                        "tests/exp_pathfind_test.aln" "tests/exp_pathfind_hostile_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -2056,7 +2058,8 @@
     (xrt-cmd-job "exp-peg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "peg")) env-s wd nil)
     (xrt-cmd-job "exp-scicomp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "scicomp")) env-s wd nil)
     (xrt-cmd-job "exp-raytrace-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raytrace")) env-s wd nil)
-    (xrt-cmd-job "exp-vision-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "vision")) env-s wd nil)))
+    (xrt-cmd-job "exp-vision-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "vision")) env-s wd nil)
+    (xrt-cmd-job "exp-pathfind-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pathfind")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)

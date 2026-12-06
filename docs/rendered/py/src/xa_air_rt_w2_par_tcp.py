@@ -2659,19 +2659,7 @@ def xa_air_rt_w2p_xfer_unpack_routines():
                 [
                     sym("if"),
                     [sym("and"), [sym(">"), sym("nref"), 0], [sym("not"), sym("capped")]],
-                    [
-                        sym("let"),
-                        [[sym("stats"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 69704]]]],
-                        [
-                            sym("if"),
-                            [
-                                sym("or"),
-                                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 0], 134217728],
-                                [sym("u>="), [sym("load"), sym("i64"), sym("stats"), 8], 256]
-                            ],
-                            [sym("progn"), [sym("tc-store"), sym("is-major"), 1], [sym("call-void"), "rt_gc_entry"]]
-                        ]
-                    ]
+                    [sym("call-void"), "rt_w2p_hold_gc_pressure"]
                 ],
                 [
                     sym("let*"),

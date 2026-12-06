@@ -9473,12 +9473,24 @@ func xaAirRtW2pLockPart15() any {
 					[]any{alSym("beg"), alSym("i64"), []any{alSym("+"), alSym("msg"), 24}},
 					[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("beg"), alSym("plen")}},
 					[]any{alSym("cst"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 32}}},
-					[]any{alSym("cp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cst")}},
 				},
-				[]any{alSym("store"), alSym("i64"), alSym("cp"), 0, alSym("beg")},
-				[]any{alSym("store"), alSym("i64"), alSym("cp"), 8, alSym("end")},
-				[]any{alSym("store"), alSym("i64"), alSym("cp"), 16, 1},
-				[]any{alSym("store"), alSym("i64"), alSym("cp"), 24, alSym("is_rem")},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), alSym("is_rem"), 0},
+						[]any{alSym("!="), []any{alSym("and"), alSym("fl"), []any{alSym("shl"), 1, 60}}, 0},
+					},
+					[]any{alSym("call-void"), "rt_w2p_hold_gc_pressure"},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("cp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("cst")}}},
+					[]any{alSym("store"), alSym("i64"), alSym("cp"), 0, alSym("beg")},
+					[]any{alSym("store"), alSym("i64"), alSym("cp"), 8, alSym("end")},
+					[]any{alSym("store"), alSym("i64"), alSym("cp"), 16, 1},
+					[]any{alSym("store"), alSym("i64"), alSym("cp"), 24, alSym("is_rem")},
+				},
 				[]any{
 					alSym("let*"),
 					[]any{

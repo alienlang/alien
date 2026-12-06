@@ -6342,13 +6342,25 @@ def xa_air_rt_w2p_lock_part_15():
                     [sym("plen"), sym("i64"), [sym("and"), sym("fl"), 4294967295]],
                     [sym("beg"), sym("i64"), [sym("+"), sym("msg"), 24]],
                     [sym("end"), sym("i64"), [sym("+"), sym("beg"), sym("plen")]],
-                    [sym("cst"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]],
-                    [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cst")]]
+                    [sym("cst"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]]
                 ],
-                [sym("store"), sym("i64"), sym("cp"), 0, sym("beg")],
-                [sym("store"), sym("i64"), sym("cp"), 8, sym("end")],
-                [sym("store"), sym("i64"), sym("cp"), 16, 1],
-                [sym("store"), sym("i64"), sym("cp"), 24, sym("is_rem")],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("=="), sym("is_rem"), 0],
+                        [sym("!="), [sym("and"), sym("fl"), [sym("shl"), 1, 60]], 0]
+                    ],
+                    [sym("call-void"), "rt_w2p_hold_gc_pressure"]
+                ],
+                [
+                    sym("let"),
+                    [[sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cst")]]],
+                    [sym("store"), sym("i64"), sym("cp"), 0, sym("beg")],
+                    [sym("store"), sym("i64"), sym("cp"), 8, sym("end")],
+                    [sym("store"), sym("i64"), sym("cp"), 16, 1],
+                    [sym("store"), sym("i64"), sym("cp"), 24, sym("is_rem")]
+                ],
                 [
                     sym("let*"),
                     [
