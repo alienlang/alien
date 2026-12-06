@@ -1761,6 +1761,7 @@
                          "bench/scicomp/run.aln" "bench/scicomp/bench_scicomp.aln"
                          "bench/sparse_direct/run.aln" "bench/sparse_direct/alien_arm.aln"
                          "bench/fem/run.aln" "bench/fem/alien.aln" "bench/cfd/run.aln" "bench/cfd/alien.aln"
+                         "bench/spectral_pde/run.aln" "bench/spectral_pde/alien.aln"
                          "bench/raytrace/run.aln" "bench/raytrace/raytrace_alien.aln"
                          "bench/vision/vision_alien.aln" "bench/vision/run.aln"
                          "bench/bio/alien_arm.aln" "bench/bio/run.aln"
@@ -1801,6 +1802,7 @@
                         "tests/exp_bio_test.aln" "tests/exp_bio_edge_test.aln"
                         "tests/exp_cone_test.aln" "tests/exp_cone_edge_test.aln" "tests/exp_cone_review_test.aln"
                         "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln" "tests/exp_cfd_test.aln" "tests/exp_cfd_edge_test.aln"
+                        "tests/exp_spectral_pde_test.aln" "tests/exp_spectral_pde_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln"
                         "tests/exp_sparse_direct_test.aln" "tests/exp_sparse_direct_edge_test.aln"
                         "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
@@ -2104,6 +2106,7 @@
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
     (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)
     (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)
+    (xrt-cmd-job "exp-spectral-pde-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "spectral_pde")) env-s wd nil)
     (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
