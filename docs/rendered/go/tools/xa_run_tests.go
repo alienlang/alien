@@ -2992,6 +2992,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_xlsx_oracle_test.aln",
 		"tests/exp_raster_test.aln",
 		"tests/exp_raster_hostile_test.aln",
+		"tests/exp_x509_test.aln",
+		"tests/exp_x509_hostile_test.aln",
+		"tests/exp_x509_oracle_test.aln",
+		"tests/exp_x509_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3701,6 +3705,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-raster-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"raster"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-x509-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"x509"}),
 			envS,
 			wd,
 			nil,

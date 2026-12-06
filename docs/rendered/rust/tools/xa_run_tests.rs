@@ -2801,7 +2801,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_xlsx_hostile_test.aln",
         "tests/exp_xlsx_oracle_test.aln",
         "tests/exp_raster_test.aln",
-        "tests/exp_raster_hostile_test.aln"
+        "tests/exp_raster_hostile_test.aln",
+        "tests/exp_x509_test.aln",
+        "tests/exp_x509_hostile_test.aln",
+        "tests/exp_x509_oracle_test.aln",
+        "tests/exp_x509_regress_test.aln"
     ];
     append(
         src_fs,
@@ -2948,7 +2952,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geo"]), env_s, wd, None),
         xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None),
-        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None)
+        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raster"]), env_s, wd, None),
+        xrt_cmd_job("exp-x509-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["x509"]), env_s, wd, None)
     ]
 }
 
