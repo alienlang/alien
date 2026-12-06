@@ -235,8 +235,17 @@
       ((equal (at h 0) 33) (error (cat "Type error: associated type " (cat adisp " cannot be bound to a unique type"))))
       ((equal h "quote") nil)
       ((equal h "record") (xa-trat-bind-rec-kids x whole))
+      ((not (null (xa-vecn-parse x)))
+       (let ((pr (xa-vecn-parse x)))
+         (cond
+           ((null (xa-vecn-len-ok-p (nth 2 pr)))
+            (xa-trat-undeclared whole (nth 2 pr)))
+           ((equal (nth 0 pr) "vec") (list (nth 1 pr)))
+           (t nil))))
       ((and (equal h "fn") (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
        (xa-append-fast (nth 1 x) (xa-trat-fn-tail (cdr (cdr x)))))
+      ((xa-trat-refined-alias-p h ctx)
+       (error (cat "Type error: associated type " (cat adisp (cat " cannot be bound to the refined alias " (cat (str (car x)) "; bind its base type"))))))
       ((or (xa-builtin-type-ctor-p h) (xa-sb-has-p (cat "ty:" h) ctx) (xa-sb-has-p (cat "tya:" h) ctx)
          (xa-sb-has-p (cat "at:" h) ctx))
        (cdr x))
@@ -280,13 +289,15 @@
       (t (xa-trat-undeclared whole raw)))))
 
 ;; Records a `(type Name body)` alias name for the namespace checks (`tya:`), and `tyar:` when its body is a
-;; refinement `(Base var pred)`, which an associated type binding may not name.
+;; refinement `(Base var pred)` or mentions any refined alias, which an associated type binding may not name.
 (def xa-trat-note-alias (f disp ctx)
   (let* ((low (string-downcase disp))
+         (hdr (nth 1 f))
+         (tps (if (pairp hdr) (xa-str-list-to-avl (xa-tr-hdr-tvs (cdr hdr) nil) nil) nil))
          (b (if (pairp (cdr (cdr f))) (nth 2 f) nil))
          (ref (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 3) (symbolp (nth 1 b)) (pairp (nth 2 b)))))
     (xa-avl-put (cat "tyar:" low)
-      (or ref (xa-trat-refined-alias-p low ctx) (and (symbolp b) b (xa-trat-refined-alias-p (string-downcase (str b)) ctx)))
+      (or ref (xa-trat-refined-alias-p low ctx) (xa-trat-ty-has-ref-p (list b) tps nil ctx))
       (xa-avl-put (cat "tya:" low) disp ctx))))
 
 ;;; ---- projection normalization ------------------------------------------------------
@@ -467,6 +478,15 @@
     ((and (xa-trat-proj-p (car stk) ctx) (xa-tr-ty-open-p (car stk) tps))
      (let ((k (xa-tr-ty-key (car stk))))
        (xa-trat-collect-projs (cdr stk) tps ctx (xa-avl-put k t seen) (if (xa-sb-has-p k seen) acc (cons (car stk) acc)))))
+    ((and (symbolp (car (car stk))) (equal (string-downcase (str (car (car stk)))) "__xa_uniq")
+       (pairp (cdr (car stk))) (pairp (cdr (cdr (car stk)))) (pairp (cdr (cdr (cdr (car stk))))))
+     (let ((q (nth 3 (car stk))))
+       (xa-trat-collect-projs
+         (cons (nth 2 (car stk))
+           (if (and (pairp q) (symbolp (car q)) (equal (string-downcase (str (car q))) "quote") (pairp (cdr q)))
+             (cons (nth 1 q) (cdr stk))
+             (cdr stk)))
+         tps ctx seen acc)))
     ((and (symbolp (car (car stk))) (equal (string-downcase (str (car (car stk)))) "quote"))
      (xa-trat-collect-projs (cdr stk) tps ctx seen acc))
     (t (xa-trat-collect-projs (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) tps ctx seen acc))))
@@ -503,14 +523,124 @@
         (fx (xa-avl-get " ?fix" sub)))
     (if (null fx) r (xa-trat-fix-ty r (cdr (cdr fx)) (car (cdr fx))))))
 
+;; Pushes the field value types of a `(record ...)` / `(!record ...)` form onto `stk`, stopping at `&open` so a
+;; row variable is never mistaken for a refined alias.
+(def xa-trat-rec-ref-kids (items stk)
+  (cond
+    ((null (pairp items)) stk)
+    ((xa-rec-sym-is-p (car items) "&open") stk)
+    (t
+     (let ((it (car items)))
+       (xa-trat-rec-ref-kids (cdr items)
+         (cond
+           ((null (and (pairp it) (pairp (cdr it)))) stk)
+           ((pairp (cdr (cdr it))) (cons (nth 2 it) stk))
+           (t (cons (nth 1 it) stk))))))))
+
+;; Explicit-stack test of whether a type expression mentions any refined alias in `ctx` (outside `tps` and
+;; quoted singleton symbols) or contains an inline refinement `(Base var pred)` when `tnames` is provided.
+(def xa-trat-ty-has-ref-p (stk tps tnames ctx)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null x) (numberp x) (stringp x)) (xa-trat-ty-has-ref-p rem tps tnames ctx))
+        ((symbolp x)
+         (let ((low (string-downcase (str x))))
+           (if (and (null (and tps (xa-sb-has-p low tps))) (xa-trat-refined-alias-p low ctx))
+             t
+             (xa-trat-ty-has-ref-p rem tps tnames ctx))))
+        ((null (and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x)))))
+         (xa-trat-ty-has-ref-p rem tps tnames ctx))
+        (t
+         (let ((h (string-downcase (str (car x)))))
+           (cond
+             ((or (equal h "quote") (equal h "struct")) (xa-trat-ty-has-ref-p rem tps tnames ctx))
+             ((and tnames (equal (xa-ref-spec-kind x tnames tps) 2)) t)
+             ((and (null (and tps (xa-sb-has-p h tps))) (xa-trat-refined-alias-p h ctx)) t)
+             ((xa-rec-type-p x)
+              (xa-trat-ty-has-ref-p (xa-trat-rec-ref-kids (cdr x) rem) tps tnames ctx))
+             ((and (equal h "fn") (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+              (xa-trat-ty-has-ref-p (xa-append-fast (nth 1 x) (xa-append-fast (xa-trat-fn-tail (cdr (cdr x))) rem))
+                tps tnames ctx))
+             (t (xa-trat-ty-has-ref-p (xa-append-fast (cdr x) rem) tps tnames ctx)))))))))
+
+;; Collects `(name-low tpset body)` for every `(type ...)` and `__xa_type_meta` in `forms`, seeding `tyar:` for
+;; any foreign `__xa_type_meta` already marked refined. Returns `(aliases . ctx)`.
+(def xa-trat-ref-collect (forms acc ctx)
+  (if (null (pairp forms))
+    (cons acc ctx)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "type")
+           (xa-proper-list-p f) (equal (xa-list-len f) 3))
+         (let ((disp (xa-tr-hdr-disp (nth 1 f))))
+           (if (null disp)
+             (xa-trat-ref-collect (cdr forms) acc ctx)
+             (let ((tps (if (pairp (nth 1 f)) (xa-str-list-to-avl (xa-tr-hdr-tvs (cdr (nth 1 f)) nil) nil) nil)))
+               (xa-trat-ref-collect (cdr forms) (cons (list (string-downcase disp) tps (nth 2 f)) acc) ctx)))))
+        ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "__xa_type_meta")
+           (xa-proper-list-p f) (>= (xa-list-len f) 5) (stringp (nth 1 f)))
+         (let* ((low (string-downcase (nth 1 f)))
+                (tps (xa-str-list-to-avl (xa-tr-meta-tps (nth 3 f) nil) nil))
+                (ctx1 (if (and (equal (xa-list-len f) 6) (not (null (nth 5 f)))) (xa-avl-put (cat "tyar:" low) t ctx) ctx)))
+           (xa-trat-ref-collect (cdr forms) (cons (list low tps (nth 4 f)) acc) ctx1)))
+        (t (xa-trat-ref-collect (cdr forms) acc ctx))))))
+
+;; One pass of the `tyar:` fixed point over `aliases`, returning `(changed-p . ctx)`.
+(def xa-trat-ref-step (aliases tnames ctx chg)
+  (if (null aliases)
+    (cons chg ctx)
+    (let* ((a (car aliases))
+           (low (nth 0 a)))
+      (if (or (xa-trat-refined-alias-p low ctx) (null (xa-trat-ty-has-ref-p (list (nth 2 a)) (nth 1 a) tnames ctx)))
+        (xa-trat-ref-step (cdr aliases) tnames ctx chg)
+        (xa-trat-ref-step (cdr aliases) tnames (xa-avl-put (cat "tyar:" low) t ctx) t)))))
+
+;; Iterates `xa-trat-ref-step` until no new alias becomes refined, making `tyar:` independent of declaration order.
+(def xa-trat-ref-fp (aliases tnames ctx)
+  (let ((r (xa-trat-ref-step aliases tnames ctx nil)))
+    (if (car r) (xa-trat-ref-fp aliases tnames (cdr r)) (cdr r))))
+
+;; Seeds `ctx` with `tyar:` for every direct and transitive refined alias in `forms00` (and any seeded `ifm`
+;; stashed under `" ?ifm"`), computed as a fixed point before `xa-ref-desugar` strips refinement predicates.
+(def xa-trat-refined-seed-into (forms00 ctx)
+  (let* ((tnames (xa-ref-collect-tnames forms00 nil))
+         (c0 (xa-trat-refined-put (xa-ref-refined-names forms00) ctx))
+         (ifmh (if (null ctx) nil (xa-avl-get " ?ifm" ctx)))
+         (col0 (if (null ifmh) (cons nil c0) (xa-trat-ref-collect (cdr ifmh) nil c0)))
+         (col (xa-trat-ref-collect forms00 (car col0) (cdr col0))))
+    (if (null (car col)) (cdr col) (xa-trat-ref-fp (car col) tnames (cdr col)))))
+
 ;; Seed context marking the program's refined aliases (`tyar:`), read from the forms before `xa-ref-desugar`
 ;; rewrites each into a plain alias, so Pass A can reject an associated type bound to one; nil when there is none.
 (def xa-trat-refined-seed (forms00)
-  (xa-trat-refined-put (xa-ref-refined-names forms00) nil))
+  (xa-trat-refined-seed-into forms00 nil))
 
 ;; Puts `tyar:<name>` for each refined alias name.
 (def xa-trat-refined-put (ns ctx)
   (if (null ns) ctx (xa-trat-refined-put (cdr ns) (xa-avl-put (cat "tyar:" (car ns)) t ctx))))
+
+;; Collects `assoc-name -> trait-arity` from Pass A's context keys into an AVL map for macro-time validation.
+(def xa-trat-mac-assoc-loop (ks ctx acc)
+  (cond
+    ((null ks) acc)
+    ((and (> (len (car ks)) 3) (equal (sub (car ks) 0 3) "at:"))
+     (let* ((nm (sub (car ks) 3 (len (car ks))))
+            (tlow (cdr (xa-avl-get (car ks) ctx)))
+            (trec (xa-trmp-trec tlow ctx))
+            (ar (if (null trec) 0 (xa-trmp-trec-n trec))))
+       (xa-trat-mac-assoc-loop (cdr ks) ctx (xa-avl-put nm ar acc))))
+    (t (xa-trat-mac-assoc-loop (cdr ks) ctx acc))))
+
+;; Attaches Pass A's declared associated types (`__assoc_types`) to macro table `stbl` so `let` binder
+;; validation defers associated-type projections `(Assoc T ...)` until Pass B normalizes or skolemizes them.
+(def xa-trat-mac-assoc-map (pa stbl)
+  (if (or (null pa) (null (xa-sb-has-p " ?hasat" (cdr pa))))
+    stbl
+    (let ((atmap (xa-trat-mac-assoc-loop (xa-avl-keys-stk (list (cdr pa)) nil) (cdr pa) nil)))
+      (if (null atmap) stbl (xa-avl-put "__assoc_types" atmap stbl)))))
 
 ;;; ---- modules -----------------------------------------------------------------------------
 
@@ -677,12 +807,14 @@
      (xa-trmp-tgx-cons-p (cdr cs)))
     (t nil)))
 
-;; Explicit-stack test that a list of type expressions holds only non-nil symbols and proper lists.
+;; Explicit-stack test that a list of type expressions holds only non-nil symbols, non-negative integers and
+;; proper lists (accepting length-indexed vector counts such as `(f64-vec 4)` in `:where` constraints).
 (def xa-trmp-tgx-tyx-p (stk)
   (cond
     ((null stk) t)
     ((null (car stk)) (xa-trmp-tgx-tyx-p (cdr stk)))
     ((symbolp (car stk)) (xa-trmp-tgx-tyx-p (cdr stk)))
+    ((and (numberp (car stk)) (null (f64p (car stk))) (>= (car stk) 0)) (xa-trmp-tgx-tyx-p (cdr stk)))
     ((and (pairp (car stk)) (xa-proper-list-p (car stk))) (xa-trmp-tgx-tyx-p (xa-append-fast (car stk) (cdr stk))))
     (t nil)))
 
