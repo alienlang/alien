@@ -37,11 +37,11 @@ const SCHEMAS = {
   "native.open_url": { url: "url" },
 };
 export function validateServiceBody(service, body) {
-  const sc = SCHEMAS[service], m = sc && scanFlatJson(body);
+  const own = Object.hasOwn, sc = own(SCHEMAS, service) && SCHEMAS[service], m = sc && scanFlatJson(body);
   if (!m || m.size > 3) return null;
   const o = {};
   for (const [k, v] of m) {
-    const rule = sc[k];
+    const rule = own(sc, k) && sc[k];
     if (!rule) return null;
     if (rule === "url" ? !isHttpsUrl(v) : utf8Len(v) < rule[0] || utf8Len(v) > rule[1]) return null;
     o[k] = v;
