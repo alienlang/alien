@@ -1178,21 +1178,23 @@
   ;; Edge-Preserving Bilateral Filter (Precomputed Spatial & 256-entry Range LUTs)
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds 256-entry range Gaussian weight lookup table exp(-d^2 / (2 * sigma_r^2)).
+  ;; Builds 256-entry range Gaussian weight lookup table exp(-d^2 / (2 * sigma_r^2)), keeping d=0 exact (1.0) so tiny sigmas never produce 0 * -Inf = NaN.
   (def- build-range-lut ((lut !f64-vec) (d i64) (inv2sr2 f64)) -> f64-vec
     (if (fx>= d 256)
       lut
-      (let ((fd (f64 d)))
-        (build-range-lut (f64-vec-set lut d (c/f64-exp (f64* (f64* fd fd) inv2sr2))) (fx+ d 1) inv2sr2))))
+      (let* ((fd (f64 d))
+             (w (if (fx= d 0) 1.0 (c/f64-exp (f64* (f64* fd fd) inv2sr2)))))
+        (build-range-lut (f64-vec-set lut d w) (fx+ d 1) inv2sr2))))
 
-  ;; Builds (2*r + 1)^2 spatial Gaussian weight lookup table.
+  ;; Builds (2*r + 1)^2 spatial Gaussian weight lookup table, keeping (0, 0) exact (1.0) so tiny sigmas never produce 0 * -Inf = NaN.
   (def- build-spatial-lut ((lut !f64-vec) (dy i64) (dx i64) (r i64) (k i64) (inv2ss2 f64)) -> f64-vec
     (cond
       ((fx> dy r) lut)
       ((fx> dx r) (build-spatial-lut lut (fx+ dy 1) (fx- 0 r) r k inv2ss2))
       (t (let* ((d2 (f64 (fx+ (fx* dx dx) (fx* dy dy))))
-                (idx (fx+ (fx* (fx+ dy r) k) (fx+ dx r))))
-           (build-spatial-lut (f64-vec-set lut idx (c/f64-exp (f64* d2 inv2ss2))) dy (fx+ dx 1) r k inv2ss2)))))
+                (idx (fx+ (fx* (fx+ dy r) k) (fx+ dx r)))
+                (w (if (and (fx= dx 0) (fx= dy 0)) 1.0 (c/f64-exp (f64* d2 inv2ss2)))))
+           (build-spatial-lut (f64-vec-set lut idx w) dy (fx+ dx 1) r k inv2ss2)))))
 
   ;; Evaluates bilateral weighted average at pixel (x, y) using precomputed LUTs.
   (def- bilateral-px-loop ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (center i64) (r i64) (k i64)
