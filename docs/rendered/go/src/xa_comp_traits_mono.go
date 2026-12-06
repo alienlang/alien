@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2498,13 +2498,24 @@ func xaTrOwnKs(ks any, ctx any, acc any) any {
 // Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 // abstract check copy per template, and every reachable monomorphized instance, appended in order.
 func xaTrPassB(forms any, ctx0 any) any {
-	ctx := xaTrCollectSigs(forms, xaTrCollectDmetas(forms, ctx0))
+	return xaTrPassBX(forms, nil, ctx0)
+}
+
+// Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
+// table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
+// defining unit checked them), and only the instances reached from this unit's code are emitted.
+func xaTrPassBX(forms any, extra any, ctx0 any) any {
+	ctx := xaTrCollectSigs(
+		func() any { if (extra == nil) { return forms }; return xaAppendFast(forms, extra) }(),
+		xaTrCollectDmetas(forms, ctx0),
+	)
 	_col := xaTrChkCollisions(xaAvlKeysStk([]any{ctx}, nil), ctx)
 	r := xaTrRwTop(forms, ctx, []any{nil, nil, 0}, nil)
 	d := xaTrDrain(nth(1, r), ctx, nil)
 	seen := nth(0, alTail(d))
+	out := xaAppendFast(nth(0, r), alHead(d))
 	return xaTrAuthMod(
-		xaAppendFast(nth(0, r), alHead(d)),
+		func() any { if (extra == nil) { return out }; return xaAppendFast(out, xaTgxChkStubs(out, extra, ctx)) }(),
 		ctx,
 		xaTrSpecOwnerKs(xaAvlKeysStk([]any{seen}, nil), seen, nil),
 	)
@@ -2681,38 +2692,61 @@ func xaMacSeedMetas(ms any, stbl any, alltp any) any {
 // Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 // incremental `.xao` builds.
 func xaExpandMacrosSeeded(forms0 any, ifm any) any {
-	if (ifm == nil) {
-		return xaExpandMacros(forms0)
+	return alHead(xaExpandMacrosSeededX(forms0, ifm, nil, nil, nil))
+}
+
+// Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
+// (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
+// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
+func xaExpandMacrosSeededX(forms0 any, ifm any, tgen any, privmap any, planP any) any {
+	if ((ifm == nil) && (tgen == nil)) {
+		return xaTgxExpandPlain(forms0, privmap, planP)
 	} else if ((xaMacTopNeedsP(forms0) == nil) &&
 		(xaTaHasAliasP(forms0, ifm) == nil) &&
 		(xaTrNeedsP(forms0) == nil) &&
-		(xaTrIfmNeedsP(ifm) == nil)) {
-		return forms0
+		(xaTrIfmNeedsP(ifm) == nil) &&
+		(tgen == nil)) {
+		return alCons(forms0, nil)
 	} else {
-		_pre := xaModChkPrivsPre(forms0)
-		need := alOr(xaTrNeedsP(forms0), func() any { return xaTrIfmNeedsP(ifm) })
-		pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTrSeedCtx(ifm, nil)) }; return nil }()
-		forms := xaExpandTypeAliasesIf(
-			func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
-			ifm,
-		)
-		seed := xaMacSeedMetas(ifm, nil, nil)
-		alltp := func() any {
-			h := xaAvlGet("__all_tparams", seed)
-			if (h == nil) {
-				return nil
-			} else {
-				return alTail(h)
-			}
-		}()
-		st1 := xaMacCollectHdrs(forms, seed, alltp)
-		stbl := xaMacCollectBodies(forms, st1)
-		res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil)
-		return xaModEnforcePrivsOpts(
-			func() any { if alTruthy(need) { return xaTrPassB(res0, alTail(pa)) }; return res0 }(),
+		pre := xaExpandSeededPreB(forms0, ifm, (!(tgen == nil)))
+		res0 := alHead(pre)
+		pa := alTail(pre)
+		lk := func() any { if (alTruthy(planP) && alTruthy(pa)) { return alTail(xaTgxPlan(res0, privmap)) }; return nil }()
+		imp := func() any { if (pa == nil) { return nil }; return xaTgxInject(res0, ifm, tgen) }()
+		return alCons(xaModEnforcePrivsOpts(
+			func() any { if (pa == nil) { return res0 }; return xaTrPassBX(res0, imp, alTail(pa)) }(),
 			nil,
-		)
+		), lk)
 	}
+}
+
+// Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
+// `force` runs the trait passes even for a unit whose own forms and interface metas need none.
+func xaExpandSeededPreB(forms0 any, ifm any, force any) any {
+	_pre := xaModChkPrivsPre(forms0)
+	need := alOr(
+		force,
+		func() any {
+			return alOr(xaTrNeedsP(forms0), func() any { return xaTrIfmNeedsP(ifm) })
+		},
+	)
+	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, xaTrSeedCtx(ifm, nil)) }; return nil }()
+	forms := xaExpandTypeAliasesIf(
+		func() any { if alTruthy(need) { return alHead(pa) }; return forms0 }(),
+		ifm,
+	)
+	seed := xaMacSeedMetas(ifm, nil, nil)
+	alltp := func() any {
+		h := xaAvlGet("__all_tparams", seed)
+		if (h == nil) {
+			return nil
+		} else {
+			return alTail(h)
+		}
+	}()
+	st1 := xaMacCollectHdrs(forms, seed, alltp)
+	stbl := xaMacCollectBodies(forms, st1)
+	return alCons(xaMacExpandTopLoop(forms, stbl, alCons(1, xaMacUsedNames(forms, nil)), nil), pa)
 }
 
 // Reserved stdlib names: a program may define xa-std-* only when it carries the

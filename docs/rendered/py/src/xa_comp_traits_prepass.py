@@ -2477,7 +2477,8 @@ def xa_shake_mod_opts(mod, force_2, include_std_roots):
             else None
         )
         tfn = xa_cmod_trace_fn(mod)
-        stds = (cons("xa-std-json-str", stds0) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds0)
+        stds1 = (cons("xa-std-json-str", stds0) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds0)
+        stds = xa_append_fast(xa_tgx_keep(mod), stds1)
         r0 = xa_shake_seed_names(stds, funs, None, None)
         roots = exps
         if (roots is None):

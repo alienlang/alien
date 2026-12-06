@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 171 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 242 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait_off/1, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name_c/3, xa_tr_impl_name/3, xa_tr_bimpl_name/3, xa_tr_bimpl_name_p/1, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_ty_ident/1, xa_tr_ty_comp/1, xa_tr_ty_comp_args/2, xa_tr_ty_comp_join/2, xa_tr_ctor_arity/1, xa_tr_ctor_arity_err/4, xa_tr_chk_ctor/5, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_dmethod_p/1, xa_tr_split_ctrs/2, xa_tr_parse_dmethod/3, xa_tr_trait_def_head_p/1, xa_tr_chk_trait_entry/2, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_super_cap/0, xa_tr_super_kw_p/1, xa_tr_split_super/2, xa_tr_super_name/5, xa_tr_super_names/6, xa_tr_supers_of/2, xa_tr_super_close/5, xa_tr_all_supers/2, xa_tr_trait_disp/2, xa_tr_add_trait/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_chk_params/9, xa_tr_method_sym/4, xa_tr_method_hdr/2, xa_tr_lower_method/10, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/11, xa_tr_default_params/4, xa_tr_dm_subst/3, xa_tr_dm_list/4, xa_tr_dm_expr/3, xa_tr_dm_bnds/4, xa_tr_dm_bnd/3, xa_tr_dm_binder/3, xa_tr_dm_binders/4, xa_tr_dm_lambda/3, xa_tr_dm_lam_rest/3, xa_tr_default_caps/1, xa_tr_default_def/7, xa_tr_inherit_methods/11, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/5, xa_tr_note_impl/6, xa_tr_impl_notes/1, xa_tr_lower_impl/2, xa_tr_pimpl_form_p/1, xa_tr_pimpl_tps/4, xa_tr_pimpl_hps/2, xa_tr_targ_names/4, xa_tr_chk_pimpl_tps/3, xa_tr_lower_pimpl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_cons_method_name/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_impl_owner_loop/1, xa_tr_note_owners/3, xa_tr_note_inherited/3, xa_tr_lower_loop/3, xa_tr_has_any_impl_p/3, xa_tr_chk_super_list/3, xa_tr_super_ok_p/3, xa_tr_psuper_ok_p/4, xa_tr_entail_args/4, xa_tr_entail_one/4, xa_tr_cp_assoc/2, xa_tr_traits_cover_p/2, xa_tr_chk_supers/2, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/4, xa_tr_impl_meta_methods/5, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_supers/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_supers_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2]).
+-export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait_off/1, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name_c/3, xa_tr_impl_name/3, xa_tr_bimpl_name/3, xa_tr_bimpl_name_p/1, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_ty_ident/1, xa_tr_ty_comp/1, xa_tr_ty_comp_args/2, xa_tr_ty_comp_join/2, xa_tr_ctor_arity/1, xa_tr_ctor_arity_err/4, xa_tr_chk_ctor/5, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_dmethod_p/1, xa_tr_split_ctrs/2, xa_tr_parse_dmethod/3, xa_tr_trait_def_head_p/1, xa_tr_chk_trait_entry/2, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_super_cap/0, xa_tr_super_kw_p/1, xa_tr_split_super/2, xa_tr_super_name/5, xa_tr_super_names/6, xa_tr_supers_of/2, xa_tr_super_close/5, xa_tr_all_supers/2, xa_tr_trait_disp/2, xa_tr_add_trait/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_chk_params/9, xa_tr_method_sym/4, xa_tr_method_hdr/2, xa_tr_lower_method/10, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/11, xa_tr_default_params/4, xa_tr_dm_subst/3, xa_tr_dm_list/4, xa_tr_dm_expr/3, xa_tr_dm_bnds/4, xa_tr_dm_bnd/3, xa_tr_dm_binder/3, xa_tr_dm_binders/4, xa_tr_dm_lambda/3, xa_tr_dm_lam_rest/3, xa_tr_default_caps/1, xa_tr_default_def/7, xa_tr_inherit_methods/11, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/5, xa_tr_note_impl/6, xa_tr_impl_notes/1, xa_tr_lower_impl/2, xa_tr_pimpl_form_p/1, xa_tr_pimpl_tps/4, xa_tr_pimpl_hps/2, xa_tr_targ_names/4, xa_tr_chk_pimpl_tps/3, xa_tr_lower_pimpl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_cons_method_name/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_impl_owner_loop/1, xa_tr_note_owners/3, xa_tr_note_inherited/3, xa_tr_lower_loop/3, xa_tr_has_any_impl_p/3, xa_tr_chk_super_list/3, xa_tr_super_ok_p/3, xa_tr_psuper_ok_p/4, xa_tr_entail_args/4, xa_tr_entail_one/4, xa_tr_cp_assoc/2, xa_tr_traits_cover_p/2, xa_tr_chk_supers/2, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/4, xa_tr_impl_meta_methods/5, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_supers/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_supers_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2, xa_tgx_unwrap/1, xa_tgx_def_name/1, xa_tgx_def_table/2, xa_tgx_pub_p/3, xa_tgx_tmpl_p/1, xa_tgx_push_elems/2, xa_tgx_syms/2, xa_tgx_def_syms/1, xa_tgx_classify/5, xa_tgx_closure/4, xa_tgx_linkable_p/3, xa_tgx_all_linkable_p/3, xa_tgx_union/2, xa_tgx_pub_roots/4, xa_tgx_plan_roots/6, xa_tgx_first_unlinkable/3, xa_tgx_none_records/2, xa_tgx_link_entry/3, xa_tgx_links/5, xa_tgx_records/4, xa_tgx_frees/2, xa_tgx_lower_set/2, xa_tgx_frees_keep/3, xa_tgx_private_fns/4, xa_tgx_plan/2, xa_tgx_maybe_p/1, xa_tgx_expand_plain/3, xa_tgx_iface_pre_b/3, xa_tgx_iface_records/5, xa_tgx_iface_records_core/4, xa_tgx_trigger_names/2, xa_tgx_pick_items/2, xa_tgx_meta_p/1, xa_tgx_none_p/1, xa_tgx_split_none/3, xa_tgx_chk_none/2, xa_tgx_valid_none_p/1, xa_tgx_priv_p/3, xa_tgx_chk_capture/2, xa_tgx_chk_capture_all/2, xa_tgx_link_privs/4, xa_tgx_link_stubs/2, xa_tgx_imports/5, xa_tgx_first_priv/2, xa_tgx_inject/3, xa_tgx_globalize/3, xa_tgx_mark_mod/2, xa_tgx_marked/1, xa_tgx_keep/1, xa_tgx_fx_in_p/3, xa_tgx_valid_tp_p/1, xa_tgx_all_syms_p/1, xa_tgx_valid_tps_p/1, xa_tgx_valid_name_p/1, xa_tgx_valid_def_p/2, xa_tgx_has_body_p/1, xa_tgx_valid_links_p/2, xa_tgx_valid_stub_tail_p/1, xa_tgx_cap_spec_p/1, xa_tgx_all_bang_p/1, xa_tgx_valid_stub_p/3, xa_tgx_valid_meta_p/1, xa_tgx_valid_frees_p/1, xa_tgx_drop_names/3, xa_tgx_chk_stubs/3, xa_tgx_chk_stubs_loop/4, xa_tgx_chk_stub/2, xa_tgx_ext_items/1, xa_tgx_sig_names/2, xa_tgx_link_sig_items/3, xa_tgx_link_sig_one/3]).
 
 %% Caps the monomorphization chain so mutually instantiating constrained generics fail closed instead of
 %% specializing forever.
@@ -2821,6 +2821,1200 @@ xa_tr_seed_loop(Forms, Ctx) ->
             end
     end.
 
+%% Unwraps a definition module flattening left inside a `__xa_mod_top` wrapper.
+xa_tgx_unwrap(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        (al_car(F) =:= '__xa_mod_top') andalso
+        al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F)))) of
+        true -> al_nth(2, F);
+        false -> F
+    end.
+
+%% Lowercase name of a well-formed `def`/`def-`/`defun`/`defun-local` form, or nil for any other form.
+xa_tgx_def_name(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F))) andalso
+        al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), "def", "def-", "defun", "defun-local"))) of
+        true -> xa_tr_def_name(F);
+        false -> nil
+    end.
+
+%% Maps every definition name of an expanded unit to its form (a later definition wins, as it does when compiled);
+%% generated `__xat_` names (impl helpers, blanket templates) never cross a unit boundary this way.
+xa_tgx_def_table(Forms, Acc) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = xa_tgx_unwrap(al_car(Forms)),
+            Nm = xa_tgx_def_name(F),
+            xa_tgx_def_table(
+                al_cdr(Forms),
+                case ((Nm =:= nil orelse Nm =:= []) orelse al_truthy(xa_tr_reserved_name_p(Nm))) of
+                    true -> Acc;
+                    false -> xa_avl_put(Nm, F, Acc)
+                end
+            )
+    end.
+
+%% Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
+xa_tgx_pub_p(F, Nm, Privmap) ->
+    case al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), "def", "defun")) of
+        true ->
+            ((Privmap =:= nil orelse Privmap =:= []) orelse al_null(xa_mod_priv_hit(Nm, Privmap)));
+        false -> nil
+    end.
+
+%% Tests whether a definition is a trait-constrained generic template.
+xa_tgx_tmpl_p(F) ->
+    xa_tr_cparam_hdr_p(al_nth(1, F)).
+
+%% Pushes every element of a (possibly dotted) list onto a walk stack, a non-nil dotted tail included.
+xa_tgx_push_elems(Xs, Stk) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_tgx_push_elems(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> Stk;
+            false -> al_cons(Xs, Stk)
+        end
+    end.
+
+%% Explicit-stack walk collecting the lowercase names of every symbol a form mentions outside quoted data.
+xa_tgx_syms(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+                true -> xa_tgx_syms(Rem, xa_avl_put(string:lowercase(al_str(X)), true, Acc));
+                false -> case al_null((is_list(X) andalso X =/= [])) of
+                    true -> xa_tgx_syms(Rem, Acc);
+                    false -> case (is_atom(al_car(X)) andalso
+                        (not al_null(al_car(X))) andalso
+                        (string:lowercase(al_str(al_car(X))) =:= "quote")) of
+                        true -> xa_tgx_syms(Rem, Acc);
+                        false -> xa_tgx_syms(xa_tgx_push_elems(X, Rem), Acc)
+                    end
+                end
+            end
+    end.
+
+%% Sorted lowercase names one definition's parameters, signature and body mention.
+xa_tgx_def_syms(F) ->
+    xa_avl_keys_stk([xa_tgx_syms([al_cdr(al_cdr(F))], nil)], nil).
+
+%% Sorts the names one template body mentions into templates still to visit and ordinary unit functions.
+xa_tgx_classify(Ks, Self, Dtab, Work, Fs) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Work, Fs);
+        false ->
+            K = al_car(Ks),
+            Hit = case (K =:= Self) of
+                true -> nil;
+                false -> xa_avl_get(K, Dtab)
+            end,
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_tgx_classify(al_cdr(Ks), Self, Dtab, Work, Fs);
+                false -> case al_truthy(xa_tgx_tmpl_p(al_cdr(Hit))) of
+                    true -> xa_tgx_classify(al_cdr(Ks), Self, Dtab, al_cons(K, Work), Fs);
+                    false -> xa_tgx_classify(al_cdr(Ks), Self, Dtab, Work, xa_avl_put(K, true, Fs))
+                end
+            end
+    end.
+
+%% Template closure of a worklist: `(templates . functions)`, the templates reachable through template bodies and
+%% the ordinary unit functions those bodies name, both as AVL name sets.
+xa_tgx_closure(Work, Dtab, Ts, Fs) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> al_cons(Ts, Fs);
+        false ->
+            Nm = al_car(Work),
+            case al_truthy(xa_sb_has_p(Nm, Ts)) of
+                true -> xa_tgx_closure(al_cdr(Work), Dtab, Ts, Fs);
+                false ->
+                    R = xa_tgx_classify(xa_tgx_def_syms(al_cdr(xa_avl_get(Nm, Dtab))), Nm, Dtab, al_cdr(Work), Fs),
+                    xa_tgx_closure(al_car(R), Dtab, xa_avl_put(Nm, true, Ts), al_cdr(R))
+            end
+    end.
+
+%% Tests whether an ordinary function a template calls can be linked from a sibling unit: a private one only when
+%% module-qualified, and never a variadic or effect-polymorphic definition whose calling convention an untyped
+%% extern call cannot reproduce (its `&rest` packing and effect instantiation live in the defining unit).
+xa_tgx_linkable_p(Nm, F, Privmap) ->
+    Hdr = al_nth(1, F),
+    Ps = al_nth(2, F),
+    case al_truthy(xa_proper_list_p(Ps)) of
+        true ->
+            case (xa_rest_marker_idx(Ps, 0) < 0) of
+                true ->
+                    case (al_null((is_list(Hdr) andalso Hdr =/= [])) orelse
+                        al_null(xa_xif_hdr_has_effvar_p(al_cdr(Hdr)))) of
+                        true ->
+                            case xa_tgx_pub_p(F, Nm, Privmap) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    (string_find(Nm, "/", 0) > 0)
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tests every function of a closure with `xa-tgx-linkable-p`.
+xa_tgx_all_linkable_p(Ks, Dtab, Privmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tgx_linkable_p(al_car(Ks), al_cdr(xa_avl_get(al_car(Ks), Dtab)), Privmap)) of
+            true -> xa_tgx_all_linkable_p(al_cdr(Ks), Dtab, Privmap);
+            false -> nil
+        end
+    end.
+
+%% Adds every name of a list to an AVL set.
+xa_tgx_union(Ks, Set) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Set;
+        false -> xa_tgx_union(al_cdr(Ks), xa_avl_put(al_car(Ks), true, Set))
+    end.
+
+%% Names of the public constrained generics of a unit, the roots of everything it publishes.
+xa_tgx_pub_roots(Ks, Dtab, Privmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_cdr(xa_avl_get(al_car(Ks), Dtab)),
+            xa_tgx_pub_roots(
+                al_cdr(Ks),
+                Dtab,
+                Privmap,
+                case (al_truthy(xa_tgx_tmpl_p(F)) andalso al_truthy(xa_tgx_pub_p(F, al_car(Ks), Privmap))) of
+                    true -> al_cons(al_car(Ks), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Unions the closures of the roots whose closure is entirely linkable: `(templates functions refused)`, where
+%% `refused` pairs every other root with the first function of its closure a sibling unit cannot link.
+xa_tgx_plan_roots(Roots, Dtab, Privmap, Ts, Fs, Bad) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> [Ts, Fs, lists:reverse(Bad)];
+        false ->
+            C = xa_tgx_closure([al_car(Roots)], Dtab, nil, nil),
+            Fks = xa_avl_keys_stk([al_cdr(C)], nil),
+            Nk = xa_tgx_first_unlinkable(Fks, Dtab, Privmap),
+            xa_tgx_plan_roots(
+                al_cdr(Roots),
+                Dtab,
+                Privmap,
+                case (Nk =:= nil orelse Nk =:= []) of
+                    true -> xa_tgx_union(xa_avl_keys_stk([al_car(C)], nil), Ts);
+                    false -> Ts
+                end,
+                case (Nk =:= nil orelse Nk =:= []) of
+                    true -> xa_tgx_union(Fks, Fs);
+                    false -> Fs
+                end,
+                case (Nk =:= nil orelse Nk =:= []) of
+                    true -> Bad;
+                    false -> al_cons(al_cons(al_car(Roots), Nk), Bad)
+                end
+            )
+    end.
+
+%% First function of a closure that fails `xa-tgx-linkable-p`, or nil when all of them link.
+xa_tgx_first_unlinkable(Ks, Dtab, Privmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_tgx_linkable_p(al_car(Ks), al_cdr(xa_avl_get(al_car(Ks), Dtab)), Privmap)) of
+            true -> xa_tgx_first_unlinkable(al_cdr(Ks), Dtab, Privmap);
+            false -> al_car(Ks)
+        end
+    end.
+
+%% `(__xa_tgen_none "<name>" "<reason>")` records for the public constrained generics a unit cannot publish, so a
+%% sibling that calls one gets this diagnostic at compile time instead of an unresolved symbol at link time.
+xa_tgx_none_records(Bad, Acc) ->
+    case (Bad =:= nil orelse Bad =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tgx_none_records(
+                al_cdr(Bad),
+                al_cons([
+                    '__xa_tgen_none',
+                    al_car(al_car(Bad)),
+                    ("it calls " ++ (al_cdr(al_car(Bad)) ++ ", which no sibling unit can link (a private top-level helper, or a variadic or effect-polymorphic one)"))
+                ], Acc)
+            )
+    end.
+
+%% Link-list entry `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` of one ordinary function a published template
+%% calls: the arity, unique-parameter mask and declared capability mask its compiled export carries, and its
+%% body-less signature stub (parameters, return type and capability spec), from which a caller's Pass B infers the
+%% types the call returns and its compile records the unique, typed and effectful signature, exactly as a sibling's
+%% `S` line would (`xa-tgx-ext-items`).
+xa_tgx_link_entry(Nm, F, Privmap) ->
+    Ps = al_nth(2, F),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Caps = case al_truthy(al_nth(2, Sig)) of
+        true -> al_car(al_car(xa_parse_fn_cap_spec_in(al_nth(3, Sig), nil)));
+        false -> nil
+    end,
+    Sp = xa_xif_strip_params(Ps, nil),
+    Ctail = case al_truthy(al_nth(2, Sig)) of
+        true -> [al_nth(3, Sig), nil];
+        false -> [nil]
+    end,
+    Stub = [defun | [al_nth(1, F) | al_cons(Sp, case al_truthy(al_nth(0, Sig)) of
+    true -> ['->' | al_cons(al_nth(1, Sig), Ctail)];
+    false -> Ctail
+end)]],
+    [
+        Nm,
+        xa_xif_param_count(Ps, 0),
+        xa_xao_pu_mask(al_car(xa_parse_param_uniques(Ps, nil, nil)), 0, 0),
+        xa_caps_to_mask(Caps),
+        case al_truthy(xa_tgx_pub_p(F, Nm, Privmap)) of
+            true -> true;
+            false -> nil
+        end,
+        Stub
+    ].
+
+%% Link list of one template: an entry for every ordinary unit function its body names.
+xa_tgx_links(Ks, Self, Dtab, Privmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Hit = case (al_car(Ks) =:= Self) of
+                true -> nil;
+                false -> xa_avl_get(al_car(Ks), Dtab)
+            end,
+            xa_tgx_links(
+                al_cdr(Ks),
+                Self,
+                Dtab,
+                Privmap,
+                case ((Hit =:= nil orelse Hit =:= []) orelse al_truthy(xa_tgx_tmpl_p(al_cdr(Hit)))) of
+                    true -> Acc;
+                    false -> al_cons(xa_tgx_link_entry(al_car(Ks), al_cdr(Hit), Privmap), Acc)
+                end
+            )
+    end.
+
+%% Builds the `__xa_tgen_meta` records of a set of template names.
+xa_tgx_records(Ks, Dtab, Privmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_cdr(xa_avl_get(al_car(Ks), Dtab)),
+            xa_tgx_records(
+                al_cdr(Ks),
+                Dtab,
+                Privmap,
+                al_cons([
+                    '__xa_tgen_meta',
+                    al_car(Ks),
+                    case al_truthy(xa_tgx_pub_p(F, al_car(Ks), Privmap)) of
+                        true -> true;
+                        false -> nil
+                    end,
+                    F,
+                    xa_tgx_links(xa_tgx_def_syms(F), al_car(Ks), Dtab, Privmap, nil),
+                    xa_tgx_frees(F, Dtab)
+                ], Acc)
+            )
+    end.
+
+%% Free references of a template outside its own unit's definitions, sorted and lowercased: the stdlib, builtin
+%% and sibling-unit names its instances call in the caller's scope. The linker turns exactly these (with the link
+%% list) into the caller's candidate references, and the caller refuses to define any of them, so every instance of
+%% one specialization resolves them to the same symbols whichever unit emits it.
+xa_tgx_frees(F, Dtab) ->
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Bnd = xa_sym_set_add_list(xa_pure_param_names(al_nth(2, F), nil), nil),
+    Fv = xa_free_vars_loop(xa_push_exprs_with(Bnd, nil, al_nth(4, Sig)), nil, nil, nil),
+    xa_tgx_frees_keep(xa_avl_keys_stk([xa_tgx_lower_set(al_cdr(Fv), nil)], nil), Dtab, nil).
+
+%% Lowercases a list of names into an AVL set.
+xa_tgx_lower_set(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xa_tgx_lower_set(al_cdr(Xs), xa_avl_put(string:lowercase(al_str(al_car(Xs))), true, Acc))
+    end.
+
+%% Keeps the free names that are not definitions of the template's own unit (templates and linked functions
+%% travel by their own records), nor the reserved `__xat_` names Pass B generates.
+xa_tgx_frees_keep(Ks, Dtab, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((not al_null(xa_avl_get(al_car(Ks), Dtab))) orelse
+            al_truthy(xa_tr_reserved_name_p(al_car(Ks))) orelse
+            (al_car(Ks) =:= "")) of
+            true -> xa_tgx_frees_keep(al_cdr(Ks), Dtab, Acc);
+            false -> xa_tgx_frees_keep(al_cdr(Ks), Dtab, al_cons(al_car(Ks), Acc))
+        end
+    end.
+
+%% The private functions of a set, which the defining unit must compile as linkable symbols.
+xa_tgx_private_fns(Ks, Dtab, Privmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tgx_private_fns(
+                al_cdr(Ks),
+                Dtab,
+                Privmap,
+                case al_truthy(xa_tgx_pub_p(al_cdr(xa_avl_get(al_car(Ks), Dtab)), al_car(Ks), Privmap)) of
+                    true -> Acc;
+                    false -> al_cons(al_car(Ks), Acc)
+                end
+            )
+    end.
+
+%% Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
+%% records, every unit function they call and the private ones among those. Interface derivation and the unit's
+%% own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
+xa_tgx_plan(Forms, Privmap) ->
+    Dtab = xa_tgx_def_table(Forms, nil),
+    Roots = xa_tgx_pub_roots(xa_avl_keys_stk([Dtab], nil), Dtab, Privmap, nil),
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> [nil, nil, nil];
+        false ->
+            Pr = xa_tgx_plan_roots(Roots, Dtab, Privmap, nil, nil, nil),
+            Fks = xa_avl_keys_stk([al_nth(1, Pr)], nil),
+            [
+                xa_append_fast(
+                    xa_tgx_records(xa_avl_keys_stk([al_nth(0, Pr)], nil), Dtab, Privmap, nil),
+                    xa_tgx_none_records(al_nth(2, Pr), nil)
+                ),
+                Fks,
+                xa_tgx_private_fns(Fks, Dtab, Privmap, nil)
+            ]
+    end.
+
+%% Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
+xa_tgx_maybe_p(Forms) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Forms)) andalso
+            is_atom(al_car(al_car(Forms))) andalso
+            al_pairp(al_cdr(al_car(Forms)))) of
+            true -> Hn = string:lowercase(al_str(al_car(al_car(Forms)))),
+            case (al_truthy(xa_str_in(Hn, "def", "defun")) andalso
+                al_truthy(xa_tr_cparam_hdr_p(al_nth(1, al_car(Forms))))) of
+                true -> true;
+                false -> case ((Hn =:= "module") andalso al_truthy(xa_proper_list_p(al_car(Forms)))) of
+                    true -> xa_tgx_maybe_p(xa_append_fast(al_cdr(al_cdr(al_car(Forms))), al_cdr(Forms)));
+                    false -> xa_tgx_maybe_p(al_cdr(Forms))
+                end
+            end;
+            false -> xa_tgx_maybe_p(al_cdr(Forms))
+        end
+    end.
+
+%% Whole-program (sibling-free) expansion entry of a unit compile: `(forms . linked)` as
+%% `xa-expand-macros-seeded-x` returns it.
+xa_tgx_expand_plain(Forms, Privmap, PlanP) ->
+    case (al_null(xa_mac_top_needs_p(Forms)) andalso al_null(xa_tr_needs_p(Forms))) of
+        true -> [Forms];
+        false -> case ((PlanP =:= nil orelse PlanP =:= []) orelse al_null(xa_tgx_maybe_p(Forms))) of
+            true -> [xa_expand_macros_body(Forms, 0)];
+            false -> Pre = xa_expand_macros_pre_b(Forms, 0),
+            al_cons(xa_expand_macros_post_b(Pre, 0), case al_null(al_nth(1, Pre)) of
+    true -> nil;
+    false -> al_cdr(xa_tgx_plan(al_nth(0, Pre), Privmap))
+end)
+        end
+    end.
+
+%% Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
+%% (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+% !caps: !jit
+xa_tgx_iface_pre_b(Forms0, Ifm, Pins) ->
+    Mf0 = xa_expand_program_if(Forms0, Ifm),
+    Mf = case al_truthy(xa_mod_has_forms_p(Mf0)) of
+        true -> xa_expand_modules_if(Mf0, Ifm);
+        false -> Mf0
+    end,
+    Ifa = xa_append_fast(Ifm, Pins),
+    case (al_null(xa_mac_top_needs_p(Mf)) andalso al_null(xa_tr_needs_p(Mf))) of
+        true -> nil;
+        false -> case (Ifa =:= nil orelse Ifa =:= []) of
+            true -> Pre = xa_expand_macros_pre_b(Mf, 0),
+            case al_null(al_nth(1, Pre)) of
+                true -> nil;
+                false -> al_nth(0, Pre)
+            end;
+            false -> Pre_1 = xa_expand_seeded_pre_b(Mf, Ifa, nil),
+            case al_null(al_cdr(Pre_1)) of
+                true -> nil;
+                false -> al_car(Pre_1)
+            end
+        end
+    end.
+
+%% The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
+%% templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
+%% `(__xa_tgen_retry)` marker instead, which makes the linker re-derive its interface with sibling metas (phase 2),
+%% where any failure is the real diagnostic its own compile would report.
+% !caps: (!jit !try)
+xa_tgx_iface_records(Forms0, Ifm, Pins, Privmap, Partial) ->
+    case al_null(xa_tgx_maybe_p(Forms0)) of
+        true -> nil;
+        false -> case al_truthy(Partial) of
+            true -> R = al_try(fun() -> xa_tgx_iface_records_core(Forms0, Ifm, Pins, Privmap) end),
+            case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> [['__xa_tgen_retry']]
+            end;
+            false -> xa_tgx_iface_records_core(Forms0, Ifm, Pins, Privmap)
+        end
+    end.
+
+%% Untrapped body of `xa-tgx-iface-records`.
+% !caps: !jit
+xa_tgx_iface_records_core(Forms0, Ifm, Pins, Privmap) ->
+    Pre = xa_tgx_iface_pre_b(Forms0, Ifm, Pins),
+    case (Pre =:= nil orelse Pre =:= []) of
+        true -> nil;
+        false -> al_car(xa_tgx_plan(Pre, Privmap))
+    end.
+
+%% Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
+xa_tgx_trigger_names(Recs, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Acc;
+        false -> case (al_truthy(xa_str_in(string:lowercase(al_str(al_car(al_car(Recs)))), "__xa_tgen_meta", "__xa_tgen_none")) andalso
+            is_list(al_nth(1, al_car(Recs)))) of
+            true -> xa_tgx_trigger_names(al_cdr(Recs), al_cons(al_nth(1, al_car(Recs)), Acc));
+            false -> xa_tgx_trigger_names(al_cdr(Recs), Acc)
+        end
+    end.
+
+%% The `__xa_tgen_meta` records of a list of interface items, the template imports of a unit compile.
+xa_tgx_pick_items(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Items),
+            M = case (al_truthy(xa_xif_item_kind_p(It, "xif-meta")) andalso al_pairp(al_cdr(It))) of
+                true -> al_nth(1, It);
+                false -> nil
+            end,
+            xa_tgx_pick_items(
+                al_cdr(Items),
+                case al_truthy(xa_tgx_meta_p(M)) of
+                    true -> al_cons(M, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
+%% `__xa_tgen_retry` marker), case-insensitively.
+xa_tgx_meta_p(M) ->
+    case (is_list(M) andalso M =/= []) of
+        true ->
+            case is_atom(al_car(M)) of
+                true ->
+                    case (not al_null(al_car(M))) of
+                        true ->
+                            xa_str_in(
+                                string:lowercase(al_str(al_car(M))),
+                                "__xa_tgen_meta",
+                                "__xa_tgen_none",
+                                "__xa_tgen_retry"
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
+xa_tgx_none_p(M) ->
+    (string:lowercase(al_str(al_car(M))) =:= "__xa_tgen_none").
+
+%% Splits Wave-T14 records into `(templates . refusals)`.
+xa_tgx_split_none(Recs, Ts, Ns) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> al_cons(lists:reverse(Ts), lists:reverse(Ns));
+        false -> case al_truthy(xa_tgx_none_p(al_car(Recs))) of
+            true -> xa_tgx_split_none(al_cdr(Recs), Ts, al_cons(al_car(Recs), Ns));
+            false -> xa_tgx_split_none(al_cdr(Recs), al_cons(al_car(Recs), Ts), Ns)
+        end
+    end.
+
+%% Rejects this unit's call of a constrained generic its defining unit could not publish, with that unit's reason.
+xa_tgx_chk_none(Ns, Used) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sb_has_p(al_nth(1, al_car(Ns)), Used)) of
+            true -> error(("Trait error: constrained generic " ++ (al_nth(1, al_car(Ns)) ++ (" of a separately compiled unit cannot be instantiated across units: " ++ al_nth(2, al_car(Ns))))));
+            false -> xa_tgx_chk_none(al_cdr(Ns), Used)
+        end
+    end.
+
+%% Validates a `(__xa_tgen_none "<name>" "<reason>")` record.
+xa_tgx_valid_none_p(M) ->
+    case (is_list(M) andalso M =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(M)) of
+                true ->
+                    case (xa_list_len(M) =:= 3) of
+                        true ->
+                            case is_atom(al_car(M)) of
+                                true ->
+                                    case al_truthy(xa_tgx_none_p(M)) of
+                                        true ->
+                                            case al_truthy(xa_tgx_valid_name_p(al_nth(1, M))) of
+                                                true ->
+                                                    (is_list(al_nth(2, M)) andalso (al_len(al_nth(2, M)) > 0));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tests whether an imported template or linked function is private to its unit: its record says so, or it is
+%% module-qualified and its module's `__xa_mod_meta` (when this unit sees it) does not export it, which wins over a
+%% record claiming otherwise.
+xa_tgx_priv_p(Nm, Pub, Mods) ->
+    case (Pub =:= nil orelse Pub =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                M = xa_tr_name_mod(Nm),
+                case (M =:= nil orelse M =:= []) of
+                    true -> nil;
+                    false ->
+                        Hit = xa_avl_get(M, Mods),
+                        ((not (Hit =:= nil orelse Hit =:= [])) andalso
+                            al_null(xa_sb_has_p(al_cdr(xa_split_mod_prefix(Nm)), al_nth(0, al_cdr(Hit)))))
+                end
+            end
+    end.
+
+%% Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
+%% in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
+xa_tgx_chk_capture(Nm, Own) ->
+    case al_truthy(xa_sb_has_p(Nm, Own)) of
+        true -> error(("Trait error: this unit defines " ++ (Nm ++ ", which a constrained generic of a separately compiled unit calls; rename the local definition")));
+        false -> true
+    end.
+
+%% Rejects every free reference of an imported template that this unit defines privately (`def-`, `defun-local`, a
+%% private module member, a private stdlib override): the instance would call this unit's local definition instead
+%% of the one every other instance of the same specialization calls. A public definition is the one global symbol of
+%% that name in the manifest, so it is exactly what the reference means in every unit.
+xa_tgx_chk_capture_all(Names, Own) ->
+    case al_null((is_list(Names) andalso Names =/= [])) of
+        true -> true;
+        false ->
+            Hit = xa_avl_get(al_car(Names), Own),
+            _C = case (al_truthy(Hit) andalso al_null(xa_tgx_pub_p(al_cdr(Hit), al_car(Names), nil))) of
+                true -> xa_tgx_chk_capture(al_car(Names), Own);
+                false -> true
+            end,
+            xa_tgx_chk_capture_all(al_cdr(Names), Own)
+    end.
+
+%% Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+xa_tgx_link_privs(Ls, Own, Mods, Priv) ->
+    case al_null((is_list(Ls) andalso Ls =/= [])) of
+        true -> Priv;
+        false ->
+            E = al_car(Ls),
+            _Cap = xa_tgx_chk_capture(al_nth(0, E), Own),
+            xa_tgx_link_privs(
+                al_cdr(Ls),
+                Own,
+                Mods,
+                case al_truthy(xa_tgx_priv_p(al_nth(0, E), al_nth(4, E), Mods)) of
+                    true -> xa_avl_put(al_nth(0, E), true, Priv);
+                    false -> Priv
+                end
+            )
+    end.
+
+%% Prepends the signature stubs of one template's link list onto `acc`.
+xa_tgx_link_stubs(Ls, Acc) ->
+    case al_null((is_list(Ls) andalso Ls =/= [])) of
+        true -> Acc;
+        false -> xa_tgx_link_stubs(al_cdr(Ls), al_cons(al_nth(5, al_car(Ls)), Acc))
+    end.
+
+%% Collects the imported template definitions with the signature stubs of the functions they link, and the private
+%% names among them: `(defs . private-set)`.
+xa_tgx_imports(Recs, Own, Mods, Defs, Priv) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> al_cons(lists:reverse(Defs), Priv);
+        false ->
+            R = al_car(Recs),
+            Nm = al_nth(1, R),
+            _Cap = xa_tgx_chk_capture(Nm, Own),
+            _Fcap = xa_tgx_chk_capture_all(al_nth(5, R), Own),
+            Priv1 = case al_truthy(xa_tgx_priv_p(Nm, al_nth(2, R), Mods)) of
+                true -> xa_avl_put(Nm, true, Priv);
+                false -> Priv
+            end,
+            xa_tgx_imports(
+                al_cdr(Recs),
+                Own,
+                Mods,
+                xa_tgx_link_stubs(al_nth(4, R), al_cons(al_nth(3, R), Defs)),
+                xa_tgx_link_privs(al_nth(4, R), Own, Mods, Priv1)
+            )
+    end.
+
+%% First name of a sorted list that a private set holds, or nil.
+xa_tgx_first_priv(Ks, Priv) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_sb_has_p(al_car(Ks), Priv)) of
+            true -> al_car(Ks);
+            false -> xa_tgx_first_priv(al_cdr(Ks), Priv)
+        end
+    end.
+
+%% Templates imported from sibling units for Pass B (`xa-tr-pass-b-x`). This unit's own code (`forms`, before the
+%% templates join it) may name neither a private template nor a private linked function, exactly as module privacy
+%% forbids in a whole-program build, while the instances Pass B builds from a template keep its module-qualified
+%% name and so belong to the template's own module.
+xa_tgx_inject(Forms, Ifm, Tgen) ->
+    case (Tgen =:= nil orelse Tgen =:= []) of
+        true -> nil;
+        false ->
+            Own = xa_tgx_def_table(Forms, nil),
+            Sp = xa_tgx_split_none(Tgen, nil, nil),
+            Used = xa_tgx_syms([Forms], nil),
+            _None = xa_tgx_chk_none(al_cdr(Sp), Used),
+            R = xa_tgx_imports(al_car(Sp), Own, xa_mod_ifm_mods(Ifm, nil), nil, nil),
+            Hit = case al_null(al_cdr(R)) of
+                true -> nil;
+                false -> xa_tgx_first_priv(xa_avl_keys_stk([Used], nil), al_cdr(R))
+            end,
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> al_car(R);
+                false -> error(("Module error: " ++ (Hit ++ " is private to the separately compiled unit that defines it")))
+            end
+    end.
+
+%% Rewrites the definitions of a unit's linked private functions to the public `defun` head, after privacy checks
+%% and module-private localization ran, so the object defines them as linkable symbols with the ordinary calling
+%% convention and guards (no closed-world assumption about their callers).
+xa_tgx_globalize(Forms, Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Forms;
+        false -> case (Forms =:= nil orelse Forms =:= []) of
+            true -> lists:reverse(Acc);
+            false -> F = al_car(Forms),
+            Nm = xa_tgx_def_name(F),
+            xa_tgx_globalize(
+                al_cdr(Forms),
+                Names,
+                al_cons(case (al_truthy(Nm) andalso al_truthy(xa_sb_has_p(Nm, Names))) of
+                    true -> al_cons(defun, al_cdr(F));
+                    false -> F
+                end, Acc)
+            )
+        end
+    end.
+
+%% Records a unit's linked functions `(linked private)` in its globals: every one under `" ?tgx-keep"`, the roots tree
+%% shaking keeps (`xa-shake-mod-opts`), and the private ones under `" ?tgx"`, which the name-addressable export table
+%% leaves out (`xa-export-names-for`).
+xa_tgx_mark_mod(Lk, Mod) ->
+    case al_null(al_car(Lk)) of
+        true -> Mod;
+        false ->
+            xa_cmod_upd(
+                Mod,
+                ':globs',
+                xa_sb_put(" ?tgx-keep", al_car(Lk), xa_sb_put(" ?tgx", al_nth(1, Lk), xa_cmod_xcmglobs(Mod)))
+            )
+    end.
+
+%% The linked private functions recorded by `xa-tgx-mark-mod` (left out of the export table), or nil.
+xa_tgx_marked(Mod) ->
+    Globs = xa_cmod_xcmglobs(Mod),
+    case (Globs =:= nil orelse Globs =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(" ?tgx", Globs)
+    end.
+
+%% Every linked function recorded by `xa-tgx-mark-mod`, public ones included (tree-shaking roots), or nil.
+xa_tgx_keep(Mod) ->
+    Globs = xa_cmod_xcmglobs(Mod),
+    case (Globs =:= nil orelse Globs =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(" ?tgx-keep", Globs)
+    end.
+
+%% Tests whether a value is an integer in `[lo, hi)` (fixnum bounds, so the value is a fixnum).
+xa_tgx_fx_in_p(X, Lo, Hi) ->
+    (is_number(X) andalso al_null(is_float(X)) andalso (X >= Lo) andalso (X < Hi)).
+
+%% Validates one generic header entry of a published template: a bare type or effect parameter, or a constrained
+%% `(a Trait ...)` list of symbols.
+xa_tgx_valid_tp_p(X) ->
+    case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(X) andalso X =/= []) of
+                true ->
+                    case al_truthy(xa_proper_list_p(X)) of
+                        true ->
+                            case al_pairp(al_cdr(X)) of true -> xa_tgx_all_syms_p(X); false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Tests whether a proper list holds only non-nil symbols.
+xa_tgx_all_syms_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs)))) of
+            true -> xa_tgx_all_syms_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Tests every entry of a generic header tail with `xa-tgx-valid-tp-p`.
+xa_tgx_valid_tps_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xa_tgx_valid_tp_p(al_car(Xs)))) of
+            true -> xa_tgx_valid_tps_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Validates a published name: a non-empty lowercase string outside the reserved `__xat_` namespace.
+xa_tgx_valid_name_p(Nm) ->
+    (is_list(Nm) andalso
+        (al_len(Nm) > 0) andalso
+        (Nm =:= string:lowercase(Nm)) andalso
+        al_null(xa_tr_reserved_name_p(Nm))).
+
+%% Validates the template definition of a `__xa_tgen_meta` record: a proper `def`/`def-`/`defun`/`defun-local`
+%% form defining exactly `nm` under a constrained generic header, with a proper parameter list and a body.
+xa_tgx_valid_def_p(F, Nm) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(F)) of
+                true ->
+                    case (xa_list_len(F) >= 4) of
+                        true ->
+                            case is_atom(al_car(F)) of
+                                true ->
+                                    case (not al_null(al_car(F))) of
+                                        true ->
+                                            case al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), "def", "def-", "defun", "defun-local")) of
+                                                true ->
+                                                    case al_pairp(al_nth(1, F)) of
+                                                        true ->
+                                                            case al_truthy(xa_proper_list_p(al_nth(1, F))) of
+                                                                true ->
+                                                                    case is_atom(al_car(al_nth(1, F))) of
+                                                                        true ->
+                                                                            case (not al_null(al_car(al_nth(1, F)))) of
+                                                                                true ->
+                                                                                    case (string:lowercase(al_str(al_car(al_nth(1, F)))) =:= Nm) of
+                                                                                        true ->
+                                                                                            case al_truthy(xa_tgx_valid_tps_p(al_cdr(al_nth(1, F)))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_tr_cparam_hdr_p(al_nth(1, F))) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xa_proper_list_p(al_nth(2, F))) of
+                                                                                                                true ->
+                                                                                                                    xa_tgx_has_body_p(al_cdr(al_cdr(al_cdr(F))));
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Tests whether a body follows a definition's parameters, an optional `-> <ret>` and an optional capability spec,
+%% mirroring the linker's `xal-tgen-has-body-p`.
+xa_tgx_has_body_p(Xs) ->
+    R1 = case ((is_list(Xs) andalso Xs =/= []) andalso (al_car(Xs) =:= '->') andalso al_pairp(al_cdr(Xs))) of
+        true -> al_cdr(al_cdr(Xs));
+        false -> Xs
+    end,
+    R2 = case ((is_list(R1) andalso R1 =/= []) andalso
+        al_pairp(al_cdr(R1)) andalso
+        al_truthy(xa_tgx_cap_spec_p(al_car(R1)))) of
+        true -> al_cdr(R1);
+        false -> R1
+    end,
+    (is_list(R2) andalso R2 =/= []).
+
+%% Validates a template's link list: `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` entries naming functions of the
+%% template's own module (a top-level template may link only public top-level functions), with an in-range arity,
+%% a unique mask of at most 60 parameter bits, a capability mask of defined bits (0..9) and a body-less `defun` stub
+%% of exactly that name and arity.
+xa_tgx_valid_links_p(Ls, Mod) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ls) andalso Ls =/= [])) of
+            true -> nil;
+            false -> E = al_car(Ls),
+            case (is_list(E) andalso E =/= []) of
+                true ->
+                    case al_truthy(xa_proper_list_p(E)) of
+                        true ->
+                            case (xa_list_len(E) =:= 6) of
+                                true ->
+                                    case al_truthy(xa_tgx_valid_name_p(al_nth(0, E))) of
+                                        true ->
+                                            case (xa_tr_name_mod(al_nth(0, E)) =:= Mod) of
+                                                true ->
+                                                    case al_truthy(xa_tgx_fx_in_p(al_nth(1, E), 0, 4096)) of
+                                                        true ->
+                                                            case is_number(al_nth(2, E)) of
+                                                                true ->
+                                                                    case al_null(is_float(al_nth(2, E))) of
+                                                                        true ->
+                                                                            case al_truthy(xa_fixnum_fits(al_nth(2, E))) of
+                                                                                true ->
+                                                                                    case (al_nth(2, E) >= 0) of
+                                                                                        true ->
+                                                                                            case al_truthy(xa_tgx_fx_in_p(al_nth(3, E), 0, 1024)) of
+                                                                                                true ->
+                                                                                                    case (al_null(al_nth(4, E)) orelse (al_nth(4, E) =:= true)) of
+                                                                                                        true ->
+                                                                                                            case ((not (Mod =:= nil orelse Mod =:= [])) orelse (al_nth(4, E) =:= true)) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xa_tgx_valid_stub_p(al_nth(5, E), al_nth(0, E), al_nth(1, E))) of
+                                                                                                                        true ->
+                                                                                                                            xa_tgx_valid_links_p(al_cdr(Ls), Mod);
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates a link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` (a
+%% plain or generic header without trait constraints) with `ar` parameters and no `&rest` tail.
+%% Validates the tail of a signature stub after its parameter list: an optional `-> <ret>`, an optional capability
+%% spec (a `!cap` symbol or a proper list of them), then the `nil` body and nothing else.
+xa_tgx_valid_stub_tail_p(Xs) ->
+    R1 = case ((is_list(Xs) andalso Xs =/= []) andalso (al_car(Xs) =:= '->') andalso al_pairp(al_cdr(Xs))) of
+        true -> al_cdr(al_cdr(Xs));
+        false -> Xs
+    end,
+    R2 = case ((is_list(R1) andalso R1 =/= []) andalso
+        al_pairp(al_cdr(R1)) andalso
+        al_truthy(xa_tgx_cap_spec_p(al_car(R1)))) of
+        true -> al_cdr(R1);
+        false -> R1
+    end,
+    ((is_list(R2) andalso R2 =/= []) andalso al_null(al_car(R2)) andalso al_null(al_cdr(R2))).
+
+%% A capability spec: a `!cap` symbol or a non-empty proper list of them.
+xa_tgx_cap_spec_p(X) ->
+    case xa_sym_bang_p(X) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(X) andalso X =/= []) of
+                true ->
+                    case al_truthy(xa_proper_list_p(X)) of true -> xa_tgx_all_bang_p(X); false -> nil end;
+                false -> nil
+            end
+    end.
+
+%% Tests whether a proper list holds only `!`-prefixed symbols.
+xa_tgx_all_bang_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sym_bang_p(al_car(Xs))) of
+            true -> xa_tgx_all_bang_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+xa_tgx_valid_stub_p(St, Nm, Ar) ->
+    case (is_list(St) andalso St =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(St)) of
+                true ->
+                    case is_atom(al_car(St)) of
+                        true ->
+                            case (al_car(St) =:= defun) of
+                                true ->
+                                    case (xa_list_len(St) >= 4) of
+                                        true ->
+                                            case al_truthy(xa_tgx_valid_stub_tail_p(al_cdr(al_cdr(al_cdr(St))))) of
+                                                true ->
+                                                    case al_truthy(begin
+                                                        Hdr = al_nth(1, St),
+                                                        case (is_atom(Hdr) andalso
+                                                            (not (Hdr =:= nil orelse Hdr =:= [])) andalso
+                                                            (string:lowercase(al_str(Hdr)) =:= Nm)) of
+                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                            _ ->
+                                                                case (is_list(Hdr) andalso Hdr =/= []) of
+                                                                    true ->
+                                                                        case al_truthy(xa_proper_list_p(Hdr)) of
+                                                                            true ->
+                                                                                case is_atom(al_car(Hdr)) of
+                                                                                    true ->
+                                                                                        case (not al_null(al_car(Hdr))) of
+                                                                                            true ->
+                                                                                                case (string:lowercase(al_str(al_car(Hdr))) =:= Nm) of
+                                                                                                    true ->
+                                                                                                        xa_tgx_all_syms_p(al_cdr(Hdr));
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end
+                                                        end
+                                                    end) of
+                                                        true ->
+                                                            case al_truthy(xa_proper_list_p(al_nth(2, St))) of
+                                                                true ->
+                                                                    ((xa_rest_marker_idx(al_nth(2, St), 0) < 0) andalso
+                                                                        (xa_xif_param_count(al_nth(2, St), 0) =:= Ar));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validates a sibling's `__xa_tgen_meta` record before it may join this unit's Pass B, mirroring
+%% `xal-tgen-valid-p` in `tools/xao_linker/xa_xao_build.aln`, so both ends accept the same records.
+xa_tgx_valid_meta_p(M) ->
+    case (is_list(M) andalso M =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(M)) of
+                true ->
+                    case (xa_list_len(M) =:= 6) of
+                        true ->
+                            case is_atom(al_car(M)) of
+                                true ->
+                                    case (string:lowercase(al_str(al_car(M))) =:= "__xa_tgen_meta") of
+                                        true ->
+                                            case al_truthy(xa_tgx_valid_name_p(al_nth(1, M))) of
+                                                true ->
+                                                    case (al_null(al_nth(2, M)) orelse (al_nth(2, M) =:= true)) of
+                                                        true ->
+                                                            case al_truthy(xa_tgx_valid_def_p(al_nth(3, M), al_nth(1, M))) of
+                                                                true ->
+                                                                    case al_truthy(xa_tgx_valid_links_p(al_nth(4, M), xa_tr_name_mod(al_nth(1, M)))) of
+                                                                        true ->
+                                                                            xa_tgx_valid_frees_p(al_nth(5, M));
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
+xa_tgx_valid_frees_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xa_tgx_valid_name_p(al_car(Xs)))) of
+            true -> xa_tgx_valid_frees_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Drops every name an AVL set holds from a list, keeping order.
+xa_tgx_drop_names(Names, Set, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_sb_has_p(al_car(Names), Set)) of
+            true -> xa_tgx_drop_names(al_cdr(Names), Set, Acc);
+            false -> xa_tgx_drop_names(al_cdr(Names), Set, al_cons(al_car(Names), Acc))
+        end
+    end.
+
+%% Check-copy stubs for the imported templates this unit's own template check copies call. A check copy rewrites a
+%% call of another template to that template's `<fn>__xat__chk` copy (`xa-tr-rw-generic`), which an imported
+%% template never gets here (its defining unit checked it), so each one named is declared as a never-called
+%% `defun-local` with the template's abstract header, parameters, return type and capability spec, enough for the
+%% caller's check copy to typecheck and capability-check against.
+xa_tgx_chk_stubs(Out, Extra, Ctx) ->
+    Used = xa_tgx_syms([Out], nil),
+    xa_tgx_chk_stubs_loop(Extra, Used, Ctx, nil).
+
+%% Builds one stub per imported template definition whose check-copy name `used` holds.
+xa_tgx_chk_stubs_loop(Defs, Used, Ctx, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = xa_tgx_def_name(al_car(Defs)),
+            Hit = case ((Nm =:= nil orelse Nm =:= []) orelse al_null(xa_tgx_tmpl_p(al_car(Defs)))) of
+                true -> nil;
+                false -> xa_avl_get(("g:" ++ Nm), Ctx)
+            end,
+            xa_tgx_chk_stubs_loop(
+                al_cdr(Defs),
+                Used,
+                Ctx,
+                case (al_truthy(Hit) andalso al_truthy(xa_sb_has_p(xa_tr_chk_name(Nm), Used))) of
+                    true -> al_cons(xa_tgx_chk_stub(Nm, al_cdr(Hit)), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% The check-copy stub of one imported template from its Pass B signature record `g`.
+xa_tgx_chk_stub(Nm, G) ->
+    Hps = xa_append_fast(xa_tr_syms(al_nth(10, G), nil), xa_tr_eff_syms(al_nth(11, G), nil)),
+    Nhdr = al_cons(al_sym(xa_tr_chk_name(Nm)), Hps),
+    Body = [[error, "unreachable: cross-unit template check stub"]],
+    Tail = case al_truthy(al_nth(5, G)) of
+        true -> al_cons(al_nth(6, G), Body);
+        false -> Body
+    end,
+    Full = case al_truthy(al_nth(3, G)) of
+        true -> ['->' | al_cons(al_car(xa_tr_split_ret(al_nth(4, G))), Tail)];
+        false -> Tail
+    end,
+    ['defun-local' | [Nhdr | al_cons(al_nth(2, G), Full)]].
+
+%% Interface items of a unit compile extended with one `(xif-sig "<fn>" <arity> <stub>)` item per function the link
+%% lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
+%% return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
+xa_tgx_ext_items(Items) ->
+    Recs = xa_tgx_pick_items(Items, nil),
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Items;
+        false -> xa_append_fast(Items, xa_tgx_link_sig_items(Recs, xa_tgx_sig_names(Items, nil), nil))
+    end.
+
+%% Names the `xif-sig` items of an item list declare, as an AVL set.
+xa_tgx_sig_names(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Acc;
+        false -> case (al_truthy(xa_xif_item_kind_p(al_car(Items), "xif-sig")) andalso
+            is_list(al_nth(1, al_car(Items)))) of
+            true -> xa_tgx_sig_names(al_cdr(Items), xa_avl_put(string:lowercase(al_nth(1, al_car(Items))), true, Acc));
+            false -> xa_tgx_sig_names(al_cdr(Items), Acc)
+        end
+    end.
+
+%% Builds the `xif-sig` items of the link lists of a record list, skipping names `seen` already holds.
+xa_tgx_link_sig_items(Recs, Seen, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_tgx_none_p(al_car(Recs))) of
+            true -> xa_tgx_link_sig_items(al_cdr(Recs), Seen, Acc);
+            false -> R = xa_tgx_link_sig_one(al_nth(4, al_car(Recs)), Seen, Acc),
+            xa_tgx_link_sig_items(al_cdr(Recs), al_car(R), al_cdr(R))
+        end
+    end.
+
+%% Adds one link list's `xif-sig` items: `(seen . acc)`.
+xa_tgx_link_sig_one(Ls, Seen, Acc) ->
+    case al_null((is_list(Ls) andalso Ls =/= [])) of
+        true -> al_cons(Seen, Acc);
+        false -> case al_truthy(xa_sb_has_p(al_nth(0, al_car(Ls)), Seen)) of
+            true -> xa_tgx_link_sig_one(al_cdr(Ls), Seen, Acc);
+            false -> xa_tgx_link_sig_one(
+                al_cdr(Ls),
+                xa_avl_put(al_nth(0, al_car(Ls)), true, Seen),
+                al_cons(['xif-sig', al_nth(0, al_car(Ls)), al_nth(1, al_car(Ls)), al_nth(5, al_car(Ls))], Acc)
+            )
+        end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2879,6 +4073,11 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
