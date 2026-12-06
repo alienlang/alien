@@ -1503,6 +1503,42 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64LdstRegWord(1021339648, a1, a2, a3, a4)
 	case alSym("str-rq"):
 		return xaBeA64LdstRegWord(1017145344, a1, a2, a3, a4)
+	case alSym("casal-x"):
+		return xaBeA64Dproc2Word(3370187776, a2, a3, a1)
+	case alSym("casal-w"):
+		return xaBeA64Dproc2Word(2296445952, a2, a3, a1)
+	case alSym("casal-h"):
+		return xaBeA64Dproc2Word(1222704128, a2, a3, a1)
+	case alSym("casal-b"):
+		return xaBeA64Dproc2Word(148962304, a2, a3, a1)
+	case alSym("ldaddal-x"):
+		return xaBeA64Dproc2Word(4175429632, a2, a3, a1)
+	case alSym("ldaddal-w"):
+		return xaBeA64Dproc2Word(3101687808, a2, a3, a1)
+	case alSym("ldaddal-h"):
+		return xaBeA64Dproc2Word(2027945984, a2, a3, a1)
+	case alSym("ldaddal-b"):
+		return xaBeA64Dproc2Word(954204160, a2, a3, a1)
+	case alSym("swpal-x"):
+		return xaBeA64Dproc2Word(4175462400, a2, a3, a1)
+	case alSym("swpal-w"):
+		return xaBeA64Dproc2Word(3101720576, a2, a3, a1)
+	case alSym("swpal-h"):
+		return xaBeA64Dproc2Word(2027978752, a2, a3, a1)
+	case alSym("swpal-b"):
+		return xaBeA64Dproc2Word(954236928, a2, a3, a1)
+	case alSym("ldsetal-x"):
+		return xaBeA64Dproc2Word(4175441920, a2, a3, a1)
+	case alSym("ldsetal-w"):
+		return xaBeA64Dproc2Word(3101700096, a2, a3, a1)
+	case alSym("ldclral-x"):
+		return xaBeA64Dproc2Word(4175433728, a2, a3, a1)
+	case alSym("ldclral-w"):
+		return xaBeA64Dproc2Word(3101691904, a2, a3, a1)
+	case alSym("fmsub-d"):
+		return xaBeA64Dproc3Word(524320768, a1, a2, a3, a4)
+	case alSym("fmsub-s"):
+		return xaBeA64Dproc3Word(520126464, a1, a2, a3, a4)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

@@ -21302,7 +21302,7 @@ pub fn xa_compile_air_obj_opts_stash(forms: Val, tgt_desc: Val, out_obj_path: Va
         true
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let mt_opts = xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk);
+    let mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p());
     let cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash);
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
@@ -21443,6 +21443,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(rest, map_put(opts, "contracts", true))
         } else if (a == "--eval-host") {
             xa_obj_cli_parse(rest, map_put(opts, "eval-host", true))
+        } else if (a == "--a64-lse") {
+            xa_obj_cli_parse(rest, map_put(opts, "a64-lse", true))
         } else if (a == "--file") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         } else if (a == "--aln-manifest") {

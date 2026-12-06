@@ -1873,6 +1873,7 @@ func xacPrintHelp() int64 {
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
+	print("  --a64-lse                 Enable ARMv8.1-A LSE atomics on Linux/Android AArch64 (auto-ON on Apple Silicon)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
 	print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
 	print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -2553,6 +2554,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacParseArgsLoop(rest, alPut(opts, "no-actor-fastpath", true))
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
+		} else if alEqual(a, "--a64-lse") {
+			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", true))
 		} else if (alEqual(a, "--bin") || alEqual(a, "--out-elf")) {
 			return xacTakeStr(a, rest, opts, "bin")
 		} else if alEqual(a, "--out-obj") {
@@ -4746,7 +4749,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		inFlags := xacInputFlags(opts)
 		gcszS := alGet(opts, "gc-size")
 		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
-		tail := func() any {
+		tail1 := func() any {
 			if alTruthy(alGet(opts, "no-typecheck")) {
 				return append(tail0, []any{"--no-typecheck"})
 			} else if alTruthy(alGet(opts, "strict-types")) {
@@ -4755,6 +4758,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				return tail0
 			}
 		}()
+		tail := func() any { if (alTruthy(isA64) && alTruthy(alGet(opts, "a64-lse"))) { return append(tail1, []any{"--", "--a64-lse"}) }; return tail1 }()
 		cmd := func() any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
@@ -5129,8 +5133,9 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 	}()
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
 	r10 := xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts"))
+	r10a := xacPushOptFlag(r10, "--a64-lse", (!(alGet(opts, "a64-lse") == nil)))
 	man := alGet(opts, "manifest")
-	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10, "--aln-manifest", man) }; return xacPushOptKv(r10, "--file", alGet(opts, "file")) }()
+	r11 := func() any { if (!(man == nil)) { return xacPushOptKv(r10a, "--aln-manifest", man) }; return xacPushOptKv(r10a, "--file", alGet(opts, "file")) }()
 	return reverse(r11)
 }
 
@@ -14769,8 +14774,9 @@ func xaCliMain() int64 {
 	} else {
 		return xacLetOkWith(
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
-			(opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts0, "args")))),
+			(opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts00, "args")))),
 			func() any {
+				opts0 := func() any { if ((alGet(opts00, "a64-lse") == nil) && alEqual(xacGetenv("ALIEN_A64_LSE"), "1")) { return alPut(opts00, "a64-lse", true) }; return opts00 }()
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
