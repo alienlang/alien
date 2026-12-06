@@ -70,7 +70,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
          |  * Zero-hop in-process handle         |  | * Shared-nothing DbShard actors    |
          |  * Single-writer + O(1) snap handle   |  | * acr_supervisor + acr_qos quotas  |
          |  * Manifest + epoch WAL/ckpt files    |  | * acr_raft (CP: Raft log = WAL)    |
-         |  * iOS/Android --lib + exp.mobile UI  |  | * acr_crdt (AP: CRDT-only tables)  |
+         |  * iOS/Android --lib + exp.touch UI  |  | * acr_crdt (AP: CRDT-only tables)  |
          |  * Memory cap (<50 MiB prototype)     |  | * Single-shard linearizable txns   |
          |  * Offline acr_crdt cloud sync        |  | * Bounded best-effort actor CDC    |
          +-----------------------+---------------+  +---------------+--------------------+

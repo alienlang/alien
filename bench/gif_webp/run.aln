@@ -175,7 +175,7 @@
          (go-env (list (cons "GOCACHE" (sh/path-join dir "gocache")) (cons "GOPATH" (sh/path-join dir "gopath"))))
          (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
     (step nil nil (list "/bin/mkdir" "-p" dir))
-    (step nil nil (list "/bin/cp" "-f" "docs/assets/mobile-iteration-ios.gif" (sh/path-join dir "ios.gif")))
+    (step nil nil (list "/bin/cp" "-f" "docs/assets/touch-iteration-ios.gif" (sh/path-join dir "ios.gif")))
     (step nil nil (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
                         "--file" "bench/gif_webp/alien_arm.aln" "--bin" aa))
     (step nil nil (list aa "--call" "main" "--args" (str (list dir "gen" "gen"))))

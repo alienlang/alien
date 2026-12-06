@@ -32,7 +32,7 @@ Building a POSIX-style monolithic kernel in high-level Alien would fight the lan
 3. **Domain + actor composition matches microkernel OS structure**:
    - Hardware MMU/IOMMU domains isolate mutually distrusting subsystems (drivers, filesystems, apps), while ACR green actors provide cheap per-actor isolated heaps and supervision trees inside each domain.
    - Linear `!T` buffers turn Alien's existing Linux `MREMAP_DONTUNMAP` zero-copy move into a first-class OS page-ownership transfer syscall with compile-time use-after-move prevention.
-4. **Existing pure-Alien vertical stack**: Cryptography/TLS/QUIC (`exp.crypto`, `acr_tls`, `acr_quic`), transactional storage/SQL/WAL (`exp.db`), HTTP/2/3 (`acr_http`), UI engine (`exp.mobile`), DWARF debug info (`-g`), and embedded JIT/sandboxing (`xa-jit-sandbox`) mean a full Alien OS userspace does not start from zero.
+4. **Existing pure-Alien vertical stack**: Cryptography/TLS/QUIC (`exp.crypto`, `acr_tls`, `acr_quic`), transactional storage/SQL/WAL (`exp.db`), HTTP/2/3 (`acr_http`), UI engine (`exp.touch`), DWARF debug info (`-g`), and embedded JIT/sandboxing (`xa-jit-sandbox`) mean a full Alien OS userspace does not start from zero.
 
 ### 1.2 Threat Model
 

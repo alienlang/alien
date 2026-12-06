@@ -3,7 +3,7 @@
 (import exp.sh :as sh)
 (import exp.str :as s)
 (import exp.mvc.schema :as schema)
-(import exp.mobile.fe_builtins :as bi)
+(import exp.touch.fe_builtins :as bi)
 (import result :as res)
 
 (type args (list str))
@@ -21,7 +21,7 @@
        "  gen scaffold <Model> field:type ... [--table-id N]\n"
        "  gen model <Model> field:type ... [--table-id N]\n"
        "  gen migration <name> [--version N]\n"
-       "  gen mobile-schema <Model> field:type ... [--table-id N]\n"
+       "  gen touch-schema <Model> field:type ... [--table-id N]\n"
        "  routes --file <app.aln>\n"
        "  db:status --file <app.aln>\n"
        "  db:migrate --file <app.aln>\n"
@@ -293,16 +293,16 @@
          (cat "(store/db-txn-create-table tx (" (mvc-cli-model-key m) "-schema))")) "\n"
        (mvc-cli-scaffold-views m) (mvc-cli-scaffold-controller m) (mvc-cli-scaffold-test m)))
 
-(def- mvc-cli-mobile-fields ((xs (list Column)) (fields str) (defaults str)) -> (pair str str)
+(def- mvc-cli-touch-fields ((xs (list Column)) (fields str) (defaults str)) -> (pair str str)
   (if (null xs) (cons fields defaults)
     (let ((col (car xs)))
-      (mvc-cli-mobile-fields (cdr xs)
+      (mvc-cli-touch-fields (cdr xs)
         (cat fields " (" (column-key col) " " (column-kind col) ")")
         (cat defaults (cond ((equal (column-kind col) "str") " \"\"")
                        ((equal (column-kind col) "i64") " 0") (t " nil")))))))
 
 ;; Emit pure mobile changeset helpers with the same ASCII whitespace rules as the server.
-(def- mvc-cli-mobile-validators () -> str
+(def- mvc-cli-touch-validators () -> str
   (cat ";; Errors are prepended (newest first).\n"
        "(def @key@-changeset-create ((row @Model@)) -> @Model@Changeset\n"
        "  (make-@key@changeset row nil 0 nil))\n"
@@ -334,23 +334,23 @@
        "  (if (null allowed) nil (if (str-eq value (car allowed)) t (@key@-included-p value (cdr allowed)))))\n"
        "(def @key@-validate-inclusion ((cs @Model@Changeset) (field str) (value str) (allowed (list str))) -> @Model@Changeset\n"
        "  (@key@-validate-custom cs field (@key@-included-p value allowed) \"inclusion\" \"not an allowed value\"))\n"
-       "(def @key@-before-save ((cs @Model@Changeset)) -> MobileBeforeOutcome\n"
-       "  (if (@key@-valid-p cs) (MobileBeforeContinue cs) (MobileBeforeHalt \"Validation failed\")))\n"))
+       "(def @key@-before-save ((cs @Model@Changeset)) -> TouchBeforeOutcome\n"
+       "  (if (@key@-valid-p cs) (TouchBeforeContinue cs) (TouchBeforeHalt \"Validation failed\")))\n"))
 
-(def- mvc-cli-mobile ((m ModelSpec)) -> str
-  (let* ((cols (mvc-cli-mobile-fields (modelspec-columns m) "" ""))
-         (code (cat ";;; Standalone Mobile Pure Profile; compile with the .ambc frontend.\n"
+(def- mvc-cli-touch ((m ModelSpec)) -> str
+  (let* ((cols (mvc-cli-touch-fields (modelspec-columns m) "" ""))
+         (code (cat ";;; Standalone Touch Pure Profile; compile with the .ambc frontend.\n"
                     "(struct @Model@ (id i64)" (car cols) ")\n"
                     "(struct @Model@FieldErr (field str) (code str) (msg str))\n"
                     "(struct @Model@Changeset (data @Model@) (updating bool) (expected-ver i64) (errors (list @Model@FieldErr)))\n"
-                    "(data MobileBeforeOutcome (MobileBeforeContinue (ctx @Model@Changeset)) (MobileBeforeHalt (message str)))\n"
-                    "(data MobilePath (MobilePathOk (path str)) (MobilePathBad (message str)))\n\n"
+                    "(data TouchBeforeOutcome (TouchBeforeContinue (ctx @Model@Changeset)) (TouchBeforeHalt (message str)))\n"
+                    "(data TouchPath (TouchPathOk (path str)) (TouchPathBad (message str)))\n\n"
                     "(def @key@-table-id () -> i64 " (str (modelspec-table-id m)) ")\n"
-                    (mvc-cli-mobile-validators) "\n"
+                    (mvc-cli-touch-validators) "\n"
                     "(def @key@-collection-path () -> str \"" (mvc-cli-collection m) "\")\n"
-                    "(def @key@-member-path ((id i64)) -> MobilePath\n"
-                    "  (if (or (< id 0) (> id 288230376151711743)) (MobilePathBad \"Invalid route id\")\n"
-                    "    (MobilePathOk (str-cat (@key@-collection-path) \"/\" (int->str id)))))\n\n"
+                    "(def @key@-member-path ((id i64)) -> TouchPath\n"
+                    "  (if (or (< id 0) (> id 288230376151711743)) (TouchPathBad \"Invalid route id\")\n"
+                    "    (TouchPathOk (str-cat (@key@-collection-path) \"/\" (int->str id)))))\n\n"
                     ";; Minimal app entrypoints; replace update/view when integrating with your UI.\n"
                     "(def init () -> @Model@ (make-@key@ 0" (cdr cols) "))\n"
                     "(def update ((row @Model@) (event Event)) -> (pair @Model@ (list Effect)) (cons row nil))\n"
@@ -544,20 +544,20 @@
       (mvc-cli-suffix-symbols (cat key "controller") (list "index" "show" "new" "create") nil))))
 
 ;; Mobile declarations include the three structs, local ADTs, validators and app entrypoints.
-(def- mvc-cli-mobile-symbols ((key str) (fields args)) -> args
+(def- mvc-cli-touch-symbols ((key str) (fields args)) -> args
   (append (mvc-cli-struct-symbols key fields nil)
     (mvc-cli-struct-symbols (cat key "fielderr") (list "field" "code" "msg") nil)
     (mvc-cli-struct-symbols (cat key "changeset") (list "data" "updating" "expected-ver" "errors") nil)
-    (list "init" "update" "view" "mobilebeforeoutcome" "mobilebeforecontinue" "mobilebeforehalt" "mobilepath"
-          "mobilepathok" "mobilepathbad" "mobilebeforeoutcome-p" "mobilebeforecontinue-p" "mobilebeforehalt-p"
-          "mobilepath-p" "mobilepathok-p" "mobilepathbad-p")
+    (list "init" "update" "view" "touchbeforeoutcome" "touchbeforecontinue" "touchbeforehalt" "touchpath"
+          "touchpathok" "touchpathbad" "touchbeforeoutcome-p" "touchbeforecontinue-p" "touchbeforehalt-p"
+          "touchpath-p" "touchpathok-p" "touchpathbad-p")
     (mvc-cli-suffix-symbols key
       (list "table-id" "changeset-create" "changeset-update" "valid-p" "validate-custom" "blank-loop"
             "validate-required" "validate-length" "validate-range-i64" "included-p" "validate-inclusion"
             "before-save" "collection-path" "member-path") nil)))
 
 ;; Use the Mobile frontend's own intrinsic tables so generated helpers cannot shadow its builtins.
-(def- mvc-cli-mobile-reserved-p ((name str) (ctors (list bi/CtorInfo)) (accessors (list bi/AccessorInfo))) -> bool
+(def- mvc-cli-touch-reserved-p ((name str) (ctors (list bi/CtorInfo)) (accessors (list bi/AccessorInfo))) -> bool
   (or (not (null (member name (list "vnode" "viewtree" "style" "effect" "event" "amstval" "ev-kind" "str-cat" "not" "caps"))))
       (bi/ui-ctor? name) (res/some-p (bi/find-ctor ctors name)) (res/some-p (bi/find-accessor accessors name))
       (res/some-p (bi/binop-fixed2-spec name)) (res/some-p (bi/strop-fixed-spec name))
@@ -581,10 +581,10 @@
 ;; Check the complete output namespace before emitting any source.
 (def- mvc-cli-model-conflict ((mode str) (m ModelSpec)) -> str
   (let* ((key (mvc-cli-model-key m)) (fields (mvc-cli-field-names (modelspec-columns m) (list "id"))))
-    (if (equal mode "mobile-schema")
+    (if (equal mode "touch-schema")
       (let ((ctors (bi/builtin-ctors)) (accessors (bi/builtin-accessors)))
-        (mvc-cli-symbol-conflict (mvc-cli-mobile-symbols key fields) (mvc-cli-syntax-names)
-          (lambda ((name str)) -> bool (mvc-cli-mobile-reserved-p name ctors accessors))))
+        (mvc-cli-symbol-conflict (mvc-cli-touch-symbols key fields) (mvc-cli-syntax-names)
+          (lambda ((name str)) -> bool (mvc-cli-touch-reserved-p name ctors accessors))))
       (let* ((native-fields (append fields (list "row-ver")))
              (schema-error (schema/mvc__collision-error key native-fields)))
         (if (not (equal schema-error "")) schema-error
@@ -617,7 +617,7 @@
          (if (not (equal collision "")) (mvc-cli-error collision)
            (progn
              (print (cond ((equal kind "scaffold") (mvc-cli-scaffold m))
-                          ((equal kind "mobile-schema") (mvc-cli-mobile m))
+                          ((equal kind "touch-schema") (mvc-cli-touch m))
                           (t (cat "(import exp.mvc.schema :as schema)\n\n" (mvc-cli-schema m))))) 0)))))))
 
 ;; Use the compiler's reader and real macro expansion rather than maintaining a
@@ -827,9 +827,9 @@
       ((equal command "gen")
        (let ((kind (if (null rest) "" (car rest))))
          (cond ((equal kind "migration") (mvc-cli-accept command kind (cdr rest) (list "--version")))
-               ((or (equal kind "mobile-schema") (equal kind "model") (equal kind "scaffold"))
+               ((or (equal kind "touch-schema") (equal kind "model") (equal kind "scaffold"))
                 (mvc-cli-accept command kind (cdr rest) (list "--table-id")))
-               (t (mvc-cli-error "expected gen scaffold|model|migration|mobile-schema (see --help)")))))
+               (t (mvc-cli-error "expected gen scaffold|model|migration|touch-schema (see --help)")))))
       ((equal command "dev") (mvc-cli-accept command "" rest (list "--file" "--port")))
       ((or (equal command "routes") (equal command "db:status") (equal command "db:migrate"))
        (mvc-cli-accept command "" rest (list "--file")))

@@ -64,7 +64,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make bench-acr` | Runs the head-to-head [ACR vs. stock OS-thread benchmarks](../bench/acr/run_acr_bench.aln). Requires GNU `/usr/bin/time` and a host that can create at least 1,001 OS threads for the stock fan-out arm. |
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
-| `make examples` | Compiles and runs the six core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) and mobile demos under [`examples/mobile/`](../examples/mobile/) run separately. |
+| `make examples` | Compiles and runs the six core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) and mobile demos under [`examples/touch/`](../examples/touch/) run separately. |
 | `make bench` | Runs the 7-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Node.js, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`). |
 | `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 512 core suite proofs, the live compiler gates (Lean encoding proofs for AIR-emitted x86-64 code at `-O1`/`-O2`, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..191`), **plus** `verify-acr`, `verify-ml`, `verify-crypto-lean`, `verify-crypto`, and `verify-mvc` via [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln), then updates benchmark charts and tables (`update-bench-docs`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.** |
 | `make verify-acr` / `verify-ml` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` | Runs the Lean 4 proof gates for `bench/verify/acr/*.lean` (11 files), `bench/verify/ml/*.lean` (3 files), `bench/verify/crypto/*.lean` (18 files, including extracted provenance checks and MIR CT-taint audits), or `bench/verify/mvc/*.lean` (1 file). All are run automatically by `make verify`. |
@@ -567,8 +567,8 @@ build/alien --file your_app.aln --render compact --render-out app_compact.aln  #
 # Standalone alien-render (9 human targets + compact)
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
 build/alien-render --file app.aln --lang cpp --out app_review.cpp
-build/alien-render --lang swift examples/mobile/counter.aln
-build/alien-render --lang kotlin examples/mobile/counter.aln
+build/alien-render --lang swift examples/touch/counter.aln
+build/alien-render --lang kotlin examples/touch/counter.aln
 ```
 
 ### Supported Targets & Options
@@ -708,7 +708,7 @@ All 15 native tools are written in pure-by-default Alien, compile to zero-libc s
 | `alien-test` | [`tools/xa_self_test.aln`](../tools/xa_self_test.aln) | 24-phase self-test harness: `--dir <D>`, `--compiler <P>`, `--eval <P>`, `--linker <P>`, `--cli <P>`, `--regress-dir <D>`, `--only <0..23>`, `--phases <LIST>`, `--jobs <1..16>`, `--work-dir <ABS>`. |
 | `alien-run` | [`tools/xa_run.aln`](../tools/xa_run.aln) | Native executable script runner (`#!/usr/bin/env alien-run`, zero-fork `~11 ms` warm SHA-256 cache, `ALIEN_SCRIPT_PATH` injection, `ALIEN_SCRIPT_NO_CACHE=1` bypass, verbatim arg forwarding): `--lib-dir <dir>`, `--compiler <path>`, `--cli <path>`, `--cache-dir <dir>`, `--caps <list>`, `--check-contracts`, `--fast`, `--shake`, `--no-typecheck`, `--strict-types`, `--build-only`, `--no-cache`, `-O2`/`--O2`/`--o2`, `--gc-size <N>`/`--gc-thresh <N>`, `--self-test`, `-h`/`--help`. |
 | `alien-runner` | [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) | Native parallel test, web, examples, fuzz, and verify orchestrator: `[-j N\|--jobs N] [--gc-size <N>] [--gc-thresh <N>] [--fast\|--full] [deps\|test\|web\|examples\|verify\|all\|fuzz\|summary-selftest]` (`--fast`/`--full` apply to `web`). Also runnable as [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `alien-run`. |
-| `alien-mvc` | [`tools/mvc/alien_mvc.aln`](../tools/mvc/alien_mvc.aln) | Native AlienMVC project, scaffold, route, and migration CLI: `new <app> [--template mvc\|web-api] [--dir <parent>]`, `gen scaffold\|model\|migration\|mobile-schema ...`, `routes --file <app.aln>`, `db:status --file <app.aln>`, `db:migrate --file <app.aln>`, `dev --file <app.aln> [--port 8080]`. |
+| `alien-mvc` | [`tools/mvc/alien_mvc.aln`](../tools/mvc/alien_mvc.aln) | Native AlienMVC project, scaffold, route, and migration CLI: `new <app> [--template mvc\|web-api] [--dir <parent>]`, `gen scaffold\|model\|migration\|touch-schema ...`, `routes --file <app.aln>`, `db:status --file <app.aln>`, `db:migrate --file <app.aln>`, `dev --file <app.aln> [--port 8080]`. |
 
 ### Executable Alien Scripts (`build/alien-run`)
 

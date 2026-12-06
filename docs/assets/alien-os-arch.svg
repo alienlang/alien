@@ -80,7 +80,7 @@
 
   <rect x="439" y="240" width="127" height="46" rx="6" fill="#ffffff" stroke="#14b8a6" stroke-width="1"/>
   <text x="502.5" y="258" text-anchor="middle" font-size="10.8" font-weight="700" fill="#1f2328">Shell, Web &amp; UI</text>
-  <text x="502.5" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#57606a">exp.os · exp.mobile</text>
+  <text x="502.5" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#57606a">exp.os · exp.touch</text>
 
   <!-- Connector arrow L1 <-> L0 -->
   <line x1="46" y1="298" x2="46" y2="318" stroke="#0d9488" stroke-width="1.8"/>

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tests/web/alienpic_playground_e2e_test.mjs -- End-to-end verification of the Zero-Server
-// AlienPic Full-Stack Wasm Playground (alien_mobile_vm_dev.wasm + alien_mobile_compiler.wasm +
+// AlienPic Full-Stack Wasm Playground (alien_touch_vm_dev.wasm + alien_touch_compiler.wasm +
 // alienpic_backend.wasm + web code editor + live hot-reload + AlienDB WAL persistence).
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -123,7 +123,7 @@ const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 const requiredFiles = [
   "index.html", "playground.css", "playground_engine.mjs", "playground_editor.mjs", "playground_app.mjs",
   "playground_os_host.mjs", "playground_os_ui.mjs",
-  "alien_mobile_vm_dev.wasm", "alien_mobile_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
+  "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
   "alienpic_live.ambc", "alienpic_live.aln", "backend_default.aln",
   "am_web_host.mjs", "am_web_dev_client.mjs", "assets/photo_0.jpg", "assets/photo_23.jpg",
 ];
@@ -148,8 +148,8 @@ const { hotReload } = await import(pathToFileURL(path.join(DIST, "am_web_dev_cli
 const { TextMeasurer } = await import(pathToFileURL(path.join(DIST, "am_web_measure.mjs")).href);
 const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
 
-const vmBytes = fs.readFileSync(path.join(DIST, "alien_mobile_vm_dev.wasm"));
-const compBytes = fs.readFileSync(path.join(DIST, "alien_mobile_compiler.wasm"));
+const vmBytes = fs.readFileSync(path.join(DIST, "alien_touch_vm_dev.wasm"));
+const compBytes = fs.readFileSync(path.join(DIST, "alien_touch_compiler.wasm"));
 const backBytes = fs.readFileSync(path.join(DIST, "alienpic_backend.wasm"));
 const initAmbc = fs.readFileSync(path.join(DIST, "alienpic_live.ambc"));
 const uiSrc = fs.readFileSync(path.join(DIST, "alienpic_live.aln"), "utf8");
