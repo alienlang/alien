@@ -18,6 +18,7 @@
 ;;;      gets fresh buffers), refused for a cold stream during capture, and reaped by the last graph.
 ;;;   6. Every session ends with active_handles=0 and still answers INFO (no crash, no leaked slot).
 (import exp.ml.runtime :as rt)
+(import exp.ml.runtime_build :as rb)
 (import exp.sh :as sh)
 (import exp.str :as s)
 
@@ -177,27 +178,12 @@
     (print "[BH10] PADDED_TO_JAGGED L=2^62 and EMBEDDING_BAG B=2^31 fail closed PASS")
     t))
 
-;; True when cc compiles and links an ASan+UBSan program: some clang installs ship neither the sanitizer headers nor
-;; libclang_rt.asan, so a sanitized build there is a missing optional tool, not a test failure.
-(def- san-ok-p ((cc str) (dir str)) -> bool (!fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "san_probe.c"))
-         (_w (sh/write-atomic src "#include <sanitizer/asan_interface.h>\nint main(void) { return 0; }\n" 420))
-         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" (sh/path-join dir "san_probe")) "")))
-    (fx= 0 (at r 0))))
-
-;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when it can build sanitized programs,
-;; else a [SKIP] for the sanitizers and a plain cc build) and requires its pass marker.
+;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when its sanitizer runtime works,
+;; else a plain build) and requires its pass marker.
 (def- lt-bufs-unit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((env-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
-         (w-clang (sh/which "clang"))
-         (san-cc (cond ((and (fx> (len env-cc) 0) (sh/file-p env-cc)) env-cc)
-                       ((and (stringp w-clang) (sh/file-p w-clang)) w-clang)
-                       (t "")))
-         (asan (and (fx> (len san-cc) 0) (san-ok-p san-cc dir)))
-         (_s (if (and (fx> (len san-cc) 0) (not asan))
-               (print (cat "[SKIP] BH10 cuBLASLt unit ASan+UBSan: " san-cc " cannot build sanitized programs"
-                           " (set ALIEN_ML_SAN_CC)"))
-               nil))
+  (let* ((san-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") dir))
+         (asan (fx> (len san-cc) 0))
+         (_skip (if asan nil (print "[SKIP] BH10 cuBLASLt buffer unit ASan+UBSan: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)")))
          (bin (sh/path-join dir "m12_bh10_lt_bufs_unit"))
          (flags (if asan
                   (list san-cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
