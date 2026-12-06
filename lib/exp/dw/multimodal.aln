@@ -84,6 +84,14 @@
   (def- copy-f64-vec ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) dst (copy-f64-vec src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
 
+  ;; True when every element of v[i..n) is a 61-bit fixnum: i64-vec cells hold the full signed 64-bit range,
+  ;; but the id/ts columns surface through `i64` DwHybridRow fields and are compared against `i64` bounds.
+  (def- fixnum-col-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fixnump (i64-vec-ref v i)) (fixnum-col-p v (fx+ i 1) n))
+      (t nil)))
+
   ;; Build a validated opaque DwHybridTable from aligned documents, finite embeddings, and structured columns.
   (def dw-hybrid-table-build ((docs (vec str)) (vecs (vec f32-vec)) (ids i64-vec)
                               (cat i32-vec) (price f64-vec) (ts i64-vec))
@@ -99,6 +107,8 @@
         ((let ((d0 (f32-vec-len (vec-ref vecs 0))))
            (or (fx<= d0 0) (not (vecs-valid-lp vecs 0 n d0))))
          (res/Err (s/DwErrInvalidArg "dw-hybrid-table-build: non-finite or mismatched-dimension embedding")))
+        ((not (and (fixnum-col-p ids 0 n) (fixnum-col-p ts 0 n)))
+         (res/Err (s/DwErrInvalidArg "dw-hybrid-table-build: id or ts outside the 61-bit i64 range")))
         (t
          (match (srch/hybrid-build docs vecs)
            ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
@@ -173,20 +183,14 @@
                     (f64+ (dwhybridcatagg-sum-score cur) (dwhybridrow-score r)))))
         (agg-hybrid-loop (cdr rows) (put m c nxt)))))
 
-  ;; Convert category rollup map into sorted list by category ID ascending.
-  (def- ins-cat-agg ((x DwHybridCatAgg) (xs (list DwHybridCatAgg))) -> (list DwHybridCatAgg)
-    (cond
-      ((null xs) (list x))
-      ((fx< (dwhybridcatagg-cat x) (dwhybridcatagg-cat (car xs))) (cons x xs))
-      (t (cons (car xs) (ins-cat-agg x (cdr xs))))))
-
-  ;; Collect rollup values from keys into sorted list.
+  ;; Collect rollup values in category ID order in one O(C) pass: `map-keys` already yields integer keys
+  ;; numerically ascending (canonical order), so no per-key insertion sort (formerly O(C^2)) is needed.
   (def- collect-cat-aggs ((ks (list i64)) (m (map i64 DwHybridCatAgg)) (acc (list DwHybridCatAgg)))
                          -> (list DwHybridCatAgg)
     (if (null ks)
-      acc
+      (reverse acc)
       (let ((k (car ks)))
-        (collect-cat-aggs (cdr ks) m (ins-cat-agg (get-or m k (make-dwhybridcatagg k 0 0.0 0.0)) acc)))))
+        (collect-cat-aggs (cdr ks) m (cons (get-or m k (make-dwhybridcatagg k 0 0.0 0.0)) acc)))))
 
   ;; Execute filtered BM25+HNSW hybrid search and aggregate matching top-K hits by category!
   (def dw-hybrid-agg-by-cat ((ht DwHybridTable) (text-query str) (qvec f32-vec) (top-k i64)
@@ -238,17 +242,39 @@
              (let ((samp (tsdb/seriesdata-samples (car sds))))
                (res/Ok (cons (tgor/samples-ts samp) (tgor/samples-vals samp)))))))))))
 
-  ;; Verify non-decreasing timestamp ordering on sorted input `ts[1..n)`.
+  ;; Verify non-decreasing timestamp ordering on sorted input `ts[1..n)`. Comparisons are exact: i64-vec cells and
+  ;; exp.tsdb timestamps span the full signed 64-bit range (nanosecond epochs exceed the 61-bit fixnum range).
   (def- sorted-i64-p ((ts i64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((fx< (i64-vec-ref ts i) (i64-vec-ref ts (fx- i 1))) nil)
+      ((< (i64-vec-ref ts i) (i64-vec-ref ts (fx- i 1))) nil)
       (t (sorted-i64-p ts (fx+ i 1) n))))
+
+  ;; True when sorted ts[lo..hi) (lo < hi) holds only 61-bit fixnums: its endpoints bound every element.
+  (def- fixnum-span-p ((ts i64-vec) (lo i64) (hi i64)) -> bool
+    (and (fixnump (i64-vec-ref ts lo)) (fixnump (i64-vec-ref ts (fx- hi 1)))))
 
   ;; Advance quote cursor `j` to the greatest index with `q-ts[j] <= target` (causal LastSeq tie-break).
   (def- advance-asof-q ((q-ts i64-vec) (j i64) (m i64) (target i64)) -> i64
     (if (and (fx< (fx+ j 1) m) (fx<= (i64-vec-ref q-ts (fx+ j 1)) target))
       (advance-asof-q q-ts (fx+ j 1) m target)
+      j))
+
+  ;; advance-asof-q for quotes whose range is never scanned (agg-range): -2 as soon as a visited quote lies outside
+  ;; the 61-bit fixnum range, so the caller redoes the event with exact comparisons instead of raising.
+  (def- advance-asof-g ((q-ts i64-vec) (j i64) (m i64) (target i64)) -> i64
+    (if (fx< (fx+ j 1) m)
+      (let ((v (i64-vec-ref q-ts (fx+ j 1))))
+        (cond
+          ((not (fixnump v)) -2)
+          ((fx<= v target) (advance-asof-g q-ts (fx+ j 1) m target))
+          (t j)))
+      j))
+
+  ;; Exact-integer advance-asof-q for timestamps outside the 61-bit fixnum range.
+  (def- advance-asof-x ((q-ts i64-vec) (j i64) (m i64) (target int)) -> i64
+    (if (and (fx< (fx+ j 1) m) (<= (i64-vec-ref q-ts (fx+ j 1)) target))
+      (advance-asof-x q-ts (fx+ j 1) m target)
       j))
 
   ;; Exact division-free overflow-safe backward tolerance check: `qt <= et` and (not has-tol or `et - qt <= tol`).
@@ -260,46 +286,88 @@
       ((or (fx>= qt 0) (fx< et 0)) (fx<= (fx- et qt) tol))
       (t (fx<= et (fx+ tol qt)))))
 
-  ;; Linear O(N + M) causal backward ASOF merge loop over sorted `ev-ts` and `q-ts`.
-  (def- asof-merge-loop ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (n i64) (j i64) (m i64)
-                         (tol i64) (has-tol bool) (matched !u8-vec) (out-t !i64-vec) (out-v !f64-vec)
-                         (mcnt i64)) -> DwAsofResult
+  ;; Exact-integer asof-within-tol-p: exact arithmetic cannot overflow for any timestamp or tolerance.
+  (def- asof-within-tol-x ((et int) (qt int) (tol int) (has-tol bool)) -> bool
+    (cond
+      ((< et qt) nil)
+      ((not has-tol) t)
+      (t (<= (- et qt) tol))))
+
+  ;; Fixnum fast path of the O(N + M) causal backward ASOF merge over sorted `ev-ts` and `q-ts`: every timestamp of
+  ;; both inputs and tol are 61-bit fixnums.
+  (def- asof-merge-fx ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (n i64) (j i64) (m i64)
+                       (tol i64) (has-tol bool) (matched !u8-vec) (out-t !i64-vec) (out-v !f64-vec)
+                       (mcnt i64)) -> DwAsofResult
     (if (fx>= i n)
       (make-dwasofresult matched out-t out-v mcnt)
       (let* ((et (i64-vec-ref ev-ts i))
              (j2 (advance-asof-q q-ts j m et)))
         (if (and (fx>= j2 0) (fx< j2 m) (asof-within-tol-p et (i64-vec-ref q-ts j2) tol has-tol))
-          (asof-merge-loop ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol
-                           (u8-vec-set matched i 1)
-                           (i64-vec-set out-t i (i64-vec-ref q-ts j2))
-                           (f64-vec-set out-v i (f64-vec-ref q-val j2))
-                           (fx+ mcnt 1))
-          (asof-merge-loop ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol matched out-t out-v mcnt)))))
+          (asof-merge-fx ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol
+                         (u8-vec-set matched i 1)
+                         (i64-vec-set out-t i (i64-vec-ref q-ts j2))
+                         (f64-vec-set out-v i (f64-vec-ref q-val j2))
+                         (fx+ mcnt 1))
+          (asof-merge-fx ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol matched out-t out-v mcnt)))))
 
-  ;; Binary search: find greatest index j in [0..m-1] with q-ts[j] <= target, or -1 if none.
-  (def- bsearch-le-i64 ((q-ts i64-vec) (lo i64) (hi i64) (target i64) (best i64)) -> i64
+  ;; Exact-integer twin of asof-merge-fx for timestamps or tolerances outside the 61-bit fixnum range.
+  (def- asof-merge-x ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (n i64) (j i64) (m i64)
+                      (tol int) (has-tol bool) (matched !u8-vec) (out-t !i64-vec) (out-v !f64-vec)
+                      (mcnt i64)) -> DwAsofResult
+    (if (fx>= i n)
+      (make-dwasofresult matched out-t out-v mcnt)
+      (let* ((et (i64-vec-ref ev-ts i))
+             (j2 (advance-asof-x q-ts j m et)))
+        (if (and (fx>= j2 0) (fx< j2 m) (asof-within-tol-x et (i64-vec-ref q-ts j2) tol has-tol))
+          (asof-merge-x ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol
+                        (u8-vec-set matched i 1)
+                        (i64-vec-set out-t i (i64-vec-ref q-ts j2))
+                        (f64-vec-set out-v i (f64-vec-ref q-val j2))
+                        (fx+ mcnt 1))
+          (asof-merge-x ev-ts q-ts q-val (fx+ i 1) n j2 m tol has-tol matched out-t out-v mcnt)))))
+
+  ;; Binary search: find greatest index j in [0..m-1] with q-ts[j] <= target, or -1 if none (exact comparisons).
+  (def- bsearch-le-i64 ((q-ts i64-vec) (lo i64) (hi i64) (target int) (best i64)) -> i64
     (if (fx> lo hi)
       best
       (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
              (v (i64-vec-ref q-ts mid)))
-        (if (fx<= v target)
+        (if (<= v target)
           (bsearch-le-i64 q-ts (fx+ mid 1) hi target mid)
           (bsearch-le-i64 q-ts lo (fx- mid 1) target best)))))
 
-  ;; Zero-alloc streaming causal backward ASOF merge+aggregate over ev-ts[i..hi) returning (match-cnt . sum-qval).
-  (def- asof-agg-loop ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (hi i64) (j i64) (m i64)
-                       (tol i64) (has-tol bool) (mcnt i64) (qsum f64)) -> (pair i64 f64)
+  ;; Fixnum fast path of the zero-alloc streaming ASOF merge+aggregate over ev-ts[i..hi), returning
+  ;; (match-cnt . sum-qval): the slice, the starting quote and tol are 61-bit fixnums, and the first visited quote
+  ;; outside that range hands the event it was visited for, and every later one, to asof-agg-x.
+  (def- asof-agg-fx ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (hi i64) (j i64) (m i64)
+                     (tol i64) (has-tol bool) (mcnt i64) (qsum f64)) -> (pair i64 f64)
     (if (fx>= i hi)
       (cons mcnt qsum)
       (let* ((et (i64-vec-ref ev-ts i))
-             (j2 (advance-asof-q q-ts j m et)))
-        (if (and (fx>= j2 0) (fx< j2 m) (asof-within-tol-p et (i64-vec-ref q-ts j2) tol has-tol))
-          (asof-agg-loop ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol (fx+ mcnt 1) (f64+ qsum (f64-vec-ref q-val j2)))
-          (asof-agg-loop ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol mcnt qsum)))))
+             (j2 (advance-asof-g q-ts j m et)))
+        (cond
+          ((fx= j2 -2) (asof-agg-x ev-ts q-ts q-val i hi j m tol has-tol mcnt qsum))
+          ((and (fx>= j2 0) (fx< j2 m) (asof-within-tol-p et (i64-vec-ref q-ts j2) tol has-tol))
+           (asof-agg-fx ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol (fx+ mcnt 1)
+                        (f64+ qsum (f64-vec-ref q-val j2))))
+          (t (asof-agg-fx ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol mcnt qsum))))))
+
+  ;; Exact-integer twin of asof-agg-fx for timestamps or tolerances outside the 61-bit fixnum range.
+  (def- asof-agg-x ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (i i64) (hi i64) (j i64) (m i64)
+                    (tol int) (has-tol bool) (mcnt i64) (qsum f64)) -> (pair i64 f64)
+    (if (fx>= i hi)
+      (cons mcnt qsum)
+      (let* ((et (i64-vec-ref ev-ts i))
+             (j2 (advance-asof-x q-ts j m et)))
+        (if (and (fx>= j2 0) (fx< j2 m) (asof-within-tol-x et (i64-vec-ref q-ts j2) tol has-tol))
+          (asof-agg-x ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol (fx+ mcnt 1) (f64+ qsum (f64-vec-ref q-val j2)))
+          (asof-agg-x ev-ts q-ts q-val (fx+ i 1) hi j2 m tol has-tol mcnt qsum)))))
 
   ;; Partition-parallelizable O(log M + (hi-lo)) causal backward ASOF aggregate over sorted slice ev-ts[lo..hi).
-  ;; Validates non-decreasing ordering of ev-ts[lo..hi); assumes caller provides sorted q-ts (see dw-tsdb-asof-join-vecs).
-  (def dw-tsdb-asof-agg-range ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (lo i64) (hi i64) (tol i64))
+  ;; Validates non-decreasing ordering of ev-ts[lo..hi); assumes caller provides sorted q-ts (see
+  ;; dw-tsdb-asof-join-vecs) but never scans it, so every visited quote is range-checked before fixnum arithmetic.
+  ;; `tol` is any exact integer, with the same meaning as in dw-tsdb-asof-join-vecs.
+  (def dw-tsdb-asof-agg-range ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (lo i64) (hi i64) (tol int))
                               -> (res/Result (pair i64 f64) s/DwErr)
     (let ((n (i64-vec-len ev-ts))
           (m (i64-vec-len q-ts)))
@@ -313,11 +381,15 @@
         ((or (fx= lo hi) (fx= m 0)) (res/Ok (cons 0 0.0)))
         (t
          (let ((j0 (bsearch-le-i64 q-ts 0 (fx- m 1) (i64-vec-ref ev-ts lo) -1)))
-           (res/Ok (asof-agg-loop ev-ts q-ts q-val lo hi j0 m tol (fx>= tol 0) 0 0.0)))))))
+           (res/Ok (if (and (fixnump tol) (fixnum-span-p ev-ts lo hi)
+                            (or (fx< j0 0) (fixnump (i64-vec-ref q-ts j0))))
+                     (asof-agg-fx ev-ts q-ts q-val lo hi j0 m tol (fx>= tol 0) 0 0.0)
+                     (asof-agg-x ev-ts q-ts q-val lo hi j0 m tol (>= tol 0) 0 0.0))))))))
 
   ;; Execute an O(N + M) causal backward ASOF join directly on sorted `(ev-ts)` vs `(q-ts, q-val)`.
-  ;; `tol < 0` means unbounded backward tolerance; `tol >= 0` enforces `0 <= ev_ts - q_ts <= tol`.
-  (def dw-tsdb-asof-join-vecs ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (tol i64))
+  ;; `tol` is any exact integer (64-bit tolerances included): `tol < 0` means unbounded backward tolerance and
+  ;; `tol >= 0` enforces `0 <= ev_ts - q_ts <= tol`.
+  (def dw-tsdb-asof-join-vecs ((ev-ts i64-vec) (q-ts i64-vec) (q-val f64-vec) (tol int))
                               -> (res/Result DwAsofResult s/DwErr)
     (let ((n (i64-vec-len ev-ts))
           (m (i64-vec-len q-ts)))
@@ -328,13 +400,17 @@
          (res/Err (s/DwErrInvalidArg "dw-tsdb-asof-join-vecs: timestamps must be sorted non-decreasing")))
         ((or (fx= n 0) (fx= m 0))
          (res/Ok (make-dwasofresult (u8-vec-make n 0) (i64-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0) 0)))
+        ((and (fixnump tol) (fixnum-span-p ev-ts 0 n) (fixnum-span-p q-ts 0 m))
+         (res/Ok (asof-merge-fx ev-ts q-ts q-val 0 n -1 m tol (fx>= tol 0)
+                                (u8-vec-make n 0) (i64-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0) 0)))
         (t
-         (res/Ok (asof-merge-loop ev-ts q-ts q-val 0 n -1 m tol (fx>= tol 0)
-                                  (u8-vec-make n 0) (i64-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0) 0))))))
+         (res/Ok (asof-merge-x ev-ts q-ts q-val 0 n -1 m tol (>= tol 0)
+                               (u8-vec-make n 0) (i64-vec-make n 0) (s/dw-make-f64-vec-mut n 0.0) 0))))))
 
-  ;; Execute a chunk-pruned Gorilla TSDB causal backward ASOF join against sorted event timestamps.
-  ;; Uses saturating lower bound at DW-I61-MIN and fails closed if `matchers` selects multiple series.
-  (def dw-tsdb-asof-join-backward ((db tsdb/Tsdb) (matchers (list tix/Matcher)) (ev-ts i64-vec) (tol i64))
+  ;; Execute a chunk-pruned Gorilla TSDB causal backward ASOF join against sorted event timestamps (`tol` as in
+  ;; dw-tsdb-asof-join-vecs). The range lower bound saturates at the int64 minimum (the full exp.tsdb timestamp
+  ;; domain) and the join fails closed if `matchers` selects multiple series.
+  (def dw-tsdb-asof-join-backward ((db tsdb/Tsdb) (matchers (list tix/Matcher)) (ev-ts i64-vec) (tol int))
                                   -> (res/Result DwAsofResult s/DwErr)
     (let ((n (i64-vec-len ev-ts)))
       (cond
@@ -345,8 +421,8 @@
         (t
          (let* ((t-first (i64-vec-ref ev-ts 0))
                 (t-last (i64-vec-ref ev-ts (fx- n 1)))
-                (mn (s/DW-I61-MIN))
-                (q-lo (if (fx< tol 0)
+                (mn -9223372036854775808)
+                (q-lo (if (< tol 0)
                         mn
                         (let ((diff (- t-first tol))) (if (< diff mn) mn diff)))))
            (match (tsdb/tsdb-range db matchers q-lo t-last)
