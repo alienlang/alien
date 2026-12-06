@@ -31,6 +31,8 @@
 (import exp.dw.sql_bridge)
 (import exp.dw.sql_engine)
 (import exp.dw.pgwire_codec)
+(import exp.dw.iceberg_ext)
+(import exp.dw.exec_spill)
 (import exp.dw.codec_csv)
 (import exp.dw.codec_arrow)
 (import exp.dw.codec_parquet)
@@ -1538,7 +1540,9 @@
            (_r11 (exp.dw.lakehouse/dw-s3-valid-amz-date-p rnd))
            (_r12 (exp.dw.lakehouse/dw-s3-valid-key-p rnd))
            (_r13 (exp.dw.pgwire_codec/dw-pg-parse-startup rnd))
-           (_r14 (exp.dw.pgwire_codec/dw-pg-parse-fe-msg (fxmod s1 128) rnd)))
+           (_r14 (exp.dw.pgwire_codec/dw-pg-parse-fe-msg (fxmod s1 128) rnd))
+           (_r15 (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req rnd))
+           (_r16 (exp.dw.exec_spill/dw-spill-decode-kv (exp.dw.format/dw-crc32c-make-table) rnd)))
       (fuzz-parsers-lp sbbf sc g-st g-ar g-pq g-ice s2 (fx+ i 1) n-iters))))
 
 ;; ---------------------------------------------------------------------------
@@ -1861,7 +1865,126 @@
                       (fx= (len nul-err) (len (exp.dw.pgwire_codec/dw-pg-enc-error "ERROR" "XX000" "a b"))))))
     (check "w6c-pgwire-codec" (and be-ok ssl-ok open-ok q-ok p-ok s-ok exec-ok bad-ok))))
 
-;; Run all M1a..M3 + Wave 5A..5E + Wave 6A..6C verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 21: Wave 6D Full Iceberg v2 (Transforms, Deletes, REST) & External Grace Spill Join/Sort
+;; ---------------------------------------------------------------------------
+(def- w6d-is-sorted-lp ((v i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= (fx+ i 1) n) t)
+    ((fx> (i64-vec-ref v i) (i64-vec-ref v (fx+ i 1))) nil)
+    (t (w6d-is-sorted-lp v (fx+ i 1) n))))
+
+(def- w6d-fill-rev-lp ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (w6d-fill-rev-lp (fx+ i 1) n (i64-vec-set v i (fx- (fxmod (fx* (fx- n i) 37) 997) 500)))))
+
+(def- w6d-fill-join-lp ((i i64) (n i64) (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (cons ks vs)
+    (w6d-fill-join-lp (fx+ i 1) n (i64-vec-set ks i (fxmod i 50)) (f64-vec-set vs i 2.0))))
+
+(def- test-w6d-iceberg-ext-and-spill () -> i64 (!io !fs !fs-ro !try)
+  (let* (;; 1. Apache Iceberg v2 Appendix B Murmur3-32 golden: hashLong(34) == 2017239379 (signed i32)
+         (mm3-ok (and (fx= (exp.dw.iceberg_ext/dw-iceberg-murmur3-32-bytes "") 0)
+                      (fx= (exp.dw.iceberg_ext/dw-iceberg-murmur3-32-i64 34) 2017239379)))
+         ;; 2. Hidden partition transforms: year/month on 2024-01-01 (day 19723 -> year=54, month=648),
+         ;;    Euclidean truncate[10](-1) == -10 & truncate[10](1) == 0, bucket[16](34) in [0..15]
+         (tf-ok (and (match (exp.dw.iceberg_ext/dw-iceberg-apply-transform-i64 (exp.dw.iceberg_ext/IcePartYear) 19723)
+                       ((result/Ok y) (fx= y 54)) ((result/Err _) nil))
+                     (match (exp.dw.iceberg_ext/dw-iceberg-apply-transform-i64 (exp.dw.iceberg_ext/IcePartMonth) 19723)
+                       ((result/Ok m) (fx= m 648)) ((result/Err _) nil))
+                     (match (exp.dw.iceberg_ext/dw-iceberg-apply-transform-i64 (exp.dw.iceberg_ext/IcePartTruncate 10) -1)
+                       ((result/Ok v) (fx= v -10)) ((result/Err _) nil))
+                     (match (exp.dw.iceberg_ext/dw-iceberg-apply-transform-i64 (exp.dw.iceberg_ext/IcePartTruncate 10) 1)
+                       ((result/Ok v) (fx= v 0)) ((result/Err _) nil))
+                     (match (exp.dw.iceberg_ext/dw-iceberg-parse-transform "bucket[16]")
+                       ((result/Ok tf) (equal (exp.dw.iceberg_ext/dw-iceberg-fmt-transform tf) "bucket[16]"))
+                       ((result/Err _) nil))
+                     (result/err-p (exp.dw.iceberg_ext/dw-iceberg-parse-transform "bucket[0]"))))
+         ;; 3. Partition pruning
+         (pf1 (exp.dw.iceberg_ext/make-dwicepartfile "data/y54.parquet" (map-put (make-map) "yr" "54")))
+         (pf2 (exp.dw.iceberg_ext/make-dwicepartfile "data/y55.parquet" (map-put (make-map) "yr" "55")))
+         (pr-ok (match (exp.dw.iceberg_ext/dw-iceberg-prune-files
+                         (pvec-push (pvec-push (pvec-empty) pf1) pf2)
+                         "yr" (exp.dw.iceberg_ext/IcePartYear) (exp.dw.schema/DwValI64 19723))
+                  ((result/Ok kept) (and (fx= (pvec-len kept) 1)
+                                         (equal (exp.dw.iceberg_ext/dwicepartfile-path (pvec-ref kept 0)) "data/y54.parquet")))
+                  ((result/Err _) nil)))
+         ;; 4. Merge-on-Read positional (del_seq >= data_seq) & multi-column AND equality (del_seq > data_seq) deletes!
+         ;;    data_seq = 5:
+         ;;      - pos-del(pos=0, seq=5 == data_seq!) APPLIES (HIGH-1 regression!)
+         ;;      - eq-del(col0=20, seq=5 == data_seq) DOES NOT APPLY (seq <= data_seq!)
+         ;;      - multi-col eq-del((col0=30 AND col1=99), seq=7) DOES NOT delete (30, 1), DOES delete (30, 99)!
+         (rows (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 1)))
+                     (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValI64 1)))
+                     (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 30) (exp.dw.schema/DwValI64 1)))
+                     (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 30) (exp.dw.schema/DwValI64 99)))))
+         (pdels (pvec-push (pvec-empty) (exp.dw.iceberg_ext/make-dwiceposdelete "data/p0.parquet" 0 5)))
+         (ed1 (exp.dw.iceberg_ext/dw-iceberg-make-eq-del-1 0 (exp.dw.schema/DwValI64 20) 5))
+         (ed2 (exp.dw.iceberg_ext/make-dwiceeqdelete
+                (pvec-push (pvec-push (pvec-empty) 0) 1)
+                (pvec-push (pvec-push (pvec-empty) (exp.dw.schema/DwValI64 30)) (exp.dw.schema/DwValI64 99)) 7))
+         (edels (pvec-push (pvec-push (pvec-empty) ed1) ed2))
+         (surv (exp.dw.iceberg_ext/dw-iceberg-apply-deletes "data/p0.parquet" 5 rows pdels edels))
+         (del-ok (and (fx= (len surv) 2)
+                      (exp.dw.schema/dw-val-eq (pvec-ref (car surv) 0) (exp.dw.schema/DwValI64 20))
+                      (exp.dw.schema/dw-val-eq (pvec-ref (car (cdr surv)) 0) (exp.dw.schema/DwValI64 30))))
+         ;; 4b. UTF-8 multi-byte code-point truncate[2] ("h" + 0xC3 0xA9 + "llo" -> 3-byte "hé", never splits UTF-8!)
+         (u-ec (cat (sub (bytes-u32 195) 0 1) (sub (bytes-u32 169) 0 1)))
+         (utf8-ok (match (exp.dw.iceberg_ext/dw-iceberg-apply-transform-str (exp.dw.iceberg_ext/IcePartTruncate 2) (cat "h" u-ec "llo"))
+                    ((result/Ok st) (equal st (cat "h" u-ec)))
+                    ((result/Err _) nil)))
+         ;; 5. Iceberg REST Catalog config & CAS commit parser (incl. 64-bit timestamp snapshot IDs, null expected, duplicate key reject)
+         (rest-ok (and (fx> (len (exp.dw.iceberg_ext/dw-iceberg-rest-encode-config "warehouse")) 20)
+                       (match (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                "{\"expected-snapshot-id\": null, \"snapshot-id\": 1796566370123, \"manifest-list\": \"metadata/snap-1796566370123.json\"}")
+                         ((result/Ok cm) (and (fx= (exp.dw.iceberg_ext/dwicerestcommit-expected-snap-id cm) -1)
+                                              (fx= (exp.dw.iceberg_ext/dwicerestcommit-new-snap-id cm) 1796566370123)
+                                              (equal (exp.dw.iceberg_ext/dwicerestcommit-manifest-path cm) "metadata/snap-1796566370123.json")))
+                         ((result/Err _) nil))
+                       (result/err-p (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                       "{\"expected-snapshot-id\": 1, \"snapshot-id\": 2, \"snapshot-id\": 3, \"manifest-list\": \"metadata/a.json\"}"))
+                       (result/err-p (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                       "{\"expected-snapshot-id\": 1e18, \"snapshot-id\": 2, \"manifest-list\": \"metadata/a.json\"}"))
+                       (result/err-p (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                       "{\"expected-snapshot-id\": nullx, \"snapshot-id\": 2, \"manifest-list\": \"metadata/a.json\"}"))
+                       (result/err-p (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                       "{\"expected-snapshot-id\": 1, \"snapshot-id\": 2, \"manifest-list\": \"metadata/\\u0041.json\"}"))
+                       (result/err-p (exp.dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
+                                       "{\"expected-snapshot-id\": 1, \"snapshot-id\": 2, \"manifest-list\": \"../escape.json\"}"))))
+         ;; 6. External Disk-Spilling Grace Hash-Join (200x100 across 8 exclusive O_EXCL|O_NOFOLLOW files -> 0 leftovers!)
+         (spdir (cat "/tmp/dw_w6d_sp_" (str (fxand (sys-time-ns) 1048575))))
+         (_mkd (xa-try (lambda () (sys-mkdir spdir))))
+         (lpr (w6d-fill-join-lp 0 200 (i64-vec-make 200 0) (f64-vec-make 200 0.0)))
+         (rpr (w6d-fill-join-lp 0 100 (i64-vec-make 100 0) (f64-vec-make 100 0.0)))
+         (gj-ok (match (exp.dw.exec_spill/dw-spill-grace-hash-join-i64-f64 spdir 8 (car lpr) (cdr lpr) (car rpr) (cdr rpr))
+                  ((result/Ok pr) (and (fx= (car pr) 400) (f64= (cdr pr) 1600.0)))
+                  ((result/Err _) nil)))
+         ;; 7. External Disk-Spilling K-Way Merge-Sort (500 ints across 16 sorted runs -> 0 files left in spdir!)
+         (raw-ks (w6d-fill-rev-lp 0 500 (i64-vec-make 500 0)))
+         (ms-ok (match (exp.dw.exec_spill/dw-spill-merge-sort-i64 spdir 32 raw-ks)
+                  ((result/Ok sv)
+                   (and (fx= (i64-vec-len sv) 500)
+                        (w6d-is-sorted-lp sv 0 500)
+                        (null (sys-readdir spdir))))
+                  ((result/Err _) nil)))
+         ;; 8. Spill CRC32C corruption, path traversal, and O_EXCL existing-file rejection!
+         (ctbl (exp.dw.format/dw-crc32c-make-table))
+         (sp-raw (exp.dw.exec_spill/dw-spill-encode-i64-run ctbl (i64-vec-make 4 7)))
+         (sp-bad (fuzz-flip-byte sp-raw 18 1))
+         (ex-f (cat spdir "/existing.alnsp"))
+         (ex-ok (match (exp.dw.exec_spill/dw-spill-write-excl ex-f "ok")
+                  ((result/Err _) nil)
+                  ((result/Ok _)
+                   (let* ((rej (result/err-p (exp.dw.exec_spill/dw-spill-write-excl ex-f "clobber")))
+                          (kept (equal (read-file ex-f) "ok"))
+                          (_u (xa-try (lambda () (sys-unlink ex-f)))))
+                     (and rej kept (null (sys-readdir spdir)))))))
+         (crc-ok (and ex-ok
+                      (result/err-p (exp.dw.exec_spill/dw-spill-decode-i64-run ctbl sp-bad))
+                      (result/err-p (exp.dw.exec_spill/dw-spill-merge-sort-i64 "/tmp/../etc" 32 raw-ks)))))
+    (check "w6d-iceberg-ext-and-spill" (and mm3-ok tf-ok pr-ok del-ok utf8-ok rest-ok gj-ok ms-ok crc-ok))))
+
+;; Run all M1a..M3 + Wave 5A..5E + Wave 6A..6D verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1883,6 +2006,7 @@
          (p18 (test-w5e-wire-parser-fuzzer))
          (p19 (test-w6a-sql-engine))
          (p20 (test-w6c-pgwire-codec))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 p20)))))))))))))))))))))
-    (print "ALIEN-DW M1a-W6C TEST SUITE:" tot "/ 20 PASS")
-    (if (fx= tot 20) 0 1)))
+         (p21 (test-w6d-iceberg-ext-and-spill))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 (fx+ p13 (fx+ p14 (fx+ p15 (fx+ p16 (fx+ p17 (fx+ p18 (fx+ p19 (fx+ p20 p21))))))))))))))))))))))
+    (print "ALIEN-DW M1a-W6D TEST SUITE:" tot "/ 21 PASS")
+    (if (fx= tot 21) 0 1)))

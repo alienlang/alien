@@ -104,9 +104,21 @@
     "  const large = {...boot.state, fs: {'/tmp/sample': 'x'.repeat(1048576)}};\n"
     "  rejectState(TE.encode(JSON.stringify({state: large, cmd: 'status'})), 'snapshot size budget');\n"
     "  assert(step('status').out.startsWith('AlienOS'), 'instance recovers after malformed request');\n"
+    "  // 7. SDK apps written only against exp.os, run inside the compiled Wasm over the AlienOS driver\n"
+    "  assert(step('run app-cat').out.includes('LAUNCH DENIED: ERR_STALE'), 'revoke-obj o1 earlier must deny the launch');\n"
+    "  step('reset');\n"
+    "  const ap = step('apps').out;\n"
+    "  assert(ap.includes('app-cat') && ap.includes('app-pipe') && ap.includes('app-monitor'), ap);\n"
+    "  const ca = step('run app-cat').out;\n"
+    "  assert(ca.includes('[exit 0]') && ca.includes('ERR_RIGHTS') && ca.includes('ERR_PATH') && ca.includes('Welcome'), ca);\n"
+    "  const pp = step('run app-pipe wasm-msg').out;\n"
+    "  assert(pp.includes('[exit 0]') && pp.includes('received') && pp.includes('wasm-msg') && pp.includes('ERR_MOVED'), pp);\n"
+    "  const mo = step('run app-monitor 7').out;\n"
+    "  assert(mo.includes('[exit 0]') && mo.includes('after: yes'), mo);\n"
+    "  assert(step('run app-nope').out.includes('ERR_ARG'));\n"
     "  const html = fs.readFileSync(htmlPath, 'utf8');\n"
     "  assert(html.includes('__ALIEN_OS_WASM_B64__') && html.includes('os_boot_json'));\n"
-    "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B, resize-idempotent, standalone HTML verified)');\n"
+    "  console.log('[PASS] AlienOS live wasm32-web E2E passed (wasm=' + raw.length + ' B, resize-idempotent, SDK apps, standalone HTML verified)');\n"
     "})().catch(e => { console.error(e); process.exit(1); });\n"))
 
 ;; Build the Wasm bundle into a temp scratch dir and run the Node.js E2E test against the live `.wasm`.

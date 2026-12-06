@@ -4359,13 +4359,21 @@ xa_air_rt_w2p_lock_part_15() ->
                     [plen, i64, ['and', fl, 4294967295]],
                     [beg, i64, ['+', msg, 24]],
                     ['end', i64, ['+', beg, plen]],
-                    [cst, i64, ['ptr->i64', [alloca, 32]]],
-                    [cp, ptr, ['i64->ptr', cst]]
+                    [cst, i64, ['ptr->i64', [alloca, 32]]]
                 ],
-                [store, i64, cp, 0, beg],
-                [store, i64, cp, 8, 'end'],
-                [store, i64, cp, 16, 1],
-                [store, i64, cp, 24, is_rem],
+                [
+                    'if',
+                    ['and', ['==', is_rem, 0], ['!=', ['and', fl, [shl, 1, 60]], 0]],
+                    ['call-void', "rt_w2p_hold_gc_pressure"]
+                ],
+                [
+                    'let',
+                    [[cp, ptr, ['i64->ptr', cst]]],
+                    [store, i64, cp, 0, beg],
+                    [store, i64, cp, 8, 'end'],
+                    [store, i64, cp, 16, 1],
+                    [store, i64, cp, 24, is_rem]
+                ],
                 [
                     'let*',
                     [

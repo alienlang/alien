@@ -484,15 +484,16 @@
       p
       (let* ((x0r (f64 (i32-vec-ref xs c0))) (y0r (f64 (i32-vec-ref ys c0)))
              (x0 (m/mat-apply-x mt x0r y0r)) (y0 (m/mat-apply-y mt x0r y0r))
-             (on0 (not (fx= (fxand (u8-vec-ref flags c0) 1) 0)))
-             (x1r (f64 (i32-vec-ref xs c1))) (y1r (f64 (i32-vec-ref ys c1)))
-             (x1 (m/mat-apply-x mt x1r y1r)) (y1 (m/mat-apply-y mt x1r y1r))
-             (on1 (not (fx= (fxand (u8-vec-ref flags c1) 1) 0))))
-        (cond
-          (on0 (emit-contour-pts xs ys flags mt (fx+ c0 1) c1 x0 y0 nil 0.0 0.0 (rp/path-move-to p x0 y0)))
-          (on1 (emit-contour-pts xs ys flags mt c0 (fx- c1 1) x1 y1 nil 0.0 0.0 (rp/path-move-to p x1 y1)))
-          (t (let ((mx (f64* 0.5 (f64+ x0 x1))) (my (f64* 0.5 (f64+ y0 y1))))
-               (emit-contour-pts xs ys flags mt c0 c1 mx my nil 0.0 0.0 (rp/path-move-to p mx my))))))))
+             (on0 (not (fx= (fxand (u8-vec-ref flags c0) 1) 0))))
+        (if on0
+          (emit-contour-pts xs ys flags mt (fx+ c0 1) c1 x0 y0 nil 0.0 0.0 (rp/path-move-to p x0 y0))
+          (let* ((x1r (f64 (i32-vec-ref xs c1))) (y1r (f64 (i32-vec-ref ys c1)))
+                 (x1 (m/mat-apply-x mt x1r y1r)) (y1 (m/mat-apply-y mt x1r y1r))
+                 (on1 (not (fx= (fxand (u8-vec-ref flags c1) 1) 0))))
+            (if on1
+              (emit-contour-pts xs ys flags mt c0 (fx- c1 1) x1 y1 nil 0.0 0.0 (rp/path-move-to p x1 y1))
+              (let ((mx (f64* 0.5 (f64+ x0 x1))) (my (f64* 0.5 (f64+ y0 y1))))
+                (emit-contour-pts xs ys flags mt c0 c1 mx my nil 0.0 0.0 (rp/path-move-to p mx my)))))))))
 
   ;; Emits all contours 0..nc-1 of a simple glyph onto p.
   (def- emit-contours ((end-pts i32-vec) (xs i32-vec) (ys i32-vec) (flags u8-vec)

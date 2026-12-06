@@ -1740,23 +1740,28 @@
                        (xa-be-wasm-data-pass2 (cdr ins) np amap mc (xa-be-wasm-repeat 0 (fx- np pos) acc))))
         (t (error (cat "xa-be-wasm: unsupported data IR op " (str op))))))))
 
-;; Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes.
-(def xa-be-wasm-segments (bs pos cur cur-start zrun acc)
+;; Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit.
+(def xa-be-wasm-segments (bs pos)
+  (xa-be-wasm-segments-loop bs pos nil 0 0 100000 nil))
+
+;; Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+;; Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+(def xa-be-wasm-segments-loop (bs pos cur cur-start zrun remaining acc)
   (cond
     ((null bs)
      (reverse (if (null cur) acc (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc))))
     ((fx= (car bs) 0)
      (cond
        ((null cur)
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil cur-start 0 acc))
-       ((fx>= (fx+ zrun 1) 64)
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) nil 0 0
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil cur-start 0 remaining acc))
+       ((and (fx> remaining 1) (fx>= (fx+ zrun 1) 16))
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil 0 0 (fx- remaining 1)
           (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc)))
        (t
-        (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) acc))))
+        (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) remaining acc))))
     (t (if (null cur)
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (list (car bs)) pos 0 acc)
-         (xa-be-wasm-segments (cdr bs) (fx+ pos 1) (cons (car bs) cur) cur-start 0 acc)))))
+         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (list (car bs)) pos 0 remaining acc)
+         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (cons (car bs) cur) cur-start 0 remaining acc)))))
 
 ;; Drop the first n elements of a list.
 (def xa-be-wasm-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-be-wasm-drop-n (cdr xs) (fx- n 1))))
@@ -1940,6 +1945,10 @@
 (def xa-be-wasm-gen-exports (exps mc acc)
   (if (null exps) (reverse acc) (xa-be-wasm-gen-exports (cdr exps) mc (cons (xa-be-wasm-gen-export (car exps) mc) acc))))
 
+;; Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize.
+(def xa-be-wasm-user-data (cmod)
+  (xa-norm-insts (xa-build-user-data-opts cmod nil nil)))
+
 ;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 ;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
 (def xa-be-wasm-rt-data (bclo-refs)
@@ -2021,7 +2030,7 @@
          (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
                  (xa-be-wasm-lbl-map fn-lbl-map (map-keys fn-lbl-map) (put (map) "xa_init_program" "xa_init_program"))))
          (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data bclo-refs1)))
-         (dlbls (xa-be-wasm-data-lbls (xa-norm-insts (xa-build-user-data cmod1))
+         (dlbls (xa-be-wasm-data-lbls (xa-be-wasm-user-data cmod1)
                   (xa-be-wasm-data-lbls rtdata0 (xa-be-wasm-data-lbls (xa-be-wasm-own-data) (map)))))
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
@@ -2046,7 +2055,7 @@
                                              (str helpers-n))))))
          ;; static data layout (may allocate more closure thunks for code labels in data)
          (cm3 (get mc3 "cmod"))
-         (udata (xa-norm-insts (xa-build-user-data cm3)))
+         (udata (xa-be-wasm-user-data cm3))
          (rtdata (xa-norm-insts (xa-be-wasm-rt-data bclo-refs1)))
          (data-all (xa-append-fast rtdata (xa-append-fast udata (xa-be-wasm-own-data))))
          (base (xa-be-wasm-data-base))
@@ -2062,7 +2071,7 @@
                  (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3 nil))
          (mc4 (cdr p2))
-         (segs (xa-be-wasm-segments (reverse (car p2)) base nil 0 0 nil))
+         (segs (xa-be-wasm-segments (reverse (car p2)) base))
          (thunks (xa-be-wasm-thunk-recs (get mc4 "thunk-ord") mc4 nil))
          (all-recs (xa-append-fast (reverse (car cu))
                      (xa-append-fast (reverse (car cr))
@@ -2117,6 +2126,85 @@
 ;; List base, base+1, ..., base+n-1.
 (def xa-be-wasm-iota-from (base n acc)
   (if (fx<= n 0) (reverse acc) (xa-be-wasm-iota-from (fx+ base 1) (fx- n 1) (cons base acc))))
+
+;; AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch.
+(def xa-be-wasm-cfg-fixture ()
+  '(air-module WasmCfg
+     (func forward ((flag b1) (x i64) (y i64)) -> (i64)
+       (block entry ((flag b1) (x i64) (y i64))
+         (br flag (join x y) (join y x)))
+       (block join ((a i64) (b i64)) (jump (exit a b)))
+       (block exit ((c i64) (d i64)) (= (r i64) (l.sub c d)) (ret r)))
+     (func dispatch ((n i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((n i64))
+         (= (negative b1) (l.lt n (i 0)))
+         (br negative (special n) (prefix n)))
+       (block prefix ((normal i64)) (jump (head normal (i 7) (i 3))))
+       (block special ((neg i64)) (jump (head neg (i 9) (i 3))))
+       (block head ((left i64) (x i64) (y i64))
+         (= (ready b1) (l.le left (i 0)))
+         (br ready (exit x y) (dec left x y)))
+       (block dec ((remain i64) (a i64) (b i64))
+         (switch remain ((i 1) (one a b)) (default (again remain a b))))
+       (block one ((u i64) (v i64)) (jump (exit u v)))
+       (block again ((k i64) (p i64) (q i64))
+         (= (less i64) (l.sub k (i 1)))
+         (jump (head less q p)))
+       (block exit ((c i64) (d i64)) (= (r i64) (l.sub c d)) (ret r)))
+     (func entry_loop ((n i64) (s i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((n i64) (s i64))
+         (= (ready b1) (l.le n (i 0)))
+         (br ready (exit s) (step n s)))
+       (block step ((k i64) (a i64))
+         (= (less i64) (l.sub k (i 1)))
+         (= (sum i64) (l.add a k))
+         (jump (entry less sum)))
+       (block exit ((r i64)) (ret r)))))
+
+;; Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs.
+(def xa-be-wasm-opt-fixture-fn (fn type-i expect-labels expect-dispatch)
+  (let* ((mc (put (map) "nogc" (map)))
+         (fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (r (xa-be-wasm-emit-body fn fx mc))
+         (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+         (pp (xa-obj-wasm-pp-body (reverse (car r)) (xa-list-len pv) (reverse (get fx "ltypes")) (list 126) 0)))
+    (if (and (eq (get fx "nlabels") expect-labels) (equal (get fx "dispatch-depths") expect-dispatch))
+      (list type-i (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (map) (nth 3 pp) nil))
+      (error (cat "wasm cfg fixture: incorrect label plan for " (xa-air-fn-name fn))))))
+
+;; Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine.
+(def xa-be-wasm-opt-fixture-bytes ()
+  (let* ((parsed (xa-air-parse-mod (xa-be-wasm-cfg-fixture)))
+         (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (check (xa-air-verify-mod-opts m t))
+         (fs (if (car check) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 check) ""))))
+         (short (cons 5 (xa-be-wasm-repeat 0 15 (list 9))))
+         (data (list 0 0))
+         (long (xa-append-fast short (xa-be-wasm-repeat 0 16 (list 7))))
+         (bs (xa-append-fast data (xa-append-fast long (list 0 0 0))))
+         (segments (xa-be-wasm-segments bs 4096))
+         (limited (xa-be-wasm-segments-loop bs 4096 nil 0 0 1 nil)))
+    (if (not (and (equal segments (list (list 4098 short) (list 4131 (list 7))))
+                  (equal limited (list (list 4098 long)))))
+      (error "wasm zero-run fixture: unexpected segment offsets, bytes or count")
+      (xa-obj-wasm-emit
+        (list (cons 'types (list (list (list 127 126 126) (list 126)) (list (list 126) (list 126))
+                                 (list (list 126 126) (list 126))))
+              (cons 'funcs (list (xa-be-wasm-opt-fixture-fn (nth 0 fs) 0 0 nil)
+                                 (xa-be-wasm-opt-fixture-fn (nth 1 fs) 1 5 (list 0 2))
+                                 (xa-be-wasm-opt-fixture-fn (nth 2 fs) 2 1 nil)))
+              (cons 'memory (list 1 1))
+              (cons 'datas segments)
+              (cons 'globals (xa-be-wasm-globals 61440 0 0))
+              (cons 'exports (list (list "forward" 0 0) (list "dispatch" 0 1) (list "entry_loop" 0 2) (list "memory" 2 0))))))))
+
+;; Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
+(def xa-be-wasm-opt-selftest-cli () (!io !fs)
+  (let ((av (xa-obj-cli-after-dd (sys-argv))))
+    (xa-obj-write-file (car av) (xa-be-wasm-opt-fixture-bytes))
+    0))
 
 ;; Global declarations (indices match xa-be-wasm-g-*).
 (def xa-be-wasm-globals (memlim ffi-base ffi-limit)

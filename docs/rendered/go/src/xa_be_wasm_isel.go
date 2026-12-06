@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2559,27 +2559,55 @@ func xaBeWasmPro(fx any, mc any, acc any) any {
 	}
 }
 
-// Assign block-parameter locals from jump arguments (stack-based parallel copy) and branch to the target.
-func xaBeWasmEdge(bref any, bi any, d any, fx any, mc any, acc any) any {
-	name := xaAirVOpArg1(bref)
-	eargs := xaAirVOpArg2(bref)
-	j := alGet(alGet(fx, "bidx"), name)
+// Index of an edge target in the emitted block order.
+func xaBeWasmEdgeIdx(bref any, fx any) any {
+	return alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref))
+}
+
+// Number of structured labels already closed upon entering b.
+func xaBeWasmLabelLevel(fx any, b any) any {
+	return alGet(alGet(fx, "label-levels"), b)
+}
+
+// Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+func xaBeWasmFwdDepth(bi any, j any, d any, fx any) any {
+	level := xaBeWasmLabelLevel(fx, j)
+	if (level <= xaBeWasmLabelLevel(fx, alWrap((j - 1)))) {
+		panic("xa-be-wasm: missing forward branch label")
+	} else {
+		return alWrap((alWrap((alWrap((level - xaBeWasmLabelLevel(fx, bi))) - 1)) + d))
+	}
+}
+
+// Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+func xaBeWasmEdgeCopy(bref any, j any, fx any, mc any, acc any) any {
 	params := alGet(alGet(fx, "bparams"), j)
-	r := xaBeWasmEdgePush(eargs, params, fx, mc, acc)
-	a1 := xaBeWasmEdgePop(reverse(params), fx, alHead(r))
-	nb := alGet(fx, "nb")
+	r := xaBeWasmEdgePush(xaAirVOpArg2(bref), params, fx, mc, acc)
+	return alCons(xaBeWasmEdgePop(reverse(params), fx, alHead(r)), alTail(r))
+}
+
+// Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
+func xaBeWasmEdge(bref any, bi any, d any, fx any, mc any, acc any) any {
+	j := xaBeWasmEdgeIdx(bref, fx)
+	r := xaBeWasmEdgeCopy(bref, j, fx, mc, acc)
+	a1 := alHead(r)
 	return alCons(func() any {
 		if ((j == alWrap((bi + 1))) && (d == 0)) {
 			return a1
 		} else if (j > bi) {
-			return xaObjWasmBr(alWrap((alWrap((alWrap((j - bi)) - 1)) + d)), a1)
+			return xaObjWasmBr(xaBeWasmFwdDepth(bi, j, d, fx), a1)
 		} else {
-			__th_1 := a1
-			__th_2 := xaObjWasmI32Const(j, __th_1)
-			__th_3 := xaObjWasmLocalSet(alGet(fx, "tpc"), __th_2)
-			return xaObjWasmBr(alWrap((alWrap((alWrap((nb - 1)) - bi)) + d)), __th_3)
+			return xaBeWasmBackEdge(bi, j, d, fx, a1)
 		}
 	}(), alTail(r))
+}
+
+// Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+func xaBeWasmBackEdge(bi any, j any, d any, fx any, acc any) any {
+	route := alGet(fx, "dispatch")
+	a1 := func() any { if (route == nil) { return acc }; return xaObjWasmLocalSet(alGet(fx, "tpc"), xaObjWasmI32Const(alGet(route, j), acc)) }()
+	depth := alWrap((alGet(fx, "nlabels") - xaBeWasmLabelLevel(fx, bi)))
+	return xaObjWasmBr(alWrap((depth + d)), a1)
 }
 
 // Push edge arguments converted to the target parameters' valtypes.
@@ -2603,23 +2631,53 @@ func xaBeWasmEdgePop(rparams any, fx any, acc any) any {
 	}
 }
 
-// Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+// A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
 func xaBeWasmBrifP(bref any, bi any, fx any) any {
-	return ((xaAirVOpArg2(bref) == nil) && (alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref)) > bi))
+	return ((xaAirVOpArg2(bref) == nil) && (xaBeWasmEdgeIdx(bref, fx) > alWrap((bi + 1))))
 }
 
-// Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+// Emit `br_if` to the compact label of a forward no-argument edge.
 func xaBeWasmBrif(bref any, bi any, d any, fx any, acc any) any {
-	return xaObjWasmBrIf(
-		alWrap((alWrap((alWrap((alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref)) - bi)) - 1)) + d)),
-		acc,
-	)
+	return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, xaBeWasmEdgeIdx(bref, fx), d, fx), acc)
 }
 
-// Is a block ref a no-argument fallthrough to the next block?
+// An edge to the next emitted block can fall through after assigning its arguments.
 func xaBeWasmFallP(bref any, bi any, fx any) any {
-	return ((xaAirVOpArg2(bref) == nil) &&
-		alEqual(alGet(alGet(fx, "bidx"), xaAirVOpArg1(bref)), alWrap((bi + 1))))
+	return (xaBeWasmEdgeIdx(bref, fx) == alWrap((bi + 1)))
+}
+
+// Emit a conditional arm, treating the immediate successor as fallthrough out of the `if`.
+func xaBeWasmBrArm(bref any, bi any, d any, fx any, mc any, acc any) any {
+	if alTruthy(xaBeWasmFallP(bref, bi, fx)) {
+		return xaBeWasmEdgeCopy(bref, alWrap((bi + 1)), fx, mc, acc)
+	} else {
+		return xaBeWasmEdge(bref, bi, d, fx, mc, acc)
+	}
+}
+
+// Emit a top-level conditional terminator, keeping each parallel copy inside its own arm when necessary.
+func xaBeWasmEmitBr(args any, bi any, fx any, mc any, acc any) any {
+	r0 := xaBeWasmOp(nth(0, args), 127, nil, fx, mc, acc)
+	bt := nth(1, args)
+	bf := nth(2, args)
+	tf := xaBeWasmFallP(bt, bi, fx)
+	ff := xaBeWasmFallP(bf, bi, fx)
+	if alTruthy(xaBeWasmBrifP(bt, bi, fx)) {
+		return xaBeWasmEdge(bf, bi, 0, fx, alTail(r0), xaBeWasmBrif(bt, bi, 0, fx, alHead(r0)))
+	} else if alTruthy(xaBeWasmBrifP(bf, bi, fx)) {
+		return xaBeWasmEdge(bt, bi, 0, fx, alTail(r0), xaBeWasmBrif(bf, bi, 0, fx, alCons(69, alHead(r0))))
+	} else if (alTruthy(ff) && (xaAirVOpArg2(bf) == nil)) {
+		r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+	} else if (alTruthy(tf) && (xaAirVOpArg2(bt) == nil)) {
+		r1 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alCons(69, alHead(r0))))
+		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+	} else {
+		r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+		r2 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r1), xaObjWasmElse(alHead(r1)))
+		a1 := xaObjWasmEnd(alHead(r2))
+		return alCons(func() any { if (alTruthy(tf) || alTruthy(ff)) { return a1 }; return xaObjWasmUnreachable(a1) }(), alTail(r2))
+	}
 }
 
 // Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
@@ -2778,35 +2836,16 @@ func xaBeWasmTrapFn(kind any) any {
 	return xaBeA64TrapLabel(kind)
 }
 
-// Lower a block terminator at extra structured-nesting depth d.
-func xaBeWasmLowerTerm(tm any, bi any, d any, fx any, mc any, acc any) any {
+// Lower a block's terminator at the outer level of its structured body.
+func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 	op := alStr(xaAirTermOp(tm))
 	args := xaAirTermArgs(tm)
 	if alEqual(op, "jump") {
-		return xaBeWasmEdge(alHead(args), bi, d, fx, mc, acc)
+		return xaBeWasmEdge(alHead(args), bi, 0, fx, mc, acc)
 	} else if alEqual(op, "br") {
-		r0 := xaBeWasmOp(nth(0, args), 127, nil, fx, mc, acc)
-		bt := nth(1, args)
-		bf := nth(2, args)
-		if ((d == 0) && alTruthy(xaBeWasmFallP(bt, bi, fx)) && alTruthy(xaBeWasmBrifP(bf, bi, fx))) {
-			return alCons(xaBeWasmBrif(bf, bi, d, fx, alCons(69, alHead(r0))), alTail(r0))
-		} else if alTruthy(xaBeWasmBrifP(bt, bi, fx)) {
-			return xaBeWasmEdge(bf, bi, d, fx, alTail(r0), xaBeWasmBrif(bt, bi, d, fx, alHead(r0)))
-		} else if alTruthy(xaBeWasmBrifP(bf, bi, fx)) {
-			return xaBeWasmEdge(bt, bi, d, fx, alTail(r0), xaBeWasmBrif(bf, bi, d, fx, alCons(69, alHead(r0))))
-		} else if ((d == 0) && alTruthy(xaBeWasmFallP(bf, bi, fx))) {
-			r1 := xaBeWasmEdge(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
-			return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
-		} else if ((d == 0) && alTruthy(xaBeWasmFallP(bt, bi, fx))) {
-			r1 := xaBeWasmEdge(bf, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alCons(69, alHead(r0))))
-			return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
-		} else {
-			r1 := xaBeWasmEdge(bt, bi, alWrap((d + 1)), fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
-			r2 := xaBeWasmEdge(bf, bi, alWrap((d + 1)), fx, alTail(r1), xaObjWasmElse(alHead(r1)))
-			return alCons(xaObjWasmUnreachable(xaObjWasmEnd(alHead(r2))), alTail(r2))
-		}
+		return xaBeWasmEmitBr(args, bi, fx, mc, acc)
 	} else if alEqual(op, "switch") {
-		return xaBeWasmEmitSwitch(args, bi, d, fx, mc, acc)
+		return xaBeWasmEmitSwitch(args, bi, 0, fx, mc, acc)
 	} else if alEqual(op, "ret") {
 		return xaBeWasmEmitRet(args, fx, mc, acc)
 	} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
@@ -3267,28 +3306,6 @@ func xaBeWasmScanInsts(insts any, i any, n any, mc any, s any, r any, am any, fp
 	}
 }
 
-// Does any block have a backward (or self) edge in block order?
-func xaBeWasmHasBackP(infos any, i any, n any) any {
-	if (i >= n) {
-		return nil
-	} else if alTruthy(xaBeWasmAnyLe(nth(0, alGet(infos, i)), i)) {
-		return true
-	} else {
-		return xaBeWasmHasBackP(infos, alWrap((i + 1)), n)
-	}
-}
-
-// Is any element <= i?
-func xaBeWasmAnyLe(xs any, i any) any {
-	if (xs == nil) {
-		return nil
-	} else if (alHead(xs) <= i) {
-		return true
-	} else {
-		return xaBeWasmAnyLe(alTail(xs), i)
-	}
-}
-
 // Map block index -> parameter names (entry block uses its own parameter names, aliased to function params).
 func xaBeWasmBparams(blks any, i any, n any, m any) any {
 	if (i >= n) {
@@ -3300,6 +3317,74 @@ func xaBeWasmBparams(blks any, i any, n any, m any) any {
 			n,
 			alPut(m, i, xaBeWasmParamNames(xaAirBlkParams(xaAirVBlkAt(blks, i)), nil)),
 		)
+	}
+}
+
+// Mark forward targets that need a label and backward targets that need a dispatcher case, excluding entry.
+func xaBeWasmLabelTargets(succs any, i any, minJ any, marks any, back any) any {
+	if (succs == nil) {
+		return alCons(marks, back)
+	} else {
+		j := alHead(succs)
+		if (j <= i) {
+			return xaBeWasmLabelTargets(
+				alTail(succs),
+				i,
+				minJ,
+				func() any { if (j == 0) { return marks }; return alPut(marks, j, true) }(),
+				alPut(back, j, true),
+			)
+		} else if (j >= minJ) {
+			return xaBeWasmLabelTargets(alTail(succs), i, minJ, alPut(marks, j, true), back)
+		} else {
+			return xaBeWasmLabelTargets(alTail(succs), i, minJ, marks, back)
+		}
+	}
+}
+
+// Ignore normal fallthroughs. An immediate successor of a switch can still be the target of a nested arm.
+func xaBeWasmLabelMarks(blks any, infos any, i any, n any, layout any) any {
+	if (i >= n) {
+		return layout
+	} else {
+		tm := xaAirBlkTerm(xaAirVBlkAt(blks, i))
+		minJ := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "switch")) { return alWrap((i + 1)) }; return alWrap((i + 2)) }()
+		return xaBeWasmLabelMarks(
+			blks,
+			infos,
+			alWrap((i + 1)),
+			n,
+			xaBeWasmLabelTargets(nth(0, alGet(infos, i)), i, minJ, alHead(layout), alTail(layout)),
+		)
+	}
+}
+
+// Map each block to the prefix count of used labels through its entry.
+func xaBeWasmLabelLevels(marks any, i any, n any, level any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		level1 := func() any { if (alGet(marks, i) == nil) { return level }; return alWrap((level + 1)) }()
+		return xaBeWasmLabelLevels(marks, alWrap((i + 1)), n, level1, alPut(acc, i, level1))
+	}
+}
+
+// Assign compact PCs to actual backward targets. The extra innermost block gives entry label depth 0.
+func xaBeWasmDispatchPlan(back any, levels any, i any, n any, pc any, routes any, depths any) any {
+	if (i >= n) {
+		return alCons(routes, reverse(depths))
+	} else if ((i == 0) || (!(alGet(back, i) == nil))) {
+		return xaBeWasmDispatchPlan(
+			back,
+			levels,
+			alWrap((i + 1)),
+			n,
+			alWrap((pc + 1)),
+			alPut(routes, i, pc),
+			alCons(alGet(levels, i), depths),
+		)
+	} else {
+		return xaBeWasmDispatchPlan(back, levels, alWrap((i + 1)), n, pc, routes, depths)
 	}
 }
 
@@ -3316,6 +3401,11 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	next := nth(2, al)
 	cfg := xaBeWasmCfgInfo(blks, valtbl)
 	infos := nth(2, cfg)
+	layout := xaBeWasmLabelMarks(blks, infos, 0, nb, alCons(map[any]any{}, map[any]any{}))
+	levels := xaBeWasmLabelLevels(alHead(layout), 0, nb, 0, map[any]any{})
+	back := alTail(layout)
+	entryOnly := alEq(alLen(back), func() any { if (alGet(back, 0) == nil) { return 0 }; return 1 }())
+	dispatch := func() any { if alTruthy(entryOnly) { return nil }; return xaBeWasmDispatchPlan(back, levels, 0, nb, 0, map[any]any{}, nil) }()
 	livein := xaBeWasmLiveFix(infos, map[any]any{}, nb)
 	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, valtbl, alGet(mc, "nogc"), map[any]any{})
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
@@ -3363,12 +3453,16 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_29 := xaBeWasmMput("bidx", nth(1, cfg), __th_28)
 	__th_30 := xaBeWasmMput("bparams", xaBeWasmBparams(blks, 0, nb, map[any]any{}), __th_29)
 	__th_31 := xaBeWasmMput("nb", nb, __th_30)
-	__th_32 := xaBeWasmMput("back", xaBeWasmHasBackP(infos, 0, nb), __th_31)
-	__th_33 := xaBeWasmMput("res", xaBeWasmResVts(rets), __th_32)
-	__th_34 := xaBeWasmMput("rets", rets, __th_33)
-	__th_35 := xaBeWasmMput("dm", dm, __th_34)
-	__th_36 := xaBeWasmMput("flm", flm, __th_35)
-	return xaBeWasmMput("rt-p", rtP, __th_36)
+	__th_32 := xaBeWasmMput("back", (alLen(back) > 0), __th_31)
+	__th_33 := xaBeWasmMput("dispatch", alHead(dispatch), __th_32)
+	__th_34 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_33)
+	__th_35 := xaBeWasmMput("label-levels", levels, __th_34)
+	__th_36 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_35)
+	__th_37 := xaBeWasmMput("res", xaBeWasmResVts(rets), __th_36)
+	__th_38 := xaBeWasmMput("rets", rets, __th_37)
+	__th_39 := xaBeWasmMput("dm", dm, __th_38)
+	__th_40 := xaBeWasmMput("flm", flm, __th_39)
+	return xaBeWasmMput("rt-p", rtP, __th_40)
 }
 
 // Emit one block's instructions and terminator.
@@ -3379,7 +3473,7 @@ func xaBeWasmEmitBlk(b any, bi any, fx any, mc any, acc any) any {
 	if (tm == nil) {
 		return alCons(xaObjWasmUnreachable(alHead(r)), alTail(r))
 	} else {
-		return xaBeWasmLowerTerm(tm, bi, 0, fx, alTail(r), alHead(r))
+		return xaBeWasmLowerTerm(tm, bi, fx, alTail(r), alHead(r))
 	}
 }
 
@@ -3393,13 +3487,14 @@ func xaBeWasmEmitInsts(insts any, i any, n any, bi any, fx any, mc any, acc any)
 	}
 }
 
-// Emit all blocks in order, closing one structured block label after each.
+// Emit all blocks in order, closing a Wasm label only when the next block has one.
 func xaBeWasmEmitBlks(blks any, i any, n any, fx any, mc any, acc any) any {
 	if (i >= n) {
 		return alCons(acc, mc)
 	} else {
 		r := xaBeWasmEmitBlk(xaAirVBlkAt(blks, i), i, fx, mc, acc)
-		a1 := func() any { if (i < alWrap((n - 1))) { return xaObjWasmEnd(alHead(r)) }; return alHead(r) }()
+		close_2 := ((i < alWrap((n - 1))) && (xaBeWasmLabelLevel(fx, i) < xaBeWasmLabelLevel(fx, alWrap((i + 1)))))
+		a1 := func() any { if alTruthy(close_2) { return xaObjWasmEnd(alHead(r)) }; return alHead(r) }()
 		return xaBeWasmEmitBlks(blks, alWrap((i + 1)), n, fx, alTail(r), a1)
 	}
 }
@@ -3410,15 +3505,6 @@ func xaBeWasmOpenBlocks(k any, acc any) any {
 		return acc
 	} else {
 		return xaBeWasmOpenBlocks(alWrap((k - 1)), xaObjWasmBlock(64, acc))
-	}
-}
-
-// Ascending list 0..n-1.
-func xaBeWasmIota(n any, acc any) any {
-	if (n <= 0) {
-		return acc
-	} else {
-		return xaBeWasmIota(alWrap((n - 1)), alCons(alWrap((n - 1)), acc))
 	}
 }
 
@@ -3454,31 +3540,32 @@ func xaBeWasmAllocPro(nm any, mc any, acc any) any {
 	}
 }
 
+// Enter the loop's first block or the block selected by a previously taken backward edge.
+func xaBeWasmEmitDispatch(fx any, acc any) any {
+	depths := alGet(fx, "dispatch-depths")
+	if (depths == nil) {
+		return acc
+	} else {
+		__th_1 := acc
+		__th_2 := xaObjWasmBlock(64, __th_1)
+		__th_3 := xaObjWasmLocalGet(alGet(fx, "tpc"), __th_2)
+		__th_4 := xaObjWasmBrTable(depths, 0, __th_3)
+		return xaObjWasmEnd(__th_4)
+	}
+}
+
 // Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
 func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 	blks := xaAirFnBlocks(fn)
-	nb := alGet(fx, "nb")
 	a0 := xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, nil))
 	back := alGet(fx, "back")
-	if (nb == 1) {
-		r := xaBeWasmEmitBlk(xaAirVBlkAt(blks, 0), 0, fx, mc, a0)
-		return alCons(xaObjWasmUnreachable(alHead(r)), alTail(r))
-	} else if alTruthy(back) {
-		a1 := func() any {
-			__th_1 := a0
-			__th_2 := xaObjWasmLoop(64, __th_1)
-			__th_3 := xaBeWasmOpenBlocks(nb, __th_2)
-			__th_4 := xaObjWasmLocalGet(alGet(fx, "tpc"), __th_3)
-			__th_5 := xaObjWasmBrTable(xaBeWasmIota(nb, nil), 0, __th_4)
-			return xaObjWasmEnd(__th_5)
-		}()
-		r := xaBeWasmEmitBlks(blks, 0, nb, fx, mc, a1)
-		return alCons(xaObjWasmUnreachable(xaObjWasmEnd(alHead(r))), alTail(r))
-	} else {
-		a1 := xaBeWasmOpenBlocks(alWrap((nb - 1)), a0)
-		r := xaBeWasmEmitBlks(blks, 0, nb, fx, mc, a1)
-		return alCons(xaObjWasmUnreachable(alHead(r)), alTail(r))
-	}
+	a1 := xaBeWasmOpenBlocks(
+		alGet(fx, "nlabels"),
+		func() any { if alTruthy(back) { return xaObjWasmLoop(64, a0) }; return a0 }(),
+	)
+	r := xaBeWasmEmitBlks(blks, 0, alGet(fx, "nb"), fx, mc, xaBeWasmEmitDispatch(fx, a1))
+	a2 := func() any { if alTruthy(back) { return xaObjWasmEnd(alHead(r)) }; return alHead(r) }()
+	return alCons(xaObjWasmUnreachable(a2), alTail(r))
 }
 
 // Compile one AIR function to (list name type-params type-results locals body-rev), threading mc.

@@ -4067,7 +4067,7 @@ xa_air_rt_w2p_pool_part_17() ->
                 ],
                 [portable]
             ],
-            ['call-void', "rt_w2p_fut_drain_dead", ['tc-load', base]],
+            ['call-void', "rt_w2p_fut_gc_pressure"],
             [
                 'let*',
                 [[fp0, i64, [call, "rt_alloc", 24]], [fval, val, ['i64->val', ['or', fp0, 5]]]],
@@ -4237,10 +4237,60 @@ xa_air_rt_w2p_pool_part_17() ->
         ]
     ].
 
-%% Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_can_cache .. rt_w2p_fut_cache_and_free (2 routines).
+%% Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_gc_pressure .. rt_w2p_fut_cache_and_free (4 routines).
 % local
 xa_air_rt_w2p_pool_part_18() ->
     [
+        [
+            routine,
+            "rt_w2p_fut_gc_pressure",
+            nil,
+            '->',
+            nil,
+            [
+                'let',
+                [
+                    [tab, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69720]], 0]],
+                    [sb, i64, ['tc-load', sandbox]]
+                ],
+                ['if', ['==', tab, 0], [ret]],
+                [
+                    'let',
+                    [[flen, i64, [load, i64, ['i64->ptr', tab], 8]], [fhd, i64, [load, i64, ['i64->ptr', tab], 24]]],
+                    [
+                        'if',
+                        ['and', ['!=', sb, 1], ['!=', sb, 2], ['>=', flen, 64], ['>=', flen, [shl, [shr, fhd, 32], 1]]],
+                        [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+                    ]
+                ]
+            ],
+            ['call-void', "rt_w2p_fut_drain_dead", ['tc-load', base]]
+        ],
+        [
+            routine,
+            "rt_w2p_hold_gc_pressure",
+            nil,
+            '->',
+            nil,
+            [
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
+                [
+                    'if',
+                    ['and', ['!=', sb, 1], ['!=', sb, 2]],
+                    [
+                        'let',
+                        [[stats, ptr, ['i64->ptr', ['+', ['tc-load', base], 69704]]]],
+                        [
+                            'if',
+                            ['or', ['u>=', [load, i64, stats, 0], 134217728], ['u>=', [load, i64, stats, 8], 256]],
+                            [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+                        ]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_w2p_fut_gc_pressure"]
+        ],
         [
             routine,
             "rt_w2p_fut_can_cache",
