@@ -19,7 +19,8 @@
     (list (car r) (nth 2 r))))
 
 ;; W2-1: nested lifted lambdas must attribute frames to call-nested-lam, never after-lam-decoy
-(def- hide-fn (f) (vec-ref (vec f) 0))
+;; Opaque call target (the never-taken self call keeps every inliner from cloning it and folding the vector read).
+(def- hide-fn (f) (if (null f) (hide-fn (list f)) (vec-ref (vec f) 0)))
 (def- leaf-car (n x) (if (> n 0) (cons n (leaf-car (- n 1) x)) (car x)))
 (def call-nested-lam () (!dyn)
   (let ((f (hide-fn (lambda (x)

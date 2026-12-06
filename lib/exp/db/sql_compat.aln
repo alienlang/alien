@@ -19,6 +19,7 @@
   (import exp.db.sql_render :as sr)
   (import exp.db.sql_exec :as se)
   (import exp.db.sql_adv :as adv)
+  (import exp.db.sql_cidx_core :as cidx)
   (import exp.sql_parse :as p)
 
   ;; Result returned by backward-compatible SQL execution over an AlienDB snapshot or engine.
@@ -155,13 +156,13 @@
     (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
       (if (null cid) nil (w7-redir-loop (st/db-snap-all-rows snap cid) tlow))))
 
-  ;; Scan catalog rows for an "alter" or "view" entry matching tlow.
+  ;; Scan catalog rows for an "alter", "view", or "matview" entry matching tlow.
   (def- w7-redir-loop ((rows (list dbt/DbRow)) (tlow str)) -> bool
     (if (null rows) nil
       (let ((hit
               (match (dbt/dbrow-vals (car rows))
                 ((vec _ (dbt/DbText k) (dbt/DbText n) _ _)
-                 (and (or (equal k "alter") (equal k "view")) (equal (string-downcase n) tlow)))
+                 (and (or (equal k "alter") (equal k "view") (equal k "matview")) (equal (string-downcase n) tlow)))
                 (_ nil))))
         (or hit (w7-redir-loop (cdr rows) tlow)))))
 
@@ -200,13 +201,33 @@
     (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
       (if (null cid) nil (w7-views-loop (st/db-snap-all-rows snap cid) nil))))
 
-  ;; Fold "view" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
+  ;; True when s[i..n) consists solely of ASCII decimal digits.
+  (def- mv-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (mv-digits-p s (fx+ i 1) n)))))
+
+  ;; Extract the length-prefixed column-list from a matview catalog spec ("<len>:<qcols>:<query_sql>").
+  (def- matview-cols-sql ((spc str)) -> str
+    (let ((c1 (bytes-find-byte spc 0 58)))
+      (if (fx<= c1 0) "*"
+        (let ((ls (sub spc 0 c1)))
+          (if (not (mv-digits-p ls 0 (len ls))) "*"
+            (let ((v (int ls)))
+              (if (and (fixnump v) (fx>= v 0) (fx<= (fx+ (fx+ c1 1) v) (len spc)))
+                (sub spc (fx+ c1 1) (fx+ (fx+ c1 1) v))
+                "*")))))))
+
+  ;; Fold "view" and "matview" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
   (def- w7-views-loop ((rows (list dbt/DbRow)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null rows) (reverse acc)
       (w7-views-loop (cdr rows)
         (match (dbt/dbrow-vals (car rows))
-          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
-           (if (equal k "view") (cons (cons (string-downcase n) spc) acc) acc))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+           (cond
+             ((equal k "view") (cons (cons (string-downcase n) spc) acc))
+             ((equal k "matview")
+              (cons (cons (string-downcase n) (cat "SELECT " (matview-cols-sql spc) " FROM " tbl)) acc))
+             (t acc)))
           (_ acc)))))
 
   ;; Collect all views transitively referenced by idents (in catalog order), skipping any shadowed CTE names.
@@ -372,7 +393,7 @@
                                        (dbt/tableschema-cols psc) (dbt/tableschema-indexes psc)
                                        (dbt/tableschema-sync-mode psc)))))
       (cond
-        ((se/sql-hidden-table-p name) (res/Ok sdb))
+        ((and (se/sql-hidden-table-p name) (not (string-eq-at low 0 "__aliendb_mv_"))) (res/Ok sdb))
         ((fx> (st/db-snap-count snap ptid) 10000) (res/Err (dbt/DbErrRange "SQL scan exceeds 10000 rows")))
         (t
          (match (project-schema-dflts sdb sc dflts)
@@ -395,7 +416,8 @@
              (ptid (dbt/tableschema-id psc))
              (width (len (dbt/tableschema-cols psc))) (rows (st/db-snap-count snap ptid)))
         (cond
-          ((se/sql-hidden-table-p name) (project-snap-loop sdb snap (cdr tids) budget amap))
+          ((and (se/sql-hidden-table-p name) (not (string-eq-at (string-downcase name) 0 "__aliendb_mv_")))
+           (project-snap-loop sdb snap (cdr tids) budget amap))
           ((or (fx> width 2000) (fx> rows 10000) (fx> (fx* width (fx+ rows 1)) budget))
            (res/Err (dbt/DbErrRange "SQL projection exceeds row or cell limit")))
           (t
@@ -1802,61 +1824,73 @@
         ((res/Err e) (res/Err e))
         ((res/Ok _) (project-indexes-after-script tx pre-ops-len)))))
 
+  ;; Maintain any registered Wave 9 composite B+Tree indexes for DML ops staged since before.
+  (def- finish-cidx-stage ((before st/DbTxn) (r (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (match (cidx/cidx-maintain before (car pr))
+         ((res/Err e) (res/Err e))
+         ((res/Ok tx2) (res/Ok (cons tx2 (cdr pr))))))))
+
   ;; Stage SQL against the transaction snapshot, supporting UPSERT/EXPLAIN and the legacy script fallback.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
-    (let ((up (adv/sql-parse-upsert stmt-sql)))
-      (cond
-        ((not (null up))
-         (match up
-           ((res/Err e) (res/Err (dbt/DbErrSql e)))
-           ((res/Ok spec)
-            (match (adv/sql-stage-upsert tx spec params)
-              ((res/Err e) (res/Err e))
-              ((res/Ok pr)
-               (match (db-sql-validate-staged (car pr) (len (st/dbtxn-ops tx)))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok _)
-                  (let ((out (cdr pr)))
-                    (res/Ok (cons (car pr) (make-sqlcompatresult (adv/upsertout-cols out) (adv/upsertout-rows out) (adv/upsertout-changes out))))))))))))
-        ((adv/sql-explain-p stmt-sql)
-         (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
-           ((res/Err e) (res/Err e))
-           ((res/Ok qr) (res/Ok (cons tx qr)))))
-        (t
-         (match (se/sql-command stmt-sql)
-           ((res/Err (dbt/DbErrSql _)) (legacy-stage tx stmt-sql params))
-           ((res/Err e) (res/Err e))
-           ((res/Ok cmd)
-            (let ((stmt (se/sqlcommand-stmt cmd)))
-              (match stmt
-                ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
-                ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
-                ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
-                ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx stmt)))
-                ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
-                ((p/SSelect _)
-                 (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+    (finish-cidx-stage tx
+      (let ((up (adv/sql-parse-upsert stmt-sql)))
+        (cond
+          ((not (null up))
+           (match up
+             ((res/Err e) (res/Err (dbt/DbErrSql e)))
+             ((res/Ok spec)
+              (match (adv/sql-stage-upsert tx spec params)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (match (db-sql-validate-staged (car pr) (len (st/dbtxn-ops tx)))
                    ((res/Err e) (res/Err e))
-                   ((res/Ok qr) (res/Ok (cons tx qr)))))
-                (_ (legacy-stage tx stmt-sql params))))))))))
+                   ((res/Ok _)
+                    (let ((out (cdr pr)))
+                      (res/Ok (cons (car pr) (make-sqlcompatresult (adv/upsertout-cols out) (adv/upsertout-rows out) (adv/upsertout-changes out))))))))))))
+          ((adv/sql-explain-p stmt-sql)
+           (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+             ((res/Err e) (res/Err e))
+             ((res/Ok qr) (res/Ok (cons tx qr)))))
+          (t
+           (match (se/sql-command stmt-sql)
+             ((res/Err (dbt/DbErrSql _)) (legacy-stage tx stmt-sql params))
+             ((res/Err e) (res/Err e))
+             ((res/Ok cmd)
+              (let ((stmt (se/sqlcommand-stmt cmd)))
+                (match stmt
+                  ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
+                  ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
+                  ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
+                  ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx stmt)))
+                  ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
+                  ((p/SSelect _)
+                   (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok qr) (res/Ok (cons tx qr)))))
+                  (_ (legacy-stage tx stmt-sql params)))))))))))
 
   ;; Stage SQL using a pre-parsed SqlCommand when available (skips UPSERT/EXPLAIN/SQL re-parsing on prepared Execute).
   (def db-sql-stage-cmd ((tx st/DbTxn) (stmt-sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
     (if (null cmd)
       (db-sql-stage tx stmt-sql params)
-      (match (se/sqlcommand-stmt cmd)
-        ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
-        ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
-        ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
-        ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx (se/sqlcommand-stmt cmd))))
-        ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
-        ((p/SSelect _)
-         (match (db-sql-query-cmd (st/dbtxn-staging-snap tx) stmt-sql cmd params)
-           ((res/Err e) (res/Err e))
-           ((res/Ok qr) (res/Ok (cons tx qr)))))
-        (_ (db-sql-stage tx stmt-sql params)))))
+      (finish-cidx-stage tx
+        (match (se/sqlcommand-stmt cmd)
+          ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
+          ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
+          ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
+          ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx (se/sqlcommand-stmt cmd))))
+          ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
+          ((p/SSelect _)
+           (match (db-sql-query-cmd (st/dbtxn-staging-snap tx) stmt-sql cmd params)
+             ((res/Err e) (res/Err e))
+             ((res/Ok qr) (res/Ok (cons tx qr)))))
+          (_ (db-sql-stage tx stmt-sql params))))))
 
   ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
   (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))

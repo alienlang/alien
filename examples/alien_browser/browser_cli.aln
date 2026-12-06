@@ -1,0 +1,61 @@
+;;; examples/alien_browser/browser_cli.aln -- Headless CLI showcase for AlienBrowser on AlienOS
+;;; Demonstrates: (1) pure .aml parse + 4-gate security audit + .amlb binary slab compression +
+;;; PNG rendering, and (2) Safe Reader Mode upgrading hostile legacy HTML to Tier 0 PURE_STATIC.
+;;; Run: build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
+
+(import result :as res)
+(import exp.browser.verify_sec :as vs)
+(import exp.browser.limits :as lim)
+(import exp.browser.sec_url :as u)
+(import exp.browser.aml_parse :as ap)
+(import exp.browser.aml_bin :as ab)
+(import exp.browser.sec_validate :as sv)
+(import exp.browser.browser :as br)
+(import exp.browser.legacy_html :as lh)
+
+(def sample-aml () -> str
+  "(aml 1
+     (head
+       (title \"AlienOS Browser Showcase\")
+       (meta (lang \"en\") (desc \"Pure S-expression browser on AlienOS\"))
+       (caps none)
+       (theme
+         (token bg #0e1116)
+         (token surface #161b22)
+         (token fg #e6edf3)
+         (token accent #58a6ff)
+         (style root (bg @bg) (fg @fg) (pad 20px) (gap 12px))
+         (style card (bg @surface) (fg @fg) (pad 14px) (radius 8px) (border 1px #30363d))))
+     (state (clicks i64 0))
+     (update (on (Click) (set clicks (+ clicks 1))))
+     (view
+       (page :style root
+         (h1 \"AlienOS Browser\")
+         (p \"Pure S-expressions everywhere. Zero HTML/CSS/JS baggage.\")
+         (grid :cols (auto-fit 220px) :gap 12px
+           (box :style card (h2 \"Tier-1 AML\") (p (bind-text (cat \"Clicks: \" (int->str clicks)))))
+           (box :style card (h2 \"Capability Security\") (btn :on-tap (Click) :bg #238636 :fg #ffffff \"Verify\"))))))")
+
+(def main () -> i64 !io
+  (let* ((orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
+         (src (sample-aml)))
+    (match (br/browser-load-aml src orig (sv/audit-default-policy) 640 360 236000767 nil)
+      ((res/Err e) (progn (print (cat "[ERR] " e "\n")) 1))
+      ((res/Ok rr)
+       (let ((rep (br/renderresult-report rr)))
+         (print (cat "=== AlienBrowser Headless Showcase ===\n"
+                     "  AML source bytes : " (str (len src)) " B\n"
+                     "  AMLB binary slab : " (str (len (br/renderresult-amlb rr))) " B\n"
+                     "  Security Tier    : Tier " (str (sv/secreport-risk-tier rep))
+                     " (no_auto_fetch=" (if (sv/secreport-no-auto-fetch rep) "true" "false") ")\n"
+                     "  256x256 Tiles    : " (str (len (br/renderresult-tile-hashes rr))) "\n"
+                     "  Rendered PNG     : " (str (len (br/renderresult-png rr))) " B\n"))
+         (match (lh/legacy-safe-reader "<html><body><h1>Legacy News</h1><script>eval('bad')</script><p>Safe text.</p></body></html>"
+                                       (u/url-default-policy) (lim/browser-default-limits))
+           ((res/Err e) (progn (print (cat "[ERR] reader: " e "\n")) 1))
+           ((res/Ok rdoc)
+            (let ((rrep (sv/aml-sec-audit rdoc orig (sv/audit-default-policy))))
+              (print (cat "  Safe Reader Mode : Tier " (str (sv/secreport-risk-tier rrep))
+                          " (ok=" (if (sv/secreport-ok rrep) "true" "false")
+                          ", no_auto_fetch=" (if (sv/secreport-no-auto-fetch rrep) "true" "false") ")\n"))
+              0))))))))

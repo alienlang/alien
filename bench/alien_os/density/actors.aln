@@ -1,0 +1,31 @@
+;;; AlienOS Layer-2 prototype: capability-scoped ACR actors in one host process.
+(import density_acr_rpc :as rpc)
+(import density_acr_workers :as workers)
+(export xa-cli-main)
+
+;; Keep the timing driver inside ACR and block until native main has installed its monitor.
+(def- measure ((parent pid) (mode str)) -> nil (!actors !io !fs-ro)
+  (if (not (eq (recv) 'start)) (error "missing ACR sample start"))
+  (let ((result (cond ((equal mode "density_1000") (workers/measure-density))
+                      ((equal mode "fault_storm_100") (workers/measure-storm))
+                      (t (rpc/measure-rpc)))))
+    (send parent (cons 'result result)))
+  nil)
+
+;; Reject an invalid mode synchronously rather than crashing a driver nobody is monitoring.
+(def- valid ((args (list str))) -> bool
+  (and (fx= (length args) 1)
+       (or (equal (car args) "density_1000") (equal (car args) "fault_storm_100") (equal (car args) "rpc_pipeline"))))
+
+;; Print just one validated sample; fail promptly if its driver exits without a result.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (valid args)
+      (let ((driver (spawn measure (list (self) (car args)))))
+        (monitor driver)
+        (send driver 'start)
+        (recv-match
+          ((cons 'result output) (progn (print output) 0))
+          ((list 'down p reason) :when (equal p driver) (progn (print-err (cat "ACR sample failed: " (str reason))) 1))
+          ((:after 60000) (progn (print-err "ACR sample timed out") 1))))
+      (progn (print-err "usage: density-acr density_1000|rpc_pipeline|fault_storm_100") 2))))

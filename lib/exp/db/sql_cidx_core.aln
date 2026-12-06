@@ -1,0 +1,313 @@
+;;; lib/exp/db/sql_cidx_core.aln -- Pure composite B+Tree index key encoder & DML maintenance core
+;;; Leaf module imported by both exp.db.sql_compat and exp.db.sql_w9_engine so embedded SQL DML
+;;; and PostgreSQL wire DML maintain composite indexes identically with zero circular imports.
+
+(module exp.db.sql_cidx_core
+  (export
+    CidxDef make-cidxdef cidxdef-name cidxdef-table cidxdef-cols cidxdef-unique
+    cidx-cat-name cidx-table-name cidx-schema
+    cidx-b01 cidx-bff cidx-b01ff
+    cidx-enc-one cidx-encode-prefix cidx-encode-key
+    cidx-any-null-p cidx-col-pos-ci cidx-resolve-col-idxs
+    cidx-find-cat-pk cidx-clear-table-rows
+    cidx-load-all cidx-logical-table-name
+    cidx-put-row cidx-populate cidx-invalidate cidx-maintain)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+
+  ;; Composite B+Tree index metadata loaded from __aliendb_w7_catalog.
+  (struct CidxDef
+    (name str)
+    (table str)
+    (cols (list str))
+    (unique bool))
+
+  ;; Reserved Wave 7/8/9 metadata catalog table name.
+  (def cidx-cat-name () -> str "__aliendb_w7_catalog")
+
+  ;; Backing table name for composite index ilow.
+  (def cidx-table-name ((ilow str)) -> str (cat "__aliendb_cidx_" ilow))
+
+  ;; Schema for a WAL-replicated composite index backing table with native ordered B+Tree on ckey.
+  (def cidx-schema ((tid i64) (ilow str)) -> dbt/TableSchema
+    (dbt/make-tableschema tid (cidx-table-name ilow) 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "ckey" 'str nil "")
+            (dbt/make-coldef "row_pk" 'i64 nil ""))
+      (list (dbt/make-indexdef "by_ckey" "ckey" t))
+      'local))
+
+  ;; Field separator byte 0x01 for NUL-free order-preserving composite keys.
+  (def cidx-b01 () -> str (bytes-byte 1))
+
+  ;; High sentinel byte 0xFF strictly greater than any field type tag or escaped byte.
+  (def cidx-bff () -> str (bytes-byte 255))
+
+  ;; Field terminator followed by 0xFF high sentinel.
+  (def cidx-b01ff () -> str (bytes-concat (list (bytes-byte 1) (bytes-byte 255))))
+
+  ;; Convert a 0..15 nibble to lowercase ASCII hex character.
+  (def- hex-digit ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Convert a 0..15 nibble to uppercase ASCII hex character.
+  (def- hex-digit-upper ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 55 d))))
+
+  ;; Encode non-negative 60-bit integer into exactly k lowercase hex digits (big-endian).
+  (def- enc-hex-fixed ((v i64) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0) (bytes-concat acc)
+      (enc-hex-fixed (fx/ v 16) (fx- k 1) (cons (hex-digit (fxmod v 16)) acc))))
+
+  ;; Encode non-negative 64-bit integer into exactly k uppercase hex digits (big-endian, BigInt-safe).
+  (def- enc-hex-u64 ((u int) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0) (bytes-concat acc)
+      (let ((d (mod u 16)))
+        (enc-hex-u64 (/ u 16) (fx- k 1) (cons (hex-digit-upper (if (fixnump d) d 0)) acc)))))
+
+  ;; Escape 0x00 -> 0x02 0x01, 0x01 -> 0x02 0x02, 0x02 -> 0x02 0x03 so 0x01 is a NUL-free terminator.
+  (def- escape-text ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 0) (escape-text s (fx+ i 1) n (cons (bytes-byte 1) (cons (bytes-byte 2) acc))))
+          ((fx= c 1) (escape-text s (fx+ i 1) n (cons (bytes-byte 2) (cons (bytes-byte 2) acc))))
+          ((fx= c 2) (escape-text s (fx+ i 1) n (cons (bytes-byte 3) (cons (bytes-byte 2) acc))))
+          (t (escape-text s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+  ;; Order-preserving, NUL-free encoding of one DbVal for composite B+Tree keys (exact IEEE-754 f64 order, NaN last).
+  (def cidx-enc-one ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "0")
+      ((dbt/DbBool b) (if b "11" "10"))
+      ((dbt/DbInt n)
+       (if (fx< n 0)
+         (cat "20" (enc-hex-fixed (fx+ (fx+ n 1152921504606846975) 1) 15 nil))
+         (cat "21" (enc-hex-fixed n 15 nil))))
+      ((dbt/DbReal r)
+       (if (not (f64= r r))
+         "32"
+         (let* ((rc (if (f64= r 0.0) 0.0 r))
+                (bits (f64->bits rc))
+                (sign 9223372036854775808)
+                (ord (if (>= bits sign)
+                       (- 18446744073709551615 bits)
+                       (+ bits sign))))
+           (cat "31" (enc-hex-u64 ord 16 nil)))))
+      ((dbt/DbText s) (cat "4" (escape-text s 0 (len s) nil)))
+      ((dbt/DbBytes s) (cat "5" (escape-text s 0 (len s) nil)))))
+
+  ;; Fold cidx-enc-one over vals separated by 0x01.
+  (def- enc-prefix-loop ((vals (list dbt/DbVal)) (acc (list str))) -> str
+    (if (null vals) (bytes-concat (reverse acc))
+      (enc-prefix-loop (cdr vals) (cons (cidx-b01) (cons (cidx-enc-one (car vals)) acc)))))
+
+  ;; Encode a prefix of DbVal column values into an order-preserving composite prefix string.
+  (def cidx-encode-prefix ((vals (list dbt/DbVal))) -> str
+    (enc-prefix-loop vals nil))
+
+  ;; Encode full composite key (vals ++ pk tie-breaker) for B+Tree storage.
+  (def cidx-encode-key ((vals (list dbt/DbVal)) (pk i64)) -> str
+    (cat (cidx-encode-prefix vals) (cidx-enc-one (dbt/DbInt pk))))
+
+  ;; True when any value in vs is DbNull.
+  (def cidx-any-null-p ((vs (list dbt/DbVal))) -> bool
+    (cond
+      ((null vs) nil)
+      ((match (car vs) (dbt/DbNull t) (_ nil)) t)
+      (t (cidx-any-null-p (cdr vs)))))
+
+  ;; Find column index (case-insensitive) in cols, or -1.
+  (def cidx-col-pos-ci ((cols (list dbt/ColDef)) (clow str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) clow) i)
+      (t (cidx-col-pos-ci (cdr cols) clow (fx+ i 1)))))
+
+  ;; Resolve a list of column names to column indices in schema cols.
+  (def cidx-resolve-col-idxs ((cols (list dbt/ColDef)) (names (list str)) (acc (list i64)))
+      -> (res/Result (list i64) dbt/DbErr)
+    (if (null names) (res/Ok (reverse acc))
+      (let ((ci (cidx-col-pos-ci cols (string-downcase (car names)) 0)))
+        (if (fx< ci 0)
+          (res/Err (dbt/DbErrSql (cat "composite index: unknown column " (car names))))
+          (cidx-resolve-col-idxs cols (cdr names) (cons ci acc))))))
+
+  ;; Find catalog row PK matching (kind, lowercased name), or -1.
+  (def cidx-find-cat-pk ((rows (list dbt/DbRow)) (kind str) (nlow str)) -> i64
+    (cond
+      ((null rows) -1)
+      ((match (dbt/dbrow-vals (car rows))
+         ((vec _ (dbt/DbText k) (dbt/DbText n) _ _) (and (equal k kind) (equal (string-downcase n) nlow)))
+         (_ nil))
+       (dbt/dbrow-pk (car rows)))
+      (t (cidx-find-cat-pk (cdr rows) kind nlow))))
+
+  ;; Delete all existing rows from table tid.
+  (def cidx-clear-table-rows ((tx st/DbTxn) (tid i64) (rows (list dbt/DbRow))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (match (st/db-txn-del tx tid (dbt/dbrow-pk (car rows)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (cidx-clear-table-rows tx2 tid (cdr rows))))))
+
+  ;; Split string s on ASCII byte sep starting from pos.
+  (def- split-byte ((s str) (sep i64) (pos i64) (acc (list str))) -> (list str)
+    (let ((p (bytes-find-byte s pos sep)))
+      (if (fx< p 0)
+        (reverse (cons (sub s pos (len s)) acc))
+        (split-byte s sep (fx+ p 1) (cons (sub s pos p) acc)))))
+
+  ;; Fold "cidx" catalog rows into CidxDef list (spec format: "U:a,b" or "N:a,b,c").
+  (def- load-cidx-loop ((rows (list dbt/DbRow)) (acc (list CidxDef))) -> (list CidxDef)
+    (if (null rows) (reverse acc)
+      (load-cidx-loop (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+           (if (and (equal k "cidx") (fx> (len spc) 2))
+             (let* ((uniq (fx= (byte spc 0) 85))
+                    (cols (split-byte (sub spc 2 (len spc)) 44 0 nil)))
+               (cons (make-cidxdef (string-downcase n) (string-downcase tbl) cols uniq) acc))
+             acc))
+          (_ acc)))))
+
+  ;; Load all composite B+Tree index definitions from __aliendb_w7_catalog (O(1) nil when catalog absent).
+  (def cidx-load-all ((snap st/DbSnap)) -> (list CidxDef)
+    (let ((cid (get (st/dbsnap-name-to-id snap) (cidx-cat-name))))
+      (if (null cid) nil (load-cidx-loop (st/db-snap-all-rows snap cid) nil))))
+
+  ;; Find the logical lowercase table name for physical table name phys in catalog "alter" rows, or "".
+  (def- find-logical-for-phys ((rows (list dbt/DbRow)) (phys str)) -> str
+    (if (null rows) ""
+      (match (dbt/dbrow-vals (car rows))
+        ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+         (if (and (equal k "alter") (equal spc phys)) (string-downcase n) (find-logical-for-phys (cdr rows) phys)))
+        (_ (find-logical-for-phys (cdr rows) phys)))))
+
+  ;; Logical lowercase table name for table id tid, mapping ALTER TABLE shadow tables back to logical names.
+  (def cidx-logical-table-name ((snap st/DbSnap) (tid i64)) -> str
+    (let ((td (get (st/dbsnap-tables snap) tid)))
+      (if (null td) ""
+        (let* ((phys (dbt/tableschema-name (st/tabledata-schema td)))
+               (cid (get (st/dbsnap-name-to-id snap) (cidx-cat-name)))
+               (log (if (null cid) "" (find-logical-for-phys (st/db-snap-all-rows snap cid) phys))))
+          (if (equal log "") (string-downcase phys) log)))))
+
+  ;; Extract column values at indices cis from row.
+  (def- row-vals-at ((row dbt/DbRow) (cis (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null cis) (reverse acc)
+      (row-vals-at row (cdr cis) (cons (at (dbt/dbrow-vals row) (car cis)) acc))))
+
+  ;; True when any composite index row in hits belongs to a PK different from pk.
+  (def- cidx-other-pk-p ((hits (list dbt/DbRow)) (pk i64)) -> bool
+    (cond
+      ((null hits) nil)
+      ((not (fx= (dbt/dbrow-pk (car hits)) pk)) t)
+      (t (cidx-other-pk-p (cdr hits) pk))))
+
+  ;; Check UNIQUE constraint for composite prefix pfx excluding row pk.
+  (def- check-cidx-unique ((snap st/DbSnap) (cidx-tid i64) (pfx str) (pk i64)) -> (res/Result bool dbt/DbErr)
+    (let ((hits (st/db-index-range snap cidx-tid "by_ckey" (dbt/DbText pfx) (dbt/DbText (cat pfx (cidx-bff))) 4)))
+      (if (cidx-other-pk-p hits pk)
+        (res/Err (dbt/DbErrConstraint "UNIQUE composite index violation"))
+        (res/Ok t))))
+
+  ;; True when composite index backing table cidx-tid already stores ckey at pk.
+  (def- cidx-already-matches-p ((snap st/DbSnap) (cidx-tid i64) (pk i64) (ckey str)) -> bool
+    (let ((ctd (get (st/dbsnap-tables snap) cidx-tid)))
+      (if (null ctd) nil
+        (let ((existing (get (st/tabledata-rows ctd) pk)))
+          (if (null existing) nil
+            (match (dbt/dbrow-vals existing)
+              ((vec _ (dbt/DbText k) _) (equal k ckey))
+              (_ nil)))))))
+
+  ;; Insert or update one source table row into composite index backing table cidx-tid (idempotent).
+  (def cidx-put-row ((tx st/DbTxn) (cidx-tid i64) (cis (list i64)) (uniq bool) (row dbt/DbRow)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (pk (dbt/dbrow-pk row))
+           (vals (row-vals-at row cis nil))
+           (pfx (cidx-encode-prefix vals))
+           (ckey (cat pfx (cidx-enc-one (dbt/DbInt pk)))))
+      (cond
+        ((cidx-already-matches-p snap cidx-tid pk ckey) (res/Ok tx))
+        ((and uniq (not (cidx-any-null-p vals)))
+         (match (check-cidx-unique snap cidx-tid pfx pk)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (st/db-txn-put tx cidx-tid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ckey) (dbt/DbInt pk)))))))
+        (t
+         (st/db-txn-put tx cidx-tid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ckey) (dbt/DbInt pk))))))))
+
+  ;; Bulk-populate composite index backing table from existing source rows.
+  (def cidx-populate ((tx st/DbTxn) (cidx-tid i64) (cis (list i64)) (uniq bool) (rows (list dbt/DbRow)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (match (cidx-put-row tx cidx-tid cis uniq (car rows))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (cidx-populate tx2 cidx-tid cis uniq (cdr rows))))))
+
+  ;; Remove composite index catalog entry and clear its backing table rows.
+  (def cidx-invalidate ((tx st/DbTxn) (ilow str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (cid (get (st/dbsnap-name-to-id snap) (cidx-cat-name)))
+           (pk (if (null cid) -1 (cidx-find-cat-pk (st/db-snap-all-rows snap cid) "cidx" ilow)))
+           (r1 (if (or (null cid) (fx< pk 0)) (res/Ok tx) (st/db-txn-del tx cid pk))))
+      (match r1
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2)
+         (let ((ctid (get (st/dbsnap-name-to-id (st/dbtxn-staging-snap tx2)) (cidx-table-name ilow))))
+           (if (null ctid) (res/Ok tx2)
+             (cidx-clear-table-rows tx2 ctid (st/db-snap-all-rows (st/dbtxn-staging-snap tx2) ctid))))))))
+
+  ;; Take the k newest operations prepended onto ops in chronological order.
+  (def- take-new-ops ((ops (list st/TxnOp)) (k i64) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (or (null ops) (fx<= k 0)) acc (take-new-ops (cdr ops) (fx- k 1) (cons (car ops) acc))))
+
+  ;; Apply one TxnOp onto all matching composite indexes in cidxs (ALTER TABLE aware; idempotent).
+  (def- maintain-cidx-for-op ((tx st/DbTxn) (op st/TxnOp) (cidxs (list CidxDef)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null cidxs) (res/Ok tx)
+      (let* ((cx (car cidxs)) (snap (st/dbtxn-staging-snap tx))
+             (ctid (get (st/dbsnap-name-to-id snap) (cidx-table-name (cidxdef-name cx)))))
+        (if (null ctid)
+          (maintain-cidx-for-op tx op (cdr cidxs))
+          (let ((r (match op
+                     ((st/TxnPut tid _ row)
+                      (let ((td (get (st/dbsnap-tables snap) tid))
+                            (log-tbl (cidx-logical-table-name snap tid)))
+                        (if (or (null td) (not (equal log-tbl (cidxdef-table cx))))
+                          (res/Ok tx)
+                          (match (cidx-resolve-col-idxs (dbt/tableschema-cols (st/tabledata-schema td))
+                                                        (cidxdef-cols cx) nil)
+                            ((res/Err _) (cidx-invalidate tx (cidxdef-name cx)))
+                            ((res/Ok cis) (cidx-put-row tx ctid cis (cidxdef-unique cx) row))))))
+                     ((st/TxnDel tid pk)
+                      (let ((log-tbl (cidx-logical-table-name snap tid))
+                            (ctd (get (st/dbsnap-tables snap) ctid)))
+                        (if (or (not (equal log-tbl (cidxdef-table cx)))
+                                (null ctd) (not (has (st/tabledata-rows ctd) pk)))
+                          (res/Ok tx)
+                          (st/db-txn-del tx ctid pk))))
+                     ((st/TxnSchemaReg _) (res/Ok tx)))))
+            (match r
+              ((res/Err e) (res/Err e))
+              ((res/Ok tx2) (maintain-cidx-for-op tx2 op (cdr cidxs)))))))))
+
+  ;; Fold maintain-cidx-for-op over all newly staged operations.
+  (def- maintain-cidx-ops ((tx st/DbTxn) (ops (list st/TxnOp)) (cidxs (list CidxDef)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ops) (res/Ok tx)
+      (match (maintain-cidx-for-op tx (car ops) cidxs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (maintain-cidx-ops tx2 (cdr ops) cidxs)))))
+
+  ;; Incrementally maintain all composite B+Tree indexes for DML ops staged from before to after (O(1) when none exist).
+  (def cidx-maintain ((before st/DbTxn) (after st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap after))
+           (cidxs (cidx-load-all snap)))
+      (if (null cidxs) (res/Ok after)
+        (let ((n-new (fx- (len (st/dbtxn-ops after)) (len (st/dbtxn-ops before)))))
+          (if (fx<= n-new 0) (res/Ok after)
+            (maintain-cidx-ops after (take-new-ops (st/dbtxn-ops after) n-new nil) cidxs)))))))

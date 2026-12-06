@@ -1,7 +1,11 @@
-// [Alien pure view (ts) | 145 fns, 19 structs | 84 effectful]
+// [Alien pure view (ts) | 142 fns, 18 structs | 84 effectful]
 // effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -64,7 +68,7 @@ import * as hp from "./acr_h2_hpack";
 import * as acr_h2_conn from "./acr_h2_conn";
 
 export namespace acr_h2 {
-  // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
+  // export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
   /** Commands accepted by a pluggable custom transport actor (e.g. TLS 1.3 ALPN h2). */
   export type H2TransportCmd = { tag: "H2TrRead"; replyTo: Pid<H2TransportReply>; maxBytes: bigint; timeoutMs: bigint } | { tag: "H2TrWrite"; replyTo: Pid<H2TransportReply>; data: string; timeoutMs: bigint } | { tag: "H2TrClose"; replyTo: Pid<H2TransportReply> };
@@ -145,17 +149,11 @@ export namespace acr_h2 {
   export function HpackOk(headers: readonly [string, string][], ctx: HpackCtx): HpackDecodeRes { return { tag: "HpackOk", headers, ctx }; }
   export function HpackErr(detail: string): HpackDecodeRes { return { tag: "HpackErr", detail }; }
 
-  /** Tagged union of values stored in HTTP/2 request and response maps. */
-  export type H2Val = { tag: "H2VInt"; v: bigint } | { tag: "H2VStr"; v: string } | { tag: "H2VHdrs"; v: ReadonlyMap<string, string> };
-  export function H2VInt(v: bigint): H2Val { return { tag: "H2VInt", v }; }
-  export function H2VStr(v: string): H2Val { return { tag: "H2VStr", v }; }
-  export function H2VHdrs(v: ReadonlyMap<string, string>): H2Val { return { tag: "H2VHdrs", v }; }
+  /** HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body. */
+  export type H2ReqMap = AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>;
 
-  /** HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body. */
-  export type H2ReqMap = ReadonlyMap<string, H2Val>;
-
-  /** HTTP/2 response map containing :status, :headers, :body. */
-  export type H2RespMap = ReadonlyMap<string, H2Val>;
+  /** HTTP/2 response record containing :status, :headers, :body. */
+  export type H2RespMap = AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string>; ":status": bigint }>;
 
   /** Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers. */
   export type H2Result = { tag: "H2Ok"; status: bigint; headers: ReadonlyMap<string, string>; body: string; streamId: bigint; trailers: ReadonlyMap<string, string> } | { tag: "H2StreamReset"; streamId: bigint; errCode: bigint } | { tag: "H2GoAwayErr"; lastStreamId: bigint; errCode: bigint; debug: string } | { tag: "H2Err"; detail: string };
@@ -690,99 +688,73 @@ export namespace acr_h2 {
     }
   }
 
-  /** Build a typed HTTP/2 response map with :status, :headers, and :body. */
+  /** Build a typed HTTP/2 response record with :status, :headers, and :body. */
   export function acrH2Response(status: bigint, headers: ReadonlyMap<string, string>, body: string): H2RespMap {
-    const m0 = new Map<any, any>([[sym(":status"), H2VInt(status)]]);
-    const m1 = mapPut(m0, sym(":headers"), H2VHdrs(headers));
-    const m2 = mapPut(m1, sym(":body"), H2VStr(body));
-    return m2;
+    return new Map<any, any>([[sym(":status"), status], [sym(":headers"), headers], [sym(":body"), body]]);
   }
 
-  /** Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling. */
-  // macro
-  export function h2MapField(m: unknown, k: unknown, tag: unknown, fallback: unknown): unknown {
-    return [sym("if"), [sym("has"), m, k], [sym("match"), [sym("get"), m, k], [[tag, sym("v")], sym("v")], [sym("_"), fallback]], fallback];
-  }
-
-  /** Extract a string field from an H2Val map, returning fallback if missing or wrong tag. */
-  // local
-  function h2MapStr(m: ReadonlyMap<string, H2Val>, k: string, fallback: string): string {
-    return h2MapField(m, k, h2vstr, fallback);
-  }
-
-  /** Extract an integer field from an H2Val map, returning fallback if missing or wrong tag. */
-  // local
-  function h2MapI64(m: ReadonlyMap<string, H2Val>, k: string, fallback: bigint): bigint {
-    return h2MapField(m, k, h2vint, fallback);
-  }
-
-  /** Extract a string-to-string header map from an H2Val map, returning empty map if missing. */
-  // local
-  function h2MapHdrs(m: ReadonlyMap<string, H2Val>, k: string): ReadonlyMap<string, string> {
-    return h2MapField(m, k, h2vhdrs, new Map());
-  }
-
-  /** Return the :method string from an HTTP/2 request map. */
+  /** Return the :method string from an HTTP/2 request record. */
   export function acrH2ReqMethod(req: H2ReqMap): string {
-    return h2MapStr(req, sym(":method"), "");
+    return alRecf71a5704GetMethod(req);
   }
 
-  /** Return the :path string from an HTTP/2 request map. */
+  /** Return the :path string from an HTTP/2 request record. */
   export function acrH2ReqPath(req: H2ReqMap): string {
-    return h2MapStr(req, sym(":path"), "/");
+    return alRecff1cca02GetPath(req);
   }
 
-  /** Return the :scheme string from an HTTP/2 request map. */
+  /** Return the :scheme string from an HTTP/2 request record. */
   export function acrH2ReqScheme(req: H2ReqMap): string {
-    return h2MapStr(req, sym(":scheme"), "http");
+    return alRecad684182GetScheme(req);
   }
 
-  /** Return the :authority string from an HTTP/2 request map. */
+  /** Return the :authority string from an HTTP/2 request record. */
   export function acrH2ReqAuthority(req: H2ReqMap): string {
-    return h2MapStr(req, sym(":authority"), "");
+    return alRec58c7ea88GetAuthority(req);
   }
 
-  /** Return the :headers map from an HTTP/2 request map. */
+  /** Return the :headers map from an HTTP/2 request record. */
   export function acrH2ReqHeaders(req: H2ReqMap): ReadonlyMap<string, string> {
-    return h2MapHdrs(req, sym(":headers"));
+    return alRec830daf6aGetHeaders(req);
   }
 
-  /** Return the :body string from an HTTP/2 request map. */
+  /** Return the :body string from an HTTP/2 request record. */
   export function acrH2ReqBody(req: H2ReqMap): string {
-    return h2MapStr(req, sym(":body"), "");
+    return alRecf103a08fGetBody(req);
   }
 
-  /** Return the :status code from an HTTP/2 response map. */
+  /** Return the :status code from an HTTP/2 response record. */
   export function acrH2RespStatus(resp: H2RespMap): bigint {
-    return h2MapI64(resp, sym(":status"), 200n);
+    return alRec2809fdd8GetStatus(resp);
   }
 
-  /** Return the :headers map from an HTTP/2 response map. */
+  /** Return the :headers map from an HTTP/2 response record. */
   export function acrH2RespHeaders(resp: H2RespMap): ReadonlyMap<string, string> {
-    return h2MapHdrs(resp, sym(":headers"));
+    return alRec31bb3879GetHeaders(resp);
   }
 
-  /** Return the :body string from an HTTP/2 response map. */
+  /** Return the :body string from an HTTP/2 response record. */
   export function acrH2RespBody(resp: H2RespMap): string {
-    return h2MapStr(resp, sym(":body"), "");
+    return alRec74bddbdcGetBody(resp);
   }
 
   /** Return the request trailer fields (kept apart from :headers so trailers never override them). */
   export function acrH2ReqTrailers(req: H2ReqMap): ReadonlyMap<string, string> {
-    return h2MapHdrs(req, sym(":trailers"));
+    return alRece95174d0GetTrailers(req);
   }
 
-  /** Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body. */
+  /** Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body. */
   // local
   function makeReqMap(method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, trailers: ReadonlyMap<string, string>, body: string): H2ReqMap {
-    const m0 = new Map<any, any>([[sym(":method"), H2VStr(method)]]);
-    const m1 = mapPut(m0, sym(":path"), H2VStr(path));
-    const m2 = mapPut(m1, sym(":scheme"), H2VStr(scheme));
-    const m3 = mapPut(m2, sym(":authority"), H2VStr(authority));
-    const m4 = mapPut(m3, sym(":headers"), H2VHdrs(headers));
-    const m5 = mapPut(m4, sym(":trailers"), H2VHdrs(trailers));
-    const m6 = mapPut(m5, sym(":body"), H2VStr(body));
-    return m6;
+    return new Map<any, any>([
+      [sym(":method"), method],
+      [sym(":path"), path],
+      [sym(":scheme"), scheme],
+      [sym(":authority"), authority],
+      [sym(":headers"), headers],
+      [sym(":trailers"), trailers],
+      [sym(":body"), body]
+    ]);
   }
 
   /** Return the default receive body bound (16 MiB) applied by servers and clients. */
@@ -1315,9 +1287,12 @@ export namespace acr_h2 {
   /** @caps (!io !actors !e) */
   function srvWorkerRun(handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: bigint, req: H2ReqMap): boolean {
     const resp = handler(req);
-    const body = acrH2RespBody(resp);
-    send(writer, h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), body));
-    send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)));
+    const body = (resp.get(sym(":body")) ?? null);
+    send(
+      writer,
+      h2wsendresp(sid, (resp.get(sym(":status")) ?? null), (resp.get(sym(":headers")) ?? null), body)
+    );
+    send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(alRecf103a08fGetBody(req), body)));
     return true;
   }
 
@@ -3010,5 +2985,45 @@ export namespace acr_h2 {
     }
   }
 
+}
+
+function alRecf71a5704GetMethod(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): string {
+  return r.get(sym(":method")) as string;
+}
+
+function alRecff1cca02GetPath(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): string {
+  return r.get(sym(":path")) as string;
+}
+
+function alRecad684182GetScheme(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): string {
+  return r.get(sym(":scheme")) as string;
+}
+
+function alRec58c7ea88GetAuthority(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): string {
+  return r.get(sym(":authority")) as string;
+}
+
+function alRec830daf6aGetHeaders(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): ReadonlyMap<string, string> {
+  return r.get(sym(":headers")) as ReadonlyMap<string, string>;
+}
+
+function alRecf103a08fGetBody(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): string {
+  return r.get(sym(":body")) as string;
+}
+
+function alRec2809fdd8GetStatus(r: AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string>; ":status": bigint }>): bigint {
+  return r.get(sym(":status")) as bigint;
+}
+
+function alRec31bb3879GetHeaders(r: AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string>; ":status": bigint }>): ReadonlyMap<string, string> {
+  return r.get(sym(":headers")) as ReadonlyMap<string, string>;
+}
+
+function alRec74bddbdcGetBody(r: AlRecord<{ ":body": string; ":headers": ReadonlyMap<string, string>; ":status": bigint }>): string {
+  return r.get(sym(":body")) as string;
+}
+
+function alRece95174d0GetTrailers(r: AlRecord<{ ":authority": string; ":body": string; ":headers": ReadonlyMap<string, string>; ":method": string; ":path": string; ":scheme": string; ":trailers": ReadonlyMap<string, string> }>): ReadonlyMap<string, string> {
+  return r.get(sym(":trailers")) as ReadonlyMap<string, string>;
 }
 

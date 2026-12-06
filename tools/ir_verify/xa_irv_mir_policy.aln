@@ -590,7 +590,8 @@
                (equal nm "rt_b_bytes_to_i32_vec") (equal nm "rt_b_bytes_to_f32_vec")) 3)
           ((or (equal nm "rt_b_bytes_find_byte_in") (equal nm "rt_b_bytes_xxh32") (equal nm "rt_b_bytes_xxh64")
                (equal nm "rt_b_bytes_xxh64_low") (equal nm "rt_b_bytes_aes128_gcm_seal")
-               (equal nm "rt_b_bytes_aes128_gcm_open") (equal nm "rt_b_bytes_chacha20_poly1305_seal")
+               (equal nm "rt_b_bytes_aes128_gcm_open") (equal nm "rt_b_bytes_aes256_gcm_seal")
+               (equal nm "rt_b_bytes_aes256_gcm_open") (equal nm "rt_b_bytes_chacha20_poly1305_seal")
                (equal nm "rt_b_bytes_chacha20_poly1305_open")) 4)
           (t -1)))
     (99 (cond

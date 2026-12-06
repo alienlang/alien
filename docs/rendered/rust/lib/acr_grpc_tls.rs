@@ -24,6 +24,8 @@ pub mod acr_grpc_tls {
 
     use acr_tls as tls;
 
+    use acr_tls_pqc as tpq;
+
     use acr_grpc_codec as gc;
 
     use acr_supervisor as sup;
@@ -104,16 +106,11 @@ pub mod acr_grpc_tls {
         }
     }
 
-    /// KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+    /// KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+    /// direction at sequence zero.
     pub fn tls_dir_rotate(d: GrpcTlsDir) -> GrpcTlsDir {
-        let sec = tls::hkdf_expand_label(grpctlsdir_secret(d), "traffic upd", "", 32);
-        make_grpctlsdir(
-            sec,
-            tls::hkdf_expand_label(sec, "key", "", grpctlsdir_key(d).len()),
-            tls::hkdf_expand_label(sec, "iv", "", 12),
-            0,
-            0
-        )
+        let nx = tpq::tls_next_traffic(grpctlsdir_secret(d), grpctlsdir_key(d));
+        make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
     }
 
     /// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
@@ -143,11 +140,7 @@ pub mod acr_grpc_tls {
             let nonce = tls_dir_nonce(d);
             let header = concat(bytes_byte(23), gc::u16_be(771), gc::u16_be(al_wrap((body.len() + 17))));
             let inner = concat(body, bytes_byte(typ));
-            let wire = concat(header, if (key.len() == 16) {
-                tls::aes128_gcm_encrypt(key, nonce, header, inner)
-            } else {
-                tls::aead_encrypt(key, nonce, header, inner)
-            });
+            let wire = concat(header, tpq::tls_record_seal(key, nonce, header, inner));
             let left = tls_left(until);
             ((!(left == 0)) && (net::acr_tcp_write_opt(fd, wire, left) == wire.len()))
         }
@@ -239,11 +232,7 @@ pub mod acr_grpc_tls {
                 let wire = (&all[5..al_wrap((5 + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let key = grpctlsdir_key(d);
                 let nonce = tls_dir_nonce(d);
-                let inner = if (key.len() == 16) {
-                    tls::aes128_gcm_decrypt(key, nonce, header, wire)
-                } else {
-                    tls::aead_decrypt(key, nonce, header, wire)
-                };
+                let inner = tpq::tls_record_open(key, nonce, header, wire);
                 let rec = (if inner.is_none() { None } else { tls_inner(inner, al_wrap((inner.len() - 1))) });
                 if rec.is_none() {
                     None

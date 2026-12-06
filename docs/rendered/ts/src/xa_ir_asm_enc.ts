@@ -497,6 +497,8 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 160n:
     case 179n:
     case 181n:
+    case 184n:
+    case 185n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -1521,11 +1523,11 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     }
     case 184n:
     {
-      throw new Error("xa-enc-inst-raw: op 184 is reserved/unsupported");
+      return xaEncXxRaw(242n, 93n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 185n:
     {
-      throw new Error("xa-enc-inst-raw: op 185 is reserved/unsupported");
+      return xaEncXxRaw(242n, 95n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 186n:
     {

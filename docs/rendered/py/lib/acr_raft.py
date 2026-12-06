@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 115 fns, 14 structs | 56 effectful]
-# effects: spawn=3
+# [Alien pure view (python) | 153 fns, 14 structs | 85 effectful]
+# effects: spawn=11
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
@@ -43,7 +43,11 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_raft
 
-# export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+# export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-start-persistent, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-add-voter, raft-add-voter-on, raft-remove-voter, raft-remove-voter-on, raft-voters, raft-node-voters, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+import acr_raft_store as rs
+
+import result
 
 # Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
 type AcrRaft__RaftRole = Literal["follower", "candidate", "leader"]
@@ -101,13 +105,17 @@ class AcrRaft__ResState:
     st: AcrRaft__RaftNodeState | None
 
 @dataclass(frozen=True)
+class AcrRaft__ResVoters:
+    voters: list[int]
+
+@dataclass(frozen=True)
 class AcrRaft__ResStats:
     forwarded: int
     dropped: int
     duplicated: int
     reordered: int
 
-AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResStats
+AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResVoters | AcrRaft__ResStats
 
 # Reply messages delivered to client actors; every RaftReply carries its request reference.
 @dataclass(frozen=True)
@@ -155,6 +163,7 @@ class AcrRaft__RpcSnapReq:
     last_index: int
     last_term: int
     kv: dict[str, str]
+    voters: list[int]
     round: int
 
 @dataclass(frozen=True)
@@ -195,9 +204,19 @@ class AcrRaft__NodeInspect:
     ref: int
 
 @dataclass(frozen=True)
+class AcrRaft__NodeVoters:
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
+
+@dataclass(frozen=True)
 class AcrRaft__NodeCompact:
     reply_to: Pid[AcrRaft__RaftReplyMsg]
     ref: int
+
+@dataclass(frozen=True)
+class AcrRaft__NodeStoreDone:
+    tok: int
+    rep: rs.Raftstorereply
 
 @dataclass(frozen=True)
 class AcrRaft__NodeTick:
@@ -205,17 +224,19 @@ class AcrRaft__NodeTick:
 
 @dataclass(frozen=True)
 class AcrRaft__NodeCrash:
-    pass
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
 
 @dataclass(frozen=True)
 class AcrRaft__NodeRestart:
-    pass
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
 
 @dataclass(frozen=True)
 class AcrRaft__NodeStop:
     pass
 
-AcrRaft__RaftNodeMsg = AcrRaft__NodeRpc | AcrRaft__NodeClient | AcrRaft__NodeInspect | AcrRaft__NodeCompact | AcrRaft__NodeTick | AcrRaft__NodeCrash | AcrRaft__NodeRestart | AcrRaft__NodeStop
+AcrRaft__RaftNodeMsg = AcrRaft__NodeRpc | AcrRaft__NodeClient | AcrRaft__NodeInspect | AcrRaft__NodeVoters | AcrRaft__NodeCompact | AcrRaft__NodeStoreDone | AcrRaft__NodeTick | AcrRaft__NodeCrash | AcrRaft__NodeRestart | AcrRaft__NodeStop
 
 # Messages accepted by a replica's private heartbeat ticker actor.
 @dataclass(frozen=True)
@@ -242,6 +263,10 @@ class AcrRaft__RouterRole:
     role: AcrRaft__RaftRole
 
 @dataclass(frozen=True)
+class AcrRaft__RouterVoters:
+    voters: list[int]
+
+@dataclass(frozen=True)
 class AcrRaft__RouterNewRef:
     reply_to: Pid[AcrRaft__RaftReplyMsg]
 
@@ -254,6 +279,23 @@ class AcrRaft__RouterClient:
 
 @dataclass(frozen=True)
 class AcrRaft__RouterInspect:
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
+    id: int
+
+@dataclass(frozen=True)
+class AcrRaft__RouterNodeVoters:
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
+    id: int
+
+@dataclass(frozen=True)
+class AcrRaft__RouterGetVoters:
+    reply_to: Pid[AcrRaft__RaftReplyMsg]
+    ref: int
+
+@dataclass(frozen=True)
+class AcrRaft__RouterSpawnNode:
     reply_to: Pid[AcrRaft__RaftReplyMsg]
     ref: int
     id: int
@@ -301,11 +343,16 @@ class AcrRaft__RouterStats:
     ref: int
 
 @dataclass(frozen=True)
+class AcrRaft__RouterStoreDone:
+    tok: int
+    ok: bool
+
+@dataclass(frozen=True)
 class AcrRaft__RouterStop:
     reply_to: Pid[AcrRaft__RaftReplyMsg]
     ref: int
 
-AcrRaft__RaftRouterMsg = AcrRaft__RouterAttach | AcrRaft__RouterRpc | AcrRaft__RouterRole | AcrRaft__RouterNewRef | AcrRaft__RouterClient | AcrRaft__RouterInspect | AcrRaft__RouterLeader | AcrRaft__RouterPartition | AcrRaft__RouterHeal | AcrRaft__RouterAlive | AcrRaft__RouterSnapshot | AcrRaft__RouterChaos | AcrRaft__RouterStats | AcrRaft__RouterStop
+AcrRaft__RaftRouterMsg = AcrRaft__RouterAttach | AcrRaft__RouterRpc | AcrRaft__RouterRole | AcrRaft__RouterVoters | AcrRaft__RouterNewRef | AcrRaft__RouterClient | AcrRaft__RouterInspect | AcrRaft__RouterNodeVoters | AcrRaft__RouterGetVoters | AcrRaft__RouterSpawnNode | AcrRaft__RouterLeader | AcrRaft__RouterPartition | AcrRaft__RouterHeal | AcrRaft__RouterAlive | AcrRaft__RouterSnapshot | AcrRaft__RouterChaos | AcrRaft__RouterStats | AcrRaft__RouterStoreDone | AcrRaft__RouterStop
 
 # Opaque handle to a running Raft transport router and its replica actors.
 @dataclass(frozen=True)
@@ -328,7 +375,7 @@ class AcrRaft__RaftPendRead:
     ref: int
     key: str
 
-# Actor-private runtime of one replica: Raft state plus votes, rounds, and pending client calls.
+# Actor-private runtime of one replica: Raft state, dynamic voters, storage handle, and pending calls.
 @dataclass(frozen=True)
 class AcrRaft__RaftNodeRt:
     st: AcrRaft__RaftNodeState
@@ -342,13 +389,22 @@ class AcrRaft__RaftNodeRt:
     pend_r: list[AcrRaft__RaftPendRead]
     down: bool
     idle: int
+    leader_idle: int
     ticker: Pid[AcrRaft__RaftTickMsg] | None
+    voters: list[int]
+    snap_voters: list[int]
+    config_index: int
+    store: Pid[rs.Raftstoremsg] | None
+    store_seq: int
 
-# Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
+# Transport router state: replica pids, dynamic voters, immutable init-voters, liveness, discovery, storage, chaos.
 @dataclass(frozen=True)
 class AcrRaft__RaftRouterSt:
     n: int
     nodes: dict[int, Pid[AcrRaft__RaftNodeMsg]]
+    voters: list[int]
+    init_voters: list[int]
+    store: Pid[rs.Raftstoremsg] | None
     groups: dict[int, int]
     alive: dict[int, bool]
     terms: dict[int, int]
@@ -417,12 +473,17 @@ def acr_raft__max_batch() -> int:
 def acr_raft__compact_threshold() -> int:
     return 256
 
+# Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
+# local
+def acr_raft__min_election_ticks() -> int:
+    return 6
+
 # Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
 # so replicas rarely split votes.
 # local
 def acr_raft__election_ticks(st: AcrRaft__RaftNodeState, n: int) -> int:
     slots = (n if (n > 0) else 1)
-    return al_wrap((6 + al_wrap((2 * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
+    return al_wrap((acr_raft__min_election_ticks() + al_wrap((2 * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
 
 # Return true when votes form a strict majority of total replicas.
 def acr_raft__raft_majority(votes: int, total: int) -> bool:
@@ -641,14 +702,6 @@ def acr_raft__raft_handle_vote_reply(st: AcrRaft__RaftNodeState, reply_term: int
             )
         )
 
-# Initialize leader next-index and match-index maps for all peers.
-# local
-def acr_raft__init_leader_maps(id: int, n: int, next_val: int, ni: dict[int, int], mi: dict[int, int]) -> tuple[dict[int, int], dict[int, int]]:
-    if (id >= n):
-        return cons(ni, mi)
-    else:
-        return acr_raft__init_leader_maps(al_wrap((id + 1)), n, next_val, map_put(ni, id, next_val), map_put(mi, id, 0))
-
 # Append a client command at last-index + 1 in the leader's current term (O(log n)).
 def acr_raft__raft_client_append(st: AcrRaft__RaftNodeState, cmd: AcrRaft__RaftCommand) -> AcrRaft__RaftNodeState:
     idx = al_wrap((acr_raft__raftnodestate_last_index(st) + 1))
@@ -665,15 +718,7 @@ def acr_raft__raft_client_append(st: AcrRaft__RaftNodeState, cmd: AcrRaft__RaftC
 # Promote a candidate: reset peer progress and append the current-term no-op entry so the
 # new leader commits an entry of its own term (Raft section 8; required by ReadIndex).
 def acr_raft__raft_become_leader(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
-    maps = acr_raft__init_leader_maps(0, n, al_wrap((acr_raft__raftnodestate_last_index(st) + 1)), {}, {})
-    st1 = acr_raft__raftnodestate_with_match_index(
-        acr_raft__raftnodestate_with_next_index(
-            acr_raft__raftnodestate_with_role(st, sym("leader")),
-            head(maps)
-        ),
-        tail(maps)
-    )
-    return acr_raft__raft_client_append(st1, [sym("noop"), "", "", ""])
+    return acr_raft__become_leader_voters(st, rs.voters_init(n))
 
 # Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
 # or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
@@ -762,92 +807,13 @@ def acr_raft__raft_append_entries(st: AcrRaft__RaftNodeState, term: int, prev_in
                     True
                 )
 
-# Count replicas in [0, n) whose match-index is at least idx (the leader counts its tail).
-# local
-def acr_raft__count_replicated(id: int, n: int, idx: int, leader_id: int, leader_last: int, match_map: dict[int, int], acc: int) -> int:
-    if (id >= n):
-        return acc
-    else:
-        mi = (leader_last if al_num_eq(id, leader_id) else al_map_get_or(match_map, id, 0))
-        return acr_raft__count_replicated(al_wrap((id + 1)), n, idx, leader_id, leader_last, match_map, (al_wrap((acc + 1)) if (mi >= idx) else acc))
-
-# Scan current-term entries downward from start-idx for the highest majority-replicated index
-# (Figure 8); entries from older terms are never committed by counting replicas.
-# local
-def acr_raft__find_figure8_commit(st: AcrRaft__RaftNodeState, n: int, cur_term: int, cur_commit: int, idx: int) -> int:
-    if (idx <= cur_commit):
-        return cur_commit
-    elif (not al_num_eq(acr_raft__raft_term_at(st, idx), cur_term)):
-        return cur_commit
-    elif al_truthy(acr_raft__raft_majority(acr_raft__count_replicated(0, n, idx, acr_raft__raftnodestate_id(st), acr_raft__raftnodestate_last_index(st), acr_raft__raftnodestate_match_index(st), 0), n)):
-        return idx
-    else:
-        return acr_raft__find_figure8_commit(st, n, cur_term, cur_commit, al_wrap((idx - 1)))
-
-# Raise a leader's commit-index under Figure 8 scanning downward from start-idx.
-# local
-def acr_raft__advance_commit_from(st: AcrRaft__RaftNodeState, n: int, start_idx: int) -> AcrRaft__RaftNodeState:
-    cur_commit = acr_raft__raftnodestate_commit_index(st)
-    if ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or (start_idx <= cur_commit)):
-        return st
-    else:
-        best = acr_raft__find_figure8_commit(st, n, acr_raft__raftnodestate_term(st), cur_commit, start_idx)
-        if (best > cur_commit):
-            return acr_raft__raftnodestate_with_commit_index(st, best)
-        else:
-            return st
-
-# Raise a leader's commit-index under the Figure 8 rule without applying entries.
-# local
-def acr_raft__advance_commit_index(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
-    return acr_raft__advance_commit_from(st, n, acr_raft__raftnodestate_last_index(st))
-
 # Advance leader commit-index strictly under Raft's Figure 8 rule and apply committed entries.
 def acr_raft__raft_advance_commit(st: AcrRaft__RaftNodeState, n: int) -> AcrRaft__RaftNodeState:
-    return acr_raft__raft_apply_committed(acr_raft__advance_commit_index(st, n))
-
-# AppendEntriesReply core: step down on higher term, raise match-index monotonically, back off
-# next-index on rejection (match-idx then carries the follower's last-index hint), commit.
-# local
-def acr_raft__append_reply_core(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, match_idx: int, n: int) -> AcrRaft__RaftNodeState:
-    if (reply_term > acr_raft__raftnodestate_term(st)):
-        return acr_raft__step_down_if_higher(st, reply_term)
-    elif ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or
-        (reply_term < acr_raft__raftnodestate_term(st))):
-        return st
-    elif al_truthy(success):
-        old_match = al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0)
-        new_match = (match_idx if (match_idx > old_match) else old_match)
-        capped = (
-            acr_raft__raftnodestate_last_index(st)
-            if (new_match > acr_raft__raftnodestate_last_index(st))
-            else new_match
-        )
-        st1 = acr_raft__raftnodestate_with_match_index(
-            acr_raft__raftnodestate_with_next_index(
-                st,
-                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
-            ),
-            map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
-        )
-        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
-            return acr_raft__advance_commit_from(st1, n, capped)
-        else:
-            return st1
-    else:
-        old_next = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((acr_raft__raftnodestate_last_index(st) + 1)))
-        floor = al_wrap((al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0) + 1))
-        hinted = al_wrap((match_idx + 1))
-        dec = (hinted if (hinted < al_wrap((old_next - 1))) else al_wrap((old_next - 1)))
-        next = (dec if (dec > floor) else floor)
-        return acr_raft__raftnodestate_with_next_index(
-            st,
-            map_put(acr_raft__raftnodestate_next_index(st), peer, (next if (next > 1) else 1))
-        )
+    return acr_raft__raft_apply_committed(acr_raft__advance_commit_voters(st, rs.voters_init(n), acr_raft__raftnodestate_last_index(st)))
 
 # Handle AppendEntriesReply on a leader and apply any newly committed entries.
 def acr_raft__raft_handle_append_reply(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, match_idx: int, cluster_size: int) -> AcrRaft__RaftNodeState:
-    return acr_raft__raft_apply_committed(acr_raft__append_reply_core(st, peer, reply_term, success, match_idx, cluster_size))
+    return acr_raft__raft_apply_committed(acr_raft__append_reply_voters(st, peer, reply_term, success, match_idx, rs.voters_init(cluster_size)))
 
 # Evaluate InstallSnapshot: enforce term monotonicity and bounds, ignore stale snapshots, and
 # retain the log suffix only when the snapshot's last entry matches the local log.
@@ -896,36 +862,9 @@ def acr_raft__raft_install_snapshot(st: AcrRaft__RaftNodeState, term: int, last_
                 True
             )
 
-# InstallSnapshotReply core: step down on higher term; only a successful install advances
-# the peer's match-index and next-index.
-# local
-def acr_raft__snapshot_reply_core(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, snap_index: int, n: int) -> AcrRaft__RaftNodeState:
-    if (reply_term > acr_raft__raftnodestate_term(st)):
-        return acr_raft__step_down_if_higher(st, reply_term)
-    elif ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or
-        (reply_term < acr_raft__raftnodestate_term(st)) or
-        (not al_truthy(success))):
-        return st
-    else:
-        old_match = al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0)
-        last_idx = acr_raft__raftnodestate_last_index(st)
-        raw_match = (snap_index if (snap_index > old_match) else old_match)
-        capped = (raw_match if (raw_match < last_idx) else last_idx)
-        st1 = acr_raft__raftnodestate_with_match_index(
-            acr_raft__raftnodestate_with_next_index(
-                st,
-                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
-            ),
-            map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
-        )
-        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
-            return acr_raft__advance_commit_from(st1, n, capped)
-        else:
-            return st1
-
 # Handle InstallSnapshotReply on a leader, ignoring failed installs, and apply commits.
 def acr_raft__raft_handle_snapshot_reply(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, snap_index: int, cluster_size: int) -> AcrRaft__RaftNodeState:
-    return acr_raft__raft_apply_committed(acr_raft__snapshot_reply_core(st, peer, reply_term, success, snap_index, cluster_size))
+    return acr_raft__raft_apply_committed(acr_raft__snapshot_reply_voters(st, peer, reply_term, success, snap_index, rs.voters_init(cluster_size)))
 
 # Compact applied entries up to last-applied into a snapshot, preserving the unapplied suffix.
 # O(1) when all retained entries are compacted, or O(min(prefix, suffix)) otherwise.
@@ -958,6 +897,467 @@ def acr_raft__raft_read_ready(st: AcrRaft__RaftNodeState) -> bool:
         al_eq(acr_raft__raftnodestate_role(st), sym("leader")) and
         al_bool(al_num_eq(acr_raft__raft_term_at(st, acr_raft__raftnodestate_commit_index(st)), acr_raft__raftnodestate_term(st)))
     )
+
+# True when command cmd is a Raft §6 membership configuration entry.
+# local
+def acr_raft__config_cmd_p(cmd: AcrRaft__RaftCommand) -> bool:
+    tag = al_at(cmd, 0)
+    return (al_eq(tag, sym("cfg-add")) or al_eq(tag, sym("cfg-rem")))
+
+# Apply one config entry to voter list vs.
+# local
+def acr_raft__apply_cfg_cmd(vs: list[int], cmd: AcrRaft__RaftCommand) -> list[int]:
+    tag = al_at(cmd, 0)
+    nid = rs.parse_node_id(al_at(cmd, 1))
+    if (nid < 0):
+        return vs
+    elif al_eq(tag, sym("cfg-add")):
+        return rs.voters_add(vs, nid)
+    elif al_eq(tag, sym("cfg-rem")):
+        return rs.voters_rem(vs, nid)
+    else:
+        return vs
+
+# Scan log entries in (idx, hi] ascending, returning (cons latest-voters latest-config-index).
+# local
+def acr_raft__recompute_cfg_loop(m: dict[int, AcrRaft__RaftLogEntry], idx: int, hi: int, vs: list[int], cidx: int) -> tuple[list[int], int]:
+    if (idx > hi):
+        return cons(vs, cidx)
+    elif (idx in m):
+        cmd = acr_raft__raftlogentry_cmd(m.get(idx))
+        if al_truthy(acr_raft__config_cmd_p(cmd)):
+            return acr_raft__recompute_cfg_loop(m, al_wrap((idx + 1)), hi, acr_raft__apply_cfg_cmd(vs, cmd), idx)
+        else:
+            return acr_raft__recompute_cfg_loop(m, al_wrap((idx + 1)), hi, vs, cidx)
+    else:
+        return acr_raft__recompute_cfg_loop(m, al_wrap((idx + 1)), hi, vs, cidx)
+
+# Recompute active voters and latest config index from snapshot voters and retained log.
+# local
+def acr_raft__recompute_config(snap_voters: list[int], st: AcrRaft__RaftNodeState) -> tuple[list[int], int]:
+    return acr_raft__recompute_cfg_loop(acr_raft__raftnodestate_log(st), al_wrap((acr_raft__raftnodestate_snapshot_index(st) + 1)), acr_raft__raftnodestate_last_index(st), snap_voters, 0)
+
+# Convert RaftLogEntry list into WalEntry list for disk persistence.
+# local
+def acr_raft__entries_to_wal(es: list[AcrRaft__RaftLogEntry], acc: list[rs.Walentry]) -> list[rs.Walentry]:
+    if (es is None):
+        return reverse(acc)
+    else:
+        e = head(es)
+        c = acr_raft__raftlogentry_cmd(e)
+        return acr_raft__entries_to_wal(tail(es), cons(
+            rs.make_walentry(
+                acr_raft__raftlogentry_term(e),
+                acr_raft__raftlogentry_index(e),
+                al_at(c, 0),
+                al_at(c, 1),
+                al_at(c, 2),
+                al_at(c, 3)
+            ),
+            acc
+        ))
+
+# Convert recovered WalEntry list into RaftLogEntry list.
+# local
+def acr_raft__wal_to_entries(es: list[rs.Walentry], acc: list[AcrRaft__RaftLogEntry]) -> list[AcrRaft__RaftLogEntry]:
+    if (es is None):
+        return reverse(acc)
+    else:
+        e = head(es)
+        return acr_raft__wal_to_entries(tail(es), cons(
+            acr_raft__make_raftlogentry(
+                rs.walentry_term(e),
+                rs.walentry_index(e),
+                [rs.walentry_tag(e), rs.walentry_key(e), rs.walentry_v1(e), rs.walentry_v2(e)]
+            ),
+            acc
+        ))
+
+# One-shot proxy awaiting one RaftStoreReply and delivering it to a replica actor mailbox.
+# local
+# !caps: !actors
+def acr_raft__store_await_forward(back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    rep = (
+        lambda __xar_msg:
+            (
+                rs.storeack(None, "store timeout")
+                if (__xar_msg is None)
+                else (lambda __xar_m: (lambda r: r)(__xar_m))(__xar_msg[1])
+            )
+    )(recv_timeout(10000))
+    send(back, AcrRaft__NodeStoreDone(tok, rep))
+    return sym("done")
+
+# One-shot proxy for StoreInitNode.
+# local
+# !caps: !actors
+def acr_raft__proxy_init(store: Pid[rs.Raftstoremsg], nid: int, vs: list[int], back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storeinitnode(nid, vs, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreSaveMeta.
+# local
+# !caps: !actors
+def acr_raft__proxy_meta(store: Pid[rs.Raftstoremsg], nid: int, term: int, vf: int | None, vs: list[int], base_vs: list[int], back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storesavemeta(nid, term, vf, vs, base_vs, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreAppend.
+# local
+# !caps: !actors
+def acr_raft__proxy_append(store: Pid[rs.Raftstoremsg], nid: int, es: list[rs.Walentry], back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storeappend(nid, es, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreTruncate.
+# local
+# !caps: !actors
+def acr_raft__proxy_trunc(store: Pid[rs.Raftstoremsg], nid: int, keep: int, back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storetruncate(nid, keep, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreSaveSnap.
+# local
+# !caps: !actors
+def acr_raft__proxy_snap(store: Pid[rs.Raftstoremsg], nid: int, term: int, vf: int | None, vs: list[int], sidx: int, sterm: int, svs: list[int], skv: dict[str, str], rem: list[rs.Walentry], back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storesavesnap(nid, term, vf, vs, sidx, sterm, svs, skv, rem, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreCloseNode.
+# local
+# !caps: !actors
+def acr_raft__proxy_close(store: Pid[rs.Raftstoremsg], nid: int, back: Pid[AcrRaft__RaftNodeMsg], tok: int) -> str:
+    send(store, rs.storeclosenode(nid, self()))
+    return acr_raft__store_await_forward(back, tok)
+
+# One-shot proxy for StoreShutdown used by the router on cluster stop.
+# local
+# !caps: !actors
+def acr_raft__proxy_shutdown(store: Pid[rs.Raftstoremsg], back: Pid[AcrRaft__RaftRouterMsg], tok: int) -> str:
+    send(store, rs.storeshutdown(self()))
+    ok = (
+        lambda __xar_msg:
+            (None if (__xar_msg is None) else (lambda __xar_m: (b if False else None))(__xar_msg[1]))
+    )(recv_timeout(5000))
+    send(back, AcrRaft__RouterStoreDone(tok, ok))
+    return sym("done")
+
+# Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
+# local
+# !caps: !actors
+def acr_raft__await_node_store(tok: int) -> rs.Raftstorereply:
+    __xar_msg = recv_timeout(10000)  # recv-match
+    if __xar_msg is None:
+        return rs.storeack(None, "store reply timeout")
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrRaft__NodeStoreDone(t0, rep) if al_num_eq(t0, tok):
+                return rep
+
+# Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
+# local
+def acr_raft__store_ack_ok(rep: rs.Raftstorereply) -> bool:
+    __xar_m = rep
+    if False:
+        return ok
+    else:
+        return None
+
+# Persist hard state (term, voted-for, voters, immutable base-voters) synchronously; returns (cons rt ok).
+# local
+# !caps: !actors
+def acr_raft__persist_meta(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    store = acr_raft__raftnodert_store(rt)
+    if (store is None):
+        return cons(rt, True)
+    else:
+        st = acr_raft__raftnodert_st(rt)
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        spawn(
+            acr_raft__proxy_meta,
+            [
+                store,
+                acr_raft__raftnodestate_id(st),
+                acr_raft__raftnodestate_term(st),
+                acr_raft__raftnodestate_voted_for(st),
+                acr_raft__raftnodert_voters(rt),
+                acr_raft__raftnodert_snap_voters(rt),
+                self(),
+                tok
+            ]
+        )
+        return cons(
+            acr_raft__raftnodert_with_store_seq(rt, tok),
+            acr_raft__store_ack_ok(acr_raft__await_node_store(tok))
+        )
+
+# Persist appended log entries synchronously; returns (cons rt ok).
+# local
+# !caps: !actors
+def acr_raft__persist_append(rt: AcrRaft__RaftNodeRt, es: list[AcrRaft__RaftLogEntry]) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    store = acr_raft__raftnodert_store(rt)
+    if ((store is None) or (es is None)):
+        return cons(rt, True)
+    else:
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        spawn(
+            acr_raft__proxy_append,
+            [
+                store,
+                acr_raft__raftnodestate_id(acr_raft__raftnodert_st(rt)),
+                acr_raft__entries_to_wal(es, None),
+                self(),
+                tok
+            ]
+        )
+        return cons(
+            acr_raft__raftnodert_with_store_seq(rt, tok),
+            acr_raft__store_ack_ok(acr_raft__await_node_store(tok))
+        )
+
+# Persist a conflict truncation record synchronously; returns (cons rt ok).
+# local
+# !caps: !actors
+def acr_raft__persist_truncate(rt: AcrRaft__RaftNodeRt, keep_idx: int) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    store = acr_raft__raftnodert_store(rt)
+    if (store is None):
+        return cons(rt, True)
+    else:
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        spawn(
+            acr_raft__proxy_trunc,
+            [store, acr_raft__raftnodestate_id(acr_raft__raftnodert_st(rt)), keep_idx, self(), tok]
+        )
+        return cons(
+            acr_raft__raftnodert_with_store_seq(rt, tok),
+            acr_raft__store_ack_ok(acr_raft__await_node_store(tok))
+        )
+
+# Persist snapshot + compacted WAL atomically; returns (cons rt ok).
+# local
+# !caps: !actors
+def acr_raft__persist_snap(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    store = acr_raft__raftnodert_store(rt)
+    if (store is None):
+        return cons(rt, True)
+    else:
+        st = acr_raft__raftnodert_st(rt)
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        rem = acr_raft__entries_to_wal(acr_raft__raft_log_entries(st), None)
+        spawn(
+            acr_raft__proxy_snap,
+            [
+                store,
+                acr_raft__raftnodestate_id(st),
+                acr_raft__raftnodestate_term(st),
+                acr_raft__raftnodestate_voted_for(st),
+                acr_raft__raftnodert_voters(rt),
+                acr_raft__raftnodestate_snapshot_index(st),
+                acr_raft__raftnodestate_snapshot_term(st),
+                acr_raft__raftnodert_snap_voters(rt),
+                acr_raft__raftnodestate_snapshot_kv(st),
+                rem,
+                self(),
+                tok
+            ]
+        )
+        return cons(
+            acr_raft__raftnodert_with_store_seq(rt, tok),
+            acr_raft__store_ack_ok(acr_raft__await_node_store(tok))
+        )
+
+# Close a replica's WAL descriptor cleanly on crash simulation.
+# local
+# !caps: !actors
+def acr_raft__persist_close(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
+    store = acr_raft__raftnodert_store(rt)
+    if (store is None):
+        return rt
+    else:
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        spawn(
+            acr_raft__proxy_close,
+            [store, acr_raft__raftnodestate_id(acr_raft__raftnodert_st(rt)), self(), tok]
+        )
+        acr_raft__await_node_store(tok)
+        return acr_raft__raftnodert_with_store_seq(rt, tok)
+
+# Recover a persistent replica's state from disk via StoreInitNode; uses immutable snap-voters as fallback base.
+# local
+# !caps: !actors
+def acr_raft__persist_recover(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    store = acr_raft__raftnodert_store(rt)
+    if (store is None):
+        return cons(rt, True)
+    else:
+        st0 = acr_raft__raftnodert_st(rt)
+        nid = acr_raft__raftnodestate_id(st0)
+        tok = al_wrap((acr_raft__raftnodert_store_seq(rt) + 1))
+        rt0 = acr_raft__raftnodert_with_store_seq(rt, tok)
+        spawn(acr_raft__proxy_init, [store, nid, acr_raft__raftnodert_snap_voters(rt0), self(), tok])
+        __xar_m = acr_raft__await_node_store(tok)
+        if False:
+            entries = acr_raft__wal_to_entries(rs.raftrecovered_entries(rec), None)
+            sidx = rs.raftrecovered_snap_index(rec)
+            sterm = rs.raftrecovered_snap_term(rec)
+            skv = rs.raftrecovered_snap_kv(rec)
+            svs = rs.raftrecovered_snap_voters(rec)
+            last = acr_raft__list_last_entry(entries)
+            lidx = (sidx if (last is None) else acr_raft__raftlogentry_index(last))
+            lterm = (sterm if (last is None) else acr_raft__raftlogentry_term(last))
+            st1 = acr_raft__make_raftnodestate(
+                nid,
+                rs.raftrecovered_term(rec),
+                sym("follower"),
+                rs.raftrecovered_voted_for(rec),
+                acr_raft__log_index_list(entries, {}),
+                lidx,
+                lterm,
+                sidx,
+                sidx,
+                sidx,
+                sterm,
+                skv,
+                skv,
+                {},
+                {},
+                True
+            )
+            cfg = acr_raft__recompute_config(svs, st1)
+            vs = (rs.raftrecovered_voters(rec) if (head(cfg) is None) else head(cfg))
+            rt1 = acr_raft__set_st(rt0, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_voters(vs), acr_raft__raftnodert_with_snap_voters(svs), acr_raft__raftnodert_with_config_index(tail(cfg)), acr_raft__raftnodert_with_n(al_len(vs)))
+            return cons(rt1, True)
+        else:
+            return cons(rt0, None)
+
+# Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
+# local
+def acr_raft__count_replicated_voters(vs: list[int], idx: int, leader_id: int, leader_last: int, match_map: dict[int, int], acc: int) -> int:
+    if (vs is None):
+        return acc
+    else:
+        id = head(vs)
+        mi = (leader_last if al_num_eq(id, leader_id) else al_map_get_or(match_map, id, 0))
+        return acr_raft__count_replicated_voters(tail(vs), idx, leader_id, leader_last, match_map, (al_wrap((acc + 1)) if (mi >= idx) else acc))
+
+# Scan current-term entries downward from start-idx for the highest majority-replicated index over vs.
+# local
+def acr_raft__find_figure8_commit_voters(st: AcrRaft__RaftNodeState, vs: list[int], cur_term: int, cur_commit: int, idx: int) -> int:
+    if (idx <= cur_commit):
+        return cur_commit
+    elif (not al_num_eq(acr_raft__raft_term_at(st, idx), cur_term)):
+        return cur_commit
+    elif al_truthy(acr_raft__raft_majority(acr_raft__count_replicated_voters(vs, idx, acr_raft__raftnodestate_id(st), acr_raft__raftnodestate_last_index(st), acr_raft__raftnodestate_match_index(st), 0), al_len(vs))):
+        return idx
+    else:
+        return acr_raft__find_figure8_commit_voters(st, vs, cur_term, cur_commit, al_wrap((idx - 1)))
+
+# Raise a leader's commit-index under Figure 8 using dynamic voter set vs.
+# local
+def acr_raft__advance_commit_voters(st: AcrRaft__RaftNodeState, vs: list[int], start_idx: int) -> AcrRaft__RaftNodeState:
+    cur_commit = acr_raft__raftnodestate_commit_index(st)
+    if ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or (start_idx <= cur_commit)):
+        return st
+    else:
+        best = acr_raft__find_figure8_commit_voters(st, vs, acr_raft__raftnodestate_term(st), cur_commit, start_idx)
+        if (best > cur_commit):
+            return acr_raft__raftnodestate_with_commit_index(st, best)
+        else:
+            return st
+
+# Initialize leader next-index and match-index maps for every voter in vs.
+# local
+def acr_raft__init_leader_maps_voters(vs: list[int], next_val: int, ni: dict[int, int], mi: dict[int, int]) -> tuple[dict[int, int], dict[int, int]]:
+    if (vs is None):
+        return cons(ni, mi)
+    else:
+        return acr_raft__init_leader_maps_voters(tail(vs), next_val, map_put(ni, head(vs), next_val), map_put(mi, head(vs), 0))
+
+# Promote candidate to leader over dynamic voter set vs and append current-term no-op.
+# local
+def acr_raft__become_leader_voters(st: AcrRaft__RaftNodeState, vs: list[int]) -> AcrRaft__RaftNodeState:
+    maps = acr_raft__init_leader_maps_voters(vs, al_wrap((acr_raft__raftnodestate_last_index(st) + 1)), {}, {})
+    st1 = acr_raft__raftnodestate_with_match_index(
+        acr_raft__raftnodestate_with_next_index(
+            acr_raft__raftnodestate_with_role(st, sym("leader")),
+            head(maps)
+        ),
+        tail(maps)
+    )
+    return acr_raft__raft_client_append(st1, [sym("noop"), "", "", ""])
+
+# AppendEntriesReply core using dynamic voter set vs.
+# local
+def acr_raft__append_reply_voters(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, match_idx: int, vs: list[int]) -> AcrRaft__RaftNodeState:
+    if (reply_term > acr_raft__raftnodestate_term(st)):
+        return acr_raft__step_down_if_higher(st, reply_term)
+    elif ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or
+        (reply_term < acr_raft__raftnodestate_term(st))):
+        return st
+    elif al_truthy(success):
+        old_match = al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0)
+        new_match = (match_idx if (match_idx > old_match) else old_match)
+        capped = (
+            acr_raft__raftnodestate_last_index(st)
+            if (new_match > acr_raft__raftnodestate_last_index(st))
+            else new_match
+        )
+        st1 = acr_raft__raftnodestate_with_match_index(
+            acr_raft__raftnodestate_with_next_index(
+                st,
+                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
+            ),
+            map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
+        )
+        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
+            return acr_raft__advance_commit_voters(st1, vs, capped)
+        else:
+            return st1
+    else:
+        old_next = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((acr_raft__raftnodestate_last_index(st) + 1)))
+        floor = al_wrap((al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0) + 1))
+        hinted = al_wrap((match_idx + 1))
+        dec = (hinted if (hinted < al_wrap((old_next - 1))) else al_wrap((old_next - 1)))
+        next = (dec if (dec > floor) else floor)
+        return acr_raft__raftnodestate_with_next_index(
+            st,
+            map_put(acr_raft__raftnodestate_next_index(st), peer, (next if (next > 1) else 1))
+        )
+
+# InstallSnapshotReply core using dynamic voter set vs.
+# local
+def acr_raft__snapshot_reply_voters(st: AcrRaft__RaftNodeState, peer: int, reply_term: int, success: bool, snap_index: int, vs: list[int]) -> AcrRaft__RaftNodeState:
+    if (reply_term > acr_raft__raftnodestate_term(st)):
+        return acr_raft__step_down_if_higher(st, reply_term)
+    elif ((not al_eq(acr_raft__raftnodestate_role(st), sym("leader"))) or
+        (reply_term < acr_raft__raftnodestate_term(st)) or
+        (not al_truthy(success))):
+        return st
+    else:
+        old_match = al_map_get_or(acr_raft__raftnodestate_match_index(st), peer, 0)
+        last_idx = acr_raft__raftnodestate_last_index(st)
+        raw_match = (snap_index if (snap_index > old_match) else old_match)
+        capped = (raw_match if (raw_match < last_idx) else last_idx)
+        st1 = acr_raft__raftnodestate_with_match_index(
+            acr_raft__raftnodestate_with_next_index(
+                st,
+                map_put(acr_raft__raftnodestate_next_index(st), peer, al_wrap((capped + 1)))
+            ),
+            map_put(acr_raft__raftnodestate_match_index(st), peer, capped)
+        )
+        if ((capped > old_match) and (capped > acr_raft__raftnodestate_commit_index(st1))):
+            return acr_raft__advance_commit_voters(st1, vs, capped)
+        else:
+            return st1
+
+# Count votes granted by members of vs.
+# local
+def acr_raft__count_votes_voters(vs: list[int], votes: dict[int, bool], acc: int) -> int:
+    if (vs is None):
+        return acc
+    else:
+        return acr_raft__count_votes_voters(tail(vs), votes, (al_wrap((acc + 1)) if al_truthy(al_map_get_or(votes, head(vs), None)) else acc))
 
 # Build the initial follower state for one replica.
 # local
@@ -993,7 +1393,8 @@ def acr_raft__rt_send(rt: AcrRaft__RaftNodeRt, to: int, rpc: AcrRaft__RaftRpc) -
 
 # Build the AppendEntries (or InstallSnapshot when behind the snapshot) a leader owes a peer.
 # local
-def acr_raft__replicate_rpc(st: AcrRaft__RaftNodeState, peer: int, round: int) -> AcrRaft__RaftRpc:
+def acr_raft__replicate_rpc(rt: AcrRaft__RaftNodeRt, peer: int, round: int) -> AcrRaft__RaftRpc:
+    st = acr_raft__raftnodert_st(rt)
     last = acr_raft__raftnodestate_last_index(st)
     raw_ni = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((last + 1)))
     ni = (al_wrap((last + 1)) if (raw_ni > al_wrap((last + 1))) else raw_ni)
@@ -1004,6 +1405,7 @@ def acr_raft__replicate_rpc(st: AcrRaft__RaftNodeState, peer: int, round: int) -
             snap,
             acr_raft__raftnodestate_snapshot_term(st),
             acr_raft__raftnodestate_snapshot_kv(st),
+            acr_raft__raftnodert_snap_voters(rt),
             round
         )
     else:
@@ -1019,32 +1421,33 @@ def acr_raft__replicate_rpc(st: AcrRaft__RaftNodeState, peer: int, round: int) -
             round
         )
 
-# Send every peer the replication RPC it is owed, sharing a prebuilt RPC for peers at fast-ni.
+# Send every voter in peers (excluding self) the replication RPC it is owed.
 # local
 # !caps: !actors
-def acr_raft__broadcast_append_fast(rt: AcrRaft__RaftNodeRt, peer: int, fast_ni: int, fast_rpc: AcrRaft__RaftRpc | None) -> bool:
-    st = acr_raft__raftnodert_st(rt)
-    if (peer >= acr_raft__raftnodert_n(rt)):
+def acr_raft__broadcast_append_fast(rt: AcrRaft__RaftNodeRt, peers: list[int], fast_ni: int, fast_rpc: AcrRaft__RaftRpc | None) -> bool:
+    if (peers is None):
         return True
-    elif al_num_eq(peer, acr_raft__raftnodestate_id(st)):
-        return acr_raft__broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
     else:
-        last = acr_raft__raftnodestate_last_index(st)
-        raw_ni = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((last + 1)))
-        ni = (al_wrap((last + 1)) if (raw_ni > al_wrap((last + 1))) else raw_ni)
-        rpc = (
-            fast_rpc
-            if ((not (fast_rpc is None)) and al_num_eq(ni, fast_ni))
-            else acr_raft__replicate_rpc(st, peer, acr_raft__raftnodert_round(rt))
-        )
-        acr_raft__rt_send(rt, peer, rpc)
-        return acr_raft__broadcast_append_fast(rt, al_wrap((peer + 1)), fast_ni, fast_rpc)
+        peer = head(peers)
+        st = acr_raft__raftnodert_st(rt)
+        if al_num_eq(peer, acr_raft__raftnodestate_id(st)):
+            return acr_raft__broadcast_append_fast(rt, tail(peers), fast_ni, fast_rpc)
+        else:
+            last = acr_raft__raftnodestate_last_index(st)
+            raw_ni = al_map_get_or(acr_raft__raftnodestate_next_index(st), peer, al_wrap((last + 1)))
+            ni = (al_wrap((last + 1)) if (raw_ni > al_wrap((last + 1))) else raw_ni)
+            rpc = (
+                fast_rpc
+                if ((not (fast_rpc is None)) and al_num_eq(ni, fast_ni))
+                else acr_raft__replicate_rpc(rt, peer, acr_raft__raftnodert_round(rt))
+            )
+            acr_raft__rt_send(rt, peer, rpc)
+            return acr_raft__broadcast_append_fast(rt, tail(peers), fast_ni, fast_rpc)
 
-# Send every peer the replication RPC it is owed in the current round, prebuilding the common
-# caught-up RPC once (heartbeat or single new entry) to avoid per-peer log-range allocations.
+# Send every voter the replication RPC it is owed in the current round.
 # local
 # !caps: !actors
-def acr_raft__broadcast_append(rt: AcrRaft__RaftNodeRt, peer: int) -> bool:
+def acr_raft__broadcast_append(rt: AcrRaft__RaftNodeRt) -> bool:
     st = acr_raft__raftnodert_st(rt)
     last = acr_raft__raftnodestate_last_index(st)
     snap = acr_raft__raftnodestate_snapshot_index(st)
@@ -1072,53 +1475,57 @@ def acr_raft__broadcast_append(rt: AcrRaft__RaftNodeRt, peer: int) -> bool:
             round
         )
     )
-    return acr_raft__broadcast_append_fast(rt, peer, fast_ni, fast_rpc)
+    return acr_raft__broadcast_append_fast(rt, acr_raft__raftnodert_voters(rt), fast_ni, fast_rpc)
 
-# Send RequestVote for the candidate's current term to every peer.
+# Send RequestVote for the candidate's current term to every voter in peers (excluding self).
 # local
 # !caps: !actors
-def acr_raft__broadcast_vote(rt: AcrRaft__RaftNodeRt, peer: int) -> bool:
-    st = acr_raft__raftnodert_st(rt)
-    if (peer >= acr_raft__raftnodert_n(rt)):
+def acr_raft__broadcast_vote(rt: AcrRaft__RaftNodeRt, peers: list[int]) -> bool:
+    if (peers is None):
         return True
-    elif al_num_eq(peer, acr_raft__raftnodestate_id(st)):
-        return acr_raft__broadcast_vote(rt, al_wrap((peer + 1)))
     else:
-        acr_raft__rt_send(rt, peer, AcrRaft__RpcVoteReq(
-            acr_raft__raftnodestate_term(st),
-            acr_raft__raftnodestate_last_index(st),
-            acr_raft__raftnodestate_last_term(st)
-        ))
-        return acr_raft__broadcast_vote(rt, al_wrap((peer + 1)))
+        peer = head(peers)
+        st = acr_raft__raftnodert_st(rt)
+        if al_num_eq(peer, acr_raft__raftnodestate_id(st)):
+            return acr_raft__broadcast_vote(rt, tail(peers))
+        else:
+            acr_raft__rt_send(rt, peer, AcrRaft__RpcVoteReq(
+                acr_raft__raftnodestate_term(st),
+                acr_raft__raftnodestate_last_index(st),
+                acr_raft__raftnodestate_last_term(st)
+            ))
+            return acr_raft__broadcast_vote(rt, tail(peers))
 
 # Start a new heartbeat/replication round (used by ticks and ReadIndex confirmation).
 # local
 # !caps: !actors
 def acr_raft__leader_round(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     rt1 = acr_raft__raftnodert_with_round(rt, al_wrap((acr_raft__raftnodert_round(rt) + 1)))
-    acr_raft__broadcast_append(rt1, 0)
+    acr_raft__broadcast_append(rt1)
     return rt1
 
-# Become leader once a strict majority granted votes: append the no-op and replicate it.
+# Become leader once a strict majority of voters granted votes: append no-op, persist durably, replicate.
 # local
 # !caps: !actors
 def acr_raft__maybe_win(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     st = acr_raft__raftnodert_st(rt)
-    n = acr_raft__raftnodert_n(rt)
+    vs = acr_raft__raftnodert_voters(rt)
     if (al_eq(acr_raft__raftnodestate_role(st), sym("candidate")) and
-        al_truthy(acr_raft__raft_majority(al_len(acr_raft__raftnodert_votes(rt)), n))):
-        rt1 = acr_raft__raftnodert_with_acked(
-            acr_raft__raftnodert_with_leader_hint(
-                acr_raft__raftnodert_with_st(rt, acr_raft__raft_become_leader(st, n)),
-                acr_raft__raftnodestate_id(st)
-            ),
-            {}
-        )
-        return acr_raft__leader_round(rt1)
+        al_truthy(acr_raft__raft_majority(acr_raft__count_votes_voters(vs, acr_raft__raftnodert_votes(rt), 0), al_len(vs)))):
+        st1 = acr_raft__become_leader_voters(st, vs)
+        noop_entry = acr_raft__raftnodestate_log(st1).get(acr_raft__raftnodestate_last_index(st1))
+        rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_leader_hint(acr_raft__raftnodestate_id(st)), acr_raft__raftnodert_with_leader_idle(0), acr_raft__raftnodert_with_acked({}))
+        pr = acr_raft__persist_append(rt1, [noop_entry])
+        if (not al_truthy(tail(pr))):
+            return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr)))
+        else:
+            rt2 = head(pr)
+            send(acr_raft__raftnodert_router(rt2), AcrRaft__RouterVoters(acr_raft__raftnodert_voters(rt2)))
+            return acr_raft__leader_round(rt2)
     else:
         return rt
 
-# Election timeout: increment term, vote for self, and request votes from every peer.
+# Election timeout: increment term, vote for self, persist hard state durably, and request votes.
 # local
 # !caps: !actors
 def acr_raft__start_election(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
@@ -1131,42 +1538,134 @@ def acr_raft__start_election(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
         ),
         id
     )
-    rt1 = acr_raft__raftnodert_with_leader_hint(
+    pr = acr_raft__persist_meta(acr_raft__raftnodert_with_leader_hint(
         acr_raft__raftnodert_with_votes(acr_raft__raftnodert_with_st(rt, st1), map_put({}, id, True)),
         -1
-    )
-    acr_raft__broadcast_vote(rt1, 0)
-    return acr_raft__maybe_win(rt1)
+    ))
+    if (not al_truthy(tail(pr))):
+        return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr)))
+    else:
+        rt1 = head(pr)
+        acr_raft__broadcast_vote(rt1, acr_raft__raftnodert_voters(rt1))
+        return acr_raft__maybe_win(rt1)
 
-# Record that a peer acknowledged leadership for a heartbeat round in the current term.
+# Record that a peer acknowledged leadership for a heartbeat round and refresh leader-idle on quorum.
 # local
 def acr_raft__note_ack(rt: AcrRaft__RaftNodeRt, peer: int, round: int) -> AcrRaft__RaftNodeRt:
     old = al_map_get_or(acr_raft__raftnodert_acked(rt), peer, 0)
-    if (round > old):
-        return acr_raft__raftnodert_with_acked(rt, map_put(acr_raft__raftnodert_acked(rt), peer, round))
+    rt1 = (
+        acr_raft__raftnodert_with_acked(rt, map_put(acr_raft__raftnodert_acked(rt), peer, round))
+        if (round > old)
+        else rt
+    )
+    vs = acr_raft__raftnodert_voters(rt1)
+    cnt = acr_raft__count_acked_voters(vs, acr_raft__raftnodestate_id(acr_raft__raftnodert_st(rt1)), acr_raft__raftnodert_acked(rt1), round, 0)
+    if al_truthy(acr_raft__raft_majority(cnt, al_len(vs))):
+        return acr_raft__raftnodert_with_leader_idle(rt1, 0)
     else:
-        return rt
+        return rt1
 
-# Handle one peer RPC or reply asynchronously, replying through the router where required.
+# Persist any term/voted-for change, conflict truncation, appended entries, and voter config change
+# after raft-append-entries; returns (cons updated-rt ok). Never reports ok if any write failed.
+# local
+# !caps: !actors
+def acr_raft__persist_after_append(rt: AcrRaft__RaftNodeRt, old: AcrRaft__RaftNodeState, st1: AcrRaft__RaftNodeState, prev_index: int, entries: list[AcrRaft__RaftLogEntry], ok: bool) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    cfg = acr_raft__recompute_config(acr_raft__raftnodert_snap_voters(rt), st1)
+    vs1 = head(cfg)
+    meta_chg = (
+        al_bool((not al_num_eq(acr_raft__raftnodestate_term(old), acr_raft__raftnodestate_term(st1)))) or
+        (
+            al_bool((not al_equal(acr_raft__raftnodestate_voted_for(old), acr_raft__raftnodestate_voted_for(st1)))) or
+            al_bool((not al_equal(acr_raft__raftnodert_voters(rt), vs1)))
+        )
+    )
+    rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_voters(vs1), acr_raft__raftnodert_with_config_index(tail(cfg)), acr_raft__raftnodert_with_n(al_len(vs1)))
+    mpr = (acr_raft__persist_meta(rt1) if al_truthy(meta_chg) else cons(rt1, True))
+    if (not al_truthy(tail(mpr))):
+        return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(mpr))), None)
+    elif ((not al_truthy(ok)) or (entries is None)):
+        return mpr
+    else:
+        rt2 = head(mpr)
+        old_last = acr_raft__raftnodestate_last_index(old)
+        new_last = acr_raft__raftnodestate_last_index(st1)
+        trunc_p = (
+            al_bool((new_last < old_last)) or
+            (
+                al_bool((old_last > prev_index)) and
+                al_bool((not al_num_eq(acr_raft__raft_term_at(old, old_last), acr_raft__raft_term_at(st1, old_last))))
+            )
+        )
+        tpr = (acr_raft__persist_truncate(rt2, prev_index) if al_truthy(trunc_p) else cons(rt2, True))
+        if (not al_truthy(tail(tpr))):
+            return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(tpr))), None)
+        else:
+            rt3 = head(tpr)
+            append_from = (al_wrap((prev_index + 1)) if al_truthy(trunc_p) else al_wrap((old_last + 1)))
+            to_write = (
+                acr_raft__log_range(acr_raft__raftnodestate_log(st1), append_from, new_last, None)
+                if (append_from <= new_last)
+                else None
+            )
+            apr = acr_raft__persist_append(rt3, to_write)
+            if (not al_truthy(tail(apr))):
+                return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(apr))), None)
+            else:
+                return apr
+
+# Persist a higher-term step-down meta change; on storage failure, drop leadership without faking persistence.
+# local
+# !caps: !actors
+def acr_raft__persist_stepdown(rt: AcrRaft__RaftNodeRt, st: AcrRaft__RaftNodeState, st1: AcrRaft__RaftNodeState) -> AcrRaft__RaftNodeRt:
+    if al_num_eq(acr_raft__raftnodestate_term(st), acr_raft__raftnodestate_term(st1)):
+        return acr_raft__raftnodert_with_st(rt, st1)
+    else:
+        pr = acr_raft__persist_meta(acr_raft__raftnodert_with_st(rt, st1))
+        if al_truthy(tail(pr)):
+            return head(pr)
+        else:
+            return acr_raft__raftnodert_with_store_seq(
+                acr_raft__raftnodert_with_st(rt, acr_raft__become_follower(st)),
+                acr_raft__raftnodert_store_seq(head(pr))
+            )
+
+# Handle one peer RPC or reply asynchronously, enforcing §4.2.3 leader-lease and durable persistence before reply.
 # local
 # !caps: !actors
 def acr_raft__node_handle_rpc(rt: AcrRaft__RaftNodeRt, from_: int, rpc: AcrRaft__RaftRpc) -> AcrRaft__RaftNodeRt:
     st = acr_raft__raftnodert_st(rt)
     cur = acr_raft__raftnodestate_term(st)
-    n = acr_raft__raftnodert_n(rt)
+    vs = acr_raft__raftnodert_voters(rt)
     match rpc:
         case AcrRaft__RpcVoteReq(term, last_index, last_term):
-            r = acr_raft__raft_request_vote(st, from_, term, last_term, last_index)
-            acr_raft__rt_send(rt, from_, AcrRaft__RpcVoteResp(acr_raft__raftnodestate_term(head(r)), tail(r)))
-            rt1 = acr_raft__raftnodert_with_st(rt, head(r))
-            if al_truthy(tail(r)):
-                return acr_raft__raftnodert_with_idle(rt1, 0)
+            if (acr_raft__raftnodert_leader_idle(rt) < acr_raft__min_election_ticks()):
+                return rt
             else:
-                return rt1
+                r = acr_raft__raft_request_vote(st, from_, term, last_term, last_index)
+                st1 = head(r)
+                need_m = (
+                    al_bool((not al_num_eq(acr_raft__raftnodestate_term(st), acr_raft__raftnodestate_term(st1)))) or
+                    al_bool((not al_equal(acr_raft__raftnodestate_voted_for(st), acr_raft__raftnodestate_voted_for(st1))))
+                )
+                pr = (
+                    acr_raft__persist_meta(acr_raft__raftnodert_with_st(rt, st1))
+                    if al_truthy(need_m)
+                    else cons(acr_raft__raftnodert_with_st(rt, st1), True)
+                )
+                if (not al_truthy(tail(pr))):
+                    return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr)))
+                else:
+                    rt1 = head(pr)
+                    acr_raft__rt_send(rt1, from_, AcrRaft__RpcVoteResp(acr_raft__raftnodestate_term(st1), tail(r)))
+                    if al_truthy(tail(r)):
+                        return acr_raft__raftnodert_with_idle(rt1, 0)
+                    else:
+                        return rt1
         case AcrRaft__RpcVoteResp(term, granted):
             r = acr_raft__raft_handle_vote_reply(st, term, granted)
-            rt1 = acr_raft__raftnodert_with_st(rt, head(r))
-            if al_truthy(tail(r)):
+            rt1 = acr_raft__persist_stepdown(rt, st, head(r))
+            if (al_truthy(tail(r)) and
+                al_eq(acr_raft__raftnodestate_role(acr_raft__raftnodert_st(rt1)), sym("candidate"))):
                 return acr_raft__maybe_win(acr_raft__raftnodert_with_votes(rt1, map_put(acr_raft__raftnodert_votes(rt1), from_, True)))
             else:
                 return rt1
@@ -1179,50 +1678,114 @@ def acr_raft__node_handle_rpc(rt: AcrRaft__RaftNodeRt, from_: int, rpc: AcrRaft_
                 if al_truthy(ok)
                 else acr_raft__raftnodestate_last_index(st1)
             )
-            rt1 = acr_raft__raftnodert_with_st(rt, st1)
-            acr_raft__rt_send(rt, from_, AcrRaft__RpcAppendResp(acr_raft__raftnodestate_term(st1), ok, match_idx, round))
-            if (term >= cur):
-                return acr_raft__raftnodert_with_idle(acr_raft__raftnodert_with_leader_hint(rt1, from_), 0)
+            pr = acr_raft__persist_after_append(rt, st, st1, prev_index, entries, ok)
+            if (not al_truthy(tail(pr))):
+                return head(pr)
             else:
-                return rt1
+                rt1 = head(pr)
+                acr_raft__rt_send(rt1, from_, AcrRaft__RpcAppendResp(acr_raft__raftnodestate_term(st1), ok, match_idx, round))
+                if (term >= cur):
+                    return acr_raft__set_st(rt1, acr_raft__raftnodert_with_leader_hint(from_), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(0))
+                else:
+                    return rt1
         case AcrRaft__RpcAppendResp(term, success, match_idx, round):
-            st1 = acr_raft__append_reply_core(st, from_, term, success, match_idx, n)
-            rt1 = acr_raft__raftnodert_with_st(rt, st1)
-            current = (al_bool(al_num_eq(term, cur)) and al_eq(acr_raft__raftnodestate_role(st1), sym("leader")))
+            st1 = acr_raft__append_reply_voters(st, from_, term, success, match_idx, vs)
+            rt1 = acr_raft__persist_stepdown(rt, st, st1)
+            st2 = acr_raft__raftnodert_st(rt1)
+            current = (al_bool(al_num_eq(term, cur)) and al_eq(acr_raft__raftnodestate_role(st2), sym("leader")))
             if (not al_truthy(current)):
                 return rt1
             else:
                 rt2 = acr_raft__note_ack(rt1, from_, round)
                 if ((not al_truthy(success)) or
-                    (al_map_get_or(acr_raft__raftnodestate_match_index(st1), from_, 0) < acr_raft__raftnodestate_last_index(st1))):
-                    acr_raft__rt_send(rt2, from_, acr_raft__replicate_rpc(st1, from_, acr_raft__raftnodert_round(rt2)))
+                    (al_map_get_or(acr_raft__raftnodestate_match_index(st2), from_, 0) < acr_raft__raftnodestate_last_index(st2))):
+                    acr_raft__rt_send(rt2, from_, acr_raft__replicate_rpc(rt2, from_, acr_raft__raftnodert_round(rt2)))
                 else:
                     True
                 return rt2
-        case AcrRaft__RpcSnapReq(term, last_index, last_term, kv, round):
+        case AcrRaft__RpcSnapReq(term, last_index, last_term, kv, snap_vs, round):
             r = acr_raft__raft_install_snapshot(st, term, last_index, last_term, kv)
             st1 = head(r)
-            rt1 = acr_raft__raftnodert_with_st(rt, st1)
-            acr_raft__rt_send(rt, from_, AcrRaft__RpcSnapResp(acr_raft__raftnodestate_term(st1), tail(r), last_index, round))
-            if (term >= cur):
-                return acr_raft__raftnodert_with_idle(acr_raft__raftnodert_with_leader_hint(rt1, from_), 0)
+            installed = (
+                al_bool((acr_raft__raftnodestate_snapshot_index(st1) > acr_raft__raftnodestate_snapshot_index(st)))
+                if al_truthy(tail(r))
+                else None
+            )
+            svs1 = (snap_vs if al_truthy(installed) else acr_raft__raftnodert_snap_voters(rt))
+            cfg = acr_raft__recompute_config(svs1, st1)
+            rt0 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_snap_voters(svs1), acr_raft__raftnodert_with_voters(head(cfg)), acr_raft__raftnodert_with_config_index(tail(cfg)), acr_raft__raftnodert_with_n(al_len(head(cfg))))
+            pr = (acr_raft__persist_snap(rt0) if al_truthy(installed) else (acr_raft__persist_meta(rt0) if (not al_num_eq(acr_raft__raftnodestate_term(st), acr_raft__raftnodestate_term(st1))) else cons(rt0, True)))
+            if (not al_truthy(tail(pr))):
+                return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr)))
             else:
-                return rt1
+                rt1 = head(pr)
+                acr_raft__rt_send(rt1, from_, AcrRaft__RpcSnapResp(acr_raft__raftnodestate_term(st1), tail(r), last_index, round))
+                if (term >= cur):
+                    return acr_raft__set_st(rt1, acr_raft__raftnodert_with_leader_hint(from_), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(0))
+                else:
+                    return rt1
         case AcrRaft__RpcSnapResp(term, success, last_index, round):
-            st1 = acr_raft__snapshot_reply_core(st, from_, term, success, last_index, n)
-            rt1 = acr_raft__raftnodert_with_st(rt, st1)
-            current = (al_bool(al_num_eq(term, cur)) and al_eq(acr_raft__raftnodestate_role(st1), sym("leader")))
+            st1 = acr_raft__snapshot_reply_voters(st, from_, term, success, last_index, vs)
+            rt1 = acr_raft__persist_stepdown(rt, st, st1)
+            st2 = acr_raft__raftnodert_st(rt1)
+            current = (al_bool(al_num_eq(term, cur)) and al_eq(acr_raft__raftnodestate_role(st2), sym("leader")))
             if (not al_truthy(current)):
                 return rt1
             else:
                 rt2 = acr_raft__note_ack(rt1, from_, round)
-                if (al_map_get_or(acr_raft__raftnodestate_match_index(st1), from_, 0) < acr_raft__raftnodestate_last_index(st1)):
-                    acr_raft__rt_send(rt2, from_, acr_raft__replicate_rpc(st1, from_, acr_raft__raftnodert_round(rt2)))
+                if (al_map_get_or(acr_raft__raftnodestate_match_index(st2), from_, 0) < acr_raft__raftnodestate_last_index(st2)):
+                    acr_raft__rt_send(rt2, from_, acr_raft__replicate_rpc(rt2, from_, acr_raft__raftnodert_round(rt2)))
                 else:
                     True
                 return rt2
 
-# Accept a client write or ReadIndex read on the leader, or redirect with the leader hint.
+# Handle a Raft §6 single-server dynamic membership change ('cfg-add or 'cfg-rem) on the leader.
+# local
+# !caps: !actors
+def acr_raft__handle_config_write(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft__RaftReplyMsg], ref: int, cmd: AcrRaft__RaftCommand) -> AcrRaft__RaftNodeRt:
+    st = acr_raft__raftnodert_st(rt)
+    tag = al_at(cmd, 0)
+    nid = rs.parse_node_id(al_at(cmd, 1))
+    vs = acr_raft__raftnodert_voters(rt)
+    if (not al_truthy(acr_raft__raft_read_ready(st))):
+        send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestate_id(st))))
+        return rt
+    elif ((acr_raft__raftnodert_config_index(rt) > acr_raft__raftnodestate_commit_index(st)) or
+        (nid < 0) or
+        (al_eq(tag, sym("cfg-add")) and al_truthy(rs.voters_has(vs, nid))) or
+        (al_eq(tag, sym("cfg-rem")) and ((not al_truthy(rs.voters_has(vs, nid))) or (al_len(vs) <= 1)))):
+        send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
+        return rt
+    else:
+        st0 = acr_raft__raft_client_append(st, cmd)
+        idx = acr_raft__raftnodestate_last_index(st0)
+        st1 = (
+            acr_raft__raftnodestate_with_match_index(
+                acr_raft__raftnodestate_with_next_index(
+                    st0,
+                    map_put(acr_raft__raftnodestate_next_index(st0), nid, al_wrap((idx + 1)))
+                ),
+                map_put(acr_raft__raftnodestate_match_index(st0), nid, 0)
+            )
+            if al_eq(tag, sym("cfg-add"))
+            else st0
+        )
+        vs1 = acr_raft__apply_cfg_cmd(vs, cmd)
+        entry = acr_raft__raftnodestate_log(st1).get(idx)
+        pw = acr_raft__make_raftpendwrite(acr_raft__raftnodestate_term(st1), reply_to, ref)
+        rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_voters(vs1), acr_raft__raftnodert_with_config_index(idx), acr_raft__raftnodert_with_n(al_len(vs1)), acr_raft__raftnodert_with_pend_w(map_put(acr_raft__raftnodert_pend_w(rt), idx, pw)))
+        mpr = acr_raft__persist_meta(rt1)
+        apr = (acr_raft__persist_append(head(mpr), [entry]) if al_truthy(tail(mpr)) else mpr)
+        if (not al_truthy(tail(apr))):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
+            return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(apr)))
+        else:
+            rt2 = head(apr)
+            send(acr_raft__raftnodert_router(rt2), AcrRaft__RouterVoters(vs1))
+            acr_raft__broadcast_append(rt2)
+            return rt2
+
+# Accept a client write, membership change, or ReadIndex read on the leader, or redirect.
 # local
 # !caps: !actors
 def acr_raft__node_handle_client(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft__RaftReplyMsg], ref: int, req: AcrRaft__RaftClientReq) -> AcrRaft__RaftNodeRt:
@@ -1233,15 +1796,24 @@ def acr_raft__node_handle_client(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft_
     else:
         match req:
             case AcrRaft__ClientWrite(cmd):
-                st1 = acr_raft__raft_client_append(st, cmd)
-                idx = acr_raft__raftnodestate_last_index(st1)
-                pw = acr_raft__make_raftpendwrite(acr_raft__raftnodestate_term(st1), reply_to, ref)
-                rt1 = acr_raft__raftnodert_with_pend_w(
-                    acr_raft__raftnodert_with_st(rt, st1),
-                    map_put(acr_raft__raftnodert_pend_w(rt), idx, pw)
-                )
-                acr_raft__broadcast_append(rt1, 0)
-                return rt1
+                if al_truthy(acr_raft__config_cmd_p(cmd)):
+                    return acr_raft__handle_config_write(rt, reply_to, ref, cmd)
+                else:
+                    st1 = acr_raft__raft_client_append(st, cmd)
+                    idx = acr_raft__raftnodestate_last_index(st1)
+                    entry = acr_raft__raftnodestate_log(st1).get(idx)
+                    pw = acr_raft__make_raftpendwrite(acr_raft__raftnodestate_term(st1), reply_to, ref)
+                    pr = acr_raft__persist_append(acr_raft__raftnodert_with_pend_w(
+                        acr_raft__raftnodert_with_st(rt, st1),
+                        map_put(acr_raft__raftnodert_pend_w(rt), idx, pw)
+                    ), [entry])
+                    if (not al_truthy(tail(pr))):
+                        send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
+                        return acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr)))
+                    else:
+                        rt1 = head(pr)
+                        acr_raft__broadcast_append(rt1)
+                        return rt1
             case AcrRaft__ClientRead(key):
                 round = al_wrap((acr_raft__raftnodert_round(rt) + 1))
                 pr = acr_raft__make_raftpendread(round, reply_to, ref, key)
@@ -1305,13 +1877,14 @@ def acr_raft__fail_reads(reads: list[AcrRaft__RaftPendRead]) -> bool:
         )
         return acr_raft__fail_reads(tail(reads))
 
-# Count replicas (self included) that acknowledged a heartbeat round at least round.
+# Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round.
 # local
-def acr_raft__count_acked(id: int, n: int, self_id: int, acked: dict[int, int], round: int, acc: int) -> int:
-    if (id >= n):
+def acr_raft__count_acked_voters(vs: list[int], self_id: int, acked: dict[int, int], round: int, acc: int) -> int:
+    if (vs is None):
         return acc
     else:
-        return acr_raft__count_acked(al_wrap((id + 1)), n, self_id, acked, round, (
+        id = head(vs)
+        return acr_raft__count_acked_voters(tail(vs), self_id, acked, round, (
             al_wrap((acc + 1))
             if (al_num_eq(id, self_id) or (al_map_get_or(acked, id, 0) >= round))
             else acc
@@ -1326,8 +1899,9 @@ def acr_raft__answer_reads(rt: AcrRaft__RaftNodeRt, reads: list[AcrRaft__RaftPen
     else:
         pr = head(reads)
         st = acr_raft__raftnodert_st(rt)
+        vs = acr_raft__raftnodert_voters(rt)
         ready = (
-            acr_raft__raft_majority(acr_raft__count_acked(0, acr_raft__raftnodert_n(rt), acr_raft__raftnodestate_id(st), acr_raft__raftnodert_acked(rt), acr_raft__raftpendread_round(pr), 0), acr_raft__raftnodert_n(rt))
+            acr_raft__raft_majority(acr_raft__count_acked_voters(vs, acr_raft__raftnodestate_id(st), acr_raft__raftnodert_acked(rt), acr_raft__raftpendread_round(pr), 0), al_len(vs))
             if al_truthy(acr_raft__raft_read_ready(st))
             else None
         )
@@ -1360,27 +1934,64 @@ def acr_raft__announce(rt: AcrRaft__RaftNodeRt) -> bool:
     )
     return True
 
-# After each event: commit (for 1-node clusters), apply newly committed entries, answer or fail
-# pending client calls, auto-compact, and announce term/role changes.
+# Compact applied log entries into a snapshot, updating snap-voters and persisting durably; returns (cons rt ok).
+# local
+# !caps: !actors
+def acr_raft__node_compact_now(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    st0 = acr_raft__raftnodert_st(rt)
+    old_snap = acr_raft__raftnodestate_snapshot_index(st0)
+    st1 = acr_raft__raft_compact_log(st0)
+    new_snap = acr_raft__raftnodestate_snapshot_index(st1)
+    if (new_snap <= old_snap):
+        return cons(rt, al_bool((old_snap > 0)))
+    else:
+        svs1 = head(acr_raft__recompute_cfg_loop(acr_raft__raftnodestate_log(st0), al_wrap((old_snap + 1)), new_snap, acr_raft__raftnodert_snap_voters(rt), 0))
+        rt1 = acr_raft__raftnodert_with_snap_voters(acr_raft__raftnodert_with_st(rt, st1), svs1)
+        pr = acr_raft__persist_snap(rt1)
+        if al_truthy(tail(pr)):
+            return pr
+        else:
+            return cons(acr_raft__raftnodert_with_store_seq(rt, acr_raft__raftnodert_store_seq(head(pr))), None)
+
+# After each event: commit (for 1-voter clusters), apply commits, step down on self-removal,
+# answer/fail pending calls, auto-compact, and announce term/role changes.
 # local
 # !caps: !actors
 def acr_raft__node_progress(old: AcrRaft__RaftNodeState, rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     st0 = acr_raft__raftnodert_st(rt)
-    st = (acr_raft__advance_commit_index(st0, 1) if al_num_eq(acr_raft__raftnodert_n(rt), 1) else st0)
+    vs = acr_raft__raftnodert_voters(rt)
+    st = (
+        acr_raft__advance_commit_voters(st0, vs, acr_raft__raftnodestate_last_index(st0))
+        if (al_num_eq(al_len(vs), 1) and al_truthy(rs.voters_has(vs, acr_raft__raftnodestate_id(st0))))
+        else st0
+    )
     rt1 = ((
         lambda ap:
             acr_raft__answer_writes(acr_raft__raftnodert_with_st(rt, head(ap)), tail(ap))
     )(acr_raft__apply_collect(st, None)) if (acr_raft__raftnodestate_commit_index(st) > acr_raft__raftnodestate_last_applied(st)) else (rt if al_eq(st, st0) else acr_raft__raftnodert_with_st(rt, st)))
-    leader = al_eq(acr_raft__raftnodestate_role(acr_raft__raftnodert_st(rt1)), sym("leader"))
+    st1 = acr_raft__raftnodert_st(rt1)
+    self_removed = (
+        al_eq(acr_raft__raftnodestate_role(st1), sym("leader")) and
+        (
+            al_bool((not al_truthy(rs.voters_has(acr_raft__raftnodert_voters(rt1), acr_raft__raftnodestate_id(st1))))) and
+            al_bool((acr_raft__raftnodestate_commit_index(st1) >= acr_raft__raftnodert_config_index(rt1)))
+        )
+    )
+    rt1b = (
+        acr_raft__raftnodert_with_st(rt1, acr_raft__raftnodestate_with_role(st1, sym("follower")))
+        if al_truthy(self_removed)
+        else rt1
+    )
+    leader = al_eq(acr_raft__raftnodestate_role(acr_raft__raftnodert_st(rt1b)), sym("leader"))
     rt2 = ((
-        rt1
-        if (acr_raft__raftnodert_pend_r(rt1) is None)
-        else acr_raft__answer_reads(rt1, acr_raft__raftnodert_pend_r(rt1), None)
-    ) if al_truthy(leader) else (rt1 if (al_num_eq(al_len(acr_raft__raftnodert_pend_w(rt1)), 0) and
-        (acr_raft__raftnodert_pend_r(rt1) is None)) else (acr_raft__fail_writes(map_keys(acr_raft__raftnodert_pend_w(rt1)), acr_raft__raftnodert_pend_w(rt1)), acr_raft__fail_reads(acr_raft__raftnodert_pend_r(rt1)), acr_raft__raftnodert_with_pend_r(acr_raft__raftnodert_with_pend_w(rt1, {}), None))[-1]))
+        rt1b
+        if (acr_raft__raftnodert_pend_r(rt1b) is None)
+        else acr_raft__answer_reads(rt1b, acr_raft__raftnodert_pend_r(rt1b), None)
+    ) if al_truthy(leader) else (rt1b if (al_num_eq(al_len(acr_raft__raftnodert_pend_w(rt1b)), 0) and
+        (acr_raft__raftnodert_pend_r(rt1b) is None)) else (acr_raft__fail_writes(map_keys(acr_raft__raftnodert_pend_w(rt1b)), acr_raft__raftnodert_pend_w(rt1b)), acr_raft__fail_reads(acr_raft__raftnodert_pend_r(rt1b)), acr_raft__raftnodert_with_pend_r(acr_raft__raftnodert_with_pend_w(rt1b, {}), None))[-1]))
     st2 = acr_raft__raftnodert_st(rt2)
     rt3 = (
-        acr_raft__raftnodert_with_st(rt2, acr_raft__raft_compact_log(st2))
+        head(acr_raft__node_compact_now(rt2))
         if (al_wrap((acr_raft__raftnodestate_last_applied(st2) - acr_raft__raftnodestate_snapshot_index(st2))) >= acr_raft__compact_threshold())
         else rt2
     )
@@ -1391,13 +2002,13 @@ def acr_raft__node_progress(old: AcrRaft__RaftNodeState, rt: AcrRaft__RaftNodeRt
         True
     return rt3
 
-# Crash: drop volatile leader/candidate state and pending calls while keeping persistent state.
+# Crash: drop volatile state, close WAL fd if persistent, and announce follower/down.
 # local
 # !caps: !actors
 def acr_raft__node_crash(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     st = acr_raft__raftnodert_st(rt)
     st1 = acr_raft__raftnodestate_with_alive(acr_raft__raftnodestate_with_role(st, sym("follower")), None)
-    rt1 = acr_raft__raftnodert_with_down(
+    rt1 = acr_raft__persist_close(acr_raft__raftnodert_with_down(
         acr_raft__raftnodert_with_pend_r(
             acr_raft__raftnodert_with_pend_w(
                 acr_raft__raftnodert_with_votes(acr_raft__raftnodert_with_st(rt, st1), {}),
@@ -1406,62 +2017,76 @@ def acr_raft__node_crash(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
             None
         ),
         True
-    )
+    ))
     acr_raft__announce(rt1)
     return rt1
 
-# Restart: recover term, vote, log and snapshot; rebuild kv from the snapshot and relearn commits.
+# Restart: replay from disk WAL+snapshot if persistent (or recover in-memory persistent fields).
+# Returns (cons updated-rt ok); ok is nil if disk replay failed due to corruption.
 # local
 # !caps: !actors
-def acr_raft__node_restart(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
-    st = acr_raft__raftnodert_st(rt)
-    snap = acr_raft__raftnodestate_snapshot_index(st)
-    st1 = acr_raft__make_raftnodestate(
-        acr_raft__raftnodestate_id(st),
-        acr_raft__raftnodestate_term(st),
-        sym("follower"),
-        acr_raft__raftnodestate_voted_for(st),
-        acr_raft__raftnodestate_log(st),
-        acr_raft__raftnodestate_last_index(st),
-        acr_raft__raftnodestate_last_term(st),
-        snap,
-        snap,
-        snap,
-        acr_raft__raftnodestate_snapshot_term(st),
-        acr_raft__raftnodestate_snapshot_kv(st),
-        acr_raft__raftnodestate_snapshot_kv(st),
-        {},
-        {},
-        True
-    )
-    rt1 = acr_raft__raftnodert_with_idle(
-        acr_raft__raftnodert_with_leader_hint(
-            acr_raft__raftnodert_with_acked(
-                acr_raft__raftnodert_with_down(acr_raft__raftnodert_with_st(rt, st1), None),
-                {}
-            ),
-            -1
-        ),
-        0
-    )
-    acr_raft__announce(rt1)
-    return rt1
+def acr_raft__node_restart(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt, bool]:
+    if (not (acr_raft__raftnodert_store(rt) is None)):
+        rr = acr_raft__persist_recover(rt)
+        if (not al_truthy(tail(rr))):
+            return cons(head(rr), None)
+        else:
+            rt1 = acr_raft__set_st(head(rr), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(acr_raft__min_election_ticks()))
+            acr_raft__announce(rt1)
+            return cons(rt1, True)
+    else:
+        st = acr_raft__raftnodert_st(rt)
+        snap = acr_raft__raftnodestate_snapshot_index(st)
+        st1 = acr_raft__make_raftnodestate(
+            acr_raft__raftnodestate_id(st),
+            acr_raft__raftnodestate_term(st),
+            sym("follower"),
+            acr_raft__raftnodestate_voted_for(st),
+            acr_raft__raftnodestate_log(st),
+            acr_raft__raftnodestate_last_index(st),
+            acr_raft__raftnodestate_last_term(st),
+            snap,
+            snap,
+            snap,
+            acr_raft__raftnodestate_snapshot_term(st),
+            acr_raft__raftnodestate_snapshot_kv(st),
+            acr_raft__raftnodestate_snapshot_kv(st),
+            {},
+            {},
+            True
+        )
+        rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(acr_raft__min_election_ticks()))
+        acr_raft__announce(rt1)
+        return cons(rt1, True)
 
-# Logical clock tick: leaders heartbeat; followers and candidates count ticks without leader
-# contact and start an election once the staggered timeout elapses.
+# Logical clock tick: leaders heartbeat; voters count ticks and elect; removed nodes stay silent.
 # local
 # !caps: !actors
 def acr_raft__node_tick(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     st = acr_raft__raftnodert_st(rt)
+    vs = acr_raft__raftnodert_voters(rt)
     idle = al_wrap((acr_raft__raftnodert_idle(rt) + 1))
+    lidle0 = acr_raft__raftnodert_leader_idle(rt)
+    lidle = (al_wrap((lidle0 + 1)) if (lidle0 < 100) else 100)
     __xar_case_k = acr_raft__raftnodestate_role(st)
     if al_equal(__xar_case_k, sym("leader")):
-        return acr_raft__leader_round(rt)
+        rt0 = acr_raft__raftnodert_with_leader_idle(
+            rt,
+            (
+                0
+                if (al_num_eq(al_len(vs), 1) and al_truthy(rs.voters_has(vs, acr_raft__raftnodestate_id(st))))
+                else lidle
+            )
+        )
+        return acr_raft__leader_round(rt0)
     elif al_equal(__xar_case_k, sym("follower")) or al_equal(__xar_case_k, sym("candidate")):
-        if (idle >= acr_raft__election_ticks(st, acr_raft__raftnodert_n(rt))):
-            return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt, 0))
+        rt0 = acr_raft__raftnodert_with_leader_idle(rt, lidle)
+        if (not al_truthy(rs.voters_has(vs, acr_raft__raftnodestate_id(st)))):
+            return rt0
+        elif (idle >= acr_raft__election_ticks(st, al_len(vs))):
+            return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt0, 0))
         else:
-            return acr_raft__raftnodert_with_idle(rt, idle)
+            return acr_raft__raftnodert_with_idle(rt0, idle)
     else:
         return None
 
@@ -1496,10 +2121,18 @@ def acr_raft__tick_loop(node: Pid[AcrRaft__RaftNodeMsg]) -> str:
 def acr_raft__node_down_loop(rt: AcrRaft__RaftNodeRt) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrRaft__NodeRestart():
-            return acr_raft__node_loop(acr_raft__node_restart(rt))
+        case AcrRaft__NodeRestart(reply_to, ref):
+            rr = acr_raft__node_restart(rt)
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(tail(rr))))
+            if al_truthy(tail(rr)):
+                return acr_raft__node_loop(head(rr))
+            else:
+                return acr_raft__node_down_loop(head(rr))
         case AcrRaft__NodeInspect(reply_to, ref):
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResState(acr_raft__raftnodert_st(rt))))
+            return acr_raft__node_down_loop(rt)
+        case AcrRaft__NodeVoters(reply_to, ref):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResVoters(acr_raft__raftnodert_voters(rt))))
             return acr_raft__node_down_loop(rt)
         case AcrRaft__NodeCompact(reply_to, ref):
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
@@ -1508,9 +2141,12 @@ def acr_raft__node_down_loop(rt: AcrRaft__RaftNodeRt) -> str:
             return acr_raft__node_down_loop(rt)
         case AcrRaft__NodeClient(_, _, _):
             return acr_raft__node_down_loop(rt)
+        case AcrRaft__NodeStoreDone(_, _):
+            return acr_raft__node_down_loop(rt)
         case AcrRaft__NodeTick():
             return acr_raft__node_down_loop(rt)
-        case AcrRaft__NodeCrash():
+        case AcrRaft__NodeCrash(reply_to, ref):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return acr_raft__node_down_loop(rt)
         case AcrRaft__NodeStop():
             return acr_raft__stop_ticker(rt)
@@ -1529,70 +2165,86 @@ def acr_raft__node_loop(rt: AcrRaft__RaftNodeRt) -> str:
         case AcrRaft__NodeInspect(reply_to, ref):
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResState(acr_raft__raftnodert_st(rt))))
             return acr_raft__node_loop(rt)
+        case AcrRaft__NodeVoters(reply_to, ref):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResVoters(acr_raft__raftnodert_voters(rt))))
+            return acr_raft__node_loop(rt)
         case AcrRaft__NodeCompact(reply_to, ref):
-            st1 = acr_raft__raft_compact_log(acr_raft__raftnodert_st(rt))
-            send(
-                reply_to,
-                AcrRaft__RaftReply(
-                    ref,
-                    AcrRaft__ResBool(al_bool((acr_raft__raftnodestate_snapshot_index(st1) > 0)))
-                )
-            )
-            return acr_raft__node_loop(acr_raft__raftnodert_with_st(rt, st1))
-        case AcrRaft__NodeCrash():
-            return acr_raft__node_down_loop(acr_raft__node_crash(rt))
-        case AcrRaft__NodeRestart():
+            cr = acr_raft__node_compact_now(rt)
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(tail(cr))))
+            return acr_raft__node_loop(head(cr))
+        case AcrRaft__NodeCrash(reply_to, ref):
+            rt1 = acr_raft__node_crash(rt)
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
+            return acr_raft__node_down_loop(rt1)
+        case AcrRaft__NodeRestart(reply_to, ref):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
+            return acr_raft__node_loop(rt)
+        case AcrRaft__NodeStoreDone(_, _):
             return acr_raft__node_loop(rt)
         case AcrRaft__NodeTick():
             return acr_raft__node_loop(acr_raft__node_progress(old, acr_raft__node_tick(rt)))
         case AcrRaft__NodeStop():
+            acr_raft__persist_close(rt)
             return acr_raft__stop_ticker(rt)
 
-# Replica actor entry: start the private ticker, then run the event loop (no idle :after timers).
+# Replica actor entry: recover from disk if persistent, start ticker, then enter event loop.
 # local
 # !caps: !actors
 def acr_raft__node_start(rt: AcrRaft__RaftNodeRt) -> str:
-    return acr_raft__node_loop(acr_raft__raftnodert_with_ticker(rt, spawn(acr_raft__tick_loop, [self()])))
+    rr = acr_raft__persist_recover(rt)
+    rt1 = acr_raft__raftnodert_with_ticker(head(rr), spawn(acr_raft__tick_loop, [self()]))
+    if al_truthy(tail(rr)):
+        acr_raft__announce(rt1)
+        return acr_raft__node_loop(rt1)
+    else:
+        return acr_raft__node_down_loop(acr_raft__raftnodert_with_down(rt1, True))
 
-# Spawn every replica actor bound to the router and return the id -> pid map.
+# Spawn one replica actor bound to router with immutable initial config vs and optional storage.
 # local
 # !caps: !actors
-def acr_raft__spawn_nodes(id: int, n: int, router: Pid[AcrRaft__RaftRouterMsg], nodes: dict[int, Pid[AcrRaft__RaftNodeMsg]]) -> dict[int, Pid[AcrRaft__RaftNodeMsg]]:
+def acr_raft__spawn_one_node(id: int, vs: list[int], router: Pid[AcrRaft__RaftRouterMsg], store: Pid[rs.Raftstoremsg] | None) -> Pid[AcrRaft__RaftNodeMsg]:
+    rt = acr_raft__make_raftnodert(
+        acr_raft__initial_state(id),
+        al_len(vs),
+        router,
+        {},
+        -1,
+        0,
+        {},
+        {},
+        None,
+        None,
+        0,
+        acr_raft__min_election_ticks(),
+        None,
+        vs,
+        vs,
+        0,
+        store,
+        0
+    )
+    return spawn(acr_raft__node_start, [rt])
+
+# Spawn every initial replica actor bound to the router and return the id -> pid map.
+# local
+# !caps: !actors
+def acr_raft__spawn_nodes(id: int, n: int, vs: list[int], router: Pid[AcrRaft__RaftRouterMsg], store: Pid[rs.Raftstoremsg] | None, nodes: dict[int, Pid[AcrRaft__RaftNodeMsg]]) -> dict[int, Pid[AcrRaft__RaftNodeMsg]]:
     if (id >= n):
         return nodes
     else:
-        rt = acr_raft__make_raftnodert(
-            acr_raft__initial_state(id),
-            n,
-            router,
-            {},
-            -1,
-            0,
-            {},
-            {},
-            None,
-            None,
-            0,
-            None
-        )
-        p = spawn(acr_raft__node_start, [rt])
-        return acr_raft__spawn_nodes(al_wrap((id + 1)), n, router, map_put(nodes, id, p))
+        return acr_raft__spawn_nodes(al_wrap((id + 1)), n, vs, router, store, map_put(nodes, id, acr_raft__spawn_one_node(id, vs, router, store)))
 
 # Return the partition label of one node id (default 0).
 # local
 def acr_raft__node_group(groups: dict[int, int], id: int) -> int:
     return al_map_get_or(groups, id, 0)
 
-# Return true when a node id is in range and currently alive.
+# Return true when node id exists in the router and is currently alive.
 # local
 def acr_raft__router_alive_p(rs: AcrRaft__RaftRouterSt, id: int) -> bool:
     return (
-        (
-            al_map_get_or(acr_raft__raftrouterst_alive(rs), id, None)
-            if (id < acr_raft__raftrouterst_n(rs))
-            else None
-        )
-        if (id >= 0)
+        al_map_get_or(acr_raft__raftrouterst_alive(rs), id, None)
+        if (id in acr_raft__raftrouterst_nodes(rs))
         else None
     )
 
@@ -1609,38 +2261,43 @@ def acr_raft__router_link_p(rs: AcrRaft__RaftRouterSt, a: int, b: int) -> bool:
         else None
     )
 
-# Count live nodes carrying one partition label.
+# Count live voters in vs carrying one partition label.
 # local
-def acr_raft__live_in_group(rs: AcrRaft__RaftRouterSt, id: int, group: int, acc: int) -> int:
-    if (id >= acr_raft__raftrouterst_n(rs)):
+def acr_raft__live_in_group_voters(rs: AcrRaft__RaftRouterSt, vs: list[int], group: int, acc: int) -> int:
+    if (vs is None):
         return acc
     else:
-        return acr_raft__live_in_group(rs, al_wrap((id + 1)), group, (
+        id = head(vs)
+        return acr_raft__live_in_group_voters(rs, tail(vs), group, (
             al_wrap((acc + 1))
             if (al_truthy(acr_raft__router_alive_p(rs, id)) and
                 al_num_eq(acr_raft__node_group(acr_raft__raftrouterst_groups(rs), id), group))
             else acc
         ))
 
-# Discovery: the highest-term live self-announced leader whose component holds a majority.
+# Discovery: the highest-term live self-announced leader in voters whose component holds a majority.
 # local
-def acr_raft__router_best_leader(rs: AcrRaft__RaftRouterSt, id: int, best: int, best_term: int) -> int:
-    if (id >= acr_raft__raftrouterst_n(rs)):
+def acr_raft__router_best_leader_voters(rs: AcrRaft__RaftRouterSt, vs: list[int], best: int, best_term: int) -> int:
+    if (vs is None):
         return best
     else:
+        id = head(vs)
         term = al_map_get_or(acr_raft__raftrouterst_terms(rs), id, 0)
         if (al_truthy(acr_raft__router_alive_p(rs, id)) and
             al_eq(al_map_get_or(acr_raft__raftrouterst_roles(rs), id, sym("follower")), sym("leader")) and
-            al_truthy(acr_raft__raft_majority(acr_raft__live_in_group(rs, 0, acr_raft__node_group(acr_raft__raftrouterst_groups(rs), id), 0), acr_raft__raftrouterst_n(rs))) and
+            al_truthy(acr_raft__raft_majority(acr_raft__live_in_group_voters(rs, acr_raft__raftrouterst_voters(rs), acr_raft__node_group(acr_raft__raftrouterst_groups(rs), id), 0), al_len(acr_raft__raftrouterst_voters(rs)))) and
             (term > best_term)):
-            return acr_raft__router_best_leader(rs, al_wrap((id + 1)), id, term)
+            return acr_raft__router_best_leader_voters(rs, tail(vs), id, term)
         else:
-            return acr_raft__router_best_leader(rs, al_wrap((id + 1)), best, best_term)
+            return acr_raft__router_best_leader_voters(rs, tail(vs), best, best_term)
 
-# Recompute and cache the discovered majority-backed leader id after topology/role changes.
+# Recompute and cache the discovered majority-backed leader id after topology/role/voter changes.
 # local
 def acr_raft__router_refresh_leader(rs: AcrRaft__RaftRouterSt) -> AcrRaft__RaftRouterSt:
-    return acr_raft__raftrouterst_with_cached_leader(rs, acr_raft__router_best_leader(rs, 0, -1, -1))
+    return acr_raft__raftrouterst_with_cached_leader(
+        rs,
+        acr_raft__router_best_leader_voters(rs, acr_raft__raftrouterst_voters(rs), -1, -1)
+    )
 
 # Deliver one RPC to a node when the link is currently up.
 # local
@@ -1703,22 +2360,22 @@ def acr_raft__router_forward(rs: AcrRaft__RaftRouterSt, from_: int, to: int, rpc
             acr_raft__router_deliver(rs1, from_, to, rpc)
             return acr_raft__release_held(acr_raft__raftrouterst_with_stat_fwd(rs1, al_wrap((acr_raft__raftrouterst_stat_fwd(rs1) + 1))))
 
-# Replace each listed in-range node's partition label.
+# Replace each listed known node's partition label.
 # local
-def acr_raft__label_group(ids: list[int], label: int, groups: dict[int, int], n: int) -> dict[int, int]:
+def acr_raft__label_group(ids: list[int], label: int, groups: dict[int, int], nodes: dict[int, Pid[AcrRaft__RaftNodeMsg]]) -> dict[int, int]:
     if (ids is None):
         return groups
     else:
         id = head(ids)
-        return acr_raft__label_group(tail(ids), label, (map_put(groups, id, label) if ((id >= 0) and (id < n)) else groups), n)
+        return acr_raft__label_group(tail(ids), label, (map_put(groups, id, label) if (id in nodes) else groups), nodes)
 
-# Set every node's partition label to one value.
+# Set every node in ids to one partition label.
 # local
-def acr_raft__fill_groups(id: int, n: int, label: int, groups: dict[int, int]) -> dict[int, int]:
-    if (id >= n):
+def acr_raft__fill_groups_ids(ids: list[int], label: int, groups: dict[int, int]) -> dict[int, int]:
+    if (ids is None):
         return groups
     else:
-        return acr_raft__fill_groups(al_wrap((id + 1)), n, label, map_put(groups, id, label))
+        return acr_raft__fill_groups_ids(tail(ids), label, map_put(groups, head(ids), label))
 
 # Stop every replica actor in an id list.
 # local
@@ -1734,11 +2391,38 @@ def acr_raft__stop_nodes(ids: list[int], nodes: dict[int, Pid[AcrRaft__RaftNodeM
 # local
 # !caps: !actors
 def acr_raft__router_to_node(rs: AcrRaft__RaftRouterSt, id: int, msg: AcrRaft__RaftNodeMsg, reply_to: Pid[AcrRaft__RaftReplyMsg], ref: int, fallback: AcrRaft__RaftResult) -> bool:
-    if ((id >= 0) and (id < acr_raft__raftrouterst_n(rs)) and (id in acr_raft__raftrouterst_nodes(rs))):
+    if (id in acr_raft__raftrouterst_nodes(rs)):
         send(acr_raft__raftrouterst_nodes(rs).get(id), msg)
     else:
         send(reply_to, AcrRaft__RaftReply(ref, fallback))
     return True
+
+# Spawn a new dynamic replica node id inside the router using immutable init-voters as its base config.
+# local
+# !caps: !actors
+def acr_raft__router_spawn_node(rs: AcrRaft__RaftRouterSt, id: int) -> AcrRaft__RaftRouterSt:
+    if ((id < 0) or (id in acr_raft__raftrouterst_nodes(rs))):
+        return rs
+    else:
+        p = acr_raft__spawn_one_node(id, acr_raft__raftrouterst_init_voters(rs), self(), acr_raft__raftrouterst_store(rs))
+        return acr_raft__set_st(rs, acr_raft__raftrouterst_with_nodes(map_put(acr_raft__raftrouterst_nodes(rs), id, p)), acr_raft__raftrouterst_with_alive(map_put(acr_raft__raftrouterst_alive(rs), id, True)), acr_raft__raftrouterst_with_groups(map_put(acr_raft__raftrouterst_groups(rs), id, 0)))
+
+# Shut down the cluster's storage actor if one is attached.
+# local
+# !caps: !actors
+def acr_raft__shutdown_store(store: Pid[rs.Raftstoremsg] | None) -> bool:
+    if (store is None):
+        return True
+    else:
+        spawn(acr_raft__proxy_shutdown, [store, self(), 1])
+        __xar_msg = recv_timeout(5000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRaft__RouterStoreDone(_, ok):
+                    return ok
 
 # Transport router loop: blocks without timers, forwarding peer RPCs and serving controls.
 # local
@@ -1753,6 +2437,8 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
                 acr_raft__raftrouterst_with_terms(rs, map_put(acr_raft__raftrouterst_terms(rs), id, term)),
                 map_put(acr_raft__raftrouterst_roles(rs), id, role)
             )))
+        case AcrRaft__RouterVoters(vs):
+            return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_voters(rs, vs)))
         case AcrRaft__RouterAttach(nodes):
             return acr_raft__router_loop(acr_raft__raftrouterst_with_nodes(rs, nodes))
         case AcrRaft__RouterNewRef(reply_to):
@@ -1769,6 +2455,19 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
         case AcrRaft__RouterInspect(reply_to, ref, id):
             acr_raft__router_to_node(rs, id, AcrRaft__NodeInspect(reply_to, ref), reply_to, ref, AcrRaft__ResState(None))
             return acr_raft__router_loop(rs)
+        case AcrRaft__RouterNodeVoters(reply_to, ref, id):
+            acr_raft__router_to_node(rs, id, AcrRaft__NodeVoters(reply_to, ref), reply_to, ref, AcrRaft__ResVoters(None))
+            return acr_raft__router_loop(rs)
+        case AcrRaft__RouterGetVoters(reply_to, ref):
+            send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResVoters(acr_raft__raftrouterst_voters(rs))))
+            return acr_raft__router_loop(rs)
+        case AcrRaft__RouterSpawnNode(reply_to, ref, id):
+            rs1 = acr_raft__router_spawn_node(rs, id)
+            send(
+                reply_to,
+                AcrRaft__RaftReply(ref, AcrRaft__ResBool(al_bool((id in acr_raft__raftrouterst_nodes(rs1)))))
+            )
+            return acr_raft__router_loop(rs1)
         case AcrRaft__RouterLeader(reply_to, ref):
             send(
                 reply_to,
@@ -1776,24 +2475,24 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
             )
             return acr_raft__router_loop(rs)
         case AcrRaft__RouterPartition(reply_to, ref, a, b):
-            n = acr_raft__raftrouterst_n(rs)
-            g = acr_raft__label_group(b, 1, acr_raft__label_group(a, 0, acr_raft__fill_groups(0, n, 2, {}), n), n)
+            nodes = acr_raft__raftrouterst_nodes(rs)
+            g = acr_raft__label_group(b, 1, acr_raft__label_group(a, 0, acr_raft__fill_groups_ids(map_keys(nodes), 2, {}), nodes), nodes)
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_groups(rs, g)))
         case AcrRaft__RouterHeal(reply_to, ref):
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_groups(
                 rs,
-                acr_raft__fill_groups(0, acr_raft__raftrouterst_n(rs), 0, {})
+                acr_raft__fill_groups_ids(map_keys(acr_raft__raftrouterst_nodes(rs)), 0, {})
             )))
         case AcrRaft__RouterAlive(reply_to, ref, id, alive):
-            if ((id >= 0) and (id < acr_raft__raftrouterst_n(rs)) and (id in acr_raft__raftrouterst_nodes(rs))):
+            if (id in acr_raft__raftrouterst_nodes(rs)):
+                rs1 = acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_alive(rs, map_put(acr_raft__raftrouterst_alive(rs), id, alive)))
                 send(
-                    acr_raft__raftrouterst_nodes(rs).get(id),
-                    (AcrRaft__NodeRestart() if al_truthy(alive) else AcrRaft__NodeCrash())
+                    acr_raft__raftrouterst_nodes(rs1).get(id),
+                    (AcrRaft__NodeRestart(reply_to, ref) if al_truthy(alive) else AcrRaft__NodeCrash(reply_to, ref))
                 )
-                send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
-                return acr_raft__router_loop(acr_raft__router_refresh_leader(acr_raft__raftrouterst_with_alive(rs, map_put(acr_raft__raftrouterst_alive(rs), id, alive))))
+                return acr_raft__router_loop(rs1)
             else:
                 send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(None)))
                 return acr_raft__router_loop(rs)
@@ -1822,16 +2521,22 @@ def acr_raft__router_loop(rs: AcrRaft__RaftRouterSt) -> str:
             return acr_raft__router_loop(rs)
         case AcrRaft__RouterStop(reply_to, ref):
             acr_raft__stop_nodes(map_keys(acr_raft__raftrouterst_nodes(rs)), acr_raft__raftrouterst_nodes(rs))
+            acr_raft__sleep_ms(25)
+            acr_raft__shutdown_store(acr_raft__raftrouterst_store(rs))
             send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResBool(True)))
             return sym("stopped")
 
 # Build the initial router state with every node alive in one component.
 # local
-def acr_raft__initial_router_st(n: int) -> AcrRaft__RaftRouterSt:
+def acr_raft__initial_router_st(n: int, store: Pid[rs.Raftstoremsg] | None) -> AcrRaft__RaftRouterSt:
+    vs = rs.voters_init(n)
     return acr_raft__make_raftrouterst(
         n,
         {},
-        acr_raft__fill_groups(0, n, 0, {}),
+        vs,
+        vs,
+        store,
+        acr_raft__fill_groups_ids(vs, 0, {}),
         acr_raft__alive_all(0, n, {}),
         {},
         {},
@@ -1967,18 +2672,71 @@ def acr_raft__result_val(res: AcrRaft__RaftResult | None) -> str | None:
             case _:
                 return None
 
-# Start n autonomous replicas plus the router and wait (up to 3 s) for an elected leader.
+# Start n autonomous replicas plus the router (in-memory) and wait (up to 3 s) for an elected leader.
 # !caps: !actors
 def acr_raft__raft_cluster_start(n: int) -> AcrRaft__RaftCluster:
     if (n <= 0):
         raise RuntimeError("raft-cluster-start: n must be positive")
     else:
-        router = spawn(acr_raft__router_loop, [acr_raft__initial_router_st(n)])
-        nodes = acr_raft__spawn_nodes(0, n, router, {})
+        vs = rs.voters_init(n)
+        router = spawn(acr_raft__router_loop, [acr_raft__initial_router_st(n, None)])
+        nodes = acr_raft__spawn_nodes(0, n, vs, router, None, {})
         cluster = acr_raft__make_raftcluster(n, router)
         send(router, AcrRaft__RouterAttach(nodes))
         acr_raft__raft_await_leader(cluster, 3000)
         return cluster
+
+# Start n autonomous replicas backed by durable CRC32C WAL & disk snapshots in data-dir.
+# Recovers term, vote, snapshot, log, and membership when restarted from an existing data-dir.
+# !caps: (!fs !actors !try)
+def acr_raft__raft_start_persistent(n: int, data_dir: str) -> AcrRaft__RaftCluster:
+    if (n <= 0):
+        raise RuntimeError("raft-start-persistent: n must be positive")
+    else:
+        vs = rs.voters_init(n)
+        store = rs.raft_store_actor_start(data_dir)
+        router = spawn(acr_raft__router_loop, [acr_raft__initial_router_st(n, store)])
+        nodes = acr_raft__spawn_nodes(0, n, vs, router, store, {})
+        cluster = acr_raft__make_raftcluster(n, router)
+        send(router, AcrRaft__RouterAttach(nodes))
+        acr_raft__raft_await_leader(cluster, 3000)
+        return cluster
+
+# Add voter node-id via Raft §6 single-server dynamic membership change (spawning node-id if needed).
+# !caps: !actors
+def acr_raft__raft_add_voter(cluster: AcrRaft__RaftCluster, node_id: int, timeout_ms: int) -> bool:
+    if (not al_truthy(acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerspawnnode, node_id)))):
+        return None
+    else:
+        return acr_raft__result_bool(acr_raft__client_call(cluster, -1, AcrRaft__ClientWrite([sym("cfg-add"), str(node_id), "", ""]), timeout_ms))
+
+# Submit an AddVoter config change directly to target-id (rejects overlapping uncommitted config changes).
+# !caps: !actors
+def acr_raft__raft_add_voter_on(cluster: AcrRaft__RaftCluster, target_id: int, node_id: int, timeout_ms: int) -> bool:
+    if (not al_truthy(acr_raft__result_bool(acr_raft__rcall(cluster, acr_raft__routerspawnnode, node_id)))):
+        return None
+    else:
+        return acr_raft__result_bool(acr_raft__client_call(cluster, target_id, AcrRaft__ClientWrite([sym("cfg-add"), str(node_id), "", ""]), timeout_ms))
+
+# Remove voter node-id via Raft §6 single-server dynamic membership change (leader steps down on self-removal).
+# !caps: !actors
+def acr_raft__raft_remove_voter(cluster: AcrRaft__RaftCluster, node_id: int, timeout_ms: int) -> bool:
+    return acr_raft__result_bool(acr_raft__client_call(cluster, -1, AcrRaft__ClientWrite([sym("cfg-rem"), str(node_id), "", ""]), timeout_ms))
+
+# Submit a RemoveVoter config change directly to target-id.
+# !caps: !actors
+def acr_raft__raft_remove_voter_on(cluster: AcrRaft__RaftCluster, target_id: int, node_id: int, timeout_ms: int) -> bool:
+    return acr_raft__result_bool(acr_raft__client_call(cluster, target_id, AcrRaft__ClientWrite([sym("cfg-rem"), str(node_id), "", ""]), timeout_ms))
+
+# Return the cluster's current active voter ID list.
+# !caps: !actors
+def acr_raft__raft_voters(cluster: AcrRaft__RaftCluster) -> list[int]:
+    return acr_raft__rcall_as(cluster, acr_raft__routergetvoters, None, None, AcrRaft__ResVoters(vs), vs)
+
+# Return one replica's current active voter ID list.
+# !caps: !actors
+def acr_raft__raft_node_voters(cluster: AcrRaft__RaftCluster, node_id: int) -> list[int]:
+    return acr_raft__rcall_as(cluster, acr_raft__routernodevoters, node_id(), None, AcrRaft__ResVoters(vs), vs)
 
 # Linearizable put via the discovered leader; nil means not acknowledged within timeout-ms.
 # !caps: !actors
