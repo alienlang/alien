@@ -1440,11 +1440,12 @@ func xaAcrPProcBlks(blocks any, i any, nb any, fnName any, userFns any, valtbl a
 }
 
 // Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-// Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-// safepoint, so no in-place proof may cross it.
+// Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+// writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+// ownership proof made before it.
 // local
 func xaAcrPProcFn(fn0 any, userFns any, preemptP any, pollInst any) any {
-	fn := func() any { if alTruthy(preemptP) { return xaAirPwfUncarryFn(fn0) }; return fn0 }()
+	fn := func() any { if alTruthy(preemptP) { return xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0)) }; return fn0 }()
 	fname := xaAirFnName(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
