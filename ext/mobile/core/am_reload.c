@@ -149,7 +149,8 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     AmEvHdr vh;
     am_memset(&vh, 0, sizeof(vh));
     if (opt_vp != NULL && opt_vp_len != 0U) {
-        rc = am_amev_decode(opt_vp, opt_vp_len, &vh, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+        rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, &vh,
+                                    app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
         if (rc != AM_OK) return rc;
         if (vh.flags != 0U && vh.flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
         for (uint32_t i = 0; i < vh.event_count; ++i) {

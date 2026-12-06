@@ -17,14 +17,14 @@
           patchenvelope-measure-env-gen patchenvelope-patch-bytes
           patchenvelope-patch-packet patchenvelope-consumed-async
           patchenvelope-committed-text-revs patchenvelope-committed-scroll-acks
-          AppRuntime appruntime-p
+          AppRuntime appruntime-p appruntime-profile
           appruntime-state appruntime-committed-view-epoch appruntime-next-view-epoch
           appruntime-committed-code-epoch appruntime-committed-frame-seq
           appruntime-committed-measure-env-gen appruntime-turn-state
           appruntime-pending-token appruntime-force-full-reset
           appruntime-unacked-effects appruntime-committed-snapshot
           appruntime-pending-async
-          app-init app-step app-commit app-abort
+          app-init app-init-profile app-step app-commit app-abort
           app-read-effects app-ack-effects app-emit-recovery-reset)
 
   ;; Turn state constants matching IDLE / MEASURE_PENDING / PATCH_PENDING.
@@ -86,6 +86,7 @@
 
   ;; Complete immutable reference state machine for an Alien-Mobile application.
   (struct (AppRuntime s)
+    (profile i64)
     (spec (AppSpec s))
     (state s)
     (committed-snapshot rec/TreeSnapshot)
@@ -342,21 +343,34 @@
 
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
   ;; Prepend each receipt to the reverse accumulator instead of copying prior receipts.
-  (def- register-effects ((effs (list ui/Effect)) (pend (list (pair i64 i64)))
+  (def- register-effects ((profile i64) (effs (list ui/Effect)) (pend (list (pair i64 i64)))
                           (next-id i64) (acc (list cod/AmefRecord))) -> (res/Result (tuple (list (pair i64 i64)) i64 (list cod/AmefRecord)) i64)
     (if (null effs)
       (res/Ok (vec pend next-id acc))
       (let* ((ef (car effs))
              (k (ui/effect-kind ef))
+             (pay (ui/effect-payload ef))
              (async-evk (if (= k (p/AM-EFF-TIMER)) (p/AM-EV-TIMER) (p/AM-EV-EFFECT-RESULT)))
-             (tracks-async (or (= k (p/AM-EFF-TIMER)) (= k (p/AM-EFF-HTTP)) (= k (p/AM-EFF-STORAGE)))))
+             (tracks-async
+               (or (= k (p/AM-EFF-TIMER))
+                 (= k (p/AM-EFF-HTTP))
+                 (= k (p/AM-EFF-STORAGE))
+                 (= k (p/AM-EFF-NATIVE)))))
         (cond
+          ((not (p/am-profile-effect-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
           ((>= next-id (p/AM-ROLLOVER-LIMIT)) (res/Err (p/AM-ERR-EFFECT-CAP)))
           ((and tracks-async (>= (len pend) (p/AM-MAX-EFFECTS-LIVE))) (res/Err (p/AM-ERR-EFFECT-CAP)))
+          ((= k (p/AM-EFF-NATIVE))
+           (match (cod/validate-eff-native-payload pay)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let ((pend1 (cons (cons async-evk next-id) pend))
+                    (rec (cod/make-amefrecord next-id k pay)))
+                (register-effects profile (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))
           (t
            (let ((pend1 (if tracks-async (cons (cons async-evk next-id) pend) pend))
-                 (rec (cod/make-amefrecord next-id k (ui/effect-payload ef))))
-             (register-effects (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))))
+                 (rec (cod/make-amefrecord next-id k pay)))
+             (register-effects profile (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Event batch processing accumulator
@@ -383,12 +397,12 @@
     (emitted-effects (list cod/AmefRecord)))
 
   ;; Invoke app update-fn on ev and merge resulting state and effects into BatchAcc.
-  (def- (apply-update s) ((spec (AppSpec s)) (ev cod/AmevRecord) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
+  (def- (apply-update s) ((profile i64) (spec (AppSpec s)) (ev cod/AmevRecord) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
     (let ((ufn (appspec-update-fn spec)))
       (match (ufn (batchacc-state acc) ev)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
-         (match (register-effects (cdr pr) (batchacc-pending-async acc)
+         (match (register-effects profile (cdr pr) (batchacc-pending-async acc)
                                   (batchacc-next-async-id acc) (batchacc-emitted-effects acc))
            ((res/Err e) (res/Err e))
            ((res/Ok etup)
@@ -400,6 +414,25 @@
                                    (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
                                    (at etup 0) (batchacc-consumed-async acc)
                                    (at etup 1) (at etup 2)))))))))
+
+  ;; Dispatch a node-targeted event when its binding matches (enforcing AM_VIEW_NATIVE for NATIVE_EVENT).
+  (def- (dispatch-bound-event s) ((rt (AppRuntime s)) (ev cod/AmevRecord)
+                                  (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
+    (let* ((k (cod/amevrecord-kind ev))
+           (nid (cod/amevrecord-target-node-id ev))
+           (hid (cod/amevrecord-handler-id ev))
+           (snap (appruntime-committed-snapshot rt))
+           (spec (appruntime-spec rt)))
+      (match (find-mounted-node snap nid)
+        ((res/None) (res/Ok acc))
+        ((res/Some mn)
+         (if (and (= k (p/AM-EV-NATIVE-EVENT))
+                  (not (= (rec/mountednode-kind mn) (p/AM-VIEW-NATIVE))))
+           (res/Ok acc)
+           (let ((bound (find-bound-handler (rec/mountednode-binds mn) k)))
+             (if (and (not (= bound 0)) (= bound hid))
+               (apply-update (appruntime-profile rt) spec ev acc)
+               (res/Ok acc))))))))
 
   ;; Process one AMEV event record against committed snapshot and BatchAcc.
   (def- (process-one-event s) ((rt (AppRuntime s)) (ev cod/AmevRecord)
@@ -453,7 +486,7 @@
                                             (batchacc-text-revs-ack acc) (batchacc-scroll-acks acc)
                                             pend1 cons1
                                             (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
-                  (apply-update spec ev acc1)))))))
+                  (apply-update (appruntime-profile rt) spec ev acc1)))))))
         ((not allow-ui)
          (res/Ok acc))
         ((not (= (cod/u32-bits (cod/amevrecord-arg3 ev)) vep))
@@ -483,7 +516,7 @@
                                               hrevs1 teds1 tacks1 (batchacc-scroll-acks acc)
                                               (batchacc-pending-async acc) (batchacc-consumed-async acc)
                                               (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
-                    (apply-update spec ev acc1))))))))
+                    (apply-update (appruntime-profile rt) spec ev acc1))))))))
         ((= k (p/AM-EV-SCROLL))
          (let ((nid (cod/amevrecord-target-node-id ev))
                (hid (cod/amevrecord-handler-id ev))
@@ -519,7 +552,7 @@
                                                    (batchacc-pending-async acc) (batchacc-consumed-async acc)
                                                    (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
                          (if (and (not (= bound 0)) (= bound hid))
-                           (apply-update spec ev acc1)
+                           (apply-update (appruntime-profile rt) spec ev acc1)
                            (res/Ok acc1))))))
                   ((= mk (p/AM-VIEW-SCROLL-VIEW))
                    (let* ((sv (get-scroll-sv (batchacc-scroll-states acc) (rec/mountednode-key mn)))
@@ -536,21 +569,12 @@
                                                (batchacc-pending-async acc) (batchacc-consumed-async acc)
                                                (batchacc-next-async-id acc) (batchacc-emitted-effects acc))))
                      (if (and (not (= bound 0)) (= bound hid))
-                       (apply-update spec ev acc1)
+                       (apply-update (appruntime-profile rt) spec ev acc1)
                        (res/Ok acc1))))
                   (t (res/Ok acc))))))))
         ((= k (p/AM-EV-NAV-POP))
-         (apply-update spec ev acc))
-        (t
-         (let ((nid (cod/amevrecord-target-node-id ev))
-               (hid (cod/amevrecord-handler-id ev)))
-           (match (find-mounted-node snap nid)
-             ((res/None) (res/Ok acc))
-             ((res/Some mn)
-              (let ((bound (find-bound-handler (rec/mountednode-binds mn) k)))
-                (if (and (not (= bound 0)) (= bound hid))
-                  (apply-update spec ev acc)
-                  (res/Ok acc))))))))))
+         (apply-update (appruntime-profile rt) spec ev acc))
+        (t (dispatch-bound-event rt ev acc)))))
 
   ;; Process a list of AMEV records sequentially.
   (def- (process-events-loop s) ((rt (AppRuntime s)) (evs (list cod/AmevRecord))
@@ -568,20 +592,24 @@
       ((= (cod/amevrecord-kind (car evs)) (p/AM-EV-VIEWPORT)) t)
       (t (has-viewport-event? (cdr evs)))))
 
-  ;; Lay out all presentation stack screens under LayoutCtx.
-  (def- layout-pres-entries ((ps (list ui/PresentEntry)) (vp-w i64) (vp-h i64)
+  ;; Lay out all presentation stack screens under LayoutCtx (applying AM_SHEET_TOP_MARGIN_Q4 under UI_V1).
+  (def- layout-pres-entries ((profile i64) (ps (list ui/PresentEntry)) (vp-w i64) (vp-h i64)
                              (ctx lay/LayoutCtx)
                              (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result (list (tuple i64 lay/LayoutNode i64 str)) i64)
     (if (null ps)
       (res/Ok (reverse acc))
-      (let ((e (car ps)))
-        (match (lay/layout-tree (ui/presententry-root e) vp-w vp-h ctx)
+      (let* ((e (car ps))
+             (pk (ui/presententry-pres-kind e))
+             (eh (if (and (= profile (p/AM-PROFILE-UI-V1)) (= pk (p/AM-PRES-SHEET)))
+                   (let ((sh (- vp-h (p/AM-SHEET-TOP-MARGIN-Q4))))
+                     (if (< sh 0) 0 sh))
+                   vp-h)))
+        (match (lay/layout-tree (ui/presententry-root e) vp-w eh ctx)
           ((res/Err err) (res/Err err))
           ((res/Ok ln)
-           (layout-pres-entries (cdr ps) vp-w vp-h ctx
+           (layout-pres-entries profile (cdr ps) vp-w vp-h ctx
                                 (cons (vec (ui/presententry-screen-id e)
-                                           ln
-                                           (ui/presententry-pres-kind e)
+                                           ln pk
                                            (ui/presententry-title e))
                                       acc)))))))
 
@@ -589,11 +617,23 @@
   ;; Public AppRuntime API: init, step, commit, abort, effects, recovery-reset
   ;; ---------------------------------------------------------------------------
 
-  ;; Initialize a fresh AppRuntime at view_epoch=0, code_epoch=1, frame_seq=0, IDLE.
+  ;; Initialize a fresh AppRuntime under explicit profile (0=LEGACY, 1=WAVE3, 2=UI_V1).
+  (def (app-init-profile s) ((profile i64) (spec (AppSpec s))) -> (res/Result (AppRuntime s) i64)
+    (if (not (p/am-profile-valid-p profile))
+      (res/Err (p/AM-ERR-INVALID))
+      (let* ((ifn (appspec-init-fn spec))
+             (s0 (ifn)))
+        (res/Ok (make-appruntime profile spec s0 (rec/empty-tree-snapshot)
+                                 0 1 1 0 0
+                                 16 0 0
+                                 (TURN-IDLE) 0 t nil ""
+                                 nil nil nil 1 (res/None))))))
+
+  ;; Initialize a fresh AppRuntime under AM_PROFILE_LEGACY_V1 at epoch 0, frame 0, IDLE.
   (def (app-init s) ((spec (AppSpec s))) -> (AppRuntime s)
     (let* ((ifn (appspec-init-fn spec))
            (s0 (ifn)))
-      (make-appruntime spec s0 (rec/empty-tree-snapshot)
+      (make-appruntime (p/AM-PROFILE-LEGACY-V1) spec s0 (rec/empty-tree-snapshot)
                        0 1 1 0 0
                        16 0 0
                        (TURN-IDLE) 0 t nil ""
@@ -633,7 +673,7 @@
                                            (appruntime-scroll-states rt)
                                            pend1 (appruntime-next-async-id rt)
                                            "" nil nil))
-                      (rt1 (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                      (rt1 (make-appruntime (appruntime-profile rt) (appruntime-spec rt) (appruntime-state rt)
                                             (appruntime-committed-snapshot rt)
                                             (appruntime-committed-view-epoch rt)
                                             (appruntime-next-view-epoch rt)
@@ -689,7 +729,7 @@
                                       (appruntime-pending-async rt)
                                       (appruntime-next-async-id rt)
                                       "" nil t))
-                 (rt1 (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+                 (rt1 (make-appruntime (appruntime-profile rt) (appruntime-spec rt) (appruntime-state rt)
                                        (appruntime-committed-snapshot rt)
                                        (appruntime-committed-view-epoch rt)
                                        (rec/reconcileoutput-next-view-epoch rout)
@@ -723,7 +763,7 @@
       ((appruntime-unacked-effects rt)
        (res/Err (p/AM-ERR-EFFECTS-PENDING)))
       (t
-       (match (cod/decode-amev amev-bytes)
+       (match (cod/decode-amev-profile (appruntime-profile rt) amev-bytes)
          ((res/Err e) (res/Err e))
          ((res/Ok pkt)
           (let* ((flags (cod/amevpacket-flags pkt))
@@ -779,7 +819,7 @@
                                   ((res/Ok ln) (res/Ok (res/Some ln))))))
                         ((res/Err e) (res/Err e))
                         ((res/Ok lroot)
-                         (match (layout-pres-entries (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
+                         (match (layout-pres-entries (appruntime-profile rt) (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
                            ((res/Err e) (res/Err e))
                            ((res/Ok lpres)
                             (match (rec/reconcile-trees (appruntime-committed-snapshot rt)
@@ -819,7 +859,7 @@
                                                                 (batchacc-next-async-id b1)
                                                                 eff-bytes (not (null eff-recs))
                                                                 used-rst))
-                                           (rt1 (make-appruntime spec (appruntime-state rt)
+                                           (rt1 (make-appruntime (appruntime-profile rt) spec (appruntime-state rt)
                                                                  (appruntime-committed-snapshot rt)
                                                                  (appruntime-committed-view-epoch rt)
                                                                  (rec/reconcileoutput-next-view-epoch rout)
@@ -862,7 +902,7 @@
                (nfseq (if (stagedturn-tree-changed st) (stagedturn-frame-seq st) (appruntime-committed-frame-seq rt)))
                (nmgen (if (stagedturn-tree-changed st) (stagedturn-measure-env-gen st) (appruntime-committed-measure-env-gen rt)))
                (nforce (if (stagedturn-clear-force-reset st) nil (appruntime-force-full-reset rt))))
-           (res/Ok (make-appruntime (appruntime-spec rt) nstate nsnap
+           (res/Ok (make-appruntime (appruntime-profile rt) (appruntime-spec rt) nstate nsnap
                                     nvep (appruntime-next-view-epoch rt)
                                     (stagedturn-code-epoch st) nfseq nmgen
                                     (stagedturn-display-scale-q4 st)
@@ -884,7 +924,7 @@
                  (not (= reason (p/AM-ABORT-HOST-RESET)))))
       (res/Err (p/AM-ERR-INVALID))
       (let ((nforce (if (= reason (p/AM-ABORT-HOST-RESET)) t (appruntime-force-full-reset rt))))
-        (res/Ok (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+        (res/Ok (make-appruntime (appruntime-profile rt) (appruntime-spec rt) (appruntime-state rt)
                                  (appruntime-committed-snapshot rt)
                                  (appruntime-committed-view-epoch rt)
                                  (appruntime-next-view-epoch rt)
@@ -908,7 +948,7 @@
 
   ;; Acknowledge committed effects, clearing unacked-effects to unblock future steps.
   (def (app-ack-effects s) ((rt (AppRuntime s))) -> (AppRuntime s)
-    (make-appruntime (appruntime-spec rt) (appruntime-state rt)
+    (make-appruntime (appruntime-profile rt) (appruntime-spec rt) (appruntime-state rt)
                      (appruntime-committed-snapshot rt)
                      (appruntime-committed-view-epoch rt)
                      (appruntime-next-view-epoch rt)

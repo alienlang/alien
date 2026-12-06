@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 57 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -686,7 +686,7 @@ func xacMacroContext(opts XacOpts, compiler string) any {
 // Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 // local
 func xacMacroKey(ctx any, kind string, src string) string {
-	return xacMacroDigest(alCat(func() any { if alEqual(kind, "prog") { return "alien-macro-cache-v4\n" }; return "alien-macro-cache-v5\n" }(), kind, "\n", alTail(ctx), "\n", src))
+	return xacMacroDigest(alCat(func() any { if alEqual(kind, "prog") { return "alien-macro-cache-v7\n" }; return "alien-macro-cache-v5\n" }(), kind, "\n", alTail(ctx), "\n", src))
 }
 
 // Give an entry's payload and sidecar the same basename.
@@ -939,12 +939,10 @@ func xacMacroRunSnapshot(runner any, entry string, src string) any {
 	}
 }
 
-// Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
-// compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
-// so a later build compiles the original source instead of reusing privacy-losing text.
+// Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroProgram(runner any, ctx any, path string, src string) any {
+func xacMacroProgram(runner any, ctx any, path string, src string, required bool) any {
 	if (ctx == nil) {
 		return xacMacroRun(runner, "xa-expand-program-source", path)
 	} else {
@@ -953,19 +951,23 @@ func xacMacroProgram(runner any, ctx any, path string, src string) any {
 		if stringp(hit) {
 			return []any{0, hit, ""}
 		} else {
-			r := xacMacroRunSnapshot(runner, "xa-expand-program-source", src)
-			if ((nth(0, r) == 0) && (!(alTruthy(xacMacroNocacheP(nth(1, r)))))) {
+			skip := xacMacroEntry(ctx, "skip", xacMacroKey(ctx, "prog-skip", src))
+			r := func() any { if alEqual(xacMacroRead(skip), "skip") { return []any{1, "", ""} }; return xacMacroRunSnapshot(runner, "xa-expand-program-source-cacheable", src) }()
+			if ((nth(0, r) == 0) && (!(alTruthy(stringEqAt(nth(1, r), 0, ";; xa-nocache:"))))) {
 				xacMacroPublish(ctx, entry, nth(1, r))
+				return r
+			} else {
+				if (nth(0, r) == 0) {
+					xacMacroPublish(ctx, skip, "skip")
+				}
+				if alTruthy(required) {
+					return xacMacroRunSnapshot(runner, "xa-expand-program-source", src)
+				} else {
+					return []any{1, "", ""}
+				}
 			}
-			return r
 		}
 	}
-}
-
-// Whether an expansion carries the compiler's non-cacheable marker line.
-// local
-func xacMacroNocacheP(txt string) bool {
-	return stringEqAt(txt, 0, ";; xa-mod-flat:")
 }
 
 // Release the staging snapshot of an expansion. It never points at a cache entry.
@@ -1009,10 +1011,9 @@ func xacExpandedHasDefmacroP(txt string) bool {
 func xacExpandMacroInput(opts XacOpts, runner any, srcPath string, src string, bundle any, required bool) XacTagged[any] {
 	ctx := func() any { if alTruthy(bundle) { return alAt(alHead(bundle), 1) }; return xacMacroContext(opts, alTail(runner)) }()
 	if (alTruthy(ctx) || alTruthy(required)) {
-		r := xacMacroProgram(runner, ctx, srcPath, src)
+		r := xacMacroProgram(runner, ctx, srcPath, src, required)
 		if (nth(0, r) == 0) {
-			if ((!alTruthy(required)) &&
-				(alTruthy(xacExpandedHasDefmacroP(nth(1, r))) || alTruthy(xacMacroNocacheP(nth(1, r))))) {
+			if ((!alTruthy(required)) && alTruthy(xacExpandedHasDefmacroP(nth(1, r)))) {
 				return alCons(alSym("direct"), srcPath)
 			} else {
 				return xacLetOkWith(
@@ -1218,7 +1219,7 @@ func xacDoExpandMacros(opts XacOpts, selfDir string, t0 int64) int64 {
 										return nil
 									}
 								}()
-								return xacMacroProgram(alCons(nil, compiler), ctx, workPath, src)
+								return xacMacroProgram(alCons(nil, compiler), ctx, workPath, src, true)
 							},
 						)
 						ex := func() any { if alEq(alAt(probe, 0), alSym("ok")) { return alAt(probe, 1) }; return []any{1, "", formatSexp(alAt(probe, 1))} }()

@@ -359,7 +359,7 @@ def xal_unit_needs_mexp_p(src, pmset):
 def xal_xme_path(cache_dir: str, comp_key: str, idx: int, src_sha: str, pre_sha: str) -> str:
     return xal_path_join(
         cache_dir,
-        ("xme_" + xal_sha256_multi_hex([comp_key, "xme3", str(idx), src_sha, pre_sha]) + ".xme")
+        ("xme_" + xal_sha256_multi_hex([comp_key, "xme4", str(idx), src_sha, pre_sha]) + ".xme")
     )
 
 # Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
