@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -16,6 +16,24 @@ def xa_aead_bytes_loop(bs, acc):
 # local
 def xa_aead_emit_bytes(acc, bs):
     return xa_asm(acc, ascii(xa_aead_bytes_loop(bs, None)))
+
+# Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+# local
+def xa_aead_store_u32s(acc, tmp, off, ws):
+    if (ws is None):
+        return acc
+    else:
+        return xa_aead_store_u32s(xa_asm(acc, mov_ri(tmp, head(ws)), mov_mr32(4, off, tmp)), tmp, (off + 4), tail(ws))
+
+# Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+# local
+def xa_aead_load_xmm128(acc, xmm, tmp, off, ws):
+    return xa_asm(xa_aead_store_u32s(acc, tmp, off, ws), movdqu_xm(xmm, 4, off))
+
+# Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+# local
+def xa_aead_load_ymm256(acc, ymm, tmp, off, ws):
+    return xa_asm(xa_aead_store_u32s(acc, tmp, off, ws), vmovdqu_ym(ymm, 4, off))
 
 # Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
 # local
@@ -170,12 +188,23 @@ def xa_rt_aead_probe_onto(acc):
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", ".Laead_probe_cpuid"),
+        sub_ri(4, 24),
+        mov_ri(0, 1162431553),
+        mov_mr32(4, 0, 0),
+        mov_ri(0, 1330536270),
+        mov_mr32(4, 4, 0),
+        mov_ri(0, 1599555679),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, 1145128257),
+        mov_mr32(4, 12, 0),
+        mov_ri(0, 61),
+        mov_mr8(4, 16, 0),
         label(".Laead_env_lp"),
         mov_rm(9, 8, 0),
         cmp_ri(9, 0),
-        jcc("e", ".Laead_probe_cpuid"),
+        jcc("e", ".Laead_env_none"),
         add_ri(8, 8),
-        lea_rip(10, ".Laead_env_key"),
+        mov_rr(10, 4),
         mov_ri(11, 17),
         label(".Laead_env_cmp"),
         cmp_ri(11, 0),
@@ -195,8 +224,11 @@ def xa_rt_aead_probe_onto(acc):
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", ".Laead_env_lp"),
+        add_ri(4, 24),
         mov_ri(0, 1),
         ret(),
+        label(".Laead_env_none"),
+        add_ri(4, 24),
         label(".Laead_probe_cpuid"),
         push(3),
         mov_ri(8, 1),
@@ -232,9 +264,7 @@ def xa_rt_aead_probe_onto(acc):
         label(".Laead_probe_done"),
         pop(3),
         mov_rr(0, 8),
-        ret(),
-        label(".Laead_env_key"),
-        ascii("ALIEN_NO_HW_AEAD=")
+        ret()
     )
 
 # Expand one AES-128 round key from xmm0 -> xmm0 (clobbers xmm1, xmm2) and store to `[rsp + off]`.
@@ -335,7 +365,7 @@ def xa_aead_ghash_init_h(acc):
     a4 = xa_aead_psrlq(a3, 14, 63)
     a5 = xa_aead_pslldq(a4, 14, 8)
     a6 = xa_aead_por(a5, 13, 14)
-    a7 = xa_asm(a6, movdqu_xrip(14, ".Laead_ghash_pr"))
+    a7 = xa_aead_load_xmm128(a6, 14, 0, 192, [1, 0, 0, 3254779904])
     a8 = xa_aead_pand(a7, 12, 14)
     return xa_asm(a8, movdqa_xx(8, 13), pxor_xx(8, 12), pshufd_xxi(9, 8, 78), pxor_xx(9, 8))
 
@@ -374,7 +404,7 @@ def xa_aead_gcm_bulk4_onto(acc):
         label(".Lgcm_bulk4"),
         cmp_ri(1, 64),
         jcc("b", ".Lgcm_bulk1"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6),
@@ -427,7 +457,7 @@ def xa_aead_gcm_tail_onto(acc):
         label(".Lgcm_bulk1"),
         cmp_ri(1, 16),
         jcc("b", ".Lgcm_rem"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6)
@@ -452,7 +482,7 @@ def xa_aead_gcm_tail_onto(acc):
         label(".Lgcm_rem"),
         cmp_ri(1, 0),
         jcc("e", ".Lgcm_payload_done"),
-        movdqu_xrip(12, ".Laead_ctr1"),
+        movdqu_xm(12, 4, 232),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
         pshufb_xx(0, 6)
@@ -522,7 +552,10 @@ def xa_aead_gcm_auth_onto(acc):
 def xa_rt_aead_gcm_onto(acc):
     a0 = xa_asm(acc, label("rt_aead_aes128_gcm_hw"), sub_ri(4, 248), mov_mr(4, 208, 7), mov_rm(7, 7, 0))
     a1 = xa_aead_aes128_expand_onto(a0)
-    a2 = xa_asm(a1, movdqu_xrip(6, ".Laead_bswap"), movdqu_xrip(7, ".Laead_ghash_poly"), pxor_xx(8, 8))
+    a1b = xa_aead_store_u32s(a1, 0, 232, [1, 0, 0, 0])
+    a1c = xa_aead_load_xmm128(a1b, 6, 0, 192, [202182159, 134810123, 67438087, 66051])
+    a1d = xa_aead_load_xmm128(a1c, 7, 0, 192, [0, 3254779904, 0, 0])
+    a2 = xa_asm(a1d, pxor_xx(8, 8))
     a3 = xa_aead_aes128_enc1(a2, 8)
     a4 = xa_aead_ghash_init_h(xa_asm(a3, pshufb_xx(8, 6)))
     a5 = xa_asm(
@@ -730,8 +763,16 @@ def xa_rt_aead_chacha20_onto(acc):
         shl_ri(8, 6),
         cmp_rr(1, 8),
         jcc("a", ".Lcc_zero"),
-        sub_ri(4, 56),
-        movdqu_xrip(8, ".Laead_cc_sigma"),
+        sub_ri(4, 88),
+        mov_ri(0, 1634760805),
+        mov_mr32(4, 16, 0),
+        mov_ri(0, 857760878),
+        mov_mr32(4, 20, 0),
+        mov_ri(0, 2036477234),
+        mov_mr32(4, 24, 0),
+        mov_ri(0, 1797285236),
+        mov_mr32(4, 28, 0),
+        movdqu_xm(8, 4, 16),
         mov_rm(6, 7, 0),
         movdqu_xm(9, 6, 0),
         movdqu_xm(10, 6, 16),
@@ -750,18 +791,13 @@ def xa_rt_aead_chacha20_onto(acc):
     a2 = xa_aead_vinserti128(a1, 9, 9, 9, 1)
     a3 = xa_aead_vinserti128(a2, 10, 10, 10, 1)
     a4 = xa_aead_vinserti128(a3, 11, 11, 11, 1)
+    a4a = xa_aead_load_ymm256(a4, 15, 0, 16, [0, 0, 0, 0, 1, 0, 0, 0])
+    a4b = xa_aead_load_ymm256(xa_asm(a4a, vpaddd_yyy(11, 11, 15)), 15, 0, 16, [2, 0, 0, 0, 2, 0, 0, 0])
+    a4c = xa_aead_load_ymm256(xa_asm(a4b, vpaddd_yyy(12, 11, 15)), 13, 0, 16, [16777986, 84150022, 151522058, 218894094, 16777986, 84150022, 151522058, 218894094])
+    a4d = xa_aead_load_ymm256(a4c, 14, 0, 16, [33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079])
+    a4e = xa_aead_store_u32s(a4d, 0, 48, [4, 0, 0, 0, 4, 0, 0, 0])
     a5 = xa_asm(
-        a4,
-        lea_rip(8, ".Laead_cc_inc01"),
-        vmovdqu_ym(15, 8, 0),
-        vpaddd_yyy(11, 11, 15),
-        lea_rip(8, ".Laead_cc_inc22"),
-        vmovdqu_ym(15, 8, 0),
-        vpaddd_yyy(12, 11, 15),
-        lea_rip(8, ".Laead_cc_rot16"),
-        vmovdqu_ym(13, 8, 0),
-        lea_rip(8, ".Laead_cc_rot8"),
-        vmovdqu_ym(14, 8, 0),
+        a4e,
         mov_rm(6, 7, 24),
         mov_rm(2, 7, 40),
         xor_rr(9, 9),
@@ -800,8 +836,7 @@ def xa_rt_aead_chacha20_onto(acc):
     a11 = xa_aead_cc_xor_hi(a10, 4, 5, 6, 7, 192)
     return xa_asm(
         a11,
-        lea_rip(8, ".Laead_cc_inc44"),
-        vmovdqu_ym(15, 8, 0),
+        vmovdqu_ym(15, 4, 48),
         vpaddd_yyy(11, 11, 15),
         vpaddd_yyy(12, 12, 15),
         add_ri(6, 256),
@@ -811,102 +846,13 @@ def xa_rt_aead_chacha20_onto(acc):
         jmp(".Lcc_lp"),
         label(".Lcc_done"),
         vzeroupper(),
-        add_ri(4, 56),
+        add_ri(4, 88),
         mov_rr(0, 9),
         ret(),
         label(".Lcc_zero"),
         xor_rr(0, 0),
         ret()
     )
-
-# Emit 16-byte / 32-byte aligned constant tables shared by AES-GCM and AVX2 ChaCha20.
-# local
-def xa_rt_aead_consts_onto(acc):
-    a0 = xa_asm(acc, align16(), label(".Laead_bswap"))
-    a1 = xa_aead_emit_bytes(a0, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
-    a2 = xa_asm(a1, label(".Laead_ghash_poly"))
-    a3 = xa_aead_emit_bytes(a2, [0, 0, 0, 0, 0, 0, 0, 194, 0, 0, 0, 0, 0, 0, 0, 0])
-    a4 = xa_asm(a3, label(".Laead_ghash_pr"))
-    a5 = xa_aead_emit_bytes(a4, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 194])
-    a6 = xa_asm(a5, label(".Laead_ctr1"))
-    a7 = xa_aead_emit_bytes(a6, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    a8 = xa_asm(a7, label(".Laead_cc_sigma"), ascii("expand 32-byte k"))
-    a9 = xa_asm(a8, label(".Laead_cc_inc01"))
-    a10 = xa_aead_emit_bytes(a9, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    a11 = xa_asm(a10, label(".Laead_cc_inc22"))
-    a12 = xa_aead_emit_bytes(a11, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    a13 = xa_asm(a12, label(".Laead_cc_inc44"))
-    a14 = xa_aead_emit_bytes(a13, [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    a15 = xa_asm(a14, label(".Laead_cc_rot16"))
-    a16 = xa_aead_emit_bytes(a15, [
-        2,
-        3,
-        0,
-        1,
-        6,
-        7,
-        4,
-        5,
-        10,
-        11,
-        8,
-        9,
-        14,
-        15,
-        12,
-        13,
-        2,
-        3,
-        0,
-        1,
-        6,
-        7,
-        4,
-        5,
-        10,
-        11,
-        8,
-        9,
-        14,
-        15,
-        12,
-        13
-    ])
-    a17 = xa_asm(a16, label(".Laead_cc_rot8"))
-    return xa_aead_emit_bytes(a17, [
-        3,
-        0,
-        1,
-        2,
-        7,
-        4,
-        5,
-        6,
-        11,
-        8,
-        9,
-        10,
-        15,
-        12,
-        13,
-        14,
-        3,
-        0,
-        1,
-        2,
-        7,
-        4,
-        5,
-        6,
-        11,
-        8,
-        9,
-        10,
-        15,
-        12,
-        13,
-        14
-    ])
 
 # True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 def xa_rt_aead_needed_p(rt_names):
@@ -924,7 +870,7 @@ def xa_rt_aead_needed_p(rt_names):
         )
     )
 
-# Emit all x86-64 hardware AEAD leaves and their aligned constants as an xa-asm IR list.
+# Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 def xa_rt_aead_x64_ir():
     return reverse(
         (
@@ -933,10 +879,7 @@ def xa_rt_aead_x64_ir():
                     lambda __th_2:
                         (
                             lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (lambda __th_5: xa_rt_aead_consts_onto(__th_5))(xa_rt_aead_chacha20_onto(__th_4))
-                                )(xa_rt_aead_gcm_onto(__th_3))
+                                (lambda __th_4: xa_rt_aead_chacha20_onto(__th_4))(xa_rt_aead_gcm_onto(__th_3))
                         )(xa_rt_aead_ecb_onto(__th_2))
                 )(xa_rt_aead_probe_onto(__th_1))
         )(None)
