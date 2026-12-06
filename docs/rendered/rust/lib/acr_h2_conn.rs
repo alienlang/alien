@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 14 structs | 17 effectful]
+// [Alien pure view (rust) | 56 fns, 15 structs | 17 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2_conn {
-    // export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply
+    // export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
     use acr_net as net;
 
@@ -32,6 +32,19 @@ pub mod acr_h2_conn {
 
     pub fn make_h2pendingdata(sid: i64, data: String, off: i64, end_stream: bool) -> H2PendingData {
         H2PendingData { sid, data, off, end_stream }
+    }
+
+    /// Frames the writer encoded but has not yet handed to the transport (newest first), flushed as one
+    /// write; evs holds coordinator events (-1 = control-reply ack, else sid*2+kind) released after it.
+    pub struct H2OutBuf {
+        pub chunks: Vec<String>,
+        pub bytes: i64,
+        pub frames: i64,
+        pub evs: Vec<i64>,
+    }
+
+    pub fn make_h2outbuf(chunks: Vec<String>, bytes: i64, frames: i64, evs: Vec<i64>) -> H2OutBuf {
+        H2OutBuf { chunks, bytes, frames, evs }
     }
 
     /// Commands accepted by a connection's dedicated writer actor.
@@ -535,6 +548,68 @@ pub mod acr_h2_conn {
             send(reply_to, acr_h2_conn::H2WriterAck::H2WDone(self_()));
         }
         true
+    }
+
+    /// Fresh empty writer output batch.
+    pub fn outbuf_new() -> H2OutBuf {
+        make_h2outbuf(None, 0, 0, None)
+    }
+
+    /// Append one encoded frame to the batch, keeping wire order.
+    pub fn outbuf_push(ob: H2OutBuf, wire: String) -> H2OutBuf {
+        make_h2outbuf(
+            cons(wire, h2outbuf_chunks(ob)),
+            al_wrap((h2outbuf_bytes(ob) + wire.len())),
+            al_wrap((h2outbuf_frames(ob) + 1)),
+            h2outbuf_evs(ob)
+        )
+    }
+
+    /// Defer one coordinator event until the bytes buffered so far have been flushed.
+    pub fn outbuf_defer(ob: H2OutBuf, ev: i64) -> H2OutBuf {
+        h2outbuf_with_evs(ob, cons(ev, h2outbuf_evs(ob)))
+    }
+
+    /// Drop the buffered bytes (the transport failed) while keeping the deferred events to deliver.
+    pub fn outbuf_drop_bytes(ob: H2OutBuf) -> H2OutBuf {
+        make_h2outbuf(None, 0, 0, h2outbuf_evs(ob))
+    }
+
+    /// Concatenate the batch into the single byte string handed to one transport write.
+    pub fn outbuf_wire(ob: H2OutBuf) -> String {
+        let cs = h2outbuf_chunks(ob);
+        if ((!cs.is_none()) && tail(cs).is_none()) {
+            head(cs)
+        } else {
+            bytes_concat(reverse(cs))
+        }
+    }
+
+    /// Return t when n more bytes still fit the batch cap (an empty batch always accepts a frame).
+    pub fn outbuf_fits_p(ob: H2OutBuf, n: i64, cap: i64) -> bool {
+        ((h2outbuf_bytes(ob) == 0) || (al_wrap((h2outbuf_bytes(ob) + n)) <= cap))
+    }
+
+    /// Return t when the batch reached its byte cap or 64 frames and must be flushed now.
+    pub fn outbuf_full_p(ob: H2OutBuf, cap: i64) -> bool {
+        ((h2outbuf_bytes(ob) >= cap) || (h2outbuf_frames(ob) >= 64))
+    }
+
+    /// Largest DATA payload to encode next: fill the rest of the batch when the remaining body fits or at
+    /// least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
+    /// otherwise size a fresh cap-sized frame that flushes the batch first.
+    pub fn outbuf_data_limit(ob: H2OutBuf, cap: i64, rem: i64) -> i64 {
+        let fill = al_wrap((al_wrap((cap - h2outbuf_bytes(ob))) - 9));
+        if ((fill >= rem) || (fill >= 1024)) {
+            fill
+        } else {
+            al_wrap((cap - 9))
+        }
+    }
+
+    /// Return t when nothing is buffered and no event awaits a flush.
+    pub fn outbuf_idle_p(ob: H2OutBuf) -> bool {
+        (h2outbuf_chunks(ob).is_none() && h2outbuf_evs(ob).is_none())
     }
 
     /// Block until the coordinator grants more read credit, returning -1 once it tells this reader to
