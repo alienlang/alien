@@ -8,14 +8,15 @@ On Linux x86-64 with `/proc`, from the repository root:
 
 ```sh
 make -j4 compiler tools
-./build/alien-run --lib-dir lib bench/acr/proto_bench/run_proto_bench.aln
+RUNS=5 WORKERS=4 CLIENT_WORKERS=8 \
+  ./build/alien-run --lib-dir lib bench/acr/proto_bench/run_proto_bench.aln
 ```
 
 [The runner](run_proto_bench.aln) builds each arm once, interleaves languages within each workload, and rotates the starting language each round. It writes [results.json](results.json) with per-metric medians, raw samples, checksums, tool versions, and source fingerprints. Missing optional tools are reported as skips, not passes; without OpenSSL, the Alien server generates the test certificate. Node.js runs through the native interpreter.
 
 - `RUNS`: rounds per cell (default 5).
 - `WORKERS` and `CLIENT_WORKERS`: server and load-generator workers (default 4 and 8).
-- `SERVER_CPUS` and `CLIENT_CPUS`: disjoint `taskset` lists. Select separate physical cores rather than sibling threads. On large hosts the runner defaults to the top four logical CPUs for the server, and the eight below those for the client.
+- `SERVER_CPUS` and `CLIENT_CPUS`: disjoint `taskset` lists. Select separate physical cores rather than sibling threads. The published runs set `SERVER_CPUS=4,66,82,100` and `CLIENT_CPUS=24,28,60,64,68,80,126,156`; the command above uses the runner defaults unless you set these variables. Check your CPU topology before reusing these lists.
 - `ONLY` and `LANGS`: comma-separated filters. Omit both for the full suite.
 - `OUT_JSON`: output path. A partial run writes `results.partial.json` unless this is set.
 
@@ -33,84 +34,90 @@ make -j4 compiler tools
 
 `n/a` denotes an unimplemented arm, not a failed or skipped run. The installed Erlang/OTP lacks `ssl` and its standard HTTP server is HTTP/1.1 only. There is no Node.js Raft arm and the comparison standard libraries have no QUIC arm. The [Go](bench_go.go) and [Erlang](bench_erl.erl) Raft baselines mirror the Alien workload's message router, 25 ms ticks, staggered elections, batches of up to 128 entries, and log compaction at 256 entries.
 
-- **Network measurements:** [The Alien client](load_alien.aln) warms the connection(s), times from barrier release through the last validated reply, and checks the exact body of every response. For `https-fresh`, the timed phase opens a new connection for every request. Server CPU is the sum of per-thread `/proc/<pid>/task/*/schedstat` run time over the timed interval; VmHWM is server peak RSS. TLS uses X25519 and a pinned Ed25519 certificate; every TLS sample negotiated ChaCha20-Poly1305 (`tls_cipher=4867`). This run does **not** measure AES-GCM TLS, hybrid key exchange, or PSK resumption.
+- **Network measurements:** [The Alien client](load_alien.aln) warms the connection(s), times from barrier release through the last validated reply, and checks the exact body of every response. For `https-fresh`, the timed phase opens a new connection for every request. Server CPU is the sum of per-thread `/proc/<pid>/task/*/schedstat` run time over the timed interval; VmHWM is server peak RSS. The TLS workloads use a pinned Ed25519 certificate; the JSON reports the negotiated cipher from the HTTPS probe or the gRPC client. There is no PSK resumption arm: using separate native clients would change the common load-generator methodology.
 - **gRPC isolation:** Each RPC runs in a fresh handler actor. The measured dispatch API passes a top-level function and plain arguments, rather than copying a captured route table into each child. These results do not apply to the route-table API.
 - **Process measurements:** Raft reports commit wall time separately from election. Actor scale times spawn through readiness, then barrier release through summation. CPU and VmHWM describe the workload process. QUIC is a no-loss loopback showcase; SentTree timings include construction and ACK of the oldest half of the packets.
 
-## Wave 10 results (`9a9203902`)
+## Wave 11 results (`b429e9642`)
 
-The TLS-close fix restored `https`, `https-fresh`, and `grpc-tls`, which were missing from the first Wave 10 run. All **140 samples across 28 implemented cells** completed and matched their expected checksums, with **zero failures or skips**. This includes five samples each for all three scale sizes and the six checksum-checked subtests in each QUIC sample.
+All **140 samples across 28 implemented cells** completed and matched their expected checksums, with **zero failures or skips**. Each QUIC sample includes six separately checksum-verified subtests. See [results.json](results.json) for the raw samples and per-metric medians.
 
-Medians of five rounds on Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), with Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. Four server workers and eight load-generator workers ran on disjoint physical cores, using one logical CPU per core. The protocol servers used the default epoll backend; [Phase 2 `io_uring` measurements](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) are separate. A scratch copy of the runner added a server timeout to its existing client and process timeouts without changing the timed workloads.
+Five rounds on Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), with Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. The four server CPUs and eight load-generator CPUs occupied disjoint physical cores, with one logical CPU per core. Alien used the default epoll backend; the [`io_uring` bakeoff](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) is a separate measurement.
+
+The HTTPS probes and first gRPC connection recorded ChaCha20-Poly1305 (`4867`) for Alien and Go and AES-256-GCM (`4866`) for Node.js. These are stack-default comparisons, not cipher-matched TLS measurements. The load generator uses the library's default key-exchange group list, which offers both `X25519MLKEM768` and `X25519` despite the runner's older X25519-only metadata note. The benchmark does not record the negotiated group or isolate hybrid key exchange.
 
 | Workload | Language | req/s | p50 (µs) | p99 (µs) | Server CPU ms (µs/req) | Server VmHWM (KiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `https` | Alien | 206,427.88 | 278.94 | 490.78 | 456.33 (14.26) | 25,236 |
-| `https` | Go | 161,177.04 | 286.38 | 1,675.78 | 606.86 (18.96) | 16,028 |
-| `https` | Node.js | 29,183.56 | 2,068.69 | 3,578.06 | 1,122.37 (35.07) | 96,484 |
-| `https-fresh` | Alien | 2,563.85 | 1,528.13 | 2,079.46 | 143.89 (562.09) | 9,664 |
-| `https-fresh` | Go | 3,304.21 | 1,173.18 | 1,612.03 | 97.65 (381.44) | 14,408 |
-| `https-fresh` | Node.js | 1,374.36 | 2,820.81 | 3,904.59 | 208.19 (813.22) | 73,640 |
-| `grpc-tls` | Alien | 49,934.96 | 1,196.20 | 2,368.78 | 327.33 (51.14) | 8,820 |
-| `grpc-tls` | Go | 45,399.05 | 1,304.68 | 2,631.55 | 382.90 (59.83) | 15,260 |
-| `grpc-tls` | Node.js | 26,702.55 | 2,054.42 | 5,494.17 | 323.01 (50.47) | 119,312 |
-| `grpc-h2c` | Alien | 61,001.20 | 967.05 | 1,886.45 | 275.08 (42.98) | 7,576 |
-| `grpc-h2c` | Go | 57,148.47 | 990.95 | 2,611.44 | 351.67 (54.95) | 14,704 |
-| `grpc-h2c` | Node.js | 31,251.48 | 1,866.01 | 4,799.20 | 288.16 (45.03) | 116,380 |
+| `https` | Alien | 183,055.27 | 207.05 | 782.17 | 441.49 (13.80) | 30,568 |
+| `https` | Go | 139,242.54 | 316.50 | 2,111.18 | 667.05 (20.85) | 15,776 |
+| `https` | Node.js | 27,170.80 | 2,189.09 | 4,752.98 | 1,232.14 (38.50) | 97,060 |
+| `https-fresh` | Alien | 1,682.19 | 2,313.48 | 3,489.64 | 257.74 (1,006.80) | 11,292 |
+| `https-fresh` | Go | 1,819.69 | 2,114.14 | 3,049.33 | 170.09 (664.43) | 14,620 |
+| `https-fresh` | Node.js | 957.19 | 3,737.97 | 7,130.66 | 263.23 (1,028.23) | 74,604 |
+| `grpc-tls` | Alien | 99,443.60 | 521.59 | 3,487.97 | 210.42 (32.88) | 11,064 |
+| `grpc-tls` | Go | 62,727.82 | 894.74 | 3,133.78 | 349.45 (54.60) | 15,488 |
+| `grpc-tls` | Node.js | 24,825.37 | 2,126.68 | 6,033.92 | 345.99 (54.06) | 120,312 |
+| `grpc-h2c` | Alien | 116,284.00 | 439.38 | 1,558.10 | 179.85 (28.10) | 8,816 |
+| `grpc-h2c` | Go | 56,888.51 | 961.12 | 2,462.12 | 369.64 (57.76) | 14,656 |
+| `grpc-h2c` | Node.js | 28,993.78 | 2,025.79 | 5,252.65 | 315.18 (49.25) | 116,744 |
 
 | Raft | commits/s | Commit wall (ms) | Election (ms) | CPU ms (µs/commit) | VmHWM (KiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Alien | 71,268.23 | 14.37 | 155.00 | 28.27 (27.61) | 5,164 |
-| Go | 69,881.61 | 14.65 | 154.50 | 22.06 (21.55) | 13,904 |
-| Erlang | 64,062.78 | 15.98 | 164.93 | 28.56 (27.89) | 64,504 |
+| Alien | 45,977.94 | 22.27 | 155.13 | 44.15 (43.12) | 6,012 |
+| Go | 55,245.69 | 18.54 | 154.91 | 28.05 (27.39) | 15,368 |
+| Erlang | 58,707.49 | 17.44 | 164.41 | 31.12 (30.39) | 64,004 |
 
 | Live actors | Language | Spawn to ready (ms) | Release to sum (ms) | CPU (ms) | VmHWM (KiB) | KiB/actor |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 100,000 | Alien | 163.37 | 79.12 | 806.37 | 186,108 | 1.86 |
-| 100,000 | Go | 170.43 | 56.59 | 622.25 | 290,792 | 2.91 |
-| 100,000 | Erlang | 310.28 | 231.00 | 1,424.84 | 357,396 | 3.57 |
-| 100,000 | Node.js | 183.60 | 48.59 | 581.57 | 222,964 | 2.23 |
-| 250,000 | Alien | 305.24 | 203.26 | 1,722.56 | 432,004 | 1.73 |
-| 250,000 | Go | 403.37 | 128.67 | 1,484.60 | 714,984 | 2.86 |
-| 250,000 | Erlang | 815.03 | 569.86 | 3,622.11 | 788,292 | 3.15 |
-| 250,000 | Node.js | 402.72 | 68.33 | 1,144.93 | 443,076 | 1.77 |
-| 500,000 | Alien | 548.40 | 408.37 | 3,371.36 | 824,060 | 1.65 |
-| 500,000 | Go | 819.79 | 256.85 | 2,927.87 | 1,424,468 | 2.85 |
-| 500,000 | Erlang | 1,691.20 | 1,128.14 | 7,271.11 | 1,481,040 | 2.96 |
-| 500,000 | Node.js | 866.81 | 122.94 | 2,764.29 | 694,132 | 1.39 |
+| 100,000 | Alien | 177.71 | 83.36 | 834.33 | 180,136 | 1.80 |
+| 100,000 | Go | 180.82 | 52.38 | 612.14 | 290,244 | 2.90 |
+| 100,000 | Erlang | 329.18 | 221.48 | 1,327.58 | 356,016 | 3.56 |
+| 100,000 | Node.js | 204.11 | 42.23 | 616.97 | 223,656 | 2.24 |
+| 250,000 | Alien | 360.18 | 235.59 | 1,807.67 | 416,592 | 1.67 |
+| 250,000 | Go | 449.66 | 125.52 | 1,594.22 | 714,132 | 2.86 |
+| 250,000 | Erlang | 882.12 | 566.78 | 3,620.77 | 785,216 | 3.14 |
+| 250,000 | Node.js | 428.02 | 66.14 | 1,184.16 | 443,068 | 1.77 |
+| 500,000 | Alien | 575.80 | 369.37 | 3,372.47 | 794,804 | 1.59 |
+| 500,000 | Go | 845.74 | 252.64 | 3,017.69 | 1,424,108 | 2.85 |
+| 500,000 | Erlang | 1,741.14 | 1,126.81 | 7,151.77 | 1,481,736 | 2.96 |
+| 500,000 | Node.js | 857.69 | 121.20 | 2,696.72 | 693,444 | 1.39 |
 
-HTTP/3 reached **8,070.12 GETs/s** (p50 **488.35 µs**, p99 **673.75 µs**) and **1,985.64 8 KiB echoes/s** (p50 **1,975.56 µs**, p99 **2,838.22 µs**). These rates use each workload's median `elapsed_ns` from the JSON.
+| HTTP/3 (Alien only) | req/s | p50 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: |
+| GET | 9,343.59 | 412.33 | 769.52 |
+| 8 KiB echo | 3,379.40 | 1,110.43 | 2,127.49 |
 
-Alien had the highest measured request rate on keep-alive HTTPS and both gRPC variants. Go led fresh HTTPS and used the least CPU per Raft commit, while Alien had the highest median Raft commit rate. Alien reached the live-actor barrier first at all three sizes; Node.js had the fastest release phase and the lowest peak RSS at 500,000.
+HTTP/3 rates use the median `elapsed_ns` for each workload. Alien had the highest request rate on keep-alive HTTPS and both gRPC variants. Go led fresh HTTPS and used the least CPU per Raft commit; Erlang had the highest median Raft commit rate. Alien reached the live-actor barrier first at all three sizes. Node.js had the fastest release phase and the lowest peak RSS at 500,000.
 
 ### Before and after: Alien medians
 
-The pre-Wave 10 scorecard (`11bace21`, recorded in `03f4f342d:bench/acr/proto_bench/results.json`) used nine rounds on a shared host with 192 logical CPUs and different CPU placement. These are cross-run deltas, not isolated effects of hardware AEAD, old-gen pooling, scheduling, or other individual changes.
+Wave 10 values come from the [published `9a9203902` scorecard](https://github.com/yariv/alien/blob/e64a4e0f3/bench/acr/proto_bench/results.json). Both runs used the same server/client CPU sets. Between the two commits, `b3dbaf3d0` changed the shared Alien TLS 1.3 client default ClientHello from X25519-only (`TLS_CHACHA20_POLY1305_SHA256` / `TLS_AES_128_GCM_SHA256`) to offering hybrid `X25519MLKEM768` + `X25519` key shares and `TLS_AES_256_GCM_SHA384` (the negotiated group is not recorded in `results.json`). Consequently, the `https-fresh` rows below are **not like-for-like** across Wave 10 and Wave 11 (Go's `https-fresh` also dropped `-44.93%` and Node.js dropped `-30.35%`, and Node.js switched from ChaCha20-Poly1305 to AES-256-GCM while Alien and Go recorded ChaCha20-Poly1305 in both). These are cross-run differences, not isolated effects of any one compiler, runtime, or protocol change. Percentages use the underlying JSON precision before rounding converted units for display.
 
-| Metric | Before `11bace21` | After `9a9203902` | Change |
+| Metric | Wave 10 (`9a9203902`) | Wave 11 (`b429e9642`) | Change vs Wave 10 |
 | --- | ---: | ---: | ---: |
-| `https` req/s | 172,153.17 | 206,427.88 | +19.91% |
-| `https` server CPU (µs/req) | 18.79 | 14.26 | -24.11% |
-| `https-fresh` req/s | 355.80 | 2,563.85 | +620.59% |
-| `https-fresh` server CPU (µs/req) | 4,549.48 | 562.09 | -87.64% |
-| `https-fresh` server CPU (ms/sample) | 1,164.67 | 143.89 | -87.64% |
-| `grpc-tls` req/s | 25,652.92 | 49,934.96 | +94.66% |
-| `grpc-tls` server CPU (µs/req) | 71.18 | 51.14 | -28.15% |
-| `grpc-h2c` req/s | 46,974.72 | 61,001.20 | +29.86% |
-| `grpc-h2c` server CPU (µs/req) | 46.85 | 42.98 | -8.26% |
-| `raft` commits/s | 10,188.04 | 71,268.23 | +599.53% |
-| `raft` CPU (µs/commit) | 173.49 | 27.61 | -84.09% |
-| `scale-100k` spawn to ready (ms) | 178.04 | 163.37 | -8.24% |
-| `scale-100k` release to sum (ms) | 81.87 | 79.12 | -3.36% |
-| `scale-250k` spawn to ready (ms) | 326.28 | 305.24 | -6.45% |
-| `scale-250k` release to sum (ms) | 228.99 | 203.26 | -11.24% |
-| `scale-500k` spawn to ready (ms) | 462.12 | 548.40 | +18.67% |
-| `scale-500k` release to sum (ms) | 384.91 | 408.37 | +6.10% |
-| HTTP/3 GETs/s | 8,029.01 | 8,070.12 | +0.51% |
-| HTTP/3 8 KiB echoes/s | 1,377.35 | 1,985.64 | +44.16% |
-| SentTree ACK depth 128 (ms) | 1.38 | 0.27 | -80.65% |
-| SentTree ACK depth 512 (ms) | 1.33 | 0.55 | -58.84% |
-| SentTree ACK depth 2,048 (ms) | 2.88 | 2.56 | -10.99% |
-| SentTree ACK depth 8,192 (ms) | 14.20 | 14.41 | +1.49% |
-
-Percentages use the underlying JSON precision, before rounding converted units for display.
+| `https` req/s | 206,427.88 | 183,055.27 | -11.32% |
+| `https` server CPU (µs/req) | 14.26 | 13.80 | -3.25% |
+| `https-fresh` req/s *(not like-for-like: default client ClientHello changed in `b3dbaf3d0`)* | 2,563.85 | 1,682.19 | -34.39% |
+| `https-fresh` server CPU (µs/req) *(not like-for-like)* | 562.09 | 1,006.80 | +79.12% |
+| `https-fresh` server CPU (ms/sample) *(not like-for-like)* | 143.89 | 257.74 | +79.12% |
+| `grpc-tls` req/s | 49,934.96 | 99,443.60 | +99.15% |
+| `grpc-tls` server CPU (µs/req) | 51.14 | 32.88 | -35.72% |
+| `grpc-h2c` req/s | 61,001.20 | 116,284.00 | +90.63% |
+| `grpc-h2c` server CPU (µs/req) | 42.98 | 28.10 | -34.62% |
+| `raft` commits/s | 71,268.23 | 45,977.94 | -35.49% |
+| `raft` CPU (µs/commit) | 27.61 | 43.12 | +56.15% |
+| `scale-100k` spawn to ready (ms) | 163.37 | 177.71 | +8.78% |
+| `scale-100k` release to sum (ms) | 79.12 | 83.36 | +5.35% |
+| `scale-100k` KiB/actor | 1.86 | 1.80 | -3.21% |
+| `scale-250k` spawn to ready (ms) | 305.24 | 360.18 | +18.00% |
+| `scale-250k` release to sum (ms) | 203.26 | 235.59 | +15.91% |
+| `scale-250k` KiB/actor | 1.73 | 1.67 | -3.57% |
+| `scale-500k` spawn to ready (ms) | 548.40 | 575.80 | +5.00% |
+| `scale-500k` release to sum (ms) | 408.37 | 369.37 | -9.55% |
+| `scale-500k` KiB/actor | 1.65 | 1.59 | -3.55% |
+| HTTP/3 GET req/s | 8,070.12 | 9,343.59 | +15.78% |
+| HTTP/3 8 KiB echo req/s | 1,985.64 | 3,379.40 | +70.19% |
+| SentTree ACK depth 128 (ms) | 0.27 | 0.21 | -20.38% |
+| SentTree ACK depth 512 (ms) | 0.55 | 0.48 | -12.30% |
+| SentTree ACK depth 2,048 (ms) | 2.56 | 2.24 | -12.55% |
+| SentTree ACK depth 8,192 (ms) | 14.41 | 13.14 | -8.85% |
