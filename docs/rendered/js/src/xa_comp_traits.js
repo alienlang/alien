@@ -2514,21 +2514,26 @@ function xaTrTraitMeta(tlow, ctx) {
 }
 
 /**
- * Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
- * contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
- * trait another unit declares still publishes its impl in its own isolated interface pass.
+ * Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+ * read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
  */
-function xaTrImplMeta(f, tlow, tylow) {
-  const ms = ((tylow === null) ? null : xaTrImplMetaMethods(tail(tail(f)), tlow, tylow, null));
+function xaTrImplMeta(f, tlow, tylow, bp) {
+  const ms = (
+    (tylow === null)
+      ? null
+      : xaTrImplMetaMethods((al_truthy(bp) ? tail(tail(tail(f))) : tail(tail(f))), tlow, tylow, bp, null)
+  );
   if ((ms === null)) {
     return null;
+  } else if (al_truthy(bp)) {
+    return [sym("__xa_impl_meta"), tlow, tylow, ms, xaTrBimplCons(bp, null)];
   } else {
     return [sym("__xa_impl_meta"), tlow, tylow, ms];
   }
 }
 
 /** Collects the `(<method> <mangled>)` pairs of the methods one impl block defines. */
-function xaTrImplMetaMethods(ds, tlow, tylow, acc) {
+function xaTrImplMetaMethods(ds, tlow, tylow, bp, acc) {
   if ((pairp(ds) === null)) {
     return reverse(acc);
   } else {
@@ -2542,7 +2547,14 @@ function xaTrImplMetaMethods(ds, tlow, tylow, acc) {
         ? xaTrBaseName(stringDowncase(al_str(nth(1n, d))))
         : null
     );
-    return xaTrImplMetaMethods(tail(ds), tlow, tylow, ((nm === null) ? acc : cons([nm, xaTrImplName(tlow, tylow, nm)], acc)));
+    return xaTrImplMetaMethods(tail(ds), tlow, tylow, bp, (
+      (nm === null)
+        ? acc
+        : cons(
+          [nm, (al_truthy(bp) ? xaTrBimplName(tlow, xaTrZenc(tylow), nm) : xaTrImplName(tlow, tylow, nm))],
+          acc
+        )
+    ));
   }
 }
 
@@ -2560,11 +2572,10 @@ function xaTrMetasLoop(forms, ctx, acc) {
       const hn = stringDowncase(al_str(head(f)));
       const hdr = nth(1n, f);
       const hok = (pairp(hdr) && symbolp(head(hdr)));
-      const tlow = (al_truthy(hok) ? stringDowncase(al_str(head(hdr))) : null);
       if ((al_equal(hn, "trait") && al_truthy(hok))) {
-        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(tlow, ctx), acc));
-      } else if ((al_equal(hn, "impl") && al_truthy(hok) && pairp(tail(hdr)))) {
-        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrImplMeta(f, tlow, xaTrTyname(nth(1n, hdr))), acc));
+        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(stringDowncase(al_str(head(hdr))), ctx), acc));
+      } else if (al_equal(hn, "impl")) {
+        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrImplAnyMeta(f, hdr), acc));
       } else {
         return xaTrMetasLoop(tail(forms), ctx, acc);
       }
@@ -2662,12 +2673,12 @@ function xaTrSeedMethods(ms, tp, acc) {
 }
 
 /**
- * Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
- * name a plain type, so the mangled component is that name's own z-encoding.
+ * Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+ * plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
  */
 function xaTrSeedImpl(f, ctx) {
   const trhit = xaAvlGet(("t:" + nth(1n, f)), ctx);
-  if ((trhit === null)) {
+  if (((trhit === null) || al_equal(xaListLen(f), 5n))) {
     return ctx;
   } else {
     return xaTrRegImplMethods(nth(2n, tail(trhit)), nth(1n, f), nth(2n, f), xaTrZenc(nth(2n, f)), xaAvlPut(("i:" + (nth(1n, f) + ("|" + nth(2n, f)))), nth(2n, f), ctx));
@@ -2840,14 +2851,26 @@ function xaTrValidMetaP(m) {
     return (
       al_truthy(xaProperListP(m))
         ? (
-          al_equal(xaListLen(m), 4n)
+          (xaListLen(m) >= 4n)
             ? (
-              al_truthy(xaTrMetaStrP(nth(1n, m)))
+              (xaListLen(m) <= 5n)
                 ? (
-                  al_truthy(xaTrMetaStrP(nth(2n, m)))
+                  al_truthy(xaTrMetaStrP(nth(1n, m)))
                     ? (
-                      pairp(nth(3n, m))
-                        ? (al_truthy(xaProperListP(nth(3n, m))) ? xaTrValidImplMethodsP(nth(3n, m)) : null)
+                      al_truthy(xaTrMetaStrP(nth(2n, m)))
+                        ? (
+                          pairp(nth(3n, m))
+                            ? (
+                              al_truthy(xaProperListP(nth(3n, m)))
+                                ? (
+                                  al_truthy(xaTrValidImplMethodsP(nth(3n, m)))
+                                    ? (al_equal(xaListLen(m), 4n) ? true : xaTrValidImplConsP(nth(4n, m)))
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
                         : null
                     )
                     : null

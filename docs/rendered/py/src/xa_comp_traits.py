@@ -2048,18 +2048,23 @@ def xa_tr_trait_meta(tlow, ctx):
         else:
             return xa_append_fast(base, [sup])
 
-# Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
-# contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
-# trait another unit declares still publishes its impl in its own isolated interface pass.
-def xa_tr_impl_meta(f, tlow, tylow):
-    ms = (None if (tylow is None) else xa_tr_impl_meta_methods(tail(tail(f)), tlow, tylow, None))
+# Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+# read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
+def xa_tr_impl_meta(f, tlow, tylow, bp):
+    ms = (
+        None
+        if (tylow is None)
+        else xa_tr_impl_meta_methods((tail(tail(tail(f))) if al_truthy(bp) else tail(tail(f))), tlow, tylow, bp, None)
+    )
     if (ms is None):
         return None
+    elif al_truthy(bp):
+        return [sym("__xa_impl_meta"), tlow, tylow, ms, xa_tr_bimpl_cons(bp, None)]
     else:
         return [sym("__xa_impl_meta"), tlow, tylow, ms]
 
 # Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-def xa_tr_impl_meta_methods(ds, tlow, tylow, acc):
+def xa_tr_impl_meta_methods(ds, tlow, tylow, bp, acc):
     if (pairp(ds) is None):
         return reverse(acc)
     else:
@@ -2073,7 +2078,21 @@ def xa_tr_impl_meta_methods(ds, tlow, tylow, acc):
                 al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun")))
             else None
         )
-        return xa_tr_impl_meta_methods(tail(ds), tlow, tylow, (acc if (nm is None) else cons([nm, xa_tr_impl_name(tlow, tylow, nm)], acc)))
+        return xa_tr_impl_meta_methods(tail(ds), tlow, tylow, bp, (
+            acc
+            if (nm is None)
+            else cons(
+                [
+                    nm,
+                    (
+                        xa_tr_bimpl_name(tlow, xa_tr_zenc(tylow), nm)
+                        if al_truthy(bp)
+                        else xa_tr_impl_name(tlow, tylow, nm)
+                    )
+                ],
+                acc
+            )
+        ))
 
 # Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
 # or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
@@ -2087,11 +2106,10 @@ def xa_tr_metas_loop(forms, ctx, acc):
             hn = string_downcase(str(head(f)))
             hdr = nth(1, f)
             hok = (pairp(hdr) and symbolp(head(hdr)))
-            tlow = (string_downcase(str(head(hdr))) if al_truthy(hok) else None)
             if (al_equal(hn, "trait") and al_truthy(hok)):
-                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_trait_meta(tlow, ctx), acc))
-            elif (al_equal(hn, "impl") and al_truthy(hok) and pairp(tail(hdr))):
-                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_impl_meta(f, tlow, xa_tr_tyname(nth(1, hdr))), acc))
+                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_trait_meta(string_downcase(str(head(hdr))), ctx), acc))
+            elif al_equal(hn, "impl"):
+                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_impl_any_meta(f, hdr), acc))
             else:
                 return xa_tr_metas_loop(tail(forms), ctx, acc)
         else:
@@ -2165,11 +2183,11 @@ def xa_tr_seed_methods(ms, tp, acc):
             acc
         ))
 
-# Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
-# name a plain type, so the mangled component is that name's own z-encoding.
+# Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+# plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
 def xa_tr_seed_impl(f, ctx):
     trhit = xa_avl_get(("t:" + nth(1, f)), ctx)
-    if (trhit is None):
+    if ((trhit is None) or al_equal(xa_list_len(f), 5)):
         return ctx
     else:
         return xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(("i:" + (nth(1, f) + ("|" + nth(2, f)))), nth(2, f), ctx))
@@ -2321,17 +2339,29 @@ def xa_tr_valid_meta_p(m):
                 (
                     (
                         (
-                            (xa_tr_valid_impl_methods_p(nth(3, m)) if al_truthy(xa_proper_list_p(nth(3, m))) else None)
-                            if pairp(nth(3, m))
+                            (
+                                (
+                                    (
+                                        (True if al_equal(xa_list_len(m), 4) else xa_tr_valid_impl_cons_p(nth(4, m)))
+                                        if al_truthy(xa_tr_valid_impl_methods_p(nth(3, m)))
+                                        else None
+                                    )
+                                    if al_truthy(xa_proper_list_p(nth(3, m)))
+                                    else None
+                                )
+                                if pairp(nth(3, m))
+                                else None
+                            )
+                            if al_truthy(xa_tr_meta_str_p(nth(2, m)))
                             else None
                         )
-                        if al_truthy(xa_tr_meta_str_p(nth(2, m)))
+                        if al_truthy(xa_tr_meta_str_p(nth(1, m)))
                         else None
                     )
-                    if al_truthy(xa_tr_meta_str_p(nth(1, m)))
+                    if (xa_list_len(m) <= 5)
                     else None
                 )
-                if al_equal(xa_list_len(m), 4)
+                if (xa_list_len(m) >= 4)
                 else None
             )
             if al_truthy(xa_proper_list_p(m))
