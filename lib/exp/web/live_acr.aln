@@ -273,6 +273,9 @@
   ;;   st[1 + (2 + 4k + f) * cap + s]   shard column k, field f: 0 last-sent, 1 gap-pending, 2 gap-target, 3 gap-adv
   ;; spids holds slot s's subscriber PID, CdcIx maps sid -> slot and shard -> column, and xls keeps last-sent
   ;; baselines that a resync acked for a shard no commit or sweep has opened a column for yet.
+  ;; Room for kc >= nk columns is allocated, doubling up to max-cols (columns nk..kc-1 stay zero), so opening shards
+  ;; costs amortized O(n) and the table never outgrows the i64-vec limit. With every column in use, the oldest column
+  ;; is evicted: its nonzero last-sent values move to xls, so a returning shard resumes from them.
 
   ;; Commit-atomic CDC batch emitted once per committed database transaction on a shard.
   (struct DbCommitBatch
@@ -299,14 +302,18 @@
     (CdcSweep (shard i64) (head-tx i64))
     (CdcStop))
 
-  ;; Immutable broker index rebuilt only on membership or shard-set changes, never on the per-commit hot path.
+  ;; Immutable broker index rebuilt only on membership or shard-set changes, never on the per-commit hot path: nk
+  ;; columns in use out of kc allocated, cols maps column -> shard, and nxt is the next column to evict.
   (struct CdcIx
     (idx (map i64 i64))
     (shs (map i64 i64))
     (xls (map i64 (map i64 i64)))
     (n i64)
     (cap i64)
-    (nk i64))
+    (nk i64)
+    (kc i64)
+    (cols (map i64 i64))
+    (nxt i64))
 
   ;; Index of field f of shard column k for slot s in a table of capacity cap.
   (def- col-at ((cap i64) (k i64) (f i64) (s i64)) -> i64
@@ -450,7 +457,9 @@
                 (idx1 (if (fx= s last) idx0 (put idx0 sid-l s)))
                 (xls (cdcix-xls ix))
                 (xls1 (if (fx= (len xls) 0) xls (xls-forget (map-keys xls) sid-s xls))))
-           (cdc-reap s (make-cdcix idx1 (cdcix-shs ix) xls1 last cap (cdcix-nk ix)) s2 p1))))))
+           (cdc-reap s (make-cdcix idx1 (cdcix-shs ix) xls1 last cap (cdcix-nk ix) (cdcix-kc ix) (cdcix-cols ix)
+                         (cdcix-nxt ix))
+             s2 p1))))))
 
   ;; Seed a new shard column's last-sent baselines from resync acks recorded in xls before the column existed.
   (def- col-seed ((ks (list i64)) (m (map i64 i64)) (idx (map i64 i64)) (cap i64) (k i64) (st !i64-vec)) -> !i64-vec
@@ -460,19 +469,64 @@
         (col-seed (cdr ks) m idx cap k
           (if (fx< slot 0) st (i64-vec-set st (col-at cap k 0 slot) (get-or m (car ks) 0)))))))
 
-  ;; Open a zeroed column for shard sh (seeded from xls) and continue with a publish (b) or sweep (head-tx).
+  ;; Most shard columns a table holds: at the 1,024-slot cap, 1 + (2 + 4 * 8191) * 1024 entries is the largest table
+  ;; within the 2^25-element i64-vec limit, so neither subscriber nor column growth can fail to allocate.
+  (def- max-cols () -> i64 8191)
+
+  ;; Column capacity after kc: doubling from 4 up to max-cols, so opening k shard columns relayouts the table
+  ;; O(log k) times instead of once per column.
+  (def- grow-cols ((kc i64)) -> i64
+    (let ((k2 (if (fx< kc 2) 4 (fx* kc 2))))
+      (if (fx> k2 (max-cols)) (max-cols) k2)))
+
+  ;; Seed column k (the next free one, or a just-evicted zeroed one) for shard sh from its xls baselines, index it,
+  ;; and continue with the publish (b) or sweep (head-tx) that needed it.
+  (def- cdc-assign-col ((sh i64) (k i64) (b (? DbCommitBatch)) (head-tx i64) (ix CdcIx) (st !i64-vec)
+                        (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
+    (let* ((pend (get-or (cdcix-xls ix) sh (map)))
+           ((s1 !i64-vec) (col-seed (map-keys pend) pend (cdcix-idx ix) (cdcix-cap ix) k st))
+           (nk (cdcix-nk ix))
+           (ix1 (make-cdcix (cdcix-idx ix) (put (cdcix-shs ix) sh k) (del (cdcix-xls ix) sh) (cdcix-n ix) (cdcix-cap ix)
+                  (if (fx= k nk) (fx+ k 1) nk) (cdcix-kc ix) (put (cdcix-cols ix) k sh) (cdcix-nxt ix))))
+      (if (null b)
+        (sweep 0 k sh head-tx ix1 s1 spids)
+        (fanout 0 k b (CdcBatch b) ix1 s1 spids))))
+
+  ;; Index after evicting column v: its shard leaves the column map, the shard's nonzero last-sent baselines m move
+  ;; into xls, and the eviction pointer advances.
+  (def- evicted-ix ((ix CdcIx) (v i64) (m (map i64 i64))) -> CdcIx
+    (let ((osh (get-or (cdcix-cols ix) v -1)))
+      (make-cdcix (cdcix-idx ix) (del (cdcix-shs ix) osh) (if (fx= (len m) 0) (cdcix-xls ix) (put (cdcix-xls ix) osh m))
+        (cdcix-n ix) (cdcix-cap ix) (cdcix-nk ix) (cdcix-kc ix) (del (cdcix-cols ix) v)
+        (fxmod (fx+ v 1) (cdcix-kc ix)))))
+
+  ;; Evict column v for shard sh: zero slots [s, n) of the column while collecting their nonzero last-sent values in m
+  ;; (sid -> ls). A returning shard is seeded from them exactly like a pre-column resync ack; only gap bookkeeping is
+  ;; dropped, so a subscriber still behind is gapped again on its next commit or sweep. Then assign the column.
+  (def- evict-loop ((s i64) (v i64) (m (map i64 i64)) (sh i64) (b (? DbCommitBatch)) (head-tx i64) (ix CdcIx)
+                    (st !i64-vec) (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
+    (if (fx>= s (cdcix-n ix))
+      (cdc-assign-col sh v b head-tx (evicted-ix ix v m) st spids)
+      (let* ((cap (cdcix-cap ix))
+             (i-ls (col-at cap v 0 s))
+             (ls (i64-vec-ref st i-ls))
+             (m1 (if (fx> ls 0) (put m (i64-vec-ref st (fx+ 1 s)) ls) m))
+             ((s1 !i64-vec) (set-gap (i64-vec-set st i-ls 0) cap i-ls 0 0 0)))
+        (evict-loop (fx+ s 1) v m1 sh b head-tx ix s1 spids))))
+
+  ;; Open a column for shard sh and continue with a publish (b) or sweep (head-tx): the next free column, else one
+  ;; added by doubling the column capacity (one relayout), else the oldest column, evicted to xls.
   (def- cdc-open-col ((sh i64) (b (? DbCommitBatch)) (head-tx i64) (ix CdcIx) (st !i64-vec)
                       (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
-    (let* ((n (cdcix-n ix))
-           (cap (cdcix-cap ix))
-           (k (cdcix-nk ix))
-           (pend (get-or (cdcix-xls ix) sh (map)))
-           ((s1 !i64-vec) (st-relayout st n cap k cap (fx+ k 1)))
-           ((s2 !i64-vec) (col-seed (map-keys pend) pend (cdcix-idx ix) cap k s1))
-           (ix1 (make-cdcix (cdcix-idx ix) (put (cdcix-shs ix) sh k) (del (cdcix-xls ix) sh) n cap (fx+ k 1))))
-      (if (null b)
-        (sweep 0 k sh head-tx ix1 s2 spids)
-        (fanout 0 k b (CdcBatch b) ix1 s2 spids))))
+    (let ((nk (cdcix-nk ix))
+          (kc (cdcix-kc ix)))
+      (cond
+        ((fx< nk kc) (cdc-assign-col sh nk b head-tx ix st spids))
+        ((fx< kc (max-cols))
+         (let* ((kc1 (grow-cols kc))
+                ((s1 !i64-vec) (st-relayout st (cdcix-n ix) (cdcix-cap ix) nk (cdcix-cap ix) kc1)))
+           (cdc-assign-col sh nk b head-tx (cdcix-with-kc ix kc1) s1 spids)))
+        (t (evict-loop 0 (cdcix-nxt ix) (map) sh b head-tx ix st spids)))))
 
   ;; Register a new subscriber in dense slot n (growing capacity by doubling up to 1024) and resume the loop.
   (def- cdc-add ((sid i64) (spid (pid CdcEvent)) (cr0 i64) (ix CdcIx) (st !i64-vec)
@@ -482,12 +536,12 @@
           (nk (cdcix-nk ix)))
       (if (fx>= n cap)
         (let* ((cap1 (if (fx> (fx* cap 2) 1024) 1024 (fx* cap 2)))
-               ((s1 !i64-vec) (st-relayout st n cap nk cap1 nk)))
-          (cdc-add sid spid cr0 (make-cdcix (cdcix-idx ix) (cdcix-shs ix) (cdcix-xls ix) n cap1 nk) s1 spids))
+               ((s1 !i64-vec) (st-relayout st n cap nk cap1 (cdcix-kc ix))))
+          (cdc-add sid spid cr0 (cdcix-with-cap ix cap1) s1 spids))
         (let* (((s1 !i64-vec) (i64-vec-set st (fx+ 1 n) sid))
                ((s2 !i64-vec) (i64-vec-set s1 (fx+ (fx+ 1 cap) n) cr0))
                (p1 (if (fx< n (pvec-len spids)) (pvec-set spids n spid) (pvec-push spids spid))))
-          (cdc-loop (make-cdcix (put (cdcix-idx ix) sid n) (cdcix-shs ix) (cdcix-xls ix) (fx+ n 1) cap nk) s2 p1)))))
+          (cdc-loop (cdcix-with-n (cdcix-with-idx ix (put (cdcix-idx ix) sid n)) (fx+ n 1)) s2 p1)))))
 
   ;; Caller-authenticated snapshot resync ack: fast-forwards last-sent, clears the gap once snap-tx reaches the
   ;; target, and immediately re-advertises CdcGap(sh, ls1, gt) for a stale snapshot (stale/duplicate ack safe).
@@ -500,8 +554,7 @@
         (let* ((xls (cdcix-xls ix))
                (m (get-or xls sh (map)))
                (ls (get-or m sid 0))
-               (ix1 (make-cdcix (cdcix-idx ix) (cdcix-shs ix) (put xls sh (put m sid (if (fx> snap-tx ls) snap-tx ls)))
-                      (cdcix-n ix) cap (cdcix-nk ix))))
+               (ix1 (cdcix-with-xls ix (put xls sh (put m sid (if (fx> snap-tx ls) snap-tx ls))))))
           (cdc-loop ix1 st spids))
         (let* ((i-ls (col-at cap k 0 slot))
                (ls (i64-vec-ref st i-ls))
@@ -567,7 +620,7 @@
   (def- cdc-init () -> bool (!actors !try)
     (let* (((st !i64-vec) (i64-vec-make (st-size 16 0) 0))
            ((sp (pvec (? (pid CdcEvent)))) (pvec-empty)))
-      (cdc-loop (make-cdcix (map) (map) (map) 0 16 0) st sp)))
+      (cdc-loop (make-cdcix (map) (map) (map) 0 16 0 0 (map) 0) st sp)))
 
   ;; Start the CdcBroker actor.
   (def cdc-broker-start () -> (pid CdcCmd) (!actors !try)
