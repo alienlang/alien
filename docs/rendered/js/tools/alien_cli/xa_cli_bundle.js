@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 57 effectful]
+// [Alien pure view (js) | 160 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -245,10 +245,13 @@ function xacMacroCacheEnabledP(opts) {
   return (
     al_bool((!(al_truthy((opts.get("no-macro-cache") ?? null))))) &&
     (
-      al_bool((!(al_equal(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1")))) &&
+      al_bool((!(al_equal(xacGetenv("NO_CACHE"), "1")))) &&
       (
-        al_bool((!(al_equal(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1")))) &&
-        al_bool((!(al_equal(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+        al_bool((!(al_equal(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1")))) &&
+        (
+          al_bool((!(al_equal(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1")))) &&
+          al_bool((!(al_equal(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+        )
       )
     )
   );
@@ -266,14 +269,19 @@ function xacMacroCacheEnv(name) {
   }
 }
 
-/** Select an absolute cache path and whether its managed immediate parent may be created. */
+/**
+ * Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+ * Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+ * Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+ * `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
+ */
 // local
-/** @caps (!fs-ro !exec !try) @returns {unknown} */
-function xacMacroCacheRoot() {
+/** @caps (!fs-ro !exec !try) @returns {readonly unknown[]} */
+function xacMacroCacheRoots() {
   const direct = xacMacroCacheEnv("ALIEN_MACRO_CACHE");
   if (al_truthy(direct)) {
     if (al_truthy(xacAbsPathP(direct))) {
-      return cons(direct, null);
+      return [cons(direct, null)];
     } else {
       return null;
     }
@@ -281,21 +289,27 @@ function xacMacroCacheRoot() {
     const derived = xacMacroCacheEnv("ALIEN_DERIVED_CACHE");
     if (al_truthy(derived)) {
       if (al_truthy(xacAbsPathP(derived))) {
-        return cons(xacPathJoin(derived, "macros"), true);
+        return [cons(xacPathJoin(derived, "macros"), true)];
       } else {
         return null;
       }
     } else {
       const xdg = xacMacroCacheEnv("XDG_CACHE_HOME");
       if (al_truthy(xacAbsPathP(xdg))) {
-        return cons(xacPathJoin(xdg, "alien-macros"), null);
+        return [cons(xacPathJoin(xdg, "alien-macros"), null)];
       } else {
         const home = xacMacroCacheEnv("HOME");
-        if (al_truthy(xacAbsPathP(home))) {
-          return cons(xacPathJoin(home, ".cache/alien-macros"), true);
-        } else {
-          return null;
-        }
+        const rt = xacMacroCacheEnv("XDG_RUNTIME_DIR");
+        const c2 = (al_truthy(xacAbsPathP(rt)) ? [cons(xacPathJoin(rt, "alien-macros"), null)] : null);
+        const c1 = (
+          al_truthy(xacAbsPathP(home))
+            ? cons(
+              cons(xacPathJoin(home, ".cache/alien-macros"), true),
+              cons(cons(xacPathJoin(home, ".alien-macros"), null), c2)
+            )
+            : c2
+        );
+        return c1;
       }
     }
   }
@@ -416,24 +430,39 @@ function xacMacroEnsureDir(dir, segs, makeParent) {
   }
 }
 
+/** Try each `(abs-path . make-parent)` candidate in order until one passes every safety check. */
+// local
+/** @param {readonly unknown[]} roots @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacMacroTryRoots(roots) {
+  if ((roots === null)) {
+    return null;
+  } else {
+    const root = head(roots);
+    const abs_2 = head(root);
+    const segs = xacSplitPathSegs(abs_2);
+    const ready = (
+      (al_truthy(segs) &&
+        (!al_truthy(xacHasBadPathCtrlP(abs_2))) &&
+        (!al_truthy(xacHasDotSegP(segs))))
+        ? xacMacroEnsureDir(("/" + stringJoin(segs, "/")), segs, tail(root))
+        : null
+    );
+    if (al_truthy(ready)) {
+      return ready;
+    } else {
+      return xacMacroTryRoots(tail(roots));
+    }
+  }
+}
+
 /** Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently. */
 // local
 /** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {unknown} */
 function xacMacroCacheDir(opts) {
-  if ((!al_truthy(xacMacroCacheEnabledP(opts)))) {
-    return null;
+  if ((al_truthy(xacMacroCacheEnabledP(opts)) && al_truthy(xacMacroCacheDacP()))) {
+    return xacMacroTryRoots(xacMacroCacheRoots());
   } else {
-    const root = xacMacroCacheRoot();
-    const abs_2 = (al_truthy(root) ? head(root) : null);
-    const segs = (al_truthy(abs_2) ? xacSplitPathSegs(abs_2) : null);
-    if ((al_truthy(segs) &&
-      (!al_truthy(xacHasBadPathCtrlP(abs_2))) &&
-      (!al_truthy(xacHasDotSegP(segs))) &&
-      al_truthy(xacMacroCacheDacP()))) {
-      return xacMacroEnsureDir(("/" + stringJoin(segs, "/")), segs, tail(root));
-    } else {
-      return null;
-    }
+    return null;
   }
 }
 
@@ -628,7 +657,10 @@ function xacMacroCompilerDigest(dir, path, size) {
   }
 }
 
-/** Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching. */
+/**
+ * Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+ * Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
+ */
 // local
 /** @param {XacOpts} opts @param {string} compiler @caps (!fs !exec !try) @returns {unknown} */
 function xacMacroContext(opts, compiler) {
@@ -636,8 +668,9 @@ function xacMacroContext(opts, compiler) {
   const path = (al_truthy(dir) ? xacRealpath(compiler) : null);
   const st = (al_truthy(path) ? xacTryStat(path) : null);
   const digest = (al_truthy(xacStatRegularP(st)) ? xacMacroCompilerDigest(dir, path, head(st)) : null);
+  const mode = (al_truthy((opts.get("acr") ?? null)) ? "acr" : "stock");
   if ((al_truthy(digest) && al_equal(st, xacTryStat(path)))) {
-    return cons(dir, formatSexp([path, st, digest]));
+    return cons(dir, formatSexp([path, st, digest, mode]));
   } else {
     return null;
   }

@@ -15,6 +15,7 @@
 (import exp.mvc.migrate :as mig)
 (import exp.mvc.model :as mdl)
 (import exp.mvc.router :as routes)
+(import exp.mvc.session :as sess)
 (import exp.mvc.stream :as stream)
 (import exp.mvc.test_acr :as http)
 (import exp.mvc.types :as mvc)
@@ -273,13 +274,19 @@
         (check "effective DELETE retains authenticated user" (equal (http/httpreply-body deleted) "DELETE:77"))
         (http/httpreply-client deleted)))))
 
+;; Sign a fixture JWT for audience aud, valid for 90 s.
+(def- fixture-jwt ((key str) (aud str)) -> str (!io !fs-ro)
+  (let* ((now (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000)))
+         (claims (cat "\",\"sub\":\"test-principal\",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 90)) "}")))
+    (must "sign fixture JWT" (jwt/jwt-sign-hs256 key (cat "{\"iss\":\"fixture-issuer\",\"aud\":\"" aud claims)))))
+
 ;; Verify bearer-only API admission, JWT validation, and the model's exact exposed JSON fields.
 (def- bearer-api ((c http/MvcHttpClient)) -> bool (!io !fs-ro)
   (let* ((now (fx+ (srv/web-wall-clock-offset-s) (fx/ (net/acr-monotonic-ns) 1000000000)))
          (claims (cat "\",\"sub\":\"test-principal\",\"iat\":" (str now) ",\"exp\":" (str (fx+ now 90)) "}"))
          (prefix "{\"iss\":\"fixture-issuer\",\"aud\":\"")
          (payload (cat prefix "fixture-audience" claims))
-         (token (must "sign fixture JWT" (jwt/jwt-sign-hs256 (jwt-key) payload)))
+         (token (fixture-jwt (jwt-key) "fixture-audience"))
          (other (must "sign with other key" (jwt/jwt-sign-hs256 "different-integration-test-key-32-bytes" payload)))
          (bad-aud (must "sign with other audience" (jwt/jwt-sign-hs256 (jwt-key) (cat prefix "other" claims))))
          (hs (list (cons "Content-Type" "application/json") (cons "Origin" "https://other.invalid")))
@@ -386,12 +393,178 @@
                (_ (net/acr-tcp-close fd)))
           (match out ((res/Ok ok) ok) ((res/Err message) (error message))))))))
 
+;; Read from fd until EOF (t) or the deadline passes (nil), accumulating every byte received.
+(def- read-to-eof ((fd i64) (acc str) (until i64)) -> (pair str bool) !io
+  (let ((left (fx/ (fx- until (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= left 0) (cons acc nil)
+      (let ((chunk (net/acr-tcp-read-opt fd 65536 left)))
+        (cond ((null chunk) (cons acc nil)) ((equal chunk "") (cons acc t)) (t (read-to-eof fd (cat acc chunk) until)))))))
+
+;; Send raw (possibly pipelined) HTTP/1.1 bytes on one fresh connection; return everything read until EOF.
+(def- raw-exchange ((h app/MvcAppHandle) (wire str)) -> (pair str bool) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 1000)))
+    (if (null fd) (cons "" nil)
+      (let* ((_w (net/acr-tcp-write-opt fd wire 1000)) (out (read-to-eof fd "" (fx+ (net/acr-monotonic-ns) 3000000000))))
+        (net/acr-tcp-close fd)
+        out))))
+
+;; Occurrences of needle in s at or after i.
+(def- count-from ((s str) (needle str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-from s needle (fx+ j 1) (fx+ n 1)))))
+
+;; One request head on the app's canonical Host, with extra raw header lines.
+(def- wire-req ((h app/MvcAppHandle) (method str) (path str) (extra str)) -> str
+  (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str (app/mvc-app-port h)) "\r\n" extra "\r\n"))
+
+;; HTTP/1.1 keep-alive: pipelined requests on one socket are answered in order, the connection persists until the
+;; client asks to close, a fully read body keeps it, and anything that leaves request bytes unread (or is a framing
+;; error, or HTTP/1.0 without keep-alive) closes it so unread bytes can never be parsed as a smuggled request.
+(def- keep-alive-wire ((h app/MvcAppHandle)) -> bool (!io !fs-ro)
+  (let* ((script (wire-req h "GET" "/static/fixture.js" ""))
+         (closing (wire-req h "GET" "/static/fixture.js" "Connection: close\r\n"))
+         (two (raw-exchange h (cat script closing)))
+         (smuggled (wire-req h "GET" "/static/fixture.js" ""))
+         (early (raw-exchange h (cat (wire-req h "POST" "/api/entry" (cat "Content-Length: " (str (len smuggled)) "\r\n")) smuggled)))
+         (body "{\"title\":\"keep-alive\"}")
+         (api (wire-req h "POST" "/api/entry" (cat "Authorization: Bearer " (fixture-jwt (jwt-key) "fixture-audience")
+                                                "\r\nContent-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n")))
+         (consumed (raw-exchange h (cat api body closing)))
+         (bad (raw-exchange h (cat script "BROKEN\r\n\r\n" script)))
+         (old (raw-exchange h (cat "GET /static/fixture.js HTTP/1.0\r\nHost: 127.0.0.1:" (str (app/mvc-app-port h)) "\r\n\r\n" script))))
+    (check "pipelined keep-alive requests answered in order, then closed on request"
+      (and (cdr two) (fx= (count-from (car two) "HTTP/1.1 200 OK\r\n" 0 0) 2)
+           (fx= (count-from (car two) "connection: keep-alive\r\n" 0 0) 1) (fx= (count-from (car two) "connection: close\r\n" 0 0) 1)
+           (fx< (string-find (car two) "connection: keep-alive\r\n" 0) (string-find (car two) "connection: close\r\n" 0))))
+    (check "rejection before reading an announced body closes without parsing the body as a request"
+      (and (cdr early) (fx= (count-from (car early) "HTTP/1.1 " 0 0) 1) (string-eq-at (car early) 0 "HTTP/1.1 401 ")
+           (contains (car early) "connection: close\r\n")))
+    (check "a fully read body keeps the connection for the next pipelined request"
+      (and (cdr consumed) (string-eq-at (car consumed) 0 "HTTP/1.1 201 ")
+           (fx= (count-from (car consumed) "HTTP/1.1 " 0 0) 2) (contains (car consumed) "HTTP/1.1 200 OK\r\n")))
+    (check "a framing error closes the connection and drops the rest of the pipeline"
+      (and (cdr bad) (fx= (count-from (car bad) "HTTP/1.1 " 0 0) 2) (contains (car bad) "HTTP/1.1 400 ")
+           (fx= (count-from (car bad) "HTTP/1.1 200 OK\r\n" 0 0) 1)))
+    (check "HTTP/1.0 without keep-alive closes after one response"
+      (and (cdr old) (fx= (count-from (car old) "HTTP/1.1 " 0 0) 1) (contains (car old) "connection: close\r\n")))))
+
+;; An idle keep-alive connection must not hold up a graceful stop: the app stops promptly and the client sees EOF.
+(def- idle-keep-alive-stop ((h app/MvcAppHandle)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (app/mvc-app-port h) 1000)))
+    (if (null fd) (check "open idle keep-alive connection" nil)
+      (let* ((_w (net/acr-tcp-write-opt fd (wire-req h "GET" "/static/fixture.js" "") 1000))
+             (first (http/http-read-until fd "void 0;" 2000))
+             (start (net/acr-monotonic-ns)) (stopped (app/mvc-drain-stop h 5000))
+             (elapsed (fx- (net/acr-monotonic-ns) start))
+             (eof (cdr (read-to-eof fd "" (fx+ (net/acr-monotonic-ns) 1000000000)))))
+        (net/acr-tcp-close fd)
+        (check "idle connection served its keep-alive response" (and (contains first "connection: keep-alive") (contains first "void 0;")))
+        (check "idle keep-alive connection does not delay a graceful stop" (and stopped (fx< elapsed 2500000000)))
+        (check "stopped app closes the idle keep-alive connection" eof)))))
+
+;; One generated builder-program operation: opcode byte, tag or attribute code, and operand indices.
+(struct GenOp (op i64) (code i64) (x i64) (y i64))
+
+;; Tags and attribute names a program may use (codes resolved through the builder's own tables).
+(def- gen-tags () -> (vec sym)
+  (vec 'div 'p 'li 'a 'button 'form 'br 'input 'img 'title 'textarea 'meta 'link 'html 'body 'span 'ul))
+(def- gen-attrs () -> (vec sym) (vec 'class 'id 'name 'href 'for 'value 'charset 'content 'rel 'src 'action))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Random operations (newest first), drawn from seed s.
+(def- gen-ops ((s i64) (n i64) (acc (list GenOp))) -> (list GenOp)
+  (if (fx<= n 0) acc
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (k (fxmod (fxshr s1 8) 12))
+           (op (case k ((0 1 2) 111) ((3 4) 99) (5 101) ((6 7) 116) (8 97) (9 117) (10 100) (else 114)))
+           (code (if (fx= op 111) (fxmod (fxshr s2 8) (len (gen-tags))) (fxmod (fxshr s2 8) (len (gen-attrs))))))
+      (gen-ops s4 (fx- n 1) (cons (make-genop op code (fxmod (fxshr s3 8) 9) (fxmod (fxshr s4 8) 9)) acc)))))
+
+;; Program text of ops (oldest first).
+(def- gen-prog ((ops (list GenOp)) (acc str)) -> str
+  (if (null ops) acc
+    (let* ((g (car ops)) (op (genop-op g)) (c (lambda ((i i64)) -> str (html/html-prog-char i)))
+           (piece (case op
+                    (111 (cat "o" (funcall c (html/html-prog-tag-code (at (gen-tags) (genop-code g))))))
+                    ((99 101) (if (fx= op 99) "c" "e"))
+                    (116 (cat "t" (funcall c (genop-x g))))
+                    ((97 117) (cat (if (fx= op 97) "a" "u") (funcall c (html/html-prog-attr-code (at (gen-attrs) (genop-code g))))
+                                (funcall c (genop-y g))))
+                    (else (cat (if (fx= op 100) "d" "r") (funcall c (genop-x g)) (funcall c (genop-y g)))))))
+      (gen-prog (cdr ops) (cat acc piece)))))
+
+;; Reference fold of ops over b with the public primitive builder operations.
+(def- gen-fold ((b html/SafeHtmlBuilder) (ops (list GenOp))) -> html/SafeHtmlBuilder
+  (if (null ops) b
+    (let* ((g (car ops)) (vs (gen-run-vals)) (x (at vs (genop-x g))) (y (at vs (genop-y g)))
+           (nm (if (or (fx= (genop-op g) 97) (fx= (genop-op g) 117)) (at (gen-attrs) (genop-code g)) 'class))
+           (next (case (genop-op g)
+                   (111 (html/html-sb-open b (at (gen-tags) (genop-code g))))
+                   (99 (html/html-sb-close b))
+                   (101 (html/html-sb-end-open b))
+                   (116 (html/html-sb-text b x))
+                   (97 (html/html-sb-attr b nm y))
+                   (117 (html/html-sb-attr-url b nm y))
+                   (100 (html/html-sb-data b x y))
+                   (else (html/html-sb-aria b x y)))))
+      (gen-fold next (cdr ops)))))
+
+;; Operand pool shared by every generated program: valid and invalid data/aria suffixes, markup-shaped, URL,
+;; meta/link-sensitive and empty values.
+(def- gen-run-vals () -> (vec str)
+  (vec "k" "<b>&\"'" "java\tscript:alert(1)" "/ok?a=1&b=2" "viewport" "stylesheet" "" "aw-x" "caf\xc3\xa9 \x01"))
+
+;; Everything observable about a builder: its finished bytes, the checked finish, the fragment check, and
+;; whether a form or a link may be embedded at its current position (form/interactive/depth metadata).
+(def- builder-view ((b html/SafeHtmlBuilder)) -> str
+  (let* ((form (html/html-sb-finish (html/html-sb-close (html/html-sb-open (html/html-builder-new) 'form))))
+         (link (html/html-sb-finish (html/html-sb-close (html/html-sb-open (html/html-builder-new) 'a))))
+         (why (lambda ((r (res/Result html/SafeHtmlBuilder str))) -> str (match r ((res/Ok n) (html/safehtml-bytes (html/html-sb-finish n))) ((res/Err e) e))))
+         (doc (html/html-sb-finish b)))
+    (cat (html/safehtml-bytes doc) "|" (match (html/html-sb-finish-checked b) ((res/Ok _) "ok") ((res/Err e) e))
+         "|" (match (html/safehtml-to-fragment doc) ((res/Ok _) "frag") ((res/Err e) e))
+         "|" (funcall why (html/html-sb-embed-checked b form)) "|" (funcall why (html/html-sb-embed-checked b link)))))
+
+;; Starting builders: fresh, pending start tag, inside RCDATA, inside a form and a link, tight byte cap, deep nesting.
+(def- gen-start ((k i64)) -> html/SafeHtmlBuilder
+  (case k
+    (0 (html/html-builder-new))
+    (1 (html/html-sb-open (html/html-builder-new) 'p))
+    (2 (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'title) "t"))
+    (3 (html/html-sb-open (html/html-sb-open (html/html-builder-new) 'form) 'a))
+    (4 (html/html-builder-new-with-limit 160))
+    (else (deep-open (html/html-builder-new) 124))))
+
+;; n nested divs.
+(def- deep-open ((b html/SafeHtmlBuilder) (n i64)) -> html/SafeHtmlBuilder
+  (if (fx<= n 0) b (deep-open (html/html-sb-open b 'div) (fx- n 1))))
+
+;; Differential check: for many random programs and starting builders, one, two and three consecutive runs (the
+;; later ones through the document's compiled plan) are indistinguishable from the primitive fold.
+(def- program-parity ((seed i64) (n i64)) -> bool
+  (if (fx<= n 0) t
+    (let* ((ops (reverse (gen-ops seed (fx+ 1 (fxmod n 23)) nil))) (prog (gen-prog ops "")) (vals (gen-run-vals))
+           (b (gen-start (fxmod n 6)))
+           (once (html/html-sb-run b prog vals)) (twice (html/html-sb-run once prog vals)) (thrice (html/html-sb-run twice prog vals))
+           (ref1 (gen-fold b ops)) (ref2 (gen-fold ref1 ops)) (ref3 (gen-fold ref2 ops)))
+      (check (cat "builder program equals the primitive fold: " prog)
+        (and (equal (builder-view once) (builder-view ref1)) (equal (builder-view twice) (builder-view ref2))
+             (equal (builder-view thrice) (builder-view ref3))))
+      (program-parity (lcg (lcg seed)) (fx- n 1)))))
+
+;; Malformed programs (unknown opcodes, bad codes, missing operands) overflow instead of emitting anything.
+(def- malformed-programs () -> bool
+  (let ((bad (lambda ((p str)) -> bool
+               (match (html/html-sb-finish-checked (html/html-sb-run (html/html-builder-new) p (vec "x"))) ((res/Err _) t) (_ nil)))))
+    (check "malformed builder programs fail closed"
+      (and (funcall bad "z") (funcall bad "o") (funcall bad "o\\") (funcall bad "t") (funcall bad "t$") (funcall bad "a#")))))
+
 ;; Exercise only the independent in-memory full-stack fixture, not the example application.
 (def- run-live ((h app/MvcAppHandle)) -> bool (!io !actors !try !fs-ro)
   (let* ((c (browser h)) (script (http/http-request c "GET" "/static/fixture.js" nil "")))
     (status "manifest script served" script 200)
     (check "served script bytes match manifest asset" (equal (http/httpreply-body script) "void 0;"))
-    (and (h1-admission h) (bearer-api c) (live-stream h c))))
+    (and (h1-admission h) (keep-alive-wire h) (bearer-api c) (live-stream h c))))
 
 ;; Bounded burst: changing untrusted forwarded headers must not buy a new anonymous bucket.
 (def- exhaust-rate ((c http/MvcHttpClient) (i i64)) -> bool !io
@@ -693,9 +866,48 @@
            (origin (app/mvc-app-origin h)) (stopped (app/mvc-drain-stop h 1000)))
       (check "named config preserves a caller binding and shuts down" (and stopped (equal origin "http://127.0.0.1:65000"))))))
 
+;; Regression check: empty program "" must be a pure no-op even on compiled plan repeats with pending start/void tags.
+(def- empty-program-parity () -> bool
+  (let* ((v (vec))
+         (b1 (html/html-sb-attr (html/html-sb-run (html/html-sb-run (html/html-sb-open (html/html-builder-new) 'div) "" v) "" v) 'class "hi"))
+         (s1 (html/safehtml-bytes (html/html-sb-finish b1)))
+         (b2 (html/html-sb-text (html/html-sb-close (html/html-sb-run (html/html-sb-run (html/html-sb-open (html/html-sb-open (html/html-builder-new) 'div) 'br) "" v) "" v)) "inside"))
+         (s2 (html/safehtml-bytes (html/html-sb-finish b2))))
+    (and (check "empty html-sb-run keeps pending start tag open" (equal s1 "<div class=\"hi\"></div>"))
+         (check "empty html-sb-run keeps pending void tag unpopped" (equal s2 "<div><br>inside</div>")))))
+
+;; Regression check: PreVerified minted under evil-cfg must NOT authenticate under victim-cfg.
+(def- cross-cfg-preverified-rejected () -> bool
+  (let* ((now 1796580000)
+         (evil-k "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+         (vic-k "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv")
+         (evil-jwt (mw/make-jwtprofile (mw/PinHs256) evil-k "iss" "aud" 3600))
+         (vic-jwt (mw/make-jwtprofile (mw/PinHs256) vic-k "iss" "aud" 3600))
+         (keys (match (sess/session-derive-keys vic-k "db1" "k1") ((res/Ok k) k) ((res/Err e) (error e))))
+         (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (sess/sessionkeys-cookie-aead-key keys)) "127.0.0.1" nil 3600 "Lax"))
+         (scfg (sess/make-sessioncfg ccfg (sess/sessionkeys-csrf-hmac-key keys) "http://127.0.0.1:8080" 3600))
+         (evil-cfg (ctrl/make-mvcdispatchcfg scfg 'epoch-checked evil-jwt))
+         (vic-cfg (ctrl/make-mvcdispatchcfg scfg 'epoch-checked vic-jwt))
+         (tok (match (auth/jwt-sign-hs256 evil-k "{\"sub\":\"admin\",\"iss\":\"iss\",\"aud\":\"aud\",\"iat\":1796579900,\"exp\":1796583600}")
+                ((res/Ok t1) t1) ((res/Err e) (error e))))
+         (req (wt/make-webreq (wt/ProtoLocal) "GET" "/api/v1/posts" "" "127.0.0.1:8080"
+                (list (cons "authorization" (cat "Bearer " tok)) (cons "host" "127.0.0.1:8080"))
+                (vec) (wt/ReqEmpty) "" "" 0 "r1"))
+         (pv (ctrl/mvc-pre-verify-bearer evil-cfg req now))
+         (env (wt/make-reqenv now 1 "n1" nil "" ""))
+         (ent (match (mvc/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" "BBBBBBBBBBBBBBBBBBBBBB" "12345678901234567890123456789012")
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (tbl (fixture-routes))
+         (resp (ctrl/mvc-dispatch-pure-pre vic-cfg tbl req env ent "123456789012" pv
+                 (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (res/Err (wt/WebErrForbidden "no")))
+                 (lambda ((id i64) (c mvc/MvcCtx)) -> mvc/MvcResp (ctrl/render-status 200 "FORGED")))))
+    (and (check "evil-cfg minted PreVerified" (not (null pv)))
+         (check "victim-cfg rejects cross-cfg PreVerified with 401" (fx= (wt/webresp-status resp) 401)))))
+
 ;; A short secret is never accepted outside opt-in ephemeral development mode.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
-  (if (and (rejects-start "missing production secret accepted" (fixture-cfg "" "" "" nil "test" nil nil nil))
+  (if (and (empty-program-parity) (cross-cfg-preverified-rejected) (program-parity 12345 600) (malformed-programs)
+           (rejects-start "missing production secret accepted" (fixture-cfg "" "" "" nil "test" nil nil nil))
            (rejects-start "short production secret accepted" (fixture-cfg "" "" "short" nil "test" nil nil nil))
            (rejects-start "a path is not a canonical origin"
              (fixture-cfg "" "http://127.0.0.1/not-an-origin" "" t "test" nil nil nil))
@@ -705,5 +917,6 @@
            (run-stale-lease)
            (run-jobs)
            (with-app (fixture-cfg "" "" "" t "test" nil nil t) run-live)
+           (with-app (fixture-cfg "" "" "" t "test" nil nil nil) idle-keep-alive-stop)
            (with-app (fixture-cfg "" "" "" t "test" nil (auth/make-ratelimitcfg 1 1 16) nil) run-rate-drain)
            (run-durable)) 42 1))

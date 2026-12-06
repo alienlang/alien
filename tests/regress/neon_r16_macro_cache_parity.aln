@@ -4,7 +4,7 @@
 
 ;; Run build/alien with isolated macro-cache environment controls.
 (def- r16-cli ((cache str) (args (list str))) -> any !exec
-  (sys-exec (append (list "env" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+  (sys-exec (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
                           "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "ALIEN_MACRO_CACHE=" cache))
                     (cons "build/alien" args)) ""))
 

@@ -120,6 +120,57 @@
   (def- forms->steps (xs ancestors content)
     (if (null xs) nil (append (form->steps (car xs) ancestors content) (forms->steps (cdr xs) ancestors content))))
 
+  ;; Program byte for a code or operand index (see exp.web.html section 6b).
+  (def- pc (i) (html/html-prog-char i))
+
+  ;; Program text and operands of one straight-line builder step whose operand holes start at n, or nil when the
+  ;; step cannot join a builder program (control flow, embeds, scripts, boolean attributes, unknown codes).
+  (def- prog-step (step n)
+    (let* ((h (car step)) (args (cdr step))
+           (code (cond ((eq h (html-op "open")) (html/html-prog-tag-code (nth 1 (car args))))
+                       ((or (eq h (html-op "attr")) (eq h (html-op "attr-url"))) (html/html-prog-attr-code (nth 1 (car args))))
+                       ((eq h (html-op "attr-id")) (html/html-prog-attr-code 'id))
+                       (t 0))))
+      (cond
+        ((or (not (symbolp h)) (< code 0)) nil)
+        ((eq h (html-op "open")) (cons (cat "o" (pc code)) nil))
+        ((eq h (html-op "end-open")) (cons "e" nil))
+        ((eq h (html-op "close")) (cons "c" nil))
+        ((eq h (html-op "text")) (cons (cat "t" (pc n)) args))
+        ((eq h (html-op "int")) (cons (cat "t" (pc n)) (list (list 'exp.web.html/html-int-text (car args)))))
+        ((eq h (html-op "attr")) (cons (cat "a" (pc code) (pc n)) (cdr args)))
+        ((eq h (html-op "attr-url")) (cons (cat "u" (pc code) (pc n)) (cdr args)))
+        ((eq h (html-op "attr-id")) (cons (cat "a" (pc code) (pc n)) args))
+        ((eq h (html-op "data")) (cons (cat "d" (pc n) (pc (+ n 1))) args))
+        ((eq h (html-op "aria")) (cons (cat "r" (pc n) (pc (+ n 1))) args))
+        (t nil))))
+
+  ;; Close the pending run: two or more steps become one (:batch program operands) step, a lone step stays a call.
+  (def- flush-run (run prog vals out)
+    (cond ((null run) out)
+          ((null (cdr run)) (cons (car run) out))
+          (t (cons (list ':batch prog (reverse vals)) out))))
+
+  ;; Fuse maximal straight-line step runs into builder programs (at most 91 operands each), recursing into nested
+  ;; branch, binding, loop and live-root bodies. Each program equals the fold of the steps it replaces.
+  (def- batch-steps (steps run prog vals out)
+    (if (null steps) (reverse (flush-run run prog vals out))
+      (let* ((s (car steps)) (enc (prog-step s (len vals))))
+        (cond
+          ((and enc (<= (+ (len vals) (len (cdr enc))) 91))
+           (batch-steps (cdr steps) (cons s run) (cat prog (car enc)) (append (reverse (cdr enc)) vals) out))
+          (enc (batch-steps steps nil "" nil (flush-run run prog vals out)))
+          (t (batch-steps (cdr steps) nil "" nil (cons (batch-nested s) (flush-run run prog vals out))))))))
+
+  ;; Batch the bodies nested inside one control step.
+  (def- batch-nested (s)
+    (case (car s)
+      (:branch (list ':branch (nth 1 s) (batch-steps (nth 2 s) nil "" nil nil) (batch-steps (nth 3 s) nil "" nil nil)))
+      (:bind (list ':bind (nth 1 s) (nth 2 s) (batch-steps (nth 3 s) nil "" nil nil)))
+      (:loop (list ':loop (nth 1 s) (nth 2 s) (batch-steps (nth 3 s) nil "" nil nil)))
+      (:live (list ':live (batch-steps (nth 1 s) nil "" nil nil)))
+      (else s)))
+
   (def- b-name (seed path i)
     (sym (cat (str seed) "-" path "-" (str i))))
 
@@ -138,6 +189,7 @@
          `(exp.mvc.view/mvc__fold-html ,(nth 2 step) ,prev
             (lambda (,(nth 1 step) (,acc exp.web.html/SafeHtmlBuilder)) -> exp.web.html/SafeHtmlBuilder
               ,(emit-chain (nth 3 step) acc seed (cat path "l"))))))
+      (:batch (list 'exp.web.html/html-sb-run prev (nth 1 step) (cons 'vec (nth 2 step))))
       (else (cons (car step) (cons prev (cdr step))))))
 
   (def- chain-binds (steps prev seed path i rev)
@@ -153,7 +205,7 @@
 
   (def- document (body seed content)
     `(exp.web.html/html-sb-finish
-       ,(emit-chain (forms->steps body nil content) '(exp.web.html/html-builder-new) seed "")))
+       ,(emit-chain (batch-steps (forms->steps body nil content) nil "" nil nil) '(exp.web.html/html-builder-new) seed "")))
 
   (defmacro mvc-html (&rest body)
     (document body `builder# nil))

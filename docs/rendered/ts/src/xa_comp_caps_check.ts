@@ -939,7 +939,8 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
     (al_equal(argc, 3n) && al_equal(hn, "f64-beam-sort")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-vec-rng-select")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")) ||
-    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-search")))) {
+    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-search")) ||
+    (al_equal(argc, 4n) && al_equal(hn, "i64-vec-ntt")))) {
     return 0n;
   } else {
     return -1n;
@@ -966,7 +967,7 @@ export function xaUqEvalRoUpd(hn: unknown, args: unknown, tidx: unknown, env: un
   const targ = nth(tidx, args);
   const bs = xaUqCollectRoBorrows(ro, env, null);
   const k3 = ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk));
-  const k2 = cons([sym("ro-upd-done"), env, (al_equal(hn, "f32-vec-rng-select") ? "i32-vec" : "f64-vec")], k3);
+  const k2 = cons([sym("ro-upd-done"), env, xaAirLRoUpdBase(hn)], k3);
   return xaUqEvalRoArgsLoop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state);
 }
 

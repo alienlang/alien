@@ -834,6 +834,7 @@
     ((equal name "map-from-pairs")
      (list 1 "rt_b_map_from_pairs" "rt_clo_map_from_pairs"))
     ((equal name "map-merge") (list 2 "rt_b_map_merge" "rt_clo_map_merge"))
+    ((equal name "map-fold") (list 3 "rt_b_map_fold" "rt_clo_map_fold"))
     ((equal name "monitor") (list 1 "rt_b_monitor" "rt_clo_monitor"))
     ((equal name "mmap-file") (list 1 "rt_b_mmap_file" "rt_clo_mmap_file"))
     (t nil)))
@@ -1046,6 +1047,7 @@
     ((equal name "i64-vec-radix-part8") (list 4 "rt_b_i64_vec_radix_part8" "rt_clo_i64_vec_radix_part8"))
     ((equal name "i64-vec-count-distinct-sel") (list 2 "rt_b_i64_vec_count_distinct_sel" "rt_clo_i64_vec_count_distinct_sel"))
     ((equal name "i64-vec-hash-sum") (list 4 "rt_b_i64_vec_hash_sum" "rt_clo_i64_vec_hash_sum"))
+    ((equal name "i64-vec-ntt") (list 4 "rt_b_i64_vec_ntt" "rt_clo_i64_vec_ntt"))
     (t (xa-builtin-info-i32 name))))
 
 ;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
@@ -2460,7 +2462,7 @@
                    (and (equal argc 1) (equal hname "i64-vec-from-list"))
                    (and (equal argc 2) (equal hname "ffi-read-i64-vec"))
                    (and (equal argc 3) (xa-str-in hname "i64-vec-set" "fd-mmap-read-i64-vec" "bytes-to-i64-vec"))
-                   (and (equal argc 4) (equal hname "i32-vec-hist")))
+                   (and (equal argc 4) (xa-str-in hname "i32-vec-hist" "i64-vec-ntt")))
                "i64-vec")
               ((or (and (equal argc 1) (equal hname "i32-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "i32-vec-make" "i32-vec-add"))

@@ -1748,6 +1748,7 @@
                          "bench/search/hnsw_alien.aln"
                          "bench/raster/scene.aln" "bench/raster/run.aln"
                          "bench/physics2d/scene.aln" "bench/physics2d/run.aln"
+                         "bench/physics3d/scene.aln" "bench/physics3d/run.aln"
                          "bench/gif_webp/run.aln"
                          "bench/gif_webp/alien_arm.aln"
                          "bench/raft/run.aln" "bench/raft/driver.aln"
@@ -1776,9 +1777,10 @@
                          "bench/nbody/alien_arm.aln" "bench/nbody/run.aln"
                          "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"
                          "bench/ann/alien_arm.aln" "bench/ann/run.aln"
+                         "bench/cone/alien_arm.aln" "bench/cone/run.aln"
                          "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
                          "bench/slam/alien_arm.aln" "bench/slam/run.aln"
-                         "bench/ann/alien_arm.aln" "bench/ann/run.aln"))
+                         "bench/control/alien_arm.aln" "bench/control/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1795,6 +1797,7 @@
                         "tests/air_m6_features_test.aln" "tests/air_m6_selfhost.aln"
                         "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
                         "tests/exp_bio_test.aln" "tests/exp_bio_edge_test.aln"
+                        "tests/exp_cone_test.aln" "tests/exp_cone_edge_test.aln" "tests/exp_cone_review_test.aln"
                         "tests/exp_smt_test.aln" "tests/exp_smt_edge_test.aln" "tests/exp_cfd_test.aln" "tests/exp_cfd_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln"
                         "tests/exp_bzip2_xz_test.aln" "tests/exp_bzip2_xz_edge_test.aln" "tests/run_exp_bzip2_xz_oracle.aln"
@@ -1855,6 +1858,7 @@
                         "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln"
                         "tests/exp_raster_test.aln" "tests/exp_raster_hostile_test.aln"
                         "tests/exp_physics2d_test.aln" "tests/exp_physics2d_edge_test.aln" "tests/exp_physics2d_review_test.aln"
+                        "tests/exp_physics3d_test.aln" "tests/exp_physics3d_edge_test.aln" "tests/exp_physics3d_review_test.aln"
                         "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln"
                         "tests/exp_x509_regress_test.aln"
                         "tests/exp_gif_webp_test.aln" "tests/exp_gif_webp_hostile_test.aln"
@@ -1881,7 +1885,8 @@
                         "tests/exp_html5_test.aln" "tests/exp_html5_hostile_test.aln" "tests/exp_html5_regress_test.aln"
                         "tests/exp_jsonschema_test.aln" "tests/exp_jsonschema_hostile_test.aln"
                         "tests/exp_jsonschema_regress_test.aln"
-                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"))
+                        "tests/exp_datalog_test.aln" "tests/exp_datalog_hostile_test.aln"
+                        "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
 (def xrt-fmt-check-files (repo-root) !fs-ro
@@ -1986,8 +1991,8 @@
       (vec repo need-cd "air-m6s"
            (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))))
 
-;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
-(def- xrt-wave1-exp-jobs (repo env-s wd)
+;; Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-a (repo env-s wd)
   (list
     (xrt-cmd-job "exp-pkg-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pkg")) env-s wd nil)
@@ -2081,7 +2086,11 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
     (xrt-cmd-job "exp-cheb-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cheb")) env-s wd nil)))
+
+;; Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap.
+(def- xrt-wave1-exp-jobs-b (repo env-s wd)
+  (list
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-cfd-test" ""
@@ -2096,6 +2105,7 @@
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
     (xrt-cmd-job "exp-delaunay-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "delaunay")) env-s wd nil)
     (xrt-cmd-job "exp-nbody-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nbody")) env-s wd nil)
+    (xrt-cmd-job "exp-cone-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cone")) env-s wd nil)
     (xrt-cmd-job "exp-ann-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ann")) env-s wd nil)
     (xrt-cmd-job "exp-ddg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ddg")) env-s wd nil)
     (xrt-cmd-job "exp-binfmt-test" ""
@@ -2111,6 +2121,7 @@
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
     (xrt-cmd-job "exp-physics2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics2d")) env-s wd nil)
+    (xrt-cmd-job "exp-physics3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics3d")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
@@ -2132,11 +2143,15 @@
     (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
     (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
     (xrt-cmd-job "exp-html5-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "html5")) env-s wd nil)
-    (xrt-cmd-job "exp-prob-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prob")) env-s wd nil)
-    (xrt-cmd-job "exp-quant-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "quant")) env-s wd nil)
     (xrt-cmd-job "exp-jsonschema-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonschema")) env-s wd nil)
     (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)
-    (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)))
+    (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)
+    (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)))
+
+;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+(def- xrt-wave1-exp-jobs (repo env-s wd)
+  (append (xrt-wave1-exp-jobs-a repo env-s wd)
+          (xrt-wave1-exp-jobs-b repo env-s wd)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)

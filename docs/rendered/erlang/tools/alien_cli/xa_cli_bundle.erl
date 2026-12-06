@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 159 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 160 fns, 0 structs | 58 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
 -export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
@@ -194,6 +194,7 @@ xac_may_have_defmacro_p(S) ->
 % -spec xac_macro_cache_enabled_p(xac_opts()) -> boolean().
 xac_macro_cache_enabled_p(Opts) ->
     ((not al_truthy(maps:get("no-macro-cache", Opts, nil))) andalso
+        (not (xac_getenv("NO_CACHE") =:= "1")) andalso
         (not (xac_getenv("ALIEN_NO_MACRO_CACHE") =:= "1")) andalso
         (not (xac_getenv("ALIEN_NO_DERIVED_CACHE") =:= "1")) andalso
         (not (xac_getenv("ALIEN_SCRIPT_NO_CACHE") =:= "1"))).
@@ -209,16 +210,19 @@ xac_macro_cache_env(Name) ->
         false -> nil
     end.
 
-%% Select an absolute cache path and whether its managed immediate parent may be created.
+%% Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+%% Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+%% Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+%% `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
 % local
 % !caps: (!fs-ro !exec !try)
-% -spec xac_macro_cache_root() -> any().
-xac_macro_cache_root() ->
+% -spec xac_macro_cache_roots() -> list(any()).
+xac_macro_cache_roots() ->
     Direct = xac_macro_cache_env("ALIEN_MACRO_CACHE"),
     case al_truthy(Direct) of
         true ->
             case al_truthy(xac_abs_path_p(Direct)) of
-                true -> [Direct];
+                true -> [[Direct]];
                 false -> nil
             end;
         false ->
@@ -226,19 +230,25 @@ xac_macro_cache_root() ->
             case al_truthy(Derived) of
                 true ->
                     case al_truthy(xac_abs_path_p(Derived)) of
-                        true -> al_cons(xac_path_join(Derived, "macros"), true);
+                        true -> [al_cons(xac_path_join(Derived, "macros"), true)];
                         false -> nil
                     end;
                 false ->
                     Xdg = xac_macro_cache_env("XDG_CACHE_HOME"),
                     case al_truthy(xac_abs_path_p(Xdg)) of
-                        true -> [xac_path_join(Xdg, "alien-macros")];
+                        true -> [[xac_path_join(Xdg, "alien-macros")]];
                         false ->
                             Home = xac_macro_cache_env("HOME"),
-                            case al_truthy(xac_abs_path_p(Home)) of
-                                true -> al_cons(xac_path_join(Home, ".cache/alien-macros"), true);
+                            Rt = xac_macro_cache_env("XDG_RUNTIME_DIR"),
+                            C2 = case al_truthy(xac_abs_path_p(Rt)) of
+                                true -> [[xac_path_join(Rt, "alien-macros")]];
                                 false -> nil
-                            end
+                            end,
+                            C1 = case al_truthy(xac_abs_path_p(Home)) of
+                                true -> [al_cons(xac_path_join(Home, ".cache/alien-macros"), true) | al_cons([xac_path_join(Home, ".alien-macros")], C2)];
+                                false -> C2
+                            end,
+                            C1
                     end
             end
     end.
@@ -348,30 +358,37 @@ xac_macro_ensure_dir(Dir, Segs, MakeParent) ->
         end
     end.
 
+%% Try each `(abs-path . make-parent)` candidate in order until one passes every safety check.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_try_roots(list(any())) -> any().
+xac_macro_try_roots(Roots) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> nil;
+        false ->
+            Root = al_car(Roots),
+            Abs = al_car(Root),
+            Segs = xac_split_path_segs(Abs),
+            Ready = case (al_truthy(Segs) andalso
+                (not al_truthy(xac_has_bad_path_ctrl_p(Abs))) andalso
+                (not al_truthy(xac_has_dot_seg_p(Segs)))) of
+                true -> xac_macro_ensure_dir(("/" ++ string_join(Segs, "/")), Segs, al_cdr(Root));
+                false -> nil
+            end,
+            case al_truthy(Ready) of
+                true -> Ready;
+                false -> xac_macro_try_roots(al_cdr(Roots))
+            end
+    end.
+
 %% Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
 % local
 % !caps: (!fs-ro !exec !try)
 % -spec xac_macro_cache_dir(xac_opts()) -> any().
 xac_macro_cache_dir(Opts) ->
-    case (not al_truthy(xac_macro_cache_enabled_p(Opts))) of
-        true -> nil;
-        false ->
-            Root = xac_macro_cache_root(),
-            Abs = case al_truthy(Root) of
-                true -> al_car(Root);
-                false -> nil
-            end,
-            Segs = case al_truthy(Abs) of
-                true -> xac_split_path_segs(Abs);
-                false -> nil
-            end,
-            case (al_truthy(Segs) andalso
-                (not al_truthy(xac_has_bad_path_ctrl_p(Abs))) andalso
-                (not al_truthy(xac_has_dot_seg_p(Segs))) andalso
-                al_truthy(xac_macro_cache_dac_p())) of
-                true -> xac_macro_ensure_dir(("/" ++ string_join(Segs, "/")), Segs, al_cdr(Root));
-                false -> nil
-            end
+    case (al_truthy(xac_macro_cache_enabled_p(Opts)) andalso al_truthy(xac_macro_cache_dac_p())) of
+        true -> xac_macro_try_roots(xac_macro_cache_roots());
+        false -> nil
     end.
 
 %% Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
@@ -560,7 +577,8 @@ xac_macro_compiler_digest(Dir, Path, Size) ->
         false -> nil
     end.
 
-%% Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
+%% Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+%% Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 % local
 % !caps: (!fs !exec !try)
 % -spec xac_macro_context(xac_opts(), string()) -> any().
@@ -578,8 +596,12 @@ xac_macro_context(Opts, Compiler) ->
         true -> xac_macro_compiler_digest(Dir, Path, al_car(St));
         false -> nil
     end,
+    Mode = case al_truthy(maps:get("acr", Opts, nil)) of
+        true -> "acr";
+        false -> "stock"
+    end,
     case (al_truthy(Digest) andalso (St =:= xac_try_stat(Path))) of
-        true -> al_cons(Dir, format_sexp([Path, St, Digest]));
+        true -> al_cons(Dir, format_sexp([Path, St, Digest, Mode]));
         false -> nil
     end.
 

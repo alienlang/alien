@@ -2226,7 +2226,7 @@ func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 			alWrap((alAt(lay, 1) - codeoff)),
 			0,
 			0,
-			16,
+			32,
 			0,
 			nil,
 		),
@@ -2268,7 +2268,7 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 	rsrcs := nth(2, dbg)
 	img := xaDwFlatten(alTail(alAt(parts, 0)), nil, 0, nil)
 	tbl := alAt(parts, 1)
-	codeoff := func() any { if alTruthy(alAt(parts, 6)) { return xaElfAirJitCodeOff() }; return 176 }()
+	codeoff := func() any { if alTruthy(alAt(parts, 6)) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }()
 	lo := alWrap((4194304 + codeoff))
 	hi := alWrap((4194304 + alAt(parts, 2)))
 	lmap := xaDwCodeLabels(mapKeys(tbl), tbl, lo, hi, map[any]any{})

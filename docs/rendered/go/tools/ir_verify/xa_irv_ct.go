@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 113 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -239,6 +239,55 @@ func xcbSetFlags(st any, s any, src any) any {
 // Replace the flags, recording compare operand facts x.
 func xcbSetFlagsX(st any, s any, src any, x any) any {
 	return []any{alAt(st, 0), []any{s, src, x}, alAt(st, 2), alAt(st, 3)}
+}
+
+// Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
+func xcbSetFlagsXk(st any, s any, src any, x any, k any) any {
+	return []any{alAt(st, 0), []any{s, src, x, k}, alAt(st, 2), alAt(st, 3)}
+}
+
+// Known right operand value recorded by the last compare, or nil.
+func xcbFlagsK(fl any) any {
+	if (alLen(fl) > 3) {
+		return alAt(fl, 3)
+	} else {
+		return nil
+	}
+}
+
+// Value of b when it is a known public scalar constant below 2^16, else nil.
+func xcbSmallK(b any) any {
+	if (alTruthy(xctKnownP(b)) && (!alTruthy(xctS(b))) && (xctRs(b) == nil)) {
+		return xctKo(b)
+	} else {
+		return nil
+	}
+}
+
+// Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+// register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+func xcbUbRefine(st any, fl any, holds bool) any {
+	x := alAt(fl, 2)
+	if ((!alTruthy(holds)) || (!pairp(x)) || (xcbFlagsK(fl) == nil)) {
+		return st
+	} else {
+		return xavListFold(
+			func(acc any, r any) any {
+				if (numberp(r) && alEqual(alGet(alAt(acc, 3), r), alHead(x))) {
+					v := xcbReg(acc, r)
+					if (alTruthy(xctNn(v)) && (xctRs(v) == nil) && (xctSo(v) == nil)) {
+						return xcbSetVn(acc, r, xctWithNn(xctMk(xctS(v), xctKz(v), xctKo(v), true, true, nil, nil)), alHead(x))
+					} else {
+						return acc
+					}
+				} else {
+					return acc
+				}
+			},
+			st,
+			mapKeys(alAt(st, 3)),
+		)
+	}
 }
 
 // Current rsp offset relative to the entry rsp, or nil when untracked.
@@ -807,11 +856,12 @@ func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	same := (((!alTruthy(ri)) && (nth(1, ins) == nth(2, ins))) || ((!(va == nil)) && alEqual(va, vb)))
 	s := alOr(xctS(a), func() any { return xctS(b) })
 	if ((op == 10) || (op == 22)) {
-		return c, xcbSetFlagsX(
+		return c, xcbSetFlagsXk(
 			st,
 			s,
 			xcbCmpSrc(a, b, same),
 			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			xcbSmallK(b),
 		), 0, nil
 	} else {
 		return c, xcbSetFlags(
@@ -1589,7 +1639,13 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 			return c
 		}
 	}()
-	return xcbJccOut(c, c1, xcbFallFacts(st, xcbCc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+	return xcbJccOut(c, c1, xcbEdgeStates(st, xcbCc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+}
+
+// (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+// fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+func xcbEdgeStates(st any, cc string, fl any) any {
+	return alCons(xcbUbRefine(xcbFallFacts(st, cc, fl), fl, (alEqual(cc, "ge") || alEqual(cc, "g"))), xcbUbRefine(st, fl, (alEqual(cc, "l") || alEqual(cc, "le"))))
 }
 
 // Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
@@ -1602,13 +1658,16 @@ func xcbFallFacts(st any, cc string, fl any) any {
 	}
 }
 
-// Control result of a conditional jump given its decision.
-func xcbJccOut(c0 XaiCfgMap, c1 XaiCfgMap, st any, ins any, idx int64, dec int64, tgt any, local any) any {
+// Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.
+func xcbJccOut(c0 XaiCfgMap, c1 XaiCfgMap, sts any, ins any, idx int64, dec int64, tgt any, local any) any {
 	c := c0
+	st := alHead(sts)
 	if (dec == 0) {
 		return alValues(c1, st, 0, nil)
+	} else if (alTruthy(local) && (dec == 1)) {
+		return alValues(c1, alTail(sts), 2, alGet(alGet(c, "lmap"), tgt))
 	} else if alTruthy(local) {
-		return alValues(c1, st, func() any { if (dec == 1) { return 2 }; return 1 }(), alGet(alGet(c, "lmap"), tgt))
+		return alValues(xcbPropagate(c1, alGet(alGet(c, "lmap"), tgt), alTail(sts)), st, 0, nil)
 	} else if (stringp(tgt) && alEqual(xctRtKind(tgt), "abort")) {
 		return alValues(c1, st, func() any { if (dec == 1) { return 3 }; return 0 }(), nil)
 	} else if stringp(tgt) {

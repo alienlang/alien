@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_map_routines/0]).
 
@@ -4798,6 +4798,84 @@ xa_air_rt_w1d_hamt_part_35() ->
         ]
     ].
 
+%% Part 36 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
+%% `rt_w1d_hnode_fold` and `rt_b_map_fold` (unordered zero-allocation HAMT traversal).
+% local
+xa_air_rt_w1d_hamt_part_36() ->
+    [
+        [
+            routine,
+            "rt_w1d_hnode_fold",
+            [[hn, val], [fn, val], [acc, val]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [ns, i64, [shr, ['-', [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', hn], 5]], 0], 8], 16], 3]],
+                    [cur, val, acc],
+                    [i, i64, 0]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', ns, 1]]],
+                [
+                    while,
+                    ['<', i, ns],
+                    [
+                        'let*',
+                        [
+                            [el, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', hn], 5]], i, 8, 16]],
+                            [ew, i64, ['val->i64', el]]
+                        ],
+                        [
+                            'if',
+                            ['==', ['and', ew, 7], 1],
+                            [
+                                'let*',
+                                [[pp, ptr, ['i64->ptr', ['-', ew, 1]]], [k, val, [load, val, pp, 8]], [v, val, [load, val, pp, 16]]],
+                                ['set!', cur, ['call-clo', fn, cur, k, v]]
+                            ],
+                            ['set!', cur, [call, "rt_w1d_hnode_fold", el, fn, cur]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, cur]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_map_fold",
+            [[fn, val], [init, val], [m, val]],
+            '->',
+            [val],
+            [
+                'if',
+                ['!=', ['and', ['val->i64', fn], 7], 4],
+                [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
+            ],
+            [
+                'let',
+                [[wm, i64, ['val->i64', m]]],
+                ['if', ['!=', ['and', wm, 7], 5], [progn, ['call-void', "rt_err_not_map"], [ret, [nil]]]],
+                [
+                    'let',
+                    [[mp, ptr, ['i64->ptr', ['-', wm, 5]]]],
+                    [
+                        'if',
+                        ['!=', ['and', [load, i64, mp, 0], 248], 168],
+                        [progn, ['call-void', "rt_err_not_map"], [ret, [nil]]]
+                    ],
+                    [
+                        'let',
+                        [[root, val, [load, val, mp, 16]]],
+                        ['if', ['==', ['val->i64', root], 7], [ret, init]],
+                        [tailcall, "rt_w1d_hnode_fold", root, fn, init]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
 %% FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 xa_air_rt_w1d_map_routines() ->
@@ -4824,7 +4902,8 @@ xa_air_rt_w1d_map_routines() ->
             xa_air_rt_w1d_hamt_part_32(),
             xa_air_rt_w1d_hamt_part_33(),
             xa_air_rt_w1d_hamt_part_34(),
-            xa_air_rt_w1d_hamt_part_35()
+            xa_air_rt_w1d_hamt_part_35(),
+            xa_air_rt_w1d_hamt_part_36()
         ]
     ).
 

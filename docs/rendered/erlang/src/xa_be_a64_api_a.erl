@@ -1090,7 +1090,11 @@ end);
                 false -> case al_truthy(xa_be_a64_peep_noreturn_trap_p(L)) of
                     true -> (M0 bor 469762049);
                     false -> case ((not (CallUseM =:= nil orelse CallUseM =:= [])) andalso maps:is_key(L, CallUseM)) of
-                        true -> (M0 bor ((536346624 bor maps:get(L, CallUseM, nil)) band (536870911 bxor CsMask)));
+                        true -> V_2 = maps:get(L, CallUseM, nil),
+                        (M0 bor ((536346624 bor case (is_list(V_2) andalso V_2 =/= []) of
+    true -> al_car(V_2);
+    false -> V_2
+end) band (536870911 bxor CsMask)));
                         false -> (M0 bor (536870911 band (536870911 bxor CsMask)))
                     end
                 end

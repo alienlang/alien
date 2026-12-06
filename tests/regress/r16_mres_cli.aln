@@ -10,7 +10,7 @@
 (def- r16c-run ((cache any) (args (list str))) -> any !exec
   (let ((r (sys-exec (append (if (null cache)
                                (list "env" "ALIEN_NO_MACRO_CACHE=1")
-                               (list "env" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                               (list "env" "-u" "NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
                                      (cat "ALIEN_MACRO_CACHE=" cache)))
                              args)
                      "")))

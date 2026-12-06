@@ -333,7 +333,8 @@ function xaScanPreHoLoop(stk, best) {
         } else if ((al_equal(hn, "funcall") ||
           al_equal(hn, "pfold") ||
           al_equal(hn, "pmap") ||
-          al_equal(hn, "pmap-vec"))) {
+          al_equal(hn, "pmap-vec") ||
+          al_equal(hn, "map-fold"))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));
         } else if ((!(xaSbHasP(al_str(hd), lex) === null))) {
           return xaScanPreHoLoop(xaScanPrePushLex(args, lex, rem), ((best < 2n) ? 2n : best));

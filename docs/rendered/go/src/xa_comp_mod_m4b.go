@@ -2769,7 +2769,7 @@ func xaAirM4bStage2RtPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, ha
 				xaAirM4bTrampolineIrOpts(cliMainP),
 				4194304,
 				xaStreamNew(
-					func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(),
+					func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }(),
 					nil,
 				),
 			)
@@ -3574,7 +3574,7 @@ func xaAirM4bRtPrepIndex(task any, index any) any {
 	compactP := (!(alTruthy(nth(3, task))))
 	li := xaAirM4bTmplStandaloneLinkInfo(index, compactP)
 	return []any{
-		xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304, xaStreamNew(176, nil)),
+		xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304, xaStreamNew(xaElfCodeOff(), nil)),
 		xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, nil),
 		func() any { if (cmodp == nil) { return nil }; return xaAirRtCollectBcloRefs(nil, cmodp) }(),
 		func() any { if (md == nil) { return nil }; return reverse(alTail(xaAirRtScanSexpBclos(md, bcloTbl, map[any]any{}, nil))) }(),
@@ -3664,7 +3664,7 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 	}()
 	jitNoteP := xaAirM4bJitNoteP(true, cmodp)
 	sst0 := xaStreamNew(
-		func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(),
+		func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }(),
 		nil,
 	)
 	sst1a := xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, sst0)

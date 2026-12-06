@@ -5132,10 +5132,17 @@ xa_be_x64_lower_inst_op_lt(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                         true -> xa_be_x64_op_gpr_id(D0Xloc);
                         false -> 11
                     end,
-                    _Th1_2 = St,
-                    _Th2_2 = xa_be_x64_load_op_gpr(SrcOp, RD_1, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
-                    _Th3_1 = xa_be_x64_wrap_reg_width(RD_1, al_str(D0Ty), true, _Th2_2),
-                    xa_be_x64_store_gpr(D0Xloc, RD_1, _Th3_1);
+                    case (xa_air_v_op_tag(SrcOp) =:= 'imm-i') of
+                        true ->
+                            _Th1_2 = St,
+                            _Th2_2 = xa_be_x64_emit([4, RD_1, xa_be_x64_fold_trunc_imm(xa_air_v_op_arg1(SrcOp), al_str(D0Ty))], _Th1_2),
+                            xa_be_x64_store_gpr(D0Xloc, RD_1, _Th2_2);
+                        false ->
+                            _Th1_3 = St,
+                            _Th2_3 = xa_be_x64_load_op_gpr(SrcOp, RD_1, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                            _Th3_1 = xa_be_x64_wrap_reg_width(RD_1, al_str(D0Ty), true, _Th2_3),
+                            xa_be_x64_store_gpr(D0Xloc, RD_1, _Th3_1)
+                    end;
                     false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
                 end
             end

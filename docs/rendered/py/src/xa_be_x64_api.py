@@ -1994,12 +1994,15 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         tail(ccw_res)
     )
     fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), al_bool((not al_eq(ir_rcs, ir_peep))))
+    ir_clean = xa_be_x64_compact_raw_frame(
+        xa_be_x64_drop_dead_blks(head(fx_res), None),
+        air_l_fn,
+        fr,
+        noguard_p,
+        has_fp_get
+    )
     return cons(
-        xa_dws_x64_label(
-            xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(head(fx_res), None), tail(fx_res)),
-            dbg_m,
-            fn_lbl
-        ),
+        xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, tail(fx_res)), dbg_m, fn_lbl),
         xa_dws_x64_reset(tail(fx_res))
     )
 

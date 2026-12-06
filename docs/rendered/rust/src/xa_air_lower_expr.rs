@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -831,10 +831,23 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
         ((argc == 3) && (bn == "f64-beam-sort")) ||
         ((argc == 10) && (bn == "f32-vec-rng-select")) ||
         ((argc == 10) && (bn == "f32-beam-step")) ||
-        ((argc == 10) && (bn == "f32-beam-search"))) {
+        ((argc == 10) && (bn == "f32-beam-search")) ||
+        ((argc == 4) && (bn == "i64-vec-ntt"))) {
         0
     } else {
         -1
+    }
+}
+
+/// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+/// `i64-vec-ntt`, else f64-vec.
+pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
+    if (bn == "f32-vec-rng-select") {
+        "i32-vec"
+    } else if (bn == "i64-vec-ntt") {
+        "i64-vec"
+    } else {
+        "f64-vec"
     }
 }
 
@@ -1006,7 +1019,7 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
             "rt_fbip_f64_vec_axpy"
         }
     } else if (xa_air_l_ro_upd_idx(bn, xa_list_len(args)) >= 0) {
-        if (xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st) == (if (bn == "f32-vec-rng-select") { "i32-vec" } else { "f64-vec" })) {
+        if (xa_air_l_uniq_expr_base(nth(xa_air_l_ro_upd_idx(bn, xa_list_len(args)), args), env, st) == xa_air_l_ro_upd_base(bn)) {
             concat("rt_fbip_", (&(nth(1, xa_builtin_info(bn)))[5..(nth(1, xa_builtin_info(bn))).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             None

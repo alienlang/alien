@@ -1074,7 +1074,8 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                     ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
                     ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
                     ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
-                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-search"))) of
+                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
+                    ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt"))) of
                     true -> 0;
                     false -> -1
                 end
@@ -1102,14 +1103,7 @@ xa_uq_eval_ro_upd(Hn, Args, Tidx, Env, Dead, Uid, Kstk, State) ->
         true -> Kstk;
         false -> al_cons(['chk-borrows', Bs], Kstk)
     end,
-    K2 = al_cons([
-    'ro-upd-done',
-    Env,
-    case (Hn =:= "f32-vec-rng-select") of
-        true -> "i32-vec";
-        false -> "f64-vec"
-    end
-], K3),
+    K2 = al_cons(['ro-upd-done', Env, xa_air_l_ro_upd_base(Hn)], K3),
     xa_uq_eval_ro_args_loop(Ro, Env, Dead, Uid, al_cons(['ro-upd-target', Targ, Env], K2), State).
 
 %% Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`

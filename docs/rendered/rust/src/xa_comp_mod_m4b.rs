@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2393,7 +2393,10 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
         xa_stream_add_ir(
             xa_air_m4b_trampoline_ir_opts(cli_main_p),
             4194304,
-            xa_stream_new((if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { 176 }), None)
+            xa_stream_new(
+                (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
+                None
+            )
         )
     };
     let sst1 = if al_truthy(&(uses_jit_p)) {
@@ -3156,7 +3159,11 @@ pub fn xa_air_m4b_rt_prep_index(task: Val, index: Val) -> Val {
     let compact_p = (!(al_truthy(&(nth(3, task)))));
     let li = xa_air_m4b_tmpl_standalone_link_info(index, compact_p);
     vec![
-        xa_stream_add_ir(xa_air_m4b_trampoline_ir_opts(cli_main_p), 4194304, xa_stream_new(176, None)),
+        xa_stream_add_ir(
+            xa_air_m4b_trampoline_ir_opts(cli_main_p),
+            4194304,
+            xa_stream_new(xa_elf_code_off(), None)
+        ),
         xa_air_rt_static_data_items(
             xa_air_rt_full_data_forms_pal(pal),
             xa_air_m4b_static_pal_labels(pal),
@@ -3255,7 +3262,10 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
         }
     };
     let jit_note_p = xa_air_m4b_jit_note_p(true, cmodp);
-    let sst0 = xa_stream_new((if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { 176 }), None);
+    let sst0 = xa_stream_new(
+        (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
+        None
+    );
     let sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0);
     let sst1 = xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a);
     let rpos0 = head(sst1);
