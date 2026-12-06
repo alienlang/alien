@@ -241,6 +241,8 @@ func xacCompilerModules() XacStrlist {
 		"xa_be_wasm_isel.aln",
 		"xa_comp_mac.aln",
 		"xa_comp_traits.aln",
+		"xa_comp_traits_mono.aln",
+		"xa_comp_traits_prepass.aln",
 		"xa_comp_types.aln",
 		"xa_comp_o2.aln",
 		"xa_comp_o2_rewrite.aln",
