@@ -117,7 +117,7 @@ export function xaAirRtW1uFdMmapRoRoutine(): unknown {
           [sym("if"), [sym("!="), sym("src"), 0n], [sym("ret"), [sym("fix-word"), [sym("shl"), -22n, 3n]]]],
           [
             sym("let"),
-            [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 24n]]],
+            [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8n]]],
             [
               sym("if"),
               [

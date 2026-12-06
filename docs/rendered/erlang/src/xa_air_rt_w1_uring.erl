@@ -96,7 +96,7 @@ xa_air_rt_w1u_fd_mmap_ro_routine() ->
                     ['if', ['!=', src, 0], [ret, ['fix-word', [shl, -22, 3]]]],
                     [
                         'let',
-                        [[st_size, i64, [load, i64, st, 24]]],
+                        [[st_size, i64, [load, i64, st, 8]]],
                         [
                             'if',
                             ['or', ['<=', st_size, 0], ['u>', moff, st_size], ['u>', mlen, ['-', st_size, moff]]],
