@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 17 structs | 52 effectful]
+// [Alien pure view (go) | 122 fns, 17 structs | 52 effectful]
 // effects: spawn=1
 package acr_observer
 
@@ -960,6 +960,31 @@ func allowedOriginP(origin string, httpPort int64) bool {
 	}
 }
 
+// Accept an absent Host header or a loopback one (127.0.0.1, localhost, [::1], optional port) so a
+// DNS-rebinding page (Host: attacker.example) cannot read the dashboard, its kill token, or the JSON APIs.
+// local
+func loopbackHostP(host0 string) bool {
+	host := stringDowncase(host0)
+	n := alLen(host)
+	c := func() any {
+		if alTruthy(stringEqAt(host, 0, "127.0.0.1")) {
+			return 9
+		} else if alTruthy(stringEqAt(host, 0, "localhost")) {
+			return 9
+		} else if alTruthy(stringEqAt(host, 0, "[::1]")) {
+			return 5
+		} else {
+			return -1
+		}
+	}()
+	return ((n == 0) ||
+		((c >= 0) &&
+			((n == c) ||
+				((alAt(host, c) == 58) &&
+					(parsePosI64(alSub(host, alWrap((c + 1)), n)) <= 65535) &&
+					(parsePosI64(alSub(host, alWrap((c + 1)), n)) > 0)))))
+}
+
 // Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 // local
 func parsePidParts(p ObsTargetPid) struct{ Head int64; Tail int64 } {
@@ -1681,55 +1706,67 @@ func targetStillTrackedP(st ObsState, target ObsTargetPid) bool {
 		alHas(obsstateWsSubs(st), asWsSubKey(target)))
 }
 
-// Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+// Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+// target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+// a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
 // local
 // !caps: !actors
 func ensureMonitored(mon map[ObsTargetPid]int64, target ObsTargetPid, myNode int64) map[ObsTargetPid]int64 {
 	if alHas(mon, target) {
-		return mon
+		if (alGet(mon, target) < 0) {
+			return alPut(mon, target, 0)
+		} else {
+			return mon
+		}
 	} else if alTruthy(isRemotePidP(target, myNode)) {
 		mref := monitor(target)
 		return alPut(mon, target, func() any { if numberp(mref) { return alWrap((mref + 0)) }; return 0 }())
 	} else {
-		sup.link(target)
+		monitor(target)
 		return alPut(mon, target, 0)
 	}
 }
 
-// Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+// Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+// it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
 // local
 // !caps: !actors
 func unwatchTarget(mon map[ObsTargetPid]int64, target ObsTargetPid) map[ObsTargetPid]int64 {
 	if (!(alHas(mon, target))) {
 		return mon
+	} else if (alGet(mon, target) <= 0) {
+		return alPut(mon, target, -1)
 	} else {
-		mref := alGet(mon, target)
-		if (mref > 0) {
-			__acr_rt_demonitor(mref)
-		} else {
-			sup.unlink(target)
-		}
+		__acr_rt_demonitor(alGet(mon, target))
 		return alDel(mon, target)
 	}
 }
 
-// Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+// Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
 // local
 // !caps: !actors
 func unwatchAllLoop(ks []ObsTargetPid, mon map[ObsTargetPid]int64) bool {
 	if (ks == nil) {
 		return true
 	} else {
-		k := alHead(ks)
-		if alHas(mon, k) {
-			mref := alGet(mon, k)
-			if (mref > 0) {
-				__acr_rt_demonitor(mref)
-			} else {
-				sup.unlink(k)
-			}
+		if (alHas(mon, alHead(ks)) && (alGet(mon, alHead(ks)) > 0)) {
+			__acr_rt_demonitor(alGet(mon, alHead(ks)))
 		}
 		return unwatchAllLoop(alTail(ks), mon)
+	}
+}
+
+// Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
+// local
+func activeWatchCount(ks []ObsTargetPid, mon map[ObsTargetPid]int64, acc int64) int64 {
+	if (ks == nil) {
+		return acc
+	} else {
+		return activeWatchCount(
+			alTail(ks),
+			mon,
+			func() any { if (alGet(mon, alHead(ks)) >= 0) { return alWrap((acc + 1)) }; return acc }(),
+		)
 	}
 }
 
@@ -1741,7 +1778,7 @@ func handleDownNotice(st ObsState, deadPid ObsTargetPid, reason AlSym) ObsState 
 	rstr := reasonToStr(reason)
 	isCrash := ((!(alEq(reason, alSym("normal")))) && (!(alEq(reason, alSym("shutdown")))))
 	mon0 := obsstateMonitored(st)
-	mon1 := func() any { if alHas(mon0, deadPid) { return unwatchTarget(mon0, deadPid) }; return mon0 }()
+	mon1 := func() any { if alHas(mon0, deadPid) { return alDel(mon0, deadPid) }; return mon0 }()
 	subs0 := obsstateWsSubs(st)
 	subKey := asWsSubKey(deadPid)
 	subs1 := func() any { if alHas(subs0, subKey) { return alDel(subs0, subKey) }; return subs0 }()
@@ -2445,7 +2482,7 @@ func obsEngineLoop(st ObsState) AlSym {
 				obsstateDeadQLen(st),
 				obsstateSupDeadCount(st),
 				obsstateSupDeadQLen(st),
-				alLen(obsstateMonitored(st)),
+				activeWatchCount(mapKeys(obsstateMonitored(st)), obsstateMonitored(st), 0),
 			)},
 		)
 		return obsEngineLoop(st)
@@ -2631,7 +2668,7 @@ func obsEngineLoop(st ObsState) AlSym {
 	panic("non-exhaustive")
 }
 
-// Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
+// Supervised entry point for the observer engine actor; traps its supervisor's exit signals and signals ready.
 // local
 // !caps: (!io !actors !try)
 func obsEngineEntry(starter AlPid[ObsReadyMsg], startNs int64, opts ObsOpts) AlSym {
@@ -3068,7 +3105,9 @@ func obsHttpDispatch[V any, W any](engine AlPid[ObsCmd], opts ObsOpts, killToken
 	method := reqStr(req, alSym(":method"))
 	path := reqStr(req, alSym(":path"))
 	query := reqStr(req, alSym(":query"))
-	if (alEqual(method, "GET") && alEqual(path, "/")) {
+	if (!(alTruthy(loopbackHostP(reqHeader(req, "host"))))) {
+		return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
+	} else if (alEqual(method, "GET") && alEqual(path, "/")) {
 		return httpHtmlResp(200, htmlBody)
 	} else if (alEqual(method, "GET") && alEqual(path, "/api/summary")) {
 		ref := nextRpcRef()
