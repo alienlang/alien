@@ -229,9 +229,23 @@
     (t (format-sexp ty))))
 
 ;; Case-insensitive structural key of a type expression, the comparison used by every signature check. A
-;; `(struct X)` reference left by alias expansion keys as `x`, the type it names.
+;; `(struct X)` reference left by alias expansion keys as `x`, the type it names, and every structural record keys
+;; in its canonical field order, so two spellings of one record type share one key.
 (def xa-tr-ty-key (ty)
-  (string-downcase (xa-tr-ty-show (xa-tr-unstruct ty nil))))
+  (string-downcase (xa-tr-ty-show (xa-tr-unstruct (xa-tr-rec-canon ty) nil))))
+
+;; Canonical spelling of a type expression: every `(record ...)` inside it with its fields sorted by key label
+;; (`&open`, its row variable and `!record` kept, via Feature B's `xa-rec-sort-raw`); the identity when none.
+(def xa-tr-rec-canon (ty)
+  (if (xa-tr-has-rec-p (list ty)) (xa-rec-sort-raw ty) ty))
+
+;; Explicit-stack test for a `record` / `!record` head anywhere inside a type expression.
+(def xa-tr-has-rec-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-tr-has-rec-p (cdr stk)))
+    ((xa-rec-type-p (car stk)) t)
+    (t (xa-tr-has-rec-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))))
 
 ;; Replaces every `(struct X)` reference inside a type expression with `X` itself, unless `X` is one of the type
 ;; variables `tvs` in scope (there the reference is what keeps the struct apart from the variable).
@@ -264,11 +278,17 @@
 ;; `(pair i64 str)` reads `pair_i64_str`. A `_` separator is the one byte a component may contain that a
 ;; z-encoded name may not, so two types of different nesting could in principle share a component;
 ;; `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
-;; which keeps one generated helper from silently answering two targets. nil for a non-type shape.
+;; which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
+;; and the empty closed record `(record)` reads `record`. nil for a non-type shape.
 (def xa-tr-ty-comp (ty)
+  (xa-tr-ty-comp-1 (xa-tr-rec-canon ty)))
+
+;; Worker of `xa-tr-ty-comp` over an already canonical type expression.
+(def xa-tr-ty-comp-1 (ty)
   (let ((nm (xa-tr-tyname ty)))
     (cond
       ((not (null nm)) (xa-tr-zenc nm))
+      ((and (xa-rec-type-p ty) (null (cdr ty))) (xa-tr-zenc (string-downcase (str (car ty)))))
       ((and (pairp ty) (xa-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))) (pairp (cdr ty)))
        (xa-tr-ty-comp-args (cdr ty) (xa-tr-zenc (str (car ty)))))
       (t nil))))
@@ -278,7 +298,7 @@
   (cond
     ((null xs) acc)
     ((or (null (pairp xs)) (null acc)) nil)
-    (t (xa-tr-ty-comp-args (cdr xs) (xa-tr-ty-comp-join acc (xa-tr-ty-comp (car xs)))))))
+    (t (xa-tr-ty-comp-args (cdr xs) (xa-tr-ty-comp-join acc (xa-tr-ty-comp-1 (car xs)))))))
 
 ;; Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
 (def xa-tr-ty-comp-join (acc c)
@@ -767,6 +787,7 @@
                 (error "Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")))
          (disp (str (car hdr)))
          (low (string-downcase disp))
+         (_sp (xa-rec-chk-decl-name disp))
          (tps (cdr hdr))
          (_np (if (and (pairp tps) (null (cdr tps)) (symbolp (car tps)))
                 t
@@ -779,7 +800,8 @@
          (_tpok (if (or (xa-prim-type-name-p tp) (>= (string-find tpraw "/" 0) 0))
                   (error (cat "Trait error: invalid type parameter " (cat tpraw (cat " in trait " disp))))
                   t))
-         (_nmok (if (or (xa-builtin-type-name-p (xa-tr-base-name low)) (null (xa-tr-qual-name-ok-p low)))
+         (_nmok (if (or (xa-builtin-type-name-p (xa-tr-base-name low)) (null (xa-tr-qual-name-ok-p low))
+                      (xa-decl-name-bad-p (car hdr)))
                   (error (cat "Trait error: invalid trait name " disp))
                   t))
          (_dup (if (xa-sb-has-p (cat "t:" low) ctx)
