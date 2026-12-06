@@ -82,7 +82,7 @@
   ;; Decodes one frame after the caller's window and content limits have been checked.
   (def- body ((s str) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/Emit
     (let* ((content (dictionary-content dict)) (declared (header-content-size hd))
-           (hint (if (fx< declared 0) 32 (b/min-size declared (fx* 8 (fx- (len s) p))))))
+           (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- (len s) p) 8))))))
       (match (seq/expand s content (header-window hd)
               (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
                 (block-step s q o hd e left))

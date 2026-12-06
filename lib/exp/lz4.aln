@@ -1,4 +1,4 @@
-;;; Pure LZ4 block and frame decoding, with a bounded greedy block encoder.
+;;; Pure LZ4 block and frame decoding, with a fast greedy block encoder.
 (module exp.lz4
   (export block-decompress block-decompress-limit block-compress frame-decompress frame-decompress-limit xxh32)
   (import result :as res)
@@ -14,6 +14,9 @@
   ;; Fixed frame fields plus a one-shot output reservation, separate from the declared size check.
   (struct Header (flags i64) (block i64) (declared i64) (cap i64) (message str) (reserve bool))
 
+  ;; Block exit metadata kept out of the hot sequence loop's register set.
+  (struct SeqTail (msg str) (next i64) (hd Header))
+
   ;; Validates exact content length and optional checksum after the end mark.
   (def- finish ((s str) (p i64) (hd Header) (data str)) -> out/Emit
     (let ((check (fx> (fxand (header-flags hd) 4) 0)))
@@ -28,56 +31,77 @@
           ((fx< n 15) (fxor (fxshl n 32) p))
           (t (block/extend-length s p end n max))))
 
-  ;; Choose exact short word writes after the sequence loop has checked the whole span.
+  ;; Choose exact short word writes ordered by frequency, keeping the hot loop compact.
   (defmacro append-literals (out source start end n)
-    `(cond ((fx= ,n 0) ,out)
-           ((fx= ,n 1) (strbuf-push-byte! ,out (byte ,source ,start)))
-           ((fx= ,n 2) (strbuf-push-u16! ,out (bytes-u16-at ,source ,start)))
+    `(cond ((fx= ,n 1) (strbuf-push-byte! ,out (byte ,source ,start)))
            ((fx= ,n 4) (strbuf-push-u32! ,out (bytes-u32-at ,source ,start)))
-           ((fx= ,n 7) (strbuf-push-u56! ,out (bytes-u56-at ,source ,start)))
+           ((fx= ,n 2) (strbuf-push-u16! ,out (bytes-u16-at ,source ,start)))
+           ((fx= ,n 0) ,out)
            (t (strbuf-push-slice! ,out ,source ,start ,end))))
 
-  ;; The interior handles short literals and zero or one match-extension byte in one iteration.
-  ;; Leave final sequences, longer extensions and boundary errors to the fully checked reader.
-  (def- sequences ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (msg str) (last i64)
-                   (next i64) (hd Header) (dst !strbuf)) -> out/Emit
-    (if (fx>= p end) (out/Invalid "lz4: missing final literal sequence")
-      (let* ((token (byte s p)) (count (fxshr token 4)) (low (fxand token 15))
-             (q (fx+ p 1)) (r (fx+ q count)) (m (fx+ r 2)) (pos (fx+ o count)))
-        (if (and (fx< count 15) (fx< m end))
-          (let* ((extra (if (fx< low 15) 0 (byte s m))) (nex (if (fx< low 15) m (fx+ m 1)))
-                 (length (fx+ (fx+ low 4) extra)) (total (fx+ pos length)))
-            (if (and (fx< extra 255) (fx< nex end) (fx<= total cap))
-              (let ((distance (bytes-u16-at s r)))
-                (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
-                  (let* (((with-lit !strbuf) (append-literals dst s q r count))
-                         ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
-                    (sequences s nex end total floor cap msg pos next hd with-match))))
-              (slow-sequence s p end o floor cap msg last next hd dst token)))
-          (slow-sequence s p end o floor cap msg last next hd dst token)))))
+  ;; Fast 1-byte literal extension path (hi == 15, lext < 255, low < 15), kept out of sequences to avoid register spills.
+  (def- sequences-ext ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                       (tl SeqTail) (dst !strbuf) (token i64) (low i64)) -> out/Emit
+    (let ((q0 (fx+ p 1)))
+      (if (fx< q0 end)
+        (let ((lext (byte s q0)))
+          (if (and (fx< lext 255) (fx< low 15))
+            (let* ((count (fx+ 15 lext)) (q (fx+ q0 1)) (r (fx+ q count)) (m (fx+ r 2))
+                   (pos (fx+ o count)) (length (fx+ low 4)) (total (fx+ pos length)))
+              (if (and (fx< m end) (fx<= total cap))
+                (let ((distance (bytes-u16-at s r)))
+                  (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                    (sequences s m end total floor cap pos tl
+                               (strbuf-push-backref! (strbuf-push-slice! dst s q r) distance length))))
+                (slow-sequence s p end o floor cap last tl dst token)))
+            (slow-sequence s p end o floor cap last tl dst token)))
+        (slow-sequence s p end o floor cap last tl dst token))))
 
-  ;; Decode one extended or final sequence, preserving exact error ordering at the input and output limits.
-  (def- slow-sequence ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (msg str) (last i64)
-                       (next i64) (hd Header) (dst !strbuf) (token i64)) -> out/Emit
-    (let* ((lit (span s (fx+ p 1) end (fxshr token 4) (fx- cap o)))
-             (count (fxshr lit 32)) (q (fxand lit 4294967295)) (r (fx+ q count)) (pos (fx+ o count)))
-        (cond ((fx= lit -2) (out/Invalid msg))
-              ((or (fx< lit 0) (fx> r end)) (out/Invalid "lz4: truncated literals"))
-              ((fx= r end)
-               (if (and (fx>= last 0) (or (fx< count 5) (fx< (fx- pos last) 12))) (out/Invalid "lz4: invalid final literals")
-                 (let (((with-lit !strbuf) (append-literals dst s q r count)))
-                   (if (fx< next 0) (out/Decoded (strbuf-to-str with-lit) end)
-                     (blocks s next hd pos with-lit)))))
-              ((fx> (fx+ r 2) end) (out/Invalid "lz4: truncated match offset"))
-              (t (let ((distance (bytes-u16-at s r)))
-                   (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
-                     (let ((match (span s (fx+ r 2) end (fxand token 15) (fx- (fx- cap pos) 4))))
-                       (cond ((fx= match -2) (out/Invalid msg))
-                             ((fx< match 0) (out/Invalid "lz4: truncated match length"))
-                             (t (let* ((length (fx+ 4 (fxshr match 32)))
-                                       ((with-lit !strbuf) (append-literals dst s q r count))
-                                       ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
-                                  (sequences s (fxand match 4294967295) end (fx+ pos length) floor cap msg pos next hd with-match)))))))))))
+  ;; Interior sequence loop handles short literals (hi < 15) and 0..1 match extension bytes inline,
+  ;; keeping exit metadata packed in SeqTail and delegating extended literals to sequences-ext.
+  (def- sequences ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                   (tl SeqTail) (dst !strbuf)) -> out/Emit
+    (if (fx>= p end) (out/Invalid "lz4: missing final literal sequence")
+      (let* ((token (byte s p)) (hi (fxshr token 4)) (low (fxand token 15)) (q0 (fx+ p 1)))
+        (if (fx< hi 15)
+          (let* ((r (fx+ q0 hi)) (m (fx+ r 2)) (pos (fx+ o hi)))
+            (if (fx< m end)
+              (let* ((extra (if (fx< low 15) 0 (byte s m)))
+                     (nex (if (fx< low 15) m (fx+ m 1)))
+                     (length (fx+ (fx+ low 4) extra)) (total (fx+ pos length)))
+                (if (and (fx< extra 255) (fx< nex end) (fx<= total cap))
+                  (let ((distance (bytes-u16-at s r)))
+                    (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                      (let* (((with-lit !strbuf) (append-literals dst s q0 r hi))
+                             ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
+                        (sequences s nex end total floor cap pos tl with-match))))
+                  (slow-sequence s p end o floor cap last tl dst token)))
+              (slow-sequence s p end o floor cap last tl dst token)))
+          (sequences-ext s p end o floor cap last tl dst token low)))))
+
+  ;; Decode one multi-byte-extended or final sequence, preserving exact error ordering at all limits.
+  (def- slow-sequence ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                       (tl SeqTail) (dst !strbuf) (token i64)) -> out/Emit
+    (let* ((msg (seqtail-msg tl))
+           (lit (span s (fx+ p 1) end (fxshr token 4) (fx- cap o)))
+           (count (fxshr lit 32)) (q (fxand lit 4294967295)) (r (fx+ q count)) (pos (fx+ o count)))
+      (cond ((fx= lit -2) (out/Invalid msg))
+            ((or (fx< lit 0) (fx> r end)) (out/Invalid "lz4: truncated literals"))
+            ((fx= r end)
+             (if (and (fx>= last 0) (or (fx< count 5) (fx< (fx- pos last) 12))) (out/Invalid "lz4: invalid final literals")
+               (let (((with-lit !strbuf) (append-literals dst s q r count)))
+                 (if (fx< (seqtail-next tl) 0) (out/Decoded (strbuf-to-str with-lit) end)
+                   (blocks s (seqtail-next tl) (seqtail-hd tl) pos with-lit)))))
+            ((fx> (fx+ r 2) end) (out/Invalid "lz4: truncated match offset"))
+            (t (let ((distance (bytes-u16-at s r)))
+                 (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                   (let ((match (span s (fx+ r 2) end (fxand token 15) (fx- (fx- cap pos) 4))))
+                     (cond ((fx= match -2) (out/Invalid msg))
+                           ((fx< match 0) (out/Invalid "lz4: truncated match length"))
+                           (t (let* ((length (fx+ 4 (fxshr match 32)))
+                                     ((with-lit !strbuf) (append-literals dst s q r count))
+                                     ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
+                                (sequences s (fxand match 4294967295) end (fx+ pos length) floor cap pos tl with-match)))))))))))
 
   ;; Verifies raw block bytes before opening a bounded sequence loop or appending them directly.
   (def- blocks ((s str) (p i64) (hd Header) (o i64) (dst !strbuf)) -> out/Emit
@@ -102,12 +126,13 @@
                          (strbuf-new (b/min-size (header-declared hd) (b/min-size 16777216 (fxshl (fx- (len s) q) 6))))
                          dst))
                       (state (if reserve (make-header flags max (header-declared hd) (header-cap hd) (header-message hd) nil) hd)))
-                 (sequences s q r o (if (fx> (fxand flags 32) 0) o 0) cap msg -1 next state buf)))))))
+                 (sequences s q r o (if (fx> (fxand flags 32) 0) o 0) cap -1 (make-seqtail msg next state) buf)))))))
 
   ;; Decodes a raw block whose source length is supplied by the string boundary.
   (def block-decompress-limit ((s str) (limit i64)) -> (res/Result str str)
-    (let* ((cap (b/clamp-output limit)) (msg (b/limit-message cap)) (hd (make-header 0 0 -1 cap msg nil)))
-      (match (sequences s 0 (len s) 0 0 cap msg -1 -1 hd (strbuf-new 32))
+    (let* ((cap (b/clamp-output limit)) (msg (b/limit-message cap)) (hd (make-header 0 0 -1 cap msg nil))
+           (init (b/min-size cap (b/min-size 16777216 (fx+ 32 (fxshl (len s) 4))))))
+      (match (sequences s 0 (len s) 0 0 cap -1 (make-seqtail msg -1 hd) (strbuf-new init))
         ((out/Decoded data _) (res/Ok data))
         ((out/Invalid err) (res/Err err)))))
 
