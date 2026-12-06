@@ -12581,7 +12581,7 @@ function xatPgFixturesScript() {
   return stringJoin(
     [
       "lkb=$1; clb=$2; d=$3",
-      "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/xa_cli.aln",
+      "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
       "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
       "set -eu",
       "export PATH=/usr/bin:/bin",
@@ -12645,7 +12645,7 @@ function xatSecPgFixtures(linker, cli, td) {
   if ((!(head(mk) === 0n))) {
     return "pgsafe fixtures: cannot create temp dir";
   } else if ((head(res) === 77n)) {
-    xatSkip("tools/xa_xao_linker.aln and tools/xa_cli.aln sources", "XAO private-group pgsafe fixture tests", td);
+    xatSkip("tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources", "XAO private-group pgsafe fixture tests", td);
     return null;
   } else if ((head(res) === 0n)) {
     return null;

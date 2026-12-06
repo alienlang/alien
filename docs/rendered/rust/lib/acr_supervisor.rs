@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 37 fns, 1 structs | 25 effectful]
+// [Alien pure view (rust) | 37 fns, 1 structs | 24 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -167,7 +167,6 @@ pub mod acr_supervisor {
     /// Validate every legacy child spec synchronously before spawning: proper spec list, exact
     /// (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
     // local
-    // !caps: !dyn
     fn sup_validate_specs<E>(specs: Vec<E>, seen: Vec<E>) -> bool {
         if specs.is_none() {
             true

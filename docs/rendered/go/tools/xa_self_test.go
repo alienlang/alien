@@ -15290,7 +15290,7 @@ func xatPgFixturesScript() any {
 	return stringJoin(
 		[]any{
 			"lkb=$1; clb=$2; d=$3",
-			"lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/xa_cli.aln",
+			"lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
 			"[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
 			"set -eu",
 			"export PATH=/usr/bin:/bin",
@@ -15355,7 +15355,7 @@ func xatSecPgFixtures(linker any, cli any, td any) any {
 		return "pgsafe fixtures: cannot create temp dir"
 	} else if (alHead(res) == 77) {
 		xatSkip(
-			"tools/xa_xao_linker.aln and tools/xa_cli.aln sources",
+			"tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources",
 			"XAO private-group pgsafe fixture tests",
 			td,
 		)
