@@ -1484,7 +1484,11 @@
                  (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-q1-kernel))
                  (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-group-sum-f32-kernel))
                  (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-join-agg-kernel))
-                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-synth-sf10-kernel)))))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-synth-sf10-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-synth-shard-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-hash-join-agg-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-radix-hist-i32-kernel))
+                 (check-gpu-kernel-ptx (exp.dw.gpu_kernels/dw-gpu-topn-filter-i32-kernel)))))
     (check "w5a-gpu-olap-ptx-verify" ok)))
 
 ;; ---------------------------------------------------------------------------
