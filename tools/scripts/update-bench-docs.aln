@@ -447,6 +447,7 @@
           (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
             "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
             "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
+            "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
             "HEADLINE_TABLE" (bmd/build-headline-table results verif))
             "STEADY_SUMMARY" (bmd/build-steady-summary results))
             "STEADY_TABLE" (bmd/build-steady-table results))
@@ -508,6 +509,7 @@
                                        (cons (sh/path-join root "README.md")
                                              (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
                                                    "ML_HEADLINE"
+                                                   "HIGHLIGHTS_CONC"
                                                    "HEADLINE_TABLE" "STEADY_SUMMARY"
                                                    "CONCURRENCY_SUMMARY" "ML_BENCH_SUMMARY"))
                                        (cons (sh/path-join root "docs/benchmarks.md")
