@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1349,13 +1349,14 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
     let pthread_p = (if al_truthy(&(apple_p)) { apple_p } else { android_p });
     let lib_p1 = (if al_truthy(&(lib_p)) { lib_p } else { xa_tgt_ios_p(td1) });
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt(
+    let s1 = xa_air_m4b_stage1_user_mt_opts(
         forms,
         "all",
         true,
         true,
         o2_p,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p())
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p()),
+        preempt_p
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);

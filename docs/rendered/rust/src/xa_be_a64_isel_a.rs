@@ -1,11 +1,11 @@
-// [Alien pure view (rust) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2967,5 +2967,35 @@ pub fn xa_be_a64_split_recv_dsts_ex(dsts: Val, loc_map: Val, vmap: Val, fr: Val,
 /// Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs.
 pub fn xa_be_a64_split_recv_dsts(dsts: Val, loc_map: Val, vmap: Val, fr: Val, fidx: Val, gpr_ra: Val, gpr_xl: Val, gpr_live: Val, fp_pairs: Val) -> Val {
     xa_be_a64_split_recv_dsts_ex(dsts, loc_map, vmap, fr, None, fidx, gpr_ra, gpr_xl, gpr_live, fp_pairs)
+}
+
+/// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+/// `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+/// and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+/// exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+pub fn xa_be_a64_emit_fminmax(opstr: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let dx = xa_be_a64_op_fpr_id(dst_xloc);
+    let ax = xa_be_a64_op_fpr_reg(op_a, loc_map, vmap, fr);
+    let bx = xa_be_a64_op_fpr_reg(op_b, loc_map, vmap, fr);
+    let r_d = (if (dx >= 0) { dx } else { 30 });
+    let ra = (if (ax >= 0) { ax } else { 30 });
+    let rb = (if (bx >= 0) { bx } else { 31 });
+    let s0 = if (ax >= 0) {
+        st
+    } else {
+        xa_be_a64_load_op_fpr_typed(op_a, "f64", ra, loc_map, vmap, fr, data_map, st)
+    };
+    let s1 = if (bx >= 0) {
+        s0
+    } else {
+        xa_be_a64_load_op_fpr_typed(op_b, "f64", rb, loc_map, vmap, fr, data_map, s0)
+    };
+    let __th_1 = s1;
+    let __th_2 = xa_be_a64_emit(vec![sym("fcmp-d"), ra, rb], __th_1);
+    let __th_3 = xa_be_a64_emit(
+        vec![sym("fcsel-d"), r_d, ra, rb, (if (opstr == "l.fmin") { "mi" } else { "gt" })],
+        __th_2
+    );
+    xa_be_a64_store_fpr(dst_xloc, r_d, fr, __th_3)
 }
 

@@ -1328,6 +1328,14 @@ function xaFncapHoKind(hn0) {
           return null;
         }
       }
+      case 109n:
+      {
+        if (al_equal(hn, "map-fold")) {
+          return 3n;
+        } else {
+          return null;
+        }
+      }
       case 112n:
       {
         if (al_equal(hn, "pmap")) {

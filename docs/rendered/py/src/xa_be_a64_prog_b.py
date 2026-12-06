@@ -1172,14 +1172,15 @@ def xa_be_a64_build_elf_from_cmod(cmod0, prof):
             else xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0p), top_fn, None)
         )
         f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
-        u_res = xa_be_a64_compile_mod_packed_par(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None)
+        u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p)
+        u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr)
         u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
         u_chunks = nth(0, u_pl)
         cmod0c1 = nth(1, u_pl)
         t_res = (
             xa_air_ok([None, cmod0c1])
             if (tail(f_sp) is None)
-            else xa_be_a64_compile_mod_packed_par(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None)
+            else xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
         )
         t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
         top_chunks = nth(0, t_pl)
@@ -1346,7 +1347,7 @@ def xa_be_a64_emit_jit(code_forms, data_forms, ext_tbl, jitvbase):
     r1 = xa_be_a64_encode_loop(wcode, 0, jitvbase, tbl2, None)
     padlen = (dataoff - codeend)
     r2 = xa_push_zeros_raw(padlen, r1)
-    r3 = xa_be_a64_encode_loop(data_forms2, 0, datavaddr, tbl2, r2)
+    r3 = xa_be_a64_encode_loop_ex(data_forms2, 0, datavaddr, tbl2, None, r2)
     chunks = reverse(r3)
     totbytes = (dataoff + datasz)
     return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
@@ -1631,8 +1632,11 @@ def xa_be_a64_enc_data_xao_loop(forms, pos, chs, defs, rel64s):
         if al_equal(__xar_case_k, sym("lbl")):
             nm = nth(1, form)
             return xa_be_a64_enc_data_xao_loop(rem, pos, chs, (cons(cons(nm, pos), defs) if stringp(nm) else defs), rel64s)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(
+                pos,
+                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+            )
             return xa_be_a64_enc_data_xao_loop(rem, (pos + pad), xa_push_zeros_raw(pad, chs), defs, rel64s)
         elif al_equal(__xar_case_k, sym("zeros")):
             cnt = nth(1, form)

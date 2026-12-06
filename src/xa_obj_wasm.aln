@@ -361,11 +361,16 @@
 (def xa-obj-wasm-enc-code (fs acc)
   (if (null fs) acc (xa-obj-wasm-enc-code (cdr fs) (xa-obj-wasm-enc-body (car fs) acc))))
 
-;; Encode the function-name subsection entries (index, name).
+;; Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 (def xa-obj-wasm-enc-fnames (ns i acc)
-  (if (null ns)
-    acc
-    (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) (xa-obj-wasm-name (car ns) (xa-obj-wasm-uleb i acc)))))
+  (cond
+    ((null ns) acc)
+    ((null (car ns)) (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) acc))
+    (t (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) (xa-obj-wasm-name (car ns) (xa-obj-wasm-uleb i acc))))))
+
+;; Number of non-nil names in ns.
+(def xa-obj-wasm-named-count (ns n)
+  (cond ((null ns) n) ((null (car ns)) (xa-obj-wasm-named-count (cdr ns) n)) (t (xa-obj-wasm-named-count (cdr ns) (fx+ n 1)))))
 
 ;; Append a section `(id size content)` given its REVERSED content accumulator; skipped when `emit-p` is nil.
 (def xa-obj-wasm-section (id content-rev emit-p acc)
@@ -418,7 +423,7 @@
     (->>
       (if (null names)
         a11
-        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-len names) nil)))
+        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-named-count names 0) nil)))
                (sub1 (xa-obj-wasm-bs (reverse sub) (xa-obj-wasm-uleb (xa-obj-wasm-len sub) (list 1))))
                (content (xa-obj-wasm-name "name" nil)))
           (xa-obj-wasm-section 0 (xa-obj-wasm-bs (reverse sub1) content) t a11)))

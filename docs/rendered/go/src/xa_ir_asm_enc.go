@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -408,7 +408,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160, 179, 181:
+	case 152, 153, 154, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
@@ -1018,9 +1018,17 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 	case 181:
 		return xaEncXxRaw(102, 100, nth(1, ins), nth(2, ins), acc)
 	case 184:
-		panic("xa-enc-inst-raw: op 184 is reserved/unsupported")
+		return xaEncXxRaw(242, 93, nth(1, ins), nth(2, ins), acc)
 	case 185:
-		panic("xa-enc-inst-raw: op 185 is reserved/unsupported")
+		return xaEncXxRaw(242, 95, nth(1, ins), nth(2, ins), acc)
+	case 192:
+		return xaEncXxRaw(102, 212, nth(1, ins), nth(2, ins), acc)
+	case 193:
+		return xaEncXxRaw(102, 251, nth(1, ins), nth(2, ins), acc)
+	case 194:
+		return xaEncXxRaw(102, 92, nth(1, ins), nth(2, ins), acc)
+	case 195:
+		return xaEncXxRaw(102, 219, nth(1, ins), nth(2, ins), acc)
 	case 186:
 		return xaEncFenceRaw(nth(1, ins), acc)
 	case 187:
@@ -2084,9 +2092,25 @@ func xaPushElfEhdrRaw(entry any, acc any) any {
 	return xaPushElfEhdrPhnumRaw(entry, 2, acc)
 }
 
-// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+// First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
+func xaElfCodeOff() any {
+	return 192
+}
+
+// First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+// padded to a 32-byte boundary (288B = 0x120).
 func xaElfAirJitCodeOff() any {
-	return 272
+	return 288
+}
+
+// Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count.
+func xaElfHdrPad(codeOff any, hdrBytes any) any {
+	pad := (codeOff - hdrBytes)
+	if ((!((codeOff & 31) == 0)) || (pad < 0)) {
+		panic(alCat("ELF code-off not 32-byte aligned or < headers: ", alStr(codeOff)))
+	} else {
+		return pad
+	}
 }
 
 // Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
@@ -2360,7 +2384,7 @@ func xaRelaxCodeChunk(insts any, startpos any, vbase any, seedtbl any) any {
 // Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
 func xaEmitElfCore(codeinsts any, datainsts any, bsssize any) any {
 	vbase := 4194304
-	codeoff := 176
+	codeoff := xaElfCodeOff()
 	rel := xaRelaxCodeChunk(codeinsts, codeoff, vbase, nil)
 	codeend := alHead(rel)
 	tbl1 := nth(1, rel)
@@ -2379,7 +2403,8 @@ func xaEmitElfCore(codeinsts any, datainsts any, bsssize any) any {
 	r0 := xaPushElfEhdrRaw(entry, nil)
 	r1 := xaPushElfPhdrRaw(5, 0, vbase, codeend, codeend, r0)
 	r2 := xaPushElfPhdrRaw(6, dataoff, datavaddr, datasz, dmemsz, r1)
-	r3 := xaPass2RawLoop(rcode, codeoff, vbase, tbl3, r2)
+	r2p := xaPushZerosRaw(xaElfHdrPad(codeoff, 176), r2)
+	r3 := xaPass2RawLoop(rcode, codeoff, vbase, tbl3, r2p)
 	padlen := (dataoff - codeend)
 	r4 := xaPushZerosRaw(padlen, r3)
 	r5 := xaPass2RawLoop(dnorm, 0, datavaddr, tbl3, r4)
@@ -3829,7 +3854,13 @@ func xaStreamFinishElfParts(sst any, rtdata any, udata any, bsssize any, noteDes
 	h0 := xaPushElfEhdrPhnumRaw(entry, func() any { if alTruthy(noteP) { return 3 }; return 2 }(), nil)
 	h1 := xaPushElfPhdrRaw(5, 0, vbase, codeend, codeend, h0)
 	h2 := xaPushElfPhdrRaw(6, dataoff, datavaddr, datasz, dmemsz, h1)
-	h3 := func() any { if alTruthy(noteP) { return xaPushAirJitNoteRaw(vbase, noteDesc, h2) }; return h2 }()
+	h3 := xaPushZerosRaw(
+		xaElfHdrPad(
+			func() any { if alTruthy(noteP) { return xaElfAirJitCodeOff() }; return xaElfCodeOff() }(),
+			func() any { if alTruthy(noteP) { return 272 }; return 176 }(),
+		),
+		func() any { if alTruthy(noteP) { return xaPushAirJitNoteRaw(vbase, noteDesc, h2) }; return h2 }(),
+	)
 	chunks := xaRevPrepend(h3, bodychunks)
 	totbytes := (dataoff + datasz)
 	return []any{alCons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, noteP}

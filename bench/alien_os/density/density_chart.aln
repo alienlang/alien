@@ -1,0 +1,76 @@
+;;; Render the measured medians without suggesting different protection boundaries are equivalent.
+(module density.density_chart
+  (export svg)
+  (import exp.str :as s)
+
+  ;; Provide an explicit light fallback plus native dark-mode colors.
+  (def- style () -> str
+    (cat "<style>"
+         "svg{--bg:#fff;--fg:#172431;--soft:#475569;--line:#cbd5e1;--band:#eef2f6;--brand:#0e6865}"
+         "@media(prefers-color-scheme:dark){svg{--bg:#111820;--fg:#e8eef3;--soft:#b2c2d0;--line:#3b4a59;--band:#1c2935;--brand:#6ee7db}}"
+         "text{font:14px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:24px}"
+         ".soft{fill:var(--soft);font-size:12px}.heading{fill:var(--brand);font-weight:700;font-size:16px}"
+         ".number{font:14px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}"
+         "</style>\n"))
+
+  ;; Escape every label, keeping the generator safe for data loaded from JSON.
+  (def- xml ((raw str)) -> str
+    (s/replace-all (s/replace-all (s/replace-all raw "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+  ;; Share one layout for row labels, headers and right-aligned metrics.
+  (def- text ((class str) (x i64) (y i64) (value str)) -> str
+    (cat "<text class=\"" class "\" x=\"" (str x) "\" y=\"" (str y) "\">" (xml value) "</text>\n"))
+
+  ;; Keep row backgrounds inset from the chart frame.
+  (def- band ((y i64)) -> str
+    (cat "<rect class=\"band\" x=\"18\" y=\"" (str y) "\" width=\"964\" height=\"24\" rx=\"3\"/>\n"))
+
+  ;; Define the columns from the same metric keys written to JSON.
+  (def- columns ((id str)) -> (list (tuple str str i64))
+    (cond ((equal id "density_1000")
+           (list (vec "launch_ms" "Launch ms" 672) (vec "ping_ms" "Sweep ms" 762)
+                 (vec "pss_mib" "PSS MiB" 851) (vec "rss_mib" "RSS MiB" 957)))
+          ((equal id "rpc_pipeline")
+           (list (vec "p50_us" "p50 µs" 657) (vec "p99_us" "p99 µs" 747) (vec "requests_per_s" "Requests/s" 957)))
+          (t (list (vec "recovery_ms" "Recovery ms" 957)))))
+
+  ;; Bold where the section starts; the rows retain comparable units, not normalized bars.
+  (def- cells ((cols (list (tuple str str i64))) (y i64) (row (? map))) -> str
+    (if (null cols) ""
+      (let* ((col (car cols)) (value (if row (s/fmt-f64-2 (get row (at col 0))) (at col 1))))
+        (cat (text "number" (at col 2) y value) (cells (cdr cols) y row)))))
+
+  ;; Leave an explicit skipped cell in place of every unmeasured row.
+  (def- rows ((arms (vec map)) (i i64) (y i64) (cols (list (tuple str str i64)))) -> str
+    (if (fx= i (len arms)) ""
+      (let* ((arm (at arms i)) (med (get-or arm "median" nil)))
+        (cat (if (fx= (fxand i 1) 0) (band (fx- y 17)) "")
+             (text "name" 28 y (cat (get arm "arm") " | " (get arm "isolation_tier")))
+             (if (has arm "sweep_mode") (text "mode" 527 y (get arm "sweep_mode")) "")
+             (if med (cells cols y med) (text "number" 957 y "Skipped"))
+             (rows arms (fx+ i 1) (fx+ y 25) cols)))))
+
+  ;; Draw a workload section without hiding the execution tier of any arm.
+  (def- section ((w map) (y i64) (title str)) -> str
+    (let ((cs (columns (get w "id"))))
+      (cat (text "heading" 28 y title)
+           (if (equal (get w "id") "density_1000") (text "mode" 527 (fx+ y 23) "Mode") "")
+           (cells cs (fx+ y 23) nil) (rows (get w "arms") 0 (fx+ y 49) cs))))
+
+  ;; Present three compact result panels; keep physical accounting caveats visible in the image.
+  (def svg ((data map)) -> str
+    (let ((work (get data "workloads")))
+      (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"671\" viewBox=\"0 0 1000 671\" role=\"img\" aria-labelledby=\"title desc\">\n"
+           "<title id=\"title\">AlienOS density, RPC and fault recovery</title>\n"
+           "<desc id=\"desc\">Pinned workload medians. Actor, hardware, process and shared-address-space tiers are explicitly distinguished.</desc>\n"
+           (style) "<rect class=\"box\" x=\"1\" y=\"1\" width=\"998\" height=\"669\" rx=\"12\"/>\n"
+           (text "title" 28 38 "AlienOS: density, RPC and fault recovery")
+           (text "soft" 28 58 (cat "Linux x86-64 | CPUs " (get data "cpu_list") " | " (str (get data "rounds")) " rotating rounds, medians"))
+           (section (at work 0) 92 "1,000 endpoints: launch, full ping sweep and live footprint")
+           (section (at work 1) 268 "50,000 four-stage RPCs: one request in flight")
+           (section (at work 2) 444 "100 faults: recover and health-check with 900 healthy peers")
+           (text "soft" 28 594 "Batched sweeps offer 1,000 requests before draining replies. Serial sweeps use one request in flight.")
+           (text "soft" 28 613 "Linux PSS/RSS exclude VmPTE and kernel stacks; KVM PSS/RSS include guest page tables, not host kernel memory.")
+           (text "soft" 28 632 "ACR verifies pure RPC payload MIR only; actor capability checks do not certify an end-to-end Verified-MIR SIP.")
+           (text "soft" 28 651 "KVM uses one vCPU. Resident guest backing is already part of VMM PSS/RSS.")
+           "</svg>\n"))))

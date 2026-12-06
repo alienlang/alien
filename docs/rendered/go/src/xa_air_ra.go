@@ -1858,7 +1858,9 @@ func xaAirRaBridgeIsX642addrP(opstr any) any {
 		alEqual(opstr, "l.fadd") ||
 		alEqual(opstr, "l.fsub") ||
 		alEqual(opstr, "l.fmul") ||
-		alEqual(opstr, "l.fdiv"))
+		alEqual(opstr, "l.fdiv") ||
+		alEqual(opstr, "l.fmin") ||
+		alEqual(opstr, "l.fmax"))
 }
 
 // Resolves an AIR instruction's destination names to their MIR vreg IDs.
@@ -2126,7 +2128,7 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 			)
 		},
 	)
-	flagDefP := alOr(inNursP, func() any { return xaAirRaBridgeIsFlagDefOpP(opstr) })
+	flagDefP := xaAirRaBridgeIsFlagDefOpP(opstr)
 	flagUseP := alEqual(opstr, "l.select")
 	f0 := func() any { if alTruthy(safepointP) { return 1 }; return 0 }()
 	f1 := func() any { if alTruthy(callP) { return (f0 | 2) }; return f0 }()
@@ -2152,7 +2154,7 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 		} else if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
 			return xaAirRaTgtAllCaller(target)
 		} else if alTruthy(inNursP) {
-			return []any{"r10"}
+			return []any{"r10", "flags"}
 		} else if (alTruthy(x64P) && alTruthy(sysP)) {
 			return []any{"rax", "rcx", "r11"}
 		} else if alTruthy(sysP) {

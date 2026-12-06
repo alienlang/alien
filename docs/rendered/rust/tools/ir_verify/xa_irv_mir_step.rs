@@ -99,7 +99,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -2978,7 +2978,7 @@ pub fn xav_amir_jtbls_shape_err(jtbls: Val, fn_name: String) -> Val {
 
 /// AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 /// nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-/// instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+/// instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 pub fn xav_amir_shape_err(fents: Val) -> Val {
     if (!pairp(fents)) {
         None
@@ -2988,7 +2988,7 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
         let ok_ent = ((flen == 5) || (flen == 6));
         let ngc = (if al_truthy(&(ok_ent)) { nth(1, fe) } else { 0 });
         let e = (if (!al_truthy(&(ok_ent))) { None } else { (if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) { concat((nth(0, fe)).to_string(), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", ngc.to_string()) } else { {
-            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 191);
+            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 195);
             if (!ie.is_none()) {
                 ie
             } else if (flen == 6) {

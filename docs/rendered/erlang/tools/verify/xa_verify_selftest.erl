@@ -622,9 +622,12 @@ xan_st_t9c_traits_constrained_generics() ->
     Sink = (OrdPlain ++ ShPlain ++ " (def (fl (a Ord)) ((xs (list a)) (n a)) -> i64 (cmp n n))" ++ " (def (fv (a Ord)) ((xs (vec a)) (n a)) -> i64 (cmp n n))" ++ " (def (fp (a Ord)) ((xs (pvec a)) (n a)) -> i64 (cmp n n))"),
     LstTop = " (def top ((w (list i64))) -> i64 (bad w))",
     Ordb2 = (OrdPlain ++ " (impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0)))" ++ ShPlain),
-    LaunderSrcs = xan_st_t9c_traits_constrained_generics_launder_srcs(Sink, LstTop),
+    LaunderSrcs = xan_append_fast(
+        xan_st_t9c_traits_constrained_generics_launder_srcs(Sink, LstTop),
+        xan_st_t9c_r55_launder_srcs(Sink)
+    ),
     LaunderR = xan_st_all_rejected_with(LaunderSrcs, "Unconstrained", 0),
-    LaunderOkR = xan_st_all_rejected_not(
+    LaunderOkSrcs = xan_append_fast(
         [
             (Sink ++ " (def (good (b Ord)) ((x b)) -> i64 (fl (list x) x)) (def top () -> i64 (good 5))"),
             (Sink ++ " (def (good (b Ord Sh)) ((x b) (v (list b))) -> i64 (+ (fl (cons x v) x) (shw x)))" ++ " (def top ((w (list i64))) -> i64 (good 5 w))"),
@@ -633,8 +636,11 @@ xan_st_t9c_traits_constrained_generics() ->
             (Ordb2 ++ " (def (good (b Sh)) ((x b) (y b)) -> i64 (+ (cmp (equal x y) t) (cmp (eq x y) t)))" ++ " (def top () -> i64 (good 1 2))"),
             (Ordb2 ++ " (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil))" ++ " (def top ((w (list i64))) -> i64 (good w))")
         ],
-        0
+        xan_st_t9c_r55_ok_srcs(Sink)
     ),
+    LaunderOkR = xan_st_all_rejected_not(LaunderOkSrcs, 0),
+    BombR = xan_st_all_rejected_with(xan_st_t9c_r63_bomb_srcs(Sink), "size limit exceeded", 0),
+    CsBombR = xan_st_all_rejected_with(xan_st_t9c_r65_callsub_bomb_srcs(Sink), "type size budget", 0),
     Ok = case al_truthy(al_car(OkR)) of
         true ->
             case al_truthy(al_car(StrR)) of
@@ -643,7 +649,15 @@ xan_st_t9c_traits_constrained_generics() ->
                         true ->
                             case (EqFail =:= nil orelse EqFail =:= []) of
                                 true ->
-                                    case al_truthy(al_car(LaunderR)) of true -> al_car(LaunderOkR); false -> nil end;
+                                    case al_truthy(al_car(LaunderR)) of
+                                        true ->
+                                            case al_truthy(al_car(LaunderOkR)) of
+                                                true ->
+                                                    case al_truthy(al_car(BombR)) of true -> al_car(CsBombR); false -> nil end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
@@ -656,7 +670,7 @@ xan_st_t9c_traits_constrained_generics() ->
         "t9c-traits-constrained-generics",
         Ok,
         case al_truthy(Ok) of
-            true -> ("positive=ok defuns=" ++ al_str(al_at(al_cdr(OkR), 0)) ++ " kernel_certs=" ++ al_str(al_at(al_cdr(OkR), 4)) ++ " struct_adt_container_positive=ok defuns=" ++ al_str(al_at(al_cdr(StrR), 0)) ++ " kernel_certs=" ++ al_str(al_at(al_cdr(StrR), 4)) ++ " " ++ xan_st_rej_count(BadR, BadSrcs) ++ xan_st_equiv_counts(EqGood, EqBad) ++ " launder_rejected=" ++ al_str(al_cdr(LaunderR)) ++ "/" ++ al_str(xan_proper_list_len(LaunderSrcs)) ++ " launder_controls_ok=" ++ al_str(al_cdr(LaunderOkR)) ++ "/6");
+            true -> ("positive=ok defuns=" ++ al_str(al_at(al_cdr(OkR), 0)) ++ " kernel_certs=" ++ al_str(al_at(al_cdr(OkR), 4)) ++ " struct_adt_container_positive=ok defuns=" ++ al_str(al_at(al_cdr(StrR), 0)) ++ " kernel_certs=" ++ al_str(al_at(al_cdr(StrR), 4)) ++ " " ++ xan_st_rej_count(BadR, BadSrcs) ++ xan_st_equiv_counts(EqGood, EqBad) ++ " launder_rejected=" ++ al_str(al_cdr(LaunderR)) ++ "/" ++ al_str(xan_proper_list_len(LaunderSrcs)) ++ " launder_controls_ok=" ++ al_str(al_cdr(LaunderOkR)) ++ "/" ++ al_str(xan_proper_list_len(LaunderOkSrcs)));
             false -> case al_null(al_car(OkR)) of
                 true -> ("positive suite failed: " ++ al_str(al_cdr(OkR)));
                 false -> case al_null(al_car(StrR)) of
@@ -667,7 +681,13 @@ xan_st_t9c_traits_constrained_generics() ->
                             true -> al_cdr(LaunderR);
                             false -> case al_null(al_car(LaunderOkR)) of
                                 true -> al_cdr(LaunderOkR);
-                                false -> EqFail
+                                false -> case al_null(al_car(BombR)) of
+                                    true -> al_cdr(BombR);
+                                    false -> case al_null(al_car(CsBombR)) of
+                                        true -> al_cdr(CsBombR);
+                                        false -> EqFail
+                                    end
+                                end
                             end
                         end
                     end

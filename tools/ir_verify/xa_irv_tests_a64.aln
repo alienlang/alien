@@ -2,7 +2,7 @@
 ;;; Section 10c: AArch64 MIR Verifier Positive, Negative & Real-Dump Self-Tests
 ;;; ============================================================================
 ;;; Exercises the AArch64 MIR verifier (`xa_irv_a64.aln`) across synthetic
-;;; positive cases, 34 negative fault-injection cases (privileged ops, stack
+;;; positive cases, 136 negative fault-injection cases (privileged ops, stack
 ;;; alignment/balance, x29/x30 corruption, below-SP writes, callee-saved leaks,
 ;;; x26/x27/x28 heap/TC invariants, Tier A & Tier B --strict-unpriv policies,
 ;;; indirect br/blr, and jump-table/branch bounds), plus live compiled AArch64
@@ -399,12 +399,13 @@
 ;; Negative AArch64 MIR fixtures group 5: Round-2 adversarial fixes (A-1..A-3, B-H1, B-H2).
 (def- xav-a64-neg-round2-cases () -> list
   (list
-    ;; A-1: one-sided catch-record provenance merged with non-pointer must taint into unk-m
+    ;; A-1: one-sided catch-record provenance merged with non-pointer must taint into unk-m (the path that reaches the
+    ;; initial catch frame is now rejected first: a plain word is no previous-catch-top link)
     (list "a64-neg-a1-crec-merge-launder" nil
       (xav-a64-dump "xfn_a64a1"
         '((lbl "xfn_a64a1") (cbz 1 ".La1_b") (movz 17 8704 0) (add-r 2 28 17) (b ".La1_m")
           (lbl ".La1_b") (movz 2 0 0) (lbl ".La1_m") (str-x 0 2 0) (ret)))
-      "store through unknown-offset frame/TC pointer x2")
+      "unverified catch record field store at [x28 + 8704]")
     ;; A-2: adr-str-x escaping TC pointer x28 into module global
     (list "a64-neg-a2-adr-str-escape-x28" nil
       (xav-a64-dump "xfn_a64a2" '((lbl "xfn_a64a2") (adr-str-x 28 17 "xglb_leak") (ret)))
@@ -428,14 +429,314 @@
           (add-i 27 27 2048) (cmp-r 16 26) (bcond "hi" ".Lbh1_s")
           (add-i 27 27 2048) (ret) (lbl ".Lbh1_s") (ret)))
       "unchecked heap pointer bump on x27 without x26 limit proof")
-    ;; B-H2: overwriting saved x9 stack spill before ldp-post invalidates catch-top provenance
+    ;; B-H2: overwriting saved x9 stack spill before ldp-post invalidates catch-top provenance (and with it the
+    ;; reload of x30 from the same pair, which is now rejected first)
     (list "a64-neg-bh2-clobber-saved-x9" nil
       (xav-a64-dump "xfn_a64bh2"
         '((lbl "xfn_a64bh2") (ldr-x 9 28 208) (cbz 9 ".Lbh2_z")
           (stp-pre 9 30 31 -2) (str-x 0 31 0) (ldp-post 9 30 31 2)
           (ldr-x 29 9 8) (ldr-x 16 9 16) (mov-rr 31 16) (ldr-x 16 9 24) (br 16)
           (lbl ".Lbh2_z") (ret)))
-      "catch unwind tail without verified non-null catch-top in x9")))
+      "ldp-post reloads x29/x30 from an unverified stack slot")))
+
+;; Negative AArch64 MIR fixtures group 6 (B4 red-team, part 1): the B4-1 ldp-post x29/x30 reload and B4-3 catch
+;; record head fixes, then LSE/exclusive/indexed stores, TC span edges, sp arithmetic and frame pairing shapes.
+(def- xav-a64-neg-b4-cases-a () -> list
+  (list
+    ;; B4-1 (fixed): ldp-post reloading x30 from a pushed {x0, x1} pair hands ret an arbitrary target
+    (list "a64-neg-b4-ldp-post-x30" nil
+      (xav-a64-dump "xfn_b4n1" '((lbl "xfn_b4n1") (stp-pre 0 1 31 -2) (ldp-post 1 30 31 2) (ret)))
+      "ldp-post reloads x29/x30 from an unverified stack slot")
+    ;; B4-1 (fixed): ldp-post reloading x29 from a pushed pair forges the frame pointer
+    (list "a64-neg-b4-ldp-post-x29" nil
+      (xav-a64-dump "xfn_b4n2" '((lbl "xfn_b4n2") (stp-pre 0 1 31 -2) (ldp-post 29 2 31 2) (ret)))
+      "ldp-post reloads x29/x30 from an unverified stack slot")
+    ;; B4-1 (fixed): ldp-post 9 30 is only the catch-top spill restore when its stp-pre 9 30 slot is intact
+    (list "a64-neg-b4-ldp-post-9-30-unverified" nil
+      (xav-a64-dump "xfn_b4n3" '((lbl "xfn_b4n3") (stp-pre 9 0 31 -2) (ldp-post 9 30 31 2) (ret)))
+      "ldp-post reloads x29/x30 from an unverified stack slot")
+    ;; B4-4 (fixed, review R1): with x29/x30 pushed but x29 not yet set up, [sp + 8] is the saved x30
+    (list "a64-neg-b4-fps-unframed-clobber-lr" t
+      (xav-a64-dump "xfn_b4r1" '((lbl "xfn_b4r1") (stp-pre 29 30 31 -2) (str-x 0 31 8) (ldp-post 29 30 31 2) (ret)))
+      "store overwrites saved x29/x30 or caller frame")
+    ;; B4-5 (fixed, review R2): forged handler word in the TC initial catch frame, installed, then unwound to
+    (list "a64-neg-b4-forge-initial-frame-handler" t
+      (xav-a64-dump "xfn_b4r2"
+        '((lbl "xfn_b4r2") (add-i12 1 28 2) (add-i 1 1 512) (str-x 0 1 24) (str-x 1 28 208)
+          (ldr-x 9 28 208) (cbz 9 ".Lb4r2") (ldr-x 29 9 8) (ldr-x 16 9 16) (mov-rr 31 16)
+          (ldr-x 16 9 24) (br 16) (lbl ".Lb4r2") (ret)))
+      "unverified catch record field store at [x28 + 8728]")
+    ;; B4-5: a plain integer written as the catch top makes the next unwind read an attacker record
+    (list "a64-neg-b4-catch-top-integer" t
+      (xav-a64-dump "xfn_b4r3" '((lbl "xfn_b4r3") (movz 0 4660 0) (str-x 0 28 208) (ret)))
+      "catch top [x28 + 208] set to an unverified catch record")
+    ;; B4-5: partial-width or misaligned stores into the catch top word [x28 + 208, x28 + 216)
+    (list "a64-neg-b4-catch-top-str-w-212" t
+      (xav-a64-dump "xfn_b4r6" '((lbl "xfn_b4r6") (movz 0 4660 0) (str-w 0 28 212) (ret)))
+      "forbidden write to private TC slot [x28 + 212]")
+    (list "a64-neg-b4-catch-top-str-b-209" t
+      (xav-a64-dump "xfn_b4r7" '((lbl "xfn_b4r7") (movz 0 52 0) (str-b 0 28 209) (ret)))
+      "forbidden write to private TC slot [x28 + 209]")
+    (list "a64-neg-b4-catch-top-stur-204" t
+      (xav-a64-dump "xfn_b4r8" '((lbl "xfn_b4r8") (movz 0 52 0) (stur-x 0 28 204) (ret)))
+      "forbidden write to private TC slot [x28 + 204]")
+    ;; B4-5: a verified new record whose handler field holds an integer instead of a local code label
+    (list "a64-neg-b4-crec-handler-integer" t
+      (xav-a64-dump "xfn_b4r4"
+        '((lbl "xfn_b4r4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (ldr-x 9 28 208) (add-i 10 9 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 10 11) (bcond "cs" ".Lb4r4")
+          (movz 0 4660 0) (str-x 9 10 0) (str-x 29 10 8) (mov-rr 12 31) (str-x 12 10 16) (str-x 0 10 24)
+          (str-x 10 28 208) (lbl ".Lb4r4") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unverified catch record field store at offset 24")
+    ;; B4-6 (fixed, review R3): the {top, x29} head pair written at the initial frame's sp/handler words (8720)
+    (list "a64-neg-b4-stp-head-wrong-field" t
+      (xav-a64-dump "xfn_b4r5"
+        '((lbl "xfn_b4r5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 1 28 208)
+          (add-i12 2 28 2) (add-i 2 2 528) (stp-off 1 29 2 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unverified catch record field store at [x28 + 8720]")
+    ;; B4-3 (fixed with the stp-off record head): the head pair must start with the previous catch top
+    (list "a64-neg-b4-crec-stp-head-plain" t
+      (xav-a64-dump "xfn_b4n4" '((lbl "xfn_b4n4") (ldr-x 1 28 208) (add-i 2 1 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 2 11) (bcond "cs" ".Lf") (movz 0 5 0) (stp-off 0 29 2 0) (lbl ".Lf") (ret)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; B4-3: a record head pair is only legal at record offset 0
+    (list "a64-neg-b4-crec-stp-head-not-fp" t
+      (xav-a64-dump "xfn_b4n5" '((lbl "xfn_b4n5") (ldr-x 1 28 208) (add-i 2 1 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 2 11) (bcond "cs" ".Lf") (stp-off 1 29 2 1) (lbl ".Lf") (ret)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; store-exclusive through the TC base
+    (list "a64-neg-b4-stlxr-x28" nil
+      (xav-a64-dump "xfn_b4n6" '((lbl "xfn_b4n6") (stlxr-x 1 0 28) (ret)))
+      "forbidden indexed/atomic store through frame/stack/TC base x28")
+    ;; LSE atomic read-modify-write through sp
+    (list "a64-neg-b4-ldaddal-sp" nil
+      (xav-a64-dump "xfn_b4n7" '((lbl "xfn_b4n7") (ldaddal-x 0 1 31) (ret)))
+      "forbidden indexed/atomic store through frame/stack/TC base x31")
+    ;; LSE atomic swap through the frame pointer
+    (list "a64-neg-b4-swpal-x29" nil
+      (xav-a64-dump "xfn_b4n8" '((lbl "xfn_b4n8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (swpal-x 0 1 29) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden indexed/atomic store through frame/stack/TC base x29")
+    ;; register-offset store through sp (dynamic offset)
+    (list "a64-neg-b4-str-rx-sp" nil
+      (xav-a64-dump "xfn_b4n9" '((lbl "xfn_b4n9") (str-rx 0 31 1 0) (ret)))
+      "forbidden indexed/atomic store through frame/stack/TC base x31")
+    ;; negative TC offset store (memory below the thread context)
+    (list "a64-neg-b4-stur-neg-tc" nil
+      (xav-a64-dump "xfn_b4n10" '((lbl "xfn_b4n10") (stur-x 0 28 -8) (ret)))
+      "forbidden write to private TC slot [x28 + -8]")
+    ;; pair store spanning mv-roots 256..264 into private 264..272
+    (list "a64-neg-b4-tc-pair-span" nil
+      (xav-a64-dump "xfn_b4n11" '((lbl "xfn_b4n11") (stp-off 0 1 28 32) (ret)))
+      "forbidden write to private TC slot [x28 + 256]")
+    ;; sp adjusted by an unknown register
+    (list "a64-neg-b4-sp-add-ext-dyn" nil
+      (xav-a64-dump "xfn_b4n12" '((lbl "xfn_b4n12") (add-ext 31 31 0) (ret)))
+      "unknown dynamic sp adjustment")
+    ;; sp replaced from a general register
+    (list "a64-neg-b4-sp-mov-rr" nil
+      (xav-a64-dump "xfn_b4n13" '((lbl "xfn_b4n13") (mov-rr 31 0) (ret)))
+      "untracked modification of sp")
+    ;; sp computed from a non-sp base
+    (list "a64-neg-b4-sp-from-gpr" nil
+      (xav-a64-dump "xfn_b4n14" '((lbl "xfn_b4n14") (add-i 31 0 16) (ret)))
+      "sp set from non-sp base register")
+    ;; 24-byte sp drop breaks 16-byte alignment
+    (list "a64-neg-b4-sp-unaligned-sub12" nil
+      (xav-a64-dump "xfn_b4n15" '((lbl "xfn_b4n15") (sub-i 31 31 24) (ret)))
+      "unaligned stack pointer sp (-24)")
+    ;; sp raised above the entry sp
+    (list "a64-neg-b4-sp-raise-unframed" nil
+      (xav-a64-dump "xfn_b4n16" '((lbl "xfn_b4n16") (add-i 31 31 16) (ret)))
+      "stack pointer sp raised above frame base")
+    ;; pre-index push with a positive offset
+    (list "a64-neg-b4-stp-pre-positive" nil
+      (xav-a64-dump "xfn_b4n17" '((lbl "xfn_b4n17") (stp-pre 0 1 31 2) (ret)))
+      "unbalanced or out-of-frame stp-pre on sp")
+    ;; post-index pop above the entry sp
+    (list "a64-neg-b4-ldp-post-above-entry" nil
+      (xav-a64-dump "xfn_b4n18" '((lbl "xfn_b4n18") (ldp-post 0 1 31 2) (ret)))
+      "unbalanced ldp-post on sp")
+    ;; x30 overwritten with a local code address
+    (list "a64-neg-b4-x30-adr" nil
+      (xav-a64-dump "xfn_b4n19" '((lbl "xfn_b4n19") (adr-lbl 30 ".Lx") (lbl ".Lx") (ret)))
+      "corrupted link register x30")
+    ;; x29 reloaded by a plain ldp-off
+    (list "a64-neg-b4-x29-ldp-off" nil
+      (xav-a64-dump "xfn_b4n20" '((lbl "xfn_b4n20") (stp-pre 0 1 31 -2) (ldp-off 29 0 31 0) (ldp-post 2 3 31 2) (ret)))
+      "corrupted frame pointer x29")
+    ;; callee-saved x25 popped from a pushed scratch pair
+    (list "a64-neg-b4-x25-ldp-post" nil
+      (xav-a64-dump "xfn_b4n21" '((lbl "xfn_b4n21") (stp-pre 0 1 31 -2) (ldp-post 25 0 31 2) (ret)))
+      "unrestored callee-saved register")
+    ;; callee-saved x19 restored from a different slot than it was saved to
+    (list "a64-neg-b4-cs-wrong-slot" nil
+      (xav-a64-dump "xfn_b4n22" '((lbl "xfn_b4n22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (movz 19 1 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register")
+    ;; validated closure call in a frameless function clobbers x30
+    (list "a64-neg-b4-blr-frameless" nil
+      (xav-a64-dump "xfn_b4n23" '((lbl "xfn_b4n23") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 16 0 4) (blr 16) (lbl ".Lx") (ret)))
+      "call clobbers unsaved link register x30")
+    ;; platform register x18 loaded by a pair
+    (list "a64-neg-b4-x18-ldp-off" nil
+      (xav-a64-dump "xfn_b4n24" '((lbl "xfn_b4n24") (stp-pre 0 1 31 -2) (ldp-off 18 0 31 0) (ldp-post 2 3 31 2) (ret)))
+      "forbidden write to platform register x18")))
+
+;; Negative AArch64 MIR fixtures group 7 (B4 red-team, part 2): reserved registers, provenance laundering into FP and
+;; global stores, call/branch policy, operand shapes, and the B4-2 and-bm0 jump-table bound fix with table edges.
+(def- xav-a64-neg-b4-cases-b () -> list
+  (list
+    ;; LDADDAL writes its Rt (nth 2) = x28
+    (list "a64-neg-b4-x28-ldaddal-rt" nil
+      (xav-a64-dump "xfn_b4n25" '((lbl "xfn_b4n25") (ldaddal-x 0 28 1) (ret)))
+      "forbidden modification of TC register x28")
+    ;; heap limit x26 written by csel
+    (list "a64-neg-b4-x26-csel" nil
+      (xav-a64-dump "xfn_b4n26" '((lbl "xfn_b4n26") (csel 26 0 1 "eq") (ret)))
+      "forbidden modification of heap-limit register x26")
+    ;; x27 bumped by a non-multiple-of-8 register constant
+    (list "a64-neg-b4-x27-bump-12" nil
+      (xav-a64-dump "xfn_b4n27" '((lbl "xfn_b4n27") (movz 1 12 0) (add-r 27 27 1) (ret)))
+      "unchecked heap pointer bump on x27 without x26 limit proof")
+    ;; x27 reloaded from a TC slot other than the heap-pointer save
+    (list "a64-neg-b4-x27-ld-wrong-tc" nil
+      (xav-a64-dump "xfn_b4n28" '((lbl "xfn_b4n28") (ldr-x 27 28 8) (ret)))
+      "corrupted heap pointer x27")
+    ;; adr-str-x targeting a function entry (code) label
+    (list "a64-neg-b4-adr-str-code" nil
+      (xav-a64-dump "xfn_b4n29" '((lbl "xfn_b4n29") (adr-str-x 0 17 "xfn_b4n29") (ret)))
+      "forbidden adr-str-x to non-global/counter label: xfn_b4n")
+    ;; TC pointer plus an unknown register laundered into a store base
+    (list "a64-neg-b4-tc-add-r-unk" nil
+      (xav-a64-dump "xfn_b4n30" '((lbl "xfn_b4n30") (add-r 0 28 1) (str-x 2 0 504) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; TC pointer escaping into an FP register (32-bit fmov)
+    (list "a64-neg-b4-fmov-sx-x28" nil
+      (xav-a64-dump "xfn_b4n31" '((lbl "xfn_b4n31") (fmov-sx 0 28) (ret)))
+      "forbidden move of TC/frame/stack pointer into FP/SIMD register")
+    ;; frame pointer converted into an FP register
+    (list "a64-neg-b4-scvtf-x29" nil
+      (xav-a64-dump "xfn_b4n32" '((lbl "xfn_b4n32") (stp-pre 29 30 31 -2) (mov-rr 29 31) (scvtf-dx 0 29) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden move of TC/frame/stack pointer into FP/SIMD register")
+    ;; TC pointer broadcast into a NEON register
+    (list "a64-neg-b4-vdup-x28" nil
+      (xav-a64-dump "xfn_b4n33" '((lbl "xfn_b4n33") (v-dup-gpr d2 0 28) (ret)))
+      "forbidden move of TC/frame/stack pointer into FP/SIMD register")
+    ;; direct call to a static string label
+    (list "a64-neg-b4-bl-data" nil
+      (xav-a64-dump "xfn_b4n34" '((lbl "xfn_b4n34") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xstr_1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden transfer to data/closure label: xstr_1")
+    ;; tail branch into the internal collector
+    (list "a64-neg-b4-b-rt-gc" nil
+      (xav-a64-dump "xfn_b4n35" '((lbl "xfn_b4n35") (b "rt_gc_run")))
+      "non-user-callable runtime routine: rt_gc_run")
+    ;; tail branch leaving the x29/x30 frame active
+    (list "a64-neg-b4-tail-framed" nil
+      (xav-a64-dump "xfn_b4n36" '((lbl "xfn_b4n36") (stp-pre 29 30 31 -2) (mov-rr 29 31) (b "xfn_other")))
+      "tail branch to xfn_other with unbalanced x29/x30 frame still active")
+    ;; second canonical frame push inside an active frame
+    (list "a64-neg-b4-nested-frame" nil
+      (xav-a64-dump "xfn_b4n37" '((lbl "xfn_b4n37") (stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-pre 29 30 31 -2) (ret)))
+      "nested stp-pre x29/x30 while frame is active")
+    ;; conditional branch as the final instruction
+    (list "a64-neg-b4-cond-fall-off" nil
+      (xav-a64-dump "xfn_b4n38" '((lbl "xfn_b4n38") (cbz 0 ".Lx") (lbl ".Lx") (cbz 1 ".Lx")))
+      "conditional branch falls off end of function")
+    ;; unknown mnemonic fails closed
+    (list "a64-neg-b4-unknown-op" nil
+      (xav-a64-dump "xfn_b4n39" '((lbl "xfn_b4n39") (frobnicate 1 2) (ret)))
+      "unknown or disallowed AArch64 opcode: frobnicate")
+    ;; ldp-post with Rt1 == Rt2 (CONSTRAINED UNPREDICTABLE)
+    (list "a64-neg-b4-ldp-post-same-reg" nil
+      (xav-a64-dump "xfn_b4n40" '((lbl "xfn_b4n40") (stp-pre 0 1 31 -2) (ldp-post 0 0 31 2) (ret)))
+      "invalid ldp-post operand")
+    ;; stlxr status register aliasing its data register
+    (list "a64-neg-b4-stlxr-status-alias" nil
+      (xav-a64-dump "xfn_b4n41" '((lbl "xfn_b4n41") (stlxr-x 1 1 0) (ret)))
+      "invalid stlxr operand")
+    ;; N=0 logical immediate with rd=31 writes sp
+    (list "a64-neg-b4-orr-bm0-sp" nil
+      (xav-a64-dump "xfn_b4n42" '((lbl "xfn_b4n42") (orr-bm0 31 0 0 3) (ret)))
+      "invalid logical bitmask operand (rd=31 writes sp)")
+    ;; cbz on register 31
+    (list "a64-neg-b4-cbz-xzr" nil
+      (xav-a64-dump "xfn_b4n43" '((lbl "xfn_b4n43") (cbz 31 ".Lx") (lbl ".Lx") (ret)))
+      "invalid cbz/cbnz operand")
+    ;; function body not starting with its own entry label
+    (list "a64-neg-b4-no-entry-label" nil
+      (xav-a64-dump "xfn_b4n44" '((lbl "xfn_other") (ret)))
+      "AArch64 function must start with (lbl")
+    ;; extended-register sp drop by a non-multiple of 16
+    (list "a64-neg-b4-add-ext-sp-unaligned" nil
+      (xav-a64-dump "xfn_b4n45" '((lbl "xfn_b4n45") (movz 1 24 0) (sub-ext 31 31 1) (ret)))
+      "unaligned or out-of-range sp ext adjustment")
+    ;; stp-pre 0 inside a frame (no sp drop) overwrites the saved x29/x30 pair
+    (list "a64-neg-b4-stp-pre-out-of-frame" nil
+      (xav-a64-dump "xfn_b4n46" '((lbl "xfn_b4n46") (stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-pre 0 1 31 0) (ret)))
+      "unbalanced or out-of-frame stp-pre on sp")
+    ;; Tier B: FFI TC slot 70016 reached through a derived TC pointer
+    (list "a64-neg-b4-tc-ffi-slot-strict" t
+      (xav-a64-dump "xfn_b4n47" '((lbl "xfn_b4n47") (add-i12 17 28 17) (str-x 0 17 384) (ret)))
+      "forbidden write to private TC slot [x28 + 70016]")
+    ;; Tier B: x27 reload from the FFI heap slot is privileged
+    (list "a64-neg-b4-x27-ld-ffi-strict" t
+      (xav-a64-dump "xfn_b4n48" '((lbl "xfn_b4n48") (add-i12 17 28 17) (ldr-x 27 17 384) (ret)))
+      "corrupted heap pointer x27")
+    ;; B4-2 (fixed): an N=0 and-bm0 mask with imms 1 is 0x0000000300000003, so it bounds nothing below 2^34
+    (list "a64-neg-b4-jtbl-and-bm0" nil
+      (xav-a64-jtbl-dump "xfn_b4j1"
+        '((lbl "xfn_b4j1") (and-bm0 1 0 0 1) (adr-lbl 16 "xjtbl_b4j1") (ldr-rx 16 16 1 1) (br 16)
+          (lbl "xjta_b4j1") (movz 0 7 0) (ret) (lbl "xjtd_b4j1") (movz 0 15 0) (ret))
+        '(("xjtbl_b4j1" "xjta_b4j1" "xjtd_b4j1" "xjtd_b4j1" "xjtd_b4j1")))
+      "index x1 not proven in [0, 4)")
+    ;; unsigned `hi` bound 4 checked against a 3-slot table
+    (list "a64-neg-b4-jtbl-hi-span" nil
+      (xav-a64-jtbl-dump "xfn_b4j2"
+        '((lbl "xfn_b4j2") (cmp-i 0 3) (bcond "hi" "xjtd_b4j2") (adr-lbl 16 "xjtbl_b4j2") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_b4j2") (movz 0 7 0) (ret) (lbl "xjtd_b4j2") (movz 0 15 0) (ret))
+        '(("xjtbl_b4j2" "xjta_b4j2" "xjtd_b4j2" "xjtd_b4j2")))
+      "bound 4 exceeds table span 3")
+    ;; table load whose index register is also its base is not a dispatch
+    (list "a64-neg-b4-jtbl-idx-is-base" nil
+      (xav-a64-jtbl-dump "xfn_b4j3"
+        '((lbl "xfn_b4j3") (and-bm 16 0 0 1) (adr-lbl 16 "xjtbl_b4j3") (ldr-rx 16 16 16 1) (br 16) (lbl "xjta_b4j3") (ret))
+        '(("xjtbl_b4j3" "xjta_b4j3" "xjta_b4j3" "xjta_b4j3" "xjta_b4j3")))
+      "unvalidated indirect branch br x16")
+    ;; unscaled table index (byte offset, not slot) is not a dispatch
+    (list "a64-neg-b4-jtbl-unscaled" nil
+      (xav-a64-jtbl-dump "xfn_b4j4"
+        '((lbl "xfn_b4j4") (and-bm 1 0 0 1) (adr-lbl 16 "xjtbl_b4j4") (ldr-rx 16 16 1 0) (br 16) (lbl "xjta_b4j4") (ret))
+        '(("xjtbl_b4j4" "xjta_b4j4" "xjta_b4j4" "xjta_b4j4" "xjta_b4j4")))
+      "unvalidated indirect branch br x16")
+    ;; table manifest slot naming another function
+    (list "a64-neg-b4-jtbl-nonlocal-slot" nil
+      (xav-a64-jtbl-dump "xfn_b4j5"
+        '((lbl "xfn_b4j5") (and-bm 1 0 0 0) (adr-lbl 16 "xjtbl_b4j5") (ldr-rx 16 16 1 1) (br 16) (lbl "xjta_b4j5") (ret))
+        '(("xjtbl_b4j5" "xjta_b4j5" "xfn_other")))
+      "target xfn_other is not a local label")
+    ;; cbz bounds the tested register, not the table index
+    (list "a64-neg-b4-jtbl-cbz-other-reg" nil
+      (xav-a64-jtbl-dump "xfn_b4j6"
+        '((lbl "xfn_b4j6") (cbz 1 ".Lb4j6") (ret) (lbl ".Lb4j6") (adr-lbl 16 "xjtbl_b4j6") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_b4j6") (ret))
+        '(("xjtbl_b4j6" "xjta_b4j6")))
+      "index x0 not proven in [0, 1)")))
+
+;; B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
+;; pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+(def- xav-a64-b4-pos-cases () -> list
+  (list
+    (list "a64-pos-b4-catch-enter-pair" t
+      (xav-a64-dump "xfn_b4p1"
+        '((lbl "xfn_b4p1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (ldr-x 1 28 208) (cbz 1 ".Lb4p1i") (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952) (cmp-r 2 0)
+          (bcond "cs" ".Lb4p1f") (b ".Lb4p1g")
+          (lbl ".Lb4p1i") (add-i12 2 28 2) (add-i 2 2 512)
+          (lbl ".Lb4p1g") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lb4p1h") (str-x 0 2 24)
+          (str-x 2 28 208) (ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208)
+          (lbl ".Lb4p1h") (lbl ".Lb4p1f") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-b4-catch-top-spill" t
+      (xav-a64-dump "xfn_b4p2"
+        '((lbl "xfn_b4p2") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (ldr-x 9 28 208) (cbz 9 "rt_unwind_return") (stp-pre 9 30 31 -2) (bl "rt_b_cons") (ldp-post 9 30 31 2)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
@@ -528,15 +829,17 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
-;; Run the complete AArch64 MIR verifier self-test suite (positives + 73 negatives + real compiled dumps).
+;; Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
   (let ((rt-b (xav-make-rt-tables-opts t))
         (negs (append (xav-a64-neg-priv-cases)
                 (append (xav-a64-neg-frame-cases)
                   (append (xav-a64-neg-policy-cases)
-                    (append (xav-a64-neg-hardening-cases) (xav-a64-neg-round2-cases)))))))
-    (bind (okp np errp) (xav-a64-run-pos-loop (xav-a64-pos-cases) rt-a rt-b 0)
+                    (append (xav-a64-neg-hardening-cases)
+                      (append (xav-a64-neg-round2-cases)
+                        (append (xav-a64-neg-b4-cases-a) (xav-a64-neg-b4-cases-b)))))))))
+    (bind (okp np errp) (xav-a64-run-pos-loop (append (xav-a64-pos-cases) (xav-a64-b4-pos-cases)) rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)
         (bind (okn nn errn) (xav-a64-run-neg-loop negs rt-a rt-b 0)

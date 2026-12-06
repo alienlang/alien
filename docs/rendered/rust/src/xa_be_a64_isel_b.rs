@@ -5,7 +5,7 @@ fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1638,6 +1638,12 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
         } else {
             sym("v-add")
         }
+    } else if (opstr == "v.sub") {
+        if al_truthy(&(fl)) {
+            sym("v-fsub")
+        } else {
+            sym("v-sub")
+        }
     } else if (opstr == "v.mul") {
         if al_truthy(&(fl)) {
             sym("v-fmul")
@@ -1668,6 +1674,10 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
         }
     } else if (opstr == "v.or") {
         sym("v-orr")
+    } else if (opstr == "v.and") {
+        sym("v-and")
+    } else if (opstr == "v.xor") {
+        sym("v-eor")
     } else {
         None
     }
@@ -1675,7 +1685,7 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
 
 /// Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 pub fn xa_be_a64_v_op_arr(opstr: Val, vty: Val) -> Val {
-    if (opstr == "v.or") {
+    if ((opstr == "v.or") || (opstr == "v.and") || (opstr == "v.xor")) {
         if (nth(3, xa_be_a64_vec_info(vty)) > 8) {
             sym("b16")
         } else {
@@ -2522,10 +2532,13 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             };
             xa_be_a64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
         } else if ((opstr == "v.add") ||
+            (opstr == "v.sub") ||
             (opstr == "v.mul") ||
             (opstr == "v.cmpeq") ||
             (opstr == "v.cmpgt") ||
-            (opstr == "v.or")) {
+            (opstr == "v.or") ||
+            (opstr == "v.and") ||
+            (opstr == "v.xor")) {
             let op_a = nth(0, args);
             let op_b = nth(1, args);
             let vty = xa_air_v_op_type(op_a, valtbl);
@@ -3252,6 +3265,8 @@ fn xa_be_a64_lower_inst_op_g4(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
                 xa_be_a64_emit_fma_op(true, d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fcmp") {
                 xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+            } else if ((opstr == "l.fmin") || (opstr == "l.fmax")) {
+                xa_be_a64_emit_fminmax(opstr, d0_xloc, nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fence") {
                 let io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins));
                 if (io_ord == "io-acq") {
@@ -3541,18 +3556,43 @@ fn xa_be_a64_lower_inst_op_g6(st: Val, opstr: Val, args: Val, dsts: Val, data_ma
             } else if (opstr == "l.cvt.f64.f32") {
                 xa_be_a64_emit_fcvt(sym("fcvt-ds"), "f32", d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.ctz") {
+                let a0 = head(args);
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
-                let __th_1 = st;
-                let __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("rbit"), r_d, r_d], __th_2);
-                let __th_4 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_3);
-                xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
+                let ag = if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+                    xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                } else {
+                    -1
+                };
+                if (ag >= 0) {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_emit(vec![sym("rbit"), r_d, ag], __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                } else {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("rbit"), r_d, r_d], __th_2);
+                    let __th_4 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_3);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
+                }
             } else if (opstr == "l.clz") {
+                let a0 = head(args);
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
-                let __th_1 = st;
-                let __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
-                xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                let ag = if al_eq(xa_air_v_op_tag(a0), sym("var")) {
+                    xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                } else {
+                    -1
+                };
+                if (ag >= 0) {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_emit(vec![sym("clz"), r_d, ag], __th_1);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_2)
+                } else {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1);
+                    let __th_3 = xa_be_a64_emit(vec![sym("clz"), r_d, r_d], __th_2);
+                    xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+                }
             } else if (opstr == "l.cycles") {
                 let r_d = (if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) { xa_be_a64_op_gpr_id(d0_xloc) } else { 16 });
                 let __th_1 = st;
@@ -3591,6 +3631,8 @@ fn xa_be_a64_lower_inst_op_g6(st: Val, opstr: Val, args: Val, dsts: Val, data_ma
                     let __th_1 = st;
                     let __th_2 = xa_be_a64_load_op_fpr_typed(src_op, "f32", tx, loc_map, vmap, fr, data_map, __th_1);
                     xa_be_a64_store_fpr(d0_xloc, tx, fr, __th_2)
+                } else if ((dty == "f64") && al_truthy(&(xa_be_a64_f64_imm_to_fpr_p(d0_xloc, src_op)))) {
+                    xa_be_a64_emit_f64_imm_to_fpr(d0_xloc, src_op, st)
                 } else if (dty == "i32") {
                     let s1 = xa_be_a64_move_op_to_xloc(d0_xloc, src_op, loc_map, vmap, fr, None, data_map, st);
                     let dg = xa_be_a64_op_gpr_id(d0_xloc);

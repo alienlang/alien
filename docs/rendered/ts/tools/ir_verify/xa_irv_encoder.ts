@@ -414,7 +414,7 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_18 = xavGenCross(190n, [[0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], dst, ids, [23n, 24n, 25n, 26n, 27n]], __th_17);
   const __th_19 = xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_18);
   const __th_20 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_19);
-  const __th_21 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n, 179n, 181n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_20);
+  const __th_21 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n, 179n, 181n, 184n, 185n, 192n, 193n, 194n, 195n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_20);
   const __th_22 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_21);
   const __th_23 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_22);
   const __th_24 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_23);
@@ -995,12 +995,14 @@ export function xavDisasmElf(objdump: string, elfPath: string): unknown {
         : (() => {
           const raw = readFile(elfPath);
           const rlen = al_len(raw);
-          if ((rlen < 176n)) {
-            return [null, null, "ELF binary smaller than 176 bytes"];
+          if ((rlen < 192n)) {
+            return [null, null, "ELF binary smaller than 192 bytes"];
           } else {
+            const entry = bytesU64At(raw, 24n);
+            const codeOff = (entry - 4194304n);
             const codeEnd = bytesU64At(raw, 96n);
-            if (((codeEnd < 176n) || (codeEnd > rlen))) {
-              return [null, null, ("invalid ELF PT_LOAD[0] filesz=" + al_str(codeEnd))];
+            if (((codeOff < 176n) || (!((codeOff & 31n) === 0n)) || (codeEnd < codeOff) || (codeEnd > rlen))) {
+              return [null, null, ("invalid ELF entry/PT_LOAD[0] code-off=" + al_str(codeOff) + " filesz=" + al_str(codeEnd))];
             } else {
               return xavBindOk(
                 xavFail3,
@@ -1016,7 +1018,7 @@ export function xavDisasmElf(objdump: string, elfPath: string): unknown {
                       "-M",
                       "intel",
                       "--no-show-raw-insn",
-                      "--start-address=176",
+                      ("--start-address=" + al_str(codeOff)),
                       ("--stop-address=" + al_str(codeEnd)),
                       elfPath
                     ],
@@ -1087,12 +1089,14 @@ function xavCheckCompactEncoding(comp: string, td: string): [boolean, string] {
     return [null, msg];
   } else {
     const raw = readFile(path);
-    if (((al_len(raw) >= 738n) &&
-      (bytesU64At(raw, 96n) === 738n) &&
-      al_truthy(xavEncHexAtP(raw, 176n, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0n)) &&
-      al_truthy(xavEncHexAtP(raw, 342n, "0f8480000000", 0n)) &&
-      al_truthy(xavEncHexAtP(raw, 602n, "eb80", 0n)) &&
-      al_truthy(xavEncHexAtP(raw, 731n, "0f857bffffffc3", 0n)))) {
+    if (((al_len(raw) >= 754n) &&
+      (bytesU64At(raw, 24n) === 4194496n) &&
+      (bytesU64At(raw, 96n) === 754n) &&
+      al_truthy(xavEncHexAtP(raw, 176n, "00000000000000000000000000000000", 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 192n, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 358n, "0f8480000000", 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 618n, "eb80", 0n)) &&
+      al_truthy(xavEncHexAtP(raw, 747n, "0f857bffffffc3", 0n)))) {
       return [true, "compact_bytes=OK"];
     } else {
       return [null, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ"];

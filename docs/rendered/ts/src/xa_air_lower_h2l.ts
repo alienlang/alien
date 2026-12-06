@@ -712,6 +712,8 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_i64_vec_from_list") ||
       al_equal(rtn, "rt_b_i64_vec_set") ||
       al_equal(rtn, "rt_fbip_i64_vec_set") ||
+      al_equal(rtn, "rt_b_i64_vec_ntt") ||
+      al_equal(rtn, "rt_fbip_i64_vec_ntt") ||
       al_equal(rtn, "rt_b_fd_mmap_read_i64_vec") ||
       al_equal(rtn, "rt_b_bytes_to_i64_vec") ||
       al_equal(rtn, "rt_b_i32_vec_hist"))) {

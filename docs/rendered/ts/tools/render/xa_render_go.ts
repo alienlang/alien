@@ -382,6 +382,7 @@ export function xarGoHelperNames(): XarStrlist {
     "alList",
     "alGet",
     "alMapGetOr",
+    "alMapFold",
     "alPut",
     "alHas",
     "alDel",
@@ -2031,7 +2032,7 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
     "f32-vec-from-list",
     "i32-vec-from-list",
     "u8-vec-from-list"
-  ), "alVecSum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_truthy(xarStrEq2(hn, "map-get", "get")) ? al_bool((n === 2n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), (al_truthy(xarStrEq2(hn, "map-get-or", "get-or")) ? al_bool((n === 3n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), "alVecGetOr"(3n, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2n, "list-head-or"), "alHas"(2n, "map-has", "has"), "alPut"(3n, "map-put", "put"), "alDel"(2n, "map-del", "del"), "alSub"(3n, "slice", "substring", "sub"), "alLen"(
+  ), "alVecSum"(1n, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"), (al_truthy(xarStrEq2(hn, "map-get", "get")) ? al_bool((n === 2n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), (al_truthy(xarStrEq2(hn, "map-get-or", "get-or")) ? al_bool((n === 3n)) : null)(xarT15GoRenderMapRead(hn, args, env, stbl)), "alVecGetOr"(3n, "vec-get-or", "pvec-get-or"), "alListHeadOr"(2n, "list-head-or"), "alHas"(2n, "map-has", "has"), "alMapFold"(3n, "map-fold"), "alPut"(3n, "map-put", "put"), "alDel"(2n, "map-del", "del"), "alSub"(3n, "slice", "substring", "sub"), "alLen"(
     1n,
     "string-length",
     "vec-len",

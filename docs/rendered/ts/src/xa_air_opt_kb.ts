@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1819,11 +1819,34 @@ export function xaAirOptKbTagTestP(insts: readonly unknown[], i: bigint, v: unkn
 }
 
 /**
- * True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
- * (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
- * decides, so the walk will fold it.
+ * Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+ * local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
  */
-export function xaAirOptKbCmpDecidedP(opstr: unknown, insts: readonly unknown[], i: bigint, valtbl: unknown): unknown {
+export function xaAirOptKbDefAv(v: unknown, valtbl: unknown, blocks: unknown): unknown {
+  const d = xaAirOptKbDefOf(v, valtbl, blocks);
+  if ((d === null)) {
+    return null;
+  } else {
+    const op = head(d);
+    const args = xaAirInstArgs(tail(d));
+    if ((al_equal(op, "l.and") ||
+      al_equal(op, "l.shr") ||
+      al_equal(op, "l.sar") ||
+      al_equal(op, "l.zext") ||
+      al_equal(op, "l.sext"))) {
+      return xaAirOptKbXfer(op, args, new Map(), new Map(), new Map(), valtbl);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
+ * (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+ * already decides, so the walk will fold it.
+ */
+export function xaAirOptKbCmpDecidedP(opstr: unknown, insts: readonly unknown[], i: bigint, valtbl: unknown, blocks: unknown): unknown {
   const args = xaAirInstArgs(al_vec_ref(insts, i));
   return (
     pairp(args)
@@ -1834,11 +1857,12 @@ export function xaAirOptKbCmpDecidedP(opstr: unknown, insts: readonly unknown[],
             const b = nth(1n, args);
             const immB = al_eq(xaAirVOpTag(b), sym("imm-i"));
             const v = (al_truthy(immB) ? a : (al_eq(xaAirVOpTag(a), sym("imm-i")) ? b : null));
-            const av = (
+            const av0 = (
               ((v === null) || al_truthy(xaAirOptKbTagTestP(insts, i, v)))
                 ? null
                 : xaAirOptKbNearAv(insts, i, v, valtbl, 6n)
             );
+            const av = (((!(av0 === null)) || (v === null)) ? av0 : xaAirOptKbDefAv(v, valtbl, blocks));
             const k = ((av === null) ? null : xaAirOptKbOpnd((al_truthy(immB) ? b : a), new Map()));
             return (
               al_bool((!(av === null))) &&
@@ -1916,7 +1940,7 @@ export function xaAirOptKbScanInsts(insts: readonly unknown[], i: bigint, n: big
           al_truthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
           al_truthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
         (al_truthy(xaAirOptKbCmpOpP(opstr, c2)) &&
-          al_truthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl)))))) {
+          al_truthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)))))) {
       return xaAirOptKbScanInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, (flags | 1n));
     } else {
       return xaAirOptKbScanInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, flags);

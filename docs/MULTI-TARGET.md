@@ -10,10 +10,10 @@ Alien emits standalone, static Linux ELF64 executables by default (on a [native 
 |---|---|---|---|---|
 | `x86-64-linux` *(default)* | `x86_64-linux`, `x86-64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
 | `aarch64-linux` | `arm64-linux`, `aarch64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking, stock or kqueue `--acr`; on a macOS host `--bin` links via `clang`, elsewhere it rejects `--out-elf`; rejects `--safe-jit` |
+| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking, stock or kqueue `--acr`; on a macOS host `--bin` links via `clang`, elsewhere it rejects `--out-elf`; rejects `--safe-jit` |
 | `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
 | `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied), stock or kqueue `--acr`; rejects `--out-elf`, `!jit`, `!exec` |
-| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
+| `aarch64-linux-android` | `aarch64-android`, `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
 | `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only (also `--acr --out-obj`); no `!exec` or `!jit` |
 | `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `COFF64` | *(none)* | `.obj` for host linking with the Win64 ABI; no `--out-elf` |
 | `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; no native link step |

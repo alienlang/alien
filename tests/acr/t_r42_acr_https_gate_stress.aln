@@ -46,7 +46,7 @@
 
 ;; Reports sent to the main actor.
 (data StressReport
-  (GateSeen (gate (pid sym)))
+  (GateSeen (gate (pid http/TlsGateCmd)))
   (ProdDone (ok i64) (fails i64) (strays i64) (fail-ms i64))
   (ClientReady)
   (ClientDone (kind sym) (ok i64) (bad i64) (detail str)))
@@ -61,7 +61,7 @@
     (cat tag (fill (bytes-byte (fx+ 97 p)) (fx- size (fx+ (len tag) 1))) ">")))
 
 ;; Write n chunks of producer p, returning the number of successful writes.
-(def- (prod-loop v) ((st (map sym v)) (p i64) (j i64) (n i64) (size i64) (ok i64)) -> i64 (!io !actors)
+(def- prod-loop ((st http/HttpStreamHandle) (p i64) (j i64) (n i64) (size i64) (ok i64)) -> i64 (!io !actors)
   (if (fx>= j n)
     ok
     (let* ((t0 (now-ms)) (good (http/acr-http-stream-chunk st (prod-chunk p j size))) (dt (fx- (now-ms) t0)))
@@ -73,13 +73,13 @@
   (if (null (recv-timeout 0)) n (count-any (fx+ n 1))))
 
 ;; Producer p: writes n chunks of size bytes, tells the owner, and reports its mailbox to main.
-(def- (producer v) ((st (map sym v)) (owner (pid StressCtl)) (p i64) (n i64) (size i64)) -> sym (!io !actors)
+(def- producer ((st http/HttpStreamHandle) (owner (pid StressCtl)) (p i64) (n i64) (size i64)) -> sym (!io !actors)
   (let ((ok (prod-loop st p 0 n size 0)))
     (send owner (ProdFinished ok))
     'done))
 
 ;; Spawn k producers on st.
-(def- (spawn-producers v) ((st (map sym v)) (owner (pid StressCtl)) (k i64) (n i64) (size i64)) -> bool (!io !actors)
+(def- spawn-producers ((st http/HttpStreamHandle) (owner (pid StressCtl)) (k i64) (n i64) (size i64)) -> bool (!io !actors)
   (if (fx<= k 0)
     t
     (progn
@@ -95,14 +95,14 @@
       ((:after 20000) -1))))
 
 ;; SSE producer: n events gap ms apart, then ends the stream itself and tells the owner.
-(def- (sse-producer v) ((st (map sym v)) (owner (pid StressCtl)) (n i64) (gap i64)) -> sym (!io !actors)
+(def- sse-producer ((st http/HttpStreamHandle) (owner (pid StressCtl)) (n i64) (gap i64)) -> sym (!io !actors)
   (let ((ok (sse-loop st 0 n gap 0)))
     (http/acr-http-stream-end st)
     (send owner (ProdFinished ok))
     'done))
 
 ;; Write n SSE events.
-(def- (sse-loop v) ((st (map sym v)) (i i64) (n i64) (gap i64) (ok i64)) -> i64 (!io !actors)
+(def- sse-loop ((st http/HttpStreamHandle) (i i64) (n i64) (gap i64) (ok i64)) -> i64 (!io !actors)
   (if (fx>= i n)
     ok
     (let ((good (http/acr-http-stream-chunk st (cat "id: " (str i) "\ndata: event-" (str i) "\n\n"))))
@@ -111,7 +111,7 @@
 
 ;; Big-stream producer for reset tests: writes 64 KiB chunks until one fails (or 400), then reports to main how
 ;; many succeeded, how long the failing write took, and what its mailbox still holds.
-(def- (big-producer v) ((st (map sym v)) (owner (pid StressCtl)) (main (pid StressReport))) -> sym (!io !actors)
+(def- big-producer ((st http/HttpStreamHandle) (owner (pid StressCtl)) (main (pid StressReport))) -> sym (!io !actors)
   (let* ((chunk (fill "R" 65536))
          (r (big-loop st chunk 0 0)))
     (send owner (ProdFinished (car r)))
@@ -119,16 +119,15 @@
     'done))
 
 ;; Write chunk until a failure or 400 successes, returning (cons successes failing-write-ms).
-(def- (big-loop v) ((st (map sym v)) (chunk str) (i i64) (worst i64)) -> (pair i64 i64) (!io !actors)
+(def- big-loop ((st http/HttpStreamHandle) (chunk str) (i i64) (worst i64)) -> (pair i64 i64) (!io !actors)
   (if (fx>= i 400)
     (cons i worst)
     (let* ((t0 (now-ms)) (ok (http/acr-http-stream-chunk st chunk)) (ms (fx- (now-ms) t0)))
       (if ok (big-loop st chunk (fx+ i 1) worst) (cons i ms)))))
 
 ;; The stress handler: plain replies, handler-streamed and multi-producer bodies, SSE, big resettable streams.
-(def- (stress-handler v w) ((main (pid StressReport)) (req0 (map sym v))) -> (map sym w) (!io !actors)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path))
+(def- stress-handler ((main (pid StressReport)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let* ((path (get req ':path))
          (hdrs (map "content-type" "text/plain"))
          ((me (pid StressCtl)) (self)))
     (cond
@@ -141,7 +140,7 @@
          (http/acr-http-stream-end st)))
       ((equal path "/prod")
        (let* ((st (http/acr-http-stream-start req 200 hdrs))
-              (_g (send main (GateSeen (get st ':tls-gate))))
+              (_g (if (has st ':tls-gate) (send main (GateSeen (get st ':tls-gate))) nil))
               (_s (spawn-producers st me 4 12 20000))
               (n (await-producers 4 0))
               (_r (if (fx= n 48) nil (print (cat "    /prod producers ok=" (str n) " start-ok=" (str (get st ':ok)))))))
@@ -150,11 +149,11 @@
        (let* ((st (http/acr-http-stream-start req 200 (map "content-type" "text/event-stream")))
               (_p (spawn (lambda () (sse-producer st me 20 2)) nil))
               (n (recv-match ((ProdFinished k) k) ((:after 20000) -1)))
-              (done (if (fx= 0 1) 'streamed (map ':streamed t ':keep-alive t))))
+              ((done http/HttpStreamDone) (map ':streamed t ':keep-alive t ':ok t)))
          (if (fx= n 20) done (http/acr-http-text 500 "sse-failed"))))
       ((equal path "/big")
        (let* ((st (http/acr-http-stream-start req 200 hdrs))
-              (_g (send main (GateSeen (get st ':tls-gate))))
+              (_g (if (has st ':tls-gate) (send main (GateSeen (get st ':tls-gate))) nil))
               (_p (spawn (lambda () (big-producer st me main)) nil))
               (n (recv-match ((ProdFinished k) k) ((:after 60000) -1))))
          (http/acr-http-stream-end st)))
@@ -427,19 +426,19 @@
         ((:after (if (fx> left 0) left 0)) (vec ok (fx+ bad (fx* n 1000))))))))
 
 ;; Collect gate pids reported so far.
-(def- drain-gates ((acc (list (pid sym)))) -> (list (pid sym)) !actors
+(def- drain-gates ((acc (list (pid http/TlsGateCmd)))) -> (list (pid http/TlsGateCmd)) !actors
   (recv-match
     ((GateSeen g) (drain-gates (cons g acc)))
     ((:after 0) acc)))
 
 ;; Monitor every gate and wait until all are down, returning how many stayed alive past deadline.
-(def- await-gates ((gs (list (pid sym))) (deadline i64)) -> i64 (!io !actors)
+(def- await-gates ((gs (list (pid http/TlsGateCmd))) (deadline i64)) -> i64 (!io !actors)
   (progn
     (monitor-all gs)
     (await-downs (len gs) deadline)))
 
 ;; Monitor every pid in gs.
-(def- monitor-all ((gs (list (pid sym)))) -> bool !actors
+(def- monitor-all ((gs (list (pid http/TlsGateCmd)))) -> bool !actors
   (if (null gs) t (progn (monitor (car gs)) (monitor-all (cdr gs)))))
 
 ;; Wait for n down notices.
@@ -797,7 +796,7 @@
 ;; All stress phases against one server.
 (def- run-all ((main (pid StressReport)) (cert str) (seed str) (pin str)) -> i64 (!io !fs-ro !actors !dyn !exec)
   (let* ((fdpre (fd-count))
-         (srv (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (stress-handler main req))
+         (srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (stress-handler main req))
                 cert seed
                 (map ':handshake-timeout-ms 20000 ':read-timeout-ms 20000 ':write-timeout-ms 8000 ':accept-poll-ms 50)))
          (port (http/acr-http-port srv))

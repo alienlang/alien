@@ -206,47 +206,132 @@
                         (r/Ok -1) (r/Err e)))
           ((r/Ok _) (r/Ok (fd-open path flags 0)))))))
 
-  ;; Fill preallocated file pages by offset. A failed or short write never publishes the ticket.
-  (def- write-pieces ((fd i64) (xs (list str)) (off i64)) -> bool !fs
-    (if (null xs) t
-      (let* ((x (car xs)) (n (len x)))
-        (and (fx= (fd-pwrite fd x off) n) (write-pieces fd (cdr xs) (fx+ off n))))))
+  ;; Frames up to this size travel inside the request line, with no file open or write at all.
+  (def- text-max () -> i64 2048)
 
-  ;; Publish after closing the fd, and require the one matching RPC response.
-  (def- send-shared ((sess rt/RtSession) (fd i64) (off i64) (n i64) (header str) (parts (list str)) (into bool))
+  ;; Frames at least this large are staged, so the daemon's DMA overlaps the next piece's write.
+  (def- stage-min () -> i64 2097152)
+
+  ;; Below this size one concatenated write is cheaper than one write per piece.
+  (def- concat-max () -> i64 16384)
+
+  ;; Publish a staged part once this many new payload bytes are in the arena.
+  (def- stage-chunk () -> i64 1048576)
+
+  ;; Spread 28 bits into four septet bytes (each 0x80 | 7 bits), least significant first.
+  (def- septet-word ((v i64)) -> i64
+    (fxor (fxor (fxand v 127) (fxand (fxshl v 1) 32512))
+          (fxor (fxor (fxand (fxshl v 2) 8323072) (fxand (fxshl v 3) 2130706432)) 2155905152)))
+
+  ;; Encode each 7-byte group of a zero-padded frame as 8 bytes with the marker bit set.
+  (def- septet-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((v (bytes-u56-at x i))
+             ((sb1 !strbuf) (strbuf-push-u32! sb (septet-word v))))
+        (septet-loop x (fx+ i 7) n (strbuf-push-u32! sb1 (septet-word (fxshr v 28)))))))
+
+  ;; The septet spelling has no NUL, CR, LF, space or tab, so it is one V1 token (see rt_bulk_io.h).
+  (def- septets ((frame str)) -> str
+    (let* ((pad (fxmod (fx- 7 (fxmod (len frame) 7)) 7))
+           (x (if (fx= pad 0) frame (cat frame (sub (word64 0) 0 pad)))))
+      (septet-loop x 0 (len x) (strbuf-new (fx* 8 (fx/ (len x) 7))))))
+
+  ;; Require the one matching RPC response and the expected handle count.
+  (def- finish-upload ((sess rt/RtSession) (cmd str) (count i64)) -> (r/Result (list i64) str) (!io !net !try)
+    (match (command sess cmd)
+      ((r/Err e) (r/Err e))
+      ((r/Ok s) (reply-handles s 0 0 count nil))))
+
+  ;; Tiny frames ride in the request line itself; an old daemon answers "unknown verb".
+  (def- upload-text ((sess rt/RtSession) (frame str) (into bool)) -> (r/Result (list i64) str) (!io !net !try)
+    (finish-upload sess (cat (if into "UPLOAD_MULTI_INTO_TEXT " "UPLOAD_MULTI_TEXT ") (str (len frame)) " " (septets frame))
+                   (bytes-u32-at frame 4)))
+
+  ;; Publish a small ring frame in one positional write, then require the one matching response.
+  (def- send-ring ((sess rt/RtSession) (fd i64) (off i64) (n i64) (header str) (parts (list str)) (into bool))
     -> (r/Result (list i64) str) (!io !fs !net !try)
     (let* ((ticket (sys-time-ns))
-           (stamp (word64 ticket))
-           (wr (if (fx> off 0)
-                 (let ((frame (bytes-concat (cons stamp (cons header parts)))))
-                   (fx= (fd-pwrite fd frame off) (fx+ n 8)))
-                 (and (write-pieces fd (cons header parts) 8) (fx= (fd-pwrite fd stamp 0) 8))))
+           (frame (bytes-concat (cons (word64 ticket) (cons header parts))))
+           (wr (fx= (fd-pwrite fd frame off) (fx+ n 8)))
            (_ (fd-close fd)))
       (if (not wr) (r/Err "could not write bulk shared frame")
-        (match (command sess (cat (if into "UPLOAD_MULTI_INTO_" "UPLOAD_MULTI_")
-                                  (if (fx> off 0) "RING " "ARENA ") (str n) " " (str ticket)))
-          ((r/Err e) (r/Err e))
-          ((r/Ok s) (reply-handles s 0 0 (bytes-u32-at header 4) nil))))))
+        (finish-upload sess (cat (if into "UPLOAD_MULTI_INTO_RING " "UPLOAD_MULTI_RING ") (str n) " " (str ticket))
+                       (bytes-u32-at header 4)))))
 
-  ;; Stream original buffers into the arena, falling back only before any upload is submitted.
-  (def- upload-arena ((sess rt/RtSession) (n i64) (header str) (parts (list str)) (into bool))
+  ;; Only an old daemon (no staged parts) or one without a pinned arena declines a first part.
+  (def- stage-declined? ((e str)) -> bool
+    (or (s/contains e "ERR_PARSE invalid bulk upload") (s/contains e "ERR_UNSUPPORTED")))
+
+  ;; Fill arena pages by offset, publishing a staged part after each piece that completes a chunk.
+  ;; mode 0 may stage (ticket not yet stamped), 1 is staging, 2 writes everything first.
+  (def- stage-pieces ((sess rt/RtSession) (fd i64) (xs (list str)) (pos i64) (sent i64) (mode i64)
+                      (n i64) (cmd str) (stamp str)) -> (r/Result i64 str) (!io !fs !net !try)
+    (if (null xs) (r/Ok mode)
+      (let* ((x (car xs)) (end (fx+ pos (len x))))
+        (cond
+          ((not (fx= (fd-pwrite fd x (fx+ pos 8)) (len x))) (r/Err "could not write bulk shared frame"))
+          ((or (fx= mode 2) (fx>= end n) (fx< (fx- end sent) (stage-chunk)))
+           (stage-pieces sess fd (cdr xs) end sent mode n cmd stamp))
+          ((and (fx= mode 0) (not (fx= (fd-pwrite fd stamp 0) 8))) (r/Err "could not stamp bulk shared frame"))
+          (t (match (command sess (cat cmd " " (str end)))
+               ((r/Ok _) (stage-pieces sess fd (cdr xs) end end 1 n cmd stamp))
+               ((r/Err e) (if (and (fx= mode 0) (stage-declined? e))
+                            (stage-pieces sess fd (cdr xs) end sent 2 n cmd stamp)
+                            (r/Err e)))))))))
+
+  ;; Publish a small arena frame in one positional write (ticket first), like the ring lane.
+  (def- send-arena-small ((sess rt/RtSession) (fd i64) (n i64) (header str) (parts (list str)) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (let* ((ticket (sys-time-ns))
+           (wr (fx= (fd-pwrite fd (bytes-concat (cons (word64 ticket) (cons header parts))) 0) (fx+ n 8)))
+           (_ (fd-close fd)))
+      (if (not wr) (r/Err "could not write bulk shared frame")
+        (finish-upload sess (cat (if into "UPLOAD_MULTI_INTO_ARENA " "UPLOAD_MULTI_ARENA ") (str n) " " (str ticket))
+                       (bytes-u32-at header 4)))))
+
+  ;; Stream original buffers into the arena. A short write never publishes a usable ticket, and a
+  ;; declined first part is retried whole under a fresh ticket.
+  (def- send-arena ((sess rt/RtSession) (fd i64) (n i64) (header str) (parts (list str)) (into bool) (stage bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (if (fx<= n (concat-max)) (send-arena-small sess fd n header parts into)
+      (let* ((ticket (sys-time-ns))
+             (verb (cat (if into "UPLOAD_MULTI_INTO_ARENA " "UPLOAD_MULTI_ARENA ") (str n) " "))
+             (mode (stage-pieces sess fd (cons header parts) 0 0 (if stage 0 2) n (cat verb (str ticket))
+                                 (word64 ticket))))
+        (match mode
+          ((r/Err e) (progn (fd-close fd) (r/Err e)))
+          ((r/Ok m)
+           (let* ((t2 (if (fx= m 1) ticket (let ((now (sys-time-ns))) (if (fx> now ticket) now (fx+ ticket 1)))))
+                  (ok (or (fx= m 1) (fx= (fd-pwrite fd (word64 t2) 0) 8)))
+                  (_ (fd-close fd)))
+             (if ok (finish-upload sess (cat verb (str t2)) (bytes-u32-at header 4))
+               (r/Err "could not stamp bulk shared frame"))))))))
+
+  ;; Stage only large CUDA frames that split into at least two chunk-sized pieces.
+  (def- stage? ((sess rt/RtSession) (n i64) (parts (list str))) -> bool
+    (and (fx>= n (stage-min)) (not (null parts)) (not (null (cdr parts)))
+         (equal (rt/rtsession-backend sess) "cuda")))
+
+  ;; Prefer the sealed memfd arena (a cheap open), then the ring tail, then the one-shot blob.
+  (def- upload-files ((sess rt/RtSession) (n i64) (header str) (parts (list str)) (into bool))
     -> (r/Result (list i64) str) (!io !fs !net !try)
     (match (arena-fd sess t)
       ((r/Err e) (r/Err e))
-      ((r/Ok afd) (if (fx>= afd 0) (send-shared sess afd 0 n header parts into)
-                    (upload-blob sess (if (null parts) header (bytes-concat (cons header parts))) into)))))
+      ((r/Ok afd)
+       (if (fx>= afd 0) (send-arena sess afd n header parts into (stage? sess n parts))
+         (let* ((off (ring-offset sess n))
+                (fd (if (fx> off 0) (fd-open (cat (rt/rtsession-dir sess) "/rpc.shm") 65 0) -1)))
+           (if (fx>= fd 0) (send-ring sess fd off n header parts into)
+             (upload-blob sess (if (null parts) header (bytes-concat (cons header parts))) into)))))))
 
-  ;; Use the ring for small inputs. Retry only when an older daemon explicitly rejects the verb.
+  ;; Use the request line for tiny frames. Retry only when an older daemon explicitly rejects the verb.
   (def- upload-pieces ((sess rt/RtSession) (n i64) (header str) (parts (list str)) (into bool))
     -> (r/Result (list i64) str) (!io !fs !net !try)
-    (let* ((off (ring-offset sess n))
-           (fd (if (fx> off 0) (fd-open (cat (rt/rtsession-dir sess) "/rpc.shm") 65 0) -1)))
-      (if (fx< fd 0) (upload-arena sess n header parts into)
-        (let ((out (send-shared sess fd off n header parts into)))
-          (match out
-            ((r/Err e) (if (s/ends-with e "ERR_PARSE unknown verb")
-                          (upload-arena sess n header parts into) out))
-            ((r/Ok _) out))))))
+    (if (fx> n (text-max)) (upload-files sess n header parts into)
+      (let ((out (upload-text sess (if (null parts) header (bytes-concat (cons header parts))) into)))
+        (match out
+          ((r/Err e) (if (s/ends-with e "ERR_PARSE unknown verb") (upload-files sess n header parts into) out))
+          ((r/Ok _) out)))))
 
   ;; Send a prepacked frame without repacking its tensors.
   (def rt-upload-multi-frame ((sess rt/RtSession) (frame str) (into bool))
@@ -323,17 +408,51 @@
       ((r/Ok n) (if (fx< fd 0) (read-blob sess n hs)
                   (check-download (xa-try (lambda () (fd-pread fd n 8))) n hs)))))
 
+  ;; Read an announced frame from the reserved arena once, closing the descriptor on every path.
+  (def- arena-pread ((sess rt/RtSession) (n i64) (hs (list i64))) -> (r/Result (list BulkView) str) (!fs !fs-ro !try)
+    (let ((fd (fd-open (cat (rt/rtsession-dir sess) "/bulk-arena-out.bin") 0 0)))
+      (if (fx< fd 0) (r/Err "could not open bulk arena readback")
+        (let* ((out (check-download (xa-try (lambda () (fd-pread fd n 8))) n hs))
+               (_ (fd-close fd)))
+          out))))
+
+  ;; Validate an inline frame (followed by the "." sentinel) and borrow views from the reply itself.
+  (def- inline-views ((s str) (hs (list i64))) -> (r/Result (list BulkView) str)
+    (let ((n (fx- (len s) 1)))
+      (if (or (fx< n 8) (not (fx= (byte s n) 46))) (r/Err "malformed inline bulk download")
+        (match (unpack-ranges s n)
+          ((r/Err e) (r/Err e))
+          ((r/Ok rs) (let ((xs (make-views s rs nil)))
+                       (if (same-handles? xs hs) (r/Ok xs) (r/Err "bulk download handle mismatch"))))))))
+
+  ;; Classic arena or blob download, reserving the arena on first use.
+  (def- download-files ((sess rt/RtSession) (hs (list i64))) -> (r/Result (list BulkView) str) (!io !fs !fs-ro !net !try)
+    (match (arena-fd sess nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok fd)
+       (let* ((out (download sess fd hs))
+              (_ (if (fx>= fd 0) (fd-close fd) 0)))
+         out))))
+
+  ;; Over the SHM ring a small frame comes back in the reply; a large one is announced by size
+  ;; and read from the reserved arena. Older daemons and an unreserved arena use the classic path.
+  (def- download-ring ((sess rt/RtSession) (hs (list i64))) -> (r/Result (list BulkView) str) (!io !fs !fs-ro !net !try)
+    (match (command sess (cat "DOWNLOAD_MULTI_INLINE " (string-join (handle-tokens hs nil) " ")))
+      ((r/Err e) (if (or (s/ends-with e "ERR_PARSE unknown verb") (s/contains e "bulk arena is not reserved"))
+                   (download-files sess hs) (r/Err e)))
+      ((r/Ok s)
+       (if (string-eq-at s 0 "MLB1") (inline-views s hs)
+         (let ((n (if (fx<= (len s) 8) (s/parse-int-strict s) nil)))
+           (if (or (null n) (fx< n 8) (fx> n (frame-cap))) (r/Err "invalid bulk reply size")
+             (arena-pread sess n hs)))))))
+
   ;; Download in one RPC; the views remain valid even after the arena is reused or closed.
   (def rt-download-multi-bytes ((sess rt/RtSession) (hs (list i64)))
     -> (r/Result (list BulkView) str) (!io !fs !fs-ro !net !try)
-    (if (or (null hs) (fx> (len hs) 256))
-      (r/Err "bulk download requires 1..256 handles")
-      (match (arena-fd sess nil)
-        ((r/Err e) (r/Err e))
-        ((r/Ok fd)
-         (let* ((out (download sess fd hs))
-                (_ (if (fx>= fd 0) (fd-close fd) 0)))
-           out)))))
+    (cond
+      ((or (null hs) (fx> (len hs) 256)) (r/Err "bulk download requires 1..256 handles"))
+      ((fx> (rt/rtsession-shm-handle sess) 0) (download-ring sess hs))
+      (t (download-files sess hs))))
 
   ;; A read-only tensor range tied to a mapping generation, valid within the download callback.
   (struct ArenaView (dtype str) (numel i64) (handle i64) (size i64) (mapping i64) (off i64))

@@ -329,7 +329,11 @@ xa_scan_pre_ho_loop(Stk, Best) ->
                                             true -> 3;
                                             false -> xa_scan_pre_ho_loop(Rem, Best)
                                         end;
-                                        false -> case ((Hn =:= "funcall") orelse (Hn =:= "pfold") orelse (Hn =:= "pmap") orelse (Hn =:= "pmap-vec")) of
+                                        false -> case ((Hn =:= "funcall") orelse
+                                            (Hn =:= "pfold") orelse
+                                            (Hn =:= "pmap") orelse
+                                            (Hn =:= "pmap-vec") orelse
+                                            (Hn =:= "map-fold")) of
                                             true -> xa_scan_pre_ho_loop(
                                                 xa_scan_pre_push_lex(Args, Lex, Rem),
                                                 case (Best < 2) of
@@ -823,18 +827,49 @@ xa_scan_pre_metas(Forms, Mod00) ->
     end,
     xa_scan_pre_metas_loop(Forms, Mod0, nil, 0, StrictP).
 
-%% Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included).
+%% Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 xa_cflags_drop_strict(Cf) ->
-    [
-        xa_nth_safe(0, Cf),
-        xa_nth_safe(1, Cf),
-        xa_nth_safe(2, Cf),
-        xa_nth_safe(3, Cf),
-        xa_nth_safe(4, Cf),
-        xa_nth_safe(5, Cf),
-        xa_nth_safe(6, Cf),
-        xa_nth_safe(7, Cf)
-    ].
+    Mt = xa_nth_safe(9, Cf),
+    Acr = xa_nth_safe(10, Cf),
+    case (not (Acr =:= nil orelse Acr =:= [])) of
+        true -> [
+            xa_nth_safe(0, Cf),
+            xa_nth_safe(1, Cf),
+            xa_nth_safe(2, Cf),
+            xa_nth_safe(3, Cf),
+            xa_nth_safe(4, Cf),
+            xa_nth_safe(5, Cf),
+            xa_nth_safe(6, Cf),
+            xa_nth_safe(7, Cf),
+            nil,
+            Mt,
+            Acr
+        ];
+        false -> case (not (Mt =:= nil orelse Mt =:= [])) of
+            true -> [
+                xa_nth_safe(0, Cf),
+                xa_nth_safe(1, Cf),
+                xa_nth_safe(2, Cf),
+                xa_nth_safe(3, Cf),
+                xa_nth_safe(4, Cf),
+                xa_nth_safe(5, Cf),
+                xa_nth_safe(6, Cf),
+                xa_nth_safe(7, Cf),
+                nil,
+                Mt
+            ];
+            false -> [
+                xa_nth_safe(0, Cf),
+                xa_nth_safe(1, Cf),
+                xa_nth_safe(2, Cf),
+                xa_nth_safe(3, Cf),
+                xa_nth_safe(4, Cf),
+                xa_nth_safe(5, Cf),
+                xa_nth_safe(6, Cf),
+                xa_nth_safe(7, Cf)
+            ]
+        end
+    end.
 
 %% Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
 xa_scan_top_loop_if(Forms, Mod, Ifm) ->

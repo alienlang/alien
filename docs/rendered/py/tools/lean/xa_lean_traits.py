@@ -51,7 +51,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xal_t9c_check_plain_args(hn: str, atys: list[Any], ctx: list[Any]) -> XalRespair:
     caller = al_at(ctx, 5)
     if (hn in al_at(ctx, 8)):
-        return xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller)
+        return xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller, al_at(ctx, 9))
     elif al_truthy(xal_t9c_operand_op_p(hn)):
         if al_truthy(xal_t9c_some_caller_tv_p(atys, caller)):
             return cons(
@@ -68,48 +68,77 @@ def xal_t9c_check_plain_args(hn: str, atys: list[Any], ctx: list[Any]) -> XalRes
 # local
 def xal_t9c_operand_op_p(hn: str) -> bool:
     return (
-        al_equal(hn, "fx+") or
-        (
-            al_equal(hn, "fx-") or
-            (
-                al_equal(hn, "fx*") or
-                (
-                    al_equal(hn, "fxand") or
-                    (
-                        al_equal(hn, "fxor") or
-                        (
-                            al_equal(hn, "fxxor") or
-                            (
-                                al_equal(hn, "fxshl") or
-                                (
-                                    al_equal(hn, "fxshr") or
-                                    (
-                                        al_equal(hn, "fxmulhi") or
-                                        (
-                                            al_equal(hn, "fx=") or
-                                            (
-                                                al_equal(hn, "fx<") or
-                                                (
-                                                    al_equal(hn, "fx>") or
-                                                    (
-                                                        al_equal(hn, "fx<=") or
-                                                        (
-                                                            al_equal(hn, "fx>=") or
-                                                            (
-                                                                al_equal(hn, "+") or
-                                                                (
-                                                                    al_equal(hn, "-") or
-                                                                    (
-                                                                        al_equal(hn, "*") or
-                                                                        (
-                                                                            al_equal(hn, "<") or
-                                                                            (
-                                                                                al_equal(hn, ">") or
-                                                                                (
-                                                                                    al_equal(hn, "<=") or
-                                                                                    (
-                                                                                        al_equal(hn, ">=") or
-                                                                                        (al_equal(hn, "cat") or (al_equal(hn, "string-append") or al_equal(hn, "string-length")))
+        True
+        if al_equal(hn, "fx+")
+        else (
+            True
+            if al_equal(hn, "fx-")
+            else (
+                True
+                if al_equal(hn, "fx*")
+                else (
+                    True
+                    if al_equal(hn, "fxand")
+                    else (
+                        True
+                        if al_equal(hn, "fxor")
+                        else (
+                            True
+                            if al_equal(hn, "fxxor")
+                            else (
+                                True
+                                if al_equal(hn, "fxshl")
+                                else (
+                                    True
+                                    if al_equal(hn, "fxshr")
+                                    else (
+                                        True
+                                        if al_equal(hn, "fxmulhi")
+                                        else (
+                                            True
+                                            if al_equal(hn, "fx=")
+                                            else (
+                                                True
+                                                if al_equal(hn, "fx<")
+                                                else (
+                                                    True
+                                                    if al_equal(hn, "fx>")
+                                                    else (
+                                                        True
+                                                        if al_equal(hn, "fx<=")
+                                                        else (
+                                                            True
+                                                            if al_equal(hn, "fx>=")
+                                                            else (
+                                                                True
+                                                                if al_equal(hn, "+")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(hn, "-")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(hn, "*")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(hn, "<")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(hn, ">")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(hn, "<=")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(hn, ">=")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(hn, "cat")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(hn, "string-append")
+                                                                                                else (True if al_equal(hn, "string-length") else xat9_numeric_op_p(hn))
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -158,11 +187,11 @@ def xal_t9c_ty_mentions_caller_tv_p(ty: Any, caller: dict[str, Any]) -> bool:
 # Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
 # whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
 # local
-def xal_t9c_check_psig(hn: str, ps: list[Any], atys: list[Any], caller: dict[str, Any]) -> XalRespair:
+def xal_t9c_check_psig(hn: str, ps: list[Any], atys: list[Any], caller: dict[str, Any], sigs: dict[str, Any]) -> XalRespair:
     if ((not pairp(ps)) or (not pairp(atys))):
         return cons(True, True)
     elif ((not (tail(head(ps)) is None)) and
-        (not al_truthy(xal_t9c_any_ann_p(tail(head(ps))))) and
+        (not al_truthy(xal_t9c_dynamic_ann_p(xat9_expand_ann(tail(head(ps)), sigs, {})))) and
         al_truthy(xal_t9c_ty_mentions_caller_tv_p(head(atys), caller)) and
         (not ((not (head(head(ps)) is None)) and al_truthy(xal_t9c_ty_compat_p(head(head(ps)), head(atys)))))):
         return cons(
@@ -170,7 +199,7 @@ def xal_t9c_check_psig(hn: str, ps: list[Any], atys: list[Any], caller: dict[str
             ("Trait error: an argument to " + hn + " of a caller type variable does not have its declared type" + " inside a constrained generic")
         )
     else:
-        return xal_t9c_check_psig(hn, tail(ps), tail(atys), caller)
+        return xal_t9c_check_psig(hn, tail(ps), tail(atys), caller, sigs)
 
 # True for the dynamic annotation `any`, which accepts a value of any type.
 # local
@@ -211,7 +240,7 @@ def xal_t9c_bind_ty(nm: Any, ann: Any, dty: Any, ity: Any, ctx: list[Any]) -> Xa
     elif ((not (dty is None)) and (not (ity is None)) and al_truthy(xal_t9c_ty_compat_p(dty, ity))):
         return cons(True, dty)
     elif (al_truthy(xal_t9c_ty_mentions_caller_tv_p(ity, al_at(ctx, 5))) and
-        (not al_truthy(xal_t9c_any_ann_p(ann)))):
+        (not al_truthy(xal_t9c_dynamic_ann_p(xat9_expand_ann(ann, al_at(ctx, 9), xat9_vars(map_keys(al_at(ctx, 5)), {})))))):
         return cons(
             None,
             ("Trait error: typed binding " + string_downcase(str(nm)) + " declares another type than its value" + " of a caller type variable inside a constrained generic")
@@ -222,36 +251,36 @@ def xal_t9c_bind_ty(nm: Any, ann: Any, dty: Any, ity: Any, ctx: list[Any]) -> Xa
 # Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 # `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 # local
-def xal_t9c_rw_binds(bs: Any, ienv: dict[str, Any], cur: dict[str, Any], seq: bool, ctx: list[Any], acc: list[Any]) -> XalRespair:
+def xal_t9c_rw_binds(bs: Any, ienv: dict[str, Any], cur: dict[str, Any], seq: bool, ictx: list[Any], cctx: list[Any], acc: list[Any]) -> XalRespair:
     if (not pairp(bs)):
-        return cons(True, [reverse(acc), cur])
+        return cons(True, [reverse(acc), cur, cctx])
     elif (not (pairp(head(bs)) and
         al_truthy(xal_proper_list_p(head(bs))) and
         al_num_eq(xal_proper_list_len(head(bs)), 2))):
-        return xal_t9c_rw_binds(tail(bs), ienv, cur, seq, ctx, cons(head(bs), acc))
+        return xal_t9c_rw_binds(tail(bs), ienv, cur, seq, ictx, cctx, cons(head(bs), acc))
     else:
         b = head(bs)
         bv = head(b)
         return xal_let_ok(
-            (ir(xal_t9c_rw(nth(1, b), ienv, ctx)))(),
+            (ir(xal_t9c_rw(nth(1, b), ienv, ictx)))(),
             (
                 lambda typed:
                     (
                         lambda nm:
                             xal_let_ok(
-                                (_sh((cons(True, True) if (nm is None) else xal_t9c_check_shadow([nm], ctx))))(
+                                (_sh((cons(True, True) if (nm is None) else xal_t9c_check_shadow([nm], ictx))))(
                                     ty(
                                         (
-                                            xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7)), al_at(ir, 1), ctx)
+                                            xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ictx, 5), al_at(ictx, 7)), al_at(ir, 1), ictx)
                                             if al_truthy(typed)
                                             else cons(True, al_at(ir, 1))
                                         )
                                     )
                                 ),
                                 (
-                                    lambda ncur:
-                                        xal_t9c_rw_binds(tail(bs), (ncur if al_truthy(seq) else ienv), ncur, seq, ctx, cons([bv, al_at(ir, 0)], acc))
-                                )((cur if (nm is None) else map_put(cur, string_downcase(str(nm)), ty)))
+                                    lambda ncur, ncctx:
+                                        xal_t9c_rw_binds(tail(bs), (ncur if al_truthy(seq) else ienv), ncur, seq, (ncctx if al_truthy(seq) else ictx), ncctx, cons([bv, al_at(ir, 0)], acc))
+                                )((cur if (nm is None) else map_put(cur, string_downcase(str(nm)), ty)), (cctx if (nm is None) else xal_t9c_drop_guarded([nm], cctx)))
                             )
                     )((head(bv) if al_truthy(typed) else (bv if (symbolp(bv) and (not (bv is None))) else None)))
             )((
@@ -290,9 +319,9 @@ def xal_t9c_rw_let(e: Any, env: dict[str, Any], ctx: list[Any], seq: bool) -> Xa
         return xal_t9c_rw_plain(e, xal_t9c_head(e), env, ctx)
     else:
         return xal_let_ok(
-            (br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, None)))(),
+            (br(xal_t9c_rw_binds(head(tail(e)), env, env, seq, ctx, ctx, None)))(),
             xal_let_ok(
-                (body(xal_t9c_rw_body(tail(tail(e)), al_at(br, 1), ctx, None, None)))(),
+                (body(xal_t9c_rw_body(tail(tail(e)), al_at(br, 1), al_at(br, 2), None, None)))(),
                 cons(True, [cons(head(e), cons(al_at(br, 0), al_at(body, 0))), al_at(body, 1)])
             )
         )
@@ -304,11 +333,13 @@ def xal_t9c_rw_lambda(e: Any, env: dict[str, Any], ctx: list[Any]) -> XalRespair
         return cons(True, [e, None])
     else:
         ps = head(tail(e))
+        bnames = xal_t9c_binder_names(ps, None)
         nenv = xal_t9c_clear_pat([ps], env)
+        lctx = xal_t9c_drop_guarded(bnames, ctx)
         rest = tail(tail(e))
         sp = xal_t9c_split_at(rest, (2 if (pairp(rest) and al_eq(head(rest), sym("->"))) else 0), None)
         return xal_let_ok(
-            (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(ps, None), ctx)))(body(xal_t9c_rw_list(tail(sp), nenv, ctx, None))),
+            (_sh(xal_t9c_check_shadow(bnames, ctx)))(body(xal_t9c_rw_list(tail(sp), nenv, lctx, None))),
             cons(True, [cons(head(e), cons(ps, xal_append_fast(head(sp), body))), None])
         )
 
@@ -318,11 +349,13 @@ def xal_t9c_rw_bind(e: Any, env: dict[str, Any], ctx: list[Any]) -> XalRespair:
     if (not (pairp(tail(e)) and pairp(tail(tail(e))))):
         return xal_t9c_rw_plain(e, xal_t9c_head(e), env, ctx)
     else:
+        bnames = xal_t9c_binder_names(head(tail(e)), None)
         nenv = xal_t9c_clear_pat([head(tail(e))], env)
+        bctx = xal_t9c_drop_guarded(bnames, ctx)
         return xal_let_ok(
-            (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(head(tail(e)), None), ctx)))(
+            (_sh(xal_t9c_check_shadow(bnames, ctx)))(
                 pr(xal_t9c_rw(nth(2, e), env, ctx)),
-                body(xal_t9c_rw_list(tail(tail(tail(e))), nenv, ctx, None))
+                body(xal_t9c_rw_list(tail(tail(tail(e))), nenv, bctx, None))
             ),
             cons(True, [cons(head(e), cons(head(tail(e)), cons(al_at(pr, 0), body))), None])
         )
@@ -339,11 +372,13 @@ def xal_t9c_rw_clauses(cls: Any, env: dict[str, Any], ctx: list[Any], acc: list[
         if (al_at(sp, 0) is None):
             return xal_t9c_rw_clauses(tail(cls), env, ctx, cons(head(cls), acc))
         else:
+            pnames = xal_t9c_pat_names([al_at(sp, 1)], None)
             nenv = xal_t9c_clear_pat([al_at(sp, 1)], env)
+            cctx = xal_t9c_drop_guarded(pnames, ctx)
             return xal_let_ok(
-                (_sh(xal_t9c_check_shadow(xal_t9c_pat_names([al_at(sp, 1)], None), ctx)))(
-                    gr((xal_t9c_rw(al_at(sp, 3), nenv, ctx) if al_truthy(al_at(sp, 2)) else cons(True, [None, None]))),
-                    br(xal_t9c_rw_list(al_at(sp, 4), nenv, ctx, None))
+                (_sh(xal_t9c_check_shadow(pnames, ctx)))(
+                    gr((xal_t9c_rw(al_at(sp, 3), nenv, cctx) if al_truthy(al_at(sp, 2)) else cons(True, [None, None]))),
+                    br(xal_t9c_rw_list(al_at(sp, 4), nenv, cctx, None))
                 ),
                 xal_t9c_rw_clauses(tail(cls), env, ctx, cons(
                     (
@@ -416,9 +451,10 @@ def xal_t9c_rw_cond(e: Any, env: dict[str, Any], ctx: list[Any]) -> XalRespair:
     )
 
 # Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
-# any such argument has an unknown type or disagrees with another receiver position.
+# any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+# literal as the false value once a preceding receiver established `bool`, matching the compiler.
 # local
-def xal_t9c_find_receiver_ty(tps: Any, atys: list[Any], tvlow: str, cur: Any, hn: str) -> XalRespair:
+def xal_t9c_find_receiver_ty(tps: Any, args: Any, atys: list[Any], tvlow: str, cur: Any, hn: str) -> XalRespair:
     if ((not pairp(tps)) or (atys is None)):
         if (cur is None):
             return cons(
@@ -430,10 +466,12 @@ def xal_t9c_find_receiver_ty(tps: Any, atys: list[Any], tvlow: str, cur: Any, hn
     else:
         pty = nth(1, head(tps))
         if (not (symbolp(pty) and (not (pty is None)) and al_equal(string_downcase(str(pty)), tvlow))):
-            return xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, cur, hn)
+            return xal_t9c_find_receiver_ty(tail(tps), (tail(args) if pairp(args) else None), tail(atys), tvlow, cur, hn)
         else:
             aty = head(atys)
-            if ((aty is None) or ((not stringp(aty)) and (not pairp(aty)))):
+            if (al_equal(cur, "bool") and pairp(args) and (head(args) is None)):
+                return xal_t9c_find_receiver_ty(tail(tps), tail(args), tail(atys), tvlow, cur, hn)
+            elif ((aty is None) or ((not stringp(aty)) and (not pairp(aty)))):
                 return cons(
                     None,
                     ("Trait error: unconstrained trait method call " + hn + ": the receiver type cannot be inferred")
@@ -441,7 +479,7 @@ def xal_t9c_find_receiver_ty(tps: Any, atys: list[Any], tvlow: str, cur: Any, hn
             elif ((not (cur is None)) and (not al_equal(xal_t9c_ty_key(cur), xal_t9c_ty_key(aty)))):
                 return cons(None, ("Trait error: inconsistent receiver types in trait method call " + hn))
             else:
-                return xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, aty, hn)
+                return xal_t9c_find_receiver_ty(tail(tps), (tail(args) if pairp(args) else None), tail(atys), tvlow, aty, hn)
 
 # Resolves a trait method call against the static receiver type across all `tv`-typed parameters: inside a
 # generic the receiver's type variable must carry this trait, at a concrete type the impl must exist.
@@ -461,25 +499,37 @@ def xal_t9c_rw_trait_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any]) 
         return cons(None, ("Trait error: trait method " + hn + " has no receiver argument"))
     else:
         return xal_let_ok(
-            (ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(rty(xal_t9c_find_receiver_ty(al_at(tm, 1), al_at(ar, 1), string_downcase(str(al_at(trec, 1))), None, hn))),
+            (ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(rty(xal_t9c_find_receiver_ty(al_at(tm, 1), tail(e), al_at(ar, 1), string_downcase(str(al_at(trec, 1))), None, hn))),
             (
-                lambda rkey:
+                lambda tvlow:
                     (
-                        lambda rsub:
+                        lambda rkey:
                             (
-                                lambda rt:
-                                    ((
-                                        cons(
-                                            None,
-                                            ("Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
-                                        )
-                                        if (not al_truthy(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty))))
-                                        else cons(True, [cons(head(e), al_at(ar, 0)), rt])
-                                    ) if (stringp(rty) and (rty in al_at(ctx, 5))) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not (al_truthy(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7))) or
-                                        al_truthy(xal_t9c_container_ty_p(rty, al_at(ctx, 7))))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rkey)) if (not ((tlow + "/" + rkey) in al_at(ctx, 2))) else cons(True, [cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt]))))
-                            )(xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5), al_at(ctx, 7)))
-                    )(map_put({}, string_downcase(str(al_at(trec, 1))), xal_t9c_ty_expr(rty)))
-            )(xal_t9c_ty_key(rty))
+                                lambda rsub:
+                                    (
+                                        lambda rt:
+                                            xal_let_ok(
+                                                (_nr(
+                                                    (
+                                                        xal_t9c_check_trait_nonrecv(al_at(tm, 1), al_at(ar, 1), tvlow, rsub, ctx, hn)
+                                                        if al_eq(al_at(ctx, 6), sym("check"))
+                                                        else cons(True, True)
+                                                    )
+                                                ))(),
+                                                ((
+                                                    cons(
+                                                        None,
+                                                        ("Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
+                                                    )
+                                                    if (not al_truthy(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty))))
+                                                    else cons(True, [cons(head(e), al_at(ar, 0)), rt])
+                                                ) if (stringp(rty) and (rty in al_at(ctx, 5))) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not (al_truthy(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7))) or
+                                                    al_truthy(xal_t9c_container_ty_p(rty, al_at(ctx, 7))))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rkey)) if (not ((tlow + "/" + rkey) in al_at(ctx, 2))) else cons(True, [cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt]))))
+                                            )
+                                    )(xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5), al_at(ctx, 7)))
+                            )(map_put({}, tvlow, xal_t9c_ty_expr(rty)))
+                    )(xal_t9c_ty_key(rty))
+            )(string_downcase(str(al_at(trec, 1))))
         )
 
 # Canonical lowercase s-expression rendering of a `xal-t9c-ty-of` type value, the key a parameterized
@@ -1300,7 +1350,10 @@ def xal_t9c_check_gen_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any])
             (
                 lambda tvset:
                     xal_let_ok(
-                        (sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), al_at(ctx, 7), {})))(_ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn))),
+                        (sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), al_at(ctx, 7), {})))(
+                            _ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn)),
+                            _nv(xal_t9c_check_gen_nonvar(al_at(g, 4), al_at(ar, 1), tvset, ctx, hn))
+                        ),
                         (
                             lambda sig:
                                 (
@@ -1477,13 +1530,11 @@ def xal_t9c_rw_def_body(xs: Any, env: dict[str, Any], ctx: list[Any], ret_ty: An
         return cons(True, xal_rev_append(acc, xs))
     else:
         e = head(xs)
-        eenv = (
-            map_put(env, "result", ret_ty)
-            if ((not (ret_ty is None)) and al_equal(xal_t9c_head(e), "ensures"))
-            else env
-        )
+        is_ens = al_equal(xal_t9c_head(e), "ensures")
+        eenv = (map_put(env, "result", ret_ty) if ((not (ret_ty is None)) and al_truthy(is_ens)) else env)
+        ectx = (xal_t9c_drop_guarded([sym("result")], ctx) if al_truthy(is_ens) else ctx)
         return xal_let_ok(
-            (r(xal_t9c_rw(e, eenv, ctx)))(),
+            (r(xal_t9c_rw(e, eenv, ectx)))(),
             xal_t9c_rw_def_body(tail(xs), env, ctx, ret_ty, cons(al_at(r, 0), acc))
         )
 
@@ -1533,7 +1584,10 @@ def xal_t9c_mask_ctx(ctx: list[Any], hdr: Any) -> list[Any]:
             al_at(ctx, 5),
             al_at(ctx, 6),
             xal_t9c_mask_mts(tail(hdr), al_at(ctx, 7)),
-            al_at(ctx, 8)
+            al_at(ctx, 8),
+            al_at(ctx, 9),
+            al_at(ctx, 10),
+            al_at(ctx, 11)
         ]
 
 # Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
@@ -1570,20 +1624,26 @@ def xal_t9c_resolve_def(f: Any, ctx: list[Any]) -> XalRespair:
             else None
         )
         env = xal_t9c_param_env(nth(2, f), al_at(dctx, 5), al_at(dctx, 7), {})
+        gp = (
+            xal_t9c_guarded_params(nth(2, f), al_at(dctx, 5), al_at(dctx, 7), {})
+            if (al_truthy(al_at(dctx, 11)) and symbolp(head(tail(f))))
+            else {}
+        )
+        bctx = (dctx if al_num_eq(al_len(gp), 0) else xal_t9c_with_guarded(dctx, gp))
         return xal_let_ok(
             (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(nth(2, f), None), dctx)))(
                 ps2(xal_t9c_rw_params(nth(2, f), env, dctx, None)),
                 sp1b(
                     (
                         xal_let_ok(
-                            (pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), dctx)))(),
+                            (pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), xal_t9c_drop_guarded([sym("result")], bctx))))(),
                             cons(True, [sym("->"), [head(raw_rt), al_at(pr, 0)]])
                         )
                         if al_truthy(is_ref)
                         else cons(True, head(sp1))
                     )
                 ),
-                body(xal_t9c_rw_def_body(tail(sp2), env, dctx, ret_ty, None))
+                body(xal_t9c_rw_def_body(tail(sp2), env, bctx, ret_ty, None))
             ),
             cons(
                 True,
@@ -1648,7 +1708,10 @@ def xal_t9c_check_generic(g: list[Any], ctx: list[Any]) -> XalRespair:
         tvmap,
         sym("check"),
         al_at(ctx, 7),
-        al_at(ctx, 8)
+        al_at(ctx, 8),
+        al_at(ctx, 9),
+        {},
+        None
     ]
     env = xal_t9c_param_env(al_at(g, 4), tvmap, al_at(ctx, 7), {})
     sig = al_at(g, 5)
@@ -1660,6 +1723,7 @@ def xal_t9c_check_generic(g: list[Any], ctx: list[Any]) -> XalRespair:
     return xal_let_ok(
         (_sh(xal_t9c_check_shadow(xal_t9c_binder_names(al_at(g, 4), None), cctx)))(
             _rp(xal_t9c_rw_params(al_at(g, 4), env, cctx, None)),
+            _rw(xal_t9c_check_generic_raw(g, tvmap, cctx)),
             _r(xal_t9c_rw_def_body(al_at(g, 6), env, cctx, ret_ty, None))
         ),
         cons(True, True)
@@ -1798,22 +1862,46 @@ def xal_t9c_run(forms0: Any) -> XalRespair:
                                                                                                                         xal_let_ok(
                                                                                                                             (ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), cands, 64, None)))(),
                                                                                                                             (
-                                                                                                                                lambda out:
+                                                                                                                                lambda tsigs:
                                                                                                                                     (
-                                                                                                                                        lambda ctx:
-                                                                                                                                            xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
-                                                                                                                                    )([
-                                                                                                                                            owners,
-                                                                                                                                            traits,
-                                                                                                                                            al_at(cr, 0),
-                                                                                                                                            al_at(cr, 2),
-                                                                                                                                            xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, {})),
-                                                                                                                                            {},
-                                                                                                                                            sym("rw"),
-                                                                                                                                            mts,
-                                                                                                                                            xal_t9c_psigs(forms, mts, {})
-                                                                                                                                        ])
-                                                                                                                            )(xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None))
+                                                                                                                                        lambda aerr:
+                                                                                                                                            (
+                                                                                                                                                cons(None, aerr)
+                                                                                                                                                if al_truthy(aerr)
+                                                                                                                                                else (
+                                                                                                                                                    lambda out:
+                                                                                                                                                        (
+                                                                                                                                                            lambda psigs:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda can_fold_fn:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda ctx:
+                                                                                                                                                                                xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
+                                                                                                                                                                        )([
+                                                                                                                                                                                owners,
+                                                                                                                                                                                traits,
+                                                                                                                                                                                al_at(cr, 0),
+                                                                                                                                                                                al_at(cr, 2),
+                                                                                                                                                                                xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, {})),
+                                                                                                                                                                                {},
+                                                                                                                                                                                sym("rw"),
+                                                                                                                                                                                mts,
+                                                                                                                                                                                psigs,
+                                                                                                                                                                                tsigs,
+                                                                                                                                                                                {},
+                                                                                                                                                                                can_fold_fn
+                                                                                                                                                                            ])
+                                                                                                                                                                )(al_bool((not (("functionp" in decls) or
+                                                                                                                                                                        ("functionp" in owners) or
+                                                                                                                                                                        ("functionp" in al_at(cr, 2)) or
+                                                                                                                                                                        ("functionp" in psigs) or
+                                                                                                                                                                        (sym("functionp") in tsigs) or
+                                                                                                                                                                        al_truthy(xal_t9c_macro_or_progn_defines_p(forms, "functionp"))))))
+                                                                                                                                                        )(xal_t9c_psigs(forms, mts, {}))
+                                                                                                                                                )(xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None))
+                                                                                                                                            )
+                                                                                                                                    )(xat9_alias_error(tsigs))
+                                                                                                                            )(xat9_signatures(forms, {}))
                                                                                                                         )
                                                                                                                     )
                                                                                                             )(xal_t9c_sops(forms, mts, {}))

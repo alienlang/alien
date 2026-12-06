@@ -63,7 +63,9 @@ xa_air_opt_gvn_nonbarrier_fast_p(Op) ->
                                     (Op =:= "l.fsqrt") orelse
                                     (Op =:= "l.fma") orelse
                                     (Op =:= "l.fmsub") orelse
-                                    (Op =:= "l.fcmp"));
+                                    (Op =:= "l.fcmp") orelse
+                                    (Op =:= "l.fmin") orelse
+                                    (Op =:= "l.fmax"));
                                 false -> case (C2 =:= 103) of
                                     true -> ((Op =:= "l.gt") orelse (Op =:= "l.ge"));
                                     false -> case (C2 =:= 108) of
@@ -5424,16 +5426,17 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% Public AIR-L Entry Points
 %% Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 %% folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
-%% merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
-%% motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
-%% last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+%% merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
+%% (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
+%% functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
+%% FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 xa_air_opt_l_fn(Fn0) ->
-    xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(Fn0)))).
+    xa_air_opt_pwf_fn(xa_air_opt_loop_fn(xa_air_opt_licm_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_fn_core(Fn0))))).
 
 %% The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 %% (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 xa_air_opt_l_fn_core(Fn0) ->
-    Fn = xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(Fn0)),
+    Fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(Fn0))),
     Blocks0 = xa_air_fn_blocks(Fn),
     Valtbl0 = xa_air_fn_valtbl(Fn),
     Blkidx0 = xa_air_fn_blkidx(Fn),

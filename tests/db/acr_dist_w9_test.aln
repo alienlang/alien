@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; Distributed ranking, joining, serializable certification and topology regression tests.
+(import result :as res)
+(import exp.sh :as sh)
+(import exp.db.types :as dbt)
+(import exp.db.acr_dist_sql :as ds)
+(import exp.db.acr_dist_w9 :as w9)
+(import exp.db.acr_dist_pg :as pg)
+(import exp.db.acr_elastic :as el)
+(import acr_raft :as raft)
+
+;; Report a failed assertion without masking earlier test output.
+(def- assert-w9 ((label str) (ok bool)) -> bool !io
+  (if ok (let ((_ (print (cat "[PASS] " label)))) t) (error (cat "[FAIL] " label))))
+
+;; Run a SQL statement and preserve its result rows.
+(def- rows ((cl ds/DistSqlCluster) (sql str)) -> (list (list dbt/DbVal)) (!actors !io)
+  (match (ds/dist-sql-run cl sql) ((res/Ok r) (ds/distresult-rows r)) ((res/Err e) (error (cat sql ": " e)))))
+
+;; Read a cluster scalar for topology and aggregate checks.
+(def- scalar ((cl ds/DistSqlCluster) (q str)) -> dbt/DbVal (!actors !io) (car (car (rows cl q))))
+
+;; Create a new in-memory SQL cluster for an exact reference or a distributed run.
+(def- start ((n i64)) -> ds/DistSqlCluster (!actors !io !fs !fs-ro !try)
+  (match (ds/dist-sql-start (ds/make-distsqlconfig n 0 100 "" "" "")) ((res/Ok c) c) ((res/Err e) (error e))))
+
+;; Seed a skewed corpus, cross-shard build matches, duplicate join keys and an unmatched probe.
+(def- seed ((c ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (rows c "CREATE TABLE docs (id INTEGER PRIMARY KEY, txt TEXT, emb TEXT, grp INTEGER)"))
+         (_ (rows c "CREATE TABLE tags (id INTEGER PRIMARY KEY, grp INTEGER, label TEXT)"))
+         (_ (rows c "INSERT INTO docs VALUES (1,'alpha beta','[1,0]',10),(21,'alpha alpha','[0,1]',10),(30,'beta','[1,0]',11),(61,'gamma gamma beta','[0,0]',12),(97,'alpha','[2,1]',13)"))
+         (_ (rows c "INSERT INTO tags VALUES (1,12,'one'),(30,10,'thirty'),(55,10,'fifty'),(97,NULL,'nil')"))) t))
+
+;; Compare the distributed executor to a single shard, preserving order and exact values.
+(def- parity ((a ds/DistSqlCluster) (b ds/DistSqlCluster) (label str) (q str)) -> bool (!actors !io)
+  (assert-w9 label (equal (rows a q) (rows b q))))
+
+;; A literal score oracle from Okapi k1=1.2, b=0.75, avgdl=9/5 and df(alpha)=df(beta)=3.
+(def- scores-equal ((actual (list (list dbt/DbVal))) (expected (list (pair i64 f64)))) -> bool
+  (if (null expected) (null actual)
+    (and (not (null actual))
+      (match (car actual)
+        ((cons (dbt/DbInt id) (cons (dbt/DbReal v) nil))
+         (let* ((e (car expected)) (delta (f64- v (cdr e))))
+           (and (fx= id (car e)) (f64> delta -0.000000001) (f64< delta 0.000000001))))
+        (_ nil))
+      (scores-equal (cdr actual) (cdr expected)))))
+
+;; Independent scores exercise global document frequencies, PK ties and both RRF modalities.
+(def- rank-oracles ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((bm (rows cl "SELECT id,fts_bm25(txt,'alpha beta') AS score FROM docs WHERE id>=10 ORDER BY score DESC LIMIT 4"))
+         (_ (assert-w9 "filtered BM25 uses full corpus IDF and exact tie order" (scores-equal bm
+             (list (cons 21 0.7186620009769163) (cons 30 0.6587735008955067)
+                   (cons 97 0.6587735008955067) (cons 61 0.4234972505756828)))))
+         (h (rows cl "SELECT id,fts_hybrid(txt,'alpha beta',emb,'[1,0]') AS score FROM docs ORDER BY score DESC LIMIT 5"))
+         (_ (assert-w9 "RRF independently matches BM25 ranks and vector ranks" (scores-equal h
+             (list (cons 1 (rrf 1 1)) (cons 30 (rrf 3 2)) (cons 21 (rrf 2 4))
+                   (cons 61 (rrf 5 3)) (cons 97 (rrf 4 5))))))
+         (z (rows cl "SELECT id,emb <=> '[0,0]' AS d FROM docs ORDER BY emb <=> '[0,0]' LIMIT 5"))
+         (q (rows cl "SELECT id,emb <=> '[1,0]' AS d FROM docs WHERE id=61 ORDER BY emb <=> '[1,0]' LIMIT 1")))
+    (assert-w9 "zero cosine query or stored vector has distance 1 and PK ties" (and
+      (scores-equal z (list (cons 1 1.0) (cons 21 1.0) (cons 30 1.0) (cons 61 1.0) (cons 97 1.0)))
+      (scores-equal q (list (cons 61 1.0)))))))
+
+;; Reciprocal ranks are one-based and use the specified smoothing constant.
+(def- rrf ((text i64) (vector i64)) -> f64
+  (f64+ (f64/ 1.0 (f64 (fx+ 60 text))) (f64/ 1.0 (f64 (fx+ 60 vector)))))
+
+;; Exercise direct rank expressions, projected aliases and every exact vector metric.
+(def- rank-tests ((a ds/DistSqlCluster) (b ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((q "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 3")
+         (_ (parity a b "vector L2 matches single shard" q))
+         (_ (assert-w9 "L2 tie resolves by PK across shards" (equal (rows a q) (list (list (dbt/DbInt 1)) (list (dbt/DbInt 30)) (list (dbt/DbInt 61))))))
+         (_ (parity a b "vector cosine matches single shard" "SELECT id FROM docs WHERE id >= 20 ORDER BY emb <=> '[1,0]' LIMIT 4"))
+         (_ (parity a b "vector IP matches single shard" "SELECT id, emb <#> '[1,0]' AS d FROM docs ORDER BY emb <#> '[1,0]' LIMIT 3"))
+         (_ (parity a b "global BM25 with projected score and filter" "SELECT id,fts_bm25(txt,'alpha beta') AS score FROM docs WHERE id >= 10 ORDER BY score DESC LIMIT 4"))
+         (_ (parity a b "global RRF over all shards" "SELECT id FROM docs ORDER BY fts_hybrid(txt,'alpha beta',emb,'[1,0]') DESC LIMIT 4"))) t))
+
+;; Compare both build strategies and verify that an unmatched probe is NULL-padded exactly once.
+(def- join-tests ((a ds/DistSqlCluster) (b ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (parity a b "co-located inner equijoin" "SELECT d.id,t.label FROM docs d INNER JOIN tags t ON d.id=t.id ORDER BY d.id"))
+         (_ (parity a b "co-located left equijoin" "SELECT d.id,t.label FROM docs d LEFT JOIN tags t ON d.id=t.id ORDER BY d.id"))
+         (_ (parity a b "broadcast inner equijoin retains duplicate build keys" "SELECT d.id,t.id AS tag FROM docs d JOIN tags t ON d.grp=t.grp ORDER BY d.id,tag"))
+         (q "SELECT d.id,t.label FROM docs d LEFT JOIN tags t ON d.grp=t.grp WHERE d.id=97")
+         (_ (parity a b "broadcast left equijoin" q)))
+    (assert-w9 "unmatched left row padded once with NULL" (equal (rows a q) (list (list (dbt/DbInt 97) (dbt/DbNull)))))))
+
+;; One shard can execute native join shapes which the broadcast rewrite does not support.
+(def- complex-local-joins ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (assert-w9 "single-route COUNT(*) join" (equal
+               (scalar cl "SELECT COUNT(*) FROM docs d JOIN tags t ON d.grp=t.grp") (dbt/DbInt 5))))
+         (_ (assert-w9 "single-route DISTINCT join and compound ON" (equal
+               (rows cl "SELECT DISTINCT d.grp FROM docs d JOIN tags t ON d.grp=t.grp AND t.id>1 ORDER BY d.grp")
+               (list (list (dbt/DbInt 10)))))))
+    (assert-w9 "single-route SELECT * expands both join tables" (equal
+      (rows cl "SELECT * FROM docs d JOIN tags t ON d.id=t.id AND t.id<2")
+      (list (list (dbt/DbInt 1) (dbt/DbText "alpha beta") (dbt/DbText "[1,0]") (dbt/DbInt 10)
+                  (dbt/DbInt 1) (dbt/DbInt 12) (dbt/DbText "one")))))))
+
+;; Seed fixed-width batches so the total crosses the global cap without crossing a per-shard cap.
+(def- seed-corpus ((cl ds/DistSqlCluster) (i i64)) -> bool (!actors !io)
+  (or (fx= i 4100)
+    (let ((_ (rows cl (cat "INSERT INTO corpus VALUES " (string-join (corpus-tuples i 100 nil) ",")))))
+      (seed-corpus cl (fx+ i 100)))))
+
+;; Consecutive values of one seed batch.
+(def- corpus-tuples ((i i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx= left 0) acc (corpus-tuples (fx+ i 1) (fx- left 1) (cons (cat "(" (str i) ",'term')") acc))))
+
+;; A tiny LIMIT and selective WHERE still require the full corpus for correct IDF.
+(def- fts-cap () -> bool (!actors !io !fs !fs-ro !try)
+  (let* ((cl (match (ds/dist-sql-start (ds/make-distsqlconfig 4 0 5000 "" "" ""))
+               ((res/Ok c) c) ((res/Err e) (error e))))
+         (_ (rows cl "CREATE TABLE corpus (id INTEGER PRIMARY KEY, txt TEXT)")) (_ (seed-corpus cl 0))
+         (r (ds/dist-sql-run cl "SELECT id FROM corpus WHERE id=1 ORDER BY fts_bm25(txt,'term') DESC LIMIT 1"))
+         (_ (ds/dist-sql-stop cl)))
+    (assert-w9 "global FTS corpus bound cannot be bypassed with WHERE or LIMIT"
+      (equal r (res/Err "distributed FTS corpus exceeds 4096 rows")))))
+
+;; Start an explicit serializable transaction on a fresh session.
+(def- begin ((c ds/DistSqlCluster)) -> ds/DistSession (!actors !io)
+  (match (ds/dist-sql-session c) ((res/Ok s) (step s "BEGIN ISOLATION LEVEL SERIALIZABLE")) ((res/Err e) (error e))))
+
+;; Advance a SQL session with a successful statement, retaining its SIREAD and buffer state.
+(def- step ((s ds/DistSession) (q str)) -> ds/DistSession (!actors !io)
+  (let ((r (ds/dist-sql-exec s q))) (match (cdr r) ((res/Ok _) (car r)) ((res/Err e) (error (cat q ": " e))))))
+
+;; Snapshot reads must stay repeatable, even when read-only SSI can safely commit with one outgoing edge.
+(def- readonly-ssi ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((reader (begin cl)) (q "SELECT grp FROM docs WHERE id=1")
+         (old (ds/dist-sql-exec reader q))
+         (_ (rows cl "UPDATE docs SET grp=20 WHERE id=1"))
+         (again (ds/dist-sql-exec (car old) q))
+         (late (ds/dist-sql-exec (begin cl) q))
+         (rc (match (ds/dist-sql-session cl) ((res/Ok c) (step c "BEGIN")) ((res/Err e) (error e))))
+         (rc2 (step (step rc "UPDATE docs SET grp=10 WHERE id=1") "UPDATE docs SET grp=0 WHERE id=97"))
+         (_ (step rc2 "COMMIT")) (held (ds/dist-sql-exec (car late) q))
+         (_ (step (car held) "COMMIT")) (_ (step (car again) "COMMIT"))
+         (current (scalar cl q)) (_ (rows cl "UPDATE docs SET grp=13 WHERE id=97")))
+    (assert-w9 "one-way rw edges commit; snapshots survive concurrent autocommit and RC 2PC"
+      (and (got-cell old 10) (got-cell again 10) (got-cell late 20) (got-cell held 20)
+           (equal current (dbt/DbInt 10))))))
+
+;; Compare the query result directly rather than comparing two executor paths.
+(def- got-cell ((r (pair ds/DistSession (res/Result ds/DistResult str))) (n i64)) -> bool
+  (match (cdr r) ((res/Ok x) (equal (ds/distresult-rows x) (list (list (dbt/DbInt n))))) (_ nil)))
+
+;; Split reads and writes across routes so neither shard can detect the full write-skew cycle.
+(def- ssi-tests ((a ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((x (step (begin a) "SELECT grp FROM docs WHERE id=1"))
+         (y (step (begin a) "SELECT grp FROM docs WHERE id=97"))
+         (x1 (step x "UPDATE docs SET grp=0 WHERE id=97"))
+         (y1 (step y "UPDATE docs SET grp=0 WHERE id=1"))
+         (_ (step x1 "COMMIT"))
+         (r (cdr (ds/dist-sql-exec y1 "COMMIT")))
+         (_ (assert-w9 "cross-shard write skew rejects second commit (40001)" (equal r (res/Err "40001: cross-shard rw dangerous structure"))))
+         (first (step (begin a) "SELECT grp FROM docs WHERE id=1"))
+         (pivot (step (step (begin a) "SELECT grp FROM docs WHERE id=97") "UPDATE docs SET grp=5 WHERE id=1"))
+         (_ (step (step (begin a) "UPDATE docs SET grp=4 WHERE id=97") "COMMIT"))
+         (_ (assert-w9 "three-transaction cross-shard pivot is rejected" (equal (cdr (ds/dist-sql-exec pivot "COMMIT"))
+                     (res/Err "40001: cross-shard rw dangerous structure"))))
+         (_ (step first "ROLLBACK"))
+         (p (step (begin a) "UPDATE docs SET grp=1 WHERE id=1"))
+         (z (step (begin a) "UPDATE docs SET grp=2 WHERE id=21"))
+         (p1 (step p "UPDATE docs SET grp=1 WHERE id=61"))
+         (z1 (step z "UPDATE docs SET grp=2 WHERE id=97"))
+         (_ (step p1 "COMMIT")) (_ (step z1 "COMMIT")))
+    (assert-w9 "disjoint two-shard serializable writes both commit" (equal (scalar a "SELECT SUM(grp) FROM docs") (dbt/DbInt 17)))))
+
+;; Publish distinct commit versions while holding a reader open at the oldest snapshot.
+(def- churn ((s ds/DistSession) (n i64)) -> bool (!actors !io)
+  (or (fx= n 0) (churn (step s "UPDATE docs SET grp=grp WHERE id=1") (fx- n 1))))
+
+;; History pressure must evict an old snapshot rather than grow without bound or silently forget its edges.
+(def- history-bound ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((old (step (begin cl) "SELECT grp FROM docs WHERE id=1"))
+         (writer (match (ds/dist-sql-session cl) ((res/Ok s) s) ((res/Err e) (error e))))
+         (_ (churn writer 1025)) (expired (cdr (ds/dist-sql-exec old "COMMIT")))
+         (_ (step (step (begin cl) "SELECT grp FROM docs WHERE id=1") "COMMIT")))
+    (assert-w9 "bounded SSI history evicts an old snapshot and admits a fresh one"
+      (equal expired (res/Err "40001: distributed snapshot expired")))))
+
+;; An unresolved commit decision cannot leak a mixed view into a new serializable transaction.
+(def- recovery-test ((c ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((s (match (ds/dist-sql-session c) ((res/Ok x) x) ((res/Err e) (error e))))
+         (_ (ds/dist-sql-inject-fault! c -1 'coord-crash-decided))
+         (w (ds/dist-sql-run c "UPDATE docs SET grp=grp"))
+         (b (cdr (ds/dist-sql-exec s "BEGIN ISOLATION LEVEL SERIALIZABLE")))
+         (r (ds/dist-sql-recover c))
+         (s1 (step (step s "BEGIN") "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+         (_ (step s1 "COMMIT")))
+    (assert-w9 "in-doubt decisions fence SERIALIZABLE until explicit recovery" (and (equal r (res/Ok 1))
+      (match w ((res/Err e) (string-eq-at e 0 "in doubt:")) (_ nil))
+      (match b ((res/Err e) (string-eq-at e 0 "in doubt:")) (_ nil))))))
+
+;; Concurrent writer sends each affected key to a fresh owner after epoch changes.
+(def- live-write ((a ds/DistSqlCluster) (i i64) (to (pid bool))) -> bool (!actors !io)
+  (if (fx= i 61) (send to t)
+    (let* ((_ (rows a (cat "INSERT INTO live VALUES (" (str i) "," (str i) ")")))
+           (_ (scalar a "SELECT SUM(v) FROM live")))
+      (live-write a (fx+ i 1) to))))
+
+;; Check online cutover and controller admission against a stale monitoring epoch.
+(def- merge-tests ((a ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (rows a "CREATE TABLE live (id INTEGER PRIMARY KEY,v INTEGER)"))
+         (_ (spawn live-write (list a 31 (self)))) (e (scalar a "SHOW aliendb_epoch"))
+         (cached (match (ds/dist-sql-session a) ((res/Ok x) x) ((res/Err m) (error m))))
+         (e2 (scalar a "SELECT aliendb_split(37)")) (e3 (scalar a "SELECT aliendb_merge(37)"))
+         (done (recv-match (x x) ((:after 20000) nil)))
+         (_ (step cached "UPDATE live SET v=48 WHERE id=48"))
+         (_ (assert-w9 "concurrent split/merge preserves all acknowledged rows" (and done
+                    (equal (scalar a "SELECT COUNT(*) FROM live") (dbt/DbInt 30))
+                    (equal (scalar a "SELECT SUM(v) FROM live") (dbt/DbInt 1365)))))
+         (_ (assert-w9 "two cutovers advance the epoch and restore four bounds" (and (equal e (dbt/DbInt 1))
+                    (equal e2 (dbt/DbInt 2)) (equal e3 (dbt/DbInt 3)) (fx= (ds/dist-sql-shard-count a) 4))))
+         (p (w9/make-rebalancepolicy 4 5 0 5 0 100.0 0.0))
+         (xs (list (w9/make-shardload 0 25 20 0.0) (w9/make-shardload 25 50 0 0.0)
+                   (w9/make-shardload 50 75 0 0.0) (w9/make-shardload 75 100 0 0.0)))
+         (stale (ds/dist-auto-rebalance-step a 2 p xs)) (hot (ds/dist-auto-rebalance-step a 3 p xs))
+         (_ (assert-w9 "hotspot step checks epoch then splits" (and (equal stale (res/Err "WrongEpoch"))
+                    (match hot ((res/Ok _) (fx= (ds/dist-sql-shard-count a) 5)) (_ nil)))))
+         (cold (list (w9/make-shardload 0 12 0 0.0) (w9/make-shardload 12 25 0 0.0) (w9/make-shardload 25 50 0 0.0)
+                  (w9/make-shardload 50 75 0 0.0) (w9/make-shardload 75 100 0 0.0)))
+         (_ (assert-w9 "automatic merge honors cooldown" (equal (w9/choose-rebalance (w9/make-rebalancepolicy 4 5 5000 5 0 100.0 0.0) cold 10)
+                   (w9/RebalanceNone))))
+         (m (ds/dist-auto-rebalance-step a 4 p cold)))
+    (assert-w9 "cold-pair step merges back to minimum shards" (match m ((res/Ok _) (fx= (ds/dist-sql-shard-count a) 4)) (_ nil)))))
+
+;; Exercise the published-but-unacknowledged case, not merely an invalid merge boundary.
+(def- failed-merge ((cl ds/DistSqlCluster)) -> bool (!actors !io)
+  (let* ((_ (ds/dist-sql-inject-fault! cl 1 'rebalance-copy-fail)) (pre (ds/dist-sql-merge-at cl 25))
+         (_ (assert-w9 "failed bulk copy leaves both owners published"
+               (and (equal pre (res/Err "online merge bulk copy failed")) (fx= (ds/dist-sql-shard-count cl) 4))))
+         (_ (ds/dist-sql-inject-fault! cl 1 'rebalance-final-fail)) (post (ds/dist-sql-merge-at cl 25))
+         (_ (rows cl "CREATE TABLE after_failed_merge (id INTEGER PRIMARY KEY)"))
+         (n (ds/dist-sql-shard-count cl)) (split (ds/dist-sql-split-shard! cl 25)))
+    (assert-w9 "lost merge final ack does not block DDL or a later split" (and
+      (equal post (res/Err "merge cutover outcome unknown")) (fx= n 3)
+      (match split ((res/Ok _) (fx= (ds/dist-sql-shard-count cl) 4)) (_ nil))
+      (equal (scalar cl "SELECT COUNT(*) FROM docs") (dbt/DbInt 5))))))
+
+;; The full signed fixnum interval used to wrap its width to a negative number.
+(def- full-range-hotspot () -> bool !io
+  (assert-w9 "rebalance picks an interior midpoint at full fixnum width"
+    (equal (w9/choose-rebalance (w9/make-rebalancepolicy 1 2 0 10 3 100.0 0.0)
+              (list (w9/make-shardload -1152921504606846976 1152921504606846975 11 0.0)) 0)
+      (w9/RebalanceSplit -1))))
+
+;; Wait for migration to complete without racing the Raft copy worker.
+(def- wait-elastic ((cl el/ElasticCluster) (tries i64)) -> bool !actors
+  (cond ((equal (el/elastic-phase cl) (res/Ok 'Idle)) t)
+        ((fx<= tries 0) nil)
+        (t (let ((_ (recv-match ((:after 10) t)))) (wait-elastic cl (fx- tries 1))))))
+
+;; Verify Raft merge copies both projections and rejects an explicitly stale epoch.
+(def- elastic-tests () -> bool (!actors !io)
+  (let* ((a (raft/raft-cluster-start 3)) (b (raft/raft-cluster-start 3))
+         (cl (match (el/elastic-start 0 100 a) ((res/Ok x) x) ((res/Err e) (error e))))
+         (_ (el/elastic-put cl 10 90)) (_ (el/elastic-put cl 80 120))
+         (s (el/elastic-split-shard cl 50 b)) (ok1 (wait-elastic cl 450))
+         (m (el/elastic-merge-at cl 50)) (ok2 (wait-elastic cl 450))
+         (a1 (el/elastic-read-linearizable cl 10 1)) (b1 (el/elastic-read-linearizable cl 80 1))
+         (now (el/elastic-route-ver cl)) (stale (el/elastic-put-at cl 2 80 999))
+         (_ (el/elastic-stop cl)) (_ (raft/raft-cluster-stop a)) (_ (raft/raft-cluster-stop b)))
+    (assert-w9 "Raft merge preserves reads and fences the pre-merge epoch" (and ok1 ok2 (equal s (res/Ok t))
+      (equal m (res/Ok t)) (equal a1 (res/Ok 90)) (equal b1 (res/Ok 120)) (equal now (res/Ok 3)) (equal stale (res/Err "WrongEpoch"))))))
+
+;; Use a live client to verify ranked rows, a join and the PostgreSQL serialization error code.
+(def- python-src () -> str
+  (string-join (list "import sys, pg8000.dbapi as db"
+    "def connect():"
+    " c=db.connect(user='w9', host='127.0.0.1', port=int(sys.argv[1]), timeout=10); c.autocommit=True; return c"
+    "a,b=connect(),connect(); x,y=a.cursor(),b.cursor()"
+    "x.execute(\"SELECT id FROM docs ORDER BY emb <-> %s LIMIT 2\", ('[1,0]',)); assert [r[0] for r in x.fetchall()]==[1,30]"
+    "x.execute(\"SELECT d.id,t.label FROM docs d LEFT JOIN tags t ON d.id=t.id WHERE d.id=21\"); assert [tuple(r) for r in x.fetchall()]==[(21,None)]"
+    "for c,k in [(x,1),(y,97)]:"
+    " c.execute('BEGIN ISOLATION LEVEL SERIALIZABLE'); c.execute(f'SELECT grp FROM docs WHERE id={k}')"
+    "x.execute('UPDATE docs SET grp=3 WHERE id=97'); y.execute('UPDATE docs SET grp=3 WHERE id=1'); x.execute('COMMIT')"
+    "try: y.execute('COMMIT'); raise AssertionError('write skew committed')"
+    "except db.DatabaseError as e: assert e.args[0]['C']=='40001',e"
+    "a.close(); b.close(); print('W9_PG_OK')") "\n"))
+
+;; Probe the optional client before starting a listener or launching the wire test.
+(def- pg-test ((cl ds/DistSqlCluster)) -> bool (!actors !io !try !fs-ro !exec)
+  (let ((py "/usr/bin/python3"))
+    (if (or (not (sh/exec-p py)) (not (fx= 0 (at (sh/exec-cmd (list py "-c" "import pg8000") "") 0))))
+      (let ((_ (print "[SKIP] W9 pg8000: python3 or pg8000 not found"))) t)
+      (match (pg/dist-sql-pg-serve cl 0)
+        ((res/Err e) (error e))
+        ((res/Ok s)
+         (let* ((r (sh/exec-cmd (list py "-c" (python-src) (str (pg/distpgserver-port s))) ""))
+                (_ (pg/dist-sql-pg-stop s)))
+           (if (fx= 0 (at r 0)) (assert-w9 "live pg8000 vector, join and SQLSTATE" t) (error (at r 2)))))))))
+
+;; Run in-memory regressions without creating a persistent database or journal.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !try !exec)
+  (let* ((a (start 4)) (b (start 1)) (_ (seed a)) (_ (seed b))
+         (_ (rank-tests a b)) (_ (rank-oracles a)) (_ (rank-oracles b))
+         (_ (join-tests a b)) (_ (complex-local-joins b)) (_ (readonly-ssi a)) (_ (ssi-tests a))
+         (_ (history-bound a)) (_ (recovery-test a))
+         (_ (merge-tests a)) (_ (failed-merge a)) (_ (full-range-hotspot)) (_ (fts-cap)) (_ (elastic-tests)) (_ (pg-test a))
+         (_ (ds/dist-sql-stop a)) (_ (ds/dist-sql-stop b))) 0))

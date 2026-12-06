@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 90 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1700,6 +1700,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_opt_airl_a.aln",
     "src/xa_air_opt_licm.aln",
     "src/xa_air_opt_loop.aln",
+    "src/xa_air_opt_loop_vec.aln",
     "src/xa_air_opt_kb.aln",
     "src/xa_air_opt_airl_b.aln",
     "src/xa_air_opt_pwf.aln",
@@ -1729,6 +1730,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_be_a64_term.aln",
     "src/xa_be_a64_api_a.aln",
     "src/xa_be_a64_api_b.aln",
+    "src/xa_be_a64_peep.aln",
     "src/xa_be_a64_prog_a.aln",
     "src/xa_be_a64_prog_b.aln",
     "src/xa_be_a64_selftest_a.aln",
@@ -1776,6 +1778,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_modscope.aln",
     "src/xa_comp_word.aln",
     "src/xa_comp_aead_x64.aln",
+    "src/xa_comp_aead_a64.aln",
     "src/xa_dwarf_cfi.aln",
     "src/xa_dwarf.aln",
     "src/xa_dwarf_obj.aln",
@@ -2665,17 +2668,10 @@ function xrtToolShardFiles(repoRoot: unknown): unknown {
   }
 }
 
-/** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
-/** @caps !fs-ro */
-export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
-  const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
-  const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
-  const toolShardFs = xrtToolShardFiles(repoRoot);
-  const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
-  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
-  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
-  const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
-  const benchFs = [
+/** Static benchmark source paths checked by alien-fmt --check. */
+// local
+function xrtFmtCheckBenchFiles(): unknown {
+  return [
     "bench/mini_alien.aln",
     "bench/workload_eval.aln",
     "bench/f64_bench_run.aln",
@@ -2703,6 +2699,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/raster/run.aln",
     "bench/physics2d/scene.aln",
     "bench/physics2d/run.aln",
+    "bench/physics3d/scene.aln",
+    "bench/physics3d/run.aln",
     "bench/gif_webp/run.aln",
     "bench/gif_webp/alien_arm.aln",
     "bench/raft/run.aln",
@@ -2723,6 +2721,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/scicomp/bench_scicomp.aln",
     "bench/fem/run.aln",
     "bench/fem/alien.aln",
+    "bench/cfd/run.aln",
+    "bench/cfd/alien.aln",
     "bench/raytrace/run.aln",
     "bench/raytrace/raytrace_alien.aln",
     "bench/vision/vision_alien.aln",
@@ -2740,10 +2740,42 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/spice/alien_arm.aln",
     "bench/spice/run.aln",
     "bench/quant/alien_arm.aln",
-    "bench/quant/run.aln"
+    "bench/quant/run.aln",
+    "bench/html5/alien_arm.aln",
+    "bench/html5/run.aln",
+    "bench/jsonschema/run.aln",
+    "bench/jsonschema/alien_arm.aln",
+    "bench/jsonschema/fixtures.aln",
+    "bench/datalog/fixtures.aln",
+    "bench/datalog/datalog_alien.aln",
+    "bench/datalog/run.aln",
+    "bench/geom3d/alien_arm.aln",
+    "bench/geom3d/run.aln",
+    "bench/delaunay/alien_arm.aln",
+    "bench/delaunay/run.aln",
+    "bench/nbody/alien_arm.aln",
+    "bench/nbody/run.aln",
+    "bench/cheb/alien_arm.aln",
+    "bench/cheb/run.aln",
+    "bench/ann/alien_arm.aln",
+    "bench/ann/run.aln",
+    "bench/cone/alien_arm.aln",
+    "bench/cone/run.aln",
+    "bench/ddg/alien_arm.aln",
+    "bench/ddg/run.aln",
+    "bench/slam/alien_arm.aln",
+    "bench/slam/run.aln",
+    "bench/control/alien_arm.aln",
+    "bench/control/run.aln",
+    "bench/wavelet/alien_arm.aln",
+    "bench/wavelet/run.aln"
   ];
-  const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
-  const testFs = [
+}
+
+/** Static test source paths checked by alien-fmt --check. */
+// local
+function xrtFmtCheckTestFiles(): unknown {
+  return [
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -2770,8 +2802,14 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/run_exp_fs_safe_test.aln",
     "tests/exp_bio_test.aln",
     "tests/exp_bio_edge_test.aln",
+    "tests/exp_cone_test.aln",
+    "tests/exp_cone_edge_test.aln",
+    "tests/exp_cone_review_test.aln",
     "tests/exp_smt_test.aln",
     "tests/exp_smt_edge_test.aln",
+    "tests/exp_cfd_test.aln",
+    "tests/exp_cfd_edge_test.aln",
+    "tests/exp_cfd_ns_regress_test.aln",
     "tests/exp_bzip2_xz_test.aln",
     "tests/exp_bzip2_xz_edge_test.aln",
     "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2879,6 +2917,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_stats_test.aln",
     "tests/exp_stats_numeric_review_test.aln",
     "tests/exp_trees_test.aln",
+    "tests/exp_cheb_test.aln",
+    "tests/exp_cheb_edge_test.aln",
+    "tests/exp_cheb_review_test.aln",
     "tests/exp_combopt_test.aln",
     "tests/exp_combopt_edge_test.aln",
     "tests/exp_combopt_milp_review_test.aln",
@@ -2898,6 +2939,25 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_autodiff_test.aln",
     "tests/exp_autodiff_edge_test.aln",
     "tests/exp_autodiff_review_test.aln",
+    "tests/exp_geom3d_test.aln",
+    "tests/exp_geom3d_edge_test.aln",
+    "tests/exp_geom3d_review_test.aln",
+    "tests/exp_ddg_test.aln",
+    "tests/exp_ddg_edge_test.aln",
+    "tests/exp_ddg_review_test.aln",
+    "tests/exp_slam_test.aln",
+    "tests/exp_slam_edge_test.aln",
+    "tests/exp_slam_review_test.aln",
+    "tests/exp_geom3d_test.aln",
+    "tests/exp_geom3d_edge_test.aln",
+    "tests/exp_geom3d_review_test.aln",
+    "tests/exp_delaunay_test.aln",
+    "tests/exp_delaunay_edge_test.aln",
+    "tests/exp_delaunay_review_test.aln",
+    "tests/exp_nbody_test.aln",
+    "tests/exp_nbody_edge_test.aln",
+    "tests/exp_ann_test.aln",
+    "tests/exp_ann_edge_test.aln",
     "tests/exp_binfmt_test.aln",
     "tests/exp_binfmt_hostile_test.aln",
     "tests/exp_binfmt_oracle_test.aln",
@@ -2923,6 +2983,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_physics2d_test.aln",
     "tests/exp_physics2d_edge_test.aln",
     "tests/exp_physics2d_review_test.aln",
+    "tests/exp_physics3d_test.aln",
+    "tests/exp_physics3d_edge_test.aln",
+    "tests/exp_physics3d_review_test.aln",
     "tests/exp_x509_test.aln",
     "tests/exp_x509_hostile_test.aln",
     "tests/exp_x509_oracle_test.aln",
@@ -2972,8 +3035,35 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_spice_review_test.aln",
     "tests/exp_quant_test.aln",
     "tests/exp_quant_hostile_test.aln",
-    "tests/exp_quant_regress_test.aln"
+    "tests/exp_quant_regress_test.aln",
+    "tests/exp_html5_test.aln",
+    "tests/exp_html5_hostile_test.aln",
+    "tests/exp_html5_regress_test.aln",
+    "tests/exp_jsonschema_test.aln",
+    "tests/exp_jsonschema_hostile_test.aln",
+    "tests/exp_jsonschema_regress_test.aln",
+    "tests/exp_datalog_test.aln",
+    "tests/exp_datalog_hostile_test.aln",
+    "tests/exp_control_test.aln",
+    "tests/exp_control_edge_test.aln",
+    "tests/exp_wavelet_test.aln",
+    "tests/exp_wavelet_edge_test.aln"
   ];
+}
+
+/** Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). */
+/** @caps !fs-ro */
+export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
+  const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
+  const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
+  const toolShardFs = xrtToolShardFiles(repoRoot);
+  const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
+  const expFs = xrtListMatchingFiles(repoRoot, "lib/exp", "", ".aln", null);
+  const mlFs = xrtListMatchingFiles(repoRoot, "lib/exp/ml", "", ".aln", null);
+  const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
+  const benchFs = xrtFmtCheckBenchFiles();
+  const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
+  const testFs = xrtFmtCheckTestFiles();
   return append(
     srcFs,
     append(
@@ -3041,9 +3131,9 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
   ];
 }
 
-/** Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order. */
+/** Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap. */
 // local
-function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
+function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-pkg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pkg"]), envS, wd, null),
     xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", null), envS, wd, null),
@@ -3093,13 +3183,28 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
     xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null),
     xrtCmdJob("exp-flatbuffers-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), envS, wd, null),
+    xrtCmdJob("exp-cheb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cheb"]), envS, wd, null)
+  ];
+}
+
+/** Build Wave 1 exp-* jobs (second half) to stay under the 150-LOC function cap. */
+// local
+function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
+  return [
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
+    xrtCmdJob("exp-cfd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), envS, wd, null),
     xrtCmdJob("exp-combopt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), envS, wd, null),
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
     xrtCmdJob("exp-pdf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), envS, wd, null),
     xrtCmdJob("exp-fft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fft"]), envS, wd, null),
     xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null),
     xrtCmdJob("exp-autodiff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), envS, wd, null),
+    xrtCmdJob("exp-geom3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), envS, wd, null),
+    xrtCmdJob("exp-delaunay-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), envS, wd, null),
+    xrtCmdJob("exp-nbody-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["nbody"]), envS, wd, null),
+    xrtCmdJob("exp-cone-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cone"]), envS, wd, null),
+    xrtCmdJob("exp-ann-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ann"]), envS, wd, null),
+    xrtCmdJob("exp-ddg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ddg"]), envS, wd, null),
     xrtCmdJob("exp-binfmt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), envS, wd, null),
     xrtCmdJob("exp-bpe-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), envS, wd, null),
     xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
@@ -3112,6 +3217,7 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-xlsx-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), envS, wd, null),
     xrtCmdJob("exp-raster-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raster"]), envS, wd, null),
     xrtCmdJob("exp-physics2d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["physics2d"]), envS, wd, null),
+    xrtCmdJob("exp-physics3d-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["physics3d"]), envS, wd, null),
     xrtCmdJob("exp-x509-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["x509"]), envS, wd, null),
     xrtCmdJob("exp-gif-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["gif"]), envS, wd, null),
     xrtCmdJob("exp-automata-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["automata"]), envS, wd, null),
@@ -3131,9 +3237,20 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-dsp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), envS, wd, null),
     xrtCmdJob("exp-spice-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spice"]), envS, wd, null),
     xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
-    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
-    xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null)
+    xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
+    xrtCmdJob("exp-html5-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["html5"]), envS, wd, null),
+    xrtCmdJob("exp-jsonschema-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), envS, wd, null),
+    xrtCmdJob("exp-datalog-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["datalog"]), envS, wd, null),
+    xrtCmdJob("exp-slam-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["slam"]), envS, wd, null),
+    xrtCmdJob("exp-control-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["control"]), envS, wd, null),
+    xrtCmdJob("exp-wavelet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["wavelet"]), envS, wd, null)
   ];
+}
+
+/** Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order. */
+// local
+function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
+  return append(xrtWave1ExpJobsA(repo, envS, wd), xrtWave1ExpJobsB(repo, envS, wd));
 }
 
 /** Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order. */

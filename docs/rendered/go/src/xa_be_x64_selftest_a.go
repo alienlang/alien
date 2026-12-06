@@ -10761,7 +10761,7 @@ func xaBeX64AirElfCli() any {
 		[]any{4, 0, 231},
 		[]any{53},
 	}
-	sst := xaStreamAddIr(xaAppendFast(startIr, fnIr), 4194304, xaStreamNew(176, nil))
+	sst := xaStreamAddIr(xaAppendFast(startIr, fnIr), 4194304, xaStreamNew(xaElfCodeOff(), nil))
 	udata := xaAppendFast(
 		reverse(xaCmodXcmdata(cmodOut)),
 		[]any{[]any{50}, []any{0, "tc_stub"}, []any{49, 4096}},

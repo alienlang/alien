@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -159,7 +159,13 @@ def xa_air_h2l_tvec_ref_kind(cname, args, orig_args, dsts, attrs, kmap, valtbl):
         else:
             return None
 
-# Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+# True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+# lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+def xa_air_h2l_tvec_bits_idx_p(ek):
+    return al_bool(al_num_eq(xa_air_h2l_tvec_scale(ek), 8))
+
+# Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+# `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
 # local
 def xa_air_h2l_tvec_load_raw(ek, x_op, ui_op, const_k, st):
     ety = xa_air_h2l_tvec_ety(ek)
@@ -175,7 +181,13 @@ def xa_air_h2l_tvec_load_raw(ek, x_op, ui_op, const_k, st):
         return xa_air_h2l_emit_fresh(
             ety,
             "l.loadx",
-            [[sym("imm-type"), ety], x_op, ui_op, [sym("imm-i"), sc], [sym("imm-i"), 11]],
+            [
+                [sym("imm-type"), ety],
+                x_op,
+                ui_op,
+                [sym("imm-i"), (1 if al_num_eq(sc, 8) else sc)],
+                [sym("imm-i"), 11]
+            ],
             st
         )
 
@@ -241,18 +253,24 @@ def xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, fa
         st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
         return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st7)
     else:
-        sxr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(er)], [sym("imm-i"), 3]], st)
-        bxr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(sxr)], [sym("imm-i"), 3]], tail(sxr))
-        okr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(bxr)], [sym("var"), head(er)]], tail(bxr))
-        bro = xa_air_h2l_fresh_blk(tail(okr))
+        sxv = xa_air_h2l_fresh_val(st)
+        ovv = xa_air_h2l_fresh_val(tail(sxv))
+        s1 = xa_air_h2l_emit(
+            [[head(sxv), "i64"], [head(ovv), "b1"]],
+            "l.mul.ovf",
+            [[sym("var"), head(er)], [sym("imm-i"), 8]],
+            None,
+            tail(ovv)
+        )
+        bro = xa_air_h2l_fresh_blk(s1)
         st4 = (
             lambda __th_1:
                 (
                     lambda __th_2:
                         xa_air_h2l_open_blk(head(bro), None, None, __th_2)
-                )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), head(bro), None, sblk, None, src), __th_1))
+                )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ovv), sblk, None, head(bro), None, src), __th_1))
         )(tail(bro))
-        fwr = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[sym("var"), head(sxr)]], [["tag0", True]], st4)
+        fwr = xa_air_h2l_emit_fresh_attrs("val", "l.fix.word", [[sym("var"), head(sxv)]], [["tag0", True]], st4)
         st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fwr)], src), tail(fwr))
         st6 = xa_air_h2l_open_blk(sblk, None, ["cold"], st5)
         svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rtn], x_op, i_op], st6)
@@ -305,7 +323,7 @@ def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix
         if ((not (const_k is None)) or al_truthy(known_fix))
         else xa_air_h2l_emit_fix_guard(i_op, tblk, src, st1)
     )
-    cr = (xa_air_h2l_tvec_vidx_inb(i_op, src, st2) if ((const_k is None) and al_eq(inb, sym("var"))) else (xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) if (const_k is None) else (xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) if (not al_truthy(inb)) else (None if al_truthy(known) else (
+    cr = (xa_air_h2l_tvec_vidx_inb(ek, i_op, src, st2) if ((const_k is None) and al_eq(inb, sym("var"))) else (xa_air_h2l_tvec_vidx_chk(ek, x_op, i_op, tblk, src, st2) if (const_k is None) else (xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) if (not al_truthy(inb)) else (None if al_truthy(known) else (
         lambda brl:
             cons(
                 head(brl),
@@ -337,18 +355,29 @@ def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix
     return xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, tail(er))
 
 # Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
-# enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+# enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+# passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
 # local
-def xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st):
+def xa_air_h2l_tvec_vidx_chk(ek, x_op, i_op, tblk, src, st):
+    bits_p = xa_air_h2l_tvec_bits_idx_p(ek)
     wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st)
-    sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    sr = (
+        wir
+        if al_truthy(bits_p)
+        else xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    )
     lr = xa_air_h2l_emit_fresh(
         "i64",
         "l.load",
         [[sym("imm-type"), "i64"], x_op, [sym("imm-i"), 3]],
         tail(sr)
     )
-    cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(lr)]], tail(lr))
+    l8r = (
+        xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(lr)], [sym("imm-i"), 3]], tail(lr))
+        if al_truthy(bits_p)
+        else lr
+    )
+    cr = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(l8r)]], tail(l8r))
     brl = xa_air_h2l_fresh_blk(tail(cr))
     brn = xa_air_h2l_fresh_blk(tail(brl))
     st1 = (
@@ -361,21 +390,36 @@ def xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st):
                     __th_1
                 ))
     )(tail(brn))
-    ar = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(sr)], [sym("var"), head(lr)]], st1)
+    ur = (
+        xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], st1)
+        if al_truthy(bits_p)
+        else cons(head(sr), st1)
+    )
+    ar = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(ur)], [sym("var"), head(lr)]], tail(ur))
     c2r = xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), head(lr)]], tail(ar))
+    pxr = (
+        xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(ar)], [sym("imm-i"), 3]], tail(c2r))
+        if al_truthy(bits_p)
+        else cons(head(ar), tail(c2r))
+    )
     st2 = xa_air_h2l_close_blk(
-        xa_air_h2l_br_term(head(c2r), head(brl), [head(ar)], tblk, None, src),
-        tail(c2r)
+        xa_air_h2l_br_term(head(c2r), head(brl), [head(pxr)], tblk, None, src),
+        tail(pxr)
     )
     pr = xa_air_h2l_fresh_val(st2)
     return cons(head(brl), cons(head(pr), tail(pr)))
 
-# Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
-# block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+# Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+# for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+# `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
 # local
-def xa_air_h2l_tvec_vidx_inb(i_op, src, st):
+def xa_air_h2l_tvec_vidx_inb(ek, i_op, src, st):
     wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st)
-    sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    sr = (
+        wir
+        if al_truthy(xa_air_h2l_tvec_bits_idx_p(ek))
+        else xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    )
     brl = xa_air_h2l_fresh_blk(tail(sr))
     st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), [head(sr)], src), tail(brl))
     pr = xa_air_h2l_fresh_val(st1)
@@ -444,6 +488,7 @@ def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix
         if ((not (const_k is None)) or al_truthy(known_fix))
         else xa_air_h2l_emit_fix_guard(i_op, sblk, src, st1)
     )
+    bits_p = (xa_air_h2l_tvec_bits_idx_p(ek) if (const_k is None) else None)
     uir = (
         cons([sym("imm-i"), const_k], st2)
         if (not (const_k is None))
@@ -452,7 +497,11 @@ def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix
                 (
                     lambda sr:
                         cons([sym("var"), head(sr)], tail(sr))
-                )(xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir)))
+                )((
+                        wir
+                        if al_truthy(bits_p)
+                        else xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+                    ))
         )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st2))
     )
     ui_op = head(uir)
@@ -464,20 +513,27 @@ def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix
         tail(uir)
         if al_truthy(bce)
         else (
-            lambda lr:
+            lambda lr0:
                 (
-                    lambda bndr:
+                    lambda lr:
                         (
-                            lambda brf:
+                            lambda bndr:
                                 (
-                                    lambda __th_1:
+                                    lambda brf:
                                         (
-                                            lambda __th_2:
-                                                xa_air_h2l_open_blk(head(brf), None, None, __th_2)
-                                        )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), head(brf), None, sblk, None, src), __th_1))
-                                )(tail(brf))
-                        )(xa_air_h2l_fresh_blk(tail(bndr)))
-                )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr)))
+                                            lambda __th_1:
+                                                (
+                                                    lambda __th_2:
+                                                        xa_air_h2l_open_blk(head(brf), None, None, __th_2)
+                                                )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), head(brf), None, sblk, None, src), __th_1))
+                                        )(tail(brf))
+                                )(xa_air_h2l_fresh_blk(tail(bndr)))
+                        )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr)))
+                )((
+                        xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(lr0)], [sym("imm-i"), 3]], tail(lr0))
+                        if al_truthy(bits_p)
+                        else lr0
+                    ))
         )(xa_air_h2l_emit_fresh(
                 "i64",
                 "l.load",

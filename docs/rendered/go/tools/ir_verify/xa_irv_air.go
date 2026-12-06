@@ -1608,6 +1608,8 @@ func xavAirOpRows() []any {
 		[]any{"l.fsqrt", 1, 1, nil},
 		[]any{"l.fma", 3, 3, nil},
 		[]any{"l.fmsub", 3, 3, nil},
+		[]any{"l.fmin", 2, 2, nil},
+		[]any{"l.fmax", 2, 2, nil},
 		[]any{"l.fcmp", 2, 3, nil},
 		[]any{"l.fence", 0, 1, nil},
 		[]any{"l.fp.get", 0, 0, true},
@@ -1680,8 +1682,11 @@ func xavAirOpRows() []any {
 		[]any{"v.load", 3, 3, nil},
 		[]any{"v.store", 4, 4, nil},
 		[]any{"v.add", 2, 2, nil},
+		[]any{"v.sub", 2, 2, nil},
 		[]any{"v.mul", 2, 2, nil},
 		[]any{"v.or", 2, 2, nil},
+		[]any{"v.and", 2, 2, nil},
+		[]any{"v.xor", 2, 2, nil},
 		[]any{"v.fma", 3, 3, nil},
 		[]any{"v.broadcast", 1, 2, nil},
 		[]any{"v.cmpeq", 2, 2, nil},
@@ -2027,6 +2032,7 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"make-pid",
 		"map",
 		"map-del",
+		"map-fold",
 		"map-from-pairs",
 		"map-get",
 		"map-has",
@@ -2886,6 +2892,13 @@ func xavAirLMiscTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStr
 				return xavAirOpndsInErr(args, d0, valTy, op, 0)
 			},
 		)
+	} else if (alEqual(op, "l.fmin") || alEqual(op, "l.fmax")) {
+		return alOr(
+			xavAirDst1Err(dsts, "f64", op),
+			func() any {
+				return xavAirOpndsInErr(args, "f64", valTy, op, 0)
+			},
+		)
 	} else if alEqual(op, "l.cvt.i64.f64") {
 		return alOr(
 			xavAirDst1Err(dsts, "i64", op),
@@ -3255,11 +3268,14 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 	rem := xavAirAfterTy(args)
 	d0 := func() any { if pairp(dsts) { return alTail(alHead(dsts)) }; return nil }()
 	if (alEqual(op, "v.add") ||
+		alEqual(op, "v.sub") ||
 		alEqual(op, "v.mul") ||
 		alEqual(op, "v.fma") ||
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
-		alEqual(op, "v.or")) {
+		alEqual(op, "v.or") ||
+		alEqual(op, "v.and") ||
+		alEqual(op, "v.xor")) {
 		return alOr(
 			xavAirDst1Err(dsts, "vec", op),
 			func() any {

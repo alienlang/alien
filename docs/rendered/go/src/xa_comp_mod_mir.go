@@ -232,10 +232,10 @@ func xaDumpAirLeanCore(forms any, o2 any) any {
 	code := xaAirLeanConcatRev(xaAirLeanCodeLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, nil), nil)
 	sets := xaAirLeanLabelSets(code, map[any]any{}, map[any]any{})
 	seed := xaAirLeanSeedExt(mapKeys(alHead(sets)), alTail(sets), 71303168, nil)
-	rel := xaRelaxCodeChunk(code, 176, 4194304, seed)
+	rel := xaRelaxCodeChunk(code, xaElfCodeOff(), 4194304, seed)
 	tbl := nth(1, rel)
 	__th_1 := nil
-	__th_2 := xaLeanCollectIrRaw(nth(2, rel), 176, 4194304, tbl, __th_1)
+	__th_2 := xaLeanCollectIrRaw(nth(2, rel), xaElfCodeOff(), 4194304, tbl, __th_1)
 	__th_3 := reverse(__th_2)
 	return xaLeanFormatLiveIr(__th_3)
 }

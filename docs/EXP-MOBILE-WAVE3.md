@@ -379,7 +379,7 @@ On Mach-O, `_<prefix>_get_vtable` relocates `adrp`/`add` directly against `N_EXT
 
 ## C. Gates, rollout, and SDK/device certification criteria
 
-Certification claims are tiered by what the host running them can observe. Each test below is tagged `[LINUX]` (runs on devserver CI with cross-compile/`qemu-aarch64`/mock SDK; no real Apple/Android SDK or device required), `[MAC-CI]` (runs on macOS CI with Xcode SDK and real iOS Simulator plus physical iPhone device where stated), or `[AND-CI]` (runs on Linux CI with Android NDK/SDK and real emulator plus physical Pixel device where stated). A `[LINUX]`-only pass advertises **wire/host-adapter correctness**, not SDK/device certification. `[MAC-CI]` and `[AND-CI]` are prerequisites for the certification claim of their respective platform surfaces.
+Certification claims are tiered by what the host running them can observe. Each test below is tagged `[LINUX]` (runs on Linux CI with cross-compile/`qemu-aarch64`/mock SDK; no real Apple/Android SDK or device required), `[MAC-CI]` (runs on macOS CI with Xcode SDK and real iOS Simulator plus physical iPhone device where stated), or `[AND-CI]` (runs on Linux CI with Android NDK/SDK and real emulator plus physical Pixel device where stated). A `[LINUX]`-only pass advertises **wire/host-adapter correctness**, not SDK/device certification. `[MAC-CI]` and `[AND-CI]` are prerequisites for the certification claim of their respective platform surfaces.
 
 ### C.1 Freeze and mirror the reservation first
 

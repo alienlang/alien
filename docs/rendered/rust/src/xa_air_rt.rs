@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -571,10 +571,13 @@ pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
                     (
                         (fnm == "rt_aead_aes128_gcm_hw") ||
                         (
-                            (fnm == "rt_aead_chacha20_avx2") ||
+                            (fnm == "rt_aead_aes256_gcm_hw") ||
                             (
-                                (fnm == "rt_ffi_bmi2_probe") ||
-                                ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                (fnm == "rt_aead_chacha20_avx2") ||
+                                (
+                                    (fnm == "rt_ffi_bmi2_probe") ||
+                                    ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                                )
                             )
                         )
                     )
@@ -600,16 +603,17 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_12 = xa_sb_put("rt_aead_hw_probe", vec!["i64"], m_11);
     let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
     let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
-    let m_15 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_14);
-    let m_16 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_15);
-    let m_17 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_16);
-    let m_18 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_17);
-    let m_19 = xa_sb_put("rt_b_xa_try", vec!["val"], m_18);
-    let m_20 = xa_sb_put("rt_unwind_return", None, m_19);
-    let m_21 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_20);
-    let m_22 = xa_sb_put("rt_restore_heap_regs", None, m_21);
-    let m_23 = xa_sb_put("xa_init_program", None, m_22);
-    m_23
+    let m_15 = xa_sb_put("rt_aead_aes256_gcm_hw", vec!["i64"], m_14);
+    let m_16 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_15);
+    let m_17 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_16);
+    let m_18 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_17);
+    let m_19 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_18);
+    let m_20 = xa_sb_put("rt_b_xa_try", vec!["val"], m_19);
+    let m_21 = xa_sb_put("rt_unwind_return", None, m_20);
+    let m_22 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_21);
+    let m_23 = xa_sb_put("rt_restore_heap_regs", None, m_22);
+    let m_24 = xa_sb_put("xa_init_program", None, m_23);
+    m_24
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

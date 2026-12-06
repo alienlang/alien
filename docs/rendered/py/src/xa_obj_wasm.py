@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -451,12 +451,23 @@ def xa_obj_wasm_enc_code(fs, acc):
     else:
         return xa_obj_wasm_enc_code(tail(fs), xa_obj_wasm_enc_body(head(fs), acc))
 
-# Encode the function-name subsection entries (index, name).
+# Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 def xa_obj_wasm_enc_fnames(ns, i, acc):
     if (ns is None):
         return acc
+    elif (head(ns) is None):
+        return xa_obj_wasm_enc_fnames(tail(ns), al_wrap((i + 1)), acc)
     else:
         return xa_obj_wasm_enc_fnames(tail(ns), al_wrap((i + 1)), xa_obj_wasm_name(head(ns), xa_obj_wasm_uleb(i, acc)))
+
+# Number of non-nil names in ns.
+def xa_obj_wasm_named_count(ns, n):
+    if (ns is None):
+        return n
+    elif (head(ns) is None):
+        return xa_obj_wasm_named_count(tail(ns), n)
+    else:
+        return xa_obj_wasm_named_count(tail(ns), al_wrap((n + 1)))
 
 # Append a section `(id size content)` given its REVERSED content accumulator; skipped when `emit-p` is nil.
 def xa_obj_wasm_section(id, content_rev, emit_p, acc):
@@ -506,7 +517,7 @@ def xa_obj_wasm_emit(spec):
                                 xa_obj_wasm_section(0, xa_obj_wasm_bs(reverse(sub1), content), True, a11)
                         )(xa_obj_wasm_name("name", None))
                 )(xa_obj_wasm_bs(reverse(sub), xa_obj_wasm_uleb(xa_obj_wasm_len(sub), [1])))
-        )(xa_obj_wasm_enc_fnames(names, 0, xa_obj_wasm_uleb(xa_obj_wasm_len(names), None)))
+        )(xa_obj_wasm_enc_fnames(names, 0, xa_obj_wasm_uleb(xa_obj_wasm_named_count(names, 0), None)))
     )
     __th_2 = xa_obj_wasm_enc_customs(customs, __th_1)
     return reverse(__th_2)

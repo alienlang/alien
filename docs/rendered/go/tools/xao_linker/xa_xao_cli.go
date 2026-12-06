@@ -1762,23 +1762,23 @@ func xalStA64LinkAndRelocs() any {
 					p2Off := xalReadU64At(elf, alWrap((120 + 8)))
 					p2Va := xalReadU64At(elf, alWrap((120 + 16)))
 					p2Align := xalReadU64At(elf, alWrap((120 + 48)))
-					wBl := xalReadU32At(elf, 176)
-					wB := xalReadU32At(elf, 180)
-					wAdrp := xalReadU32At(elf, 184)
-					wAdd := xalReadU32At(elf, 188)
-					vAbs64 := xalReadU64At(elf, 192)
-					wPad1 := xalReadU32At(elf, 200)
-					wLocAdrp := xalReadU32At(elf, 212)
-					wLocAdd := xalReadU32At(elf, 216)
-					wPad2 := xalReadU32At(elf, 228)
-					wInit0 := xalReadU32At(elf, 240)
-					wInit1 := xalReadU32At(elf, 244)
-					wInit2 := xalReadU32At(elf, 248)
-					wInit3 := xalReadU32At(elf, 252)
-					wInitBl := xalReadU32At(elf, 256)
-					wInit4 := xalReadU32At(elf, 260)
-					wInit5 := xalReadU32At(elf, 264)
-					wInit6 := xalReadU32At(elf, 268)
+					wBl := xalReadU32At(elf, 192)
+					wB := xalReadU32At(elf, 196)
+					wAdrp := xalReadU32At(elf, 200)
+					wAdd := xalReadU32At(elf, 204)
+					vAbs64 := xalReadU64At(elf, 208)
+					wPad1 := xalReadU32At(elf, 216)
+					wLocAdrp := xalReadU32At(elf, 228)
+					wLocAdd := xalReadU32At(elf, 232)
+					wPad2 := xalReadU32At(elf, 244)
+					wInit0 := xalReadU32At(elf, 256)
+					wInit1 := xalReadU32At(elf, 260)
+					wInit2 := xalReadU32At(elf, 264)
+					wInit3 := xalReadU32At(elf, 268)
+					wInitBl := xalReadU32At(elf, 272)
+					wInit4 := xalReadU32At(elf, 276)
+					wInit5 := xalReadU32At(elf, 280)
+					wInit6 := xalReadU32At(elf, 284)
 					vCrel64 := xalReadU64At(elf, 65552)
 					if (!(emach == 183)) {
 						return alCat("a64 ELF64 e_machine expected 183, got ", alStr(emach))
@@ -1805,7 +1805,7 @@ func xalStA64LinkAndRelocs() any {
 						(wInit5 == 2831252477) &&
 						(wInit6 == 3596551104))) {
 						return "a64 xa_init_program stub mismatch"
-					} else if (!(vCrel64 == 4194516)) {
+					} else if (!(vCrel64 == 4194532)) {
 						return "a64 CDATA_REL64 mismatch"
 					} else {
 						return nil
@@ -1891,14 +1891,14 @@ func xalStA64VeneerAndGuards() any {
 			} else {
 				elf := readFile(elfPath)
 				xalRmTempDir(td)
-				tva := 4194576
-				wFarBl := xalReadU32At(elf, 176)
-				wFarB := xalReadU32At(elf, 180)
-				wNearBl := xalReadU32At(elf, 184)
-				v0 := xalReadU32At(elf, 192)
-				v1 := xalReadU32At(elf, 196)
-				v2 := xalReadU32At(elf, 200)
-				v3 := xalReadU32At(elf, 204)
+				tva := 4194592
+				wFarBl := xalReadU32At(elf, 192)
+				wFarB := xalReadU32At(elf, 196)
+				wNearBl := xalReadU32At(elf, 200)
+				v0 := xalReadU32At(elf, 208)
+				v1 := xalReadU32At(elf, 212)
+				v2 := xalReadU32At(elf, 216)
+				v3 := xalReadU32At(elf, 220)
 				expV0 := (3531603984 | alWrap(alShl((tva & 65535), 5)))
 				expV1 := (4070572048 | alWrap(alShl((alShr(tva, 16) & 65535), 5)))
 				expV2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
@@ -1915,7 +1915,7 @@ func xalStA64VeneerAndGuards() any {
 					return alCat("a64 near direct bl mismatch: ", alStr(wNearBl))
 				} else if (!((v0 == expV0) && (v1 == expV1) && (v2 == expV2) && (v3 == expV3))) {
 					return "a64 x16 veneer instruction words mismatch"
-				} else if (!(xalReadU64At(elf, alWrap((64 + 32))) == 316)) {
+				} else if (!(xalReadU64At(elf, alWrap((64 + 32))) == 348)) {
 					return "a64 veneer island codeend / deduplication mismatch"
 				} else if alEqual(kX64, kA64) {
 					return "cache key collided between x86_64-linux and aarch64-linux"
@@ -1995,16 +1995,16 @@ func xalStA64FwdVeneerAndGuards() any {
 		} else {
 			elf := readFile(elfPath)
 			xalRmTempDir(td)
-			pc := 4194480
-			veneerVa := 4194496
-			obj1Va := 4194512
-			tva := 4194672
-			initEndVa := 4194704
-			wBl := xalReadU32At(elf, 176)
-			v0 := xalReadU32At(elf, 192)
-			v1 := xalReadU32At(elf, 196)
-			v2 := xalReadU32At(elf, 200)
-			v3 := xalReadU32At(elf, 204)
+			pc := 4194496
+			veneerVa := 4194512
+			obj1Va := 4194528
+			tva := 4194688
+			initEndVa := 4194748
+			wBl := xalReadU32At(elf, 192)
+			v0 := xalReadU32At(elf, 208)
+			v1 := xalReadU32At(elf, 212)
+			v2 := xalReadU32At(elf, 216)
+			v3 := xalReadU32At(elf, 220)
 			expV0 := (3531603984 | alWrap(alShl((tva & 65535), 5)))
 			expV1 := (4070572048 | alWrap(alShl((alShr(tva, 16) & 65535), 5)))
 			expV2 := (4072669200 | alWrap(alShl((alShr(tva, 32) & 65535), 5)))
@@ -2484,11 +2484,11 @@ func xalStBtblAndXao7() any {
 													bx := readFile(elfX64)
 													ba := readFile(elfA64)
 													xalRmTempDir(td)
-													cx := xalStCheckBtblElf(bx, 4184, 4198400, 4194480, 4194508, "x86-64 btbl")
+													cx := xalStCheckBtblElf(bx, 4184, 4198400, 4194496, 4194540, "x86-64 btbl")
 													if alTruthy(cx) {
 														return cx
 													} else {
-														return xalStCheckBtblElf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
+														return xalStCheckBtblElf(ba, 65624, 4259840, 4194496, 4194540, "a64 btbl")
 													}
 												}
 											}

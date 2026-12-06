@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -760,7 +760,22 @@ func xaBeX64EmitAluGpr(rrOp any, riOp any, dstXloc any, opA0 any, opB0 any, dty 
 			)
 		},
 	)
-	if ((rrOp == 24) &&
+	if ((rrOp == 26) &&
+		alTruthy(xaBeX64W64P(dty)) &&
+		alEq(xaAirVOpTag(opB), alSym("imm-i")) &&
+		alEqual(xaAirVOpArg1(opB), 4294967295)) {
+		rD := func() any { if (dg >= 0) { return dg }; return 11 }()
+		if (ag >= 0) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{56, rD, ag}, __th_1)
+			return xaBeX64StoreGpr(dstXloc, rD, __th_2)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(opA, rD, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_3 := xaBeX64Emit([]any{56, rD, rD}, __th_2)
+			return xaBeX64StoreGpr(dstXloc, rD, __th_3)
+		}
+	} else if ((rrOp == 24) &&
 		alEq(xaAirVOpTag(opA), alSym("imm-i")) &&
 		alEqual(xaAirVOpArg1(opA), 0) &&
 		alTruthy(bVarP)) {
@@ -897,8 +912,25 @@ func xaBeX64EmitAluOvfCore(rrOp any, cc any, dRes any, dFlag any, matFlagP any, 
 	rRes := func() any { if (dg >= 0) { return dg }; return t0 }()
 	rFlg := func() any { if (alTruthy(matFlagP) && (fg >= 0)) { return fg }; return t0 }()
 	st0 := func() any { if alTruthy(needT0) { return xaBeX64Emit([]any{3, 5, tmp0, t0}, st) }; return st }()
+	bImm := func() any {
+		if ((rrOp == 37) &&
+			alEq(xaAirVOpTag(opB), alSym("imm-i")) &&
+			alTruthy(xaBeX64I32Fits(xaAirVOpArg1(opB)))) {
+			return xaAirVOpArg1(opB)
+		} else {
+			return nil
+		}
+	}()
 	st1 := func() any {
-		if ((bg == rRes) && (!(alEqual(aXloc, bXloc)))) {
+		if (!(bImm == nil)) {
+			if (ag >= 0) {
+				return xaBeX64Emit([]any{77, rRes, ag, bImm}, st0)
+			} else {
+				__th_1 := st0
+				__th_2 := xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeX64Emit([]any{77, rRes, rRes, bImm}, __th_2)
+			}
+		} else if ((bg == rRes) && (!(alEqual(aXloc, bXloc)))) {
 			__th_1 := st0
 			__th_2 := xaBeX64Emit([]any{1, 11, bg}, __th_1)
 			__th_3 := xaBeX64LoadOpGpr(opA, rRes, locMap, vmap, fr, nil, dataMap, __th_2)
@@ -4316,5 +4348,26 @@ func xaBeX64EmitCallExt(dsts any, args any, locMap any, vmap any, fr any, valtbl
 			return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4)
 		}
 	}
+}
+
+// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+// xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+// returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+// commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+func xaBeX64EmitFminmax(opstr any, d0Xloc any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	return xaBeX64EmitXmmBinopEx(
+		func() any { if alEqual(opstr, "l.fmin") { return 184 }; return 185 }(),
+		d0Xloc,
+		nth(0, args),
+		nth(1, args),
+		locMap,
+		vmap,
+		fr,
+		dataMap,
+		st,
+		"f64",
+		nil,
+		nil,
+	)
 }
 

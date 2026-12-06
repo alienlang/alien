@@ -348,6 +348,7 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'xa-try' -> xae_b_xa_try(ArgVals, Genv);
         'pmap-vec' -> xae_b_pmap_vec(ArgVals, Genv);
         pfold -> xae_b_pfold(ArgVals, Genv);
+        'map-fold' -> xae_b_map_fold(ArgVals, Genv);
         force -> xae_b_force(ArgVals, Genv);
         AlCase_1 when AlCase_1 =:= 'strbuf-new'; AlCase_1 =:= 'strbuf-len'; AlCase_1 =:= 'strbuf-push-byte!'; AlCase_1 =:= 'strbuf-push-str!'; AlCase_1 =:= 'strbuf-push-slice!'; AlCase_1 =:= 'strbuf-push-i64!'; AlCase_1 =:= 'strbuf-push-backref!'; AlCase_1 =:= 'strbuf-to-str'; AlCase_1 =:= 'strbuf-clear!'; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!' -> xae_dispatch_strbuf(Bname, ArgVals, Genv);
         AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= 'bytes-xxh32'; AlCase_2 =:= 'bytes-xxh64'; AlCase_2 =:= 'bytes-xxh64-low'; AlCase_2 =:= 'f64-vec-make'; AlCase_2 =:= 'vec-make'; AlCase_2 =:= 'f64->bits'; AlCase_2 =:= 'bits->f64'; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256' -> case (xae_genv_try_depth(Genv) > 0) of
@@ -549,6 +550,7 @@ xae_make_env_ex(IsChild) ->
             'slice-eq',
             'map-from-pairs',
             'map-merge',
+            'map-fold',
             'f64-vec-from-list',
             'f64-vec-len',
             'f64-vec-ref',

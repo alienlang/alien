@@ -713,8 +713,8 @@ func xavAmirRtDataLblP(lbl any) bool {
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 // Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-// I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
-// probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+// probe 182); label ops route to `xav-amir-check-inst-labels`.
 func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
@@ -723,14 +723,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 191) ||
+			(op > 195) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
-			(op == 182) ||
-			(op == 184) ||
-			(op == 185)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..191: ", alStr(op))
+			(op == 182)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..195: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -871,7 +869,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid movdqu-mx operand in op 151")
 				}
-			case 152, 153, 154, 156, 158, 159, 160, 179, 181:
+			case 152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195:
 				if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavRegOkP(xavI2(ins)))) {
 					return nil
 				} else {

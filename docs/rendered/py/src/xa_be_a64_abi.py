@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -122,7 +122,7 @@ def xa_be_a64_rt_variadic_p(rt_name: str) -> bool:
 
 # Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
-    if al_truthy(xa_word_rt_nogc_p(rt_name)):
+    if (al_truthy(xa_word_rt_nogc_p(rt_name)) or al_truthy(xa_air_ffi_nogc_p(rt_name))):
         return True
     else:
         __xar_case_k = al_len(rt_name)
@@ -392,6 +392,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         return 1
     elif al_truthy(xa_word_rt_arity4_p(rt_name)):
         return 4
+    elif al_truthy(xa_word_rt_arity3_p(rt_name)):
+        return 3
     else:
         __xar_case_k = al_len(rt_name)
         if al_equal(__xar_case_k, 6):
@@ -562,7 +564,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_sys_exec") or
                 al_equal(rt_name, "rt_equal_bool")):
                 return 2
-            elif al_equal(rt_name, "rt_ryu_format"):
+            elif (al_equal(rt_name, "rt_b_map_fold") or al_equal(rt_name, "rt_ryu_format")):
                 return 3
             else:
                 return -1
@@ -2201,15 +2203,14 @@ def xa_be_a64_load_op_gpr(op, reg, loc_map, vmap, fr, box_int_p, data_map, st):
     else:
         return xa_be_a64_load_const_reg(op, reg, box_int_p, data_map, st)
 
-# Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns.
+# Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+# other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
 def xa_be_a64_load_op_fpr_with_tmp(op, freg, tmp_gpr, loc_map, vmap, fr, data_map, st):
     tag = xa_air_v_op_tag(op)
     if al_eq(tag, sym("var")):
         return xa_be_a64_load_fpr(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr), freg, fr, st)
     else:
-        __th_1 = st
-        __th_2 = xa_be_a64_load_const_reg(op, tmp_gpr, None, data_map, __th_1)
-        return xa_be_a64_emit([sym("fmov-dx"), freg, tmp_gpr], __th_2)
+        return xa_be_a64_load_const_fpr(op, freg, tmp_gpr, data_map, st)
 
 # Load a vreg or constant AIR operand into FPR `freg` using default scratch `x16`.
 def xa_be_a64_load_op_fpr(op, freg, loc_map, vmap, fr, data_map, st):
@@ -2964,7 +2965,8 @@ def xa_be_a64_mir_scan_inst(ins, op, c0, valtbl, fn_lbl_map, sc):
     else:
         return sc
 
-# Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`).
+# Compact 7-arg fused MIR + frame/callee-mask instruction loop
+# (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
 # local
 def xa_be_a64_mir_insts_rev_scan(insts, i, n, menv, acc, fmask, cs_sc):
     if (i >= n):
@@ -2974,7 +2976,13 @@ def xa_be_a64_mir_insts_rev_scan(insts, i, n, menv, acc, fmask, cs_sc):
         op = xa_be_a64_op_str(xa_air_inst_op(ins))
         c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
         vmap = al_at(menv, 3)
-        mi = xa_be_a64_mir_inst_op(ins, op, c0, vmap, al_at(menv, 4), al_at(menv, 6), al_at(menv, 7))
+        mi = xa_be_a64_nhr_demote_call(
+            xa_be_a64_mir_inst_op(ins, op, c0, vmap, al_at(menv, 4), al_at(menv, 6), al_at(menv, 7)),
+            ins,
+            op,
+            c0,
+            al_at(menv, 10)
+        )
         cs0 = head(cs_sc)
         sc0 = tail(cs_sc)
         cs1 = (
@@ -3173,6 +3181,10 @@ def xa_be_a64_mir_blocks_loop_scan(i, n, menv, blk_acc, bflags, cs_acc, sc):
 
 # Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
 def xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map):
+    return xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, None)
+
+# `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+def xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m):
     blocks = xa_air_fn_blocks(air_fn)
     nblks = xa_air_v_nblks(blocks)
     valtbl = xa_air_fn_valtbl(air_fn)
@@ -3197,7 +3209,19 @@ def xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map):
     )
     all_caller_clobs = xa_air_ra_tgt_all_caller(target)
     mir_vrep_m = (vrep_m if al_truthy(xa_be_a64_vregs_has_fp_p(vregs, 0, al_len(vregs))) else None)
-    menv = [blocks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, valtbl, fn_lbl_map]
+    menv = [
+        blocks,
+        bmap,
+        bpvids,
+        vmap,
+        mir_vrep_m,
+        abn_edges_m,
+        target,
+        all_caller_clobs,
+        valtbl,
+        fn_lbl_map,
+        nhr_m
+    ]
     bres = xa_be_a64_mir_blocks_loop_scan(0, nblks, menv, None, 0, None, [0, None, None, {}])
     return [
         xa_air_ra_mk_mfn(

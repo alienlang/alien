@@ -10298,7 +10298,7 @@ def xa_be_x64_air_elf_cli():
         [4, 0, 231],
         [53]
     ]
-    sst = xa_stream_add_ir(xa_append_fast(start_ir, fn_ir), 4194304, xa_stream_new(176, None))
+    sst = xa_stream_add_ir(xa_append_fast(start_ir, fn_ir), 4194304, xa_stream_new(xa_elf_code_off(), None))
     udata = xa_append_fast(reverse(xa_cmod_xcmdata(cmod_out)), [[50], [0, "tc_stub"], [49, 4096]])
     elf = xa_stream_finish_elf_opts(sst, None, udata, 0, None)
     xa_obj_write_file(out_path, xa_chunks_to_bytes(tail(elf)))

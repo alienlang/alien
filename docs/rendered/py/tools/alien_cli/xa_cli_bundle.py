@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 58 effectful]
 # effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -203,10 +203,13 @@ def xac_macro_cache_enabled_p(opts: XacOpts) -> bool:
     return (
         al_bool((not al_truthy(opts.get("no-macro-cache")))) and
         (
-            al_bool((not al_equal(xac_getenv("ALIEN_NO_MACRO_CACHE"), "1"))) and
+            al_bool((not al_equal(xac_getenv("NO_CACHE"), "1"))) and
             (
-                al_bool((not al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) and
-                al_bool((not al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1")))
+                al_bool((not al_equal(xac_getenv("ALIEN_NO_MACRO_CACHE"), "1"))) and
+                (
+                    al_bool((not al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) and
+                    al_bool((not al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1")))
+                )
             )
         )
     )
@@ -221,33 +224,43 @@ def xac_macro_cache_env(name: str) -> Any:
     else:
         return None
 
-# Select an absolute cache path and whether its managed immediate parent may be created.
+# Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+# Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+# Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+# `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
 # local
 # !caps: (!fs-ro !exec !try)
-def xac_macro_cache_root() -> Any:
+def xac_macro_cache_roots() -> list[Any]:
     direct = xac_macro_cache_env("ALIEN_MACRO_CACHE")
     if al_truthy(direct):
         if al_truthy(xac_abs_path_p(direct)):
-            return cons(direct, None)
+            return [cons(direct, None)]
         else:
             return None
     else:
         derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE")
         if al_truthy(derived):
             if al_truthy(xac_abs_path_p(derived)):
-                return cons(xac_path_join(derived, "macros"), True)
+                return [cons(xac_path_join(derived, "macros"), True)]
             else:
                 return None
         else:
             xdg = xac_macro_cache_env("XDG_CACHE_HOME")
             if al_truthy(xac_abs_path_p(xdg)):
-                return cons(xac_path_join(xdg, "alien-macros"), None)
+                return [cons(xac_path_join(xdg, "alien-macros"), None)]
             else:
                 home = xac_macro_cache_env("HOME")
-                if al_truthy(xac_abs_path_p(home)):
-                    return cons(xac_path_join(home, ".cache/alien-macros"), True)
-                else:
-                    return None
+                rt = xac_macro_cache_env("XDG_RUNTIME_DIR")
+                c2 = ([cons(xac_path_join(rt, "alien-macros"), None)] if al_truthy(xac_abs_path_p(rt)) else None)
+                c1 = (
+                    cons(
+                        cons(xac_path_join(home, ".cache/alien-macros"), True),
+                        cons(cons(xac_path_join(home, ".alien-macros"), None), c2)
+                    )
+                    if al_truthy(xac_abs_path_p(home))
+                    else c2
+                )
+                return c1
 
 # Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
 # a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
@@ -339,23 +352,36 @@ def xac_macro_ensure_dir(dir: str, segs: XacStrlist, make_parent: bool) -> Any:
     else:
         return None
 
+# Try each `(abs-path . make-parent)` candidate in order until one passes every safety check.
+# local
+# !caps: (!fs-ro !exec !try)
+def xac_macro_try_roots(roots: list[Any]) -> Any:
+    if (roots is None):
+        return None
+    else:
+        root = head(roots)
+        abs_2 = head(root)
+        segs = xac_split_path_segs(abs_2)
+        ready = (
+            xac_macro_ensure_dir(("/" + string_join(segs, "/")), segs, tail(root))
+            if (al_truthy(segs) and
+                (not al_truthy(xac_has_bad_path_ctrl_p(abs_2))) and
+                (not al_truthy(xac_has_dot_seg_p(segs))))
+            else None
+        )
+        if al_truthy(ready):
+            return ready
+        else:
+            return xac_macro_try_roots(tail(roots))
+
 # Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
 # local
 # !caps: (!fs-ro !exec !try)
 def xac_macro_cache_dir(opts: XacOpts) -> Any:
-    if (not al_truthy(xac_macro_cache_enabled_p(opts))):
-        return None
+    if (al_truthy(xac_macro_cache_enabled_p(opts)) and al_truthy(xac_macro_cache_dac_p())):
+        return xac_macro_try_roots(xac_macro_cache_roots())
     else:
-        root = xac_macro_cache_root()
-        abs_2 = (head(root) if al_truthy(root) else None)
-        segs = (xac_split_path_segs(abs_2) if al_truthy(abs_2) else None)
-        if (al_truthy(segs) and
-            (not al_truthy(xac_has_bad_path_ctrl_p(abs_2))) and
-            (not al_truthy(xac_has_dot_seg_p(segs))) and
-            al_truthy(xac_macro_cache_dac_p())):
-            return xac_macro_ensure_dir(("/" + string_join(segs, "/")), segs, tail(root))
-        else:
-            return None
+        return None
 
 # Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
 # local
@@ -513,7 +539,8 @@ def xac_macro_compiler_digest(dir: str, path: str, size: int) -> Any:
     else:
         return None
 
-# Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
+# Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+# Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 # local
 # !caps: (!fs !exec !try)
 def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
@@ -521,8 +548,9 @@ def xac_macro_context(opts: XacOpts, compiler: str) -> Any:
     path = (xac_realpath(compiler) if al_truthy(dir) else None)
     st = (xac_try_stat(path) if al_truthy(path) else None)
     digest = (xac_macro_compiler_digest(dir, path, head(st)) if al_truthy(xac_stat_regular_p(st)) else None)
+    mode = ("acr" if al_truthy(opts.get("acr")) else "stock")
     if (al_truthy(digest) and al_equal(st, xac_try_stat(path))):
-        return cons(dir, format_sexp([path, st, digest]))
+        return cons(dir, format_sexp([path, st, digest, mode]))
     else:
         return None
 

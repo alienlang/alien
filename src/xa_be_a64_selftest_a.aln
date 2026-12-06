@@ -202,7 +202,7 @@
     (func reg_fixes ((p ptr) (idx i64) (a f32)) -> (f32)
       (attrs (effects read write) (caps))
       (block entry ((p ptr) (idx i64) (a f32))
-        (l.store (type f64) p idx (f 1.5))
+        (l.store (type f64) p idx (f #x3ff0000000000001))
         (= (fa f32) (l.fadd a a))
         (ret fa))))")
 

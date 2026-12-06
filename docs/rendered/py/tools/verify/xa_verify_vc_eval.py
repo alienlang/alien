@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1475,6 +1475,27 @@ def xan_vc_eval_app(hd, args, alen, expr, env, st, genv, exp_k):
     else:
         return xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k)
 
+# Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot.
+# local
+def xan_vc_map_membership(brs: Any, acc: list[Any]) -> XanRespair:
+    if (brs is None):
+        return cons(True, reverse(acc))
+    else:
+        br = head(brs)
+        ids = al_at(br, 0)
+        ks = al_at(br, 1)
+        mk = head(ks)
+        kk = head(tail(ks))
+        if (pairp(mk) and
+            al_eq(head(mk), sym("map")) and
+            pairp(tail(mk)) and
+            (al_eq(kk, sym("str")) or al_eq(kk, sym("sym")) or al_eq(kk, sym("int"))) and
+            al_equal(kk, head(tail(mk)))):
+            ar = xan_st_app(al_at(br, 2), "map-has", sym("map-has"), ids, sym("bool"))
+            return xan_vc_map_membership(tail(brs), cons([head(ar), sym("bool"), tail(ar)], acc))
+        else:
+            return cons(None, "map-has requires a typed map and a validated scalar key")
+
 # Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops.
 def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
     if (al_eq(hd, sym("let")) or al_eq(hd, sym("par-let")) or al_eq(hd, sym("let*"))):
@@ -1558,6 +1579,8 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
         al_eq(hd, sym("len")) or
         al_eq(hd, sym("length"))):
         return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_vec_op(hd, ar, None))
+    elif ((al_eq(hd, sym("has")) or al_eq(hd, sym("map-has"))) and al_num_eq(alen, 2)):
+        return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_map_membership(ar, None))
     elif (al_eq(hd, sym("map-get-or")) or
         al_eq(hd, sym("get-or")) or
         al_eq(hd, sym("vec-get-or")) or
