@@ -1055,7 +1055,7 @@ func xaBuiltinInfoB(name any) any {
 	} else if alEqual(name, "bytes-i64-at") {
 		return []any{2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1136,7 +1136,7 @@ func xaBuiltinInfoFx(name any) any {
 	} else if alEqual(name, "fxshr") {
 		return []any{2, "rt_b_fxshr", "rt_clo_fxshr"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1538,7 +1538,7 @@ func xaBuiltinInfoSt(name any) any {
 	} else if alEqual(name, "string-join") {
 		return []any{2, "rt_b_string_join", "rt_clo_string_join"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1777,6 +1777,14 @@ func xaBuiltinInfoU(name any) any {
 		return []any{4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"}
 	} else if alEqual(name, "uring-batch-pread-u8") {
 		return []any{3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"}
+	} else if alEqual(name, "uring-open") {
+		return []any{1, "rt_b_uring_open", "rt_clo_uring_open"}
+	} else if alEqual(name, "uring-close") {
+		return []any{1, "rt_b_uring_close", "rt_clo_uring_close"}
+	} else if alEqual(name, "uring-ring-pwrite-sync") {
+		return []any{5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"}
+	} else if alEqual(name, "uring-ring-pread-u8") {
+		return []any{4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"}
 	} else {
 		return xaBuiltinInfoU8(name)
 	}
@@ -3794,29 +3802,30 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 2) {
-		if alTruthy(xaStrIn(
-			hname,
-			"fx-",
-			"fx+",
-			"fx*",
-			"fx/",
-			"fxmod",
-			"fxand",
-			"fxor",
-			"fxxor",
-			"fxshl",
-			"fxshr",
-			"char-code-at",
-			"byte",
-			"bytes-skip-ws",
-			"bytes-scan-atom",
-			"slice-ref",
-			"i32-vec-ref",
-			"u8-vec-ref",
-			"ffi-ptr-add",
-			"ffi-read-i64",
-			"ffi-read-u8",
-		)) {
+		if (alTruthy(xaWordPure2P(hname)) ||
+			alTruthy(xaStrIn(
+				hname,
+				"fx-",
+				"fx+",
+				"fx*",
+				"fx/",
+				"fxmod",
+				"fxand",
+				"fxor",
+				"fxxor",
+				"fxshl",
+				"fxshr",
+				"char-code-at",
+				"byte",
+				"bytes-skip-ws",
+				"bytes-scan-atom",
+				"slice-ref",
+				"i32-vec-ref",
+				"u8-vec-ref",
+				"ffi-ptr-add",
+				"ffi-read-i64",
+				"ffi-read-u8",
+			))) {
 			return 1
 		} else {
 			return 0
@@ -18272,6 +18281,8 @@ func xaModChkPrivLoopEx(stk any, privmap any, ownmod any, chkTypesP any) any {
 					)
 				} else if alEqual(hn, "__xa_setq") {
 					return xaModChkPrivLoopEx(alCons(alHead(args), alCons(nth(1, args), rem)), privmap, ownmod, chkTypesP)
+				} else if alEqual(hn, "__xa_uniq") {
+					return xaModChkPrivUniq(args, rem, privmap, ownmod, chkTypesP)
 				} else {
 					return xaModChkPrivLoopEx(alCons(hd, xaRevPrependSafe(args, rem)), privmap, ownmod, chkTypesP)
 				}
@@ -18430,7 +18441,7 @@ func xaModOwnOfDef(lowfn any, hassl any, privmap any) any {
 	if alTruthy(hassl) {
 		return xaModPrivOfFn(lowfn)
 	} else {
-		hit := func() any { if alTruthy(xaTrImplHelperP(lowfn)) { return xaAvlGet(alCat("__xat_own:", lowfn), privmap) }; return nil }()
+		hit := func() any { if (alTruthy(xaTrImplHelperP(lowfn)) || alTruthy(xaTrBimplNameP(lowfn))) { return xaAvlGet(alCat("__xat_own:", lowfn), privmap) }; return nil }()
 		if (hit == nil) {
 			return nil
 		} else {

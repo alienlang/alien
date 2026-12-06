@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 21 fns, 0 structs | 0 effectful]
 
 /// Part 01 of the guard routine bundle assembled by xa-air-rt-w2s-guard-routines: rt_sb_unlock_locks.
 // local
@@ -4164,6 +4164,63 @@ fn xa_air_rt_w2s_sb_part_01() -> Val {
     ]
 }
 
+/// Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler.
+// local
+fn xa_air_rt_w2s_unbacked_jit_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_aot_jit_call",
+            vec![
+                vec![sym("forms"), sym("val")],
+                vec![sym("fn_name"), sym("val")],
+                vec![sym("args"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_sb_jitcall"]],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("fn_name")], 7], 2],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_not_str"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![sym("call-void"), "rt_w2s_check_no_nul", sym("fn_name")],
+            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_nojit"]],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_aot_jit_cli_exec",
+            vec![
+                vec![sym("forms"), sym("val")],
+                vec![sym("fn_name"), sym("i64")],
+                vec![sym("args"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_nojit"]],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_aot_jit_unwind",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), sym("msg")]
+        ]
+    ]
+}
+
 /// Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.
 // local
 fn xa_air_rt_w2s_sb_part_02() -> Val {
@@ -6166,6 +6223,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
     xa_air_rt_w2s_concat(
         vec![
             xa_air_rt_w2s_sb_part_01(),
+            xa_air_rt_w2s_unbacked_jit_routines(),
             xa_air_rt_w2s_sb_part_02(),
             xa_air_rt_w2s_sb_part_03(),
             xa_air_rt_w2s_sb_part_04(),

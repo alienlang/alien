@@ -833,7 +833,7 @@ xa_gtyp_or_filter_may(Bn, Ms, Acc) ->
                 Bn,
                 al_cdr(Ms),
                 case al_truthy(xa_gtyp_pred_kind_may_p(Bn, xa_gtyp_member_kind(al_car(Ms)))) of
-                    true -> al_cons(al_car(Ms), Acc);
+                    true -> al_cons(xa_gtyp_or_refine_mem(Bn, al_car(Ms)), Acc);
                     false -> Acc
                 end
             )
@@ -1083,7 +1083,6 @@ xa_gtyp_narrow_pred_type(Bn, Cur, Truth) ->
                             ((Bn =:= "f64p") andalso (Inner =:= "f64")) orelse
                             ((Bn =:= "numberp") andalso ((Inner =:= "i64") orelse (Inner =:= "int"))) orelse
                             ((Bn =:= "integerp") andalso ((Inner =:= "i64") orelse (Inner =:= "int"))) orelse
-                            ((Bn =:= "fixnump") andalso (Inner =:= "i64")) orelse
                             ((Bn =:= "symbolp") andalso (Inner =:= "sym")) orelse
                             ((Bn =:= "slicep") andalso (Inner =:= "slice")) orelse
                             ((Bn =:= "strbufp") andalso (Inner =:= "strbuf")) orelse

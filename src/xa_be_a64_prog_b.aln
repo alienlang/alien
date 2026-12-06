@@ -8,8 +8,12 @@
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 (def xa-be-a64-trampoline-ir ()
+  (xa-be-a64-trampoline-ir-opts nil))
+
+;; Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+(def xa-be-a64-trampoline-ir-opts (cli-main-p)
   (xa-append-fast
-    (xa-be-a64-tramp-start-ir)
+    (xa-be-a64-tramp-start-ir-opts cli-main-p)
     (xa-append-fast
       (xa-be-a64-tramp-core-ir)
       (xa-append-fast
@@ -550,20 +554,31 @@
 ;; Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
 ;; (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 (def xa-be-a64-extra-roots (cmod0c bclo-flbls uses-jit-p)
-  (let* ((base-roots (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_i64_val"
-                           "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
-                           "rt_rem_slot" "rt_w2p_alloc_vec_nil"
-                           "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
-                           "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
-                           "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
-                           "rt_write_cstr" "rt_b_string_to_number" "rt_w1s_str_from_cstr"
-                           "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
-                           "rt_apply_list" "rt_sb_stack_err"
-                           "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
-                           "rt_cli_env_telemetry" "rt_cli_validate_flags"
-                           "rt_cli_run_repl" "rt_cli_run_comp_daemon"
-                           "rt_cli_emit_result" "rt_print_profile"))
+  (xa-be-a64-extra-roots-opts cmod0c bclo-flbls uses-jit-p nil))
+
+;; Remove only generic CLI roots, keeping the original order and preserving independent closure roots.
+(def- xa-be-a64-custom-cli-roots (roots generic acc)
+  (if (null roots)
+    (reverse acc)
+    (let ((root (car roots)))
+      (xa-be-a64-custom-cli-roots (cdr roots) generic
+        (if (xa-be-a64-in-list-p root generic) acc (cons root acc))))))
+
+;; Keep generic CLI roots for general-purpose and ACR dispatchers, not for proven custom CLI ELFs.
+(def- xa-be-a64-extra-roots-opts (cmod0c bclo-flbls uses-jit-p cli-main-p)
+  (let* ((startup (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+                        "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
+                        "rt_rem_slot" "rt_w2p_alloc_vec_nil" "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
+                        "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
+                        "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
+                        "rt_write_cstr" "rt_b_string_to_number" "rt_w1s_str_from_cstr"
+                        "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
+                        "rt_apply_list" "rt_sb_stack_err" "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest"
+                        "rt_cli_env_telemetry" "rt_cli_validate_flags" "rt_cli_run_repl" "rt_cli_run_comp_daemon"
+                        "rt_cli_emit_result" "rt_print_profile"))
+         (base-roots (if cli-main-p
+                       (xa-be-a64-custom-cli-roots startup (cons "rt_b_cdr" (xa-air-m4b-generic-cli-roots)) nil)
+                       startup))
          (jit-roots (if uses-jit-p
                       (cons "rt_sandbox_worker_main"
                         (cons "rt_w2s_jit_cli_exec"
@@ -583,14 +598,25 @@
                (list (list 'lbl "rt_sandbox_worker_main")
                  (list 'movz 0 1 0) (list 'movz 8 94 0) (list 'svc 0))
                nil))
-         (s1 (if (null (xa-air-rt-find-fn fns "rt_w2s_jit_cli_exec"))
+         (s1 (if (and (null (xa-air-rt-find-fn fns "rt_w2s_jit_cli_exec"))
+                      (null (xa-air-rt-find-fn fns "rt_aot_jit_cli_exec")))
                (cons (list 'lbl "rt_w2s_jit_cli_exec")
                  (cons (list 'movz 0 1 0) (cons (list 'movz 8 94 0) (cons (list 'svc 0) s0))))
                s0))
          (s2 (if (null (xa-air-rt-find-fn fns "rt_w2s_jit_cli_cleanup"))
                (cons (list 'lbl "rt_w2s_jit_cli_cleanup") (cons (list 'ret) s1))
                s1)))
-    s2))
+    (xa-be-a64-standalone-jit-stubs (xa-air-rt-standalone-jit-alts) fns s2)))
+
+;; Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+(def- xa-be-a64-standalone-jit-stubs (alts fns acc)
+  (if (null alts)
+    acc
+    (let* ((edge (car alts))
+           (next (if (xa-air-rt-find-fn fns (cdr edge))
+                   (cons (list 'lbl (car edge)) (cons (list 'b (cdr edge)) acc))
+                   acc)))
+      (xa-be-a64-standalone-jit-stubs (cdr alts) fns next))))
 
 ;; Insert a chunk's string symbol definitions into a defined-label lookup set.
 (def xa-be-a64-collect-sdefs-into (sdefs tbl)
@@ -629,7 +655,7 @@
                         bclo-refs
                         (xa-be-a64-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
          (jit-stubs (if uses-jit-p nil (xa-be-a64-unused-jit-cli-stubs rt-mod)))
-         (pfx-ir (xa-append-fast (xa-be-a64-trampoline-ir) jit-stubs))
+         (pfx-ir (xa-append-fast (xa-be-a64-trampoline-ir-opts (xa-air-m4b-main-export-p cmod0c)) jit-stubs))
          (pfx-chunk (xa-be-a64-stream-finish-chunk
                       (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
          (init-chunk (xa-be-a64-stream-finish-chunk
@@ -643,7 +669,7 @@
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
     (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)))
@@ -668,17 +694,17 @@
                   (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
        (if (xa-air-err-p m2) (error (cdr m2)) (cdr m2))))))
 
-;; Select the full raw runtime for JIT. For ordinary ELFs, resolve isolated-sandbox worker
-;; requirements before lowering the shaken runtime.
-(def- xa-be-a64-elf-rt-plan (uses-jit-p lmod extra-roots)
+;; Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
+;; of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
+(def- xa-be-a64-elf-rt-plan (uses-jit-p refs roots bclo-refs)
   (if uses-jit-p
     (xa-air-rt-full-raw-and-lbl-map)
-    (let* ((refs (if (null lmod) nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
-           (raw (xa-air-rt-shaken-raw-from-refs "aarch64" refs extra-roots))
+    (let* ((extra-roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t))
+           (raw (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs extra-roots 'compact nil))
            (names (xa-air-rt-rform-names-map (nth 1 raw) (map)))
            (live (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" names)
                           (not (xa-sb-has-p "rt_sandbox_worker_main" names)))
-                   (xa-air-rt-shaken-raw-from-refs "aarch64" refs (cons "rt_sandbox_worker_main" extra-roots))
+                   (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs (cons "rt_sandbox_worker_main" extra-roots) 'compact nil)
                    raw))
            (fns (xa-air-rt-lower-routines (nth 1 live) "aarch64" (nth 2 live))))
       (cons (xa-air-mk-mod "xa_rt_full" (nth 0 live) fns (list "privileged")) (nth 3 live)))))
@@ -731,8 +757,8 @@
                  (bclo-refs0 (nth 3 mpl))
                  (uses-jit-p (nth 4 mpl))
                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-                 (extra-roots (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls uses-jit-p)))
-                 (rt-pr (xa-be-a64-elf-rt-plan uses-jit-p nil extra-roots)))
+                 (extra-roots (xa-be-a64-extra-roots-opts cmod0c bclo-flbls uses-jit-p (xa-air-m4b-main-export-p cmod0c)))
+                 (rt-pr (xa-be-a64-elf-rt-plan uses-jit-p u-refs extra-roots bclo-refs0)))
             (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0))))
       (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
@@ -760,11 +786,14 @@
              (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
              (top-chunks (nth 0 t-pl))
              (cmod0c (nth 1 t-pl))
-             (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
              (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0c))
+             (refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
+             (uses-jit-p (or (xa-air-rt-any-jit-fn-p (xa-air-mod-funcs lmod))
+                             (xa-air-m4b-any-full-runtime-ref-p refs)
+                             (xa-air-m4b-any-full-runtime-ref-p bclo-refs0)))
              (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-             (extra-roots (xa-be-a64-extra-roots cmod0c bclo-flbls uses-jit-p))
-             (rt-pr (xa-be-a64-elf-rt-plan uses-jit-p lmod extra-roots)))
+             (extra-roots (xa-be-a64-extra-roots-opts cmod0c bclo-flbls uses-jit-p (xa-air-m4b-main-export-p cmod0c)))
+             (rt-pr (xa-be-a64-elf-rt-plan uses-jit-p refs extra-roots bclo-refs0)))
         (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map)))))
 
 ;; Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).

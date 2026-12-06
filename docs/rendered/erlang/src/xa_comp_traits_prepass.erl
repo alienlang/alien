@@ -2554,9 +2554,13 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "unix-write-bounded") orelse
                     (Nm =:= "unix-close")) of
                     true -> "net";
-                    false -> case ((Nm =:= "uring-probe") orelse (Nm =:= "uring-batch-pread-u8")) of
+                    false -> case ((Nm =:= "uring-probe") orelse
+                        (Nm =:= "uring-batch-pread-u8") orelse
+                        (Nm =:= "uring-open") orelse
+                        (Nm =:= "uring-close") orelse
+                        (Nm =:= "uring-ring-pread-u8")) of
                         true -> "fs-ro";
-                        false -> case (Nm =:= "uring-batch-pwrite-sync") of
+                        false -> case ((Nm =:= "uring-batch-pwrite-sync") orelse (Nm =:= "uring-ring-pwrite-sync")) of
                             true -> "fs-rw";
                             false -> nil
                         end
@@ -3266,41 +3270,45 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                     case ((not al_null(xa_sb_has_p(Hn, Pfix))) orelse al_truthy(xa_sb_has_p(Hn, Funs))) of
                         true -> nil;
                         false ->
-                            xa_str_in(
-                                Hn,
-                                "fx+",
-                                "fx-",
-                                "fx*",
-                                "fx/",
-                                "fxmod",
-                                "fxand",
-                                "fxor",
-                                "fxxor",
-                                "fxshl",
-                                "fxshr",
-                                "string-length",
-                                "char-code",
-                                "char-code-at",
-                                "byte",
-                                "length",
-                                "len",
-                                "vec-len",
-                                "map-len",
-                                "string-find",
-                                "bytes-skip-ws",
-                                "bytes-scan-atom",
-                                "bytes-find-byte",
-                                "slice-len",
-                                "slice-ref",
-                                "f64-vec-len",
-                                "i64-vec-len",
-                                "f32-vec-len",
-                                "i32-vec-len",
-                                "i32-vec-ref",
-                                "u8-vec-len",
-                                "u8-vec-ref",
-                                "u8-vec-sum"
-                            )
+                            case xa_word_pure2_p(Hn) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_str_in(
+                                        Hn,
+                                        "fx+",
+                                        "fx-",
+                                        "fx*",
+                                        "fx/",
+                                        "fxmod",
+                                        "fxand",
+                                        "fxor",
+                                        "fxxor",
+                                        "fxshl",
+                                        "fxshr",
+                                        "string-length",
+                                        "char-code",
+                                        "char-code-at",
+                                        "byte",
+                                        "length",
+                                        "len",
+                                        "vec-len",
+                                        "map-len",
+                                        "string-find",
+                                        "bytes-skip-ws",
+                                        "bytes-scan-atom",
+                                        "bytes-find-byte",
+                                        "slice-len",
+                                        "slice-ref",
+                                        "f64-vec-len",
+                                        "i64-vec-len",
+                                        "f32-vec-len",
+                                        "i32-vec-len",
+                                        "i32-vec-ref",
+                                        "u8-vec-len",
+                                        "u8-vec-ref",
+                                        "u8-vec-sum"
+                                    )
+                            end
                     end
             end
         end

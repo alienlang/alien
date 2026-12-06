@@ -689,7 +689,7 @@ export namespace acr_qos {
     const wn = qosHeadWait(qosstNm(st), now);
     const wl = qosHeadWait(qosstLo(st), now);
     const share = al_bool((qosstStreak(st) >= qosstBurst(st)));
-    const lower = (((wl >= 0n) && (wl >= wn)) ? sym(":low") : ((wn >= 0n) ? sym(":normal") : null));
+    const lower: string | null = (((wl >= 0n) && (wl >= wn)) ? sym(":low") : ((wn >= 0n) ? sym(":normal") : null));
     if ((wh >= 0n)) {
       if ((al_truthy(share) && (!(lower === null)))) {
         return cons(lower, sym(":burst"));

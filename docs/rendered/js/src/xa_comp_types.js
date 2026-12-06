@@ -1619,7 +1619,10 @@ function xaStrbufUpdateP(hn, argc) {
   return al_or(
     (
       al_equal(argc, 2n)
-        ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+        ? al_or(
+          xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
+          () => xaWordPushP(hn)
+        )
         : null
     ),
     () => (
@@ -1655,7 +1658,8 @@ function xaTypBuiltinArgType(hn, argc, idx) {
               "fxor",
               "fxxor",
               "fxshl",
-              "fxshr"
+              "fxshr",
+              "fxmulhi"
             ))))) {
           return 1n;
         } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "f64sqrt", "f64->int", "f64->str"))) ||
@@ -1746,7 +1750,11 @@ function xaTypBuiltinArgType(hn, argc, idx) {
           } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
             return "str";
           } else {
-            return 1n;
+            if (al_truthy(xaWordPushP(hn))) {
+              return "int";
+            } else {
+              return 1n;
+            }
           }
         } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
           (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {

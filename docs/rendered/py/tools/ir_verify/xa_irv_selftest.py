@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 20 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2807,7 +2807,7 @@ def xav_air_neg_expected_group_05() -> XaiStrPairList:
         )
     ]
 
-# Expected rejection reasons 06, entries 623-686 of xav-air-neg-expected, in original suite order.
+# Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order.
 # local
 def xav_air_neg_expected_group_06() -> XaiStrPairList:
     return [
@@ -3066,6 +3066,14 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
         cons(
             "air-mir-neg-o2r37-l2-quad-undefined-numeric",
             "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"
+        ),
+        cons(
+            "air-mir-neg-r16-strbuf-writable-raw-root",
+            "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-r16-in-nursery-raw-root",
+            "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         )
     ]
 
@@ -3165,6 +3173,11 @@ def xav_air_funcall_mv_path() -> str:
 # results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
 def xav_air_mulfx_path() -> str:
     return "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
+
+# Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
+# across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
+def xav_air_wordfx_path() -> str:
+    return "tests/regress/r16_word_live_gc.aln"
 
 # Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 def xav_air_self_test_targets() -> XaiStrPairList:
@@ -3516,7 +3529,8 @@ def xav_collect_air_reg_tailfall(rmap, af: int, mf: int, mi: int, verbose):
             print(("  [OK] reg_tailfall AIR m4b: air_fns=" + str(al_at(r2, 2)) + " mir_fns=" + str(al_at(r2, 3)) + " mir_insts=" + str(al_at(r2, 4))))
         return (True, al_wrap((af + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((mf + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), al_wrap((mi + al_wrap((al_at(r1, 4) + al_at(r2, 4))))), None)
 
-# Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
+# Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
+# AIR totals.
 # !caps: !io
 def xav_collect_air_regs(rmap, af: int, mf: int, mi: int, verbose):
     ok1, af1, mf1, mi1, err1 = xav_collect_air_reg(rmap, "reg_n22", af, mf, mi, verbose)
@@ -3531,7 +3545,11 @@ def xav_collect_air_regs(rmap, af: int, mf: int, mi: int, verbose):
             if (ok3 is None):
                 return (None, af3, mf3, mi3, err3)
             else:
-                return xav_collect_air_reg_tailfall(rmap, af3, mf3, mi3, verbose)
+                ok4, af4, mf4, mi4, err4 = xav_collect_air_reg(rmap, "reg_wordfx", af3, mf3, mi3, verbose)
+                if (ok4 is None):
+                    return (None, af4, mf4, mi4, err4)
+                else:
+                    return xav_collect_air_reg_tailfall(rmap, af4, mf4, mi4, verbose)
 
 # Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 # --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -3934,9 +3952,9 @@ def xav_run_sh_units_rt_loop(cases, comp: str, rt_tbls: list[Any], cnt: int, ver
                 else logs_rev
             ))
 
-# Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
-# AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
-# cross-check in parallel LPT order.
+# Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tailfall
+# regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
+# encoder cross-check in parallel LPT order.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     rt_tbls = xav_make_rt_tables()
@@ -3985,6 +4003,9 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air"), "air:reg_mulfx:air", xav_air_mulfx_path(), "reg_mulfx_air", None],
         [sym("air"), "air:reg_mulfx:m4b", xav_air_mulfx_path(), "reg_mulfx_m4b", True],
         [sym("air-o2"), "air:reg_mulfx:o2", xav_air_mulfx_path(), "reg_mulfx_air_o2"],
+        [sym("air"), "air:reg_wordfx:air", xav_air_wordfx_path(), "reg_wordfx_air", None],
+        [sym("air"), "air:reg_wordfx:m4b", xav_air_wordfx_path(), "reg_wordfx_m4b", True],
+        [sym("air-o2"), "air:reg_wordfx:o2", xav_air_wordfx_path(), "reg_wordfx_air_o2"],
         [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],

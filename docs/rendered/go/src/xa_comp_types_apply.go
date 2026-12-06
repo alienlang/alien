@@ -1174,8 +1174,9 @@ func xaGtypApcvMono(hn any, args_orig any, arg_vals any, env any, state any, dyn
 		iptypes := alAt(mono, 1)
 		dyn2 := func() any {
 			if alTruthy(alAt(mono, 5)) {
-				_sl := func() any { if alTruthy(alVecRef(state, 10)) { return xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn) }; return true }()
-				return dyn
+				dyn2a := xaGtypChkAnyArgs(hn, arg_vals, state, dyn)
+				_sl := func() any { if alTruthy(alVecRef(state, 10)) { return xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a) }; return true }()
+				return dyn2a
 			} else {
 				hasc := alAt(mono, 4)
 				la := func() any { if alTruthy(hasc) { return xaGtypLitArgs(args_orig, arg_vals, iptypes, env, state, dyn, nil) }; return alCons(arg_vals, dyn) }()
@@ -1232,6 +1233,8 @@ func xaGtypApcvPlain(hn any, args_orig any, arg_vals any, env any, state any, dy
 		if (alTruthy(hasf) && (argc == par) && ((fnent == nil) || (alAt(fnent, 4) == nil))) {
 			la := func() any { if ((fnent == nil) || alTruthy(alAt(fnent, 3))) { return xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, nil) }; return alCons(arg_vals, dyn) }()
 			return xaGtypChkArgPairs(hn, alHead(la), ptypes, state, alTail(la))
+		} else if ((hasf == nil) || (argc == par)) {
+			return xaGtypChkAnyArgs(hn, arg_vals, state, dyn)
 		} else {
 			return dyn
 		}
@@ -1486,7 +1489,20 @@ func xaGtypApcvFastBi(hn any, argc any, arg_vals any, state any) any {
 				t0 := nth(0, arg_vals)
 				t1 := nth(1, arg_vals)
 				if (((t0 == nil) || alEqual(t0, "i64")) && ((t1 == nil) || alEqual(t1, "i64"))) {
-					if alTruthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr")) {
+					if alTruthy(xaStrIn(
+						hn,
+						"fx+",
+						"fx-",
+						"fx*",
+						"fx/",
+						"fxmod",
+						"fxand",
+						"fxor",
+						"fxxor",
+						"fxshl",
+						"fxshr",
+						"fxmulhi",
+					)) {
 						return "i64"
 					} else if alTruthy(xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=")) {
 						return "bool"

@@ -694,7 +694,11 @@ function xaGtypOrFilterMay(bn, ms, acc) {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterMay(bn, tail(ms), (al_truthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(head(ms)))) ? cons(head(ms), acc) : acc));
+    return xaGtypOrFilterMay(bn, tail(ms), (
+      al_truthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(head(ms))))
+        ? cons(xaGtypOrRefineMem(bn, head(ms)), acc)
+        : acc
+    ));
   }
 }
 
@@ -925,7 +929,6 @@ function xaGtypNarrowPredType(bn, cur, truth) {
         (al_equal(bn, "f64p") && al_equal(inner, "f64")) ||
         (al_equal(bn, "numberp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
         (al_equal(bn, "integerp") && (al_equal(inner, "i64") || al_equal(inner, "int"))) ||
-        (al_equal(bn, "fixnump") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||

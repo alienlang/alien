@@ -2073,8 +2073,8 @@
            (nb-acc (cdr br))
            (jit1 (or jit-p
                      (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn4))
-                     (xa-air-rt-any-jit-ref-p fn-refs)
-                     (and (not (eq nb-acc bclo-acc)) (xa-air-rt-any-jit-ref-p nb-acc))))
+                     (xa-air-m4b-any-full-runtime-ref-p fn-refs)
+                     (and (not (eq nb-acc bclo-acc)) (xa-air-m4b-any-full-runtime-ref-p nb-acc))))
            (rr (if jit1
                  (cons rt-seen rt-acc)
                  (xa-be-a64-dedup-refs-loop fn-refs rt-seen rt-acc)))
@@ -2131,7 +2131,7 @@
              (b2 (if jit0 b1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl (car b1) (cdr b1))))
              (b3 (if jit0 b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos mf) bclo-tbl (car b2) (cdr b2))))
              (bclo-refs (if jit0 nil (reverse (cdr b3))))
-             (uses-jit-p (or jit0 (xa-air-rt-any-jit-ref-p bclo-refs)))
+             (uses-jit-p (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclo-refs)))
              (u-refs (if uses-jit-p nil rt-refs)))
         (xa-air-ok (list chunk mf u-refs bclo-refs uses-jit-p))))))
 

@@ -283,7 +283,9 @@ static void rt_gemm_epi_run_block_tiled(const RtGemmEpiPoolCtx *c,
         int64_t mb1 = mb + mb_step;
         if (mb1 > m1) mb1 = m1;
 #if defined(__AVX512F__)
-        if (rt_gemm2_f32_covers(c->M, c->N, c->K, c->trans_a, c->trans_b))
+        if (!c->trans_a && c->trans_b && c->M >= 2 && c->M <= 8 && mb1 - mb >= 2 && mb1 - mb <= 8)
+            rt_gemm_f32_transb_small_m_avx512(c->A, c->B, c->C, c->N, c->K, mb, mb1, n0, n1);
+        else if (rt_gemm2_f32_covers(c->M, c->N, c->K, c->trans_a, c->trans_b))
             rt_gemm2_f32_tile(c->A, c->B, NULL, c->C, c->M, c->N, c->K,
                               c->trans_a, c->trans_b, mb, mb1, n0, n1);
         else
@@ -406,9 +408,11 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
     }
 
     double work = (double)M * (double)N * (double)K;
-    if (work >= RT_GEMM_POOL_MIN_WORK) {
+    bool small_tb = !trans_a && trans_b && M >= 2 && M <= 8;
+    double min_work = small_tb ? 524288.0 : RT_GEMM_POOL_MIN_WORK;
+    if (work >= min_work) {
 #if defined(__AVX512F__)
-        if (rt_gemm2_f32_covers(M, N, K, trans_a, trans_b)) {
+        if (!small_tb && rt_gemm2_f32_covers(M, N, K, trans_a, trans_b)) {
             int nt = rt_gemm2_threads(st);
             RtGemmEpi2Ctx e2;
             e2.epi = &gctx;

@@ -225,7 +225,7 @@
         "rt_pool_fut_lock" "rt_pool_fut_ring" "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock" "rt_peer_buckets"
         "rt_listen_fd" "rt_listen_port" "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next" "rt_conn_pend"
         "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock" "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation"
-        "rt_shm_tab" "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab" "rt_mmap_tab" "rt_pal_futex_table"))
+        "rt_shm_tab" "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab" "rt_mmap_tab" "rt_uring_tab" "rt_pal_futex_table"))
 
 ;; True when label `lbl` names a runtime data word or static object rather than code, which no direct call or jump may
 ;; target (its bytes are no instructions): the data tables `rt_d_*` (every `'data` declaration of the AIR runtime), the
@@ -548,7 +548,7 @@
                 (fxor u0 (xav-bit (nth 1 ins))))
                (t u0)))
          (fx1 (cond
-                ((and (fx= op 34) (fx= (nth 2 ins) 3))
+                ((and (fx= op 34) (or (fx>= (fxand (nth 2 ins) 63) 3) (xav-amir-fx-has-p aux (nth 1 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 4) (equal (mod (nth 2 ins) 8) 0))
                  (fxor fx0 (xav-bit (nth 1 ins))))
@@ -556,7 +556,7 @@
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (fx= op 77) (equal (nth 3 ins) 8))
+                ((and (fx= op 77) (or (equal (mod (nth 3 ins) 8) 0) (xav-amir-fx-has-p aux (nth 2 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 1) (xav-amir-fx-has-p aux (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
@@ -577,6 +577,10 @@
                 ((and (or (fx= op 11) (fx= op 12)) (fx= (fxand (nth 2 ins) 7) 0) (xav-amir-fx-has-p aux (nth 1 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 14) (fx= (fxand (nth 3 ins) 7) 0) (xav-amir-fx-has-p aux (nth 2 ins)))
+                 (fxor fx0 (xav-bit (nth 1 ins))))
+                ;; lea-sib (148 d base idx scale disp) keeps a proven fixnum when base is proven fx, disp%8==0, and scale==3 or idx is proven fx.
+                ((and (fx= op 148) (fx= (fxand (nth 5 ins) 7) 0) (xav-amir-fx-has-p aux (nth 2 ins))
+                      (or (fx= (nth 4 ins) 3) (xav-amir-fx-has-p aux (nth 3 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 12) (fx= (nth 2 ins) 8) (not (null prev-ins))
                       (fx= (car prev-ins) 35) (fx= (nth 1 prev-ins) (nth 1 ins)) (fx= (nth 2 prev-ins) 8)
@@ -915,13 +919,16 @@
            (let ((roff (fx+ (fx+ be off) 8)))
              (values vk (xav-amir-taint-store-range roff (fx+ roff 2) rslots) nfx))
            (values vk rslots nfx))))
-      ;; R5 lea-sib (148 dst base idx scale disp): sticky raw + rejects nfx (nil/ptr) + untagged disp%8 != 0 -> 'raw (2)
+      ;; R5 lea-sib (148 dst base idx scale disp): scale==3 shifts idx left by 3 (tag-0 fixnum, equivalent to shl idx, 3 + add);
+      ;; otherwise sticky raw + rejects nfx (nil/ptr) + untagged disp%8 != 0 -> 'raw (2)
       ((148)
-       (let* ((dst (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (disp (nth 5 ins))
-              (bk (xav-vk-get vk base)) (ik (xav-vk-get vk idx))
+       (let* ((dst (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (scale (nth 4 ins)) (disp (nth 5 ins))
+              (bk (xav-vk-get vk base))
+              (ik (if (fx= scale 3) 1 (xav-vk-get vk idx)))
+              (infx (if (fx= scale 3) nil (xav-nfx-p nfx idx)))
               (k (cond
                    ((or (fx= bk 2) (fx= ik 2)
-                        (xav-nfx-p nfx base) (xav-nfx-p nfx idx)
+                        (xav-nfx-p nfx base) infx
                         (not (fx= (fxand disp 7) 0)))
                     2)
                    ((and (fx= bk 1) (fx= ik 1)) 1)

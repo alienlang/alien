@@ -1026,9 +1026,9 @@
             lead-fmt
             (cat lead-fmt " (" (string-join d1 ", ") ")"))))))
 
-  ;; Formats an http_ka table cell with throughput req/s, p50/p99 us latency, and server VmHWM.
-  (def- conc-http-cell (conc lkey best-rps)
-    (let* ((res (get-conc-result conc "http_ka" lkey))
+  ;; Formats an http_ka or http_ka_varied (wkey) table cell with throughput req/s, p50/p99 us latency, and server VmHWM.
+  (def- conc-http-cell (conc wkey lkey best-rps)
+    (let* ((res (get-conc-result conc wkey lkey))
            (rps (valid-pos-float (jget-raw res "req_per_sec")))
            (p50 (valid-pos-float (jget-raw res "p50_us")))
            (p99 (valid-pos-float (jget-raw res "p99_us")))
@@ -1054,7 +1054,21 @@
         (cat (fmt0 r) "x")
         (cat (fmt2 r) "x"))))
 
-  ;; Builds the CONCURRENCY_TABLE Markdown block covering all 5 ACR workloads and checksums across 6 languages.
+  ;; Highest positive req/s of workload wkey across the six languages.
+  (def- conc-http-best (conc wkey)
+    (conc-max-pos (lmap (lambda (l) (get-conc-float conc wkey l "req_per_sec")) (list "alien" "go" "erl" "node" "c" "rust"))))
+
+  ;; The http_ka_varied row (each request carries a unique X-Request-Id), or nil for results files without it.
+  (def- conc-http-varied-rows (conc langs ht-c ht-r ht-tot)
+    (if (= (map-len (get-conc-result conc "http_ka_varied" "alien")) 0)
+      nil
+      (let ((best (conc-http-best conc "http_ka_varied")))
+        (list (md-row (cons (cat "`http_ka_varied` (`" (str ht-c) "x" (str ht-r) "` = `" (s/fmt-commas ht-tot)
+                                 "` reqs, unique `X-Request-Id`)")
+                        (cons "req/s (`p50` / `p99` us, server VmHWM)"
+                          (lmap (lambda (l) (conc-http-cell conc "http_ka_varied" l best)) langs))))))))
+
+  ;; Builds the CONCURRENCY_TABLE Markdown block covering all ACR workloads and checksums across 6 languages.
   (def build-concurrency-table (conc)
     (let* ((meta (j/jget-map conc "meta" (map)))
            (workers-v (valid-nonneg-int (jget-raw meta "workers")))
@@ -1109,16 +1123,11 @@
                             (get-conc-float conc "churn" "node" "us_per_actor")
                             (get-conc-float conc "churn" "c" "us_per_actor")
                             (get-conc-float conc "churn" "rust" "us_per_actor"))))
-           (ht-best (conc-max-pos
-                      (list (get-conc-float conc "http_ka" "alien" "req_per_sec")
-                            (get-conc-float conc "http_ka" "go" "req_per_sec")
-                            (get-conc-float conc "http_ka" "erl" "req_per_sec")
-                            (get-conc-float conc "http_ka" "node" "req_per_sec")
-                            (get-conc-float conc "http_ka" "c" "req_per_sec")
-                            (get-conc-float conc "http_ka" "rust" "req_per_sec"))))
+           (ht-best (conc-http-best conc "http_ka"))
            (conc-langs (list "alien" "go" "erl" "node" "c" "rust"))
            (rows
-             (list
+             (append
+              (list
                (cat "| Workload | Metric | **Alien ACR** | " go-hdr " | " erl-hdr
                     " | " node-hdr " | C (`pthreads`/`epoll`) | Rust (`std`) |")
                "|---|---|---:|---:|---:|---:|---:|---:|"
@@ -1136,7 +1145,8 @@
                            (lmap (lambda (l) (conc-lat-cell conc "churn" l "us_per_actor" 2 ch-best)) conc-langs))))
                (md-row (cons (cat "`http_ka` (`" (str ht-c) "x" (str ht-r) "` = `" (s/fmt-commas ht-tot) "` reqs)")
                          (cons "req/s (`p50` / `p99` us, server VmHWM)"
-                           (lmap (lambda (l) (conc-http-cell conc l ht-best)) conc-langs))))))
+                           (lmap (lambda (l) (conc-http-cell conc "http_ka" l ht-best)) conc-langs)))))
+              (conc-http-varied-rows conc conc-langs ht-c ht-r ht-tot)))
            (pp-chk (get-conc-param-int conc "pingpong" "expected_checksum" 0))
            (rg-chk (get-conc-param-int conc "ring" "expected_checksum" 0))
            (fg-chk (get-conc-param-int conc "fanout" "expected_green_checksum" 0))

@@ -563,22 +563,26 @@ def xae_t12_reject_quoted_key(k):
     return xae_raise(("Type error: case key " + xae_format_sexp(k) + " never matches a symbol (case keys are unevaluated datums); write the bare key (" + ("sym" if (nm is None) else nm) + ")"))
 
 # Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
-# duplicates, whether they repeat across arms or inside one arm's key list.
-def xae_t12_chk_case_keys(keys, mems, seen):
+# duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+# singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+# and repeated keys.
+def xae_t12_chk_case_keys(keys, mems, seen, open):
     if (not pairp(keys)):
         return True
     else:
         k = head(keys)
         if al_truthy(xae_t12_quote_type_p(k)):
             return xae_t12_reject_quoted_key(k)
+        elif (al_truthy(open) and (not (symbolp(k) and (not (k is None))))):
+            return xae_t12_chk_case_keys(tail(keys), mems, seen, open)
         elif (not (symbolp(k) and (not (k is None)))):
             return xae_raise(("Type error: unreachable case arm key " + xae_format_sexp(k) + ": not a member of " + xae_t12_mems_name(mems, "")))
-        elif (not al_truthy(xae_t12_mem_p(string_downcase(str(k)), mems))):
-            return xae_raise(("Type error: unreachable case arm key '" + string_downcase(str(k)) + ": not a member of " + xae_t12_mems_name(mems, "")))
         elif (string_downcase(str(k)) in seen):
             return xae_raise(("Type error: duplicate case arm key '" + string_downcase(str(k))))
+        elif ((not al_truthy(open)) and (not al_truthy(xae_t12_mem_p(string_downcase(str(k)), mems)))):
+            return xae_raise(("Type error: unreachable case arm key '" + string_downcase(str(k)) + ": not a member of " + xae_t12_mems_name(mems, "")))
         else:
-            return xae_t12_chk_case_keys(tail(keys), mems, map_put(seen, string_downcase(str(k)), True))
+            return xae_t12_chk_case_keys(tail(keys), mems, map_put(seen, string_downcase(str(k)), True), open)
 
 # Lowercase names of the collected `case` keys, for the coverage comparison against the union's members.
 def xae_t12_key_names(keys, acc):
@@ -588,10 +592,11 @@ def xae_t12_key_names(keys, acc):
         return xae_t12_key_names(tail(keys), cons(string_downcase(str(head(keys))), acc))
 
 # Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-# absorbs the remaining members.
+# absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+# (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
 def xae_t12_chk_case_arms(mems, cls):
     keys, dflt = xae_t12_case_keys(cls, None, None)
-    xae_t12_chk_case_keys(keys, mems, {})
+    xae_t12_chk_case_keys(keys, mems, {}, (al_bool((not pairp(tail(mems)))) if al_truthy(dflt) else None))
     if al_truthy(dflt):
         return True
     else:

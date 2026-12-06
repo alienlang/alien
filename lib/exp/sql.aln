@@ -318,6 +318,10 @@
       ((SqlInt _n) t)
       (_ nil)))
 
+  ;; Integer value of a boxed rowid, which (unlike a fixnum for sql-int) spans the full signed 64-bit range.
+  (def- sql-int-of ((n Int64)) -> SqlValue
+    (SqlInt n))
+
   ;; Keys of a row of values.
   (def- row-key ((vs (list SqlValue)) (acc (list SqlValue))) -> (list SqlValue)
     (if (null vs) (reverse acc) (row-key (cdr vs) (cons (vkey (car vs)) acc))))
@@ -459,7 +463,7 @@
                    (tb (if (has tabs key) (get tabs key) (fail (cat "no such table: " table-name)))))
               (if (fx> (fx+ (table-live tb) (len rows)) mr)
                 (fail "bulk insert would exceed max-rows limit")
-                (let ((tb2 (bulk-insert-rows null-p vkey sql-int-p to-int int64-v make-int64 sql-int apply-col-aff tb rows)))
+                (let ((tb2 (bulk-insert-rows null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of apply-col-aff tb rows)))
                   (res/Ok (SqlDb (Schema (put tabs key tb2) ixs) snap mr md)))))))))))
 
   ;; Cached lowercased column-name set of a table in O(1).
@@ -1618,7 +1622,7 @@
   (def- insert-all ((tb (Table SqlValue Int64)) (pos (list i64)) (rows (list (vec SqlValue))) (env Ctx)) -> (Table SqlValue Int64)
     (if (null rows)
       tb
-      (insert-all (table-insert null-p vkey sql-int-p to-int int64-v make-int64 sql-int tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
+      (insert-all (table-insert null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
 
   ;; Name-resolution scope of a single table in O(1) via cached RelMeta (UPDATE and DELETE, honoring an alias).
   (def- table-scope ((tb (Table SqlValue Int64)) (aliased bool) (alias str)) -> (list Source)

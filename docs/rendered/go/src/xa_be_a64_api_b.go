@@ -3848,9 +3848,9 @@ func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, pr
 					xaAirRtJitFnNameP(xaAirFnName(afn4)),
 					func() any {
 						return alOr(
-							xaAirRtAnyJitRefP(fnRefs),
+							xaAirM4bAnyFullRuntimeRefP(fnRefs),
 							func() any {
-								return alAnd((!(alEq(nbAcc, bcloAcc))), func() any { return xaAirRtAnyJitRefP(nbAcc) })
+								return alAnd((!(alEq(nbAcc, bcloAcc))), func() any { return xaAirM4bAnyFullRuntimeRefP(nbAcc) })
 							},
 						)
 					},
@@ -3951,7 +3951,7 @@ func xaBeA64ParFusedChunk(task any) any {
 		b2 := func() any { if alTruthy(jit0) { return b1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, alHead(b1), alTail(b1)) }()
 		b3 := func() any { if alTruthy(jit0) { return b2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, alHead(b2), alTail(b2)) }()
 		bcloRefs := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
-		usesJitP := alOr(jit0, func() any { return xaAirRtAnyJitRefP(bcloRefs) })
+		usesJitP := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bcloRefs) })
 		uRefs := func() any { if alTruthy(usesJitP) { return nil }; return rtRefs }()
 		return xaAirOk([]any{chunk, mf, uRefs, bcloRefs, usesJitP})
 	}

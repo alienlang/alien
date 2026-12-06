@@ -1170,25 +1170,26 @@ xa_gtyp_apcv_mono(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, Ft
             Iptypes = al_at(Mono, 1),
             Dyn2 = case al_truthy(al_at(Mono, 5)) of
                 true ->
+                    Dyn2a = xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn),
                     _Sl = case al_truthy(al_at(State, 10)) of
-                        true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn);
+                        true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn2a);
                         false -> true
                     end,
-                    Dyn;
+                    Dyn2a;
                 false ->
                     Hasc = al_at(Mono, 4),
                     La = case al_truthy(Hasc) of
                         true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Iptypes, Env, State, Dyn, nil);
                         false -> al_cons(ArgVals, Dyn)
                     end,
-                    Dyn2a = xa_gtyp_chk_arg_pairs(Hn, al_car(La), Iptypes, State, al_cdr(La)),
+                    Dyn2a_1 = xa_gtyp_chk_arg_pairs(Hn, al_car(La), Iptypes, State, al_cdr(La)),
                     _Sl_1 = case al_truthy(al_at(State, 10)) of
-                        true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn2a);
+                        true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Iptypes, State, Dyn2a_1);
                         false -> true
                     end,
                     case al_truthy(Hasc) of
-                        true -> xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Iptypes, Env, State, Dyn2a);
-                        false -> Dyn2a
+                        true -> xa_gtyp_refine_lambda_args(Hn, ArgsOrig, ArgVals, Iptypes, Env, State, Dyn2a_1);
+                        false -> Dyn2a_1
                     end
             end,
             case al_truthy(al_at(Mono, 2)) of
@@ -1251,13 +1252,15 @@ xa_gtyp_apcv_plain(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, F
     Dyn1 = case (al_truthy(Hasf) andalso
         (Argc =:= Par) andalso
         ((Fnent =:= nil orelse Fnent =:= []) orelse al_null(al_at(Fnent, 4)))) of
-        true ->
-            La = case ((Fnent =:= nil orelse Fnent =:= []) orelse al_truthy(al_at(Fnent, 3))) of
-                true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Ptypes, Env, State, Dyn, nil);
-                false -> al_cons(ArgVals, Dyn)
-            end,
-            xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La));
-        false -> Dyn
+        true -> La = case ((Fnent =:= nil orelse Fnent =:= []) orelse al_truthy(al_at(Fnent, 3))) of
+            true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Ptypes, Env, State, Dyn, nil);
+            false -> al_cons(ArgVals, Dyn)
+        end,
+        xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La));
+        false -> case ((Hasf =:= nil orelse Hasf =:= []) orelse (Argc =:= Par)) of
+            true -> xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn);
+            false -> Dyn
+        end
     end,
     case al_truthy(xa_gtyp_widened_p(Grhit)) of
         true -> al_cons(nil, Dyn1);
@@ -1538,7 +1541,20 @@ xa_gtyp_apcv_fast_bi(Hn, Argc, ArgVals, State) ->
                         case (((T0_2 =:= nil orelse T0_2 =:= []) orelse (T0_2 =:= "i64")) andalso
                             ((T1_2 =:= nil orelse T1_2 =:= []) orelse (T1_2 =:= "i64"))) of
                             true ->
-                                case al_truthy(xa_str_in(Hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr")) of
+                                case al_truthy(xa_str_in(
+                                    Hn,
+                                    "fx+",
+                                    "fx-",
+                                    "fx*",
+                                    "fx/",
+                                    "fxmod",
+                                    "fxand",
+                                    "fxor",
+                                    "fxxor",
+                                    "fxshl",
+                                    "fxshr",
+                                    "fxmulhi"
+                                )) of
                                     true -> "i64";
                                     false -> case al_truthy(xa_str_in(Hn, "fx=", "fx<", "fx>", "fx<=", "fx>=")) of
                                         true -> "bool";

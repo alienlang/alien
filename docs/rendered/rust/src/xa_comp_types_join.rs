@@ -644,7 +644,7 @@ pub fn xa_gtyp_or_filter_may(bn: Val, ms: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         xa_gtyp_or_filter_may(bn, tail(ms), if al_truthy(&(xa_gtyp_pred_kind_may_p(bn, xa_gtyp_member_kind(head(ms))))) {
-            cons(head(ms), acc)
+            cons(xa_gtyp_or_refine_mem(bn, head(ms)), acc)
         } else {
             acc
         })
@@ -862,7 +862,6 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val) -> Val {
                 ((bn == "f64p") && (inner == "f64")) ||
                 ((bn == "numberp") && ((inner == "i64") || (inner == "int"))) ||
                 ((bn == "integerp") && ((inner == "i64") || (inner == "int"))) ||
-                ((bn == "fixnump") && (inner == "i64")) ||
                 ((bn == "symbolp") && (inner == "sym")) ||
                 ((bn == "slicep") && (inner == "slice")) ||
                 ((bn == "strbufp") && (inner == "strbuf")) ||

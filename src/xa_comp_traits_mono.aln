@@ -1492,6 +1492,12 @@
           (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k seen))) acc)
           acc)))))
 
+;; Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
+;; templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+(def xa-tr-own-ks-cons (nm own acc)
+  (let ((acc1 (cons (cons nm own) acc)))
+    (if (xa-tr-bimpl-name-p nm) (cons (cons (xa-tr-chk-name nm) own) acc1) acc1)))
+
 ;; The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 ;; `io:` keys of the trait table.
 (def xa-tr-own-ks (ks ctx acc)
@@ -1500,7 +1506,7 @@
     (let ((k (car ks)))
       (xa-tr-own-ks (cdr ks) ctx
         (if (and (> (len k) 3) (equal (sub k 0 3) "io:"))
-          (cons (cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx))) acc)
+          (xa-tr-own-ks-cons (sub k 3 (len k)) (cdr (xa-avl-get k ctx)) acc)
           acc)))))
 
 ;; Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
