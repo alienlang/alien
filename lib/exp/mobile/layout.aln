@@ -215,10 +215,12 @@
 
   ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A node below
   ;; depth AM_MAX_TREE_DEPTH (roots are depth 1) and a LAZY_LIST at or below a materialized lazy row (in-row)
-  ;; are INVALID, as in am_layout.c lay_fill, so rows never nest lists.
+  ;; are INVALID, as in am_layout.c lay_fill, so rows never nest lists; so is a style am_rt_mk_vnode rejects,
+  ;; before any of its sizes reach measurement or the flex solver.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
       ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-INVALID)))
+      ((not (ui/style-ok? (ui/vnode-style n))) (res/Err (p/AM-ERR-INVALID)))
       ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
                        (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
        (res/Err (p/AM-ERR-INVALID)))

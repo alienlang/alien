@@ -39,6 +39,7 @@
           vnode-with-props-i32 vnode-with-props-str vnode-with-binds
           vnode-with-children vnode-with-scroll-spec
           vnode-get-i32 vnode-get-str vnode-get-field-id vnode-get-list-id
+          style-ok? vnode-shape-err
           make-present-entry make-view-tree)
 
   ;; ---------------------------------------------------------------------------
@@ -602,6 +603,121 @@
         ((res/None) 0)
         ((res/Some sp) (LazySpec-list-id sp)))
       0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; am_rt_mk_vnode shape admission (the profile-independent construction rules)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff lo <= v <= hi.
+  (def- in-range? ((v i64) (lo i64) (hi i64)) -> bool
+    (and (>= v lo) (<= v hi)))
+
+  ;; True iff every Style field is in the range am_vm.c vn_parse_style admits (else the node is INVALID): sizes in
+  ;; [0, 2^29-1] (AM_Q4_COORD_MAX), with -1 (auto) also allowed for w, h and basis, flex weights in [0, 4096],
+  ;; align-items 0..3, justify 0..5, and align-self 0..3 or auto (255 as in C, or -1, which layout also accepts).
+  ;; One destructuring match reads every field; the nine plain sizes are in range iff their bitwise OR has no bit
+  ;; at or above bit 29 set.
+  (def style-ok? ((s Style)) -> bool
+    (match s
+      ((Style w h mnw mnh mxw mxh g k b gp pt pr pb pl a j sf)
+       (and (fx= (fxand (fxor (fxor (fxor mnw mnh) (fxor mxw mxh)) (fxor (fxor pt pr) (fxor (fxor pb pl) gp)))
+                        -536870912)
+                 0)
+            (fx>= w -1) (fx<= w 536870911) (fx>= h -1) (fx<= h 536870911) (fx>= b -1) (fx<= b 536870911)
+            (fx>= g 0) (fx<= g 4096) (fx>= k 0) (fx<= k 4096) (fx>= a 0) (fx<= a 3) (fx>= j 0) (fx<= j 5)
+            (or (fx= sf 255) (and (fx>= sf -1) (fx<= sf 3)))))))
+
+  ;; True iff a scalar prop in ps has id pid.
+  (def- has-i32-id? ((ps (list PropI32)) (pid i64)) -> bool
+    (cond
+      ((null ps) nil)
+      ((fx= (PropI32-prop-id (car ps)) pid) t)
+      (t (has-i32-id? (cdr ps) pid))))
+
+  ;; True iff a string prop in ps has id pid.
+  (def- has-str-id? ((ps (list PropStr)) (pid i64)) -> bool
+    (cond
+      ((null ps) nil)
+      ((fx= (PropStr-prop-id (car ps)) pid) t)
+      (t (has-str-id? (cdr ps) pid))))
+
+  ;; True iff a binding in bs with a nonzero handler has event kind ek.
+  (def- has-bind? ((bs (list EventBind)) (ek i64)) -> bool
+    (cond
+      ((null bs) nil)
+      ((and (fx= (EventBind-ev-kind (car bs)) ek) (not (fx= (EventBind-handler-id (car bs)) 0))) t)
+      (t (has-bind? (cdr bs) ek))))
+
+  ;; True iff the scalar prop ids strictly ascend past prev (the order the ui setters keep), so none repeats.
+  (def- i32-ascending? ((ps (list PropI32)) (prev i64)) -> bool
+    (if (null ps) t (let ((id (PropI32-prop-id (car ps)))) (if (fx> id prev) (i32-ascending? (cdr ps) id) nil))))
+
+  ;; True iff the string prop ids strictly ascend past prev, so none repeats.
+  (def- str-ascending? ((ps (list PropStr)) (prev i64)) -> bool
+    (if (null ps) t (let ((id (PropStr-prop-id (car ps)))) (if (fx> id prev) (str-ascending? (cdr ps) id) nil))))
+
+  ;; True iff the bound event kinds strictly ascend past prev, so no kind repeats.
+  (def- binds-ascending? ((bs (list EventBind)) (prev i64)) -> bool
+    (if (null bs) t (let ((e (EventBind-ev-kind (car bs)))) (if (fx> e prev) (binds-ascending? (cdr bs) e) nil))))
+
+  ;; True iff some scalar prop id repeats (quadratic; only for lists out of ascending order).
+  (def- i32-dup? ((ps (list PropI32))) -> bool
+    (cond
+      ((null ps) nil)
+      ((has-i32-id? (cdr ps) (PropI32-prop-id (car ps))) t)
+      (t (i32-dup? (cdr ps)))))
+
+  ;; True iff some string prop id repeats (quadratic; only for lists out of ascending order).
+  (def- str-dup? ((ps (list PropStr))) -> bool
+    (cond
+      ((null ps) nil)
+      ((has-str-id? (cdr ps) (PropStr-prop-id (car ps))) t)
+      (t (str-dup? (cdr ps)))))
+
+  ;; True iff two nonzero-handler bindings share an event kind (handler 0 bindings are skipped, as in C).
+  (def- binds-dup? ((bs (list EventBind))) -> bool
+    (cond
+      ((null bs) nil)
+      ((and (not (fx= (EventBind-handler-id (car bs)) 0)) (has-bind? (cdr bs) (EventBind-ev-kind (car bs)))) t)
+      (t (binds-dup? (cdr bs)))))
+
+  ;; True iff two props share an id or two nonzero-handler bindings share an event kind; am_rt_mk_vnode's
+  ;; insertion sorts reject both. One-element lists and lists in ascending order skip the quadratic scans.
+  (def- dup-ids? ((p32 (list PropI32)) (ps (list PropStr)) (bs (list EventBind))) -> bool
+    (or (and (not (null p32)) (not (null (cdr p32))) (not (i32-ascending? p32 -1)) (i32-dup? p32))
+        (and (not (null ps)) (not (null (cdr ps))) (not (str-ascending? ps -1)) (str-dup? ps))
+        (and (not (null bs)) (not (null (cdr bs))) (not (binds-ascending? bs -1)) (binds-dup? bs))))
+
+  ;; True iff a LAZY_LIST spec fits am_rt_mk_vnode's 7-value extra argument, jump target and sequence included.
+  (def- lazy-spec-ok? ((sp LazySpec)) -> bool
+    (match sp
+      ((LazySpec lid total ih bo mo jt js)
+       (and (in-range? lid 1 4294967295) (in-range? total 0 16777216) (in-range? ih 16 65536)
+            (>= bo 0) (>= mo 0) (<= (+ bo mo) 64) (>= jt 0) (in-range? js 0 4294967295)))))
+
+  ;; True iff the extra specs match kind k: a LAZY_LIST (9) carries a valid LazySpec, only a SCROLL_VIEW (8) may
+  ;; carry a ScrollSpec (target >= 0, u32 sequence), and no other kind carries either.
+  (def- specs-ok? ((k i64) (lz (res/Option LazySpec)) (sc (res/Option ScrollSpec))) -> bool
+    (and (match lz
+           ((res/None) (not (fx= k 9)))
+           ((res/Some sp) (and (fx= k 9) (lazy-spec-ok? sp))))
+         (match sc
+           ((res/None) t)
+           ((res/Some sp) (match sp ((ScrollSpec jt js) (and (fx= k 8) (>= jt 0) (in-range? js 0 4294967295))))))))
+
+  ;; AM_ERR_INVALID if am_rt_mk_vnode would reject the node's shape, else 0: children on a kind other than
+  ;; BOX/VSTACK/HSTACK/ZSTACK/SCROLL_VIEW (kinds 0..3 and 8; LAZY_LIST rows come from render-row) or more than
+  ;; 65,536 (AM_MAX_CHILDREN), more than 16 bindings, a repeated prop id or bound event kind, or an extra spec out
+  ;; of range. C's 64-prop cap needs no check: past 39 admitted ids a longer list repeats or is unadmitted, both
+  ;; INVALID. Style ranges are style-ok?, which layout checks on every node it lays out.
+  (def vnode-shape-err ((n VNode)) -> i64
+    (match n
+      ((VNode k _ _ p32 ps bs cs lz sc)
+       (if (and (or (null cs) (and (or (and (fx>= k 0) (fx<= k 3)) (fx= k 8)) (<= (len cs) 65536)))
+                (or (null bs) (<= (len bs) 16))
+                (not (dup-ids? p32 ps bs)) (specs-ok? k lz sc))
+         0
+         (p/AM-ERR-INVALID)))))
 
   ;; Construct a presentation stack entry.
   (def make-present-entry ((screen-id i64) (root VNode) (pres-kind i64) (title str)) -> PresentEntry

@@ -564,15 +564,16 @@
        (vnode-binds-err profile kind (cdr bs)))
       (t (p/AM-ERR-INVALID))))
 
-  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do: string UTF-8 first, then view kind, props,
-  ;; the mandatory nonzero TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds.
+  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do: string UTF-8 first, then view kind, the node's
+  ;; shape (ui/vnode-shape-err), props, the mandatory nonzero TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds.
   (def- vnode-profile-err ((profile i64) (vn ui/VNode)) -> i64
     (let* ((kind (ui/vnode-kind vn))
            (e0 (vnode-props-utf8-err (ui/vnode-props-str vn)))
            (e1 (cond
                  ((not (= e0 0)) e0)
-                 ((p/am-profile-view-admitted-p profile kind) (vnode-props-i32-err profile kind (ui/vnode-props-i32 vn)))
-                 (t (p/AM-ERR-INVALID))))
+                 ((not (p/am-profile-view-admitted-p profile kind)) (p/AM-ERR-INVALID))
+                 ((not (= (ui/vnode-shape-err vn) 0)) (p/AM-ERR-INVALID))
+                 (t (vnode-props-i32-err profile kind (ui/vnode-props-i32 vn)))))
            (e2 (if (= e1 0) (vnode-props-str-err profile kind (ui/vnode-props-str vn)) e1)))
       (cond
         ((not (= e2 0)) e2)
