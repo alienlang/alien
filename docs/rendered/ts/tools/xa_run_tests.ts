@@ -2765,7 +2765,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_image_scale_test.aln",
     "tests/exp_sqlite_test.aln",
     "tests/exp_sqlite_scale_test.aln",
-    "tests/exp_sqlite_oracle_test.aln"
+    "tests/exp_sqlite_oracle_test.aln",
+    "tests/exp_git_test.aln",
+    "tests/exp_git_scale_test.aln",
+    "tests/exp_git_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -2881,7 +2884,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-snappy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["snappy"]), envS, wd, null),
     xrtCmdJob("exp-parquet-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["parquet"]), envS, wd, null),
     xrtCmdJob("exp-image-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]), envS, wd, null),
-    xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null)
+    xrtCmdJob("exp-sqlite-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sqlite"]), envS, wd, null),
+    xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null)
   ];
 }
 

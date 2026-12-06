@@ -2915,6 +2915,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_sqlite_test.aln",
 		"tests/exp_sqlite_scale_test.aln",
 		"tests/exp_sqlite_oracle_test.aln",
+		"tests/exp_git_test.aln",
+		"tests/exp_git_scale_test.aln",
+		"tests/exp_git_oracle_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3496,6 +3499,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-sqlite-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sqlite"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-git-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"git"}),
 			envS,
 			wd,
 			nil,
