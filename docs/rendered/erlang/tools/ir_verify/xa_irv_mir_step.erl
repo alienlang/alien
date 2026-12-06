@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_amir_step_inst/13, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_bounds_loop/4, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_lbl_insts/3, xav_amir_dup_jtbl_fns/2, xav_amir_dup_lbl_fns/2, xav_amir_dup_lbl_err/1, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_ir_shape_err/4, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_shape_err/1, xav_amir_dump_shape_err/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
+-export([xav_amir_xidx_taint_p/5, xav_amir_step_inst/13, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_bounds_loop/4, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_lbl_insts/3, xav_amir_dup_jtbl_fns/2, xav_amir_dup_lbl_fns/2, xav_amir_dup_lbl_err/1, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_ir_shape_err/4, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_shape_err/1, xav_amir_dump_shape_err/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
 %% Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
 %% and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
@@ -55,6 +55,33 @@ xav_amir_step_fpm_fast(Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLb
                     true -> maps:remove(39, Fpm0);
                     false -> Fpm0
                 end
+            end
+    end.
+
+%% True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+%% code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+%% no mark follows (op 95's XMM escape checks, for an unknown offset).
+% -spec xav_amir_xidx_taint_p(xai_fp_map(), integer(), boolean(), integer(), integer()) -> boolean().
+xav_amir_xidx_taint_p(Fpm, Rsp, Framed, B, I) ->
+    case (not al_null(xav_fp_base_ea(B, Rsp, Framed, Fpm))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_null(xav_fp_base_ea(I, Rsp, Framed, Fpm))) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not al_null(xav_fpm_tc_prov(Fpm, B))) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (not al_null(xav_fpm_tc_prov(Fpm, I))) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case xav_amir_llbl_reg_p(Fpm, B) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            xav_amir_llbl_reg_p(Fpm, I)
+                                    end
+                            end
+                    end
             end
     end.
 
@@ -161,72 +188,76 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                                     (al_truthy(xav_amir_llbl_reg_p(Fpm, Base)) orelse
                                         al_truthy(xav_tc_handler_load_p(xav_fpm_tc_prov(Fpm, Base), Disp, Width)))) of
                                     true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": local code label escapes into an XMM register")};
-                                    false -> case (al_truthy(IsSibWr) andalso (not (Be =:= nil orelse Be =:= []))) of
-                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store via " ++ xav_reg_name(Base))};
-                                        false -> case (al_truthy(IsSibWr) andalso (not al_null(xav_fp_base_ea(xav_i2(Ins), Rsp, Framed, Fpm)))) of
-                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store with frame-derived index")};
-                                            false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(Fb) andalso (Fea < Rsp)) of
-                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed access [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] below rsp")};
-                                                false -> case (al_truthy(IsBd) andalso
-                                                    (not al_truthy(Framed)) andalso
-                                                    al_truthy(IsWr) andalso
-                                                    al_truthy(Fb) andalso
-                                                    al_truthy(case al_truthy(RbpSaved) of
-                                                        true -> (al_wrap((Fea + Width)) > -8);
-                                                        false -> (al_wrap((Fea + Width)) > 0)
-                                                    end)) of
-                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write overlaps saved rbp/caller frame")};
-                                                    false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
-                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller [rbp+" ++ al_str(Disp) ++ "]")};
-                                                        false -> case (al_truthy(IsWr) andalso (Be =:= raw)) of
-                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": store through frame-derived address of unknown offset")};
-                                                            false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(Fb) andalso (Fea < Rsp)) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame access below current rsp")};
-                                                                false -> case (al_truthy(IsBd) andalso
-                                                                    al_truthy(Framed) andalso
-                                                                    al_truthy(IsWr) andalso
-                                                                    al_truthy(Fb) andalso
-                                                                    (RbpEnd > -8)) of
-                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)")};
+                                    false -> case (((Op =:= 196) orelse (Op =:= 197)) andalso
+                                        al_truthy(xav_amir_xidx_taint_p(Fpm, Rsp, Framed, xav_i2(Ins), xav_i3(Ins)))) of
+                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame, thread-context or code-label word escapes into an XMM register")};
+                                        false -> case (al_truthy(IsSibWr) andalso (not (Be =:= nil orelse Be =:= []))) of
+                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store via " ++ xav_reg_name(Base))};
+                                            false -> case (al_truthy(IsSibWr) andalso (not al_null(xav_fp_base_ea(xav_i2(Ins), Rsp, Framed, Fpm)))) of
+                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store with frame-derived index")};
+                                                false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(Fb) andalso (Fea < Rsp)) of
+                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed access [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] below rsp")};
+                                                    false -> case (al_truthy(IsBd) andalso
+                                                        (not al_truthy(Framed)) andalso
+                                                        al_truthy(IsWr) andalso
+                                                        al_truthy(Fb) andalso
+                                                        al_truthy(case al_truthy(RbpSaved) of
+                                                            true -> (al_wrap((Fea + Width)) > -8);
+                                                            false -> (al_wrap((Fea + Width)) > 0)
+                                                        end)) of
+                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write overlaps saved rbp/caller frame")};
+                                                        false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
+                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller [rbp+" ++ al_str(Disp) ++ "]")};
+                                                            false -> case (al_truthy(IsWr) andalso (Be =:= raw)) of
+                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": store through frame-derived address of unknown offset")};
+                                                                false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(Fb) andalso (Fea < Rsp)) of
+                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame access below current rsp")};
                                                                     false -> case (al_truthy(IsBd) andalso
                                                                         al_truthy(Framed) andalso
                                                                         al_truthy(IsWr) andalso
                                                                         al_truthy(Fb) andalso
-                                                                        (not al_truthy(IsUncountedCsSave)) andalso
-                                                                        al_truthy(xav_amir_soffs_overlap_p(Soffs, RbpOff, RbpEnd))) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overwrites saved callee-saved register slot")};
+                                                                        (RbpEnd > -8)) of
+                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)")};
                                                                         false -> case (al_truthy(IsBd) andalso
                                                                             al_truthy(Framed) andalso
-                                                                            al_truthy(HasPushi) andalso
-                                                                            al_truthy(IsFlt) andalso
+                                                                            al_truthy(IsWr) andalso
                                                                             al_truthy(Fb) andalso
-                                                                            (Nhi > 0) andalso
-                                                                            (RbpOff < -8) andalso
-                                                                            (RbpEnd > GcHi)) of
-                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")};
-                                                                            false -> xav_amir_step_regs(
-                                                                                Ins,
-                                                                                PrevIns,
-                                                                                PrevVk,
-                                                                                PrevAux,
-                                                                                PrevNfx,
-                                                                                St,
-                                                                                FnName,
-                                                                                Idx,
-                                                                                MetaNgc,
-                                                                                IsJtblLast,
-                                                                                L2b,
-                                                                                RtTbls,
-                                                                                CodeLbls,
-                                                                                Rmask,
-                                                                                Wmask,
-                                                                                (Mkind bor (al_wrap((Base bsl 4)) bor (al_wrap((Width bsl 10)) bor case al_truthy(IsUncountedCsSave) of
-                                                                                    true -> 65536;
-                                                                                    false -> 0
-                                                                                end))),
-                                                                                Disp,
-                                                                                Be
-                                                                            )
+                                                                            (not al_truthy(IsUncountedCsSave)) andalso
+                                                                            al_truthy(xav_amir_soffs_overlap_p(Soffs, RbpOff, RbpEnd))) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overwrites saved callee-saved register slot")};
+                                                                            false -> case (al_truthy(IsBd) andalso
+                                                                                al_truthy(Framed) andalso
+                                                                                al_truthy(HasPushi) andalso
+                                                                                al_truthy(IsFlt) andalso
+                                                                                al_truthy(Fb) andalso
+                                                                                (Nhi > 0) andalso
+                                                                                (RbpOff < -8) andalso
+                                                                                (RbpEnd > GcHi)) of
+                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")};
+                                                                                false -> xav_amir_step_regs(
+                                                                                    Ins,
+                                                                                    PrevIns,
+                                                                                    PrevVk,
+                                                                                    PrevAux,
+                                                                                    PrevNfx,
+                                                                                    St,
+                                                                                    FnName,
+                                                                                    Idx,
+                                                                                    MetaNgc,
+                                                                                    IsJtblLast,
+                                                                                    L2b,
+                                                                                    RtTbls,
+                                                                                    CodeLbls,
+                                                                                    Rmask,
+                                                                                    Wmask,
+                                                                                    (Mkind bor (al_wrap((Base bsl 4)) bor (al_wrap((Width bsl 10)) bor case al_truthy(IsUncountedCsSave) of
+                                                                                        true -> 65536;
+                                                                                        false -> 0
+                                                                                    end))),
+                                                                                    Disp,
+                                                                                    Be
+                                                                                )
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -2331,7 +2362,7 @@ xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx) ->
                 end;
             false -> ""
         end;
-        false -> case ((Op =:= 187) andalso
+        false -> case (((Op =:= 187) orelse (Op =:= 196) orelse (Op =:= 197)) andalso
             (not (Lrip =:= nil orelse Lrip =:= [])) andalso
             (al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i2(Ins))) orelse
                 al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i3(Ins))))) of
@@ -3466,7 +3497,7 @@ xav_amir_jtbls_shape_err(Jtbls, FnName) ->
 
 %% AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 %% nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-%% instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+%% instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 xav_amir_shape_err(Fents) ->
     case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> nil;
@@ -3485,7 +3516,7 @@ xav_amir_shape_err(Fents) ->
                 true -> nil;
                 false -> case (not (is_number(Ngc) andalso (Ngc >= 0) andalso (Ngc =< 2147483647))) of
                     true -> (al_str(al_nth(0, Fe)) ++ ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " ++ al_str(Ngc));
-                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 195),
+                    false -> Ie = xav_ir_shape_err(al_nth(4, Fe), 0, al_str(al_nth(0, Fe)), 197),
                     case (not (Ie =:= nil orelse Ie =:= [])) of
                         true -> Ie;
                         false -> case (Flen =:= 6) of

@@ -1180,6 +1180,11 @@ function xavInstRwMasks(ins) {
     {
       return [xavBitm(xavI2(ins)), 0n, 0n, xavBitm(xavI1(ins))];
     }
+    case 196n:
+    case 197n:
+    {
+      return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), 0n, 0n, xavBitm(xavI1(ins))];
+    }
     case 180n:
     {
       return [0n, 0n, 0n, xavBitm(xavI1(ins))];
@@ -1617,6 +1622,14 @@ function xavMemAccessInfo(ins) {
     case 187n:
     {
       return [6n, xavI2(ins), 0n, 8n];
+    }
+    case 196n:
+    {
+      return [6n, xavI2(ins), 0n, 8n];
+    }
+    case 197n:
+    {
+      return [6n, xavI2(ins), 0n, 4n];
     }
     case 120n:
     {
@@ -2411,6 +2424,8 @@ function xavGprWriteSuperset(ins) {
     case 193n:
     case 194n:
     case 195n:
+    case 196n:
+    case 197n:
     {
       return 0n;
     }

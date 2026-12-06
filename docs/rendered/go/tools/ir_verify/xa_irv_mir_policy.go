@@ -2263,7 +2263,13 @@ func xavAmirClobSlotErr(ins []any, mkind int64, base int64, disp int64, width in
 	if (!alTruthy(framed)) {
 		return ""
 	} else if ((mkind == 6) || (mkind == 7)) {
-		if (xavFpBaseEa(base, rsp, framed, fpm) == nil) {
+		if ((xavFpBaseEa(base, rsp, framed, fpm) == nil) &&
+			(xavFpBaseEa(
+				func() any { if (mkind == 6) { return xavI3(ins) }; return xavI2(ins) }(),
+				rsp,
+				framed,
+				fpm,
+			) == nil)) {
 			return ""
 		} else {
 			return "SIB access through a frame address while a call-clobbered spill is live"

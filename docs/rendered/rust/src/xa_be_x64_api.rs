@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 240 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 244 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -160,7 +160,7 @@ pub fn xa_be_x64_sh_slot_touch(ins: Val, off: Val, groot: Val) -> Val {
                 None
             }
         }
-        148 | 40 | 42 | 44 | 187 | 120 => {
+        148 | 40 | 42 | 44 | 187 | 196 | 197 | 120 => {
             if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
                 sym("use")
             } else {
@@ -2153,6 +2153,56 @@ pub fn xa_be_x64_emit_rmw(e: Val, ctx: Val, st: Val) -> Val {
     }
 }
 
+/// Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
+pub fn xa_be_x64_pred_sets(blks: Val, b: Val, nb: Val, bmap: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        xa_be_x64_pred_sets(blks, al_wrap((b + 1)), nb, bmap, xa_be_x64_pred_add(b, xa_air_opt_blk_succs(xa_air_v_blk_at(blks, b), bmap), acc))
+    }
+}
+
+/// Record block `b` as a predecessor of every successor id in `ss`.
+pub fn xa_be_x64_pred_add(b: Val, ss: Val, acc: Val) -> Val {
+    if ss.is_none() {
+        acc
+    } else {
+        xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, (if acc.contains_key(head(ss)) { acc.get(head(ss)) } else { None }))))
+    }
+}
+
+/// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
+/// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
+/// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+pub fn xa_be_x64_ft_align_m(ord: Val, blks: Val, bmap: Val, align_m: Val) -> Val {
+    xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, xa_air_v_nblks(blks), bmap, HashMap::new()), align_m)
+}
+
+/// Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
+pub fn xa_be_x64_ft_align_loop(ord: Val, prev: Val, pc: Val, align_m: Val) -> Val {
+    if ord.is_none() {
+        align_m
+    } else {
+        let bid = head(ord);
+        let ps = (if pc.contains_key(bid) { pc.get(bid) } else { None });
+        let ft = (
+            (!prev.is_none()) &&
+            (
+                pairp(ps) &&
+                (
+                    tail(ps).is_none() &&
+                    ((head(ps) == prev) && (align_m.is_none() || (!align_m.contains_key(bid))))
+                )
+            )
+        );
+        xa_be_x64_ft_align_loop(tail(ord), bid, pc, if al_truthy(&(ft)) {
+            map_put((if align_m.is_none() { HashMap::new() } else { align_m }), bid, sym("ft"))
+        } else {
+            align_m
+        })
+    }
+}
+
 /// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 /// `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, fn_lbl_map: Val, data_map: Val, fn_lbl: Val, entry_aliases: Val, noguard_p: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, bjoin_m: Val, emit_ord: Val, target: Val, clo_self_vids: Val, cmod1: Val, sv_m: Val, td: Val) -> Val {
@@ -2209,7 +2259,7 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
         bmap,
         use_cnt_m,
         bjoin_m,
-        tail(layout),
+        xa_be_x64_ft_align_m(head(layout), blks, bmap, tail(layout)),
         xa_be_x64_save_plan_map(xa_air_ra_res_save_plan(ra_res), HashMap::new()),
         jtbl_blk_m,
         td,

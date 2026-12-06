@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -168,6 +168,29 @@ fn xav_amir_step_fpm_fast(ins: Vec<Val>, prev_ins: Val, rsp: i64, framed: bool, 
     }
 }
 
+/// True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+/// code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+/// no mark follows (op 95's XMM escape checks, for an unknown offset).
+pub fn xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: i64, framed: bool, b: i64, i: i64) -> bool {
+    if (!(xav_fp_base_ea(b, rsp, framed, fpm)).is_none()) {
+        true
+    } else {
+        if (!(xav_fp_base_ea(i, rsp, framed, fpm)).is_none()) {
+            true
+        } else {
+            if (!(xav_fpm_tc_prov(fpm, b)).is_none()) {
+                true
+            } else {
+                if (!(xav_fpm_tc_prov(fpm, i)).is_none()) {
+                    true
+                } else {
+                    al_or(xav_amir_llbl_reg_p(fpm, b), || xav_amir_llbl_reg_p(fpm, i))
+                }
+            }
+        }
+    }
+}
+
 /// Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, st: XaiAmirSt, fn_name: String, idx: i64, meta_ngc: Val, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
@@ -277,6 +300,9 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
         (al_truthy(&(xav_amir_llbl_reg_p(fpm, base))) ||
             al_truthy(&(xav_tc_handler_load_p(xav_fpm_tc_prov(fpm, base), disp, width))))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": local code label escapes into an XMM register"))
+    } else if (((op == 196) || (op == 197)) &&
+        al_truthy(&(xav_amir_xidx_taint_p(fpm, rsp, framed, xav_i2(ins), xav_i3(ins))))) {
+        (None, st, concat(fn_name, "@", idx.to_string(), ": frame, thread-context or code-label word escapes into an XMM register"))
     } else if (al_truthy(&(is_sib_wr)) && (!be.is_none())) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": forbidden SIB store via ", xav_reg_name(base)))
     } else if (al_truthy(&(is_sib_wr)) && (!(xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm)).is_none())) {
@@ -2048,7 +2074,7 @@ fn xav_amir_pre_step_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstVec
         } else {
             ""
         }
-    } else if ((op == 187) &&
+    } else if (((op == 187) || (op == 196) || (op == 197)) &&
         (!lrip.is_none()) &&
         (al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins)))) ||
             al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins)))))) {
@@ -2978,7 +3004,7 @@ pub fn xav_amir_jtbls_shape_err(jtbls: Val, fn_name: String) -> Val {
 
 /// AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 /// nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-/// instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+/// instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 pub fn xav_amir_shape_err(fents: Val) -> Val {
     if (!pairp(fents)) {
         None
@@ -2988,7 +3014,7 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
         let ok_ent = ((flen == 5) || (flen == 6));
         let ngc = (if al_truthy(&(ok_ent)) { nth(1, fe) } else { 0 });
         let e = (if (!al_truthy(&(ok_ent))) { None } else { (if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) { concat((nth(0, fe)).to_string(), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", ngc.to_string()) } else { {
-            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 195);
+            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 197);
             if (!ie.is_none()) {
                 ie
             } else if (flen == 6) {

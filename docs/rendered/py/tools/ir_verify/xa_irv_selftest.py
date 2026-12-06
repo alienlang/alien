@@ -493,7 +493,7 @@ def xav_air_mir_pos_group_02() -> list[Any]:
         xav_amir_pos("air-mir-pos-r28-self-tailguard", "xfn_r28_pos_1", 0, True, [0, "xfn_r28_pos_1"], [18, 5], [1, 5, 4], [20, 0], [1, 4, 5], [19, 5], [15, 11, "xfn_r28_pos_1"], [4, 0, 8], [7, "rt_tail_guard"])
     ]
 
-# Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
+# Positive MIR fixtures 03, entries 32-48 of xav-air-mir-positive-tests, in original suite order.
 # local
 def xav_air_mir_pos_group_03() -> list[Any]:
     return [
@@ -626,6 +626,7 @@ def xav_air_mir_pos_group_03() -> list[Any]:
         xav_amir_pos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0, True, [0, "xfn_o2r37_pos_4"], [18, 5], [1, 5, 4], [20, 0], [15, 11, "xfn:foo_xjtbl_1"], [59, 11], [15, 11, "std_xfn:foo_xclo_1"], [59, 11], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0, True, [0, "xfn_r16r_pos_1"], [1, 0, 7], [183, 0, 33], [1, 1, 6], [183, 1, 1], [183, 1, 63], [21]),
         xav_amir_pos("air-mir-pos-p1c-sib-tzcnt-rmw", "xfn_p1c_pos_1", 0, True, [0, "xfn_p1c_pos_1"], [187, 0, 7, 6], [188, 7, 6, 0, 8], [189, 1, 0], [190, 7, 6, 1, 16, 26], [190, 7, 6, 2, 0, 23], [1, 0, 1], [21]),
+        xav_amir_pos("air-mir-pos-t18f1-sse-sib", "xfn_t18f1_pos_1", 0, True, [0, "xfn_t18f1_pos_1"], [196, 0, 7, 6, 11, 0], [196, 15, 12, 13, 0, 3], [197, 8, 13, 12, -8, 2], [197, 9, 7, 1, 0, 1], [1, 0, 7], [21]),
         xav_amir_pos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0, True, [0, "xfn_s2_pos_1"], [1, 0, 7], [186, 0], [186, 1], [186, 2], [21]),
         xav_amir_pos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0, True, [0, "xfn_o2r37_pos_5"], [18, 5], [1, 5, 4], [20, 0], [7, 30], [0, ".Ldat_o2r37_pos_5"], [47, "xstr_0"], [47, "xfn_o2r37_pos_5"], [47, "std_xclo:foo_xfn_1"], [0, 30], [1, 4, 5], [19, 5], [21]),
         cons(
@@ -3084,7 +3085,7 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..195: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..197: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
         cons(
@@ -3119,7 +3120,26 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
         cons(
             "air-mir-neg-p1c-rmw-float-alu",
             "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190"
-        )
+        ),
+        cons(
+            "air-mir-neg-t18f1-sse-sib-rsp-index",
+            "xfn_t18f1_691@2: forbidden rsp (reg 4) as SIB index in op 196"
+        ),
+        cons("air-mir-neg-t18f1-sse-sib-scale", "xfn_t18f1_692@2: invalid SSE SIB load operand in op 197"),
+        cons("air-mir-neg-t18f1-sse-sib-arity", "xfn_t18f1_693@2: invalid SSE SIB load operand in op 196"),
+        cons(
+            "air-mir-neg-t18f1-sse-sib-float-scale",
+            "xfn_t18f1_694@2: invalid SSE SIB load operand in op 197"
+        ),
+        cons(
+            "air-mir-neg-t18f1-sse-sib-handler-xmm",
+            "xfn_t18f1_695@25: frame, thread-context or code-label word escapes into an XMM register"
+        ),
+        cons(
+            "air-mir-neg-t18f1-sse-sib-frame-xmm",
+            "xfn_t18f1_696@25: frame, thread-context or code-label word escapes into an XMM register"
+        ),
+        cons("air-mir-neg-t18f1-sse-sib-jtbl-xmm", "xfn_t18f1_697@6: unscaled SIB load from a jump table")
     ]
 
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative

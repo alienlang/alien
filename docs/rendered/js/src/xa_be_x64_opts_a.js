@@ -329,6 +329,11 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     {
       return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
     }
+    case 196n:
+    case 197n:
+    {
+      return (live | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
     case 52n:
     {
       return ((live & (131071n ^ 4n)) | 1n);
@@ -822,6 +827,11 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 171n:
       {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM);
+      }
+      case 196n:
+      case 197n:
+      {
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
       }
       default:
       {
@@ -1645,6 +1655,11 @@ function xaBeX64LvScRwMask(ins, off) {
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
+    case 196n:
+    case 197n:
+    {
+      return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
+    }
     case 148n:
     {
       if (((nth(2n, ins) === 5n) && (nth(5n, ins) < 0n))) {
@@ -1977,6 +1992,11 @@ function xaBeX64LvStraightRwMask(ins) {
     case 148n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
+    case 196n:
+    case 197n:
+    {
+      return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
     }
     case 76n:
     case 145n:
@@ -3700,6 +3720,8 @@ function xaBeX64DssScan(xs, usedM) {
       case 42n:
       case 44n:
       case 187n:
+      case 196n:
+      case 197n:
       case 120n:
       {
         if ((nth(2n, ins) === 5n)) {
@@ -4001,6 +4023,8 @@ function xaBeX64LeaCse(xs, ref, lm, acc) {
         case 193n:
         case 194n:
         case 195n:
+        case 196n:
+        case 197n:
         {
           return true;
         }

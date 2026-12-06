@@ -70,6 +70,7 @@
     (40 (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((41 43 45 188 190) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
     ((42 44 187) (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
+    ((196 197) (fx+ (xa-xidx-rex-len ins) (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (nth 4 ins)))))
     ((46 47) 8)
     (48 (len (nth 1 ins)))
     (49 (nth 1 ins))
@@ -419,6 +420,9 @@
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
+    ;; movsd / movss xmm, [base + idx*2^sc + disp] (F2 / F3 [REX] 0F 10 /r SIB): (196|197 xmm base idx disp sc).
+    (196 (xa-enc-pfx-xidx-raw 242 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
+    (197 (xa-enc-pfx-xidx-raw 243 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 5 ins) (nth 4 ins) acc))
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
@@ -981,6 +985,29 @@
         (t
          (let ((d32 (xa-chk-i32 disp "idxop-disp32")))
            (cons (xa-pk-u32 d32) (cons (xa-pk4 rex opc (xa-modrm 2 rl 4) sib) acc))))))))
+
+;; Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
+;; register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+(def xa-xidx-rex-len (ins)
+  (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 1 0))
+
+;; Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
+;; rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+(def xa-enc-pfx-xidx-raw (pfx xmm base idx sc disp acc)
+  (let* ((x (xa-chk-reg16 xmm "pfx-xidx"))
+         (b (xa-chk-reg16 base "pfx-xidx"))
+         (i (xa-chk-reg16 idx "pfx-xidx"))
+         (_i (if (fx= i 4) (error "x86-64 SIB index cannot be rsp (reg 4)") i))
+         (_sc (if (and (fx>= sc 0) (fx<= sc 3)) sc (error (cat "Invalid SIB scale log2: " (str sc)))))
+         (rex (xa-rex 0 (xa-reg-hi x) (xa-reg-hi i) (xa-reg-hi b)))
+         (rl (xa-reg-lo x))
+         (bl (xa-reg-lo b))
+         (sib (fx+ (fx+ (fx* _sc 64) (fx* (xa-reg-lo i) 8)) bl))
+         (a1 (if (fx= rex 64) (cons (xa-pk3 pfx 15 16) acc) (cons (xa-pk4 pfx rex 15 16) acc))))
+    (cond
+      ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) a1))
+      ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) a1))
+      (t (cons (xa-pk-u32 (xa-chk-i32 disp "xidx-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) a1))))))
 
 ;; Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
 (def xa-enc-setcc-raw (cc dst acc)

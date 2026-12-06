@@ -2367,7 +2367,8 @@ pub fn xav_amir_clob_slot_err(ins: Vec<Val>, mkind: i64, base: i64, disp: i64, w
     if (!al_truthy(&(framed))) {
         ""
     } else if ((mkind == 6) || (mkind == 7)) {
-        if (xav_fp_base_ea(base, rsp, framed, fpm)).is_none() {
+        if ((xav_fp_base_ea(base, rsp, framed, fpm)).is_none() &&
+            (xav_fp_base_ea((if (mkind == 6) { xav_i3(ins) } else { xav_i2(ins) }), rsp, framed, fpm)).is_none()) {
             ""
         } else {
             "SIB access through a frame address while a call-clobbered spill is live"

@@ -758,7 +758,8 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-/// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+/// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
+/// SSE SIB movsd/movss 196/197; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
     if (!pairp(ins)) {
@@ -768,12 +769,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 195) ||
+            (op > 197) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..195: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..197: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -824,6 +825,22 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
                         ((alen == 4) || al_truthy(&(xav_i32_ok_p(xav_i4(ins))))))) {
                         concat(fn_name, "@", idx.to_string(), ": invalid SIB load operand in op ", op.to_string())
+                    } else if (xav_i3(ins) == 4) {
+                        concat(fn_name, "@", idx.to_string(), ": forbidden rsp (reg 4) as SIB index in op ", op.to_string())
+                    } else {
+                        None
+                    }
+                }
+                196 | 197 => {
+                    if (!((alen == 6) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
+                        al_truthy(&(xav_i32_ok_p(xav_i4(ins)))) &&
+                        al_truthy(&(fixnump(nth(5, ins)))) &&
+                        (nth(5, ins) >= 0) &&
+                        (nth(5, ins) <= 3))) {
+                        concat(fn_name, "@", idx.to_string(), ": invalid SSE SIB load operand in op ", op.to_string())
                     } else if (xav_i3(ins) == 4) {
                         concat(fn_name, "@", idx.to_string(), ": forbidden rsp (reg 4) as SIB index in op ", op.to_string())
                     } else {

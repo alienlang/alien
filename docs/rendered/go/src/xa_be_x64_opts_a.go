@@ -308,6 +308,8 @@ func xaBeX64LvStep(ins any, live any, lblToBid any, liveInM any, callArityM any,
 		return ((live & (131071 ^ alWrap(alShl(1, alHead(alTail(ins)))))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
 	case 41, 43, 45, 188, 190:
 		return (live | (alWrap(alShl(1, alHead(alTail(ins)))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))))
+	case 196, 197:
+		return (live | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
 	case 52:
 		return ((live & (131071 ^ 4)) | 1)
 	case 54, 55:
@@ -541,6 +543,13 @@ func xaBeX64LvBodyUd(revBody any, u any, k any, callArityM any) any {
 			return xaBeX64LvBodyUd(rem, (u & 65535), (k | 65536), callArityM)
 		case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
 			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, nth(2, ins)))), k, callArityM)
+		case 196, 197:
+			return xaBeX64LvBodyUd(
+				rem,
+				(u | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))),
+				k,
+				callArityM,
+			)
 		default:
 			return xaBeX64LvBodyUd(rem, 131071, k, callArityM)
 		}
@@ -1201,6 +1210,8 @@ func xaBeX64LvScRwMask(ins any, off any) any {
 		}
 	case 40, 42, 44, 187, 120:
 		return (alWrap(alShl(1, nth(1, ins))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
+	case 196, 197:
+		return (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))
 	case 148:
 		if ((nth(2, ins) == 5) && (nth(5, ins) < 0)) {
 			return -1
@@ -1445,6 +1456,8 @@ func xaBeX64LvStraightRwMask(ins any) any {
 		return (alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(3, ins))))
 	case 40, 41, 42, 43, 44, 187, 45, 188, 190, 120, 148:
 		return (alWrap(alShl(1, nth(1, ins))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
+	case 196, 197:
+		return (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))
 	case 76, 145:
 		return (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))
 	case 150:
@@ -3227,7 +3240,7 @@ func xaBeX64DssScan(xs any, usedM any) any {
 			} else {
 				return xaBeX64DssScan(alTail(xs), usedM)
 			}
-		case 40, 42, 44, 187, 120:
+		case 40, 42, 44, 187, 196, 197, 120:
 			if (nth(2, ins) == 5) {
 				return alSym("bail")
 			} else {
@@ -3433,7 +3446,7 @@ func xaBeX64LeaCse(xs any, ref any, lm any, acc any) any {
 		} else if alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 92, 94, 95, 97, 99, 100, 101, 102, 105, 106, 108, 109, 110, 111, 112, 113, 114, 116, 117, 118, 119, 121, 123, 124, 125, 126, 127, 129, 130, 131, 133, 134, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195:
+			case 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 92, 94, 95, 97, 99, 100, 101, 102, 105, 106, 108, 109, 110, 111, 112, 113, 114, 116, 117, 118, 119, 121, 123, 124, 125, 126, 127, 129, 130, 131, 133, 134, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197:
 				return true
 			default:
 				return nil
