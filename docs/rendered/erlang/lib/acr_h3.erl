@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 124 fns, 10 structs | 28 effectful]
+% [Alien pure view (erlang) | 130 fns, 12 structs | 43 effectful]
 % effects: spawn=6
 -module(acr_h3).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect/4, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
 
 %% An HTTP/3 request as seen by handlers (headers exclude pseudo-header fields).
 -record(h3request, {method, path, authority, headers, body}).
@@ -12,13 +12,19 @@
 %% Running HTTP/3 server handle.
 -record(h3server, {lst, pid, port}).
 
-%% Connected HTTP/3 client handle: QUIC connection, control stream id and helper actor.
--record(h3client, {conn, ctl_sid, ctl, host}).
+%% Connected HTTP/3 client handle: QUIC connection, control stream id, helper actor, authority, and QPACK flag.
+-record(h3client, {conn, ctl_sid, ctl, host, qpack}).
 
 %% Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
-%% means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag), and any code >= 256
-%% is the H3 error to close the connection with.
--record(h3ctlstep, {code, next, goaway, settings}).
+%% means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
+%% and any code >= 256 is the H3 error to close the connection with.
+-record(h3ctlstep, {code, next, goaway, settings, qcap, qblk}).
+
+%% One stream blocked awaiting Required Insert Count <= decoder insert-count.
+-record(h3qpackblk, {reply, tag, sid, blk, ric}).
+
+%% Per-connection QPACK state owned by server-conn or client-ctl.
+-record(h3qpackctx, {local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_buf, dec_buf, blocked}).
 
 %% Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
 %% the bytes reserved from the connection budget (to release) and whether the budget refused it.
@@ -33,489 +39,42 @@
 
 %% Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
 %% actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
-%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3goawayseen, integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()}.
+%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3goawayseen, integer()} | {h3peersettings, integer(), integer()} | {h3qpackencbytes, string()} | {h3qpackdecbytes, string()} | {h3qpackencreq, pid(), integer(), integer(), list({string(), string()})} | {h3qpackdecreq, pid(), integer(), integer(), string()} | {h3qpackcancel, integer()} | {h3qpackstats, pid(), integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()}.
 
-%% Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
-%% -type h3ack() :: {h3ok, integer(), integer()}.
+%% Replies to H3Ctl RPCs.
+%% -type h3ack() :: {h3ok, integer(), integer()} | {h3encreply, integer(), string()} | {h3decreply, integer(), list({string(), string()}) | nil, integer()} | {h3pair, integer(), integer(), integer()}.
 
 % module acr_h3
-
-%% Emit the continuation bytes of a prefix integer, 7 bits at a time.
-% local
-% -spec qint_tail(integer(), list(string())) -> string().
-qint_tail(V, Acc) ->
-    case (V < 128) of
-        true -> bytes_concat(lists:reverse(al_cons(bytes_byte(V), Acc)));
-        false -> qint_tail((V bsr 7), al_cons(bytes_byte((128 bor (V band 127))), Acc))
-    end.
 
 %% Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
 % -spec qpack_encode_int(integer(), integer(), integer()) -> string().
 qpack_encode_int(Flags, N, V) ->
-    Maxp = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
-    case (V < Maxp) of
-        true -> bytes_byte((Flags bor V));
-        false -> (bytes_byte((Flags bor Maxp)) ++ qint_tail(al_wrap((V - Maxp)), nil))
-    end.
-
-%% Largest prefix integer accepted (2^53 - 1), far below the fixnum range so sums never wrap.
-% local
-% -spec qint_max() -> integer().
-qint_max() ->
-    9007199254740991.
-
-%% Fold continuation bytes, rejecting a shift beyond 49 bits and any value above qint-max, so a
-%% hostile encoding can never wrap into a negative index or length.
-% local
-% -spec qint_loop(string(), integer(), integer(), integer()) -> {integer(), integer()} | nil.
-qint_loop(S, Off, Acc, Shift) ->
-    case ((Off >= al_len(S)) orelse (Shift > 49)) of
-        true -> nil;
-        false -> case (al_at(S, Off) < 128) of
-            true -> V = al_wrap((Acc + al_wrap((al_at(S, Off) bsl (Shift band 63))))),
-            case ((V < 0) orelse (V > qint_max())) of
-                true -> nil;
-                false -> al_cons(V, al_wrap((Off + 1)))
-            end;
-            false -> qint_loop(
-                S,
-                al_wrap((Off + 1)),
-                al_wrap((Acc + al_wrap(((al_at(S, Off) band 127) bsl (Shift band 63))))),
-                al_wrap((Shift + 7))
-            )
-        end
-    end.
+    acr_h3_qpack:qpack_encode_int(Flags, N, V).
 
 %% Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
 % -spec qpack_decode_int(string(), integer(), integer()) -> {integer(), integer()} | nil.
 qpack_decode_int(S, Off, N) ->
-    case ((Off < 0) orelse (Off >= al_len(S)) orelse (N < 1) orelse (N > 8)) of
-        true -> nil;
-        false ->
-            Maxp = al_wrap((al_wrap((1 bsl (N band 63))) - 1)),
-            V = (al_at(S, Off) band Maxp),
-            case (V < Maxp) of
-                true -> al_cons(V, al_wrap((Off + 1)));
-                false -> qint_loop(S, al_wrap((Off + 1)), Maxp, 0)
-            end
-    end.
+    acr_h3_qpack:qpack_decode_int(S, Off, N).
 
-%% Encode a raw (non-Huffman) string literal with an n-bit length prefix under flags.
-% local
-% -spec qstr(integer(), integer(), string()) -> string().
-qstr(Flags, N, S) ->
-    (qpack_encode_int(Flags, N, al_len(S)) ++ S).
-
-%% Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected.
-% local
-% -spec qstr_dec(string(), integer(), integer()) -> {string(), integer()} | nil.
-qstr_dec(S, Off, N) ->
-    case ((Off >= al_len(S)) orelse
-        ((al_at(S, Off) band al_wrap((1 bsl (N band 63)))) =:= al_wrap((1 bsl (N band 63))))) of
-        true -> nil;
-        false ->
-            R = qpack_decode_int(S, Off, N),
-            case ((R =:= nil orelse R =:= []) orelse
-                (al_car(R) < 0) orelse
-                (al_wrap((al_cdr(R) + al_car(R))) > al_len(S))) of
-                true -> nil;
-                false -> al_cons(al_sub(S, al_cdr(R), al_wrap((al_cdr(R) + al_car(R)))), al_wrap((al_cdr(R) + al_car(R))))
-            end
-    end.
-
-%% Static table names, indexed 0..98.
-% local
-% -spec st_names() -> list(string()).
-st_names() ->
-    al_vec([
-        ":authority",
-        ":path",
-        "age",
-        "content-disposition",
-        "content-length",
-        "cookie",
-        "date",
-        "etag",
-        "if-modified-since",
-        "if-none-match",
-        "last-modified",
-        "link",
-        "location",
-        "referer",
-        "set-cookie",
-        ":method",
-        ":method",
-        ":method",
-        ":method",
-        ":method",
-        ":method",
-        ":method",
-        ":scheme",
-        ":scheme",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        "accept",
-        "accept",
-        "accept-encoding",
-        "accept-ranges",
-        "access-control-allow-headers",
-        "access-control-allow-headers",
-        "access-control-allow-origin",
-        "cache-control",
-        "cache-control",
-        "cache-control",
-        "cache-control",
-        "cache-control",
-        "cache-control",
-        "content-encoding",
-        "content-encoding",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "content-type",
-        "range",
-        "strict-transport-security",
-        "strict-transport-security",
-        "strict-transport-security",
-        "vary",
-        "vary",
-        "x-content-type-options",
-        "x-xss-protection",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        ":status",
-        "accept-language",
-        "access-control-allow-credentials",
-        "access-control-allow-credentials",
-        "access-control-allow-headers",
-        "access-control-allow-methods",
-        "access-control-allow-methods",
-        "access-control-allow-methods",
-        "access-control-expose-headers",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "access-control-request-method",
-        "alt-svc",
-        "authorization",
-        "content-security-policy",
-        "early-data",
-        "expect-ct",
-        "forwarded",
-        "if-range",
-        "origin",
-        "purpose",
-        "server",
-        "timing-allow-origin",
-        "upgrade-insecure-requests",
-        "user-agent",
-        "x-forwarded-for",
-        "x-frame-options",
-        "x-frame-options"
-    ]).
-
-%% Static table values, indexed 0..98.
-% local
-% -spec st_values() -> list(string()).
-st_values() ->
-    al_vec([
-        "",
-        "/",
-        "0",
-        "",
-        "0",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "CONNECT",
-        "DELETE",
-        "GET",
-        "HEAD",
-        "OPTIONS",
-        "POST",
-        "PUT",
-        "http",
-        "https",
-        "103",
-        "200",
-        "304",
-        "404",
-        "503",
-        "*/*",
-        "application/dns-message",
-        "gzip, deflate, br",
-        "bytes",
-        "cache-control",
-        "content-type",
-        "*",
-        "max-age=0",
-        "max-age=2592000",
-        "max-age=604800",
-        "no-cache",
-        "no-store",
-        "public, max-age=31536000",
-        "br",
-        "gzip",
-        "application/dns-message",
-        "application/javascript",
-        "application/json",
-        "application/x-www-form-urlencoded",
-        "image/gif",
-        "image/jpeg",
-        "image/png",
-        "text/css",
-        "text/html; charset=utf-8",
-        "text/plain",
-        "text/plain;charset=utf-8",
-        "bytes=0-",
-        "max-age=31536000",
-        "max-age=31536000; includesubdomains",
-        "max-age=31536000; includesubdomains; preload",
-        "accept-encoding",
-        "origin",
-        "nosniff",
-        "1; mode=block",
-        "100",
-        "204",
-        "206",
-        "302",
-        "400",
-        "403",
-        "421",
-        "425",
-        "500",
-        "",
-        "FALSE",
-        "TRUE",
-        "*",
-        "get",
-        "get, post, options",
-        "options",
-        "content-length",
-        "content-type",
-        "get",
-        "post",
-        "clear",
-        "",
-        "script-src 'none'; object-src 'none'; base-uri 'none'",
-        "1",
-        "",
-        "",
-        "",
-        "",
-        "prefetch",
-        "",
-        "*",
-        "1",
-        "",
-        "",
-        "deny",
-        "sameorigin"
-    ]).
-
-%% Number of static table entries.
+%% Number of static table entries (99).
 % -spec qpack_static_count() -> integer().
 qpack_static_count() ->
-    99.
+    acr_h3_qpack:qpack_static_count().
 
 %% Static table entry i as (name . value); i must be 0..98.
 % -spec qpack_static_entry(integer()) -> {string(), string()}.
 qpack_static_entry(I) ->
-    al_cons(al_at(st_names(), I), al_at(st_values(), I)).
+    acr_h3_qpack:qpack_static_entry(I).
 
-%% Index of the first entry matching name (and value when want-value), or -1.
-% local
-% -spec st_find(list(string()), list(string()), string(), string(), boolean(), integer()) -> integer().
-st_find(Ns, Vs, Name, Value, WantValue, I) ->
-    case (I >= 99) of
-        true -> -1;
-        false -> case ((al_at(Ns, I) =:= Name) andalso ((not al_truthy(WantValue)) orelse (al_at(Vs, I) =:= Value))) of
-            true -> I;
-            false -> st_find(Ns, Vs, Name, Value, WantValue, al_wrap((I + 1)))
-        end
-    end.
-
-%% Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
-% local
-% -spec enc_field_fast(string(), string()) -> string().
-enc_field_fast(Name, Value) ->
-    case ((Name =:= ":method") andalso (Value =:= "GET")) of
-        true -> bytes_byte(209);
-        false -> case ((Name =:= ":method") andalso (Value =:= "POST")) of
-            true -> bytes_byte(212);
-            false -> case ((Name =:= ":scheme") andalso (Value =:= "https")) of
-                true -> bytes_byte(215);
-                false -> case ((Name =:= ":status") andalso (Value =:= "200")) of
-                    true -> bytes_byte(217);
-                    false -> case ((Name =:= ":path") andalso (Value =:= "/")) of
-                        true -> bytes_byte(193);
-                        false -> case (Name =:= ":path") of
-                            true -> (bytes_byte(81) ++ qstr(0, 7, Value));
-                            false -> case ((Name =:= ":authority") andalso (al_len(Value) > 0)) of
-                                true -> (bytes_byte(80) ++ qstr(0, 7, Value));
-                                false -> ""
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Encode one field line: indexed (static) when exact, else literal with static name reference,
-%% else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
-% local
-% -spec enc_field(list(string()), list(string()), string(), string()) -> string().
-enc_field(Ns, Vs, Name, Value) ->
-    Fast = enc_field_fast(Name, Value),
-    case (al_len(Fast) > 0) of
-        true -> Fast;
-        false ->
-            Exact = st_find(Ns, Vs, Name, Value, true, 0),
-            case (Exact >= 0) of
-                true -> qpack_encode_int(192, 6, Exact);
-                false ->
-                    Ni = st_find(Ns, Vs, Name, "", nil, 0),
-                    case (Ni >= 0) of
-                        true -> (qpack_encode_int(80, 4, Ni) ++ qstr(0, 7, Value));
-                        false -> (qstr(32, 3, Name) ++ qstr(0, 7, Value))
-                    end
-            end
-    end.
-
-%% Encode field lines in order.
-% local
-% -spec enc_fields(list(string()), list(string()), list({string(), string()}), list(string())) -> string().
-enc_fields(Ns, Vs, Fs, Acc) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            enc_fields(
-                Ns,
-                Vs,
-                al_cdr(Fs),
-                al_cons(enc_field(Ns, Vs, al_car(al_car(Fs)), al_cdr(al_car(Fs))), Acc)
-            )
-    end.
-
-%% Encode a field section: zero Required Insert Count and Delta Base prefix, then the field lines.
+%% Encode a static-only field section (Required Insert Count = 0, Delta Base = 0).
 % -spec qpack_encode_field_section(list({string(), string()})) -> string().
 qpack_encode_field_section(Fields) ->
-    (bytes_byte(0) ++ bytes_byte(0) ++ enc_fields(st_names(), st_values(), Fields, nil)).
+    acr_h3_qpack:qpack_encode_field_section_static(Fields).
 
-%% Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
-%% never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
-% local
-% -spec dec_field(list(string()), list(string()), string(), integer()) -> {{string(), string()}, integer()} | nil.
-dec_field(Ns, Vs, S, Off) ->
-    B = al_at(S, Off),
-    case ((B band 192) =:= 192) of
-        true -> R = qpack_decode_int(S, Off, 6),
-        case ((R =:= nil orelse R =:= []) orelse (al_car(R) < 0) orelse (al_car(R) >= 99)) of
-            true -> nil;
-            false -> al_cons(al_cons(al_at(Ns, al_car(R)), al_at(Vs, al_car(R))), al_cdr(R))
-        end;
-        false -> case ((B band 208) =:= 80) of
-            true -> R_1 = qpack_decode_int(S, Off, 4),
-            case ((R_1 =:= nil orelse R_1 =:= []) orelse (al_car(R_1) < 0) orelse (al_car(R_1) >= 99)) of
-                true -> nil;
-                false ->
-                    V = qstr_dec(S, al_cdr(R_1), 7),
-                    case (V =:= nil orelse V =:= []) of
-                        true -> nil;
-                        false -> al_cons(al_cons(al_at(Ns, al_car(R_1)), al_car(V)), al_cdr(V))
-                    end
-            end;
-            false -> case ((B band 224) =:= 32) of
-                true -> Nm = qstr_dec(S, Off, 3),
-                case (Nm =:= nil orelse Nm =:= []) of
-                    true -> nil;
-                    false ->
-                        V_1 = qstr_dec(S, al_cdr(Nm), 7),
-                        case (V_1 =:= nil orelse V_1 =:= []) of
-                            true -> nil;
-                            false -> al_cons(al_cons(al_car(Nm), al_car(V_1)), al_cdr(V_1))
-                        end
-                end;
-                false -> nil
-            end
-        end
-    end.
-
-%% Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
-%% counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
-% local
-% -spec max_field_section_size() -> integer().
-max_field_section_size() ->
-    65536.
-
-%% Most field lines accepted in one field section.
-% local
-% -spec max_field_lines() -> integer().
-max_field_lines() ->
-    1024.
-
-%% Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
-%% or the line count passes its limit, so a small encoded block cannot expand without bound.
-% local
-% -spec dec_fields(list(string()), list(string()), string(), integer(), integer(), integer(), list({string(), string()})) -> list({string(), string()}) | nil.
-dec_fields(Ns, Vs, S, Off, Size, N, Acc) ->
-    case (Off >= al_len(S)) of
-        true -> lists:reverse(Acc);
-        false ->
-            R = dec_field(Ns, Vs, S, Off),
-            case (R =:= nil orelse R =:= []) of
-                true -> nil;
-                false ->
-                    Sz = al_wrap((Size + al_wrap((32 + al_wrap((al_len(al_car(al_car(R))) + al_len(al_cdr(al_car(R))))))))),
-                    case ((Sz > max_field_section_size()) orelse (N >= max_field_lines())) of
-                        true -> nil;
-                        false -> dec_fields(Ns, Vs, S, al_cdr(R), Sz, al_wrap((N + 1)), al_cons(al_car(R), Acc))
-                    end
-            end
-    end.
-
-%% Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
-%% Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
-%% allowed since the section references no dynamic entry. Sections larger than the advertised
-%% field section size are rejected, and an empty section decodes to the empty list.
+%% Decode a static-only field section (rejecting dynamic references and Huffman literals).
 % -spec qpack_decode_field_section(string()) -> list({string(), string()}) | nil.
 qpack_decode_field_section(S) ->
-    Ric = qpack_decode_int(S, 0, 8),
-    case ((Ric =:= nil orelse Ric =:= []) orelse
-        (not (al_car(Ric) =:= 0)) orelse
-        (al_cdr(Ric) >= al_len(S)) orelse
-        ((al_at(S, al_cdr(Ric)) band 128) =:= 128)) of
-        true -> nil;
-        false ->
-            Base = qpack_decode_int(S, al_cdr(Ric), 7),
-            case (Base =:= nil orelse Base =:= []) of
-                true -> nil;
-                false -> dec_fields(st_names(), st_values(), S, al_cdr(Base), 0, 0, nil)
-            end
-    end.
+    acr_h3_qpack:qpack_decode_field_section_static(S).
 
 %% Value of the first field named name, or "".
 % -spec h3_header_get(list({string(), string()}), string()) -> string().
@@ -568,18 +127,23 @@ h3_encode_frame(F) ->
     P = frame_parts(F),
     (vlq(al_car(P)) ++ vlq(al_len(al_cdr(P))) ++ al_cdr(P)).
 
-%% Concatenated wire encoding of several frames.
-% -spec h3_encode_frames(list(h3frame())) -> string().
-h3_encode_frames(Fs) ->
-    bytes_concat(h3_enc_list(Fs, nil)).
-
-%% Encode frames into an ordered chunk list.
+%% Append type varint, length varint, and payload of each frame into a single reversed chunk list.
 % local
-% -spec h3_enc_list(list(h3frame()), list(string())) -> list(string()).
-h3_enc_list(Fs, Acc) ->
+% -spec h3_enc_parts(list(h3frame()), list(string())) -> list(string()).
+h3_enc_parts(Fs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
-        false -> h3_enc_list(al_cdr(Fs), al_cons(h3_encode_frame(al_car(Fs)), Acc))
+        false ->
+            P = frame_parts(al_car(Fs)),
+            h3_enc_parts(al_cdr(Fs), [al_cdr(P) | [vlq(al_len(al_cdr(P))) | al_cons(vlq(al_car(P)), Acc)]])
+    end.
+
+%% Concatenated wire encoding of several frames in a single bytes-concat allocation.
+% -spec h3_encode_frames(list(h3frame())) -> string().
+h3_encode_frames(Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> "";
+        false -> bytes_concat(h3_enc_parts(Fs, nil))
     end.
 
 %% True for identifiers reserved for greasing (0x1f * N + 0x21).
@@ -779,7 +343,7 @@ h3server_with_pid(Rec, Val) -> Rec#h3server{pid = Val}.
 h3server_port(#h3server{port = Val}) -> Val.
 h3server_with_port(Rec, Val) -> Rec#h3server{port = Val}.
 
-make_h3client(Conn, CtlSid, Ctl, Host) -> #h3client{conn = Conn, ctl_sid = CtlSid, ctl = Ctl, host = Host}.
+make_h3client(Conn, CtlSid, Ctl, Host, Qpack) -> #h3client{conn = Conn, ctl_sid = CtlSid, ctl = Ctl, host = Host, qpack = Qpack}.
 h3client_p(X) -> is_record(X, h3client).
 h3client_conn(#h3client{conn = Val}) -> Val.
 h3client_with_conn(Rec, Val) -> Rec#h3client{conn = Val}.
@@ -789,18 +353,20 @@ h3client_ctl(#h3client{ctl = Val}) -> Val.
 h3client_with_ctl(Rec, Val) -> Rec#h3client{ctl = Val}.
 h3client_host(#h3client{host = Val}) -> Val.
 h3client_with_host(Rec, Val) -> Rec#h3client{host = Val}.
+h3client_qpack(#h3client{qpack = Val}) -> Val.
+h3client_with_qpack(Rec, Val) -> Rec#h3client{qpack = Val}.
 
-%% Our SETTINGS: no dynamic table, no blocked streams, 64 KiB field sections, plus one grease pair.
+%% Our SETTINGS: QPACK table capacity & blocked stream cap, 64 KiB field sections, plus one grease pair.
 % local
-% -spec our_settings() -> h3frame().
-our_settings() ->
-    {h3settings, [al_cons(1, 0), al_cons(7, 0), al_cons(6, 65536), al_cons(64, 7)]}.
+% -spec our_settings(integer(), integer()) -> h3frame().
+our_settings(Qcap, Qblocked) ->
+    {h3settings, [al_cons(1, Qcap), al_cons(7, Qblocked), al_cons(6, 65536), al_cons(64, 7)]}.
 
 %% Control stream preface: stream type 0x00, SETTINGS, then a reserved frame receivers must skip.
 % local
-% -spec control_preface() -> string().
-control_preface() ->
-    (bytes_byte(0) ++ h3_encode_frame(our_settings()) ++ h3_encode_frame({h3unknown, 33, "grease"})).
+% -spec control_preface(integer(), integer()) -> string().
+control_preface(Qcap, Qblocked) ->
+    (bytes_byte(0) ++ h3_encode_frame(our_settings(Qcap, Qblocked)) ++ h3_encode_frame({h3unknown, 33, "grease"})).
 
 %% Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names).
 % local
@@ -1194,20 +760,25 @@ regular_fields(Fs, Acc) ->
 % -spec data_body(list(h3frame()), list(string()), boolean()) -> string() | nil.
 data_body(Fs, Acc, Trailers) ->
     case (Fs =:= nil orelse Fs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            case al_car(Fs) of
-                {h3data, D} -> case al_truthy(Trailers) of
-                    true -> nil;
-                    false -> data_body(al_cdr(Fs), al_cons(D, Acc), nil)
-                end;
-                {h3headers, B} -> case (al_truthy(Trailers) orelse (not al_truthy(trailers_ok(B)))) of
-                    true -> nil;
-                    false -> data_body(al_cdr(Fs), Acc, true)
-                end;
-                {h3unknown, _, _} -> data_body(al_cdr(Fs), Acc, Trailers);
-                _ -> nil
+        true -> case (Acc =:= nil orelse Acc =:= []) of
+            true -> "";
+            false -> case al_null(al_cdr(Acc)) of
+                true -> al_car(Acc);
+                false -> bytes_concat(lists:reverse(Acc))
             end
+        end;
+        false -> case al_car(Fs) of
+            {h3data, D} -> case al_truthy(Trailers) of
+                true -> nil;
+                false -> data_body(al_cdr(Fs), al_cons(D, Acc), nil)
+            end;
+            {h3headers, B} -> case (al_truthy(Trailers) orelse (not al_truthy(trailers_ok(B)))) of
+                true -> nil;
+                false -> data_body(al_cdr(Fs), Acc, true)
+            end;
+            {h3unknown, _, _} -> data_body(al_cdr(Fs), Acc, Trailers);
+            _ -> nil
+        end
     end.
 
 %% Drop leading unknown frames.
@@ -1223,18 +794,46 @@ skip_unknown(Fs) ->
             end
     end.
 
-%% Split DATA bodies into frames of at most 16 KiB.
+%% Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB).
 % local
 % -spec data_frames(string(), integer(), list(h3frame())) -> list(h3frame()).
 data_frames(Body, Off, Acc) ->
-    case (Off >= al_len(Body)) of
-        true -> lists:reverse(Acc);
+    case ((Off =:= 0) andalso (al_len(Body) =:= 0)) of
+        true -> nil;
+        false -> case ((Off =:= 0) andalso (al_len(Body) =< 16384)) of
+            true -> [{h3data, Body}];
+            false -> case (Off >= al_len(Body)) of
+                true -> lists:reverse(Acc);
+                false -> E = case (al_wrap((Off + 16384)) < al_len(Body)) of
+                    true -> al_wrap((Off + 16384));
+                    false -> al_len(Body)
+                end,
+                data_frames(Body, E, al_cons({h3data, al_sub(Body, Off, E)}, Acc))
+            end
+        end
+    end.
+
+%% Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed.
+% local
+% -spec build_request(list({string(), string()}) | nil, list(h3frame())) -> h3request() | nil.
+build_request(Fields, Rest) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> nil;
         false ->
-            E = case (al_wrap((Off + 16384)) < al_len(Body)) of
-                true -> al_wrap((Off + 16384));
-                false -> al_len(Body)
-            end,
-            data_frames(Body, E, al_cons({h3data, al_sub(Body, Off, E)}, Acc))
+            Body = data_body(Rest, nil, nil),
+            case ((Body =:= nil orelse Body =:= []) orelse
+                (not al_truthy(request_fields_ok(Fields))) orelse
+                (not al_truthy(length_ok(Fields, al_len(Body), true)))) of
+                true -> nil;
+                false ->
+                    make_h3request(
+                        h3_header_get(Fields, ":method"),
+                        h3_header_get(Fields, ":path"),
+                        h3_header_get(Fields, ":authority"),
+                        regular_fields(Fields, nil),
+                        Body
+                    )
+            end
     end.
 
 %% Parse a complete request stream into an H3Request, or nil when malformed (H3_MESSAGE_ERROR).
@@ -1249,22 +848,7 @@ h3_parse_request(Wire) ->
                 true -> nil;
                 false ->
                     case al_car(Fs) of
-                        {h3headers, Blk} -> Fields = qpack_decode_field_section(Blk),
-                        Body = data_body(al_cdr(Fs), nil, nil),
-                        case ((Fields =:= nil orelse Fields =:= []) orelse
-                            (Body =:= nil orelse Body =:= []) orelse
-                            (not al_truthy(request_fields_ok(Fields))) orelse
-                            (not al_truthy(length_ok(Fields, al_len(Body), true)))) of
-                            true -> nil;
-                            false ->
-                                make_h3request(
-                                    h3_header_get(Fields, ":method"),
-                                    h3_header_get(Fields, ":path"),
-                                    h3_header_get(Fields, ":authority"),
-                                    regular_fields(Fields, nil),
-                                    Body
-                                )
-                        end;
+                        {h3headers, Blk} -> build_request(qpack_decode_field_section(Blk), al_cdr(Fs));
                         _ -> nil
                     end
             end
@@ -1405,29 +989,40 @@ user_headers(Hs, Acc) ->
             )
     end.
 
-%% Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
-%% responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
-%% responses keep content-length without DATA.
+%% Response header fields for r.
 % local
-% -spec response_wire(h3response(), boolean()) -> string().
-response_wire(R, Head) ->
+% -spec response_fields(h3response()) -> list({string(), string()}).
+response_fields(R) ->
     Body = h3response_body(R),
     St = h3response_status(R),
     Bare = ((St =:= 204) orelse (St =:= 304)),
-    Fields = append(
-        [al_cons(":status", al_str(St))],
-        user_headers(lower_headers(h3response_headers(R), nil), nil),
-        case al_truthy(Bare) of
-            true -> nil;
-            false -> [al_cons("content-length", al_str(al_len(Body)))]
-        end
-    ),
+    Uhs = h3response_headers(R),
+    Cl = case al_truthy(Bare) of
+        true -> nil;
+        false -> [al_cons("content-length", al_str(al_len(Body)))]
+    end,
+    case (Uhs =:= nil orelse Uhs =:= []) of
+        true -> al_cons(al_cons(":status", al_str(St)), Cl);
+        false -> append([al_cons(":status", al_str(St))], user_headers(lower_headers(Uhs, nil), nil), Cl)
+    end.
+
+%% Wire form of a response using a pre-encoded QPACK header block blk.
+% local
+% -spec response_wire_blk(h3response(), boolean(), string()) -> string().
+response_wire_blk(R, Head, Blk) ->
+    St = h3response_status(R),
     h3_encode_frames(
-        al_cons({h3headers, qpack_encode_field_section(Fields)}, case (al_truthy(Head) orelse al_truthy(Bare)) of
+        al_cons({h3headers, Blk}, case (al_truthy(Head) orelse (St =:= 204) orelse (St =:= 304)) of
             true -> nil;
-            false -> data_frames(Body, 0, nil)
+            false -> data_frames(h3response_body(R), 0, nil)
         end)
     ).
+
+%% Wire form of a response using static-only QPACK encoding.
+% local
+% -spec response_wire(h3response(), boolean()) -> string().
+response_wire(R, Head) ->
+    response_wire_blk(R, Head, qpack_encode_field_section(response_fields(R))).
 
 %% H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
 %% 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
@@ -1507,7 +1102,19 @@ read_to_fin(C, Sid, Acc, Total, Limit, Deadline) ->
             end
     end.
 
-make_h3ctlstep(Code, Next, Goaway, Settings) -> #h3ctlstep{code = Code, next = Next, goaway = Goaway, settings = Settings}.
+%% Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent.
+% local
+% -spec setting_val(list({integer(), integer()}), integer(), integer()) -> integer().
+setting_val(Ps, K, Defval) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Defval;
+        false -> case (al_car(al_car(Ps)) =:= K) of
+            true -> al_cdr(al_car(Ps));
+            false -> setting_val(al_cdr(Ps), K, Defval)
+        end
+    end.
+
+make_h3ctlstep(Code, Next, Goaway, Settings, Qcap, Qblk) -> #h3ctlstep{code = Code, next = Next, goaway = Goaway, settings = Settings, qcap = Qcap, qblk = Qblk}.
 h3ctlstep_p(X) -> is_record(X, h3ctlstep).
 h3ctlstep_code(#h3ctlstep{code = Val}) -> Val.
 h3ctlstep_with_code(Rec, Val) -> Rec#h3ctlstep{code = Val}.
@@ -1517,6 +1124,10 @@ h3ctlstep_goaway(#h3ctlstep{goaway = Val}) -> Val.
 h3ctlstep_with_goaway(Rec, Val) -> Rec#h3ctlstep{goaway = Val}.
 h3ctlstep_settings(#h3ctlstep{settings = Val}) -> Val.
 h3ctlstep_with_settings(Rec, Val) -> Rec#h3ctlstep{settings = Val}.
+h3ctlstep_qcap(#h3ctlstep{qcap = Val}) -> Val.
+h3ctlstep_with_qcap(Rec, Val) -> Rec#h3ctlstep{qcap = Val}.
+h3ctlstep_qblk(#h3ctlstep{qblk = Val}) -> Val.
+h3ctlstep_with_qblk(Rec, Val) -> Rec#h3ctlstep{qblk = Val}.
 
 %% Largest control stream buffer kept while waiting for a frame to complete (64 KiB).
 % local
@@ -1563,55 +1174,51 @@ declared_len(Buf) ->
         end]
     ).
 
-%% Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
-%% SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
-%% payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
-%% the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
-%% client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
+%% Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
 % local
 % -spec control_next(string(), boolean(), boolean(), integer()) -> h3ctlstep().
 control_next(Buf, Got, Client, Last) ->
     St = frame_status(Buf, 0),
     case (St < 0) of
-        true -> make_h3ctlstep(262, 0, -1, nil);
+        true -> make_h3ctlstep(262, 0, -1, nil, 0, 0);
         false -> case (declared_len(Buf) > ctl_buf_max()) of
-            true -> make_h3ctlstep(263, 0, -1, nil);
+            true -> make_h3ctlstep(263, 0, -1, nil, 0, 0);
             false -> case (St =:= 0) of
                 true -> case (al_len(Buf) > al_wrap((ctl_buf_max() + 16))) of
-                    true -> make_h3ctlstep(263, 0, -1, nil);
-                    false -> make_h3ctlstep(0, 0, -1, nil)
+                    true -> make_h3ctlstep(263, 0, -1, nil, 0, 0);
+                    false -> make_h3ctlstep(0, 0, -1, nil, 0, 0)
                 end;
                 false -> R = frame_at(Buf, 0),
                 case (R =:= nil orelse R =:= []) of
-                    true -> make_h3ctlstep(bad_ctl_code(Buf, Got), 0, -1, nil);
+                    true -> make_h3ctlstep(bad_ctl_code(Buf, Got), 0, -1, nil, 0, 0);
                     false ->
                         Nx = al_cdr(R),
                         case al_car(R) of
-                            {h3settings, _} -> case al_truthy(Got) of
-                                true -> make_h3ctlstep(261, 0, -1, nil);
-                                false -> make_h3ctlstep(1, Nx, -1, true)
+                            {h3settings, Ps} -> case al_truthy(Got) of
+                                true -> make_h3ctlstep(261, 0, -1, nil, 0, 0);
+                                false -> make_h3ctlstep(1, Nx, -1, true, setting_val(Ps, 1, 0), setting_val(Ps, 7, 0))
                             end;
                             {h3goaway, Id} -> case (not al_truthy(Got)) of
-                                true -> make_h3ctlstep(266, 0, -1, nil);
+                                true -> make_h3ctlstep(266, 0, -1, nil, 0, 0);
                                 false -> case ((al_truthy(Client) andalso (not ((Id band 3) =:= 0))) orelse ((Last >= 0) andalso (Id > Last))) of
-                                    true -> make_h3ctlstep(264, 0, -1, nil);
-                                    false -> make_h3ctlstep(1, Nx, Id, nil)
+                                    true -> make_h3ctlstep(264, 0, -1, nil, 0, 0);
+                                    false -> make_h3ctlstep(1, Nx, Id, nil, 0, 0)
                                 end
                             end;
                             {h3unknown, _, _} -> case al_truthy(Got) of
-                                true -> make_h3ctlstep(1, Nx, -1, nil);
-                                false -> make_h3ctlstep(266, 0, -1, nil)
+                                true -> make_h3ctlstep(1, Nx, -1, nil, 0, 0);
+                                false -> make_h3ctlstep(266, 0, -1, nil, 0, 0)
                             end;
                             {h3maxpushid, _} -> case (not al_truthy(Got)) of
-                                true -> make_h3ctlstep(266, 0, -1, nil);
+                                true -> make_h3ctlstep(266, 0, -1, nil, 0, 0);
                                 false -> case al_truthy(Client) of
-                                    true -> make_h3ctlstep(261, 0, -1, nil);
-                                    false -> make_h3ctlstep(1, Nx, -1, nil)
+                                    true -> make_h3ctlstep(261, 0, -1, nil, 0, 0);
+                                    false -> make_h3ctlstep(1, Nx, -1, nil, 0, 0)
                                 end
                             end;
                             {h3cancelpush, _} -> case al_truthy(Got) of
-                                true -> make_h3ctlstep(1, Nx, -1, nil);
-                                false -> make_h3ctlstep(266, 0, -1, nil)
+                                true -> make_h3ctlstep(1, Nx, -1, nil, 0, 0);
+                                false -> make_h3ctlstep(266, 0, -1, nil, 0, 0)
                             end;
                             _ -> make_h3ctlstep(
                                 case al_truthy(Got) of
@@ -1620,7 +1227,9 @@ control_next(Buf, Got, Client, Last) ->
                                 end,
                                 0,
                                 -1,
-                                nil
+                                nil,
+                                0,
+                                0
                             )
                         end
                 end
@@ -1706,7 +1315,11 @@ control_loop(C, Sid, Buf, GotSettings, Owner, Client, Last) ->
         true -> acr_quic:quic_close(C, Code, "control stream error"),
         error;
         false -> case (Code =:= 1) of
-            true -> case (h3ctlstep_goaway(S) >= 0) of
+            true -> case al_truthy(h3ctlstep_settings(S)) of
+                true -> (Owner ! {h3peersettings, h3ctlstep_qcap(S), h3ctlstep_qblk(S)});
+                false -> nil
+            end,
+            case (h3ctlstep_goaway(S) >= 0) of
                 true -> (Owner ! {h3goawayseen, h3ctlstep_goaway(S)});
                 false -> nil
             end,
@@ -1748,16 +1361,23 @@ drain_loop(C, Sid) ->
         false -> drain_loop(C, Sid)
     end.
 
-%% Discard QPACK encoder/decoder instructions (the dynamic table is disabled); the stream ending is
-%% H3_CLOSED_CRITICAL_STREAM.
+%% Forward QPACK encoder (0x02) or decoder (0x03) stream bytes to owner; closing is H3_CLOSED_CRITICAL_STREAM.
 % local
 % !caps: (!io !actors)
-% -spec critical_drain(acr_quic:quicconn(), integer()) -> atom().
-critical_drain(C, Sid) ->
+% -spec qpack_uni_loop(acr_quic:quicconn(), integer(), pid(), boolean(), string()) -> atom().
+qpack_uni_loop(C, Sid, Owner, IsEnc, Init) ->
+    case (al_len(Init) > 0) of
+        true ->
+            (Owner ! case al_truthy(IsEnc) of
+    true -> {h3qpackencbytes, Init};
+    false -> {h3qpackdecbytes, Init}
+end);
+        false -> nil
+    end,
     R = acr_quic:quic_stream_recv(C, Sid, 30000),
     case ((R =:= nil orelse R =:= []) orelse al_truthy(al_cdr(R))) of
         true -> critical_closed(C);
-        false -> critical_drain(C, Sid)
+        false -> qpack_uni_loop(C, Sid, Owner, IsEnc, al_car(R))
     end.
 
 %% Ask the connection owner to register a critical stream type; returns the H3 error code (0 = ok,
@@ -1800,12 +1420,336 @@ uni_stream(C, Sid, Owner, Buf, Client) ->
                         error;
                         false -> case (al_car(Ty) =:= 0) of
                             true -> control_loop(C, Sid, Rest, nil, Owner, Client, -1);
-                            false -> critical_drain(C, Sid)
+                            false -> case (al_car(Ty) =:= 2) of
+                                true -> qpack_uni_loop(C, Sid, Owner, true, Rest);
+                                false -> qpack_uni_loop(C, Sid, Owner, nil, Rest)
+                            end
                         end
                     end
                 end
             end
         end
+    end.
+
+make_h3qpackblk(Reply, Tag, Sid, Blk, Ric) -> #h3qpackblk{reply = Reply, tag = Tag, sid = Sid, blk = Blk, ric = Ric}.
+h3qpackblk_p(X) -> is_record(X, h3qpackblk).
+h3qpackblk_reply(#h3qpackblk{reply = Val}) -> Val.
+h3qpackblk_with_reply(Rec, Val) -> Rec#h3qpackblk{reply = Val}.
+h3qpackblk_tag(#h3qpackblk{tag = Val}) -> Val.
+h3qpackblk_with_tag(Rec, Val) -> Rec#h3qpackblk{tag = Val}.
+h3qpackblk_sid(#h3qpackblk{sid = Val}) -> Val.
+h3qpackblk_with_sid(Rec, Val) -> Rec#h3qpackblk{sid = Val}.
+h3qpackblk_blk(#h3qpackblk{blk = Val}) -> Val.
+h3qpackblk_with_blk(Rec, Val) -> Rec#h3qpackblk{blk = Val}.
+h3qpackblk_ric(#h3qpackblk{ric = Val}) -> Val.
+h3qpackblk_with_ric(Rec, Val) -> Rec#h3qpackblk{ric = Val}.
+
+make_h3qpackctx(LocalCap, LocalBlk, EncSid, DecSid, DecAcked, EncTbl, DecTbl, EncBuf, DecBuf, Blocked) -> #h3qpackctx{local_cap = LocalCap, local_blk = LocalBlk, enc_sid = EncSid, dec_sid = DecSid, dec_acked = DecAcked, enc_tbl = EncTbl, dec_tbl = DecTbl, enc_buf = EncBuf, dec_buf = DecBuf, blocked = Blocked}.
+h3qpackctx_p(X) -> is_record(X, h3qpackctx).
+h3qpackctx_local_cap(#h3qpackctx{local_cap = Val}) -> Val.
+h3qpackctx_with_local_cap(Rec, Val) -> Rec#h3qpackctx{local_cap = Val}.
+h3qpackctx_local_blk(#h3qpackctx{local_blk = Val}) -> Val.
+h3qpackctx_with_local_blk(Rec, Val) -> Rec#h3qpackctx{local_blk = Val}.
+h3qpackctx_enc_sid(#h3qpackctx{enc_sid = Val}) -> Val.
+h3qpackctx_with_enc_sid(Rec, Val) -> Rec#h3qpackctx{enc_sid = Val}.
+h3qpackctx_dec_sid(#h3qpackctx{dec_sid = Val}) -> Val.
+h3qpackctx_with_dec_sid(Rec, Val) -> Rec#h3qpackctx{dec_sid = Val}.
+h3qpackctx_dec_acked(#h3qpackctx{dec_acked = Val}) -> Val.
+h3qpackctx_with_dec_acked(Rec, Val) -> Rec#h3qpackctx{dec_acked = Val}.
+h3qpackctx_enc_tbl(#h3qpackctx{enc_tbl = Val}) -> Val.
+h3qpackctx_with_enc_tbl(Rec, Val) -> Rec#h3qpackctx{enc_tbl = Val}.
+h3qpackctx_dec_tbl(#h3qpackctx{dec_tbl = Val}) -> Val.
+h3qpackctx_with_dec_tbl(Rec, Val) -> Rec#h3qpackctx{dec_tbl = Val}.
+h3qpackctx_enc_buf(#h3qpackctx{enc_buf = Val}) -> Val.
+h3qpackctx_with_enc_buf(Rec, Val) -> Rec#h3qpackctx{enc_buf = Val}.
+h3qpackctx_dec_buf(#h3qpackctx{dec_buf = Val}) -> Val.
+h3qpackctx_with_dec_buf(Rec, Val) -> Rec#h3qpackctx{dec_buf = Val}.
+h3qpackctx_blocked(#h3qpackctx{blocked = Val}) -> Val.
+h3qpackctx_with_blocked(Rec, Val) -> Rec#h3qpackctx{blocked = Val}.
+
+%% Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
+% local
+% -spec h3_qpack_new(integer(), integer(), integer(), integer()) -> h3qpackctx().
+h3_qpack_new(LocalCap, LocalBlk, EncSid, DecSid) ->
+    make_h3qpackctx(
+        LocalCap,
+        LocalBlk,
+        EncSid,
+        DecSid,
+        0,
+        acr_h3_qpack:qpack_table_new(0, 0),
+        acr_h3_qpack:qpack_table_new(LocalCap, LocalBlk),
+        "",
+        "",
+        nil
+    ).
+
+%% Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec).
+% local
+% !caps: (!io !actors)
+% -spec open_qpack_streams(acr_quic:quicconn(), integer()) -> {integer(), integer()}.
+open_qpack_streams(C, LocalCap) ->
+    case (LocalCap =< 0) of
+        true -> al_cons(-1, -1);
+        false ->
+            Es = acr_quic:quic_open_stream(C, nil),
+            Ds = acr_quic:quic_open_stream(C, nil),
+            case (Es >= 0) of
+                true -> acr_quic:quic_stream_send(C, Es, bytes_byte(2), nil);
+                false -> nil
+            end,
+            case (Ds >= 0) of
+                true -> acr_quic:quic_stream_send(C, Ds, bytes_byte(3), nil);
+                false -> nil
+            end,
+            al_cons(Es, Ds)
+    end.
+
+%% Apply peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS,
+%% preserving peer-max-cap separately from active eff-cap for RFC 9204 Section 3.2.3 MaxEntries.
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_on_settings(acr_quic:quicconn(), h3qpackctx(), integer(), integer()) -> h3qpackctx().
+h3_qpack_on_settings(C, Qctx, Pcap, Pblk) ->
+    Lcap = h3qpackctx_local_cap(Qctx),
+    Eff = case ((Lcap =< 0) orelse (Pcap =< 0)) of
+        true -> 0;
+        false -> case (Lcap < Pcap) of
+            true -> Lcap;
+            false -> Pcap
+        end
+    end,
+    Es = h3qpackctx_enc_sid(Qctx),
+    case ((Eff =< 0) orelse (Es < 0)) of
+        true -> Qctx;
+        false ->
+            T1 = acr_h3_qpack:qpack_table_new_encoder(Pcap, Eff, Pblk),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> Qctx;
+                false ->
+                    acr_quic:quic_stream_send(C, Es, acr_h3_qpack:qpack_enc_set_cap(Eff), nil),
+                    h3qpackctx_with_enc_tbl(Qctx, T1)
+            end
+    end.
+
+%% Retry blocked QPACK decode waiters after dec-tbl insert-count advances; returns (kept . dec-acked).
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_unblock(acr_quic:quicconn(), integer(), acr_h3_qpack:qpacktable(), list(h3qpackblk()), list(h3qpackblk()), integer()) -> {list(h3qpackblk()), integer()}.
+h3_qpack_unblock(C, DecSid, Dt, Ws, Keep, Dack) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> al_cons(lists:reverse(Keep), Dack);
+        false ->
+            W = al_car(Ws),
+            case (h3qpackblk_ric(W) > acr_h3_qpack:qpacktable_insert_count(Dt)) of
+                true -> h3_qpack_unblock(C, DecSid, Dt, al_cdr(Ws), al_cons(W, Keep), Dack);
+                false ->
+                    R = acr_h3_qpack:qpack_decode_section_dyn(Dt, h3qpackblk_blk(W)),
+                    case (acr_h3_qpack:qpackdecres_status(R) =:= 0) of
+                        true -> Ric = acr_h3_qpack:qpackdecres_ric(R),
+                        Ndack = case ((Ric > 0) andalso (DecSid >= 0)) of
+                            true ->
+                                acr_quic:quic_stream_send(C, DecSid, acr_h3_qpack:qpack_enc_section_ack(h3qpackblk_sid(W)), nil),
+                                case (Ric > Dack) of
+                                    true -> Ric;
+                                    false -> Dack
+                                end;
+                            false -> Dack
+                        end,
+                        (h3qpackblk_reply(W) ! {h3decreply, h3qpackblk_tag(W), acr_h3_qpack:qpackdecres_fields(R), 0}),
+                        h3_qpack_unblock(C, DecSid, Dt, al_cdr(Ws), Keep, Ndack);
+                        false -> acr_quic:quic_close(C, 512, "QPACK decompression failed"),
+                        (h3qpackblk_reply(W) ! {h3decreply, h3qpackblk_tag(W), nil, 512}),
+                        h3_qpack_unblock(C, DecSid, Dt, al_cdr(Ws), Keep, Dack)
+                    end
+            end
+    end.
+
+%% Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
+%% Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_on_enc(acr_quic:quicconn(), h3qpackctx(), string()) -> h3qpackctx().
+h3_qpack_on_enc(C, Qctx, Chunk) ->
+    Buf = case (al_len(h3qpackctx_enc_buf(Qctx)) =:= 0) of
+        true -> Chunk;
+        false -> (h3qpackctx_enc_buf(Qctx) ++ Chunk)
+    end,
+    R = acr_h3_qpack:qpack_apply_encoder_stream(h3qpackctx_dec_tbl(Qctx), Buf),
+    case (acr_h3_qpack:qpackstreamres_err(R) > 0) of
+        true ->
+            acr_quic:quic_close(C, acr_h3_qpack:qpackstreamres_err(R), "QPACK encoder stream error"),
+            Qctx;
+        false ->
+            Dt2 = acr_h3_qpack:qpackstreamres_tbl(R),
+            Ds = h3qpackctx_dec_sid(Qctx),
+            Dack0 = h3qpackctx_dec_acked(Qctx),
+            Ub = case al_null(h3qpackctx_blocked(Qctx)) of
+                true -> al_cons(nil, Dack0);
+                false -> h3_qpack_unblock(C, Ds, Dt2, h3qpackctx_blocked(Qctx), nil, Dack0)
+            end,
+            Rem = al_car(Ub),
+            Dack1 = al_cdr(Ub),
+            Nic = acr_h3_qpack:qpacktable_insert_count(Dt2),
+            Dack2 = case ((Nic > Dack1) andalso (Ds >= 0)) of
+                true ->
+                    acr_quic:quic_stream_send(C, Ds, acr_h3_qpack:qpack_enc_ic_inc(al_wrap((Nic - Dack1))), nil),
+                    Nic;
+                false -> Dack1
+            end,
+            h3qpackctx_with_dec_acked(
+                h3qpackctx_with_blocked(
+                    h3qpackctx_with_enc_buf(h3qpackctx_with_dec_tbl(Qctx, Dt2), acr_h3_qpack:qpackstreamres_rest(R)),
+                    Rem
+                ),
+                Dack2
+            )
+    end.
+
+%% Apply incoming peer QPACK decoder stream bytes (0x03).
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_on_dec(acr_quic:quicconn(), h3qpackctx(), string()) -> h3qpackctx().
+h3_qpack_on_dec(C, Qctx, Chunk) ->
+    Buf = case (al_len(h3qpackctx_dec_buf(Qctx)) =:= 0) of
+        true -> Chunk;
+        false -> (h3qpackctx_dec_buf(Qctx) ++ Chunk)
+    end,
+    R = acr_h3_qpack:qpack_apply_decoder_stream(h3qpackctx_enc_tbl(Qctx), Buf),
+    case (acr_h3_qpack:qpackstreamres_err(R) > 0) of
+        true ->
+            acr_quic:quic_close(C, acr_h3_qpack:qpackstreamres_err(R), "QPACK decoder stream error"),
+            Qctx;
+        false ->
+            h3qpackctx_with_dec_buf(
+                h3qpackctx_with_enc_tbl(Qctx, acr_h3_qpack:qpackstreamres_tbl(R)),
+                acr_h3_qpack:qpackstreamres_rest(R)
+            )
+    end.
+
+%% Partition blocked waiters removing entries for sid; returns (kept . removed-any).
+% local
+% -spec drop_blocked_sid(list(h3qpackblk()), integer(), list(h3qpackblk()), boolean()) -> {list(h3qpackblk()), boolean()}.
+drop_blocked_sid(Ws, Sid, Keep, Hit) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> al_cons(lists:reverse(Keep), Hit);
+        false -> case (h3qpackblk_sid(al_car(Ws)) =:= Sid) of
+            true -> drop_blocked_sid(al_cdr(Ws), Sid, Keep, true);
+            false -> drop_blocked_sid(al_cdr(Ws), Sid, al_cons(al_car(Ws), Keep), Hit)
+        end
+    end.
+
+%% Release any blocked QPACK decoder entry for stream sid and emit RFC 9204 Section 4.4.2
+%% Stream Cancellation whenever QPACK dynamic table decoding is active.
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_cancel_sid(acr_quic:quicconn(), h3qpackctx(), integer()) -> h3qpackctx().
+h3_qpack_cancel_sid(C, Qctx, Sid) ->
+    Ds = h3qpackctx_dec_sid(Qctx),
+    Active = ((Sid >= 0) andalso
+        (Ds >= 0) andalso
+        (acr_h3_qpack:qpacktable_max_cap(h3qpackctx_dec_tbl(Qctx)) > 0)),
+    R = case al_null(h3qpackctx_blocked(Qctx)) of
+        true -> [nil];
+        false -> drop_blocked_sid(h3qpackctx_blocked(Qctx), Sid, nil, nil)
+    end,
+    case al_truthy(Active) of
+        true -> acr_quic:quic_stream_send(C, Ds, acr_h3_qpack:qpack_enc_stream_cancel(Sid), nil);
+        false -> nil
+    end,
+    case al_truthy(al_cdr(R)) of
+        true -> h3qpackctx_with_blocked(Qctx, al_car(R));
+        false -> Qctx
+    end.
+
+%% Encode outbound fields for stream sid via dynamic table, transmitting encoder stream instructions first.
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_do_enc(acr_quic:quicconn(), h3qpackctx(), pid(), integer(), integer(), list({string(), string()})) -> h3qpackctx().
+h3_qpack_do_enc(C, Qctx, Reply, Tag, Sid, Fields) ->
+    R = acr_h3_qpack:qpack_encode_section_stream(h3qpackctx_enc_tbl(Qctx), Sid, Fields, true),
+    Insts = acr_h3_qpack:qpackencres_enc_insts(R),
+    case ((al_len(Insts) > 0) andalso (h3qpackctx_enc_sid(Qctx) >= 0)) of
+        true -> acr_quic:quic_stream_send(C, h3qpackctx_enc_sid(Qctx), Insts, nil);
+        false -> nil
+    end,
+    (Reply ! {h3encreply, Tag, acr_h3_qpack:qpackencres_block(R)}),
+    h3qpackctx_with_enc_tbl(Qctx, acr_h3_qpack:qpackencres_tbl(R)).
+
+%% Decode an inbound HEADERS block via dynamic table, enforcing 64 KiB blocked cap & SETTINGS_QPACK_BLOCKED_STREAMS.
+% local
+% !caps: (!io !actors)
+% -spec h3_qpack_do_dec(acr_quic:quicconn(), h3qpackctx(), pid(), integer(), integer(), string()) -> h3qpackctx().
+h3_qpack_do_dec(C, Qctx, Reply, Tag, Sid, Blk) ->
+    case (al_len(Blk) > 65536) of
+        true ->
+            acr_quic:quic_close(C, 512, "QPACK field section exceeds 64 KiB cap"),
+            (Reply ! {h3decreply, Tag, nil, 512}),
+            Qctx;
+        false ->
+            R = acr_h3_qpack:qpack_decode_section_dyn(h3qpackctx_dec_tbl(Qctx), Blk),
+            case (acr_h3_qpack:qpackdecres_status(R) =:= 0) of
+                true -> Ric = acr_h3_qpack:qpackdecres_ric(R),
+                Ds = h3qpackctx_dec_sid(Qctx),
+                Dack = h3qpackctx_dec_acked(Qctx),
+                Ndack = case ((Ric > 0) andalso (Ds >= 0)) of
+                    true ->
+                        acr_quic:quic_stream_send(C, Ds, acr_h3_qpack:qpack_enc_section_ack(Sid), nil),
+                        case (Ric > Dack) of
+                            true -> Ric;
+                            false -> Dack
+                        end;
+                    false -> Dack
+                end,
+                (Reply ! {h3decreply, Tag, acr_h3_qpack:qpackdecres_fields(R), 0}),
+                case (Ndack =:= Dack) of
+                    true -> Qctx;
+                    false -> h3qpackctx_with_dec_acked(Qctx, Ndack)
+                end;
+                false -> case (acr_h3_qpack:qpackdecres_status(R) =:= 1) of
+                    true -> case (al_len(h3qpackctx_blocked(Qctx)) >= h3qpackctx_local_blk(Qctx)) of
+                        true ->
+                            acr_quic:quic_close(C, 512, "QPACK blocked streams exceeded"),
+                            (Reply ! {h3decreply, Tag, nil, 512}),
+                            Qctx;
+                        false ->
+                            h3qpackctx_with_blocked(
+                                Qctx,
+                                (h3qpackctx_blocked(Qctx) ++ [make_h3qpackblk(Reply, Tag, Sid, Blk, acr_h3_qpack:qpackdecres_ric(R))])
+                            )
+                    end;
+                    false -> acr_quic:quic_close(C, 512, "QPACK decompression failed"),
+                    (Reply ! {h3decreply, Tag, nil, 512}),
+                    Qctx
+                end
+            end
+    end.
+
+%% RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+% local
+% !caps: (!io !actors)
+% -spec qpack_rpc_enc(pid(), integer(), list({string(), string()})) -> string().
+qpack_rpc_enc(Owner, Sid, Fields) ->
+    Tag = sys_time_ns(),
+    (Owner ! {h3qpackencreq, self(), Tag, Sid, Fields}),
+    receive
+        {h3encreply, Tg, Blk} when (Tg =:= Tag) -> Blk
+    after 5000 ->
+        qpack_encode_field_section(Fields)
+    end.
+
+%% RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+% local
+% !caps: (!io !actors)
+% -spec qpack_rpc_dec(pid(), integer(), string()) -> list({string(), string()}) | nil.
+qpack_rpc_dec(Owner, Sid, Blk) ->
+    Tag = sys_time_ns(),
+    (Owner ! {h3qpackdecreq, self(), Tag, Sid, Blk}),
+    receive
+        {h3decreply, Tg, Fs, _} when (Tg =:= Tag) -> Fs
+    after 5000 ->
+        (Owner ! {h3qpackcancel, Sid}),
+        nil
     end.
 
 %% Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
@@ -1884,7 +1828,14 @@ read_request(C, Sid, Owner, Acc, Total, Held, Deadline) ->
                         false -> case ((Grant > 0) andalso (not al_truthy(reserve(Owner, Grant)))) of
                             true -> make_h3body(nil, Held, true);
                             false -> case al_truthy(al_cdr(R)) of
-                                true -> make_h3body(bytes_concat(lists:reverse(al_cons(al_car(R), Acc))), al_wrap((Held + Grant)), nil);
+                                true -> make_h3body(
+                                    case (Acc =:= nil orelse Acc =:= []) of
+                                        true -> al_car(R);
+                                        false -> bytes_concat(lists:reverse(al_cons(al_car(R), Acc)))
+                                    end,
+                                    al_wrap((Held + Grant)),
+                                    nil
+                                );
                                 false -> read_request(C, Sid, Owner, al_cons(al_car(R), Acc), N, al_wrap((Held + Grant)), Deadline)
                             end
                         end
@@ -1916,17 +1867,97 @@ drain_until(C, Sid, Deadline) ->
             end
     end.
 
-%% Request stream actor: read within the connection budget, release the reservation, run the
-%% handler and write the response with FIN. A frame that may not appear on a request stream closes the
-%% connection with its H3 error code; a malformed or oversized request resets the stream with
-%% H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
-%% The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+%% Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+% local
+% !caps: (!io !actors)
+% -spec parse_request_opt(string(), integer(), pid(), boolean()) -> h3request() | nil.
+parse_request_opt(Wire, Sid, Owner, QpackOn) ->
+    case (not al_truthy(QpackOn)) of
+        true -> h3_parse_request(Wire);
+        false ->
+            Fs0 = h3_decode_frames(Wire),
+            case (Fs0 =:= nil orelse Fs0 =:= []) of
+                true -> nil;
+                false ->
+                    Fs = skip_unknown(Fs0),
+                    case (Fs =:= nil orelse Fs =:= []) of
+                        true -> nil;
+                        false ->
+                            case al_car(Fs) of
+                                {h3headers, Blk} -> build_request(qpack_rpc_dec(Owner, Sid, Blk), al_cdr(Fs));
+                                _ -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+% local
+% !caps: (!io !actors)
+% -spec parse_response_opt(string(), integer(), pid(), boolean(), boolean()) -> h3response() | nil.
+parse_response_opt(Wire, Sid, Owner, Head, QpackOn) ->
+    case (not al_truthy(QpackOn)) of
+        true -> h3_parse_response(Wire, Head);
+        false ->
+            Fs0 = h3_decode_frames(Wire),
+            case (Fs0 =:= nil orelse Fs0 =:= []) of
+                true -> nil;
+                false ->
+                    Fs = skip_unknown(Fs0),
+                    case (Fs =:= nil orelse Fs =:= []) of
+                        true -> nil;
+                        false ->
+                            case al_car(Fs) of
+                                {h3headers, Blk} -> Fields = qpack_rpc_dec(Owner, Sid, Blk),
+                                case ((Fields =:= nil orelse Fields =:= []) orelse (not al_truthy(response_fields_ok(Fields)))) of
+                                    true -> nil;
+                                    false ->
+                                        Status = parse_status(h3_header_get(Fields, ":status")),
+                                        Body = data_body(al_cdr(Fs), nil, nil),
+                                        case ((Body =:= nil orelse Body =:= []) orelse
+                                            (Status < 0) orelse
+                                            (Status =:= 101) orelse
+                                            (al_truthy(no_content(Status, Head)) andalso (al_len(Body) > 0)) orelse
+                                            (not al_truthy(length_ok(Fields, al_len(Body), (not al_truthy(no_content(Status, Head))))))) of
+                                            true -> nil;
+                                            false -> make_h3response(Status, regular_fields(Fields, nil), Body)
+                                        end
+                                end;
+                                _ -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+%% release any reservation, run the handler and write the response with FIN asynchronously.
 % local
 % !caps: (!io !actors !e)
-% -spec request_actor(acr_quic:quicconn(), integer(), pid(), fun((h3request()) -> h3response())) -> atom().
-request_actor(C, Sid, Owner, Handler) ->
+% -spec request_actor(acr_quic:quicconn(), integer(), pid(), fun((h3request()) -> h3response()), boolean(), string(), boolean()) -> atom().
+request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
     Deadline = al_wrap((sys_time_ns() + 30000000000)),
-    Rd = read_request(C, Sid, Owner, nil, 0, 0, Deadline),
+    Ilen = al_len(Init),
+    Rd = case (al_truthy(InitFin) andalso (Ilen =< body_quantum())) of
+        true -> make_h3body(Init, 0, nil);
+        false -> case (Ilen > 0) of
+            true -> Need = al_wrap((Ilen - body_quantum())),
+            Grant = case (Need =< 0) of
+                true -> 0;
+                false -> al_wrap((body_quantum() * al_wrap(al_div(al_wrap((Need + al_wrap((body_quantum() - 1)))), body_quantum()))))
+            end,
+            case (Ilen > max_request_bytes()) of
+                true -> make_h3body(nil, 0, nil);
+                false -> case ((Grant > 0) andalso (not al_truthy(reserve(Owner, Grant)))) of
+                    true -> make_h3body(nil, 0, true);
+                    false -> case al_truthy(InitFin) of
+                        true -> make_h3body(Init, Grant, nil);
+                        false -> read_request(C, Sid, Owner, [Init], Ilen, Grant, Deadline)
+                    end
+                end
+            end;
+            false -> read_request(C, Sid, Owner, nil, 0, 0, Deadline)
+        end
+    end,
     _Rel = case (h3body_held(Rd) > 0) of
         true -> (Owner ! {h3charge, self(), 0, al_wrap((0 - h3body_held(Rd)))});
         false -> nil
@@ -1938,13 +1969,17 @@ request_actor(C, Sid, Owner, Handler) ->
     end,
     Req = case ((Wire =:= nil orelse Wire =:= []) orelse (Code > 0)) of
         true -> nil;
-        false -> h3_parse_request(Wire)
+        false -> parse_request_opt(Wire, Sid, Owner, QpackOn)
     end,
     case (Code > 0) of
         true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
         error;
         false -> case (Req =:= nil orelse Req =:= []) of
-            true -> acr_quic:quic_stream_reset(
+            true -> case al_truthy(QpackOn) of
+                true -> (Owner ! {h3qpackcancel, Sid});
+                false -> nil
+            end,
+            acr_quic:quic_stream_reset(
                 C,
                 Sid,
                 case al_truthy(h3body_refused(Rd)) of
@@ -1957,7 +1992,12 @@ request_actor(C, Sid, Owner, Handler) ->
                 false -> malformed
             end;
             false -> Resp = Handler(Req),
-            acr_quic:quic_stream_send(C, Sid, response_wire(Resp, (h3request_method(Req) =:= "HEAD")), true),
+            Head = (h3request_method(Req) =:= "HEAD"),
+            Out = case al_truthy(QpackOn) of
+                true -> response_wire_blk(Resp, Head, qpack_rpc_enc(Owner, Sid, response_fields(Resp)));
+                false -> response_wire(Resp, Head)
+            end,
+            acr_quic:quic_stream_send_async(C, Sid, Out, true),
             served
         end
     end.
@@ -2052,23 +2092,24 @@ conn_drain(C, Active, Deadline, Bud) ->
     end.
 
 %% Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-%% registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
+%% registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
 % local
 % !caps: (!io !actors !e)
-% -spec server_conn(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), #{pid() => integer()}, integer(), list(integer()), h3budget()) -> atom().
-server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud) ->
+% -spec server_conn(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), #{pid() => integer()}, integer(), list(integer()), h3budget(), h3qpackctx()) -> atom().
+server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
     receive
         _ ->
             case (tg =:= Tag) of
                 true -> case (sid >= 0) of
                 true -> Me = self(),
+                Qon = (h3qpackctx_local_cap(Qctx) > 0),
                 P = case ((sid band 2) =:= 2) of
                     true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "", nil) end, nil) end);
-                    false -> spawn(fun() -> al_apply(fun() -> request_actor(C, sid, Me, Handler) end, nil) end)
+                    false -> spawn(fun() -> al_apply(fun() -> request_actor(C, sid, Me, Handler, Qon, init, fin) end, nil) end)
                 end,
                 Ntag = sys_time_ns(),
                 erlang:monitor(process, P),
-                acr_quic:quic_accept_stream_async(C, Ntag, 1000),
+                acr_quic:quic_accept_stream_data_async(C, Ntag, 1000),
                 server_conn(
                     C,
                     Handler,
@@ -2087,14 +2128,15 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud) ->
                             end
                     end,
                     Claimed,
-                    Bud
+                    Bud,
+                    Qctx
                 );
                 false -> case (not al_truthy(conn_open(C))) of
                     true -> closed;
                     false ->
                         Ntag_1 = sys_time_ns(),
-                        acr_quic:quic_accept_stream_async(C, Ntag_1, 1000),
-                        server_conn(C, Handler, CtlSid, Ntag_1, Active, MaxBidi, Claimed, Bud)
+                        acr_quic:quic_accept_stream_data_async(C, Ntag_1, 1000),
+                        server_conn(C, Handler, CtlSid, Ntag_1, Active, MaxBidi, Claimed, Bud, Qctx)
                 end
             end;
                 false -> error(invalid_message)
@@ -2112,37 +2154,117 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud) ->
                 true -> al_cons(Ty, Claimed);
                 false -> Claimed
             end,
-            Bud
+            Bud,
+            Qctx
         );
-        {h3charge, Reply_1, Rtag_1, N} -> R = budget_step(Bud, Reply_1, N),
+        {h3peersettings, Pcap, Pblk} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_on_settings(C, Qctx, Pcap, Pblk)
+        );
+        {h3qpackencbytes, Chunk} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, h3_qpack_on_enc(C, Qctx, Chunk));
+        {h3qpackdecbytes, Chunk_1} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_on_dec(C, Qctx, Chunk_1)
+        );
+        {h3qpackencreq, Reply_1, Rtag_1, Sid, Fields} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_do_enc(C, Qctx, Reply_1, Rtag_1, Sid, Fields)
+        );
+        {h3qpackdecreq, Reply_2, Rtag_2, Sid_1, Blk} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_do_dec(C, Qctx, Reply_2, Rtag_2, Sid_1, Blk)
+        );
+        {h3qpackcancel, Sid_2} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_cancel_sid(C, Qctx, Sid_2)
+        );
+        {h3charge, Reply_3, Rtag_3, N} -> R = budget_step(Bud, Reply_3, N),
         case (N > 0) of
-            true -> (Reply_1 ! {h3ok, Rtag_1, al_car(R)});
+            true -> (Reply_3 ! {h3ok, Rtag_3, al_car(R)});
             false -> nil
         end,
-        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, al_cdr(R));
-        [down, P_1, Reason] -> case (maps:is_key(P_1, Active) andalso (not (Reason =:= normal))) of
-            true -> acr_quic:quic_stream_reset(C, maps:get(P_1, Active, nil), 258);
-            false -> nil
+        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, al_cdr(R), Qctx);
+        [down, P_1, Reason] -> Qctx2 = case maps:is_key(P_1, Active) of
+            true ->
+                Asid = maps:get(P_1, Active, nil),
+                case (not (Reason =:= normal)) of
+                    true -> acr_quic:quic_stream_reset(C, Asid, 258),
+                    h3_qpack_cancel_sid(C, Qctx, Asid);
+                    false -> case al_null(h3qpackctx_blocked(Qctx)) of
+                        true -> Qctx;
+                        false -> R_1 = drop_blocked_sid(h3qpackctx_blocked(Qctx), Asid, nil, nil),
+                        case al_truthy(al_cdr(R_1)) of
+                            true -> h3_qpack_cancel_sid(C, Qctx, Asid);
+                            false -> Qctx
+                        end
+                    end
+                end;
+            false -> Qctx
         end,
-        server_conn(C, Handler, CtlSid, Tag, untrack(Active, P_1), MaxBidi, Claimed, budget_drop(Bud, P_1));
-        {h3stop, Reply_2, Rtag_2} -> Goaway = case (MaxBidi < 0) of
+        server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            untrack(Active, P_1),
+            MaxBidi,
+            Claimed,
+            budget_drop(Bud, P_1),
+            Qctx2
+        );
+        {h3stop, Reply_4, Rtag_4} -> Goaway = case (MaxBidi < 0) of
             true -> 0;
             false -> al_wrap((MaxBidi + 4))
         end,
         acr_quic:quic_stream_send(C, CtlSid, h3_encode_frame({h3goaway, Goaway}), nil),
         conn_drain(C, Active, al_wrap((sys_time_ns() + 5000000000)), Bud),
-        (Reply_2 ! {h3ok, Rtag_2, Goaway}),
+        (Reply_4 ! {h3ok, Rtag_4, Goaway}),
         stopped;
-        {h3goawayseen, _} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud)
+        {h3goawayseen, _} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
     after 60000 ->
-        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud)
+        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
     end.
 
-%% Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
+%% Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve.
 % local
 % !caps: (!io !actors !e)
-% -spec server_conn_start(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer()) -> atom().
-server_conn_start(C, Handler, Cap) ->
+% -spec server_conn_start(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), integer()) -> atom().
+server_conn_start(C, Handler, Cap, Qcap, Qblk) ->
     Ctl = acr_quic:quic_open_stream(C, nil),
     Tag = sys_time_ns(),
     case (Ctl < 0) of
@@ -2150,9 +2272,20 @@ server_conn_start(C, Handler, Cap) ->
             acr_quic:quic_close(C, 259, "cannot open control stream"),
             error;
         false ->
-            acr_quic:quic_stream_send(C, Ctl, control_preface(), nil),
-            acr_quic:quic_accept_stream_async(C, Tag, 1000),
-            server_conn(C, Handler, Ctl, Tag, #{}, -1, nil, make_h3budget(Cap, 0, #{}))
+            Qs = open_qpack_streams(C, Qcap),
+            acr_quic:quic_stream_send(C, Ctl, control_preface(Qcap, Qblk), nil),
+            acr_quic:quic_accept_stream_data_async(C, Tag, 1000),
+            server_conn(
+                C,
+                Handler,
+                Ctl,
+                Tag,
+                #{},
+                -1,
+                nil,
+                make_h3budget(Cap, 0, #{}),
+                h3_qpack_new(Qcap, Qblk, al_car(Qs), al_cdr(Qs))
+            )
     end.
 
 %% Ask every connection actor to shut down gracefully, all at once.
@@ -2196,12 +2329,11 @@ remove_pid(Ps, P, Acc) ->
         end
     end.
 
-%% Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
-%% until stopped.
+%% Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
 % local
 % !caps: (!io !actors !e)
-% -spec acceptor(acr_quic:quiclistener(), fun((h3request()) -> h3response()), integer(), list(pid()), integer()) -> atom().
-acceptor(L, Handler, Tag, Conns, Cap) ->
+% -spec acceptor(acr_quic:quiclistener(), fun((h3request()) -> h3response()), integer(), list(pid()), integer(), integer(), integer()) -> atom().
+acceptor(L, Handler, Tag, Conns, Cap, Qcap, Qblk) ->
     receive
         _ ->
             case (tg =:= Tag) of
@@ -2210,14 +2342,14 @@ acceptor(L, Handler, Tag, Conns, Cap) ->
             case is_pid(p) of
                 true ->
                     Qc = acr_quic:make_quicconn(p, nil),
-                    Cp = spawn(fun() -> al_apply(fun() -> server_conn_start(Qc, Handler, Cap) end, nil) end),
+                    Cp = spawn(fun() -> al_apply(fun() -> server_conn_start(Qc, Handler, Cap, Qcap, Qblk) end, nil) end),
                     erlang:monitor(process, Cp),
-                    acceptor(L, Handler, Ntag, al_cons(Cp, Conns), Cap);
-                false -> acceptor(L, Handler, Ntag, Conns, Cap)
+                    acceptor(L, Handler, Ntag, al_cons(Cp, Conns), Cap, Qcap, Qblk);
+                false -> acceptor(L, Handler, Ntag, Conns, Cap, Qcap, Qblk)
             end;
                 false -> error(invalid_message)
             end;
-        [down, P, _] -> acceptor(L, Handler, Tag, remove_pid(Conns, P, nil), Cap);
+        [down, P, _] -> acceptor(L, Handler, Tag, remove_pid(Conns, P, nil), Cap, Qcap, Qblk);
         {h3stop, Reply, Rtag} -> begin
             Tag2 = sys_time_ns(),
             send_stops(Conns, Tag2),
@@ -2227,28 +2359,46 @@ acceptor(L, Handler, Tag, Conns, Cap) ->
         (Reply ! {h3ok, Rtag, al_len(Conns)}),
         stopped
     after 60000 ->
-        acceptor(L, Handler, Tag, Conns, Cap)
+        acceptor(L, Handler, Tag, Conns, Cap, Qcap, Qblk)
     end.
 
-%% Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
-%% max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
-%% H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
+%% Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits.
 % !caps: (!io !actors !fs-ro !e)
-% -spec acr_h3_start_opts(string(), integer(), acr_quic:quicconfig(), fun((h3request()) -> h3response()), integer()) -> h3server() | nil.
-acr_h3_start_opts(Host, Port, Cfg, Handler, MaxBuffered) ->
+% -spec acr_h3_start_qpack(string(), integer(), acr_quic:quicconfig(), fun((h3request()) -> h3response()), integer(), integer(), integer()) -> h3server() | nil.
+acr_h3_start_qpack(Host, Port, Cfg, Handler, MaxBuffered, QpackCap, QpackBlocked) ->
     L = acr_quic:quic_listen(Host, Port, Cfg),
     Cap = case (MaxBuffered < 0) of
         true -> 0;
         false -> MaxBuffered
+    end,
+    Qc = case (QpackCap < 0) of
+        true -> 0;
+        false -> case (QpackCap > 65536) of
+            true -> 65536;
+            false -> QpackCap
+        end
+    end,
+    Qb = case (QpackBlocked < 0) of
+        true -> 0;
+        false -> case (QpackBlocked > 1024) of
+            true -> 1024;
+            false -> QpackBlocked
+        end
     end,
     case (L =:= nil orelse L =:= []) of
         true -> nil;
         false ->
             P = spawn(fun() -> al_apply(fun() -> Tag = sys_time_ns(),
     acr_quic:quic_accept_async(L, Tag, 1000),
-    acceptor(L, Handler, Tag, nil, Cap) end, nil) end),
+    acceptor(L, Handler, Tag, nil, Cap, Qc, Qb) end, nil) end),
             make_h3server(L, P, acr_quic:quic_listener_port(L))
     end.
+
+%% Start an HTTP/3 server on host:port with max-buffered request-body budget and static QPACK (cap=0).
+% !caps: (!io !actors !fs-ro !e)
+% -spec acr_h3_start_opts(string(), integer(), acr_quic:quicconfig(), fun((h3request()) -> h3response()), integer()) -> h3server() | nil.
+acr_h3_start_opts(Host, Port, Cfg, Handler, MaxBuffered) ->
+    acr_h3_start_qpack(Host, Port, Cfg, Handler, MaxBuffered, 0, 0).
 
 %% Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
 % !caps: (!io !actors !fs-ro !e)
@@ -2274,14 +2424,12 @@ acr_h3_stop(S) ->
         nil
     end.
 
-%% Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
-%% H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
-%% GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
-%% of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
+%% Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
+%% drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
 % local
 % !caps: (!io !actors)
-% -spec client_ctl(acr_quic:quicconn(), integer(), integer(), list(integer())) -> atom().
-client_ctl(C, Tag, Goaway, Claimed) ->
+% -spec client_ctl(acr_quic:quicconn(), integer(), integer(), list(integer()), h3qpackctx()) -> atom().
+client_ctl(C, Tag, Goaway, Claimed, Qctx) ->
     receive
         [down, P, _] ->
             case (P =:= acr_quic:quicconn_pid(C)) of
@@ -2302,7 +2450,7 @@ client_ctl(C, Tag, Goaway, Claimed) ->
                         false -> nil
                     end,
                     acr_quic:quic_accept_stream_async(C, Ntag, 1000),
-                    client_ctl(C, Ntag, Goaway, Claimed)
+                    client_ctl(C, Ntag, Goaway, Claimed, Qctx)
                 end
             end;
                 false -> error(invalid_message)
@@ -2316,29 +2464,39 @@ client_ctl(C, Tag, Goaway, Claimed) ->
             case (Code =:= 0) of
                 true -> al_cons(Ty, Claimed);
                 false -> Claimed
-            end
+            end,
+            Qctx
         );
+        {h3peersettings, Pcap, Pblk} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_on_settings(C, Qctx, Pcap, Pblk));
+        {h3qpackencbytes, Chunk} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_on_enc(C, Qctx, Chunk));
+        {h3qpackdecbytes, Chunk_1} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_on_dec(C, Qctx, Chunk_1));
+        {h3qpackencreq, Reply_1, Rtag_1, Sid, Fields} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_do_enc(C, Qctx, Reply_1, Rtag_1, Sid, Fields));
+        {h3qpackdecreq, Reply_2, Rtag_2, Sid_1, Blk} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_do_dec(C, Qctx, Reply_2, Rtag_2, Sid_1, Blk));
+        {h3qpackcancel, Sid_2} -> client_ctl(C, Tag, Goaway, Claimed, h3_qpack_cancel_sid(C, Qctx, Sid_2));
+        {h3qpackstats, Reply_3, Rtag_3} -> (Reply_3 ! {h3pair, Rtag_3, acr_h3_qpack:qpacktable_insert_count(h3qpackctx_enc_tbl(Qctx)), acr_h3_qpack:qpacktable_insert_count(h3qpackctx_dec_tbl(Qctx))}),
+        client_ctl(C, Tag, Goaway, Claimed, Qctx);
         {h3goawayseen, Id} -> case ((Goaway >= 0) andalso (Id > Goaway)) of
             true ->
                 acr_quic:quic_close(C, 264, "GOAWAY id increased"),
-                client_ctl(C, Tag, Goaway, Claimed);
-            false -> client_ctl(C, Tag, Id, Claimed)
+                client_ctl(C, Tag, Goaway, Claimed, Qctx);
+            false ->
+                acr_quic:quic_set_goaway(C, Id),
+                client_ctl(C, Tag, Id, Claimed, Qctx)
         end;
-        {h3query, Reply_1, Rtag_1} -> (Reply_1 ! {h3ok, Rtag_1, Goaway}),
-        client_ctl(C, Tag, Goaway, Claimed);
-        {h3polling, Reply_2, Rtag_2} -> (Reply_2 ! {h3ok, Rtag_2, 1}),
-        client_ctl(C, Tag, Goaway, Claimed);
-        {h3stop, Reply_3, Rtag_3} -> (Reply_3 ! {h3ok, Rtag_3, Goaway}),
+        {h3query, Reply_4, Rtag_4} -> (Reply_4 ! {h3ok, Rtag_4, Goaway}),
+        client_ctl(C, Tag, Goaway, Claimed, Qctx);
+        {h3polling, Reply_5, Rtag_5} -> (Reply_5 ! {h3ok, Rtag_5, 1}),
+        client_ctl(C, Tag, Goaway, Claimed, Qctx);
+        {h3stop, Reply_6, Rtag_6} -> (Reply_6 ! {h3ok, Rtag_6, Goaway}),
         stopped
     after 60000 ->
         case al_truthy(conn_open(C)) of
-            true -> client_ctl(C, Tag, Goaway, Claimed);
+            true -> client_ctl(C, Tag, Goaway, Claimed, Qctx);
             false -> client_ctl_closed(Goaway)
         end
     end.
 
-%% Client helper after the QUIC connection closed: answer queries without polling the connection and
-%% exit on H3Stop or after 60 s without messages.
+%% Client helper after the QUIC connection closed: answer queries without polling the connection.
 % local
 % !caps: !actors
 % -spec client_ctl_closed(integer()) -> atom().
@@ -2356,32 +2514,74 @@ client_ctl_closed(Goaway) ->
         client_ctl_closed(Goaway);
         {h3polling, Reply_2, Rtag_2} -> (Reply_2 ! {h3ok, Rtag_2, 0}),
         client_ctl_closed(Goaway);
-        {h3stop, Reply_3, Rtag_3} -> (Reply_3 ! {h3ok, Rtag_3, Goaway}),
+        {h3qpackstats, Reply_3, Rtag_3} -> (Reply_3 ! {h3pair, Rtag_3, 0, 0}),
+        client_ctl_closed(Goaway);
+        {h3qpackdecreq, Reply_4, Rtag_4, _, _} -> (Reply_4 ! {h3decreply, Rtag_4, nil, 512}),
+        client_ctl_closed(Goaway);
+        {h3qpackencreq, Reply_5, Rtag_5, _, Fields} -> (Reply_5 ! {h3encreply, Rtag_5, qpack_encode_field_section(Fields)}),
+        client_ctl_closed(Goaway);
+        {h3qpackcancel, _} -> client_ctl_closed(Goaway);
+        {h3stop, Reply_6, Rtag_6} -> (Reply_6 ! {h3ok, Rtag_6, Goaway}),
         closed
     after 60000 ->
         closed
     end.
 
-%% Connect to an HTTP/3 server: QUIC handshake (ALPN from cfg), control stream with SETTINGS.
+%% Connect to an HTTP/3 server with explicit RFC 9204 QPACK dynamic table capacity and blocked-stream cap.
 % !caps: (!io !actors !fs-ro)
-% -spec acr_h3_connect(string(), integer(), acr_quic:quicconfig(), integer()) -> h3client() | nil.
-acr_h3_connect(Host, Port, Cfg, Tmo) ->
+% -spec acr_h3_connect_qpack(string(), integer(), acr_quic:quicconfig(), integer(), integer(), integer()) -> h3client() | nil.
+acr_h3_connect_qpack(Host, Port, Cfg, Tmo, QpackCap, QpackBlocked) ->
     C = acr_quic:quic_connect(Host, Port, Cfg, Tmo),
+    Qc = case (QpackCap < 0) of
+        true -> 0;
+        false -> case (QpackCap > 65536) of
+            true -> 65536;
+            false -> QpackCap
+        end
+    end,
+    Qb = case (QpackBlocked < 0) of
+        true -> 0;
+        false -> case (QpackBlocked > 1024) of
+            true -> 1024;
+            false -> QpackBlocked
+        end
+    end,
     case (C =:= nil orelse C =:= []) of
         true -> nil;
         false ->
             Ctl = acr_quic:quic_open_stream(C, nil),
-            case ((Ctl < 0) orelse (not al_truthy(acr_quic:quic_stream_send(C, Ctl, control_preface(), nil)))) of
+            case ((Ctl < 0) orelse
+                (not al_truthy(acr_quic:quic_stream_send(C, Ctl, control_preface(Qc, Qb), nil)))) of
                 true ->
                     acr_quic:quic_close(C, 258, "control stream"),
                     nil;
                 false ->
+                    Qs = open_qpack_streams(C, Qc),
+                    Qctx = h3_qpack_new(Qc, Qb, al_car(Qs), al_cdr(Qs)),
                     P = spawn(fun() -> al_apply(fun() -> Tag = sys_time_ns(),
     erlang:monitor(process, acr_quic:quicconn_pid(C)),
     acr_quic:quic_accept_stream_async(C, Tag, 1000),
-    client_ctl(C, Tag, -1, nil) end, nil) end),
-                    make_h3client(C, Ctl, P, Host)
+    client_ctl(C, Tag, -1, nil, Qctx) end, nil) end),
+                    make_h3client(C, Ctl, P, Host, (Qc > 0))
             end
+    end.
+
+%% Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0).
+% !caps: (!io !actors !fs-ro)
+% -spec acr_h3_connect(string(), integer(), acr_quic:quicconfig(), integer()) -> h3client() | nil.
+acr_h3_connect(Host, Port, Cfg, Tmo) ->
+    acr_h3_connect_qpack(Host, Port, Cfg, Tmo, 0, 0).
+
+%% Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
+% !caps: (!io !actors)
+% -spec acr_h3_qpack_stats(h3client()) -> {integer(), integer()}.
+acr_h3_qpack_stats(Cl) ->
+    Tag = sys_time_ns(),
+    (h3client_ctl(Cl) ! {h3qpackstats, self(), Tag}),
+    receive
+        {h3pair, Tg, A, B} when (Tg =:= Tag) -> al_cons(A, B)
+    after 5000 ->
+        al_cons(0, 0)
     end.
 
 %% GOAWAY stream id received from the server, or -1 when none arrived yet.
@@ -2409,48 +2609,92 @@ acr_h3_client_polling(Cl) ->
         -1
     end.
 
-%% Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-%% Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
-%% appear on a request stream also closes the connection with its H3 error code.
+%% Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
+%% stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
 % !caps: (!io !actors)
 % -spec acr_h3_request(h3client(), string(), string(), list({string(), string()}), string(), integer()) -> h3response() | nil.
 acr_h3_request(Cl, Method, Path, Headers, Body, Tmo) ->
-    case (acr_h3_goaway(Cl) >= 0) of
-        true -> nil;
-        false ->
-            C = h3client_conn(Cl),
-            Sid = acr_quic:quic_open_stream(C, true),
-            Fields = append(
-                [
-                    al_cons(":method", Method),
-                    al_cons(":scheme", "https"),
-                    al_cons(":authority", h3client_host(Cl)),
-                    al_cons(":path", Path)
-                ],
-                user_headers(lower_headers(Headers, nil), nil),
-                case (al_len(Body) > 0) of
-                    true -> [al_cons("content-length", al_str(al_len(Body)))];
-                    false -> nil
+    C = h3client_conn(Cl),
+    Qon = h3client_qpack(Cl),
+    Base = [
+        al_cons(":method", Method),
+        al_cons(":scheme", "https"),
+        al_cons(":authority", h3client_host(Cl)),
+        al_cons(":path", Path)
+    ],
+    Tail = case (al_len(Body) > 0) of
+        true -> [al_cons("content-length", al_str(al_len(Body)))];
+        false -> nil
+    end,
+    Fields = case (Headers =:= nil orelse Headers =:= []) of
+        true ->
+            case (Tail =:= nil orelse Tail =:= []) of
+                true -> Base;
+                false -> (Base ++ Tail)
+            end;
+        false -> append(Base, user_headers(lower_headers(Headers, nil), nil), Tail)
+    end,
+    Deadline = al_wrap((sys_time_ns() + al_wrap((Tmo * 1000000)))),
+    case (not al_truthy(Qon)) of
+        true -> Wire = h3_encode_frames(al_cons({h3headers, qpack_encode_field_section(Fields)}, data_frames(Body, 0, nil))),
+        R0 = acr_quic:quic_stream_rpc(C, Wire, Tmo),
+        case (R0 =:= nil orelse R0 =:= []) of
+            true -> nil;
+            false ->
+                Sid = al_car(R0),
+                First = al_car(al_cdr(R0)),
+                Fin = al_cdr(al_cdr(R0)),
+                Resp = case al_truthy(Fin) of
+                    true -> First;
+                    false -> case (al_len(First) > 67108864) of
+                        true -> nil;
+                        false -> read_to_fin(C, Sid, [First], al_len(First), 67108864, Deadline)
+                    end
+                end,
+                Code = case (Resp =:= nil orelse Resp =:= []) of
+                    true -> 0;
+                    false -> request_frame_code(Resp, 0, true)
+                end,
+                case (Resp =:= nil orelse Resp =:= []) of
+                    true -> nil;
+                    false -> case (Code > 0) of
+                        true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
+                        nil;
+                        false -> parse_response_opt(Resp, Sid, h3client_ctl(Cl), (Method =:= "HEAD"), nil)
+                    end
                 end
-            ),
-            Wire = h3_encode_frames(al_cons({h3headers, qpack_encode_field_section(Fields)}, data_frames(Body, 0, nil))),
-            case ((Sid < 0) orelse (not al_truthy(acr_quic:quic_stream_send(C, Sid, Wire, true)))) of
+        end;
+        false -> case (acr_h3_goaway(Cl) >= 0) of
+            true -> nil;
+            false -> Sid_1 = acr_quic:quic_open_stream(C, true),
+            case (Sid_1 < 0) of
                 true -> nil;
                 false ->
-                    Resp = read_to_fin(C, Sid, nil, 0, 67108864, al_wrap((sys_time_ns() + al_wrap((Tmo * 1000000))))),
-                    Code = case (Resp =:= nil orelse Resp =:= []) of
+                    Hblk = qpack_rpc_enc(h3client_ctl(Cl), Sid_1, Fields),
+                    Wire_1 = h3_encode_frames(al_cons({h3headers, Hblk}, data_frames(Body, 0, nil))),
+                    _S = acr_quic:quic_stream_send_async(C, Sid_1, Wire_1, true),
+                    Resp_1 = read_to_fin(C, Sid_1, nil, 0, 67108864, Deadline),
+                    Code_1 = case (Resp_1 =:= nil orelse Resp_1 =:= []) of
                         true -> 0;
-                        false -> request_frame_code(Resp, 0, true)
+                        false -> request_frame_code(Resp_1, 0, true)
                     end,
-                    case (Resp =:= nil orelse Resp =:= []) of
-                        true -> nil;
-                        false -> case (Code > 0) of
-                            true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
+                    case (Resp_1 =:= nil orelse Resp_1 =:= []) of
+                        true -> (h3client_ctl(Cl) ! {h3qpackcancel, Sid_1}),
+                        nil;
+                        false -> case (Code_1 > 0) of
+                            true -> acr_quic:quic_close(C, Code_1, "frame not allowed on request stream"),
                             nil;
-                            false -> h3_parse_response(Resp, (Method =:= "HEAD"))
+                            false -> Pr = parse_response_opt(Resp_1, Sid_1, h3client_ctl(Cl), (Method =:= "HEAD"), true),
+                            case (Pr =:= nil orelse Pr =:= []) of
+                                true ->
+                                    (h3client_ctl(Cl) ! {h3qpackcancel, Sid_1}),
+                                    nil;
+                                false -> Pr
+                            end
                         end
                     end
             end
+        end
     end.
 
 %% Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
@@ -2492,8 +2736,6 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
-
-al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

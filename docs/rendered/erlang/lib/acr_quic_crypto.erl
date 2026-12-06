@@ -1,6 +1,9 @@
-% [Alien pure view (erlang) | 78 fns, 1 structs | 0 effectful]
+% [Alien pure view (erlang) | 83 fns, 2 structs | 0 effectful]
 -module(acr_quic_crypto).
--export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_packet_keys/2, quic_ku_secret/1, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
+-export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_packet_keys/2, quic_ku_secret/1, quic_next_app_secret/1, quic_aead_conf_limit/1, quic_aead_integ_limit/1, unmask_short_cipher/6, open_short_unmasked/6, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
+
+%% Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys.
+-record(unmaskedshort, {pn, hdr, ct_off, b0}).
 
 %% Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
 %% peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
@@ -241,6 +244,84 @@ quic_packet_keys(Cipher, Secret) ->
 % -spec quic_ku_secret(string()) -> string().
 quic_ku_secret(Secret) ->
     acr_tls:hkdf_expand_label(Secret, "quic ku", "", 32).
+
+%% Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
+% -spec quic_next_app_secret(string()) -> string().
+quic_next_app_secret(Secret) ->
+    quic_ku_secret(Secret).
+
+%% RFC 9001 Section 6.6 AEAD confidentiality packet-count limit per key phase (2^23 for AES-GCM, 2^53 cap for ChaCha20).
+% -spec quic_aead_conf_limit(integer()) -> integer().
+quic_aead_conf_limit(Cipher) ->
+    case (Cipher =:= cipher_chacha20_poly1305()) of
+        true -> 9007199254740991;
+        false -> 8388608
+    end.
+
+%% RFC 9001 Section 6.6 AEAD integrity failed-packet limit per connection (2^52 for AES-GCM, 2^36 for ChaCha20).
+% -spec quic_aead_integ_limit(integer()) -> integer().
+quic_aead_integ_limit(Cipher) ->
+    case (Cipher =:= cipher_chacha20_poly1305()) of
+        true -> 68719476736;
+        false -> 4503599627370496
+    end.
+
+make_unmaskedshort(Pn, Hdr, CtOff, B0) -> #unmaskedshort{pn = Pn, hdr = Hdr, ct_off = CtOff, b0 = B0}.
+unmaskedshort_p(X) -> is_record(X, unmaskedshort).
+unmaskedshort_pn(#unmaskedshort{pn = Val}) -> Val.
+unmaskedshort_with_pn(Rec, Val) -> Rec#unmaskedshort{pn = Val}.
+unmaskedshort_hdr(#unmaskedshort{hdr = Val}) -> Val.
+unmaskedshort_with_hdr(Rec, Val) -> Rec#unmaskedshort{hdr = Val}.
+unmaskedshort_ct_off(#unmaskedshort{ct_off = Val}) -> Val.
+unmaskedshort_with_ct_off(Rec, Val) -> Rec#unmaskedshort{ct_off = Val}.
+unmaskedshort_b0(#unmaskedshort{b0 = Val}) -> Val.
+unmaskedshort_with_b0(Rec, Val) -> Rec#unmaskedshort{b0 = Val}.
+
+%% Remove RFC 9001 header protection from a 1-RTT short header once (hp key never rotates across key updates).
+% -spec unmask_short_cipher(integer(), string(), integer(), integer(), string(), integer()) -> unmaskedshort() | nil.
+unmask_short_cipher(Cipher, Pkt, Pnoff, End, Hp, Largest) ->
+    Klen = quic_key_len(Cipher),
+    case ((not ((Cipher =:= cipher_aes_128_gcm()) orelse
+            (Cipher =:= cipher_aes_256_gcm()) orelse
+            (Cipher =:= cipher_chacha20_poly1305()))) orelse
+        (not (al_len(Hp) =:= Klen)) orelse
+        (Pnoff < 1) orelse
+        (al_wrap((Pnoff + 20)) > End) orelse
+        (End > al_len(Pkt)) orelse
+        (not ((al_at(Pkt, 0) band 128) =:= 0))) of
+        true -> nil;
+        false ->
+            Mask = quic_hp_mask_for(Cipher, Hp, al_sub(Pkt, al_wrap((Pnoff + 4)), al_wrap((Pnoff + 20)))),
+            B0 = (al_at(Pkt, 0) bxor (al_at(Mask, 0) band 31)),
+            Pnlen = al_wrap(((B0 band 3) + 1)),
+            Pnraw = acr_quic_wire:xor_bytes(
+                al_sub(Pkt, Pnoff, al_wrap((Pnoff + Pnlen))),
+                al_sub(Mask, 1, al_wrap((1 + Pnlen)))
+            ),
+            Pn = acr_quic_wire:pn_decode(
+                Largest,
+                acr_quic_wire:be_int(Pnraw, 0, al_len(Pnraw), 0),
+                al_wrap((8 * Pnlen))
+            ),
+            Hdr = (acr_quic_wire:b1(B0) ++ al_sub(Pkt, 1, Pnoff) ++ Pnraw),
+            make_unmaskedshort(Pn, Hdr, al_wrap((Pnoff + Pnlen)), B0)
+    end.
+
+%% Authenticate and decrypt a previously unmasked 1-RTT short header packet with candidate (key, iv).
+% -spec open_short_unmasked(integer(), string(), unmaskedshort(), integer(), string(), string()) -> string() | nil.
+open_short_unmasked(Cipher, Pkt, U, End, Key, Iv) ->
+    Klen = quic_key_len(Cipher),
+    case ((not (al_len(Key) =:= Klen)) orelse (not (al_len(Iv) =:= 12))) of
+        true -> nil;
+        false ->
+            quic_aead_open(
+                Cipher,
+                Key,
+                acr_quic_wire:pn_nonce(Iv, unmaskedshort_pn(U)),
+                unmaskedshort_hdr(U),
+                al_sub(Pkt, unmaskedshort_ct_off(U), End)
+            )
+    end.
 
 %% Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
 % local
@@ -516,10 +597,10 @@ pick_cipher(S, P, End, Pref, HasAes, HasCc) ->
                         true -> cipher_chacha20_poly1305();
                         false -> 0
                     end;
-                    false -> case al_truthy(HasCc) of
-                        true -> cipher_chacha20_poly1305();
-                        false -> case al_truthy(HasAes) of
-                            true -> cipher_aes_128_gcm();
+                    false -> case al_truthy(HasAes) of
+                        true -> cipher_aes_128_gcm();
+                        false -> case al_truthy(HasCc) of
+                            true -> cipher_chacha20_poly1305();
                             false -> 0
                         end
                     end

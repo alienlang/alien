@@ -14,7 +14,7 @@
     acr-tcp6-listen-opt acr-tcp6-connect-opt
     acr-tcp6-listen-reuseport acr-tcp6-listen-reuseport-opt
     acr-udp-bind-opt acr-udp-send-to-opt acr-udp-recv-from-opt
-    udp-recv-batch udp-send-batch
+    udp-recv-batch udp-send-batch acr-udp-set-gro acr-udp-send-gso acr-udp-recv-gro
     acr-dns-query-server acr-dns-resolve acr-monotonic-ns acr-tcp-owner-cas)
 
   ;; Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
@@ -155,6 +155,22 @@
         ((null pkts) 0)
         (t 1))))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_set_gro) fd enable).
+  (def- __acr_rt_udp_set_gro ((fd i64) (enable bool)) -> bool !io
+    (acr-net-hook-if enable (fx>= fd 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_gso) fd host port data seg-size timeout-ms).
+  (def- __acr_rt_udp_send_gso ((fd i64) (host str) (port i64) (data str) (seg-size i64) (timeout-ms i64)) -> i64 !io
+    (let ((_t (sys-time-ns)))
+      (if (or (fx= _t 0) (fx< fd 0) (not (stringp host)) (fx<= port 0) (not (stringp data)) (fx<= seg-size 0) (fx< timeout-ms -1))
+        -22
+        (len data))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_gro) fd max-bytes timeout-ms).
+  (def- __acr_rt_udp_recv_gro ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (fx> max-bytes 0) (fx>= timeout-ms -1))
+      (cons (cons "" (cons "" (cons 0 nil))) nil) nil))
+
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_udp_close ((fd i64)) -> bool !io
@@ -241,6 +257,18 @@
   ;; Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
   (def udp-send-batch ((fd i64) (host str) (port i64) (pkts (list str)) (timeout-ms i64)) -> i64 !io
     (__acr_rt_udp_send_batch fd host port pkts timeout-ms))
+
+  ;; Enable or disable Linux UDP_GRO (SOL_UDP=17, UDP_GRO=104) on socket fd; nil when unsupported.
+  (def acr-udp-set-gro ((fd i64) (enable bool)) -> bool !io
+    (__acr_rt_udp_set_gro fd enable))
+
+  ;; Send a coalesced UDP GSO payload via sendmsg(2) with UDP_SEGMENT=seg-size; returns bytes sent or negative errno.
+  (def acr-udp-send-gso ((fd i64) (host str) (port i64) (data str) (seg-size i64) (timeout-ms i64)) -> i64 !io
+    (__acr_rt_udp_send_gso fd host port data seg-size timeout-ms))
+
+  ;; Receive one UDP datagram or coalesced UDP_GRO super-datagram, splitting segments into arrival-order UdpDatagrams.
+  (def acr-udp-recv-gro ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (__acr_rt_udp_recv_gro fd max-bytes timeout-ms))
 
   ;; Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
   ;; Returns (cons listener-fd bound-port) on success, or nil on error.

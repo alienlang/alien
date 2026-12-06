@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 197 fns, 16 structs | 54 effectful]
+// [Alien pure view (ts) | 200 fns, 16 structs | 65 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8,6 +8,7 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -66,16 +67,16 @@ import * as acr_net from "./acr_net";
 
 import * as tls from "./acr_tls";
 
-import * as sup from "./acr_supervisor";
-
 import * as acr_quic_wire from "./acr_quic_wire";
 
 import * as qc from "./acr_quic_crypto";
 
 import * as qcc from "./acr_quic_cc";
 
+import * as qtx from "./acr_quic_tx";
+
 export namespace acr_quic {
-  // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
+  // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fnewconnid, fretireconnid, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, qrpair, qrrpc, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicconfig-max-dgram, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quicstats-dcid, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-derive-aes128-keys, quic-derive-keys-for, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-config-with-max-datagram, quic-listen, quic-listen-cipher, quic-listen-no-mig, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-debug-mig, quic-debug-ku, quic-connect, quic-connect-cipher, quic-migrate, quic-open-stream, quic-stream-send, quic-stream-send-async, quic-open-send, quic-stream-rpc, quic-set-goaway, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-accept-stream-data-async, quic-close, quic-stats, quic-key-update, quic-key-phase, quic-gso-stats
 
   /** Lowercase hex encoding of a byte string, used by tests and diagnostics. */
   export function quicHex(s: string): string {
@@ -253,9 +254,15 @@ export namespace acr_quic {
     }
   }
 
-  /** Concatenated wire encoding of a frame list (a packet payload). */
+  /** Concatenated wire encoding of a frame list (fast path for single-frame packets). */
   export function quicEncodeFrames(fs: readonly QFrame[]): string {
-    return encFramesLoop(fs, null);
+    if ((fs === null)) {
+      return "";
+    } else if ((tail(fs) === null)) {
+      return quicEncodeFrame(head(fs));
+    } else {
+      return encFramesLoop(fs, null);
+    }
   }
 
   /** Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03). */
@@ -276,9 +283,10 @@ export namespace acr_quic {
     if ((r === null)) {
       return null;
     } else {
-      const meta = head(head(r));
-      const body = tail(head(r));
-      return cons(FStream(head(meta), tail(meta), head(body), tail(body)), tail(r));
+      return cons(
+        FStream(head(head(head(r))), tail(head(head(r))), head(tail(head(r))), tail(tail(head(r)))),
+        tail(r)
+      );
     }
   }
 
@@ -289,8 +297,7 @@ export namespace acr_quic {
     if ((r === null)) {
       return null;
     } else {
-      const meta = head(head(r));
-      return cons(FConnClose(app, head(meta), tail(meta), tail(head(r))), tail(r));
+      return cons(FConnClose(app, head(head(head(r))), tail(head(head(r))), tail(head(r))), tail(r));
     }
   }
 
@@ -510,38 +517,23 @@ export namespace acr_quic {
 
   /** Derive ChaCha20-Poly1305 packet keys from a traffic secret with the RFC 9001 labels. */
   export function quicDeriveKeys(secret: string): QKeys {
-    return makeQkeys(
-      tls.hkdfExpandLabel(secret, "quic key", "", 32n),
-      tls.hkdfExpandLabel(secret, "quic iv", "", 12n),
-      tls.hkdfExpandLabel(secret, "quic hp", "", 32n)
-    );
+    return quicDeriveKeysFor(qc.cipherChacha20Poly1305(), secret);
   }
 
   /** Derive RFC 9001 AES-128-GCM packet keys (16-byte key/hp, 12-byte iv) for Initial and TLS_AES_128_GCM_SHA256. */
   export function quicDeriveAes128Keys(secret: string): QKeys {
-    return makeQkeys(
-      tls.hkdfExpandLabel(secret, "quic key", "", 16n),
-      tls.hkdfExpandLabel(secret, "quic iv", "", 12n),
-      tls.hkdfExpandLabel(secret, "quic hp", "", 16n)
-    );
+    return quicDeriveKeysFor(qc.cipherAes128Gcm(), secret);
   }
 
   /** Derive packet keys matching the negotiated TLS 1.3 cipher suite (0x1301 AES-128-GCM or 0x1303 ChaCha20). */
   export function quicDeriveKeysFor(cipher: bigint, secret: string): QKeys {
-    if ((cipher === qc.cipherChacha20Poly1305())) {
-      return quicDeriveKeys(secret);
-    } else {
-      return quicDeriveAes128Keys(secret);
-    }
+    const ks = qc.quicPacketKeys(cipher, secret);
+    return makeQkeys(nth(0n, ks), nth(1n, ks), nth(2n, ks));
   }
 
   /** RFC 9001 Section 5.2 Initial secrets (client . server) for the client's original DCID. */
   export function quicInitialSecrets(odcid: string): [string, string] {
-    const init = tls.hkdfExtract(hexc("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), odcid);
-    return cons(
-      tls.hkdfExpandLabel(init, "client in", "", 32n),
-      tls.hkdfExpandLabel(init, "server in", "", 32n)
-    );
+    return qtx.initialSecretsRaw(odcid);
   }
 
   /** Build a protected 1-RTT short header packet (spin and key phase bits zero). */
@@ -630,8 +622,8 @@ export namespace acr_quic {
 
   /**
    * Endpoint configuration: Ed25519 seed (server), server public key (server) or pinned key (client,
-   * "" accepts any key that proves possession), ALPN, simulated loss (drop every Nth outbound 1-RTT
-   * ack-eliciting packet, 0 = off), idle timeout, flow control windows and the peer stream limit.
+   * "" accepts any key that proves possession), ALPN, simulated loss, idle timeout, flow control
+   * windows and peer stream limit (high bits 30..40 of max-streams store optional max-dgram 1200..1452).
    */
   export interface QuicConfig {
     readonly seed: string;
@@ -642,6 +634,29 @@ export namespace acr_quic {
     readonly maxData: bigint;
     readonly maxStreamData: bigint;
     readonly maxStreams: bigint;
+  }
+
+  /** Unpacked peer stream limit from QuicConfig, clamped safely below 2^30 (0..1073741823). */
+  // local
+  function cfgMaxStreams(c: QuicConfig): bigint {
+    const v = quicconfigMaxStreams(c);
+    if ((v >= 0n)) {
+      return imin(1073741823n, v);
+    } else if (((v <= -1288490188800n) && (v >= -1560146870271n))) {
+      return (al_wrap((0n - v)) & 1073741823n);
+    } else {
+      return 0n;
+    }
+  }
+
+  /** Configured maximum 1-RTT UDP datagram size (1200..1452 bytes; defaults to RFC 9000 Section 14 safe 1200). */
+  export function quicconfigMaxDgram(c: QuicConfig): bigint {
+    const v = quicconfigMaxStreams(c);
+    if (((v <= -1288490188800n) && (v >= -1560146870271n))) {
+      return (al_wrap((0n - v)) >> 30n);
+    } else {
+      return 1200n;
+    }
   }
 
   /** Server Ed25519 identity: 32-byte private seed and raw public key. */
@@ -672,17 +687,28 @@ export namespace acr_quic {
   }
 
   /** Mailbox protocol of the QUIC endpoint (listener) and connection actors. */
-  export type QMsg = { _tag: "QDgram"; data: string; ip: string; port: bigint } | { _tag: "QDgrams"; items: readonly [string, [string, readonly bigint[]]][] } | { _tag: "QOpen"; reply: Pid<QReply>; tag: bigint; bidi: boolean } | { _tag: "QSend"; reply: Pid<QReply>; tag: bigint; sid: bigint; data: string; fin: boolean } | { _tag: "QRecv"; reply: Pid<QReply>; tag: bigint; sid: bigint; tmo: bigint } | { _tag: "QReset"; reply: Pid<QReply>; tag: bigint; sid: bigint; code: bigint } | { _tag: "QAcceptStream"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QWaitReady"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QClose"; reply: Pid<QReply>; tag: bigint; code: bigint; reason: string } | { _tag: "QMigrate"; reply: Pid<QReply>; tag: bigint } | { _tag: "QInfo"; reply: Pid<QReply>; tag: bigint } | { _tag: "QConnUp"; conn: Pid<QMsg> } | { _tag: "QConnDown"; cids: readonly string[] } | { _tag: "QRegCids"; conn: Pid<QMsg>; cids: readonly string[] } | { _tag: "QAccept"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QStop"; reply: Pid<QReply>; tag: bigint };
+  export type QMsg = { _tag: "QDgram"; data: string; ip: string; port: bigint } | { _tag: "QDgrams"; items: readonly [string, [string, readonly bigint[]]][] } | { _tag: "QOpen"; reply: Pid<QReply>; tag: bigint; bidi: boolean } | { _tag: "QSend"; reply: Pid<QReply>; tag: bigint; sid: bigint; data: string; fin: boolean } | { _tag: "QSendAsync"; sid: bigint; data: string; fin: boolean } | { _tag: "QSendPart"; sid: bigint; data: string } | { _tag: "QOpenSend"; reply: Pid<QReply>; tag: bigint; bidi: boolean; data: string; fin: boolean } | { _tag: "QOpenBuf"; reply: Pid<QReply>; tag: bigint; data: string } | { _tag: "QSendRecv"; reply: Pid<QReply>; tag: bigint; sid: bigint; data: string; tmo: bigint } | { _tag: "QOpenSendRecv"; reply: Pid<QReply>; tag: bigint; data: string; tmo: bigint } | { _tag: "QSetGoaway"; reply: Pid<QReply>; tag: bigint; id: bigint } | { _tag: "QRecv"; reply: Pid<QReply>; tag: bigint; sid: bigint; tmo: bigint } | { _tag: "QReset"; reply: Pid<QReply>; tag: bigint; sid: bigint; code: bigint } | { _tag: "QAcceptStream"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QAcceptStreamData"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QWaitReady"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QClose"; reply: Pid<QReply>; tag: bigint; code: bigint; reason: string } | { _tag: "QMigrate"; reply: Pid<QReply>; tag: bigint } | { _tag: "QKeyUpdate"; reply: Pid<QReply>; tag: bigint } | { _tag: "QKuInfo"; reply: Pid<QReply>; tag: bigint } | { _tag: "QGsoInfo"; reply: Pid<QReply>; tag: bigint } | { _tag: "QInfo"; reply: Pid<QReply>; tag: bigint } | { _tag: "QConnUp"; conn: Pid<QMsg> } | { _tag: "QConnDown"; cids: readonly string[] } | { _tag: "QRegCids"; conn: Pid<QMsg>; cids: readonly string[] } | { _tag: "QAccept"; reply: Pid<QReply>; tag: bigint; tmo: bigint } | { _tag: "QStop"; reply: Pid<QReply>; tag: bigint };
   export function QDgram(data: string, ip: string, port: bigint): QMsg { return { _tag: "QDgram", data, ip, port }; }
   export function QDgrams(items: readonly [string, [string, readonly bigint[]]][]): QMsg { return { _tag: "QDgrams", items }; }
   export function QOpen(reply: Pid<QReply>, tag: bigint, bidi: boolean): QMsg { return { _tag: "QOpen", reply, tag, bidi }; }
   export function QSend(reply: Pid<QReply>, tag: bigint, sid: bigint, data: string, fin: boolean): QMsg { return { _tag: "QSend", reply, tag, sid, data, fin }; }
+  export function QSendAsync(sid: bigint, data: string, fin: boolean): QMsg { return { _tag: "QSendAsync", sid, data, fin }; }
+  export function QSendPart(sid: bigint, data: string): QMsg { return { _tag: "QSendPart", sid, data }; }
+  export function QOpenSend(reply: Pid<QReply>, tag: bigint, bidi: boolean, data: string, fin: boolean): QMsg { return { _tag: "QOpenSend", reply, tag, bidi, data, fin }; }
+  export function QOpenBuf(reply: Pid<QReply>, tag: bigint, data: string): QMsg { return { _tag: "QOpenBuf", reply, tag, data }; }
+  export function QSendRecv(reply: Pid<QReply>, tag: bigint, sid: bigint, data: string, tmo: bigint): QMsg { return { _tag: "QSendRecv", reply, tag, sid, data, tmo }; }
+  export function QOpenSendRecv(reply: Pid<QReply>, tag: bigint, data: string, tmo: bigint): QMsg { return { _tag: "QOpenSendRecv", reply, tag, data, tmo }; }
+  export function QSetGoaway(reply: Pid<QReply>, tag: bigint, id: bigint): QMsg { return { _tag: "QSetGoaway", reply, tag, id }; }
   export function QRecv(reply: Pid<QReply>, tag: bigint, sid: bigint, tmo: bigint): QMsg { return { _tag: "QRecv", reply, tag, sid, tmo }; }
   export function QReset(reply: Pid<QReply>, tag: bigint, sid: bigint, code: bigint): QMsg { return { _tag: "QReset", reply, tag, sid, code }; }
   export function QAcceptStream(reply: Pid<QReply>, tag: bigint, tmo: bigint): QMsg { return { _tag: "QAcceptStream", reply, tag, tmo }; }
+  export function QAcceptStreamData(reply: Pid<QReply>, tag: bigint, tmo: bigint): QMsg { return { _tag: "QAcceptStreamData", reply, tag, tmo }; }
   export function QWaitReady(reply: Pid<QReply>, tag: bigint, tmo: bigint): QMsg { return { _tag: "QWaitReady", reply, tag, tmo }; }
   export function QClose(reply: Pid<QReply>, tag: bigint, code: bigint, reason: string): QMsg { return { _tag: "QClose", reply, tag, code, reason }; }
   export function QMigrate(reply: Pid<QReply>, tag: bigint): QMsg { return { _tag: "QMigrate", reply, tag }; }
+  export function QKeyUpdate(reply: Pid<QReply>, tag: bigint): QMsg { return { _tag: "QKeyUpdate", reply, tag }; }
+  export function QKuInfo(reply: Pid<QReply>, tag: bigint): QMsg { return { _tag: "QKuInfo", reply, tag }; }
+  export function QGsoInfo(reply: Pid<QReply>, tag: bigint): QMsg { return { _tag: "QGsoInfo", reply, tag }; }
   export function QInfo(reply: Pid<QReply>, tag: bigint): QMsg { return { _tag: "QInfo", reply, tag }; }
   export function QConnUp(conn: Pid<QMsg>): QMsg { return { _tag: "QConnUp", conn }; }
   export function QConnDown(cids: readonly string[]): QMsg { return { _tag: "QConnDown", cids }; }
@@ -694,12 +720,14 @@ export namespace acr_quic {
    * Replies to API callers, correlated by the caller's tag. QRData: ok nil means error/reset/closed,
    * ok t with empty data and fin nil means the receive timed out.
    */
-  export type QReply = { _tag: "QRBool"; tag: bigint; ok: boolean } | { _tag: "QRInt"; tag: bigint; v: bigint } | { _tag: "QRData"; tag: bigint; data: string; fin: boolean; ok: boolean } | { _tag: "QRConn"; tag: bigint; conn: Pid<QMsg> | null } | { _tag: "QRInfo"; tag: bigint; info: QuicStats };
+  export type QReply = { _tag: "QRBool"; tag: bigint; ok: boolean } | { _tag: "QRInt"; tag: bigint; v: bigint } | { _tag: "QRData"; tag: bigint; data: string; fin: boolean; ok: boolean } | { _tag: "QRConn"; tag: bigint; conn: Pid<QMsg> | null } | { _tag: "QRInfo"; tag: bigint; info: QuicStats } | { _tag: "QRPair"; tag: bigint; a: bigint; b: bigint } | { _tag: "QRRpc"; tag: bigint; sid: bigint; data: string; fin: boolean; ok: boolean };
   export function QRBool(tag: bigint, ok: boolean): QReply { return { _tag: "QRBool", tag, ok }; }
   export function QRInt(tag: bigint, v: bigint): QReply { return { _tag: "QRInt", tag, v }; }
   export function QRData(tag: bigint, data: string, fin: boolean, ok: boolean): QReply { return { _tag: "QRData", tag, data, fin, ok }; }
   export function QRConn(tag: bigint, conn: Pid<QMsg> | null): QReply { return { _tag: "QRConn", tag, conn }; }
   export function QRInfo(tag: bigint, info: QuicStats): QReply { return { _tag: "QRInfo", tag, info }; }
+  export function QRPair(tag: bigint, a: bigint, b: bigint): QReply { return { _tag: "QRPair", tag, a, b }; }
+  export function QRRpc(tag: bigint, sid: bigint, data: string, fin: boolean, ok: boolean): QReply { return { _tag: "QRRpc", tag, sid, data, fin, ok }; }
 
   /** Handle to a QUIC connection actor. */
   export interface QuicConn {
@@ -746,6 +774,14 @@ export namespace acr_quic {
     return quicconfigWithMaxStreamData(quicconfigWithMaxData(c, maxData), maxStreamData);
   }
 
+  /** Opt into a larger validated 1-RTT datagram size (clamped to 1200..1452 bytes). */
+  export function quicConfigWithMaxDatagram(c: QuicConfig, n: bigint): QuicConfig {
+    return quicconfigWithMaxStreams(
+      c,
+      al_wrap((0n - (cfgMaxStreams(c) | al_wrap((imax(1200n, imin(1452n, n)) << 30n)))))
+    );
+  }
+
   /**
    * One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
    * stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
@@ -767,12 +803,13 @@ export namespace acr_quic {
     readonly rx: QKeys;
   }
 
-  /** A blocked API call waiting for data, a peer stream or handshake completion. */
+  /** A blocked API call waiting for data (rpc t sends QRRpc with sid), a peer stream or handshake completion. */
   export interface QPend {
     readonly reply: Pid<QReply>;
     readonly tag: bigint;
     readonly sid: bigint;
     readonly deadline: bigint;
+    readonly rpc: boolean;
   }
 
   /**
@@ -827,6 +864,9 @@ export namespace acr_quic {
     readonly path: qcc.Qpath;
     readonly cids: qcc.Qcids;
     readonly rd: Pid<QMsg> | null;
+    readonly ku: qtx.Qkeyup;
+    readonly gso: qtx.Qgso;
+    readonly appGoaway: bigint;
   }
 
   /** Fresh packet number space with the given keys. */
@@ -842,7 +882,7 @@ export namespace acr_quic {
     const ck = quicDeriveAes128Keys(secs[0]);
     const sk = quicDeriveAes128Keys(secs[1]);
     const priv = seedBytes(seed, "x25519");
-    const ms = quicconfigMaxStreams(cfg);
+    const ms = cfgMaxStreams(cfg);
     const flow = makeQflow(
       0n,
       0n,
@@ -864,7 +904,8 @@ export namespace acr_quic {
       0n,
       2n,
       null,
-      noMig
+      noMig,
+      1200n
     );
     const hs = makeQhs(
       priv,
@@ -925,7 +966,10 @@ export namespace acr_quic {
       0n,
       qcc.emptyPath(seedBytes(seed, "path-secret")),
       qcc.cidsInit(scid),
-      rd
+      rd,
+      qtx.kuEmpty(),
+      qtx.makeQgso(true, null, 0n, 0n),
+      -1n
     );
   }
 
@@ -981,10 +1025,14 @@ export namespace acr_quic {
     );
   }
 
-  /** Account n transmitted bytes against the anti-amplification budget. */
+  /** Account n transmitted bytes against the anti-amplification budget (no-op once address is validated). */
   // local
   function addTx(c: QConn, n: bigint): QConn {
-    return qconnWithTxBytes(c, al_wrap((qconnTxBytes(c) + n)));
+    if (al_truthy(qconnValidated(c))) {
+      return c;
+    } else {
+      return qconnWithTxBytes(c, al_wrap((qconnTxBytes(c) + n)));
+    }
   }
 
   /**
@@ -1068,20 +1116,9 @@ export namespace acr_quic {
       quicconfigIdleMs(cfg),
       quicconfigMaxData(cfg),
       quicconfigMaxStreamData(cfg),
-      quicconfigMaxStreams(cfg),
+      cfgMaxStreams(cfg),
       qflowLocalNoMig(qconnFlow(c))
     );
-  }
-
-  /** Apply and authenticate the peer's transport parameters, failing the connection on any violation. */
-  // local
-  function applyPeerTp(c: QConn, m: ReadonlyMap<bigint, string>): QConn {
-    const fl = peerTpFlow(m, qconnFlow(c), qconnClient(c), qconnDcid(c), qconnOdcid(c));
-    if ((fl === null)) {
-      return fail(c, 8n, "transport parameter error");
-    } else {
-      return qconnWithFlow(c, fl);
-    }
   }
 
   /** Start the client handshake by queueing a standard RFC 8446 TLS 1.3 ClientHello in the Initial space. */
@@ -1098,169 +1135,6 @@ export namespace acr_quic {
     return queueCrypto(qconnWithHs(c, qhsWithTranscript(hs, ch)), 0n, ch);
   }
 
-  /** Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys. */
-  // local
-  function cliOnSh(c: QConn, body: string, raw: string): QConn {
-    const hs = qconnHs(c);
-    const sh = qc.tlsParseSh(body, qhsCipherPref(hs));
-    if ((sh === null)) {
-      return fail(c, 306n, "bad ServerHello");
-    } else {
-      const cipher = head(sh);
-      const shared = qc.quicCliKex(qhsPriv(hs), tail(sh));
-      if ((al_len(shared) === 0n)) {
-        return fail(c, 303n, "degenerate key share");
-      } else {
-        const tr = (qhsTranscript(hs) + raw);
-        const sec = hsSecrets(shared, sha256(tr));
-        const hs2 = qhsWithCipher(
-          qhsWithStep(
-            qhsWithSHs(
-              qhsWithCHs(qhsWithHsSecret(qhsWithTranscript(hs, tr), nth(0n, sec)), nth(1n, sec)),
-              nth(2n, sec)
-            ),
-            1n
-          ),
-          cipher
-        );
-        return installKeys(qconnWithHs(c, hs2), 1n, quicDeriveKeysFor(cipher, nth(1n, sec)), quicDeriveKeysFor(cipher, nth(2n, sec)));
-      }
-    }
-  }
-
-  /** Client: EncryptedExtensions -> ALPN check and peer transport parameters. */
-  // local
-  function cliOnEe(c: QConn, body: string, raw: string): QConn {
-    const ee = qc.tlsParseEe(body);
-    if ((ee === null)) {
-      return fail(c, 306n, "bad EncryptedExtensions");
-    } else {
-      const alpn = head(ee);
-      const tpm = decodeTp(tail(ee), 0n, new Map());
-      const hs = qconnHs(c);
-      if ((!(al_equal(alpn, quicconfigAlpn(qconnCfg(c)))))) {
-        return fail(c, 376n, "ALPN mismatch");
-      } else if ((tpm === null)) {
-        return fail(c, 8n, "malformed transport parameters");
-      } else {
-        return qconnWithHs(applyPeerTp(c, tpm), qhsWithStep(qhsWithTranscript(hs, (qhsTranscript(hs) + raw)), 2n));
-      }
-    }
-  }
-
-  /** Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin. */
-  // local
-  function cliOnCert(c: QConn, body: string, raw: string): QConn {
-    const pin = quicconfigPub(qconnCfg(c));
-    const pub = qc.tlsParseCert(body);
-    const hs = qconnHs(c);
-    if (((pub === null) || (!(al_len(pub) === 32n)))) {
-      return fail(c, 298n, "bad certificate");
-    } else if (((al_len(pin) > 0n) && (!(al_equal(pin, pub))))) {
-      return fail(c, 298n, "server key does not match pin");
-    } else {
-      return qconnWithHs(
-        c,
-        qhsWithStep(qhsWithPeerKey(qhsWithTranscript(hs, (qhsTranscript(hs) + raw)), pub), 3n)
-      );
-    }
-  }
-
-  /** Client: CertificateVerify -> Ed25519 proof of possession over the transcript. */
-  // local
-  function cliOnCv(c: QConn, body: string, raw: string): QConn {
-    const hs = qconnHs(c);
-    const th = sha256(qhsTranscript(hs));
-    const cv = qc.tlsParseCv(body);
-    if (((cv === null) ||
-      (!(head(cv) === 2055n)) ||
-      (!(al_len(tail(cv)) === 64n)) ||
-      (!(al_truthy(tls.ed25519Verify(qhsPeerKey(hs), cvContent(th), tail(cv))))))) {
-      return fail(c, 307n, "CertificateVerify failed");
-    } else {
-      return qconnWithHs(c, qhsWithStep(qhsWithTranscript(hs, (qhsTranscript(hs) + raw)), 4n));
-    }
-  }
-
-  /** Client: server Finished -> 1-RTT keys, client Finished, Initial keys discarded after the flush. */
-  // local
-  function cliOnFin(c: QConn, body: string, raw: string): QConn {
-    const hs = qconnHs(c);
-    const expect = finishedMac(qhsSHs(hs), sha256(qhsTranscript(hs)));
-    if ((!(al_truthy(ctEq(body, expect))))) {
-      return fail(c, 307n, "server Finished mismatch");
-    } else {
-      const tr = (qhsTranscript(hs) + raw);
-      const th = sha256(tr);
-      const aps = apSecrets(qhsHsSecret(hs), th);
-      const cfin = hsWrap(20n, finishedMac(qhsCHs(hs), th));
-      const cipher = qhsCipher(hs);
-      const c1 = queueCrypto(qconnWithHs(c, qhsWithStep(qhsWithTranscript(hs, tr), 5n)), 1n, cfin);
-      const c2 = installKeys(c1, 2n, quicDeriveKeysFor(cipher, head(aps)), quicDeriveKeysFor(cipher, tail(aps)));
-      return qconnWithDiscard(qconnWithState(c2, 1n), (qconnDiscard(c2) | 1n));
-    }
-  }
-
-  /** Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT keys. */
-  // local
-  function srvOnCh(c: QConn, body: string, raw: string): QConn {
-    const cfg = qconnCfg(c);
-    const hs = qconnHs(c);
-    const ch = qc.tlsParseCh(body, quicconfigAlpn(cfg), qhsCipherPref(hs));
-    if ((!(qc.tlschparsedErr(ch) === 0n))) {
-      return fail(c, qc.tlschparsedErr(ch), "bad ClientHello");
-    } else {
-      const tpm = decodeTp(qc.tlschparsedTp(ch), 0n, new Map());
-      const kx = qc.quicSrvKex(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
-      if ((tpm === null)) {
-        return fail(c, 8n, "malformed transport parameters");
-      } else if ((al_len(tail(kx)) === 0n)) {
-        return fail(c, 303n, "degenerate key share");
-      } else {
-        return srvFlight(applyPeerTp(c, tpm), hs, kx, ch, raw);
-      }
-    }
-  }
-
-  /**
-   * Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
-   * CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
-   */
-  // local
-  function srvFlight(c0: QConn, hs: Qhs, kx: [string, string], ch: qc.Tlschparsed, raw: string): QConn {
-    if (al_truthy(connDone(c0))) {
-      return c0;
-    } else {
-      const cfg = qconnCfg(c0);
-      const cipher = qc.tlschparsedCipher(ch);
-      const sh = qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, kx[0]);
-      const tr1 = (raw + sh);
-      const sec = hsSecrets(kx[1], sha256(tr1));
-      const ee = qc.tlsBuildEe(qc.tlschparsedAlpn(ch), encodeTp(c0));
-      const cert = qc.tlsBuildCert(qc.quicEd25519Cert(quicconfigSeed(cfg), quicconfigPub(cfg)));
-      const tr2 = (tr1 + ee + cert);
-      const cv = qc.tlsBuildCv(tls.ed25519Sign(quicconfigSeed(cfg), cvContent(sha256(tr2))));
-      const tr3 = (tr2 + cv);
-      const sfin = hsWrap(20n, finishedMac(nth(2n, sec), sha256(tr3)));
-      const tr4 = (tr3 + sfin);
-      const aps = apSecrets(nth(0n, sec), sha256(tr4));
-      const hs2 = qhsWithCipher(
-        qhsWithStep(
-          qhsWithSHs(
-            qhsWithCHs(qhsWithHsSecret(qhsWithTranscript(hs, tr4), nth(0n, sec)), nth(1n, sec)),
-            nth(2n, sec)
-          ),
-          11n
-        ),
-        cipher
-      );
-      const c1 = queueCrypto(qconnWithHs(c0, hs2), 0n, sh);
-      const c2 = installKeys(c1, 1n, quicDeriveKeysFor(cipher, nth(2n, sec)), quicDeriveKeysFor(cipher, nth(1n, sec)));
-      const c3 = queueCrypto(c2, 1n, (ee + cert + cv + sfin));
-      return installKeys(c3, 2n, quicDeriveKeysFor(cipher, tail(aps)), quicDeriveKeysFor(cipher, head(aps)));
-    }
-  }
-
   /** Queue NEW_CONNECTION_ID frames for newly minted local spare CIDs. */
   // local
   function queueNewCids(c: QConn, xs: readonly [bigint, [string, string]][]): QConn {
@@ -1272,43 +1146,62 @@ export namespace acr_quic {
     }
   }
 
-  /** Server: client Finished -> established; HANDSHAKE_DONE + spare NEW_CONNECTION_IDs queued. */
+  /** Server: once client Finished passes, queue HANDSHAKE_DONE and spare NEW_CONNECTION_IDs. */
   // local
-  function srvOnFin(c: QConn, body: string, raw: string): QConn {
-    const hs = qconnHs(c);
-    const expect = finishedMac(qhsCHs(hs), sha256(qhsTranscript(hs)));
-    if ((!(al_truthy(ctEq(body, expect))))) {
-      return fail(c, 307n, "client Finished mismatch");
-    } else {
-      const c1 = queueFrame(qconnWithHs(c, qhsWithStep(hs, 12n)), 2n, FHandshakeDone());
-      const n = imin(2n, imax(0n, al_wrap((qflowPeerAcl(qconnFlow(c1)) - 1n))));
-      const r = qcc.cidsIssueLocal(qconnCids(c1), qcc.qpathSecret(qconnPath(c1)), n);
-      const c2 = queueNewCids(qconnWithCids(c1, head(r)), tail(r));
-      return qconnWithDiscard(qconnWithState(c2, 1n), (qconnDiscard(c2) | 2n));
-    }
+  function srvFinishEst(c: QConn): QConn {
+    const c1 = queueFrame(c, 2n, FHandshakeDone());
+    const n = imin(2n, imax(0n, al_wrap((qflowPeerAcl(qconnFlow(c1)) - 1n))));
+    const r = qcc.cidsIssueLocal(qconnCids(c1), qcc.qpathSecret(qconnPath(c1)), n);
+    return queueNewCids(qconnWithCids(c1, head(r)), tail(r));
   }
 
-  /** Dispatch one complete handshake message by role, space and expected step. */
+  /** Dispatch one complete handshake message via lib/acr_quic_tx.aln and apply its keys/crypto output. */
   // local
   function hsMsg(c: QConn, i: bigint, mt: bigint, body: string, raw: string): QConn {
-    const step = qhsStep(qconnHs(c));
-    const cl = qconnClient(c);
-    if ((al_truthy(cl) && (i === 0n) && (mt === 2n) && (step === 0n))) {
-      return cliOnSh(c, body, raw);
-    } else if ((al_truthy(cl) && (i === 1n) && (mt === 8n) && (step === 1n))) {
-      return cliOnEe(c, body, raw);
-    } else if ((al_truthy(cl) && (i === 1n) && (mt === 11n) && (step === 2n))) {
-      return cliOnCert(c, body, raw);
-    } else if ((al_truthy(cl) && (i === 1n) && (mt === 15n) && (step === 3n))) {
-      return cliOnCv(c, body, raw);
-    } else if ((al_truthy(cl) && (i === 1n) && (mt === 20n) && (step === 4n))) {
-      return cliOnFin(c, body, raw);
-    } else if (((!al_truthy(cl)) && (i === 0n) && (mt === 1n) && (step === 10n))) {
-      return srvOnCh(c, body, raw);
-    } else if (((!al_truthy(cl)) && (i === 1n) && (mt === 20n) && (step === 11n))) {
-      return srvOnFin(c, body, raw);
+    const cfg = qconnCfg(c);
+    const r = qtx.hsStepMsg(
+      qconnClient(c),
+      i,
+      mt,
+      qconnHs(c),
+      qconnFlow(c),
+      quicconfigAlpn(cfg),
+      quicconfigSeed(cfg),
+      quicconfigPub(cfg),
+      qconnDcid(c),
+      qconnOdcid(c),
+      encodeTp(c),
+      body,
+      raw
+    );
+    if ((qtx.hsstepresErr(r) >= 0n)) {
+      return fail(c, qtx.hsstepresErr(r), qtx.hsstepresReason(r));
     } else {
-      return fail(c, 266n, "unexpected handshake message");
+      const hs2 = qtx.hsstepresHs(r);
+      const cipher = qhsCipher(hs2);
+      const c1 = qconnWithFlow(qconnWithHs(c, hs2), qtx.hsstepresFlow(r));
+      const c2 = ((al_len(qtx.hsstepresC0(r)) > 0n) ? queueCrypto(c1, 0n, qtx.hsstepresC0(r)) : c1);
+      const c3 = (
+        (al_len(qtx.hsstepresHsTx(r)) > 0n)
+          ? installKeys(c2, 1n, quicDeriveKeysFor(cipher, qtx.hsstepresHsTx(r)), quicDeriveKeysFor(cipher, qtx.hsstepresHsRx(r)))
+          : c2
+      );
+      const c4 = ((al_len(qtx.hsstepresC1(r)) > 0n) ? queueCrypto(c3, 1n, qtx.hsstepresC1(r)) : c3);
+      const c5 = (
+        (al_len(qtx.hsstepresApTx(r)) > 0n)
+          ? qconnWithKu(
+            installKeys(c4, 2n, quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)), quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r))),
+            qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r))
+          )
+          : c4
+      );
+      const c6 = ((al_truthy(qtx.hsstepresEst(r)) && (!al_truthy(qconnClient(c5)))) ? srvFinishEst(c5) : c5);
+      const c7 = (al_truthy(qtx.hsstepresEst(r)) ? qconnWithState(c6, 1n) : c6);
+      if ((qtx.hsstepresDiscard(r) > 0n)) {
+        return qconnWithDiscard(c7, (qconnDiscard(c7) | qtx.hsstepresDiscard(r)));
+      } else {
+        return c7;
+      }
     }
   }
 
@@ -1414,19 +1307,6 @@ export namespace acr_quic {
     );
   }
 
-  /** Process each newly acknowledged packet of space i, in descending packet number order. */
-  // local
-  function ackEach(c: QConn, i: bigint, ps: readonly Qsent<QFrame>[], now: bigint): QConn {
-    if ((ps === null)) {
-      return c;
-    } else {
-      const sp = cspace(c, i);
-      const p = head(ps);
-      const c1 = cset(c, i, qspaceWithSent(sp, snDel(qspaceSent(sp), qsentPn(p))));
-      return ackEach(qconnWithCc(c1, qcc.cubicOnAck(qconnCc(c1), p, now)), i, tail(ps), now);
-    }
-  }
-
   /** Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion. */
   // local
   function declareLost(c: QConn, i: bigint, ps: readonly Qsent<QFrame>[], latest: bigint, now: bigint): QConn {
@@ -1446,10 +1326,7 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
-   * candidates for loss and time-threshold deadlines.
-   */
+  /** In-flight packets of space i numbered below its largest acknowledged packet, descending. */
   // local
   /** @ensures al_truthy(qsent(qframe)) */
   function belowLargestAcked(sp: QSpace): readonly unknown[] {
@@ -1473,40 +1350,29 @@ export namespace acr_quic {
     }
   }
 
-  /** Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses. */
+  /** Handle an ACK frame for space i: release acked packets in one pass, sample RTT, then detect losses. */
   // local
   function onAck(c: QConn, i: bigint, rs: readonly [bigint, bigint][], now: bigint): QConn {
     if ((rs === null)) {
       return fail(c, 7n, "empty ACK ranges");
     } else {
-      return onAckNe(c, i, rs, now);
-    }
-  }
-
-  /** on-ack body for a non-empty range list. */
-  // local
-  function onAckNe(c: QConn, i: bigint, rs: readonly [bigint, bigint][], now: bigint): QConn {
-    const sp = cspace(c, i);
-    const largest = head(rs)[0];
-    if ((largest >= qspaceNextPn(sp))) {
-      return fail(c, 10n, "ACK of unsent packet");
-    } else {
-      const sent = qspaceSent(sp);
-      const acked = ackedPackets(sent, rs);
-      if ((acked === null)) {
-        return c;
+      const sp = cspace(c, i);
+      const largest = head(rs)[0];
+      if ((largest >= qspaceNextPn(sp))) {
+        return fail(c, 10n, "ACK of unsent packet");
       } else {
-        const c1 = ackEach(c, i, acked, now);
-        const lp = snGet(sent, largest);
-        const c2 = (
-          (lp === null)
-            ? c1
-            : qconnWithCc(c1, qcc.cubicRttUpdate(qconnCc(c1), al_wrap((now - qsentTime(lp)))))
-        );
-        const sp2 = cspace(c2, i);
-        const c3 = cset(c2, i, qspaceWithLargestAcked(sp2, imax(largest, qspaceLargestAcked(sp2))));
-        const c4 = qconnWithCc(c3, qcongWithPtoCount(qconnCc(c3), 0n));
-        return detectLoss(c4, i, now);
+        const sent = qspaceSent(sp);
+        const acked = ackedPackets(sent, rs);
+        if ((acked === null)) {
+          return c;
+        } else {
+          const af = qtx.ackFold(sent, qconnCc(c), acked, now);
+          const lp = snGet(sent, largest);
+          const cc1 = ((lp === null) ? tail(af) : qcc.cubicRttUpdate(tail(af), al_wrap((now - qsentTime(lp)))));
+          const sp2 = qspaceWithLargestAcked(qspaceWithSent(sp, head(af)), imax(largest, qspaceLargestAcked(sp)));
+          const c1 = qconnWithCc(cset(c, i, sp2), qcongWithPtoCount(cc1, 0n));
+          return detectLoss(c1, i, now);
+        }
       }
     }
   }
@@ -1521,12 +1387,7 @@ export namespace acr_quic {
   // local
   function ptoDeadline(c: QConn, i: bigint): bigint {
     const sp = cspace(c, i);
-    const ls = snTmax(qspaceSent(sp));
-    if (((ls < 0n) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
-      return -1n;
-    } else {
-      return al_wrap((ls + al_wrap((ptoPeriod(qconnCc(c), i) * al_wrap((1n << (imin(10n, qcongPtoCount(qconnCc(c))) & 63n)))))));
-    }
+    return qtx.ptoDeadlineVal(snTmax(qspaceSent(sp)), keysOk(qspaceTx(sp)), qconnCc(c), i);
   }
 
   /** Earliest PTO deadline across spaces. */
@@ -1593,24 +1454,26 @@ export namespace acr_quic {
     }
   }
 
-  /** Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2). */
+  /** Validate a receive- or send-side stream frame and apply any implicitly opened peer streams. */
   // local
-  function openPeerStreams(c: QConn, uni: boolean, from: bigint, to_2: bigint): QConn {
-    if ((from > to_2)) {
-      const fl = qconnFlow(c);
-      return qconnWithFlow(
-        c,
-        (
-          al_truthy(uni)
-            ? qflowWithPeerUniCount(fl, al_wrap((to_2 + 1n)))
-            : qflowWithPeerBidiCount(fl, al_wrap((to_2 + 1n)))
-        )
-      );
+  function checkPartFrame(c: QConn, sendSide: boolean, sid: bigint, what: string): QConn {
+    const r = qtx.streamPartCheck(
+      qconnClient(c),
+      sendSide,
+      sid,
+      what,
+      quicconfigMaxStreamData(qconnCfg(c)),
+      qconnStreams(c),
+      qconnNewStreams(c),
+      qconnFlow(c)
+    );
+    if ((qtx.streampartresErr(r) >= 0n)) {
+      return fail(c, qtx.streampartresErr(r), qtx.streampartresMsg(r));
     } else {
-      const fl = qconnFlow(c);
-      const sid = al_wrap((al_wrap((from * 4n)) + al_wrap(((al_truthy(qconnClient(c)) ? 1n : 0n) + (al_truthy(uni) ? 2n : 0n)))));
-      const st = newStream(sid, (al_truthy(uni) ? 0n : qflowPeerSdBl(fl)), quicconfigMaxStreamData(qconnCfg(c)));
-      return openPeerStreams(qconnWithNewStreams(putStream(c, st), append(qconnNewStreams(c), [sid])), uni, al_wrap((from + 1n)), to_2);
+      return qconnWithFlow(
+        qconnWithNewStreams(qconnWithStreams(c, qtx.streampartresStreams(r)), qtx.streampartresNew(r)),
+        qtx.streampartresFlow(r)
+      );
     }
   }
 
@@ -1620,21 +1483,9 @@ export namespace acr_quic {
     if ((!qconnStreams(c).has(sid))) {
       return c;
     } else {
-      const st = (qconnStreams(c).get(sid) ?? null);
       const local = localSid(c, sid);
       const uni = uniSid(sid);
-      const rxDone = al_or(
-        (al_truthy(uni) ? local : null),
-        () => al_or(qstreamFinDelivered(st), () => al_bool((qstreamRxReset(st) >= 0n)))
-      );
-      const txDone = al_or(
-        (al_truthy(uni) ? al_bool((!al_truthy(local))) : null),
-        () => al_or(
-          qstreamTxReset(st),
-          () => (al_truthy(qstreamTxFinSent(st)) ? al_bool((al_len(qstreamTxBuf(st)) === 0n)) : null)
-        )
-      );
-      if ((!(al_truthy(rxDone) && al_truthy(txDone)))) {
+      if ((!(al_truthy(qtx.streamGcReady((qconnStreams(c).get(sid) ?? null), local, uni))))) {
         return c;
       } else {
         const c1 = qconnWithNewStreams(
@@ -1653,7 +1504,7 @@ export namespace acr_quic {
   /** Count a closed peer stream and raise MAX_STREAMS when half the window has been used. */
   // local
   function creditStreams(c: QConn, uni: boolean): QConn {
-    const r = flowCreditStreams(qconnFlow(c), quicconfigMaxStreams(qconnCfg(c)), uni);
+    const r = flowCreditStreams(qconnFlow(c), cfgMaxStreams(qconnCfg(c)), uni);
     const c1 = qconnWithFlow(c, head(r));
     if ((tail(r) > 0n)) {
       return queueFrame(c1, 2n, FMaxStreams(al_bool((!al_truthy(uni))), tail(r)));
@@ -1673,54 +1524,13 @@ export namespace acr_quic {
     }
   }
 
-  /** Validate a receive-side stream frame (STREAM, RESET_STREAM, STREAM_DATA_BLOCKED), implicitly opening peer streams. */
-  // local
-  function recvPartFrame(c: QConn, sid: bigint, what: string): QConn {
-    const local = localSid(c, sid);
-    const uni = uniSid(sid);
-    const fl = qconnFlow(c);
-    const idx = (sid >> 2n);
-    if ((al_truthy(local) && al_truthy(uni))) {
-      return fail(c, 5n, (what + " on send-only stream"));
-    } else if (qconnStreams(c).has(sid)) {
-      return c;
-    } else if (al_truthy(local)) {
-      if ((idx < qflowNextBidi(fl))) {
-        return c;
-      } else {
-        return fail(c, 5n, (what + " on unopened stream"));
-      }
-    } else {
-      const cnt = (al_truthy(uni) ? qflowPeerUniCount(fl) : qflowPeerBidiCount(fl));
-      const lim = (al_truthy(uni) ? qflowOurMaxUni(fl) : qflowOurMaxBidi(fl));
-      if ((idx < cnt)) {
-        return c;
-      } else if ((idx >= lim)) {
-        return fail(c, 4n, "stream limit exceeded");
-      } else {
-        return openPeerStreams(c, uni, cnt, idx);
-      }
-    }
-  }
-
-  /** Route a STREAM frame, opening peer streams implicitly and enforcing direction and limits. */
-  // local
-  function onStream(c: QConn, sid: bigint, off: bigint, d: string, fin: boolean): QConn {
-    const c1 = recvPartFrame(c, sid, "STREAM");
-    if ((al_truthy(connDone(c1)) || (!qconnStreams(c1).has(sid)))) {
-      return c1;
-    } else {
-      return streamRx(c1, sid, off, d, fin);
-    }
-  }
-
   /**
    * RESET_STREAM from the peer: validate final size and flow limits (RFC 9000 Sections 4.5, 19.4),
    * drop buffered data, return credit and collect the stream once both directions are done.
    */
   // local
   function onReset(c: QConn, sid: bigint, code: bigint, final: bigint): QConn {
-    const c1 = recvPartFrame(c, sid, "RESET_STREAM");
+    const c1 = checkPartFrame(c, null, sid, "RESET_STREAM");
     if ((al_truthy(connDone(c1)) || (!qconnStreams(c1).has(sid)))) {
       return c1;
     } else {
@@ -1747,7 +1557,7 @@ export namespace acr_quic {
       if ((al_truthy(qstreamTxReset(st)) || (al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid))))))) {
         return c;
       } else {
-        return maybeGc(queueFrame(putStream(c, qstreamWithTxBuf(qstreamWithTxReset(st, true), "")), 2n, FResetStream(sid, code, qstreamTxOff(st))), sid);
+        return maybeGc(queueFrame(putStream(c, qstreamWithTxPos(qstreamWithTxBuf(qstreamWithTxReset(st, true), ""), 0n)), 2n, FResetStream(sid, code, qstreamTxOff(st))), sid);
       }
     }
   }
@@ -1773,36 +1583,7 @@ export namespace acr_quic {
   }
 
   /**
-   * Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid: a receive-only
-   * (peer unidirectional) stream or an unopened local stream is STREAM_STATE_ERROR (RFC 9000 Sections
-   * 19.5 and 19.10), and an unopened peer bidirectional stream is opened implicitly (Section 3.2).
-   */
-  // local
-  function sendPartFrame(c: QConn, sid: bigint, what: string): QConn {
-    const local = localSid(c, sid);
-    const uni = uniSid(sid);
-    const fl = qconnFlow(c);
-    const idx = (sid >> 2n);
-    if ((al_truthy(uni) && (!al_truthy(local)))) {
-      return fail(c, 5n, (what + " on receive-only stream"));
-    } else if (qconnStreams(c).has(sid)) {
-      return c;
-    } else if (al_truthy(local)) {
-      if ((idx < (al_truthy(uni) ? qflowNextUni(fl) : qflowNextBidi(fl)))) {
-        return c;
-      } else {
-        return fail(c, 5n, (what + " on unopened stream"));
-      }
-    } else if ((idx < qflowPeerBidiCount(fl))) {
-      return c;
-    } else if ((idx >= qflowOurMaxBidi(fl))) {
-      return fail(c, 4n, "stream limit exceeded");
-    } else {
-      return openPeerStreams(c, null, qflowPeerBidiCount(fl), idx);
-    }
-  }
-
-  /**
+   * Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid.
    * Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
    * max-path-resps responses are queued.
    */
@@ -1832,16 +1613,6 @@ export namespace acr_quic {
         }
         return acc;
       })());
-    }
-  }
-
-  /** Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14). */
-  // local
-  function onBlocked(c: QConn, kind: bigint, sid: bigint): QConn {
-    if ((kind === 21n)) {
-      return recvPartFrame(c, sid, "STREAM_DATA_BLOCKED");
-    } else {
-      return c;
     }
   }
 
@@ -1881,7 +1652,12 @@ export namespace acr_quic {
       const off = __xar_m.off;
       const d = __xar_m.data;
       const fin = __xar_m.fin;
-      return onStream(c, sid, off, d, fin);
+      const c1 = checkPartFrame(c, null, sid, "STREAM");
+      if ((al_truthy(connDone(c1)) || (!qconnStreams(c1).has(sid)))) {
+        return c1;
+      } else {
+        return streamRx(c1, sid, off, d, fin);
+      }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FResetStream")) {
       const sid = __xar_m.sid;
@@ -1892,7 +1668,7 @@ export namespace acr_quic {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FStopSending")) {
       const sid = __xar_m.sid;
       const code = __xar_m.code;
-      const c1 = sendPartFrame(c, sid, "STOP_SENDING");
+      const c1 = checkPartFrame(c, true, sid, "STOP_SENDING");
       if (al_truthy(connDone(c1))) {
         return c1;
       } else {
@@ -1911,7 +1687,7 @@ export namespace acr_quic {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FMaxStreamData")) {
       const sid = __xar_m.sid;
       const n = __xar_m.limit;
-      const c1 = sendPartFrame(c, sid, "MAX_STREAM_DATA");
+      const c1 = checkPartFrame(c, true, sid, "MAX_STREAM_DATA");
       if (al_truthy(connDone(c1))) {
         return c1;
       } else {
@@ -1935,7 +1711,11 @@ export namespace acr_quic {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FBlocked")) {
       const kind = __xar_m.kind;
       const sid = __xar_m.sid;
-      return onBlocked(c, kind, sid);
+      if ((kind === 21n)) {
+        return checkPartFrame(c, null, sid, "STREAM_DATA_BLOCKED");
+      } else {
+        return c;
+      }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "FNewConnId")) {
       const seq = __xar_m.seq;
@@ -2075,6 +1855,76 @@ export namespace acr_quic {
     }
   }
 
+  /** Rotate local 1-RTT write keys to the next key phase, preserving the header protection key. */
+  // local
+  function rotateTxKeys(c: QConn): QConn {
+    const sp = qconnSp2(c);
+    const tx = qspaceTx(sp);
+    const r = qtx.kuRotateTx(qconnKu(c), qhsCipher(qconnHs(c)), qspaceNextPn(sp));
+    const ntx = makeQkeys(head(tail(r)), tail(tail(r)), qkeysHp(tx));
+    return qconnWithKu(cset(c, 2n, qspaceWithTx(sp, ntx)), head(r));
+  }
+
+  /** Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks. */
+  // local
+  function commit1rttKu(c: QConn, sp: QSpace, rx: QKeys, res: qtx.Kuopenres, st: bigint, ku2: qtx.Qkeyup): QConn {
+    if ((st === 1n)) {
+      if ((qtx.qkeyupFirstRxPn(ku2) === qtx.qkeyupFirstRxPn(qconnKu(c)))) {
+        return c;
+      } else {
+        return qconnWithKu(c, ku2);
+      }
+    } else {
+      const nrx = makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), qkeysHp(rx));
+      const c1 = qconnWithKu(cset(c, 2n, qspaceWithRx(sp, nrx)), ku2);
+      if (al_truthy(qtx.kuopenresRotateTx(res))) {
+        return rotateTxKeys(c1);
+      } else {
+        return c1;
+      }
+    }
+  }
+
+  /**
+   * Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
+   * and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
+   */
+  // local
+  function on1rttPacket(c: QConn, pkt: string, h: QHdr, now: bigint): QConn {
+    const sp = qconnSp2(c);
+    const rx = qspaceRx(sp);
+    const res = qtx.kuUnprotect1rtt(
+      qconnKu(c),
+      qhsCipher(qconnHs(c)),
+      pkt,
+      qhdrPnoff(h),
+      qhdrEnd(h),
+      qkeysKey(rx),
+      qkeysIv(rx),
+      qkeysHp(rx),
+      qspaceLargestRx(sp)
+    );
+    const st = qtx.kuopenresStatus(res);
+    const ku2 = qtx.kuopenresKu(res);
+    if ((st === 0n)) {
+      const c1 = qconnWithKu(c, ku2);
+      if ((qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2))) {
+        return fail(c1, 15n, "AEAD_LIMIT_REACHED");
+      } else {
+        return c1;
+      }
+    } else if (((st === 2n) && (!(qconnState(c) === 1n)))) {
+      return fail(c, 14n, "KEY_UPDATE_ERROR");
+    } else if (((st === 2n) && al_truthy(reservedSet(null, qtx.kuopenresB0(res))))) {
+      return fail(c, 10n, "reserved header bits set");
+    } else if (((st === 2n) &&
+      al_truthy(quicPnWindowDup(qspaceRxRanges(sp), qspaceRxFloor(sp), qtx.kuopenresPn(res))))) {
+      return c;
+    } else {
+      return acceptPacket(commit1rttKu(c, sp, rx, res, st, ku2), 2n, h, makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res)), now);
+    }
+  }
+
   /**
    * Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
    * Initials with a non-empty token (RFC 9000 Section 17.2.2).
@@ -2099,6 +1949,8 @@ export namespace acr_quic {
         } else {
           return c;
         }
+      } else if (((i === 2n) && al_truthy(keysOk(qspaceRx(sp))))) {
+        return on1rttPacket(c, pkt, h, now);
       } else if (al_truthy(keysOk(qspaceRx(sp)))) {
         const up = unprotectAny(pkt, h, qspaceRx(sp), qspaceLargestRx(sp));
         if ((up === null)) {
@@ -2199,36 +2051,74 @@ export namespace acr_quic {
         return c;
       } else {
         const sp2 = qconnSp2(c);
-        const up = quicUnprotect(d, h, qspaceRx(sp2), qspaceLargestRx(sp2));
-        if (((up === null) ||
-          al_truthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qpacketPn(up))))) {
+        const rx = qspaceRx(sp2);
+        const res = qtx.kuUnprotect1rtt(
+          qconnKu(c),
+          qhsCipher(qconnHs(c)),
+          d,
+          qhdrPnoff(h),
+          qhdrEnd(h),
+          qkeysKey(rx),
+          qkeysIv(rx),
+          qkeysHp(rx),
+          qspaceLargestRx(sp2)
+        );
+        const st = qtx.kuopenresStatus(res);
+        const ku2 = qtx.kuopenresKu(res);
+        if ((st === 0n)) {
+          const c1 = qconnWithKu(c, ku2);
+          if ((qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2))) {
+            return fail(c1, 15n, "AEAD_LIMIT_REACHED");
+          } else {
+            return c1;
+          }
+        } else if (al_truthy(reservedSet(null, qtx.kuopenresB0(res)))) {
+          if ((st === 2n)) {
+            return fail(c, 10n, "reserved header bits set");
+          } else {
+            return c;
+          }
+        } else if (al_truthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qtx.kuopenresPn(res)))) {
           return c;
         } else {
+          const up = makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res));
           const fs = quicDecodeFrames(qpacketPayload(up));
           if ((fs === null)) {
             return c;
           } else {
-            const p0 = qconnPath(c);
+            const c0 = commit1rttKu(c, sp2, rx, res, st, ku2);
+            const sp2b = qconnSp2(c0);
+            const p0 = qconnPath(c0);
             if ((al_equal(ip, qcc.qpathIp(p0)) &&
               (port === qcc.qpathPort(p0)) &&
               (al_len(qcc.qpathChallenge(p0)) > 0n) &&
               al_truthy(hasPathResp(fs, qcc.qpathChallenge(p0))))) {
-              const c1 = qconnWithCc(c, qcc.cubicOnPathChange(qconnCc(c), qconnIp(c), ip));
+              const c1 = qconnWithCc(c0, qcc.cubicOnPathChange(qconnCc(c0), qconnIp(c0), ip));
               return acceptPacket(qconnWithPath(qconnWithPort(qconnWithIp(c1, ip), port), qcc.pathClear(p0)), 2n, h, up, now);
             } else {
               const p1 = qcc.pathStartProbe(p0, ip, port, al_len(d), now);
-              const chal = qcc.qpathChallenge(p1);
               const rchal = firstPathChal(fs);
-              const pfs = ((al_len(rchal) > 0n) ? [FPathResponse(rchal), FPathChallenge(chal)] : [FPathChallenge(chal)]);
-              const pn = qspaceNextPn(sp2);
-              const la = qspaceLargestAcked(sp2);
-              const raw = quicEncodeFrames(pfs);
-              const pl = (al_truthy(qcc.pathAmpOk(p1, 1200n)) ? padShort1200(raw, al_len(qconnDcid(c)), pn, la) : raw);
-              const ppkt = quicProtectShort(qconnDcid(c), pn, la, pl, qspaceTx(sp2));
-              const ok = qcc.pathAmpOk(p1, al_len(ppkt));
-              const p2 = (al_truthy(ok) ? qcc.qpathWithProbe(qcc.pathAddTx(p1, al_len(ppkt)), ppkt) : p1);
-              const c1 = (al_truthy(ok) ? cset(c, 2n, qspaceWithNextPn(sp2, al_wrap((pn + 1n)))) : c);
-              return acceptPacket(qconnWithPath(c1, p2), 2n, h, up, now);
+              const pfs = (
+                (al_len(rchal) > 0n)
+                  ? [FPathResponse(rchal), FPathChallenge(qcc.qpathChallenge(p1))]
+                  : [FPathChallenge(qcc.qpathChallenge(p1))]
+              );
+              const pn = qspaceNextPn(sp2b);
+              const tx = qspaceTx(sp2b);
+              const pr = qtx.migFinishProbe(
+                p1,
+                qhsCipher(qconnHs(c0)),
+                qtx.qkeyupTxPhase(qconnKu(c0)),
+                qconnDcid(c0),
+                pn,
+                qspaceLargestAcked(sp2b),
+                quicEncodeFrames(pfs),
+                qkeysKey(tx),
+                qkeysIv(tx),
+                qkeysHp(tx)
+              );
+              const c1 = (al_truthy(tail(pr)) ? cset(c0, 2n, qspaceWithNextPn(sp2b, al_wrap((pn + 1n)))) : c0);
+              return acceptPacket(qconnWithPath(c1, head(pr)), 2n, h, up, now);
             }
           }
         }
@@ -2251,7 +2141,8 @@ export namespace acr_quic {
     } else if ((qconnState(c) === 3n)) {
       return c;
     } else {
-      const c1 = pktLoop(qconnWithRxBytes(c, al_wrap((qconnRxBytes(c) + al_len(d)))), d, now);
+      const c0 = (al_truthy(qconnValidated(c)) ? c : qconnWithRxBytes(c, al_wrap((qconnRxBytes(c) + al_len(d)))));
+      const c1 = pktLoop(c0, d, now);
       if (((qconnState(c1) === 1n) && (!al_truthy(qconnClient(c1))) && (!(qconnEarly(c1) === null)))) {
         return replayEarly(qconnWithEarly(c1, null), qconnEarly(c1), now);
       } else {
@@ -2271,13 +2162,19 @@ export namespace acr_quic {
     }
   }
 
+  /** Build a fresh offline connection for deterministic quic-debug-* test hooks. */
+  // local
+  function debugConn(client: boolean, ip: string, port: bigint, cfg: QuicConfig, seed: string): QConn {
+    return newConn(client, -1n, ip, port, "peerscid", "ourscid1", "origdcid", cfg, seed, 0n, null, 0n, null, null);
+  }
+
   /**
    * Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
    * starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
    * contiguous-offset accept-queue app-pending rx-max-data).
    */
   export function quicDebugFrames(cfg: QuicConfig, client: boolean, i: bigint, fs: readonly QFrame[]): readonly bigint[] {
-    const c0 = newConn(client, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null, 0n, null, null);
+    const c0 = debugConn(client, "", 0n, cfg, sha256("acr_quic debug"));
     const c = framesLoop(((i === 2n) ? qconnWithState(c0, 1n) : c0), i, fs, 0n);
     const sp = cspace(c, i);
     const cr = qspaceCryptoRx(sp);
@@ -2317,7 +2214,7 @@ export namespace acr_quic {
    * after each datagram.
    */
   export function quicDebugDgrams(cfg: QuicConfig, client: boolean, i: bigint, ds: readonly string[]): readonly (readonly bigint[])[] {
-    return debugDgramsLoop(newConn(client, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null, 0n, null, null), i, ds, null);
+    return debugDgramsLoop(debugConn(client, "", 0n, cfg, sha256("acr_quic debug")), i, ds, null);
   }
 
   /**
@@ -2371,16 +2268,11 @@ export namespace acr_quic {
   /**
    * Test hook: an established connection with application keys whose application space has packets 0,
    * step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-   * the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
-   * bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
-   * of that space, pn-sum being the sum of the packet numbers still in flight.
+   * the payload of one packet at time now, then runs ptos PTO expiries.
    */
   export function quicDebugAcks(cfg: QuicConfig, n: bigint, step: bigint, fs: readonly QFrame[], now: bigint, ptos: bigint): readonly bigint[] {
     const k = quicDeriveKeys(sha256("acr_quic debug acks"));
-    const c0 = installKeys(qconnWithState(
-      newConn(null, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null, 0n, null, null),
-      1n
-    ), 2n, k, k);
+    const c0 = installKeys(qconnWithState(debugConn(null, "", 0n, cfg, sha256("acr_quic debug")), 1n), 2n, k, k);
     const sp = cspace(c0, 2n);
     const sent = debugSent(0n, n, imax(step, 1n), sntip());
     const c1 = qconnWithCc(
@@ -2423,12 +2315,10 @@ export namespace acr_quic {
   export function quicDebugMig(cfg: QuicConfig, seed: string, ds: readonly [string, [string, bigint]][]): readonly string[] {
     const k = quicDeriveKeys(sha256("acr_quic debug mig"));
     const cc0 = qcongWithSrtt(qcongWithCwnd(qcc.cubicNewCong(), 60000n), 20000000n);
-    const c0 = qconnWithCc(
-      installKeys(qconnWithState(
-        newConn(null, -1n, "10.0.0.1", 4433n, "peerscid", "ourscid1", "origdcid", cfg, seed, 0n, null, 0n, null, null),
-        1n
-      ), 2n, k, k),
-      cc0
+    const c00 = debugConn(null, "10.0.0.1", 4433n, cfg, seed);
+    const c0 = qconnWithHs(
+      qconnWithCc(installKeys(qconnWithState(c00, 1n), 2n, k, k), cc0),
+      qhsWithCipher(qconnHs(c00), qc.cipherChacha20Poly1305())
     );
     const c = debugMigLoop(c0, ds, 1000n);
     return [
@@ -2438,6 +2328,43 @@ export namespace acr_quic {
       al_str(qcongSrtt(qconnCc(c))),
       qcc.qpathChallenge(qconnPath(c)),
       al_str(al_len(qcc.qpathProbe(qconnPath(c))))
+    ];
+  }
+
+  /** Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap. */
+  export function quicDebugKu(cfg: QuicConfig, cipher: bigint, txSec: string, rxSec: string, st0: bigint, integLim: bigint, confLim: bigint, mode: bigint, ds: readonly [string, [string, bigint]][]): readonly bigint[] {
+    const tk = quicDeriveKeysFor(cipher, txSec);
+    const rk = quicDeriveKeysFor(cipher, rxSec);
+    const ku0 = qtx.qkeyupWithConfLimit(
+      qtx.qkeyupWithIntegLimit(qtx.kuInit(cipher, txSec, rxSec), integLim),
+      confLim
+    );
+    const c00 = debugConn(al_bool((st0 === 0n)), "10.0.0.1", 4433n, cfg, sha256("debug-ku"));
+    const c0 = qconnWithFlow(
+      qconnWithKu(
+        qconnWithHs(installKeys(qconnWithState(c00, st0), 2n, tk, rk), qhsWithCipher(qconnHs(c00), cipher)),
+        ku0
+      ),
+      qflowWithPeerMaxUdp(qflowWithPeerMaxData(qconnFlow(c00), 65536n), 65527n)
+    );
+    const res = ((mode === 0n) ? cons(debugMigLoop(c0, ds, 1000n), "") : ((mode === 1n) ? buildPacket(qconnWithKu(c0, qtx.qkeyupWithTxPkts(ku0, confLim)), 2n, [FPing()], 1000n) : (() => {
+      const c1 = qconnWithSendq(
+        putStream(c0, qtx.streamAppendTx(newStream(1n, 65536n, 65536n), zeros(2000n), null)),
+        [1n]
+      );
+      const np = nextPacket(c1, 2n);
+      return buildPacket(np[0], 2n, np[1], 1000n);
+    })()));
+    const ku = qconnKu(head(res));
+    return [
+      qconnErrCode(head(res)),
+      qtx.qkeyupRxPhase(ku),
+      qtx.qkeyupTxPhase(ku),
+      qtx.qkeyupUpdates(ku),
+      qtx.qkeyupRxFails(ku),
+      qtx.qkeyupTxPkts(ku),
+      qspaceNextPn(qconnSp2(head(res))),
+      al_len(tail(res))
     ];
   }
 
@@ -2477,33 +2404,14 @@ export namespace acr_quic {
       if ((!qconnStreams(c).has(sid))) {
         return fillStreams(qconnWithSendq(c, rest), room, acc, tries);
       } else {
-        const st = (qconnStreams(c).get(sid) ?? null);
-        const fl = qconnFlow(c);
-        const buf = qstreamTxBuf(st);
-        const blen = al_len(buf);
-        const off = qstreamTxOff(st);
-        const hdr = al_wrap((3n + al_wrap((quicVlqLen(sid) + quicVlqLen(off)))));
-        const credit = imin(al_wrap((qstreamTxMax(st) - off)), al_wrap((qflowPeerMaxData(fl) - qflowTxData(fl))));
-        const n = imax(0n, imin(imin(blen, credit), imin(1000n, al_wrap((room - hdr)))));
-        const finNow = (
-          al_truthy(qstreamTxFin(st))
-            ? (al_bool((!al_truthy(qstreamTxFinSent(st)))) && al_bool((n === blen)))
-            : null
-        );
-        if ((al_truthy(qstreamTxReset(st)) || ((n === 0n) && (!al_truthy(finNow))))) {
+        const fs = qtx.fillOneStream((qconnStreams(c).get(sid) ?? null), qconnFlow(c), sid, room);
+        if ((!al_truthy(qtx.fillstepOk(fs)))) {
           return fillStreams(qconnWithSendq(c, rest), room, acc, al_wrap((tries + 1n)));
         } else {
-          const st2 = qstreamWithTxFinSent(
-            qstreamWithTxOff(qstreamWithTxBuf(st, al_sub(buf, n, blen)), al_wrap((off + n))),
-            al_or(qstreamTxFinSent(st), () => finNow)
-          );
-          const more = streamSendable(st2);
-          const c1 = qconnWithFlow(
-            qconnWithSendq(putStream(c, st2), (al_truthy(more) ? append(rest, [sid]) : rest)),
-            qflowWithTxData(fl, al_wrap((qflowTxData(fl) + n)))
-          );
-          const c2 = (al_truthy(finNow) ? maybeGc(c1, sid) : c1);
-          return fillStreams(c2, al_wrap((room - al_wrap((hdr + n)))), cons(FStream(sid, off, al_sub(buf, 0n, n), finNow), acc), tries);
+          const nq = (al_truthy(qtx.fillstepMore(fs)) ? append(rest, [sid]) : rest);
+          const c1 = qconnWithFlow(qconnWithSendq(putStream(c, qtx.fillstepSt(fs)), nq), qtx.fillstepFl(fs));
+          const c2 = (al_truthy(qtx.fillstepFin(fs)) ? maybeGc(c1, sid) : c1);
+          return fillStreams(c2, al_wrap((room - qtx.fillstepUsed(fs))), cons(FStream(sid, qtx.fillstepOff(fs), qtx.fillstepData(fs), qtx.fillstepFin(fs)), acc), tries);
         }
       }
     }
@@ -2518,17 +2426,31 @@ export namespace acr_quic {
     const sp = cspace(c, i);
     const cc = qconnCc(c);
     const ack = (al_truthy(qspaceAckPending(sp)) ? [makeAck(sp)] : null);
-    const room = al_wrap((((i === 2n) ? 1140n : 1080n) - ((ack === null) ? 0n : al_len(quicEncodeFrame(head(ack))))));
+    const baseRoom = (
+      (i === 2n)
+        ? qtx.appFrameRoom(quicconfigMaxDgram(qconnCfg(c)), qflowPeerMaxUdp(qconnFlow(c)))
+        : 1080n
+    );
+    const room = al_wrap((baseRoom - ((ack === null) ? 0n : al_len(quicEncodeFrame(head(ack))))));
     const can = (al_bool((qcongProbes(cc) > 0n)) || al_bool((al_wrap((qcongBif(cc) + 1200n)) <= qcongCwnd(cc))));
     const sp1 = qspaceWithAckPending(sp, null);
     if ((!al_truthy(can))) {
-      return cons(cset(c, i, sp1), ack);
+      return cons((al_truthy(qspaceAckPending(sp)) ? cset(c, i, sp1) : c), ack);
+    } else if ((qspacePending(sp1) === null)) {
+      const c0 = (al_truthy(qspaceAckPending(sp)) ? cset(c, i, sp1) : c);
+      if (((i === 2n) && (qconnState(c0) === 1n) && (!(qconnSendq(c0) === null)))) {
+        const fr = fillStreams(c0, room, null, 0n);
+        return cons(fr[0], ((ack === null) ? reverse(fr[1]) : append(ack, reverse(fr[1]))));
+      } else {
+        return cons(c0, ack);
+      }
     } else {
       const tp = takePending(qspacePending(sp1), room, null);
       const taken = tp[0];
       const used = al_len(quicEncodeFrames(taken));
       const c0 = cset(c, i, qspaceWithPending(sp1, tp[1]));
-      const c1 = qconnWithPathResps(c0, imax(0n, al_wrap((qconnPathResps(c0) - countPathResps(taken, 0n)))));
+      const dpr = countPathResps(taken, 0n);
+      const c1 = ((dpr > 0n) ? qconnWithPathResps(c0, imax(0n, al_wrap((qconnPathResps(c0) - dpr)))) : c0);
       if (((i === 2n) && (qconnState(c) === 1n))) {
         const fr = fillStreams(c1, al_wrap((room - used)), null, 0n);
         return cons(fr[0], append(ack, reverse(taken), reverse(fr[1])));
@@ -2557,85 +2479,109 @@ export namespace acr_quic {
 
   /** Protect frames as the next packet of space i and return (updated-conn . wire-packet-or-empty-if-dropped). */
   // local
-  function buildPacket(c: QConn, i: bigint, fs: readonly QFrame[], now: bigint): [QConn, string] {
-    const sp = cspace(c, i);
-    const pn = qspaceNextPn(sp);
-    const la = qspaceLargestAcked(sp);
-    const elic = framesEliciting(fs);
-    const raw = quicEncodeFrames(fs);
-    const payload = ((i === 0n) ? padMin(raw, 1162n) : (((i === 2n) && al_truthy(hasPathFrame(fs)) && al_truthy(ampOk(c, 1200n))) ? padShort1200(raw, al_len(qconnDcid(c)), pn, la) : raw));
-    const pkt = (
-      (i === 2n)
-        ? quicProtectShort(qconnDcid(c), pn, la, payload, qspaceTx(sp))
-        : quicProtectLong(((i === 0n) ? 0n : 2n), qconnDcid(c), qconnScid(c), "", pn, la, payload, qspaceTx(sp))
-    );
-    const cnt = qconnCnt(c);
-    const app = ((i === 2n) ? elic : null);
-    const every = quicconfigDropEvery(qconnCfg(c));
-    const drop = (
-      al_truthy(app)
-        ? (al_bool((every > 0n)) && al_bool((al_mod(qcntAppElic(cnt), every) === al_wrap((every - 1n)))))
-        : null
-    );
-    const cc = qconnCc(c);
-    const sp2 = qspaceWithNextPn(
-      (
-        al_truthy(elic)
-          ? qspaceWithSent(sp, snPut(qspaceSent(sp), makeQsent(pn, now, al_len(pkt), fs)))
-          : sp
-      ),
-      al_wrap((pn + 1n))
-    );
-    const cc2 = (
-      al_truthy(elic)
-        ? qcongWithProbes(
-          qcongWithBif(cc, al_wrap((qcongBif(cc) + al_len(pkt)))),
-          imax(0n, al_wrap((qcongProbes(cc) - 1n)))
+  function buildPacket(c0: QConn, i: bigint, fs: readonly QFrame[], now: bigint): [QConn, string] {
+    const ku0 = qconnKu(c0);
+    const c = (
+      ((i === 2n) && (qtx.qkeyupTxPkts(ku0) >= qtx.qkeyupConfLimit(ku0)))
+        ? (
+          al_truthy(qtx.kuCanInitiate(ku0, qspaceLargestAcked(qconnSp2(c0))))
+            ? rotateTxKeys(c0)
+            : fail(c0, 15n, "AEAD_LIMIT_REACHED")
         )
-        : cc
+        : c0
     );
-    const cnt2 = qcntWithDropped(
-      qcntWithAppElic(
-        qcntWithSent(cnt, al_wrap((qcntSent(cnt) + 1n))),
-        al_wrap((qcntAppElic(cnt) + (al_truthy(app) ? 1n : 0n)))
-      ),
-      al_wrap((qcntDropped(cnt) + (al_truthy(drop) ? 1n : 0n)))
-    );
-    return cons(
-      addTx(qconnWithCnt(qconnWithCc(cset(c, i, sp2), cc2), cnt2), al_len(pkt)),
-      (al_truthy(drop) ? "" : pkt)
-    );
-  }
-
-  /** Transmit a reversed packet list: direct sendto for 1 packet, sendmmsg(2) batch for 2+. */
-  // local
-  /** @caps !io */
-  function txBatch(c: QConn, acc: readonly string[]): bigint {
-    if ((acc === null)) {
-      return 0n;
-    } else if ((tail(acc) === null)) {
-      acr_net.acrUdpSendToOpt(qconnFd(c), qconnIp(c), qconnPort(c), head(acc), 0n);
-      return 1n;
+    if (al_truthy(connDone(c))) {
+      return cons(c, "");
     } else {
-      return acr_net.udpSendBatch(qconnFd(c), qconnIp(c), qconnPort(c), reverse(acc), 0n);
+      const sp = cspace(c, i);
+      const pn = qspaceNextPn(sp);
+      const elic = framesEliciting(fs);
+      const tx = qspaceTx(sp);
+      const pkt = qtx.protectSpacePkt(
+        i,
+        qhsCipher(qconnHs(c)),
+        qtx.qkeyupTxPhase(qconnKu(c)),
+        qconnDcid(c),
+        qconnScid(c),
+        pn,
+        qspaceLargestAcked(sp),
+        quicEncodeFrames(fs),
+        qkeysKey(tx),
+        qkeysIv(tx),
+        qkeysHp(tx),
+        (al_truthy(hasPathFrame(fs)) ? ampOk(c, 1200n) : null)
+      );
+      const cnt = qconnCnt(c);
+      const app = ((i === 2n) ? elic : null);
+      const every = quicconfigDropEvery(qconnCfg(c));
+      const drop = (
+        al_truthy(app)
+          ? (al_bool((every > 0n)) && al_bool((al_mod(qcntAppElic(cnt), every) === al_wrap((every - 1n)))))
+          : null
+      );
+      const cc = qconnCc(c);
+      const sp2 = qspaceWithNextPn(
+        (
+          al_truthy(elic)
+            ? qspaceWithSent(sp, snPut(qspaceSent(sp), makeQsent(pn, now, al_len(pkt), fs)))
+            : sp
+        ),
+        al_wrap((pn + 1n))
+      );
+      const cc2 = (
+        al_truthy(elic)
+          ? qcongWithProbes(
+            qcongWithBif(cc, al_wrap((qcongBif(cc) + al_len(pkt)))),
+            imax(0n, al_wrap((qcongProbes(cc) - 1n)))
+          )
+          : cc
+      );
+      const cnt2 = qcntWithDropped(
+        qcntWithAppElic(
+          qcntWithSent(cnt, al_wrap((qcntSent(cnt) + 1n))),
+          al_wrap((qcntAppElic(cnt) + (al_truthy(app) ? 1n : 0n)))
+        ),
+        al_wrap((qcntDropped(cnt) + (al_truthy(drop) ? 1n : 0n)))
+      );
+      const c1 = ((i === 2n) ? qconnWithKu(c, qtx.kuIncTxPkts(qconnKu(c))) : c);
+      return cons(
+        addTx(qconnWithCnt(qconnWithCc(cset(c1, i, sp2), cc2), cnt2), al_len(pkt)),
+        (al_truthy(drop) ? "" : pkt)
+      );
     }
   }
 
-  /** Collect packets for space i up to burst cap and transmit them via sendmmsg(2) batching. */
+  /** Transmit accumulated burst acc via GSO/sendmmsg and update QGso only when telemetry changed. */
+  // local
+  /** @caps !io */
+  function flushGso(c: QConn, acc: readonly string[]): QConn {
+    if ((acc === null)) {
+      return c;
+    } else {
+      const g0 = qconnGso(c);
+      const g1 = qtx.txGsoSend(qconnFd(c), qconnIp(c), qconnPort(c), acc, g0);
+      if ((al_eq(qtx.qgsoOk(g0), qtx.qgsoOk(g1)) && (qtx.qgsoBursts(g0) === qtx.qgsoBursts(g1)))) {
+        return c;
+      } else {
+        return qconnWithGso(c, g1);
+      }
+    }
+  }
+
+  /** Collect packets for space i up to burst cap and transmit via UDP_SEGMENT GSO with sendmmsg fallback. */
   // local
   /** @caps !io */
   function flushBatch(c: QConn, i: bigint, now: bigint, n: bigint, lim: bigint, acc: readonly string[]): QConn {
     if (((n >= lim) ||
+      al_truthy(connDone(c)) ||
       (!(al_truthy(keysOk(qspaceTx(cspace(c, i)))))) ||
       (!(al_truthy(ampOk(c, maxPkt())))))) {
-      txBatch(c, acc);
-      return c;
+      return flushGso(c, acc);
     } else {
       const r = nextPacket(c, i);
       const fs = r[1];
       if ((fs === null)) {
-        txBatch(r[0], acc);
-        return r[0];
+        return flushGso(r[0], acc);
       } else {
         const bp = buildPacket(r[0], i, fs, now);
         return flushBatch(bp[0], i, now, al_wrap((n + 1n)), lim, ((al_len(bp[1]) > 0n) ? cons(bp[1], acc) : acc));
@@ -2647,7 +2593,11 @@ export namespace acr_quic {
   // local
   /** @caps !io */
   function flushSpace(c: QConn, i: bigint, now: bigint, n: bigint): QConn {
-    return flushBatch(c, i, now, n, ((i === 2n) ? qcc.cubicBurstCap(qconnCc(c)) : 16n), null);
+    if ((!(al_truthy(keysOk(qspaceTx(cspace(c, i))))))) {
+      return c;
+    } else {
+      return flushBatch(c, i, now, n, ((i === 2n) ? qcc.cubicBurstCap(qconnCc(c)) : 16n), null);
+    }
   }
 
   /** Send any pending migration PATH_CHALLENGE/PATH_RESPONSE probe to the candidate peer address. */
@@ -2696,21 +2646,12 @@ export namespace acr_quic {
   /** Highest space with send keys, preferring 1-RTT for application closes. */
   // local
   function closeSpace(c: QConn): bigint {
-    if (al_truthy(keysOk(qspaceTx(qconnSp2(c))))) {
-      if ((qconnState(c) === 1n)) {
-        return 2n;
-      } else if (al_truthy(keysOk(qspaceTx(qconnSp1(c))))) {
-        return 1n;
-      } else {
-        return 2n;
-      }
-    } else if (al_truthy(keysOk(qspaceTx(qconnSp1(c))))) {
-      return 1n;
-    } else if (al_truthy(keysOk(qspaceTx(qconnSp0(c))))) {
-      return 0n;
-    } else {
-      return -1n;
-    }
+    return qtx.closeSpaceIdx(
+      keysOk(qspaceTx(qconnSp0(c))),
+      keysOk(qspaceTx(qconnSp1(c))),
+      keysOk(qspaceTx(qconnSp2(c))),
+      qconnState(c)
+    );
   }
 
   /**
@@ -2727,10 +2668,21 @@ export namespace acr_quic {
         : FConnClose(null, (al_truthy(app) ? 12n : code), 0n, reason)
     );
     const sp = ((i < 0n) ? cspace(c, 0n) : cspace(c, i));
-    const pn = qspaceNextPn(sp);
-    const la = qspaceLargestAcked(sp);
-    const payload = ((i === 0n) ? padMin(quicEncodeFrame(f), 1162n) : quicEncodeFrame(f));
-    const pkt = ((i < 0n) ? "" : ((i === 2n) ? quicProtectShort(qconnDcid(c), pn, la, payload, qspaceTx(sp)) : quicProtectLong(((i === 0n) ? 0n : 2n), qconnDcid(c), qconnScid(c), "", pn, la, payload, qspaceTx(sp))));
+    const tx = qspaceTx(sp);
+    const pkt = qtx.protectSpacePkt(
+      i,
+      qhsCipher(qconnHs(c)),
+      qtx.qkeyupTxPhase(qconnKu(c)),
+      qconnDcid(c),
+      qconnScid(c),
+      qspaceNextPn(sp),
+      qspaceLargestAcked(sp),
+      quicEncodeFrame(f),
+      qkeysKey(tx),
+      qkeysIv(tx),
+      qkeysHp(tx),
+      null
+    );
     const sendable = ((al_len(pkt) > 0n) ? ampOk(c, al_len(pkt)) : null);
     const _s = (
       al_truthy(sendable)
@@ -2777,11 +2729,15 @@ export namespace acr_quic {
       if ((qstreamRxReset(st) >= 0n)) {
         return makeRdres(c, 2n, "", null);
       } else if ((qstreamRxReadyLen(st) > 0n)) {
-        const n = qstreamRxReadyLen(st);
-        const data = bytesConcat(reverse(qstreamRxReady(st)));
-        const st2 = qstreamWithFinDelivered(qstreamWithRxReadyLen(qstreamWithRxReady(st, null), 0n), fin);
-        const c1 = consumeCredit(c, st2, n);
-        return makeRdres((al_truthy(fin) ? maybeGc(c1, sid) : c1), 1n, data, fin);
+        const p = qtx.pullRxChunks(qstreamRxReady(st), qstreamRxReadyLen(st), fin, 3600n);
+        const data = qtx.rxpullData(p);
+        const pfin = qtx.rxpullFin(p);
+        const st2 = qstreamWithFinDelivered(
+          qstreamWithRxReadyLen(qstreamWithRxReady(st, qtx.rxpullRest(p)), qtx.rxpullRestLen(p)),
+          pfin
+        );
+        const c1 = consumeCredit(c, st2, al_len(data));
+        return makeRdres((al_truthy(pfin) ? maybeGc(c1, sid) : c1), 1n, data, pfin);
       } else if (al_truthy(fin)) {
         return makeRdres(maybeGc(putStream(c, qstreamWithFinDelivered(st, true)), sid), 1n, "", true);
       } else if ((qconnState(c) >= 2n)) {
@@ -2791,6 +2747,17 @@ export namespace acr_quic {
       } else {
         return makeRdres(c, 0n, "", null);
       }
+    }
+  }
+
+  /** Send a read reply in either QRRpc (for combined open+send+recv) or QRData shape. */
+  // local
+  /** @caps !actors */
+  function replyRead(p: QPend, data: string, fin: boolean, ok: boolean): boolean {
+    if (al_truthy(qpendRpc(p))) {
+      return send(qpendReply(p), QRRpc(qpendTag(p), qpendSid(p), data, fin, ok));
+    } else {
+      return send(qpendReply(p), QRData(qpendTag(p), data, fin, ok));
     }
   }
 
@@ -2805,16 +2772,38 @@ export namespace acr_quic {
       const r = readReady(c, qpendSid(p));
       const st = rdresStatus(r);
       if ((st === 1n)) {
-        send(qpendReply(p), QRData(qpendTag(p), rdresData(r), rdresFin(r), true));
+        replyRead(p, rdresData(r), rdresFin(r), true);
         return serviceReads(rdresC(r), tail(ps), keep, now);
       } else if ((st === 2n)) {
-        send(qpendReply(p), QRData(qpendTag(p), "", null, null));
+        replyRead(p, "", null, null);
         return serviceReads(rdresC(r), tail(ps), keep, now);
       } else if ((qpendDeadline(p) <= now)) {
-        send(qpendReply(p), QRData(qpendTag(p), "", null, true));
+        replyRead(p, "", null, true);
         return serviceReads(rdresC(r), tail(ps), keep, now);
       } else {
         return serviceReads(rdresC(r), tail(ps), cons(p, keep), now);
+      }
+    }
+  }
+
+  /** Reply to an accept-stream waiter, optionally bundling ready bidi request bytes + FIN (rpc = t). */
+  // local
+  /** @caps !actors */
+  function deliverAccept(c: QConn, p: QPend, sid: bigint): QConn {
+    if ((!al_truthy(qpendRpc(p)))) {
+      send(qpendReply(p), QRInt(qpendTag(p), sid));
+      return c;
+    } else if (al_truthy(uniSid(sid))) {
+      send(qpendReply(p), QRRpc(qpendTag(p), sid, "", null, true));
+      return c;
+    } else {
+      const r = readReady(c, sid);
+      if ((rdresStatus(r) === 1n)) {
+        send(qpendReply(p), QRRpc(qpendTag(p), sid, rdresData(r), rdresFin(r), true));
+        return rdresC(r);
+      } else {
+        send(qpendReply(p), QRRpc(qpendTag(p), sid, "", null, true));
+        return c;
       }
     }
   }
@@ -2829,10 +2818,13 @@ export namespace acr_quic {
       const p = head(ps);
       const ns = qconnNewStreams(c);
       if ((!(ns === null))) {
-        send(qpendReply(p), QRInt(qpendTag(p), head(ns)));
-        return serviceAccepts(qconnWithNewStreams(c, tail(ns)), tail(ps), keep, now);
+        return serviceAccepts(deliverAccept(qconnWithNewStreams(c, tail(ns)), p, head(ns)), tail(ps), keep, now);
       } else if (((qconnState(c) >= 2n) || (qpendDeadline(p) <= now))) {
-        send(qpendReply(p), QRInt(qpendTag(p), -1n));
+        if (al_truthy(qpendRpc(p))) {
+          send(qpendReply(p), QRRpc(qpendTag(p), -1n, "", null, null));
+        } else {
+          send(qpendReply(p), QRInt(qpendTag(p), -1n));
+        }
         return serviceAccepts(c, tail(ps), keep, now);
       } else {
         return serviceAccepts(c, tail(ps), cons(p, keep), now);
@@ -2860,31 +2852,17 @@ export namespace acr_quic {
     }
   }
 
-  /** Answer every kind of pending call. */
+  /** Answer every kind of pending call (skipping empty waiter lists to avoid redundant QConn copies). */
   // local
   /** @caps !actors */
   function service(c: QConn, now: bigint): QConn {
-    const c1 = serviceReads(c, qconnReads(c), null, now);
-    const c2 = serviceAccepts(c1, qconnAccepts(c1), null, now);
-    return serviceReadys(c2, qconnReadys(c2), null, now);
-  }
-
-  /** True when every byte queued on every stream was sent and acknowledged. */
-  // local
-  function allAcked(c: QConn): boolean {
-    return (
-      al_bool((qconnSendq(c) === null)) &&
-      (
-        al_bool((qspacePending(qconnSp2(c)) === null)) &&
-        al_bool((snCount(qspaceSent(qconnSp2(c))) === 0n))
-      )
-    );
-  }
-
-  /** Number of open streams. */
-  // local
-  function streamCount(c: QConn): bigint {
-    return al_len(mapKeys(qconnStreams(c)));
+    const c1 = ((qconnReads(c) === null) ? c : serviceReads(c, qconnReads(c), null, now));
+    const c2 = ((qconnAccepts(c1) === null) ? c1 : serviceAccepts(c1, qconnAccepts(c1), null, now));
+    if ((qconnReadys(c2) === null)) {
+      return c2;
+    } else {
+      return serviceReadys(c2, qconnReadys(c2), null, now);
+    }
   }
 
   /** Snapshot connection statistics. */
@@ -2905,7 +2883,7 @@ export namespace acr_quic {
       al_wrap(al_div(qcongSrtt(cc), 1000n)),
       qconnPeerCode(c),
       qconnLocalCode(c),
-      streamCount(c),
+      al_len(mapKeys(qconnStreams(c))),
       qconnDcid(c)
     );
   }
@@ -2937,10 +2915,7 @@ export namespace acr_quic {
         (al_truthy(uniSid(sid)) && (!(al_truthy(localSid(c, sid))))))) {
         return cons(c, null);
       } else {
-        return cons(
-          enqueueSend(putStream(c, qstreamWithTxFin(qstreamWithTxBuf(st, (qstreamTxBuf(st) + data)), fin)), sid),
-          true
-        );
+        return cons(enqueueSend(putStream(c, qtx.streamAppendTx(st, data, fin)), sid), true);
       }
     }
   }
@@ -2960,25 +2935,21 @@ export namespace acr_quic {
   function nextDeadline(c: QConn): bigint {
     const calls = pendDeadline(qconnReads(c), pendDeadline(qconnAccepts(c), pendDeadline(qconnReadys(c), -1n)));
     const cr = qconnCloseReq(c);
-    const crd = ((cr === null) ? -1n : qpendDeadline(cr));
-    if ((qconnState(c) >= 2n)) {
-      return dlMin(calls, qconnLinger(c));
-    } else {
-      return dlMin(
-        dlMin(calls, crd),
-        dlMin(
-          (
-            (al_truthy(qconnClient(c)) || (!(qconnState(c) === 0n)))
-              ? -1n
-              : al_wrap((qconnBorn(c) + hsTimeoutNs(c)))
-          ),
-          dlMin(
-            al_wrap((qconnLastRx(c) + al_wrap((quicconfigIdleMs(qconnCfg(c)) * 1000000n)))),
-            dlMin(ptoAny(c), dlMin(lossDeadline(c, 0n), dlMin(lossDeadline(c, 1n), lossDeadline(c, 2n))))
-          )
-        )
-      );
-    }
+    return qtx.kuNextDeadline(
+      qconnState(c),
+      qconnClient(c),
+      calls,
+      ((cr === null) ? -1n : qpendDeadline(cr)),
+      qconnLinger(c),
+      qconnBorn(c),
+      hsTimeoutNs(c),
+      qconnLastRx(c),
+      quicconfigIdleMs(qconnCfg(c)),
+      ptoAny(c),
+      lossDeadline(c, 0n),
+      lossDeadline(c, 1n),
+      lossDeadline(c, 2n)
+    );
   }
 
   /** Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout. */
@@ -2990,27 +2961,19 @@ export namespace acr_quic {
       const c1 = detectLoss(detectLoss(detectLoss(c, 0n, now), 1n, now), 2n, now);
       const pto = ptoAny(c1);
       const c2 = (((pto >= 0n) && (pto <= now)) ? onPto(c1) : c1);
-      if (((al_wrap((now - qconnLastRx(c2))) >= al_wrap((quicconfigIdleMs(qconnCfg(c2)) * 1000000n))) ||
-        ((!al_truthy(qconnClient(c2))) &&
-          (qconnState(c2) === 0n) &&
-          (al_wrap((now - qconnBorn(c2))) >= hsTimeoutNs(c2))))) {
+      if (al_truthy(qtx.connIdleExpired(
+        now,
+        qconnLastRx(c2),
+        quicconfigIdleMs(qconnCfg(c2)),
+        qconnClient(c2),
+        qconnState(c2),
+        qconnBorn(c2),
+        hsTimeoutNs(c2)
+      ))) {
         return qconnWithState(c2, 3n);
       } else {
         return c2;
       }
-    }
-  }
-
-  /** Fail pending reads that can no longer complete and close requests once the connection closed. */
-  // local
-  /** @caps !actors */
-  function finishCloseReq(c: QConn): QConn {
-    const cr = qconnCloseReq(c);
-    if ((cr === null)) {
-      return c;
-    } else {
-      send(qpendReply(cr), QRBool(qpendTag(cr), true));
-      return qconnWithCloseReq(c, null);
     }
   }
 
@@ -3022,11 +2985,26 @@ export namespace acr_quic {
   /** @caps (!io !actors) */
   function checkClose(c: QConn, now: bigint): QConn {
     const cr = qconnCloseReq(c);
+    const doneAll = (
+      al_bool((qconnSendq(c) === null)) &&
+      (
+        al_bool((qspacePending(qconnSp2(c)) === null)) &&
+        al_bool((snCount(qspaceSent(qconnSp2(c))) === 0n))
+      )
+    );
     const c1 = (((qconnErrCode(c) >= 0n) && (qconnState(c) < 2n)) ? localClose(c, null, qconnErrCode(c), qconnErrReason(c), now) : (((!(cr === null)) &&
       (qconnState(c) < 2n) &&
-      ((qconnState(c) === 0n) || al_truthy(allAcked(c)) || (qpendDeadline(cr) <= now))) ? localClose(c, true, qconnCloseCode(c), qconnCloseReason(c), now) : c));
+      ((qconnState(c) === 0n) || al_truthy(doneAll) || (qpendDeadline(cr) <= now))) ? localClose(c, true, qconnCloseCode(c), qconnCloseReason(c), now) : c));
     const done = al_bool((qconnState(c1) >= 2n));
-    const c2 = (al_truthy(done) ? finishCloseReq(c1) : c1);
+    const cr1 = qconnCloseReq(c1);
+    const c2 = (
+      ((!al_truthy(done)) || (cr1 === null))
+        ? c1
+        : (() => {
+          send(qpendReply(cr1), QRBool(qpendTag(cr1), true));
+          return qconnWithCloseReq(c1, null);
+        })()
+    );
     const ep = qconnEndpoint(c2);
     if ((al_truthy(done) && (qconnLinger(c2) === 0n))) {
       if ((ep === null)) {
@@ -3106,8 +3084,7 @@ export namespace acr_quic {
       if ((popped === null)) {
         return cons(c, null);
       } else {
-        const v6 = al_bool((bytesFindByte(qconnIp(c), 0n, 58n) >= 0n));
-        const b = acr_net.acrUdpBindOpt((al_truthy(v6) ? "::" : "0.0.0.0"), 0n);
+        const b = qtx.bindAnyUdp(qconnIp(c));
         if ((b === null)) {
           return cons(c, null);
         } else {
@@ -3121,7 +3098,7 @@ export namespace acr_quic {
           );
           const _m = monitor(nrd);
           const oldRd = qconnRd(c);
-          const _cl = ((oldRd === null) ? true : closeAfterReader(oldRd, qconnFd(c)));
+          const _cl = ((oldRd === null) ? true : qtx.closeAfterReaderGeneric(oldRd, qconnFd(c)));
           const nt = qcc.pathNextToken(qconnPath(c), qconnIp(c), qconnPort(c));
           const p1 = qcc.pathRecordClientChal(head(nt), tail(nt), sysTimeNs());
           const c1 = qconnWithDcid(
@@ -3166,7 +3143,7 @@ export namespace acr_quic {
     {
       const rd = qconnRd(c);
       if ((al_truthy(qconnClient(c)) && (!(rd === null)))) {
-        closeAfterReader(rd, qconnFd(c));
+        qtx.closeAfterReaderGeneric(rd, qconnFd(c));
       }
     }
     return sym("closed");
@@ -3184,6 +3161,72 @@ export namespace acr_quic {
       return connExit(c3);
     } else {
       return connLoop(c3);
+    }
+  }
+
+  /** Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok). */
+  // local
+  function apiKeyUpdate(c: QConn): [QConn, boolean] {
+    if (((!(qconnState(c) === 1n)) ||
+      (!(al_truthy(qtx.kuCanInitiate(qconnKu(c), qspaceLargestAcked(qconnSp2(c)))))))) {
+      return cons(c, null);
+    } else {
+      return cons(queueFrame(rotateTxKeys(c), 2n, FPing()), true);
+    }
+  }
+
+  /** Handle QRecv on the fast path: reply immediately if data/EOF/error is already buffered, else park. */
+  // local
+  /** @caps (!io !actors) */
+  function handleRecv(c: QConn, reply: Pid<QReply>, tag: bigint, sid: bigint, tmo: bigint): string {
+    const r = readReady(c, sid);
+    const st = rdresStatus(r);
+    if ((st === 1n)) {
+      send(reply, QRData(tag, rdresData(r), rdresFin(r), true));
+      const c1 = rdresC(r);
+      if ((qspacePending(qconnSp2(c1)) === null)) {
+        return connLoop(c1);
+      } else {
+        return connStep(c1);
+      }
+    } else if ((st === 2n)) {
+      send(reply, QRData(tag, "", null, null));
+      return connLoop(c);
+    } else if ((tmo <= 0n)) {
+      send(reply, QRData(tag, "", null, true));
+      return connLoop(c);
+    } else {
+      return connLoop(qconnWithReads(
+        c,
+        append(qconnReads(c), [makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), null)])
+      ));
+    }
+  }
+
+  /** Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter. */
+  // local
+  /** @caps (!io !actors) */
+  function handleOpenRpc(c: QConn, reply: Pid<QReply>, tag: bigint, data: string, tmo: bigint): string {
+    if ((qconnAppGoaway(c) >= 0n)) {
+      send(reply, QRRpc(tag, -1n, "", null, null));
+      return connLoop(c);
+    } else {
+      const ro = apiOpen(c, true);
+      if ((ro[1] < 0n)) {
+        send(reply, QRRpc(tag, -1n, "", null, null));
+        return connLoop(ro[0]);
+      } else {
+        const rs = apiSend(ro[0], ro[1], data, true);
+        if ((!al_truthy(rs[1]))) {
+          send(reply, QRRpc(tag, -1n, "", null, null));
+          return connLoop(rs[0]);
+        } else {
+          return connStep(qconnWithReads(
+            rs[0],
+            append(qconnReads(rs[0]), [makeQpend(reply, tag, ro[1], deadlineAfter(sysTimeNs(), tmo), true)])
+          ));
+        }
+      }
     }
   }
 
@@ -3222,7 +3265,7 @@ export namespace acr_quic {
         const bidi = __xar_m.bidi;
         const r = apiOpen(c, bidi);
         send(reply, QRInt(tag, r[1]));
-        return connStep(r[0]);
+        return connLoop(r[0]);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSend")) {
         const reply = __xar_m.reply;
@@ -3234,15 +3277,89 @@ export namespace acr_quic {
         send(reply, QRBool(tag, r[1]));
         return connStep(r[0]);
       }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendAsync")) {
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        const fin = __xar_m.fin;
+        return connStep(head(apiSend(c, sid, data, fin)));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendPart")) {
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        return connLoop(head(apiSend(c, sid, data, null)));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSend")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const bidi = __xar_m.bidi;
+        const data = __xar_m.data;
+        const fin = __xar_m.fin;
+        const ro = apiOpen(c, bidi);
+        if ((ro[1] < 0n)) {
+          send(reply, QRInt(tag, -1n));
+          return connLoop(ro[0]);
+        } else {
+          const rs = apiSend(ro[0], ro[1], data, fin);
+          send(reply, QRInt(tag, (al_truthy(rs[1]) ? ro[1] : -1n)));
+          return connStep(rs[0]);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenBuf")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const data = __xar_m.data;
+        if ((qconnAppGoaway(c) >= 0n)) {
+          send(reply, QRInt(tag, -1n));
+          return connLoop(c);
+        } else {
+          const ro = apiOpen(c, true);
+          if ((ro[1] < 0n)) {
+            send(reply, QRInt(tag, -1n));
+            return connLoop(ro[0]);
+          } else {
+            const rs = apiSend(ro[0], ro[1], data, null);
+            send(reply, QRInt(tag, (al_truthy(rs[1]) ? ro[1] : -1n)));
+            return connLoop(rs[0]);
+          }
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSendRecv")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        const tmo = __xar_m.tmo;
+        const rs = apiSend(c, sid, data, true);
+        if ((!al_truthy(rs[1]))) {
+          send(reply, QRRpc(tag, sid, "", null, null));
+          return connLoop(rs[0]);
+        } else {
+          return connStep(qconnWithReads(
+            rs[0],
+            append(qconnReads(rs[0]), [makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)])
+          ));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QOpenSendRecv")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const data = __xar_m.data;
+        const tmo = __xar_m.tmo;
+        return handleOpenRpc(c, reply, tag, data, tmo);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QSetGoaway")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const id = __xar_m.id;
+        send(reply, QRBool(tag, true));
+        return connLoop(qconnWithAppGoaway(c, id));
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRecv")) {
         const reply = __xar_m.reply;
         const tag = __xar_m.tag;
         const sid = __xar_m.sid;
         const tmo = __xar_m.tmo;
-        return connStep(qconnWithReads(
-          c,
-          append(qconnReads(c), [makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo))])
-        ));
+        return handleRecv(c, reply, tag, sid, tmo);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QReset")) {
         const reply = __xar_m.reply;
@@ -3263,10 +3380,35 @@ export namespace acr_quic {
         const reply = __xar_m.reply;
         const tag = __xar_m.tag;
         const tmo = __xar_m.tmo;
-        return connStep(qconnWithAccepts(
-          c,
-          append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo))])
-        ));
+        const ns = qconnNewStreams(c);
+        if ((!(ns === null))) {
+          send(reply, QRInt(tag, head(ns)));
+          return connLoop(qconnWithNewStreams(c, tail(ns)));
+        } else {
+          return connStep(qconnWithAccepts(
+            c,
+            append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
+          ));
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QAcceptStreamData")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const tmo = __xar_m.tmo;
+        const ns = qconnNewStreams(c);
+        if ((!(ns === null))) {
+          const c1 = deliverAccept(qconnWithNewStreams(c, tail(ns)), makeQpend(reply, tag, -1n, 0n, true), head(ns));
+          if ((qspacePending(qconnSp2(c1)) === null)) {
+            return connLoop(c1);
+          } else {
+            return connStep(c1);
+          }
+        } else {
+          return connLoop(qconnWithAccepts(
+            c,
+            append(qconnAccepts(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), true)])
+          ));
+        }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QWaitReady")) {
         const reply = __xar_m.reply;
@@ -3274,7 +3416,7 @@ export namespace acr_quic {
         const tmo = __xar_m.tmo;
         return connStep(qconnWithReadys(
           c,
-          append(qconnReadys(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo))])
+          append(qconnReadys(c), [makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)])
         ));
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QClose")) {
@@ -3288,7 +3430,7 @@ export namespace acr_quic {
         } else {
           return connStep(qconnWithCloseReason(
             qconnWithCloseCode(
-              qconnWithCloseReq(c, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n))),
+              qconnWithCloseReq(c, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n), null)),
               code
             ),
             reason
@@ -3302,6 +3444,27 @@ export namespace acr_quic {
         send(reply, QRBool(tag, r[1]));
         return connStep(r[0]);
       }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKeyUpdate")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const r = apiKeyUpdate(c);
+        send(reply, QRBool(tag, r[1]));
+        return connStep(r[0]);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QKuInfo")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const ku = qconnKu(c);
+        send(reply, QRPair(tag, qtx.qkeyupTxPhase(ku), qtx.qkeyupUpdates(ku)));
+        return connLoop(c);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QGsoInfo")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const g = qconnGso(c);
+        send(reply, QRPair(tag, qtx.qgsoBursts(g), qtx.qgsoPkts(g)));
+        return connLoop(c);
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QInfo")) {
         const reply = __xar_m.reply;
         const tag = __xar_m.tag;
@@ -3312,22 +3475,37 @@ export namespace acr_quic {
     }
   }
 
-  /** Forward batched datagrams from the UDP socket via recvmmsg(2) until the owner exits or kills the reader. */
+  /** Send pre-chunked datagram sublists to target as QDgram / QDgrams messages. */
+  // local
+  /** @caps !actors */
+  function sendChunkList(target: Pid<QMsg>, cs: readonly (readonly [string, [string, readonly bigint[]]][])[]): boolean {
+    if ((cs === null)) {
+      return true;
+    } else {
+      const g = head(cs);
+      if ((tail(g) === null)) {
+        const x = head(g);
+        send(target, QDgram(x[0], x[1][0], head(x[1][1])));
+      } else {
+        send(target, QDgrams(g));
+      }
+      return sendChunkList(target, tail(cs));
+    }
+  }
+
+  /** Forward batched datagrams from the UDP socket via UDP_GRO or recvmmsg(2) until owner exits. */
   // local
   /** @caps (!io !actors) */
-  function readerLoop(fd: bigint, target: Pid<QMsg>): string {
-    const batch = acr_net.udpRecvBatch(fd, 4096n, 16n, 100n);
+  function readerLoop(fd: bigint, target: Pid<QMsg>, gro: boolean): string {
+    const batch = qtx.recvDgramBatch(fd, gro);
     if ((batch === null)) {
       null;
-    } else if ((tail(batch) === null)) {
-      const r = head(batch);
-      send(target, QDgram(head(r), head(tail(r)), head(tail(tail(r)))));
     } else {
-      send(target, QDgrams(batch));
+      sendChunkList(target, qtx.chunkDgrams(batch));
     }
     const __xar_msg = recvTimeout(0n); // recv-match
     if (__xar_msg === null) {
-      return readerLoop(fd, target);
+      return readerLoop(fd, target, gro);
     } else {
       const __xar_m = __xar_msg[1];
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
@@ -3337,54 +3515,13 @@ export namespace acr_quic {
     }
   }
 
-  /** Reader actor entry: monitor the owner so the reader never outlives it. */
+  /** Reader actor entry: monitor the owner and enable UDP_GRO when supported by the kernel. */
   // local
   /** @caps (!io !actors) */
   function readerStart(fd: bigint, target: Pid<QMsg>): string {
+    const gro = acr_net.acrUdpSetGro(fd, true);
     monitor(target);
-    return readerLoop(fd, target);
-  }
-
-  /**
-   * Kill a monitored socket reader and wait for its :DOWN notice, re-sending the kill up to tries
-   * times (2 s each); true only once the exit is confirmed, so callers close the socket only then.
-   */
-  // local
-  /** @caps (!io !actors) */
-  function stopReader(rd: Pid<QMsg>, tries: bigint): boolean {
-    if ((tries <= 0n)) {
-      return null;
-    } else {
-      sup.exitActor(rd, sym("kill"));
-      const __xar_msg = recvTimeout(2000n); // recv-match
-      if (__xar_msg === null) {
-        return stopReader(rd, al_wrap((tries - 1n)));
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const p = head(tail(__xar_m));
-          if (al_equal(p, rd)) {
-            return true;
-          }
-        }
-        return null;
-      }
-    }
-  }
-
-  /**
-   * Close fd only after the reader's exit is confirmed; an unconfirmed reader leaks the socket
-   * rather than risk it reading a reused descriptor.
-   */
-  // local
-  /** @caps (!io !actors) */
-  function closeAfterReader(rd: Pid<QMsg>, fd: bigint): boolean {
-    if (al_truthy(stopReader(rd, 10n))) {
-      acr_net.acrUdpClose(fd);
-      return true;
-    } else {
-      return null;
-    }
+    return readerLoop(fd, target, gro);
   }
 
   /** Client connection actor: own the UDP socket and reader, run the connection (conn-exit closes socket/reader). */
@@ -3505,15 +3642,44 @@ export namespace acr_quic {
     }
   }
 
-  /** Route a batch of datagrams returned by udp-recv-batch. */
+  /**
+   * Route a batch of datagrams returned by udp-recv-batch/acr-udp-recv-gro, coalescing consecutive
+   * datagrams targeting the same connection pid into 4 KiB-slab-friendly QDgrams messages.
+   */
   // local
   /** @caps (!io !actors !fs-ro) */
-  function epRouteBatch(ep: QEp, ds: readonly [string, [string, readonly bigint[]]][]): QEp {
+  function epRouteRun(ep: QEp, ds: readonly [string, [string, readonly bigint[]]][], cur: Pid<QMsg> | null, acc: readonly [string, [string, readonly bigint[]]][]): QEp {
     if ((ds === null)) {
+      if ((cur === null)) {
+        null;
+      } else {
+        sendChunkList(cur, qtx.chunkDgrams(reverse(acc)));
+      }
       return ep;
     } else {
       const it = head(ds);
-      return epRouteBatch(epRoute(ep, it[0], it[1][0], head(it[1][1])), tail(ds));
+      const dcid = dgramDcid(it[0]);
+      const conns = qepConns(ep);
+      if (conns.has(dcid)) {
+        const p = (conns.get(dcid) ?? null);
+        if (((!(cur === null)) && al_equal(p, cur))) {
+          return epRouteRun(ep, tail(ds), cur, cons(it, acc));
+        } else {
+          if ((cur === null)) {
+            null;
+          } else {
+            sendChunkList(cur, qtx.chunkDgrams(reverse(acc)));
+          }
+          return epRouteRun(ep, tail(ds), p, [it]);
+        }
+      } else {
+        if ((cur === null)) {
+          null;
+        } else {
+          sendChunkList(cur, qtx.chunkDgrams(reverse(acc)));
+        }
+        return epRouteRun(epRoute(ep, it[0], it[1][0], head(it[1][1])), tail(ds), null, null);
+      }
     }
   }
 
@@ -3529,12 +3695,6 @@ export namespace acr_quic {
       ),
       listDropEq(qepReady(ep), p, null)
     );
-  }
-
-  /** Remove routing entries of a closed connection. */
-  // local
-  function epForget(conns: ReadonlyMap<string, Pid<QMsg>>, cids: readonly string[]): ReadonlyMap<string, Pid<QMsg>> {
-    return mapDelKeys(conns, cids);
   }
 
   /** Match ready connections with accept waiters and expire waiters. */
@@ -3558,32 +3718,6 @@ export namespace acr_quic {
     }
   }
 
-  /** Force-kill every still-live server connection actor (their :DOWN notices drain qep-live). */
-  // local
-  /** @caps !actors */
-  function epKillAll(ps: readonly Pid<QMsg>[]): boolean {
-    if ((ps === null)) {
-      return true;
-    } else {
-      sup.exitActor(head(ps), sym("kill"));
-      return epKillAll(tail(ps));
-    }
-  }
-
-  /** Close every connection still routed by the endpoint. */
-  // local
-  /** @caps !actors */
-  function epCloseAll(ps: readonly Pid<QMsg>[], seen: readonly Pid<QMsg>[]): boolean {
-    if ((ps === null)) {
-      return true;
-    } else if (al_truthy(member(head(ps), seen))) {
-      return epCloseAll(tail(ps), seen);
-    } else {
-      send(head(ps), QClose(self(), 0n, 0n, "listener closed"));
-      return epCloseAll(tail(ps), cons(head(ps), seen));
-    }
-  }
-
   /**
    * Endpoint event loop (message arms re-read the clock after waking); after QStop it waits for every server connection actor to exit, force-killing
    * lingering ones at each soft deadline (up to 10 rounds of 2 s), and closes the shared socket only
@@ -3602,7 +3736,7 @@ export namespace acr_quic {
     );
     if (((!(st === null)) &&
       ((al_len(qepLive(ep)) === 0n) || ((qpendDeadline(st) <= now) && (qepKills(ep) >= 10n))))) {
-      const clean = ((al_len(qepLive(ep)) === 0n) ? stopReader(rd, 10n) : null);
+      const clean = ((al_len(qepLive(ep)) === 0n) ? qtx.stopReaderGeneric(rd, 10n) : null);
       if (al_truthy(clean)) {
         acr_net.acrUdpClose(qepFd(ep));
       }
@@ -3610,9 +3744,9 @@ export namespace acr_quic {
       send(qpendReply(st), QRBool(qpendTag(st), clean));
       return sym("stopped");
     } else if (((!(st === null)) && (qpendDeadline(st) <= now))) {
-      epKillAll(mapKeys(qepLive(ep)));
+      qtx.killAllGeneric(mapKeys(qepLive(ep)));
       return epLoop(qepWithKills(
-        qepWithStopping(ep, makeQpend(qpendReply(st), qpendTag(st), -1n, deadlineAfter(now, 2000n))),
+        qepWithStopping(ep, makeQpend(qpendReply(st), qpendTag(st), -1n, deadlineAfter(now, 2000n), null)),
         al_wrap((qepKills(ep) + 1n))
       ), rd);
     } else {
@@ -3629,7 +3763,7 @@ export namespace acr_quic {
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QDgrams")) {
           const ds = __xar_m.items;
-          return epLoop(epRouteBatch(ep, ds), rd);
+          return epLoop(epRouteRun(ep, ds, null, null), rd);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QConnUp")) {
           const p = __xar_m.conn;
@@ -3637,7 +3771,7 @@ export namespace acr_quic {
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QConnDown")) {
           const cids = __xar_m.cids;
-          return epLoop(qepWithConns(ep, epForget(qepConns(ep), cids)), rd);
+          return epLoop(qepWithConns(ep, mapDelKeys(qepConns(ep), cids)), rd);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QRegCids")) {
           const p = __xar_m.conn;
@@ -3659,7 +3793,7 @@ export namespace acr_quic {
           const tag = __xar_m.tag;
           const tmo = __xar_m.tmo;
           const t1 = sysTimeNs();
-          return epLoop(epService(ep, append(qepWaiters(ep), [makeQpend(reply, tag, -1n, deadlineAfter(t1, tmo))]), null, t1), rd);
+          return epLoop(epService(ep, append(qepWaiters(ep), [makeQpend(reply, tag, -1n, deadlineAfter(t1, tmo), null)]), null, t1), rd);
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "QStop")) {
           const reply = __xar_m.reply;
@@ -3668,8 +3802,8 @@ export namespace acr_quic {
             send(reply, QRBool(tag, null));
             return epLoop(ep, rd);
           } else {
-            epCloseAll(mapKeys(qepLive(ep)), null);
-            return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 3000n))), rd);
+            qtx.closeAllGeneric(mapKeys(qepLive(ep)), null, QClose(self(), 0n, 0n, "listener closed"));
+            return epLoop(qepWithStopping(ep, makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 3000n), null)), rd);
           }
         }
         return epLoop(ep, rd);
@@ -3781,8 +3915,7 @@ export namespace acr_quic {
   /** @caps (!io !actors !fs-ro) */
   export function quicConnectCipher(host: string, port: bigint, cfg: QuicConfig, tmo: bigint, cipherPref: bigint): QuicConn | null {
     const ip = (al_equal(host, "localhost") ? "127.0.0.1" : host);
-    const v6 = al_bool((bytesFindByte(ip, 0n, 58n) >= 0n));
-    const b = acr_net.acrUdpBindOpt((al_truthy(v6) ? "::" : "0.0.0.0"), 0n);
+    const b = qtx.bindAnyUdp(ip);
     if ((b === null)) {
       return null;
     } else {
@@ -3850,6 +3983,105 @@ export namespace acr_quic {
     return callBool(c, QSend(self(), tag, sid, data, fin), tag, 10000n);
   }
 
+  /** Send chunks asynchronously via QSendPart (leading <= 3600 B chunks) + QSendAsync (final chunk + FIN). */
+  // local
+  /** @caps !actors */
+  function sendAsyncChunks(p: Pid<QMsg>, sid: bigint, cs: readonly string[], fin: boolean): boolean {
+    if ((cs === null)) {
+      return true;
+    } else if ((tail(cs) === null)) {
+      return send(p, QSendAsync(sid, head(cs), fin));
+    } else {
+      send(p, QSendPart(sid, head(cs)));
+      return sendAsyncChunks(p, sid, tail(cs), fin);
+    }
+  }
+
+  /** Queue data (and optionally FIN) on a stream asynchronously in <= 3600 B slab-friendly chunks. */
+  /** @caps !actors */
+  export function quicStreamSendAsync(c: QuicConn, sid: bigint, data: string, fin: boolean): boolean {
+    return sendAsyncChunks(quicconnPid(c), sid, qtx.splitSendChunks(data, 3600n), fin);
+  }
+
+  /** Send middle chunks via QSendPart and the final chunk + FIN via QSendRecv. */
+  // local
+  /** @caps !actors */
+  function rpcSendRest(p: Pid<QMsg>, sid: bigint, cs: readonly string[], tag: bigint, tmo: bigint): boolean {
+    if ((tail(cs) === null)) {
+      return send(p, QSendRecv(self(), tag, sid, head(cs), tmo));
+    } else {
+      send(p, QSendPart(sid, head(cs)));
+      return rpcSendRest(p, sid, tail(cs), tag, tmo);
+    }
+  }
+
+  /** Open a stream and queue data (and optionally FIN) in one actor message; returns stream id or -1. */
+  /** @caps (!io !actors) */
+  export function quicOpenSend(c: QuicConn, bidi: boolean, data: string, fin: boolean): bigint {
+    const tag = callTag();
+    return callInt(c, QOpenSend(self(), tag, bidi, data, fin), tag, 10000n);
+  }
+
+  /**
+   * Open a bidi stream, send data+FIN in <= 3600 B slab-friendly chunks, and wait up to tmo ms for the
+   * first response chunk as (sid . (data . fin)), or nil (also nil once quic-set-goaway was set).
+   */
+  /** @caps (!io !actors) */
+  export function quicStreamRpc(c: QuicConn, data: string, tmo: bigint): [bigint, [string, boolean]] | null {
+    const tag = callTag();
+    const p = quicconnPid(c);
+    if ((al_len(data) <= 3600n)) {
+      send(p, QOpenSendRecv(self(), tag, data, tmo));
+      return quicAwait(tag, al_wrap((tmo + 5000n)), QRRpc(tg, sid, d, fin, ok), (al_truthy(ok) ? cons(sid, cons(d, fin)) : null), null);
+    } else {
+      const cs = qtx.splitSendChunks(data, 3600n);
+      const sid = callInt(c, QOpenBuf(self(), tag, head(cs)), tag, 10000n);
+      if ((sid < 0n)) {
+        return null;
+      } else {
+        const rtag = callTag();
+        rpcSendRest(p, sid, tail(cs), rtag, tmo);
+        return quicAwait(rtag, al_wrap((tmo + 5000n)), QRRpc(tg, s2, d, fin, ok), (al_truthy(ok) ? cons(s2, cons(d, fin)) : null), null);
+      }
+    }
+  }
+
+  /** Record an application-level GOAWAY id on the QUIC connection so quic-stream-rpc fails fast without an extra RPC. */
+  /** @caps (!io !actors) */
+  export function quicSetGoaway(c: QuicConn, id: bigint): boolean {
+    const tag = callTag();
+    return callBool(c, QSetGoaway(self(), tag, id), tag, 5000n);
+  }
+
+  /** Initiate an RFC 9001 Section 6.2 self-initiated 1-RTT Key Update; returns nil if not yet permitted. */
+  /** @caps (!io !actors) */
+  export function quicKeyUpdate(c: QuicConn): boolean {
+    const tag = callTag();
+    return callBool(c, QKeyUpdate(self(), tag), tag, 10000n);
+  }
+
+  /** Send a request and wait for its QRPair reply, returning defval on timeout. */
+  // local
+  /** @caps (!io !actors) */
+  function callPair(c: QuicConn, msg: QMsg, tag: bigint, defval: [bigint, bigint]): [bigint, bigint] {
+    send(quicconnPid(c), msg);
+    return quicAwait(tag, 5000n, QRPair(tg, a, b), cons(a, b), defval);
+  }
+
+  /** Return (tx-key-phase . completed-key-updates) for a connection, or (-1 . -1) if closed. */
+  /** @caps (!io !actors) */
+  export function quicKeyPhase(c: QuicConn): [bigint, bigint] {
+    const tag = callTag();
+    return callPair(c, QKuInfo(self(), tag), tag, cons(-1n, -1n));
+  }
+
+  /** Return (gso-bursts . gso-packets) transmitted on this connection, or (0 . 0) if closed. */
+  /** @caps (!io !actors) */
+  export function quicGsoStats(c: QuicConn): [bigint, bigint] {
+    const tag = callTag();
+    return callPair(c, QGsoInfo(self(), tag), tag, cons(0n, 0n));
+  }
+
   /** Receive available stream data: (data . fin), ("" . nil) on timeout, nil on reset/close/error. */
   /** @caps (!io !actors) */
   export function quicStreamRecv(c: QuicConn, sid: bigint, tmo: bigint): [string, boolean] | null {
@@ -3869,6 +4101,12 @@ export namespace acr_quic {
   /** @caps !actors */
   export function quicAcceptStreamAsync(c: QuicConn, tag: bigint, tmo: bigint): boolean {
     return send(quicconnPid(c), QAcceptStream(self(), tag, tmo));
+  }
+
+  /** Ask for the next peer-initiated stream plus any already-buffered bidi data; reply is (QRRpc tag sid data fin ok). */
+  /** @caps !actors */
+  export function quicAcceptStreamDataAsync(c: QuicConn, tag: bigint, tmo: bigint): boolean {
+    return send(quicconnPid(c), QAcceptStreamData(self(), tag, tmo));
   }
 
   /** Wait up to tmo ms for the next peer-initiated stream id, or -1. */

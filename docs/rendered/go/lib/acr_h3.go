@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 10 structs | 28 effectful]
+// [Alien pure view (go) | 130 fns, 12 structs | 43 effectful]
 // effects: spawn=6
 package acr_h3
 
@@ -60,8 +60,6 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
-func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -206,490 +204,48 @@ func alNarrow[T any](x any) T {
 	}
 	return x.(T)
 }
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_quic as q
 
-// Emit the continuation bytes of a prefix integer, 7 bits at a time.
-// local
-func qintTail(v int64, acc []string) string {
-	if (v < 128) {
-		return bytesConcat(reverse(alCons(bytesByte(v), acc)))
-	} else {
-		return qintTail(alShr(v, 7), alCons(bytesByte((128 | (v & 127))), acc))
-	}
-}
+// import acr_h3_qpack as qp
 
 // Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
 func qpackEncodeInt(flags int64, n int64, v int64) string {
-	maxp := alWrap((alWrap(alShl(1, n)) - 1))
-	if (v < maxp) {
-		return bytesByte((flags | v))
-	} else {
-		return alCat(bytesByte((flags | maxp)), qintTail(alWrap((v - maxp)), nil))
-	}
-}
-
-// Largest prefix integer accepted (2^53 - 1), far below the fixnum range so sums never wrap.
-// local
-func qintMax() int64 {
-	return 9007199254740991
-}
-
-// Fold continuation bytes, rejecting a shift beyond 49 bits and any value above qint-max, so a
-// hostile encoding can never wrap into a negative index or length.
-// local
-func qintLoop(s string, off int64, acc int64, shift int64) *struct{ Head int64; Tail int64 } {
-	if ((off >= alLen(s)) || (shift > 49)) {
-		return nil
-	} else if (alAt(s, off) < 128) {
-		v := alWrap((acc + alWrap(alShl(alAt(s, off), shift))))
-		if ((v < 0) || (v > qintMax())) {
-			return nil
-		} else {
-			return alCons(v, alWrap((off + 1)))
-		}
-	} else {
-		return qintLoop(
-			s,
-			alWrap((off + 1)),
-			alWrap((acc + alWrap(alShl((alAt(s, off) & 127), shift)))),
-			alWrap((shift + 7)),
-		)
-	}
+	return qp.qpackEncodeInt(flags, n, v)
 }
 
 // Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
 func qpackDecodeInt(s string, off int64, n int64) *struct{ Head int64; Tail int64 } {
-	if ((off < 0) || (off >= alLen(s)) || (n < 1) || (n > 8)) {
-		return nil
-	} else {
-		maxp := alWrap((alWrap(alShl(1, n)) - 1))
-		v := (alAt(s, off) & maxp)
-		if (v < maxp) {
-			return alCons(v, alWrap((off + 1)))
-		} else {
-			return qintLoop(s, alWrap((off + 1)), maxp, 0)
-		}
-	}
+	return qp.qpackDecodeInt(s, off, n)
 }
 
-// Encode a raw (non-Huffman) string literal with an n-bit length prefix under flags.
-// local
-func qstr(flags int64, n int64, s string) string {
-	return alCat(qpackEncodeInt(flags, n, alLen(s)), s)
-}
-
-// Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected.
-// local
-func qstrDec(s string, off int64, n int64) *struct{ Head string; Tail int64 } {
-	if ((off >= alLen(s)) || ((alAt(s, off) & alWrap(alShl(1, n))) == alWrap(alShl(1, n)))) {
-		return nil
-	} else {
-		r := qpackDecodeInt(s, off, n)
-		if ((r == nil) || (alHead(r) < 0) || (alWrap((alTail(r) + alHead(r))) > alLen(s))) {
-			return nil
-		} else {
-			return alCons(alSub(s, alTail(r), alWrap((alTail(r) + alHead(r)))), alWrap((alTail(r) + alHead(r))))
-		}
-	}
-}
-
-// Static table names, indexed 0..98.
-// local
-func stNames() []string {
-	return []any{
-		":authority",
-		":path",
-		"age",
-		"content-disposition",
-		"content-length",
-		"cookie",
-		"date",
-		"etag",
-		"if-modified-since",
-		"if-none-match",
-		"last-modified",
-		"link",
-		"location",
-		"referer",
-		"set-cookie",
-		":method",
-		":method",
-		":method",
-		":method",
-		":method",
-		":method",
-		":method",
-		":scheme",
-		":scheme",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		"accept",
-		"accept",
-		"accept-encoding",
-		"accept-ranges",
-		"access-control-allow-headers",
-		"access-control-allow-headers",
-		"access-control-allow-origin",
-		"cache-control",
-		"cache-control",
-		"cache-control",
-		"cache-control",
-		"cache-control",
-		"cache-control",
-		"content-encoding",
-		"content-encoding",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"content-type",
-		"range",
-		"strict-transport-security",
-		"strict-transport-security",
-		"strict-transport-security",
-		"vary",
-		"vary",
-		"x-content-type-options",
-		"x-xss-protection",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		":status",
-		"accept-language",
-		"access-control-allow-credentials",
-		"access-control-allow-credentials",
-		"access-control-allow-headers",
-		"access-control-allow-methods",
-		"access-control-allow-methods",
-		"access-control-allow-methods",
-		"access-control-expose-headers",
-		"access-control-request-headers",
-		"access-control-request-method",
-		"access-control-request-method",
-		"alt-svc",
-		"authorization",
-		"content-security-policy",
-		"early-data",
-		"expect-ct",
-		"forwarded",
-		"if-range",
-		"origin",
-		"purpose",
-		"server",
-		"timing-allow-origin",
-		"upgrade-insecure-requests",
-		"user-agent",
-		"x-forwarded-for",
-		"x-frame-options",
-		"x-frame-options",
-	}
-}
-
-// Static table values, indexed 0..98.
-// local
-func stValues() []string {
-	return []any{
-		"",
-		"/",
-		"0",
-		"",
-		"0",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"CONNECT",
-		"DELETE",
-		"GET",
-		"HEAD",
-		"OPTIONS",
-		"POST",
-		"PUT",
-		"http",
-		"https",
-		"103",
-		"200",
-		"304",
-		"404",
-		"503",
-		"*/*",
-		"application/dns-message",
-		"gzip, deflate, br",
-		"bytes",
-		"cache-control",
-		"content-type",
-		"*",
-		"max-age=0",
-		"max-age=2592000",
-		"max-age=604800",
-		"no-cache",
-		"no-store",
-		"public, max-age=31536000",
-		"br",
-		"gzip",
-		"application/dns-message",
-		"application/javascript",
-		"application/json",
-		"application/x-www-form-urlencoded",
-		"image/gif",
-		"image/jpeg",
-		"image/png",
-		"text/css",
-		"text/html; charset=utf-8",
-		"text/plain",
-		"text/plain;charset=utf-8",
-		"bytes=0-",
-		"max-age=31536000",
-		"max-age=31536000; includesubdomains",
-		"max-age=31536000; includesubdomains; preload",
-		"accept-encoding",
-		"origin",
-		"nosniff",
-		"1; mode=block",
-		"100",
-		"204",
-		"206",
-		"302",
-		"400",
-		"403",
-		"421",
-		"425",
-		"500",
-		"",
-		"FALSE",
-		"TRUE",
-		"*",
-		"get",
-		"get, post, options",
-		"options",
-		"content-length",
-		"content-type",
-		"get",
-		"post",
-		"clear",
-		"",
-		"script-src 'none'; object-src 'none'; base-uri 'none'",
-		"1",
-		"",
-		"",
-		"",
-		"",
-		"prefetch",
-		"",
-		"*",
-		"1",
-		"",
-		"",
-		"deny",
-		"sameorigin",
-	}
-}
-
-// Number of static table entries.
+// Number of static table entries (99).
 func qpackStaticCount() int64 {
-	return 99
+	return qp.qpackStaticCount()
 }
 
 // Static table entry i as (name . value); i must be 0..98.
 func qpackStaticEntry(i int64) struct{ Head string; Tail string } {
-	return struct{ Head string; Tail string }{Head: alAt(stNames(), i), Tail: alAt(stValues(), i)}
+	return qp.qpackStaticEntry(i)
 }
 
-// Index of the first entry matching name (and value when want-value), or -1.
-// local
-func stFind(ns []string, vs []string, name string, value string, wantValue bool, i int64) int64 {
-	if (i >= 99) {
-		return -1
-	} else if (alEqual(alAt(ns, i), name) && ((!alTruthy(wantValue)) || alEqual(alAt(vs, i), value))) {
-		return i
-	} else {
-		return stFind(ns, vs, name, value, wantValue, alWrap((i + 1)))
-	}
-}
-
-// Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
-// local
-func encFieldFast(name string, value string) string {
-	if (alEqual(name, ":method") && alEqual(value, "GET")) {
-		return bytesByte(209)
-	} else if (alEqual(name, ":method") && alEqual(value, "POST")) {
-		return bytesByte(212)
-	} else if (alEqual(name, ":scheme") && alEqual(value, "https")) {
-		return bytesByte(215)
-	} else if (alEqual(name, ":status") && alEqual(value, "200")) {
-		return bytesByte(217)
-	} else if (alEqual(name, ":path") && alEqual(value, "/")) {
-		return bytesByte(193)
-	} else if alEqual(name, ":path") {
-		return alCat(bytesByte(81), qstr(0, 7, value))
-	} else if (alEqual(name, ":authority") && (alLen(value) > 0)) {
-		return alCat(bytesByte(80), qstr(0, 7, value))
-	} else {
-		return ""
-	}
-}
-
-// Encode one field line: indexed (static) when exact, else literal with static name reference,
-// else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
-// local
-func encField(ns []string, vs []string, name string, value string) string {
-	fast := encFieldFast(name, value)
-	if (alLen(fast) > 0) {
-		return fast
-	} else {
-		exact := stFind(ns, vs, name, value, true, 0)
-		if (exact >= 0) {
-			return qpackEncodeInt(192, 6, exact)
-		} else {
-			ni := stFind(ns, vs, name, "", nil, 0)
-			if (ni >= 0) {
-				return alCat(qpackEncodeInt(80, 4, ni), qstr(0, 7, value))
-			} else {
-				return alCat(qstr(32, 3, name), qstr(0, 7, value))
-			}
-		}
-	}
-}
-
-// Encode field lines in order.
-// local
-func encFields(ns []string, vs []string, fs []struct{ Head string; Tail string }, acc []string) string {
-	if (fs == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		return encFields(
-			ns,
-			vs,
-			alTail(fs),
-			alCons(encField(ns, vs, alHead(alHead(fs)), alTail(alHead(fs))), acc),
-		)
-	}
-}
-
-// Encode a field section: zero Required Insert Count and Delta Base prefix, then the field lines.
+// Encode a static-only field section (Required Insert Count = 0, Delta Base = 0).
 func qpackEncodeFieldSection(fields []struct{ Head string; Tail string }) string {
-	return alCat(bytesByte(0), bytesByte(0), encFields(stNames(), stValues(), fields, nil))
+	return qp.qpackEncodeFieldSectionStatic(fields)
 }
 
-// Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
-// never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
-// local
-func decField(ns []string, vs []string, s string, off int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
-	b := alAt(s, off)
-	if ((b & 192) == 192) {
-		r := qpackDecodeInt(s, off, 6)
-		if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
-			return nil
-		} else {
-			return alCons(alCons(alAt(ns, alHead(r)), alAt(vs, alHead(r))), alTail(r))
-		}
-	} else if ((b & 208) == 80) {
-		r := qpackDecodeInt(s, off, 4)
-		if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
-			return nil
-		} else {
-			v := qstrDec(s, alTail(r), 7)
-			if (v == nil) {
-				return nil
-			} else {
-				return alCons(alCons(alAt(ns, alHead(r)), alHead(v)), alTail(v))
-			}
-		}
-	} else if ((b & 224) == 32) {
-		nm := qstrDec(s, off, 3)
-		if (nm == nil) {
-			return nil
-		} else {
-			v := qstrDec(s, alTail(nm), 7)
-			if (v == nil) {
-				return nil
-			} else {
-				return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
-			}
-		}
-	} else {
-		return nil
-	}
-}
-
-// Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
-// counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
-// local
-func maxFieldSectionSize() int64 {
-	return 65536
-}
-
-// Most field lines accepted in one field section.
-// local
-func maxFieldLines() int64 {
-	return 1024
-}
-
-// Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
-// or the line count passes its limit, so a small encoded block cannot expand without bound.
-// local
-func decFields(ns []string, vs []string, s string, off int64, size int64, n int64, acc []struct{ Head string; Tail string }) *[]struct{ Head string; Tail string } {
-	if (off >= alLen(s)) {
-		return reverse(acc)
-	} else {
-		r := decField(ns, vs, s, off)
-		if (r == nil) {
-			return nil
-		} else {
-			sz := alWrap((size + alWrap((32 + alWrap((alLen(alHead(alHead(r))) + alLen(alTail(alHead(r)))))))))
-			if ((sz > maxFieldSectionSize()) || (n >= maxFieldLines())) {
-				return nil
-			} else {
-				return decFields(ns, vs, s, alTail(r), sz, alWrap((n + 1)), alCons(alHead(r), acc))
-			}
-		}
-	}
-}
-
-// Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
-// Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
-// allowed since the section references no dynamic entry. Sections larger than the advertised
-// field section size are rejected, and an empty section decodes to the empty list.
+// Decode a static-only field section (rejecting dynamic references and Huffman literals).
 func qpackDecodeFieldSection(s string) *[]struct{ Head string; Tail string } {
-	ric := qpackDecodeInt(s, 0, 8)
-	if ((ric == nil) ||
-		(!(alHead(ric) == 0)) ||
-		(alTail(ric) >= alLen(s)) ||
-		((alAt(s, alTail(ric)) & 128) == 128)) {
-		return nil
-	} else {
-		base := qpackDecodeInt(s, alTail(ric), 7)
-		if (base == nil) {
-			return nil
-		} else {
-			return decFields(stNames(), stValues(), s, alTail(base), 0, 0, nil)
-		}
-	}
+	return qp.qpackDecodeFieldSectionStatic(s)
 }
 
 // Value of the first field named name, or "".
@@ -822,18 +378,26 @@ func h3EncodeFrame(f H3Frame) string {
 	return alCat(vlq(alHead(p)), vlq(alLen(alTail(p))), alTail(p))
 }
 
-// Concatenated wire encoding of several frames.
-func h3EncodeFrames(fs []H3Frame) string {
-	return bytesConcat(h3EncList(fs, nil))
-}
-
-// Encode frames into an ordered chunk list.
+// Append type varint, length varint, and payload of each frame into a single reversed chunk list.
 // local
-func h3EncList(fs []H3Frame, acc []string) []string {
+func h3EncParts(fs []H3Frame, acc []string) []string {
 	if (fs == nil) {
 		return reverse(acc)
 	} else {
-		return h3EncList(alTail(fs), alCons(h3EncodeFrame(alHead(fs)), acc))
+		p := frameParts(alHead(fs))
+		return h3EncParts(
+			alTail(fs),
+			alCons(alTail(p), alCons(vlq(alLen(alTail(p))), alCons(vlq(alHead(p)), acc))),
+		)
+	}
+}
+
+// Concatenated wire encoding of several frames in a single bytes-concat allocation.
+func h3EncodeFrames(fs []H3Frame) string {
+	if (fs == nil) {
+		return ""
+	} else {
+		return bytesConcat(h3EncParts(fs, nil))
 	}
 }
 
@@ -1043,6 +607,56 @@ type H3GoawaySeen struct {
 
 func (H3GoawaySeen) isH3Ctl() {}
 
+type H3PeerSettings struct {
+	Qcap int64
+	Qblocked int64
+}
+
+func (H3PeerSettings) isH3Ctl() {}
+
+type H3QpackEncBytes struct {
+	Data string
+}
+
+func (H3QpackEncBytes) isH3Ctl() {}
+
+type H3QpackDecBytes struct {
+	Data string
+}
+
+func (H3QpackDecBytes) isH3Ctl() {}
+
+type H3QpackEncReq struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+	Sid int64
+	Fields []struct{ Head string; Tail string }
+}
+
+func (H3QpackEncReq) isH3Ctl() {}
+
+type H3QpackDecReq struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+	Sid int64
+	Blk string
+}
+
+func (H3QpackDecReq) isH3Ctl() {}
+
+type H3QpackCancel struct {
+	Sid int64
+}
+
+func (H3QpackCancel) isH3Ctl() {}
+
+type H3QpackStats struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+}
+
+func (H3QpackStats) isH3Ctl() {}
+
 type H3Query struct {
 	Reply AlPid[H3Ack]
 	Tag int64
@@ -1073,7 +687,7 @@ type H3Charge struct {
 
 func (H3Charge) isH3Ctl() {}
 
-// Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
+// Replies to H3Ctl RPCs.
 type H3Ack interface {
 	isH3Ack()
 }
@@ -1084,6 +698,29 @@ type H3Ok struct {
 }
 
 func (H3Ok) isH3Ack() {}
+
+type H3EncReply struct {
+	Tag int64
+	Blk string
+}
+
+func (H3EncReply) isH3Ack() {}
+
+type H3DecReply struct {
+	Tag int64
+	Fields *[]struct{ Head string; Tail string }
+	Err int64
+}
+
+func (H3DecReply) isH3Ack() {}
+
+type H3Pair struct {
+	Tag int64
+	A int64
+	B int64
+}
+
+func (H3Pair) isH3Ack() {}
 
 // Running HTTP/3 server handle.
 type H3Server struct {
@@ -1096,28 +733,29 @@ func makeH3server(lst q.Quiclistener, pid AlPid[H3Ctl], port int64) H3Server {
 	return H3Server{Lst: lst, Pid: pid, Port: port}
 }
 
-// Connected HTTP/3 client handle: QUIC connection, control stream id and helper actor.
+// Connected HTTP/3 client handle: QUIC connection, control stream id, helper actor, authority, and QPACK flag.
 type H3Client struct {
 	Conn q.Quicconn
 	CtlSid int64
 	Ctl AlPid[H3Ctl]
 	Host string
+	Qpack bool
 }
 
-func makeH3client(conn q.Quicconn, ctlSid int64, ctl AlPid[H3Ctl], host string) H3Client {
-	return H3Client{Conn: conn, CtlSid: ctlSid, Ctl: ctl, Host: host}
+func makeH3client(conn q.Quicconn, ctlSid int64, ctl AlPid[H3Ctl], host string, qpack bool) H3Client {
+	return H3Client{Conn: conn, CtlSid: ctlSid, Ctl: ctl, Host: host, Qpack: qpack}
 }
 
-// Our SETTINGS: no dynamic table, no blocked streams, 64 KiB field sections, plus one grease pair.
+// Our SETTINGS: QPACK table capacity & blocked stream cap, 64 KiB field sections, plus one grease pair.
 // local
-func ourSettings() H3Frame {
-	return H3Settings{Pairs: []any{alCons(1, 0), alCons(7, 0), alCons(6, 65536), alCons(64, 7)}}
+func ourSettings(qcap int64, qblocked int64) H3Frame {
+	return H3Settings{Pairs: []any{alCons(1, qcap), alCons(7, qblocked), alCons(6, 65536), alCons(64, 7)}}
 }
 
 // Control stream preface: stream type 0x00, SETTINGS, then a reserved frame receivers must skip.
 // local
-func controlPreface() string {
-	return alCat(bytesByte(0), h3EncodeFrame(ourSettings()), h3EncodeFrame(H3Unknown{Ftype: 33, Payload: "grease"}))
+func controlPreface(qcap int64, qblocked int64) string {
+	return alCat(bytesByte(0), h3EncodeFrame(ourSettings(qcap, qblocked)), h3EncodeFrame(H3Unknown{Ftype: 33, Payload: "grease"}))
 }
 
 // Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names).
@@ -1442,7 +1080,13 @@ func regularFields(fs []struct{ Head string; Tail string }, acc []struct{ Head s
 // local
 func dataBody(fs []H3Frame, acc []string, trailers bool) *string {
 	if (fs == nil) {
-		return bytesConcat(reverse(acc))
+		if (acc == nil) {
+			return ""
+		} else if (alTail(acc) == nil) {
+			return alSliceHeadOpt(acc)
+		} else {
+			return bytesConcat(reverse(acc))
+		}
 	} else {
 		__xar_m := alHead(fs)
 		if __xar_v, ok := __xar_m.(H3Data); ok {
@@ -1484,14 +1128,41 @@ func skipUnknown(fs []H3Frame) []H3Frame {
 	}
 }
 
-// Split DATA bodies into frames of at most 16 KiB.
+// Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB).
 // local
 func dataFrames(body string, off int64, acc []H3Frame) []H3Frame {
-	if (off >= alLen(body)) {
+	if ((off == 0) && (alLen(body) == 0)) {
+		return nil
+	} else if ((off == 0) && (alLen(body) <= 16384)) {
+		return []any{H3Data{Data: body}}
+	} else if (off >= alLen(body)) {
 		return reverse(acc)
 	} else {
 		e := func() any { if (alWrap((off + 16384)) < alLen(body)) { return alWrap((off + 16384)) }; return alLen(body) }()
 		return dataFrames(body, e, alCons(H3Data{Data: alSub(body, off, e)}, acc))
+	}
+}
+
+// Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed.
+// local
+func buildRequest(fields *[]struct{ Head string; Tail string }, rest []H3Frame) *H3Request {
+	if (fields == nil) {
+		return nil
+	} else {
+		body := dataBody(rest, nil, nil)
+		if ((body == nil) ||
+			(!alTruthy(requestFieldsOk(fields))) ||
+			(!(alTruthy(lengthOk(fields, alLen(body), true))))) {
+			return nil
+		} else {
+			return makeH3request(
+				h3HeaderGet(fields, ":method"),
+				h3HeaderGet(fields, ":path"),
+				h3HeaderGet(fields, ":authority"),
+				regularFields(fields, nil),
+				body,
+			)
+		}
 	}
 }
 
@@ -1509,22 +1180,7 @@ func h3ParseRequest(wire string) *H3Request {
 			if __xar_v, ok := __xar_m.(H3Headers); ok {
 				blk := __xar_v.Block
 				_ = blk
-				fields := qpackDecodeFieldSection(blk)
-				body := dataBody(alTail(fs), nil, nil)
-				if ((fields == nil) ||
-					(body == nil) ||
-					(!alTruthy(requestFieldsOk(fields))) ||
-					(!(alTruthy(lengthOk(fields, alLen(body), true))))) {
-					return nil
-				} else {
-					return makeH3request(
-						h3HeaderGet(fields, ":method"),
-						h3HeaderGet(fields, ":path"),
-						h3HeaderGet(fields, ":authority"),
-						regularFields(fields, nil),
-						body,
-					)
-				}
+				return buildRequest(qpackDecodeFieldSection(blk), alTail(fs))
 			}
 			return nil
 		}
@@ -1670,20 +1326,32 @@ func userHeaders(hs []struct{ Head string; Tail string }, acc []struct{ Head str
 	}
 }
 
-// Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
-// responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
-// responses keep content-length without DATA.
+// Response header fields for r.
 // local
-func responseWire(r H3Response, head bool) string {
+func responseFields(r H3Response) []struct{ Head string; Tail string } {
 	body := h3responseBody(r)
 	st := h3responseStatus(r)
 	bare := ((st == 204) || (st == 304))
-	fields := append(
-		[]any{alCons(":status", alStr(st))},
-		userHeaders(lowerHeaders(h3responseHeaders(r), nil), nil),
-		func() any { if alTruthy(bare) { return nil }; return []any{alCons("content-length", alStr(alLen(body)))} }(),
-	)
-	return h3EncodeFrames(alCons(H3Headers{Block: qpackEncodeFieldSection(fields)}, func() any { if (alTruthy(head) || alTruthy(bare)) { return nil }; return dataFrames(body, 0, nil) }()))
+	uhs := h3responseHeaders(r)
+	cl := func() any { if alTruthy(bare) { return nil }; return []any{alCons("content-length", alStr(alLen(body)))} }()
+	if (uhs == nil) {
+		return alCons(alCons(":status", alStr(st)), cl)
+	} else {
+		return append([]any{alCons(":status", alStr(st))}, userHeaders(lowerHeaders(uhs, nil), nil), cl)
+	}
+}
+
+// Wire form of a response using a pre-encoded QPACK header block blk.
+// local
+func responseWireBlk(r H3Response, head bool, blk string) string {
+	st := h3responseStatus(r)
+	return h3EncodeFrames(alCons(H3Headers{Block: blk}, func() any { if (alTruthy(head) || (st == 204) || (st == 304)) { return nil }; return dataFrames(h3responseBody(r), 0, nil) }()))
+}
+
+// Wire form of a response using static-only QPACK encoding.
+// local
+func responseWire(r H3Response, head bool) string {
+	return responseWireBlk(r, head, qpackEncodeFieldSection(responseFields(r)))
 }
 
 // H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
@@ -1753,18 +1421,32 @@ func readToFin(c q.Quicconn, sid int64, acc []string, total int64, limit int64, 
 	}
 }
 
+// Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent.
+// local
+func settingVal(ps []struct{ Head int64; Tail int64 }, k int64, defval int64) int64 {
+	if (ps == nil) {
+		return defval
+	} else if (alHead(alHead(ps)) == k) {
+		return alTail(alHead(ps))
+	} else {
+		return settingVal(alTail(ps), k, defval)
+	}
+}
+
 // Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
-// means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag), and any code >= 256
-// is the H3 error to close the connection with.
+// means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
+// and any code >= 256 is the H3 error to close the connection with.
 type H3CtlStep struct {
 	Code int64
 	Next int64
 	Goaway int64
 	Settings bool
+	Qcap int64
+	Qblk int64
 }
 
-func makeH3ctlstep(code int64, next int64, goaway int64, settings bool) H3CtlStep {
-	return H3CtlStep{Code: code, Next: next, Goaway: goaway, Settings: settings}
+func makeH3ctlstep(code int64, next int64, goaway int64, settings bool, qcap int64, qblk int64) H3CtlStep {
+	return H3CtlStep{Code: code, Next: next, Goaway: goaway, Settings: settings, Qcap: qcap, Qblk: qblk}
 }
 
 // Largest control stream buffer kept while waiting for a frame to complete (64 KiB).
@@ -1801,73 +1483,71 @@ func declaredLen(buf string) int64 {
 	return withVlqPair(t1(l1), buf, 0, func() any { if (l1 == nil) { return -1 }; return alHead(l1) }())
 }
 
-// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
-// SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
-// payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
-// the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
-// client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
+// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
 // local
 func controlNext(buf string, got bool, client bool, last int64) H3CtlStep {
 	st := frameStatus(buf, 0)
 	if (st < 0) {
-		return makeH3ctlstep(262, 0, -1, nil)
+		return makeH3ctlstep(262, 0, -1, nil, 0, 0)
 	} else if (declaredLen(buf) > ctlBufMax()) {
-		return makeH3ctlstep(263, 0, -1, nil)
+		return makeH3ctlstep(263, 0, -1, nil, 0, 0)
 	} else if (st == 0) {
 		if (alLen(buf) > alWrap((ctlBufMax() + 16))) {
-			return makeH3ctlstep(263, 0, -1, nil)
+			return makeH3ctlstep(263, 0, -1, nil, 0, 0)
 		} else {
-			return makeH3ctlstep(0, 0, -1, nil)
+			return makeH3ctlstep(0, 0, -1, nil, 0, 0)
 		}
 	} else {
 		r := frameAt(buf, 0)
 		if (r == nil) {
-			return makeH3ctlstep(badCtlCode(buf, got), 0, -1, nil)
+			return makeH3ctlstep(badCtlCode(buf, got), 0, -1, nil, 0, 0)
 		} else {
 			nx := alTail(r)
 			__xar_m := alHead(r)
-			if _, ok := __xar_m.(H3Settings); ok {
+			if __xar_v, ok := __xar_m.(H3Settings); ok {
+				ps := __xar_v.Pairs
+				_ = ps
 				if alTruthy(got) {
-					return makeH3ctlstep(261, 0, -1, nil)
+					return makeH3ctlstep(261, 0, -1, nil, 0, 0)
 				} else {
-					return makeH3ctlstep(1, nx, -1, true)
+					return makeH3ctlstep(1, nx, -1, true, settingVal(ps, 1, 0), settingVal(ps, 7, 0))
 				}
 			}
 			if __xar_v, ok := __xar_m.(H3Goaway); ok {
 				id := __xar_v.Id
 				_ = id
 				if (!alTruthy(got)) {
-					return makeH3ctlstep(266, 0, -1, nil)
+					return makeH3ctlstep(266, 0, -1, nil, 0, 0)
 				} else if ((alTruthy(client) && (!((id & 3) == 0))) || ((last >= 0) && (id > last))) {
-					return makeH3ctlstep(264, 0, -1, nil)
+					return makeH3ctlstep(264, 0, -1, nil, 0, 0)
 				} else {
-					return makeH3ctlstep(1, nx, id, nil)
+					return makeH3ctlstep(1, nx, id, nil, 0, 0)
 				}
 			}
 			if _, ok := __xar_m.(H3Unknown); ok {
 				if alTruthy(got) {
-					return makeH3ctlstep(1, nx, -1, nil)
+					return makeH3ctlstep(1, nx, -1, nil, 0, 0)
 				} else {
-					return makeH3ctlstep(266, 0, -1, nil)
+					return makeH3ctlstep(266, 0, -1, nil, 0, 0)
 				}
 			}
 			if _, ok := __xar_m.(H3MaxPushId); ok {
 				if (!alTruthy(got)) {
-					return makeH3ctlstep(266, 0, -1, nil)
+					return makeH3ctlstep(266, 0, -1, nil, 0, 0)
 				} else if alTruthy(client) {
-					return makeH3ctlstep(261, 0, -1, nil)
+					return makeH3ctlstep(261, 0, -1, nil, 0, 0)
 				} else {
-					return makeH3ctlstep(1, nx, -1, nil)
+					return makeH3ctlstep(1, nx, -1, nil, 0, 0)
 				}
 			}
 			if _, ok := __xar_m.(H3CancelPush); ok {
 				if alTruthy(got) {
-					return makeH3ctlstep(1, nx, -1, nil)
+					return makeH3ctlstep(1, nx, -1, nil, 0, 0)
 				} else {
-					return makeH3ctlstep(266, 0, -1, nil)
+					return makeH3ctlstep(266, 0, -1, nil, 0, 0)
 				}
 			}
-			return makeH3ctlstep(func() any { if alTruthy(got) { return 261 }; return 266 }(), 0, -1, nil)
+			return makeH3ctlstep(func() any { if alTruthy(got) { return 261 }; return 266 }(), 0, -1, nil, 0, 0)
 		}
 	}
 }
@@ -1942,6 +1622,9 @@ func controlLoop(c q.Quicconn, sid int64, buf string, gotSettings bool, owner Al
 		q.quicClose(c, code, "control stream error")
 		return alSym("error")
 	} else if (code == 1) {
+		if alTruthy(h3ctlstepSettings(s)) {
+			send(owner, H3PeerSettings{Qcap: h3ctlstepQcap(s), Qblocked: h3ctlstepQblk(s)})
+		}
 		if (h3ctlstepGoaway(s) >= 0) {
 			send(owner, H3GoawaySeen{Id: h3ctlstepGoaway(s)})
 		}
@@ -1978,16 +1661,21 @@ func drainLoop(c q.Quicconn, sid int64) AlSym {
 	}
 }
 
-// Discard QPACK encoder/decoder instructions (the dynamic table is disabled); the stream ending is
-// H3_CLOSED_CRITICAL_STREAM.
+// Forward QPACK encoder (0x02) or decoder (0x03) stream bytes to owner; closing is H3_CLOSED_CRITICAL_STREAM.
 // local
 // !caps: (!io !actors)
-func criticalDrain(c q.Quicconn, sid int64) AlSym {
+func qpackUniLoop(c q.Quicconn, sid int64, owner AlPid[H3Ctl], isEnc bool, init string) AlSym {
+	if (alLen(init) > 0) {
+		send(
+			owner,
+			func() any { if alTruthy(isEnc) { return H3QpackEncBytes{Data: init} }; return H3QpackDecBytes{Data: init} }(),
+		)
+	}
 	r := q.quicStreamRecv(c, sid, 30000)
 	if ((r == nil) || alTruthy(alTail(r))) {
 		return criticalClosed(c)
 	} else {
-		return criticalDrain(c, sid)
+		return qpackUniLoop(c, sid, owner, isEnc, alHead(r))
 	}
 }
 
@@ -2043,9 +1731,346 @@ func uniStream(c q.Quicconn, sid int64, owner AlPid[H3Ctl], buf string, client b
 			return alSym("error")
 		} else if (alHead(ty) == 0) {
 			return controlLoop(c, sid, rest, nil, owner, client, -1)
+		} else if (alHead(ty) == 2) {
+			return qpackUniLoop(c, sid, owner, true, rest)
 		} else {
-			return criticalDrain(c, sid)
+			return qpackUniLoop(c, sid, owner, nil, rest)
 		}
+	}
+}
+
+// One stream blocked awaiting Required Insert Count <= decoder insert-count.
+type H3QpackBlk struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+	Sid int64
+	Blk string
+	Ric int64
+}
+
+func makeH3qpackblk(reply AlPid[H3Ack], tag int64, sid int64, blk string, ric int64) H3QpackBlk {
+	return H3QpackBlk{Reply: reply, Tag: tag, Sid: sid, Blk: blk, Ric: ric}
+}
+
+// Per-connection QPACK state owned by server-conn or client-ctl.
+type H3QpackCtx struct {
+	LocalCap int64
+	LocalBlk int64
+	EncSid int64
+	DecSid int64
+	DecAcked int64
+	EncTbl qp.Qpacktable
+	DecTbl qp.Qpacktable
+	EncBuf string
+	DecBuf string
+	Blocked []H3QpackBlk
+}
+
+func makeH3qpackctx(localCap int64, localBlk int64, encSid int64, decSid int64, decAcked int64, encTbl qp.Qpacktable, decTbl qp.Qpacktable, encBuf string, decBuf string, blocked []H3QpackBlk) H3QpackCtx {
+	return H3QpackCtx{LocalCap: localCap, LocalBlk: localBlk, EncSid: encSid, DecSid: decSid, DecAcked: decAcked, EncTbl: encTbl, DecTbl: decTbl, EncBuf: encBuf, DecBuf: decBuf, Blocked: blocked}
+}
+
+// Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
+// local
+func h3QpackNew(localCap int64, localBlk int64, encSid int64, decSid int64) H3QpackCtx {
+	return makeH3qpackctx(
+		localCap,
+		localBlk,
+		encSid,
+		decSid,
+		0,
+		qp.qpackTableNew(0, 0),
+		qp.qpackTableNew(localCap, localBlk),
+		"",
+		"",
+		nil,
+	)
+}
+
+// Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec).
+// local
+// !caps: (!io !actors)
+func openQpackStreams(c q.Quicconn, localCap int64) struct{ Head int64; Tail int64 } {
+	if (localCap <= 0) {
+		return struct{ Head int64; Tail int64 }{Head: -1, Tail: -1}
+	} else {
+		es := q.quicOpenStream(c, nil)
+		ds := q.quicOpenStream(c, nil)
+		if (es >= 0) {
+			q.quicStreamSend(c, es, bytesByte(2), nil)
+		}
+		if (ds >= 0) {
+			q.quicStreamSend(c, ds, bytesByte(3), nil)
+		}
+		return struct{ Head int64; Tail int64 }{Head: es, Tail: ds}
+	}
+}
+
+// Apply peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS,
+// preserving peer-max-cap separately from active eff-cap for RFC 9204 Section 3.2.3 MaxEntries.
+// local
+// !caps: (!io !actors)
+func h3QpackOnSettings(c q.Quicconn, qctx H3QpackCtx, pcap int64, pblk int64) H3QpackCtx {
+	lcap := h3qpackctxLocalCap(qctx)
+	eff := func() any {
+		if ((lcap <= 0) || (pcap <= 0)) {
+			return 0
+		} else if (lcap < pcap) {
+			return lcap
+		} else {
+			return pcap
+		}
+	}()
+	es := h3qpackctxEncSid(qctx)
+	if ((eff <= 0) || (es < 0)) {
+		return qctx
+	} else {
+		t1 := qp.qpackTableNewEncoder(pcap, eff, pblk)
+		if (t1 == nil) {
+			return qctx
+		} else {
+			q.quicStreamSend(c, es, qp.qpackEncSetCap(eff), nil)
+			return h3qpackctxWithEncTbl(qctx, t1)
+		}
+	}
+}
+
+// Retry blocked QPACK decode waiters after dec-tbl insert-count advances; returns (kept . dec-acked).
+// local
+// !caps: (!io !actors)
+func h3QpackUnblock(c q.Quicconn, decSid int64, dt qp.Qpacktable, ws []H3QpackBlk, keep []H3QpackBlk, dack int64) struct{ Head []H3QpackBlk; Tail int64 } {
+	if (ws == nil) {
+		return struct{ Head []H3QpackBlk; Tail int64 }{Head: reverse(keep), Tail: dack}
+	} else {
+		w := alHead(ws)
+		if (h3qpackblkRic(w) > qp.qpacktableInsertCount(dt)) {
+			return h3QpackUnblock(c, decSid, dt, alTail(ws), alCons(w, keep), dack)
+		} else {
+			r := qp.qpackDecodeSectionDyn(dt, h3qpackblkBlk(w))
+			if (qp.qpackdecresStatus(r) == 0) {
+				ric := qp.qpackdecresRic(r)
+				ndack := func() any {
+					if ((ric > 0) && (decSid >= 0)) {
+						q.quicStreamSend(c, decSid, qp.qpackEncSectionAck(h3qpackblkSid(w)), nil)
+						if (ric > dack) {
+							return ric
+						} else {
+							return dack
+						}
+					} else {
+						return dack
+					}
+				}()
+				send(
+					h3qpackblkReply(w),
+					H3DecReply{Tag: h3qpackblkTag(w), Fields: qp.qpackdecresFields(r), Err: 0},
+				)
+				return h3QpackUnblock(c, decSid, dt, alTail(ws), keep, ndack)
+			} else {
+				q.quicClose(c, 512, "QPACK decompression failed")
+				send(h3qpackblkReply(w), H3DecReply{Tag: h3qpackblkTag(w), Fields: nil, Err: 512})
+				return h3QpackUnblock(c, decSid, dt, alTail(ws), keep, dack)
+			}
+		}
+	}
+}
+
+// Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
+// Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+// local
+// !caps: (!io !actors)
+func h3QpackOnEnc(c q.Quicconn, qctx H3QpackCtx, chunk string) H3QpackCtx {
+	buf := func() any { if (alLen(h3qpackctxEncBuf(qctx)) == 0) { return chunk }; return alCat(h3qpackctxEncBuf(qctx), chunk) }()
+	r := qp.qpackApplyEncoderStream(h3qpackctxDecTbl(qctx), buf)
+	if (qp.qpackstreamresErr(r) > 0) {
+		q.quicClose(c, qp.qpackstreamresErr(r), "QPACK encoder stream error")
+		return qctx
+	} else {
+		dt2 := qp.qpackstreamresTbl(r)
+		ds := h3qpackctxDecSid(qctx)
+		dack0 := h3qpackctxDecAcked(qctx)
+		ub := func() any { if (h3qpackctxBlocked(qctx) == nil) { return alCons(nil, dack0) }; return h3QpackUnblock(c, ds, dt2, h3qpackctxBlocked(qctx), nil, dack0) }()
+		rem := alHead(ub)
+		dack1 := alTail(ub)
+		nic := qp.qpacktableInsertCount(dt2)
+		dack2 := func() any {
+			if ((nic > dack1) && (ds >= 0)) {
+				q.quicStreamSend(c, ds, qp.qpackEncIcInc(alWrap((nic - dack1))), nil)
+				return nic
+			} else {
+				return dack1
+			}
+		}()
+		return h3qpackctxWithDecAcked(
+			h3qpackctxWithBlocked(
+				h3qpackctxWithEncBuf(h3qpackctxWithDecTbl(qctx, dt2), qp.qpackstreamresRest(r)),
+				rem,
+			),
+			dack2,
+		)
+	}
+}
+
+// Apply incoming peer QPACK decoder stream bytes (0x03).
+// local
+// !caps: (!io !actors)
+func h3QpackOnDec(c q.Quicconn, qctx H3QpackCtx, chunk string) H3QpackCtx {
+	buf := func() any { if (alLen(h3qpackctxDecBuf(qctx)) == 0) { return chunk }; return alCat(h3qpackctxDecBuf(qctx), chunk) }()
+	r := qp.qpackApplyDecoderStream(h3qpackctxEncTbl(qctx), buf)
+	if (qp.qpackstreamresErr(r) > 0) {
+		q.quicClose(c, qp.qpackstreamresErr(r), "QPACK decoder stream error")
+		return qctx
+	} else {
+		return h3qpackctxWithDecBuf(
+			h3qpackctxWithEncTbl(qctx, qp.qpackstreamresTbl(r)),
+			qp.qpackstreamresRest(r),
+		)
+	}
+}
+
+// Partition blocked waiters removing entries for sid; returns (kept . removed-any).
+// local
+func dropBlockedSid(ws []H3QpackBlk, sid int64, keep []H3QpackBlk, hit bool) struct{ Head []H3QpackBlk; Tail bool } {
+	if (ws == nil) {
+		return struct{ Head []H3QpackBlk; Tail bool }{Head: reverse(keep), Tail: hit}
+	} else if (h3qpackblkSid(alHead(ws)) == sid) {
+		return dropBlockedSid(alTail(ws), sid, keep, true)
+	} else {
+		return dropBlockedSid(alTail(ws), sid, alCons(alHead(ws), keep), hit)
+	}
+}
+
+// Release any blocked QPACK decoder entry for stream sid and emit RFC 9204 Section 4.4.2
+// Stream Cancellation whenever QPACK dynamic table decoding is active.
+// local
+// !caps: (!io !actors)
+func h3QpackCancelSid(c q.Quicconn, qctx H3QpackCtx, sid int64) H3QpackCtx {
+	ds := h3qpackctxDecSid(qctx)
+	active := ((sid >= 0) && (ds >= 0) && (qp.qpacktableMaxCap(h3qpackctxDecTbl(qctx)) > 0))
+	r := func() any { if (h3qpackctxBlocked(qctx) == nil) { return alCons(nil, nil) }; return dropBlockedSid(h3qpackctxBlocked(qctx), sid, nil, nil) }()
+	if alTruthy(active) {
+		q.quicStreamSend(c, ds, qp.qpackEncStreamCancel(sid), nil)
+	}
+	if alTruthy(alTail(r)) {
+		return h3qpackctxWithBlocked(qctx, alHead(r))
+	} else {
+		return qctx
+	}
+}
+
+// Encode outbound fields for stream sid via dynamic table, transmitting encoder stream instructions first.
+// local
+// !caps: (!io !actors)
+func h3QpackDoEnc(c q.Quicconn, qctx H3QpackCtx, reply AlPid[H3Ack], tag int64, sid int64, fields []struct{ Head string; Tail string }) H3QpackCtx {
+	r := qp.qpackEncodeSectionStream(h3qpackctxEncTbl(qctx), sid, fields, true)
+	insts := qp.qpackencresEncInsts(r)
+	if ((alLen(insts) > 0) && (h3qpackctxEncSid(qctx) >= 0)) {
+		q.quicStreamSend(c, h3qpackctxEncSid(qctx), insts, nil)
+	}
+	send(reply, H3EncReply{Tag: tag, Blk: qp.qpackencresBlock(r)})
+	return h3qpackctxWithEncTbl(qctx, qp.qpackencresTbl(r))
+}
+
+// Decode an inbound HEADERS block via dynamic table, enforcing 64 KiB blocked cap & SETTINGS_QPACK_BLOCKED_STREAMS.
+// local
+// !caps: (!io !actors)
+func h3QpackDoDec(c q.Quicconn, qctx H3QpackCtx, reply AlPid[H3Ack], tag int64, sid int64, blk string) H3QpackCtx {
+	if (alLen(blk) > 65536) {
+		q.quicClose(c, 512, "QPACK field section exceeds 64 KiB cap")
+		send(reply, H3DecReply{Tag: tag, Fields: nil, Err: 512})
+		return qctx
+	} else {
+		r := qp.qpackDecodeSectionDyn(h3qpackctxDecTbl(qctx), blk)
+		if (qp.qpackdecresStatus(r) == 0) {
+			ric := qp.qpackdecresRic(r)
+			ds := h3qpackctxDecSid(qctx)
+			dack := h3qpackctxDecAcked(qctx)
+			ndack := func() any {
+				if ((ric > 0) && (ds >= 0)) {
+					q.quicStreamSend(c, ds, qp.qpackEncSectionAck(sid), nil)
+					if (ric > dack) {
+						return ric
+					} else {
+						return dack
+					}
+				} else {
+					return dack
+				}
+			}()
+			send(reply, H3DecReply{Tag: tag, Fields: qp.qpackdecresFields(r), Err: 0})
+			if (ndack == dack) {
+				return qctx
+			} else {
+				return h3qpackctxWithDecAcked(qctx, ndack)
+			}
+		} else if (qp.qpackdecresStatus(r) == 1) {
+			if (alLen(h3qpackctxBlocked(qctx)) >= h3qpackctxLocalBlk(qctx)) {
+				q.quicClose(c, 512, "QPACK blocked streams exceeded")
+				send(reply, H3DecReply{Tag: tag, Fields: nil, Err: 512})
+				return qctx
+			} else {
+				return h3qpackctxWithBlocked(
+					qctx,
+					append(
+						h3qpackctxBlocked(qctx),
+						[]any{makeH3qpackblk(reply, tag, sid, blk, qp.qpackdecresRic(r))},
+					),
+				)
+			}
+		} else {
+			q.quicClose(c, 512, "QPACK decompression failed")
+			send(reply, H3DecReply{Tag: tag, Fields: nil, Err: 512})
+			return qctx
+		}
+	}
+}
+
+// RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+// local
+// !caps: (!io !actors)
+func qpackRpcEnc(owner AlPid[H3Ctl], sid int64, fields []struct{ Head string; Tail string }) string {
+	tag := sysTimeNs()
+	send(owner, H3QpackEncReq{Reply: self(), Tag: tag, Sid: sid, Fields: fields})
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return qpackEncodeFieldSection(fields)
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3EncReply); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			blk := __xar_v.Blk
+			_ = blk
+			if (tg == tag) {
+				return blk
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+// local
+// !caps: (!io !actors)
+func qpackRpcDec(owner AlPid[H3Ctl], sid int64, blk string) *[]struct{ Head string; Tail string } {
+	tag := sysTimeNs()
+	send(owner, H3QpackDecReq{Reply: self(), Tag: tag, Sid: sid, Blk: blk})
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		send(owner, H3QpackCancel{Sid: sid})
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3DecReply); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			fs := __xar_v.Fields
+			_ = fs
+			if (tg == tag) {
+				return fs
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
@@ -2128,7 +2153,11 @@ func readRequest(c q.Quicconn, sid int64, owner AlPid[H3Ctl], acc []string, tota
 			} else if ((grant > 0) && (!(alTruthy(reserve(owner, grant))))) {
 				return makeH3body(nil, held, true)
 			} else if alTruthy(alTail(r)) {
-				return makeH3body(bytesConcat(reverse(alCons(alHead(r), acc))), alWrap((held + grant)), nil)
+				return makeH3body(
+					func() any { if (acc == nil) { return alHead(r) }; return bytesConcat(reverse(alCons(alHead(r), acc))) }(),
+					alWrap((held + grant)),
+					nil,
+				)
 			} else {
 				return readRequest(c, sid, owner, alCons(alHead(r), acc), n, alWrap((held + grant)), deadline)
 			}
@@ -2154,24 +2183,112 @@ func drainUntil(c q.Quicconn, sid int64, deadline int64) AlSym {
 	}
 }
 
-// Request stream actor: read within the connection budget, release the reservation, run the
-// handler and write the response with FIN. A frame that may not appear on a request stream closes the
-// connection with its H3 error code; a malformed or oversized request resets the stream with
-// H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
-// The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+// Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+// local
+// !caps: (!io !actors)
+func parseRequestOpt(wire string, sid int64, owner AlPid[H3Ctl], qpackOn bool) *H3Request {
+	if (!alTruthy(qpackOn)) {
+		return h3ParseRequest(wire)
+	} else {
+		fs0 := h3DecodeFrames(wire)
+		if (fs0 == nil) {
+			return nil
+		} else {
+			fs := skipUnknown(fs0)
+			if (fs == nil) {
+				return nil
+			} else {
+				__xar_m := alHead(fs)
+				if __xar_v, ok := __xar_m.(H3Headers); ok {
+					blk := __xar_v.Block
+					_ = blk
+					return buildRequest(qpackRpcDec(owner, sid, blk), alTail(fs))
+				}
+				return nil
+			}
+		}
+	}
+}
+
+// Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+// local
+// !caps: (!io !actors)
+func parseResponseOpt(wire string, sid int64, owner AlPid[H3Ctl], head bool, qpackOn bool) *H3Response {
+	if (!alTruthy(qpackOn)) {
+		return h3ParseResponse(wire, head)
+	} else {
+		fs0 := h3DecodeFrames(wire)
+		if (fs0 == nil) {
+			return nil
+		} else {
+			fs := skipUnknown(fs0)
+			if (fs == nil) {
+				return nil
+			} else {
+				__xar_m := alHead(fs)
+				if __xar_v, ok := __xar_m.(H3Headers); ok {
+					blk := __xar_v.Block
+					_ = blk
+					fields := qpackRpcDec(owner, sid, blk)
+					if ((fields == nil) || (!alTruthy(responseFieldsOk(fields)))) {
+						return nil
+					} else {
+						status := parseStatus(h3HeaderGet(fields, ":status"))
+						body := dataBody(alTail(fs), nil, nil)
+						if ((body == nil) ||
+							(status < 0) ||
+							(status == 101) ||
+							(alTruthy(noContent(status, head)) && (alLen(body) > 0)) ||
+							(!(alTruthy(lengthOk(fields, alLen(body), (!(alTruthy(noContent(status, head))))))))) {
+							return nil
+						} else {
+							return makeH3response(status, regularFields(fields, nil), body)
+						}
+					}
+				}
+				return nil
+			}
+		}
+	}
+}
+
+// Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+// release any reservation, run the handler and write the response with FIN asynchronously.
 // local
 // !caps: (!io !actors !e)
-func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Request) H3Response) AlSym {
+func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Request) H3Response, qpackOn bool, init string, initFin bool) AlSym {
 	deadline := alWrap((sysTimeNs() + 30000000000))
-	rd := readRequest(c, sid, owner, nil, 0, 0, deadline)
+	ilen := alLen(init)
+	rd := func() any {
+		if (alTruthy(initFin) && (ilen <= bodyQuantum())) {
+			return makeH3body(init, 0, nil)
+		} else if (ilen > 0) {
+			need := alWrap((ilen - bodyQuantum()))
+			grant := func() any { if (need <= 0) { return 0 }; return alWrap((bodyQuantum() * alWrap(alDiv(alWrap((need + alWrap((bodyQuantum() - 1)))), bodyQuantum())))) }()
+			if (ilen > maxRequestBytes()) {
+				return makeH3body(nil, 0, nil)
+			} else if ((grant > 0) && (!(alTruthy(reserve(owner, grant))))) {
+				return makeH3body(nil, 0, true)
+			} else if alTruthy(initFin) {
+				return makeH3body(init, grant, nil)
+			} else {
+				return readRequest(c, sid, owner, []any{init}, ilen, grant, deadline)
+			}
+		} else {
+			return readRequest(c, sid, owner, nil, 0, 0, deadline)
+		}
+	}()
 	_rel := func() any { if (h3bodyHeld(rd) > 0) { return send(owner, H3Charge{Reply: self(), Tag: 0, N: alWrap((0 - h3bodyHeld(rd)))}) }; return nil }()
 	wire := h3bodyWire(rd)
 	code := func() any { if (wire == nil) { return 0 }; return requestFrameCode(wire, 0, nil) }()
-	req := func() any { if ((wire == nil) || (code > 0)) { return nil }; return h3ParseRequest(wire) }()
+	req := func() any { if ((wire == nil) || (code > 0)) { return nil }; return parseRequestOpt(wire, sid, owner, qpackOn) }()
 	if (code > 0) {
 		q.quicClose(c, code, "frame not allowed on request stream")
 		return alSym("error")
 	} else if (req == nil) {
+		if alTruthy(qpackOn) {
+			send(owner, H3QpackCancel{Sid: sid})
+		}
 		q.quicStreamReset(
 			c,
 			sid,
@@ -2184,7 +2301,9 @@ func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Re
 		}
 	} else {
 		resp := handler(req)
-		q.quicStreamSend(c, sid, responseWire(resp, alEqual(h3requestMethod(req), "HEAD")), true)
+		head := alEqual(h3requestMethod(req), "HEAD")
+		out := func() any { if alTruthy(qpackOn) { return responseWireBlk(resp, head, qpackRpcEnc(owner, sid, responseFields(resp))) }; return responseWire(resp, head) }()
+		q.quicStreamSendAsync(c, sid, out, true)
 		return alSym("served")
 	}
 }
@@ -2298,19 +2417,20 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64, bud 
 }
 
 // Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-// registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
+// registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
 // local
 // !caps: (!io !actors !e)
-func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64, bud H3Budget) AlSym {
+func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64, bud H3Budget, qctx H3QpackCtx) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
-		return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud)
+		return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx)
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if false {
 			if (tg == tag) {
 				if (sid >= 0) {
 					me := self()
+					qon := (h3qpackctxLocalCap(qctx) > 0)
 					p := func() any {
 						if ((sid & 2) == 2) {
 							return spawn(
@@ -2322,7 +2442,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 						} else {
 							return spawn(
 								func() any {
-									return requestActor(c, sid, me, handler)
+									return requestActor(c, sid, me, handler, qon, init, fin)
 								},
 								nil,
 							)
@@ -2330,7 +2450,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 					}()
 					ntag := sysTimeNs()
 					monitor(p)
-					q.quicAcceptStreamAsync(c, ntag, 1000)
+					q.quicAcceptStreamDataAsync(c, ntag, 1000)
 					return serverConn(
 						c,
 						handler,
@@ -2340,14 +2460,15 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 						func() any { if ((sid & 2) == 2) { return maxBidi }; return func() any { if (sid > maxBidi) { return sid }; return maxBidi }() }(),
 						claimed,
 						bud,
+						qctx,
 					)
 				} else {
 					if (!alTruthy(connOpen(c))) {
 						return alSym("closed")
 					} else {
 						ntag := sysTimeNs()
-						q.quicAcceptStreamAsync(c, ntag, 1000)
-						return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud)
+						q.quicAcceptStreamDataAsync(c, ntag, 1000)
+						return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud, qctx)
 					}
 				}
 			}
@@ -2370,6 +2491,91 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				maxBidi,
 				func() any { if (code == 0) { return alCons(ty, claimed) }; return claimed }(),
 				bud,
+				qctx,
+			)
+		}
+		if __xar_v, ok := __xar_m.(H3PeerSettings); ok {
+			pcap := __xar_v.Qcap
+			_ = pcap
+			pblk := __xar_v.Qblocked
+			_ = pblk
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackOnSettings(c, qctx, pcap, pblk),
+			)
+		}
+		if __xar_v, ok := __xar_m.(H3QpackEncBytes); ok {
+			chunk := __xar_v.Data
+			_ = chunk
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnEnc(c, qctx, chunk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackDecBytes); ok {
+			chunk := __xar_v.Data
+			_ = chunk
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnDec(c, qctx, chunk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackEncReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			sid := __xar_v.Sid
+			_ = sid
+			fields := __xar_v.Fields
+			_ = fields
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackDoEnc(c, qctx, reply, rtag, sid, fields),
+			)
+		}
+		if __xar_v, ok := __xar_m.(H3QpackDecReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			sid := __xar_v.Sid
+			_ = sid
+			blk := __xar_v.Blk
+			_ = blk
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackDoDec(c, qctx, reply, rtag, sid, blk),
+			)
+		}
+		if __xar_v, ok := __xar_m.(H3QpackCancel); ok {
+			sid := __xar_v.Sid
+			_ = sid
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				active,
+				maxBidi,
+				claimed,
+				bud,
+				h3QpackCancelSid(c, qctx, sid),
 			)
 		}
 		if __xar_v, ok := __xar_m.(H3Charge); ok {
@@ -2383,7 +2589,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			if (n > 0) {
 				send(reply, H3Ok{Tag: rtag, V: alHead(r)})
 			}
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, alTail(r))
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, alTail(r), qctx)
 		}
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("down")) &&
@@ -2393,10 +2599,37 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			_ = p
 			reason := alHead(alTail(alTail(__xar_m)))
 			_ = reason
-			if (alHas(active, p) && (!(alEq(reason, alSym("normal"))))) {
-				q.quicStreamReset(c, active[p], 258)
-			}
-			return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p))
+			qctx2 := func() any {
+				if alHas(active, p) {
+					asid := active[p]
+					if (!(alEq(reason, alSym("normal")))) {
+						q.quicStreamReset(c, asid, 258)
+						return h3QpackCancelSid(c, qctx, asid)
+					} else if (h3qpackctxBlocked(qctx) == nil) {
+						return qctx
+					} else {
+						r := dropBlockedSid(h3qpackctxBlocked(qctx), asid, nil, nil)
+						if alTruthy(alTail(r)) {
+							return h3QpackCancelSid(c, qctx, asid)
+						} else {
+							return qctx
+						}
+					}
+				} else {
+					return qctx
+				}
+			}()
+			return serverConn(
+				c,
+				handler,
+				ctlSid,
+				tag,
+				untrack(active, p),
+				maxBidi,
+				claimed,
+				budgetDrop(bud, p),
+				qctx2,
+			)
 		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
@@ -2410,25 +2643,36 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			return alSym("stopped")
 		}
 		if _, ok := __xar_m.(H3GoawaySeen); ok {
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud)
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx)
 		}
 		panic("non-exhaustive")
 	}
 }
 
-// Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
+// Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve.
 // local
 // !caps: (!io !actors !e)
-func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response, cap_2 int64) AlSym {
+func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response, cap_2 int64, qcap int64, qblk int64) AlSym {
 	ctl := q.quicOpenStream(c, nil)
 	tag := sysTimeNs()
 	if (ctl < 0) {
 		q.quicClose(c, 259, "cannot open control stream")
 		return alSym("error")
 	} else {
-		q.quicStreamSend(c, ctl, controlPreface(), nil)
-		q.quicAcceptStreamAsync(c, tag, 1000)
-		return serverConn(c, handler, ctl, tag, map[any]any{}, -1, nil, makeH3budget(cap_2, 0, map[any]any{}))
+		qs := openQpackStreams(c, qcap)
+		q.quicStreamSend(c, ctl, controlPreface(qcap, qblk), nil)
+		q.quicAcceptStreamDataAsync(c, tag, 1000)
+		return serverConn(
+			c,
+			handler,
+			ctl,
+			tag,
+			map[any]any{},
+			-1,
+			nil,
+			makeH3budget(cap_2, 0, map[any]any{}),
+			h3QpackNew(qcap, qblk, alHead(qs), alTail(qs)),
+		)
 	}
 }
 
@@ -2489,14 +2733,13 @@ func removePid(ps []AlPid[H3Ctl], p AlPid[H3Ctl], acc []AlPid[H3Ctl]) []AlPid[H3
 	}
 }
 
-// Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
-// until stopped.
+// Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
 // local
 // !caps: (!io !actors !e)
-func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, conns []AlPid[H3Ctl], cap_2 int64) AlSym {
+func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, conns []AlPid[H3Ctl], cap_2 int64, qcap int64, qblk int64) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
-		return acceptor(l, handler, tag, conns, cap_2)
+		return acceptor(l, handler, tag, conns, cap_2, qcap, qblk)
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if false {
@@ -2507,14 +2750,14 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 					qc := q.makeQuicconn(p, nil)
 					cp := spawn(
 						func() any {
-							return serverConnStart(qc, handler, cap_2)
+							return serverConnStart(qc, handler, cap_2, qcap, qblk)
 						},
 						nil,
 					)
 					monitor(cp)
-					return acceptor(l, handler, ntag, alCons(cp, conns), cap_2)
+					return acceptor(l, handler, ntag, alCons(cp, conns), cap_2, qcap, qblk)
 				} else {
-					return acceptor(l, handler, ntag, conns, cap_2)
+					return acceptor(l, handler, ntag, conns, cap_2, qcap, qblk)
 				}
 			}
 		}
@@ -2524,7 +2767,7 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 			p := alHead(alTail(__xar_m))
 			_ = p
-			return acceptor(l, handler, tag, removePid(conns, p, nil), cap_2)
+			return acceptor(l, handler, tag, removePid(conns, p, nil), cap_2, qcap, qblk)
 		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
@@ -2544,13 +2787,29 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 	}
 }
 
-// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
-// max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
-// H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
+// Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits.
 // !caps: (!io !actors !fs-ro !e)
-func acrH3StartOpts(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response, maxBuffered int64) *H3Server {
+func acrH3StartQpack(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response, maxBuffered int64, qpackCap int64, qpackBlocked int64) *H3Server {
 	l := q.quicListen(host, port, cfg)
 	cap_2 := func() any { if (maxBuffered < 0) { return 0 }; return maxBuffered }()
+	qc := func() any {
+		if (qpackCap < 0) {
+			return 0
+		} else if (qpackCap > 65536) {
+			return 65536
+		} else {
+			return qpackCap
+		}
+	}()
+	qb := func() any {
+		if (qpackBlocked < 0) {
+			return 0
+		} else if (qpackBlocked > 1024) {
+			return 1024
+		} else {
+			return qpackBlocked
+		}
+	}()
 	if (l == nil) {
 		return nil
 	} else {
@@ -2558,12 +2817,18 @@ func acrH3StartOpts(host string, port int64, cfg q.Quicconfig, handler func(H3Re
 			func() any {
 				tag := sysTimeNs()
 				q.quicAcceptAsync(l, tag, 1000)
-				return acceptor(l, handler, tag, nil, cap_2)
+				return acceptor(l, handler, tag, nil, cap_2, qc, qb)
 			},
 			nil,
 		)
 		return makeH3server(l, p, q.quicListenerPort(l))
 	}
+}
+
+// Start an HTTP/3 server on host:port with max-buffered request-body budget and static QPACK (cap=0).
+// !caps: (!io !actors !fs-ro !e)
+func acrH3StartOpts(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response, maxBuffered int64) *H3Server {
+	return acrH3StartQpack(host, port, cfg, handler, maxBuffered, 0, 0)
 }
 
 // Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
@@ -2599,17 +2864,15 @@ func acrH3Stop(s H3Server) bool {
 	}
 }
 
-// Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
-// H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
-// GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
-// of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
+// Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
+// drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
 // local
 // !caps: (!io !actors)
-func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
+func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64, qctx H3QpackCtx) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
 		if alTruthy(connOpen(c)) {
-			return clientCtl(c, tag, goaway, claimed)
+			return clientCtl(c, tag, goaway, claimed, qctx)
 		} else {
 			return clientCtlClosed(goaway)
 		}
@@ -2644,7 +2907,7 @@ func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
 						)
 					}
 					q.quicAcceptStreamAsync(c, ntag, 1000)
-					return clientCtl(c, ntag, goaway, claimed)
+					return clientCtl(c, ntag, goaway, claimed, qctx)
 				}
 			}
 		}
@@ -2662,16 +2925,73 @@ func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
 				tag,
 				goaway,
 				func() any { if (code == 0) { return alCons(ty, claimed) }; return claimed }(),
+				qctx,
 			)
+		}
+		if __xar_v, ok := __xar_m.(H3PeerSettings); ok {
+			pcap := __xar_v.Qcap
+			_ = pcap
+			pblk := __xar_v.Qblocked
+			_ = pblk
+			return clientCtl(c, tag, goaway, claimed, h3QpackOnSettings(c, qctx, pcap, pblk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackEncBytes); ok {
+			chunk := __xar_v.Data
+			_ = chunk
+			return clientCtl(c, tag, goaway, claimed, h3QpackOnEnc(c, qctx, chunk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackDecBytes); ok {
+			chunk := __xar_v.Data
+			_ = chunk
+			return clientCtl(c, tag, goaway, claimed, h3QpackOnDec(c, qctx, chunk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackEncReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			sid := __xar_v.Sid
+			_ = sid
+			fields := __xar_v.Fields
+			_ = fields
+			return clientCtl(c, tag, goaway, claimed, h3QpackDoEnc(c, qctx, reply, rtag, sid, fields))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackDecReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			sid := __xar_v.Sid
+			_ = sid
+			blk := __xar_v.Blk
+			_ = blk
+			return clientCtl(c, tag, goaway, claimed, h3QpackDoDec(c, qctx, reply, rtag, sid, blk))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackCancel); ok {
+			sid := __xar_v.Sid
+			_ = sid
+			return clientCtl(c, tag, goaway, claimed, h3QpackCancelSid(c, qctx, sid))
+		}
+		if __xar_v, ok := __xar_m.(H3QpackStats); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			send(
+				reply,
+				H3Pair{Tag: rtag, A: qp.qpacktableInsertCount(h3qpackctxEncTbl(qctx)), B: qp.qpacktableInsertCount(h3qpackctxDecTbl(qctx))},
+			)
+			return clientCtl(c, tag, goaway, claimed, qctx)
 		}
 		if __xar_v, ok := __xar_m.(H3GoawaySeen); ok {
 			id := __xar_v.Id
 			_ = id
 			if ((goaway >= 0) && (id > goaway)) {
 				q.quicClose(c, 264, "GOAWAY id increased")
-				return clientCtl(c, tag, goaway, claimed)
+				return clientCtl(c, tag, goaway, claimed, qctx)
 			} else {
-				return clientCtl(c, tag, id, claimed)
+				q.quicSetGoaway(c, id)
+				return clientCtl(c, tag, id, claimed, qctx)
 			}
 		}
 		if __xar_v, ok := __xar_m.(H3Query); ok {
@@ -2680,7 +3000,7 @@ func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
 			rtag := __xar_v.Tag
 			_ = rtag
 			send(reply, H3Ok{Tag: rtag, V: goaway})
-			return clientCtl(c, tag, goaway, claimed)
+			return clientCtl(c, tag, goaway, claimed, qctx)
 		}
 		if __xar_v, ok := __xar_m.(H3Polling); ok {
 			reply := __xar_v.Reply
@@ -2688,7 +3008,7 @@ func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
 			rtag := __xar_v.Tag
 			_ = rtag
 			send(reply, H3Ok{Tag: rtag, V: 1})
-			return clientCtl(c, tag, goaway, claimed)
+			return clientCtl(c, tag, goaway, claimed, qctx)
 		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
@@ -2702,8 +3022,7 @@ func clientCtl(c q.Quicconn, tag int64, goaway int64, claimed []int64) AlSym {
 	}
 }
 
-// Client helper after the QUIC connection closed: answer queries without polling the connection and
-// exit on H3Stop or after 60 s without messages.
+// Client helper after the QUIC connection closed: answer queries without polling the connection.
 // local
 // !caps: !actors
 func clientCtlClosed(goaway int64) AlSym {
@@ -2741,6 +3060,35 @@ func clientCtlClosed(goaway int64) AlSym {
 			send(reply, H3Ok{Tag: rtag, V: 0})
 			return clientCtlClosed(goaway)
 		}
+		if __xar_v, ok := __xar_m.(H3QpackStats); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			send(reply, H3Pair{Tag: rtag, A: 0, B: 0})
+			return clientCtlClosed(goaway)
+		}
+		if __xar_v, ok := __xar_m.(H3QpackDecReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			send(reply, H3DecReply{Tag: rtag, Fields: nil, Err: 512})
+			return clientCtlClosed(goaway)
+		}
+		if __xar_v, ok := __xar_m.(H3QpackEncReq); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			fields := __xar_v.Fields
+			_ = fields
+			send(reply, H3EncReply{Tag: rtag, Blk: qpackEncodeFieldSection(fields)})
+			return clientCtlClosed(goaway)
+		}
+		if _, ok := __xar_m.(H3QpackCancel); ok {
+			return clientCtlClosed(goaway)
+		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
 			_ = reply
@@ -2753,29 +3101,80 @@ func clientCtlClosed(goaway int64) AlSym {
 	}
 }
 
-// Connect to an HTTP/3 server: QUIC handshake (ALPN from cfg), control stream with SETTINGS.
+// Connect to an HTTP/3 server with explicit RFC 9204 QPACK dynamic table capacity and blocked-stream cap.
 // !caps: (!io !actors !fs-ro)
-func acrH3Connect(host string, port int64, cfg q.Quicconfig, tmo int64) *H3Client {
+func acrH3ConnectQpack(host string, port int64, cfg q.Quicconfig, tmo int64, qpackCap int64, qpackBlocked int64) *H3Client {
 	c := q.quicConnect(host, port, cfg, tmo)
+	qc := func() any {
+		if (qpackCap < 0) {
+			return 0
+		} else if (qpackCap > 65536) {
+			return 65536
+		} else {
+			return qpackCap
+		}
+	}()
+	qb := func() any {
+		if (qpackBlocked < 0) {
+			return 0
+		} else if (qpackBlocked > 1024) {
+			return 1024
+		} else {
+			return qpackBlocked
+		}
+	}()
 	if (c == nil) {
 		return nil
 	} else {
 		ctl := q.quicOpenStream(c, nil)
-		if ((ctl < 0) || (!(alTruthy(q.quicStreamSend(c, ctl, controlPreface(), nil))))) {
+		if ((ctl < 0) || (!(alTruthy(q.quicStreamSend(c, ctl, controlPreface(qc, qb), nil))))) {
 			q.quicClose(c, 258, "control stream")
 			return nil
 		} else {
+			qs := openQpackStreams(c, qc)
+			qctx := h3QpackNew(qc, qb, alHead(qs), alTail(qs))
 			p := spawn(
 				func() any {
 					tag := sysTimeNs()
 					monitor(q.quicconnPid(c))
 					q.quicAcceptStreamAsync(c, tag, 1000)
-					return clientCtl(c, tag, -1, nil)
+					return clientCtl(c, tag, -1, nil, qctx)
 				},
 				nil,
 			)
-			return makeH3client(c, ctl, p, host)
+			return makeH3client(c, ctl, p, host, (qc > 0))
 		}
+	}
+}
+
+// Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0).
+// !caps: (!io !actors !fs-ro)
+func acrH3Connect(host string, port int64, cfg q.Quicconfig, tmo int64) *H3Client {
+	return acrH3ConnectQpack(host, port, cfg, tmo, 0, 0)
+}
+
+// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
+// !caps: (!io !actors)
+func acrH3QpackStats(cl H3Client) struct{ Head int64; Tail int64 } {
+	tag := sysTimeNs()
+	send(h3clientCtl(cl), H3QpackStats{Reply: self(), Tag: tag})
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3Pair); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			a := __xar_v.A
+			_ = a
+			b := __xar_v.B
+			_ = b
+			if (tg == tag) {
+				return struct{ Head int64; Tail int64 }{Head: a, Tail: b}
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
@@ -2826,31 +3225,39 @@ func acrH3ClientPolling(cl H3Client) int64 {
 	}
 }
 
-// Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-// Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
-// appear on a request stream also closes the connection with its H3 error code.
+// Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
+// stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
 // !caps: (!io !actors)
 func acrH3Request(cl H3Client, method string, path string, headers []struct{ Head string; Tail string }, body string, tmo int64) *H3Response {
-	if (acrH3Goaway(cl) >= 0) {
-		return nil
-	} else {
-		c := h3clientConn(cl)
-		sid := q.quicOpenStream(c, true)
-		fields := append(
-			[]any{
-				alCons(":method", method),
-				alCons(":scheme", "https"),
-				alCons(":authority", h3clientHost(cl)),
-				alCons(":path", path),
-			},
-			userHeaders(lowerHeaders(headers, nil), nil),
-			func() any { if (alLen(body) > 0) { return []any{alCons("content-length", alStr(alLen(body)))} }; return nil }(),
-		)
+	c := h3clientConn(cl)
+	qon := h3clientQpack(cl)
+	base := []any{
+		alCons(":method", method),
+		alCons(":scheme", "https"),
+		alCons(":authority", h3clientHost(cl)),
+		alCons(":path", path),
+	}
+	tail := func() any { if (alLen(body) > 0) { return []any{alCons("content-length", alStr(alLen(body)))} }; return nil }()
+	fields := func() any { if (headers == nil) { return func() any { if (tail == nil) { return base }; return append(base, tail) }() }; return append(base, userHeaders(lowerHeaders(headers, nil), nil), tail) }()
+	deadline := alWrap((sysTimeNs() + alWrap((tmo * 1000000))))
+	if (!alTruthy(qon)) {
 		wire := h3EncodeFrames(alCons(H3Headers{Block: qpackEncodeFieldSection(fields)}, dataFrames(body, 0, nil)))
-		if ((sid < 0) || (!(alTruthy(q.quicStreamSend(c, sid, wire, true))))) {
+		r0 := q.quicStreamRpc(c, wire, tmo)
+		if (r0 == nil) {
 			return nil
 		} else {
-			resp := readToFin(c, sid, nil, 0, 67108864, alWrap((sysTimeNs() + alWrap((tmo * 1000000)))))
+			sid := alHead(r0)
+			first := alHead(alTail(r0))
+			fin := alTail(alTail(r0))
+			resp := func() any {
+				if alTruthy(fin) {
+					return first
+				} else if (alLen(first) > 67108864) {
+					return nil
+				} else {
+					return readToFin(c, sid, []any{first}, alLen(first), 67108864, deadline)
+				}
+			}()
 			code := func() any { if (resp == nil) { return 0 }; return requestFrameCode(resp, 0, true) }()
 			if (resp == nil) {
 				return nil
@@ -2858,7 +3265,35 @@ func acrH3Request(cl H3Client, method string, path string, headers []struct{ Hea
 				q.quicClose(c, code, "frame not allowed on request stream")
 				return nil
 			} else {
-				return h3ParseResponse(resp, alEqual(method, "HEAD"))
+				return parseResponseOpt(resp, sid, h3clientCtl(cl), alEqual(method, "HEAD"), nil)
+			}
+		}
+	} else if (acrH3Goaway(cl) >= 0) {
+		return nil
+	} else {
+		sid := q.quicOpenStream(c, true)
+		if (sid < 0) {
+			return nil
+		} else {
+			hblk := qpackRpcEnc(h3clientCtl(cl), sid, fields)
+			wire := h3EncodeFrames(alCons(H3Headers{Block: hblk}, dataFrames(body, 0, nil)))
+			_s := q.quicStreamSendAsync(c, sid, wire, true)
+			resp := readToFin(c, sid, nil, 0, 67108864, deadline)
+			code := func() any { if (resp == nil) { return 0 }; return requestFrameCode(resp, 0, true) }()
+			if (resp == nil) {
+				send(h3clientCtl(cl), H3QpackCancel{Sid: sid})
+				return nil
+			} else if (code > 0) {
+				q.quicClose(c, code, "frame not allowed on request stream")
+				return nil
+			} else {
+				pr := parseResponseOpt(resp, sid, h3clientCtl(cl), alEqual(method, "HEAD"), true)
+				if (pr == nil) {
+					send(h3clientCtl(cl), H3QpackCancel{Sid: sid})
+					return nil
+				} else {
+					return pr
+				}
 			}
 		}
 	}

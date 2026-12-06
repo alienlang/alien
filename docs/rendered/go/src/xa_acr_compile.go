@@ -2032,7 +2032,7 @@ func xaAcrLibFreeRoutines() any {
 							[]any{
 								alSym("if"),
 								[]any{alSym("!="), alSym("up"), 0},
-								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("up"), 65536},
+								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("up"), 69632},
 							},
 						},
 						[]any{alSym("set!"), alSym("us"), []any{alSym("+"), alSym("us"), 1}},

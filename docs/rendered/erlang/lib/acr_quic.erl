@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 197 fns, 16 structs | 54 effectful]
+% [Alien pure view (erlang) | 200 fns, 16 structs | 65 effectful]
 % effects: spawn=6
 -module(acr_quic).
--export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_derive_aes128_keys/1, quic_derive_keys_for/2, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_debug_mig/3, quic_listen_cipher/4, quic_listen_no_mig/3, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect_cipher/5, quic_connect/4, quic_migrate/1, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
+-export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_derive_aes128_keys/1, quic_derive_keys_for/2, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quicconfig_max_dgram/1, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_config_with_max_datagram/2, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_debug_mig/3, quic_debug_ku/9, quic_listen_cipher/4, quic_listen_no_mig/3, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect_cipher/5, quic_connect/4, quic_migrate/1, quic_open_stream/2, quic_stream_send/4, quic_stream_send_async/4, quic_open_send/4, quic_stream_rpc/3, quic_set_goaway/2, quic_key_update/1, quic_key_phase/1, quic_gso_stats/1, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream_data_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
 
 %% Packet protection material for one direction of one packet number space ("" key = absent).
 -record(qkeys, {key, iv, hp}).
@@ -13,8 +13,8 @@
 -record(qpacket, {pn, payload, first}).
 
 %% Endpoint configuration: Ed25519 seed (server), server public key (server) or pinned key (client,
-%% "" accepts any key that proves possession), ALPN, simulated loss (drop every Nth outbound 1-RTT
-%% ack-eliciting packet, 0 = off), idle timeout, flow control windows and the peer stream limit.
+%% "" accepts any key that proves possession), ALPN, simulated loss, idle timeout, flow control
+%% windows and peer stream limit (high bits 30..40 of max-streams store optional max-dgram 1200..1452).
 -record(quicconfig, {seed, pub, alpn, drop_every, idle_ms, max_data, max_stream_data, max_streams}).
 
 %% Server Ed25519 identity: 32-byte private seed and raw public key.
@@ -34,13 +34,13 @@
 %% stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 -record(qspace, {next_pn, largest_rx, rx_ranges, rx_floor, ack_pending, largest_acked, sent, pending, crypto_tx, crypto_rx, crypto_rx_off, crypto_buf, tx, rx}).
 
-%% A blocked API call waiting for data, a peer stream or handshake completion.
--record(qpend, {reply, tag, sid, deadline}).
+%% A blocked API call waiting for data (rpc t sends QRRpc with sid), a peer stream or handshake completion.
+-record(qpend, {reply, tag, sid, deadline, rpc}).
 
 %% Complete connection actor state; born, rx-bytes, tx-bytes and validated drive the server
 %% handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit, and path-resps counts
 %% queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
--record(qconn, {client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd}).
+-record(qconn, {client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, gso, app_goaway}).
 
 %% Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
 -record(rdres, {c, status, data, fin}).
@@ -54,11 +54,11 @@
 %% -type qframe() :: {fpadding, integer()} | {fping} | {fack, integer(), list({integer(), integer()})} | {fresetstream, integer(), integer(), integer()} | {fstopsending, integer(), integer()} | {fcrypto, integer(), string()} | {fnewtoken, string()} | {fstream, integer(), integer(), string(), boolean()} | {fmaxdata, integer()} | {fmaxstreamdata, integer(), integer()} | {fmaxstreams, boolean(), integer()} | {fblocked, integer(), integer(), integer()} | {fnewconnid, integer(), integer(), string(), string()} | {fretireconnid, integer()} | {fpathchallenge, string()} | {fpathresponse, string()} | {fconnclose, boolean(), integer(), integer(), string()} | {fhandshakedone}.
 
 %% Mailbox protocol of the QUIC endpoint (listener) and connection actors.
-%% -type qmsg() :: {qdgram, string(), string(), integer()} | {qdgrams, list({string(), {string(), list(integer())}})} | {qopen, pid(), integer(), boolean()} | {qsend, pid(), integer(), integer(), string(), boolean()} | {qrecv, pid(), integer(), integer(), integer()} | {qreset, pid(), integer(), integer(), integer()} | {qacceptstream, pid(), integer(), integer()} | {qwaitready, pid(), integer(), integer()} | {qclose, pid(), integer(), integer(), string()} | {qmigrate, pid(), integer()} | {qinfo, pid(), integer()} | {qconnup, pid()} | {qconndown, list(string())} | {qregcids, pid(), list(string())} | {qaccept, pid(), integer(), integer()} | {qstop, pid(), integer()}.
+%% -type qmsg() :: {qdgram, string(), string(), integer()} | {qdgrams, list({string(), {string(), list(integer())}})} | {qopen, pid(), integer(), boolean()} | {qsend, pid(), integer(), integer(), string(), boolean()} | {qsendasync, integer(), string(), boolean()} | {qsendpart, integer(), string()} | {qopensend, pid(), integer(), boolean(), string(), boolean()} | {qopenbuf, pid(), integer(), string()} | {qsendrecv, pid(), integer(), integer(), string(), integer()} | {qopensendrecv, pid(), integer(), string(), integer()} | {qsetgoaway, pid(), integer(), integer()} | {qrecv, pid(), integer(), integer(), integer()} | {qreset, pid(), integer(), integer(), integer()} | {qacceptstream, pid(), integer(), integer()} | {qacceptstreamdata, pid(), integer(), integer()} | {qwaitready, pid(), integer(), integer()} | {qclose, pid(), integer(), integer(), string()} | {qmigrate, pid(), integer()} | {qkeyupdate, pid(), integer()} | {qkuinfo, pid(), integer()} | {qgsoinfo, pid(), integer()} | {qinfo, pid(), integer()} | {qconnup, pid()} | {qconndown, list(string())} | {qregcids, pid(), list(string())} | {qaccept, pid(), integer(), integer()} | {qstop, pid(), integer()}.
 
 %% Replies to API callers, correlated by the caller's tag. QRData: ok nil means error/reset/closed,
 %% ok t with empty data and fin nil means the receive timed out.
-%% -type qreply() :: {qrbool, integer(), boolean()} | {qrint, integer(), integer()} | {qrdata, integer(), string(), boolean(), boolean()} | {qrconn, integer(), pid() | nil} | {qrinfo, integer(), quicstats()}.
+%% -type qreply() :: {qrbool, integer(), boolean()} | {qrint, integer(), integer()} | {qrdata, integer(), string(), boolean(), boolean()} | {qrconn, integer(), pid() | nil} | {qrinfo, integer(), quicstats()} | {qrpair, integer(), integer(), integer()} | {qrrpc, integer(), integer(), string(), boolean(), boolean()}.
 
 % module acr_quic
 
@@ -158,10 +158,16 @@ enc_frames_loop(Fs, Acc) ->
         false -> enc_frames_loop(al_cdr(Fs), al_cons(quic_encode_frame(al_car(Fs)), Acc))
     end.
 
-%% Concatenated wire encoding of a frame list (a packet payload).
+%% Concatenated wire encoding of a frame list (fast path for single-frame packets).
 % -spec quic_encode_frames(list(qframe())) -> string().
 quic_encode_frames(Fs) ->
-    enc_frames_loop(Fs, nil).
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> "";
+        false -> case al_null(al_cdr(Fs)) of
+            true -> quic_encode_frame(al_car(Fs));
+            false -> enc_frames_loop(Fs, nil)
+        end
+    end.
 
 %% Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03).
 % local
@@ -180,10 +186,7 @@ dec_stream(S, P, End, Ft) ->
     R = dec_stream_raw(S, P, End, Ft),
     case (R =:= nil orelse R =:= []) of
         true -> nil;
-        false ->
-            Meta = al_car(al_car(R)),
-            Body = al_cdr(al_car(R)),
-            al_cons({fstream, al_car(Meta), al_cdr(Meta), al_car(Body), al_cdr(Body)}, al_cdr(R))
+        false -> al_cons({fstream, al_car(al_car(al_car(R))), al_cdr(al_car(al_car(R))), al_car(al_cdr(al_car(R))), al_cdr(al_cdr(al_car(R)))}, al_cdr(R))
     end.
 
 %% Decode a CONNECTION_CLOSE body (transport 0x1c carries the offending frame type).
@@ -193,9 +196,7 @@ dec_close(S, P, End, App) ->
     R = dec_close_raw(S, P, End, App),
     case (R =:= nil orelse R =:= []) of
         true -> nil;
-        false ->
-            Meta = al_car(al_car(R)),
-            al_cons({fconnclose, App, al_car(Meta), al_cdr(Meta), al_cdr(al_car(R))}, al_cdr(R))
+        false -> al_cons({fconnclose, App, al_car(al_car(al_car(R))), al_cdr(al_car(al_car(R))), al_cdr(al_car(R))}, al_cdr(R))
     end.
 
 %% Decode a frame whose body is n varints, building it with mk.
@@ -409,34 +410,23 @@ keys_ok(K) ->
 %% Derive ChaCha20-Poly1305 packet keys from a traffic secret with the RFC 9001 labels.
 % -spec quic_derive_keys(string()) -> qkeys().
 quic_derive_keys(Secret) ->
-    make_qkeys(
-        acr_tls:hkdf_expand_label(Secret, "quic key", "", 32),
-        acr_tls:hkdf_expand_label(Secret, "quic iv", "", 12),
-        acr_tls:hkdf_expand_label(Secret, "quic hp", "", 32)
-    ).
+    quic_derive_keys_for(acr_quic_crypto:cipher_chacha20_poly1305(), Secret).
 
 %% Derive RFC 9001 AES-128-GCM packet keys (16-byte key/hp, 12-byte iv) for Initial and TLS_AES_128_GCM_SHA256.
 % -spec quic_derive_aes128_keys(string()) -> qkeys().
 quic_derive_aes128_keys(Secret) ->
-    make_qkeys(
-        acr_tls:hkdf_expand_label(Secret, "quic key", "", 16),
-        acr_tls:hkdf_expand_label(Secret, "quic iv", "", 12),
-        acr_tls:hkdf_expand_label(Secret, "quic hp", "", 16)
-    ).
+    quic_derive_keys_for(acr_quic_crypto:cipher_aes_128_gcm(), Secret).
 
 %% Derive packet keys matching the negotiated TLS 1.3 cipher suite (0x1301 AES-128-GCM or 0x1303 ChaCha20).
 % -spec quic_derive_keys_for(integer(), string()) -> qkeys().
 quic_derive_keys_for(Cipher, Secret) ->
-    case (Cipher =:= acr_quic_crypto:cipher_chacha20_poly1305()) of
-        true -> quic_derive_keys(Secret);
-        false -> quic_derive_aes128_keys(Secret)
-    end.
+    Ks = acr_quic_crypto:quic_packet_keys(Cipher, Secret),
+    make_qkeys(al_nth(0, Ks), al_nth(1, Ks), al_nth(2, Ks)).
 
 %% RFC 9001 Section 5.2 Initial secrets (client . server) for the client's original DCID.
 % -spec quic_initial_secrets(string()) -> {string(), string()}.
 quic_initial_secrets(Odcid) ->
-    Init = acr_tls:hkdf_extract(hexc("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), Odcid),
-    al_cons(acr_tls:hkdf_expand_label(Init, "client in", "", 32), acr_tls:hkdf_expand_label(Init, "server in", "", 32)).
+    acr_quic_tx:initial_secrets_raw(Odcid).
 
 %% Build a protected 1-RTT short header packet (spin and key phase bits zero).
 % -spec quic_protect_short(string(), integer(), integer(), string(), qkeys()) -> string().
@@ -543,6 +533,28 @@ quicconfig_with_max_stream_data(Rec, Val) -> Rec#quicconfig{max_stream_data = Va
 quicconfig_max_streams(#quicconfig{max_streams = Val}) -> Val.
 quicconfig_with_max_streams(Rec, Val) -> Rec#quicconfig{max_streams = Val}.
 
+%% Unpacked peer stream limit from QuicConfig, clamped safely below 2^30 (0..1073741823).
+% local
+% -spec cfg_max_streams(quicconfig()) -> integer().
+cfg_max_streams(C) ->
+    V = quicconfig_max_streams(C),
+    case (V >= 0) of
+        true -> imin(1073741823, V);
+        false -> case ((V =< -1288490188800) andalso (V >= -1560146870271)) of
+            true -> (al_wrap((0 - V)) band 1073741823);
+            false -> 0
+        end
+    end.
+
+%% Configured maximum 1-RTT UDP datagram size (1200..1452 bytes; defaults to RFC 9000 Section 14 safe 1200).
+% -spec quicconfig_max_dgram(quicconfig()) -> integer().
+quicconfig_max_dgram(C) ->
+    V = quicconfig_max_streams(C),
+    case ((V =< -1288490188800) andalso (V >= -1560146870271)) of
+        true -> (al_wrap((0 - V)) bsr 30);
+        false -> 1200
+    end.
+
 make_quicidentity(Seed, Pub) -> #quicidentity{seed = Seed, pub = Pub}.
 quicidentity_p(X) -> is_record(X, quicidentity).
 quicidentity_seed(#quicidentity{seed = Val}) -> Val.
@@ -628,6 +640,14 @@ quic_config_with_drop(C, N) ->
 quic_config_with_windows(C, MaxData, MaxStreamData) ->
     quicconfig_with_max_stream_data(quicconfig_with_max_data(C, MaxData), MaxStreamData).
 
+%% Opt into a larger validated 1-RTT datagram size (clamped to 1200..1452 bytes).
+% -spec quic_config_with_max_datagram(quicconfig(), integer()) -> quicconfig().
+quic_config_with_max_datagram(C, N) ->
+    quicconfig_with_max_streams(
+        C,
+        al_wrap((0 - (cfg_max_streams(C) bor al_wrap((imax(1200, imin(1452, N)) bsl 30)))))
+    ).
+
 make_qspace(NextPn, LargestRx, RxRanges, RxFloor, AckPending, LargestAcked, Sent, Pending, CryptoTx, CryptoRx, CryptoRxOff, CryptoBuf, Tx, Rx) -> #qspace{next_pn = NextPn, largest_rx = LargestRx, rx_ranges = RxRanges, rx_floor = RxFloor, ack_pending = AckPending, largest_acked = LargestAcked, sent = Sent, pending = Pending, crypto_tx = CryptoTx, crypto_rx = CryptoRx, crypto_rx_off = CryptoRxOff, crypto_buf = CryptoBuf, tx = Tx, rx = Rx}.
 qspace_p(X) -> is_record(X, qspace).
 qspace_next_pn(#qspace{next_pn = Val}) -> Val.
@@ -659,7 +679,7 @@ qspace_with_tx(Rec, Val) -> Rec#qspace{tx = Val}.
 qspace_rx(#qspace{rx = Val}) -> Val.
 qspace_with_rx(Rec, Val) -> Rec#qspace{rx = Val}.
 
-make_qpend(Reply, Tag, Sid, Deadline) -> #qpend{reply = Reply, tag = Tag, sid = Sid, deadline = Deadline}.
+make_qpend(Reply, Tag, Sid, Deadline, Rpc) -> #qpend{reply = Reply, tag = Tag, sid = Sid, deadline = Deadline, rpc = Rpc}.
 qpend_p(X) -> is_record(X, qpend).
 qpend_reply(#qpend{reply = Val}) -> Val.
 qpend_with_reply(Rec, Val) -> Rec#qpend{reply = Val}.
@@ -669,8 +689,10 @@ qpend_sid(#qpend{sid = Val}) -> Val.
 qpend_with_sid(Rec, Val) -> Rec#qpend{sid = Val}.
 qpend_deadline(#qpend{deadline = Val}) -> Val.
 qpend_with_deadline(Rec, Val) -> Rec#qpend{deadline = Val}.
+qpend_rpc(#qpend{rpc = Val}) -> Val.
+qpend_with_rpc(Rec, Val) -> Rec#qpend{rpc = Val}.
 
-make_qconn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, State, Sp0, Sp1, Sp2, Streams, Sendq, NewStreams, Flow, Cc, Cnt, Hs, Reads, Accepts, Readys, Endpoint, Early, LastRx, ErrCode, ErrReason, PeerCode, LocalCode, CloseReq, CloseCode, CloseReason, CloseDgram, CloseResends, CloseDue, Linger, Discard, Announced, Born, RxBytes, TxBytes, Validated, PathResps, Path, Cids, Rd) -> #qconn{client = Client, fd = Fd, ip = Ip, port = Port, dcid = Dcid, scid = Scid, odcid = Odcid, cfg = Cfg, state = State, sp0 = Sp0, sp1 = Sp1, sp2 = Sp2, streams = Streams, sendq = Sendq, new_streams = NewStreams, flow = Flow, cc = Cc, cnt = Cnt, hs = Hs, reads = Reads, accepts = Accepts, readys = Readys, endpoint = Endpoint, early = Early, last_rx = LastRx, err_code = ErrCode, err_reason = ErrReason, peer_code = PeerCode, local_code = LocalCode, close_req = CloseReq, close_code = CloseCode, close_reason = CloseReason, close_dgram = CloseDgram, close_resends = CloseResends, close_due = CloseDue, linger = Linger, discard = Discard, announced = Announced, born = Born, rx_bytes = RxBytes, tx_bytes = TxBytes, validated = Validated, path_resps = PathResps, path = Path, cids = Cids, rd = Rd}.
+make_qconn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, State, Sp0, Sp1, Sp2, Streams, Sendq, NewStreams, Flow, Cc, Cnt, Hs, Reads, Accepts, Readys, Endpoint, Early, LastRx, ErrCode, ErrReason, PeerCode, LocalCode, CloseReq, CloseCode, CloseReason, CloseDgram, CloseResends, CloseDue, Linger, Discard, Announced, Born, RxBytes, TxBytes, Validated, PathResps, Path, Cids, Rd, Ku, Gso, AppGoaway) -> #qconn{client = Client, fd = Fd, ip = Ip, port = Port, dcid = Dcid, scid = Scid, odcid = Odcid, cfg = Cfg, state = State, sp0 = Sp0, sp1 = Sp1, sp2 = Sp2, streams = Streams, sendq = Sendq, new_streams = NewStreams, flow = Flow, cc = Cc, cnt = Cnt, hs = Hs, reads = Reads, accepts = Accepts, readys = Readys, endpoint = Endpoint, early = Early, last_rx = LastRx, err_code = ErrCode, err_reason = ErrReason, peer_code = PeerCode, local_code = LocalCode, close_req = CloseReq, close_code = CloseCode, close_reason = CloseReason, close_dgram = CloseDgram, close_resends = CloseResends, close_due = CloseDue, linger = Linger, discard = Discard, announced = Announced, born = Born, rx_bytes = RxBytes, tx_bytes = TxBytes, validated = Validated, path_resps = PathResps, path = Path, cids = Cids, rd = Rd, ku = Ku, gso = Gso, app_goaway = AppGoaway}.
 qconn_p(X) -> is_record(X, qconn).
 qconn_client(#qconn{client = Val}) -> Val.
 qconn_with_client(Rec, Val) -> Rec#qconn{client = Val}.
@@ -764,6 +786,12 @@ qconn_cids(#qconn{cids = Val}) -> Val.
 qconn_with_cids(Rec, Val) -> Rec#qconn{cids = Val}.
 qconn_rd(#qconn{rd = Val}) -> Val.
 qconn_with_rd(Rec, Val) -> Rec#qconn{rd = Val}.
+qconn_ku(#qconn{ku = Val}) -> Val.
+qconn_with_ku(Rec, Val) -> Rec#qconn{ku = Val}.
+qconn_gso(#qconn{gso = Val}) -> Val.
+qconn_with_gso(Rec, Val) -> Rec#qconn{gso = Val}.
+qconn_app_goaway(#qconn{app_goaway = Val}) -> Val.
+qconn_with_app_goaway(Rec, Val) -> Rec#qconn{app_goaway = Val}.
 
 %% Fresh packet number space with the given keys.
 % local
@@ -779,7 +807,7 @@ new_conn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, Seed, Now, Endpoint, Ciph
     Ck = quic_derive_aes128_keys(al_car(Secs)),
     Sk = quic_derive_aes128_keys(al_cdr(Secs)),
     Priv = seed_bytes(Seed, "x25519"),
-    Ms = quicconfig_max_streams(Cfg),
+    Ms = cfg_max_streams(Cfg),
     Flow = make_qflow(
         0,
         0,
@@ -801,7 +829,8 @@ new_conn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, Seed, Now, Endpoint, Ciph
         0,
         2,
         nil,
-        NoMig
+        NoMig,
+        1200
     ),
     Hs = make_qhs(
         Priv,
@@ -868,7 +897,10 @@ new_conn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, Seed, Now, Endpoint, Ciph
         0,
         acr_quic_cc:empty_path(seed_bytes(Seed, "path-secret")),
         acr_quic_cc:cids_init(Scid),
-        Rd
+        Rd,
+        acr_quic_tx:ku_empty(),
+        acr_quic_tx:make_qgso(true, nil, 0, 0),
+        -1
     ).
 
 %% Space i of the connection (0 Initial, 1 Handshake, 2 application).
@@ -921,11 +953,14 @@ amp_ok(C, N) ->
             (al_wrap((qconn_tx_bytes(C) + N)) =< al_wrap((3 * qconn_rx_bytes(C))))
     end.
 
-%% Account n transmitted bytes against the anti-amplification budget.
+%% Account n transmitted bytes against the anti-amplification budget (no-op once address is validated).
 % local
 % -spec add_tx(qconn(), integer()) -> qconn().
 add_tx(C, N) ->
-    qconn_with_tx_bytes(C, al_wrap((qconn_tx_bytes(C) + N))).
+    case al_truthy(qconn_validated(C)) of
+        true -> C;
+        false -> qconn_with_tx_bytes(C, al_wrap((qconn_tx_bytes(C) + N)))
+    end.
 
 %% Server handshake deadline: an unestablished server connection is dropped after 5 s (or the idle
 %% timeout when shorter) so unauthenticated Initials cannot pin connection slots.
@@ -1023,19 +1058,9 @@ encode_tp(C) ->
         quicconfig_idle_ms(Cfg),
         quicconfig_max_data(Cfg),
         quicconfig_max_stream_data(Cfg),
-        quicconfig_max_streams(Cfg),
+        cfg_max_streams(Cfg),
         qflow_local_no_mig(qconn_flow(C))
     ).
-
-%% Apply and authenticate the peer's transport parameters, failing the connection on any violation.
-% local
-% -spec apply_peer_tp(qconn(), #{integer() => string()}) -> qconn().
-apply_peer_tp(C, M) ->
-    Fl = peer_tp_flow(M, qconn_flow(C), qconn_client(C), qconn_dcid(C), qconn_odcid(C)),
-    case (Fl =:= nil orelse Fl =:= []) of
-        true -> fail(C, 8, "transport parameter error");
-        false -> qconn_with_flow(C, Fl)
-    end.
 
 %% Start the client handshake by queueing a standard RFC 8446 TLS 1.3 ClientHello in the Initial space.
 % local
@@ -1051,194 +1076,6 @@ client_start(C) ->
     ),
     queue_crypto(qconn_with_hs(C, qhs_with_transcript(Hs, Ch)), 0, Ch).
 
-%% Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
-% local
-% -spec cli_on_sh(qconn(), string(), string()) -> qconn().
-cli_on_sh(C, Body, Raw) ->
-    Hs = qconn_hs(C),
-    Sh = acr_quic_crypto:tls_parse_sh(Body, qhs_cipher_pref(Hs)),
-    case (Sh =:= nil orelse Sh =:= []) of
-        true -> fail(C, 306, "bad ServerHello");
-        false ->
-            Cipher = al_car(Sh),
-            Shared = acr_quic_crypto:quic_cli_kex(qhs_priv(Hs), al_cdr(Sh)),
-            case (al_len(Shared) =:= 0) of
-                true -> fail(C, 303, "degenerate key share");
-                false ->
-                    Tr = (qhs_transcript(Hs) ++ Raw),
-                    Sec = hs_secrets(Shared, sha256(Tr)),
-                    Hs2 = qhs_with_cipher(
-                        qhs_with_step(
-                            qhs_with_s_hs(
-                                qhs_with_c_hs(qhs_with_hs_secret(qhs_with_transcript(Hs, Tr), al_nth(0, Sec)), al_nth(1, Sec)),
-                                al_nth(2, Sec)
-                            ),
-                            1
-                        ),
-                        Cipher
-                    ),
-                    install_keys(
-                        qconn_with_hs(C, Hs2),
-                        1,
-                        quic_derive_keys_for(Cipher, al_nth(1, Sec)),
-                        quic_derive_keys_for(Cipher, al_nth(2, Sec))
-                    )
-            end
-    end.
-
-%% Client: EncryptedExtensions -> ALPN check and peer transport parameters.
-% local
-% -spec cli_on_ee(qconn(), string(), string()) -> qconn().
-cli_on_ee(C, Body, Raw) ->
-    Ee = acr_quic_crypto:tls_parse_ee(Body),
-    case (Ee =:= nil orelse Ee =:= []) of
-        true -> fail(C, 306, "bad EncryptedExtensions");
-        false ->
-            Alpn = al_car(Ee),
-            Tpm = decode_tp(al_cdr(Ee), 0, #{}),
-            Hs = qconn_hs(C),
-            case (not (Alpn =:= quicconfig_alpn(qconn_cfg(C)))) of
-                true -> fail(C, 376, "ALPN mismatch");
-                false -> case (Tpm =:= nil orelse Tpm =:= []) of
-                    true -> fail(C, 8, "malformed transport parameters");
-                    false -> qconn_with_hs(
-                        apply_peer_tp(C, Tpm),
-                        qhs_with_step(qhs_with_transcript(Hs, (qhs_transcript(Hs) ++ Raw)), 2)
-                    )
-                end
-            end
-    end.
-
-%% Client: Certificate (X.509 DER Ed25519) -> extract public key and verify pin.
-% local
-% -spec cli_on_cert(qconn(), string(), string()) -> qconn().
-cli_on_cert(C, Body, Raw) ->
-    Pin = quicconfig_pub(qconn_cfg(C)),
-    Pub = acr_quic_crypto:tls_parse_cert(Body),
-    Hs = qconn_hs(C),
-    case ((Pub =:= nil orelse Pub =:= []) orelse (not (al_len(Pub) =:= 32))) of
-        true -> fail(C, 298, "bad certificate");
-        false -> case ((al_len(Pin) > 0) andalso (not (Pin =:= Pub))) of
-            true -> fail(C, 298, "server key does not match pin");
-            false -> qconn_with_hs(
-                C,
-                qhs_with_step(qhs_with_peer_key(qhs_with_transcript(Hs, (qhs_transcript(Hs) ++ Raw)), Pub), 3)
-            )
-        end
-    end.
-
-%% Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
-% local
-% -spec cli_on_cv(qconn(), string(), string()) -> qconn().
-cli_on_cv(C, Body, Raw) ->
-    Hs = qconn_hs(C),
-    Th = sha256(qhs_transcript(Hs)),
-    Cv = acr_quic_crypto:tls_parse_cv(Body),
-    case ((Cv =:= nil orelse Cv =:= []) orelse
-        (not (al_car(Cv) =:= 2055)) orelse
-        (not (al_len(al_cdr(Cv)) =:= 64)) orelse
-        (not al_truthy(acr_tls:ed25519_verify(qhs_peer_key(Hs), cv_content(Th), al_cdr(Cv))))) of
-        true -> fail(C, 307, "CertificateVerify failed");
-        false -> qconn_with_hs(C, qhs_with_step(qhs_with_transcript(Hs, (qhs_transcript(Hs) ++ Raw)), 4))
-    end.
-
-%% Client: server Finished -> 1-RTT keys, client Finished, Initial keys discarded after the flush.
-% local
-% -spec cli_on_fin(qconn(), string(), string()) -> qconn().
-cli_on_fin(C, Body, Raw) ->
-    Hs = qconn_hs(C),
-    Expect = finished_mac(qhs_s_hs(Hs), sha256(qhs_transcript(Hs))),
-    case (not al_truthy(ct_eq(Body, Expect))) of
-        true -> fail(C, 307, "server Finished mismatch");
-        false ->
-            Tr = (qhs_transcript(Hs) ++ Raw),
-            Th = sha256(Tr),
-            Aps = ap_secrets(qhs_hs_secret(Hs), Th),
-            Cfin = hs_wrap(20, finished_mac(qhs_c_hs(Hs), Th)),
-            Cipher = qhs_cipher(Hs),
-            C1 = queue_crypto(qconn_with_hs(C, qhs_with_step(qhs_with_transcript(Hs, Tr), 5)), 1, Cfin),
-            C2 = install_keys(
-                C1,
-                2,
-                quic_derive_keys_for(Cipher, al_car(Aps)),
-                quic_derive_keys_for(Cipher, al_cdr(Aps))
-            ),
-            qconn_with_discard(qconn_with_state(C2, 1), (qconn_discard(C2) bor 1))
-    end.
-
-%% Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT keys.
-% local
-% -spec srv_on_ch(qconn(), string(), string()) -> qconn().
-srv_on_ch(C, Body, Raw) ->
-    Cfg = qconn_cfg(C),
-    Hs = qconn_hs(C),
-    Ch = acr_quic_crypto:tls_parse_ch(Body, quicconfig_alpn(Cfg), qhs_cipher_pref(Hs)),
-    case (not (acr_quic_crypto:tlschparsed_err(Ch) =:= 0)) of
-        true -> fail(C, acr_quic_crypto:tlschparsed_err(Ch), "bad ClientHello");
-        false ->
-            Tpm = decode_tp(acr_quic_crypto:tlschparsed_tp(Ch), 0, #{}),
-            Kx = acr_quic_crypto:quic_srv_kex(qhs_priv(Hs), acr_quic_crypto:tlschparsed_peer_pub(Ch)),
-            case (Tpm =:= nil orelse Tpm =:= []) of
-                true -> fail(C, 8, "malformed transport parameters");
-                false -> case (al_len(al_cdr(Kx)) =:= 0) of
-                    true -> fail(C, 303, "degenerate key share");
-                    false -> srv_flight(apply_peer_tp(C, Tpm), Hs, Kx, Ch, Raw)
-                end
-            end
-    end.
-
-%% Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
-%% CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
-% local
-% -spec srv_flight(qconn(), qhs(), {string(), string()}, acr_quic_crypto:tlschparsed(), string()) -> qconn().
-srv_flight(C0, Hs, Kx, Ch, Raw) ->
-    case al_truthy(conn_done(C0)) of
-        true -> C0;
-        false ->
-            Cfg = qconn_cfg(C0),
-            Cipher = acr_quic_crypto:tlschparsed_cipher(Ch),
-            Sh = acr_quic_crypto:tls_build_sh(
-                qhs_random(Hs),
-                acr_quic_crypto:tlschparsed_session_id(Ch),
-                Cipher,
-                al_car(Kx)
-            ),
-            Tr1 = (Raw ++ Sh),
-            Sec = hs_secrets(al_cdr(Kx), sha256(Tr1)),
-            Ee = acr_quic_crypto:tls_build_ee(acr_quic_crypto:tlschparsed_alpn(Ch), encode_tp(C0)),
-            Cert = acr_quic_crypto:tls_build_cert(acr_quic_crypto:quic_ed25519_cert(quicconfig_seed(Cfg), quicconfig_pub(Cfg))),
-            Tr2 = (Tr1 ++ Ee ++ Cert),
-            Cv = acr_quic_crypto:tls_build_cv(acr_tls:ed25519_sign(quicconfig_seed(Cfg), cv_content(sha256(Tr2)))),
-            Tr3 = (Tr2 ++ Cv),
-            Sfin = hs_wrap(20, finished_mac(al_nth(2, Sec), sha256(Tr3))),
-            Tr4 = (Tr3 ++ Sfin),
-            Aps = ap_secrets(al_nth(0, Sec), sha256(Tr4)),
-            Hs2 = qhs_with_cipher(
-                qhs_with_step(
-                    qhs_with_s_hs(
-                        qhs_with_c_hs(qhs_with_hs_secret(qhs_with_transcript(Hs, Tr4), al_nth(0, Sec)), al_nth(1, Sec)),
-                        al_nth(2, Sec)
-                    ),
-                    11
-                ),
-                Cipher
-            ),
-            C1 = queue_crypto(qconn_with_hs(C0, Hs2), 0, Sh),
-            C2 = install_keys(
-                C1,
-                1,
-                quic_derive_keys_for(Cipher, al_nth(2, Sec)),
-                quic_derive_keys_for(Cipher, al_nth(1, Sec))
-            ),
-            C3 = queue_crypto(C2, 1, (Ee ++ Cert ++ Cv ++ Sfin)),
-            install_keys(
-                C3,
-                2,
-                quic_derive_keys_for(Cipher, al_cdr(Aps)),
-                quic_derive_keys_for(Cipher, al_car(Aps))
-            )
-    end.
-
 %% Queue NEW_CONNECTION_ID frames for newly minted local spare CIDs.
 % local
 % -spec queue_new_cids(qconn(), list({integer(), {string(), string()}})) -> qconn().
@@ -1253,49 +1090,84 @@ queue_new_cids(C, Xs) ->
             )
     end.
 
-%% Server: client Finished -> established; HANDSHAKE_DONE + spare NEW_CONNECTION_IDs queued.
+%% Server: once client Finished passes, queue HANDSHAKE_DONE and spare NEW_CONNECTION_IDs.
 % local
-% -spec srv_on_fin(qconn(), string(), string()) -> qconn().
-srv_on_fin(C, Body, Raw) ->
-    Hs = qconn_hs(C),
-    Expect = finished_mac(qhs_c_hs(Hs), sha256(qhs_transcript(Hs))),
-    case (not al_truthy(ct_eq(Body, Expect))) of
-        true -> fail(C, 307, "client Finished mismatch");
-        false ->
-            C1 = queue_frame(qconn_with_hs(C, qhs_with_step(Hs, 12)), 2, {fhandshakedone}),
-            N = imin(2, imax(0, al_wrap((qflow_peer_acl(qconn_flow(C1)) - 1)))),
-            R = acr_quic_cc:cids_issue_local(qconn_cids(C1), acr_quic_cc:qpath_secret(qconn_path(C1)), N),
-            C2 = queue_new_cids(qconn_with_cids(C1, al_car(R)), al_cdr(R)),
-            qconn_with_discard(qconn_with_state(C2, 1), (qconn_discard(C2) bor 2))
-    end.
+% -spec srv_finish_est(qconn()) -> qconn().
+srv_finish_est(C) ->
+    C1 = queue_frame(C, 2, {fhandshakedone}),
+    N = imin(2, imax(0, al_wrap((qflow_peer_acl(qconn_flow(C1)) - 1)))),
+    R = acr_quic_cc:cids_issue_local(qconn_cids(C1), acr_quic_cc:qpath_secret(qconn_path(C1)), N),
+    queue_new_cids(qconn_with_cids(C1, al_car(R)), al_cdr(R)).
 
-%% Dispatch one complete handshake message by role, space and expected step.
+%% Dispatch one complete handshake message via lib/acr_quic_tx.aln and apply its keys/crypto output.
 % local
 % -spec hs_msg(qconn(), integer(), integer(), string(), string()) -> qconn().
 hs_msg(C, I, Mt, Body, Raw) ->
-    Step = qhs_step(qconn_hs(C)),
-    Cl = qconn_client(C),
-    case (al_truthy(Cl) andalso (I =:= 0) andalso (Mt =:= 2) andalso (Step =:= 0)) of
-        true -> cli_on_sh(C, Body, Raw);
-        false -> case (al_truthy(Cl) andalso (I =:= 1) andalso (Mt =:= 8) andalso (Step =:= 1)) of
-            true -> cli_on_ee(C, Body, Raw);
-            false -> case (al_truthy(Cl) andalso (I =:= 1) andalso (Mt =:= 11) andalso (Step =:= 2)) of
-                true -> cli_on_cert(C, Body, Raw);
-                false -> case (al_truthy(Cl) andalso (I =:= 1) andalso (Mt =:= 15) andalso (Step =:= 3)) of
-                    true -> cli_on_cv(C, Body, Raw);
-                    false -> case (al_truthy(Cl) andalso (I =:= 1) andalso (Mt =:= 20) andalso (Step =:= 4)) of
-                        true -> cli_on_fin(C, Body, Raw);
-                        false -> case ((not al_truthy(Cl)) andalso (I =:= 0) andalso (Mt =:= 1) andalso (Step =:= 10)) of
-                            true -> srv_on_ch(C, Body, Raw);
-                            false -> case ((not al_truthy(Cl)) andalso (I =:= 1) andalso (Mt =:= 20) andalso (Step =:= 11)) of
-                                true -> srv_on_fin(C, Body, Raw);
-                                false -> fail(C, 266, "unexpected handshake message")
-                            end
-                        end
-                    end
-                end
+    Cfg = qconn_cfg(C),
+    R = acr_quic_tx:hs_step_msg(
+        qconn_client(C),
+        I,
+        Mt,
+        qconn_hs(C),
+        qconn_flow(C),
+        quicconfig_alpn(Cfg),
+        quicconfig_seed(Cfg),
+        quicconfig_pub(Cfg),
+        qconn_dcid(C),
+        qconn_odcid(C),
+        encode_tp(C),
+        Body,
+        Raw
+    ),
+    case (acr_quic_tx:hsstepres_err(R) >= 0) of
+        true -> fail(C, acr_quic_tx:hsstepres_err(R), acr_quic_tx:hsstepres_reason(R));
+        false ->
+            Hs2 = acr_quic_tx:hsstepres_hs(R),
+            Cipher = qhs_cipher(Hs2),
+            C1 = qconn_with_flow(qconn_with_hs(C, Hs2), acr_quic_tx:hsstepres_flow(R)),
+            C2 = case (al_len(acr_quic_tx:hsstepres_c0(R)) > 0) of
+                true -> queue_crypto(C1, 0, acr_quic_tx:hsstepres_c0(R));
+                false -> C1
+            end,
+            C3 = case (al_len(acr_quic_tx:hsstepres_hs_tx(R)) > 0) of
+                true ->
+                    install_keys(
+                        C2,
+                        1,
+                        quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_hs_tx(R)),
+                        quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_hs_rx(R))
+                    );
+                false -> C2
+            end,
+            C4 = case (al_len(acr_quic_tx:hsstepres_c1(R)) > 0) of
+                true -> queue_crypto(C3, 1, acr_quic_tx:hsstepres_c1(R));
+                false -> C3
+            end,
+            C5 = case (al_len(acr_quic_tx:hsstepres_ap_tx(R)) > 0) of
+                true ->
+                    qconn_with_ku(
+                        install_keys(
+                            C4,
+                            2,
+                            quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_tx(R)),
+                            quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_rx(R))
+                        ),
+                        acr_quic_tx:ku_init(Cipher, acr_quic_tx:hsstepres_ap_tx(R), acr_quic_tx:hsstepres_ap_rx(R))
+                    );
+                false -> C4
+            end,
+            C6 = case (al_truthy(acr_quic_tx:hsstepres_est(R)) andalso (not al_truthy(qconn_client(C5)))) of
+                true -> srv_finish_est(C5);
+                false -> C5
+            end,
+            C7 = case al_truthy(acr_quic_tx:hsstepres_est(R)) of
+                true -> qconn_with_state(C6, 1);
+                false -> C6
+            end,
+            case (acr_quic_tx:hsstepres_discard(R) > 0) of
+                true -> qconn_with_discard(C7, (qconn_discard(C7) bor acr_quic_tx:hsstepres_discard(R)));
+                false -> C7
             end
-        end
     end.
 
 %% Parse and dispatch every complete handshake message buffered in space i.
@@ -1392,19 +1264,6 @@ requeue(C, I, P) ->
         qcnt_with_retx(Cnt, al_wrap((qcnt_retx(Cnt) + al_len(Fs))))
     ).
 
-%% Process each newly acknowledged packet of space i, in descending packet number order.
-% local
-% -spec ack_each(qconn(), integer(), list(qsent(qframe())), integer()) -> qconn().
-ack_each(C, I, Ps, Now) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> C;
-        false ->
-            Sp = cspace(C, I),
-            P = al_car(Ps),
-            C1 = cset(C, I, qspace_with_sent(Sp, sn_del(qspace_sent(Sp), qsent_pn(P)))),
-            ack_each(qconn_with_cc(C1, acr_quic_cc:cubic_on_ack(qconn_cc(C1), P, Now)), I, al_cdr(Ps), Now)
-    end.
-
 %% Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 % local
 % -spec declare_lost(qconn(), integer(), list(qsent(qframe())), integer(), integer()) -> qconn().
@@ -1424,8 +1283,7 @@ declare_lost(C, I, Ps, Latest, Now) ->
             declare_lost(requeue(C2, I, P), I, al_cdr(Ps), imax(Latest, qsent_time(P)), Now)
     end.
 
-%% In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
-%% candidates for loss and time-threshold deadlines.
+%% In-flight packets of space i numbered below its largest acknowledged packet, descending.
 % local
 % -spec below_largest_acked(qspace()) -> list().
 below_largest_acked(Sp) ->
@@ -1449,39 +1307,33 @@ detect_loss(C, I, Now) ->
             end
     end.
 
-%% Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
+%% Handle an ACK frame for space i: release acked packets in one pass, sample RTT, then detect losses.
 % local
 % -spec on_ack(qconn(), integer(), list({integer(), integer()}), integer()) -> qconn().
 on_ack(C, I, Rs, Now) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> fail(C, 7, "empty ACK ranges");
-        false -> on_ack_ne(C, I, Rs, Now)
-    end.
-
-%% on-ack body for a non-empty range list.
-% local
-% -spec on_ack_ne(qconn(), integer(), list({integer(), integer()}), integer()) -> qconn().
-on_ack_ne(C, I, Rs, Now) ->
-    Sp = cspace(C, I),
-    Largest = al_car(al_car(Rs)),
-    case (Largest >= qspace_next_pn(Sp)) of
-        true -> fail(C, 10, "ACK of unsent packet");
         false ->
-            Sent = qspace_sent(Sp),
-            Acked = acked_packets(Sent, Rs),
-            case (Acked =:= nil orelse Acked =:= []) of
-                true -> C;
+            Sp = cspace(C, I),
+            Largest = al_car(al_car(Rs)),
+            case (Largest >= qspace_next_pn(Sp)) of
+                true -> fail(C, 10, "ACK of unsent packet");
                 false ->
-                    C1 = ack_each(C, I, Acked, Now),
-                    Lp = sn_get(Sent, Largest),
-                    C2 = case (Lp =:= nil orelse Lp =:= []) of
-                        true -> C1;
-                        false -> qconn_with_cc(C1, acr_quic_cc:cubic_rtt_update(qconn_cc(C1), al_wrap((Now - qsent_time(Lp)))))
-                    end,
-                    Sp2 = cspace(C2, I),
-                    C3 = cset(C2, I, qspace_with_largest_acked(Sp2, imax(Largest, qspace_largest_acked(Sp2)))),
-                    C4 = qconn_with_cc(C3, qcong_with_pto_count(qconn_cc(C3), 0)),
-                    detect_loss(C4, I, Now)
+                    Sent = qspace_sent(Sp),
+                    Acked = acked_packets(Sent, Rs),
+                    case (Acked =:= nil orelse Acked =:= []) of
+                        true -> C;
+                        false ->
+                            Af = acr_quic_tx:ack_fold(Sent, qconn_cc(C), Acked, Now),
+                            Lp = sn_get(Sent, Largest),
+                            Cc1 = case (Lp =:= nil orelse Lp =:= []) of
+                                true -> al_cdr(Af);
+                                false -> acr_quic_cc:cubic_rtt_update(al_cdr(Af), al_wrap((Now - qsent_time(Lp))))
+                            end,
+                            Sp2 = qspace_with_largest_acked(qspace_with_sent(Sp, al_car(Af)), imax(Largest, qspace_largest_acked(Sp))),
+                            C1 = qconn_with_cc(cset(C, I, Sp2), qcong_with_pto_count(Cc1, 0)),
+                            detect_loss(C1, I, Now)
+                    end
             end
     end.
 
@@ -1496,11 +1348,7 @@ loss_deadline(C, I) ->
 % -spec pto_deadline(qconn(), integer()) -> integer().
 pto_deadline(C, I) ->
     Sp = cspace(C, I),
-    Ls = sn_tmax(qspace_sent(Sp)),
-    case ((Ls < 0) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
-        true -> -1;
-        false -> al_wrap((Ls + al_wrap((pto_period(qconn_cc(C), I) * al_wrap((1 bsl (imin(10, qcong_pto_count(qconn_cc(C))) band 63)))))))
-    end.
+    acr_quic_tx:pto_deadline_val(sn_tmax(qspace_sent(Sp)), keys_ok(qspace_tx(Sp)), qconn_cc(C), I).
 
 %% Earliest PTO deadline across spaces.
 % local
@@ -1577,42 +1425,29 @@ enqueue_all(C, Ks) ->
             )
     end.
 
-%% Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+%% Validate a receive- or send-side stream frame and apply any implicitly opened peer streams.
 % local
-% -spec open_peer_streams(qconn(), boolean(), integer(), integer()) -> qconn().
-open_peer_streams(C, Uni, From, To) ->
-    case (From > To) of
-        true ->
-            Fl = qconn_flow(C),
-            qconn_with_flow(
-                C,
-                case al_truthy(Uni) of
-                    true -> qflow_with_peer_uni_count(Fl, al_wrap((To + 1)));
-                    false -> qflow_with_peer_bidi_count(Fl, al_wrap((To + 1)))
-                end
-            );
+% -spec check_part_frame(qconn(), boolean(), integer(), string()) -> qconn().
+check_part_frame(C, SendSide, Sid, What) ->
+    R = acr_quic_tx:stream_part_check(
+        qconn_client(C),
+        SendSide,
+        Sid,
+        What,
+        quicconfig_max_stream_data(qconn_cfg(C)),
+        qconn_streams(C),
+        qconn_new_streams(C),
+        qconn_flow(C)
+    ),
+    case (acr_quic_tx:streampartres_err(R) >= 0) of
+        true -> fail(C, acr_quic_tx:streampartres_err(R), acr_quic_tx:streampartres_msg(R));
         false ->
-            Fl_1 = qconn_flow(C),
-            Sid = al_wrap((al_wrap((From * 4)) + al_wrap((case al_truthy(qconn_client(C)) of
-    true -> 1;
-    false -> 0
-end + case al_truthy(Uni) of
-    true -> 2;
-    false -> 0
-end)))),
-            St = new_stream(
-                Sid,
-                case al_truthy(Uni) of
-                    true -> 0;
-                    false -> qflow_peer_sd_bl(Fl_1)
-                end,
-                quicconfig_max_stream_data(qconn_cfg(C))
-            ),
-            open_peer_streams(
-                qconn_with_new_streams(put_stream(C, St), (qconn_new_streams(C) ++ [Sid])),
-                Uni,
-                al_wrap((From + 1)),
-                To
+            qconn_with_flow(
+                qconn_with_new_streams(
+                    qconn_with_streams(C, acr_quic_tx:streampartres_streams(R)),
+                    acr_quic_tx:streampartres_new(R)
+                ),
+                acr_quic_tx:streampartres_flow(R)
             )
     end.
 
@@ -1623,32 +1458,9 @@ maybe_gc(C, Sid) ->
     case (not maps:is_key(Sid, qconn_streams(C))) of
         true -> C;
         false ->
-            St = maps:get(Sid, qconn_streams(C), nil),
             Local = local_sid(C, Sid),
             Uni = uni_sid(Sid),
-            RxDone = case case al_truthy(Uni) of true -> Local; false -> nil end of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case qstream_fin_delivered(St) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            (qstream_rx_reset(St) >= 0)
-                    end
-            end,
-            TxDone = case case al_truthy(Uni) of true -> (not al_truthy(Local)); false -> nil end of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                _ ->
-                    case qstream_tx_reset(St) of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                        _ ->
-                            case al_truthy(qstream_tx_fin_sent(St)) of
-                                true ->
-                                    (al_len(qstream_tx_buf(St)) =:= 0);
-                                false -> nil
-                            end
-                    end
-            end,
-            case (not (al_truthy(RxDone) andalso al_truthy(TxDone))) of
+            case (not al_truthy(acr_quic_tx:stream_gc_ready(maps:get(Sid, qconn_streams(C), nil), Local, Uni))) of
                 true -> C;
                 false ->
                     C1 = qconn_with_new_streams(
@@ -1666,7 +1478,7 @@ maybe_gc(C, Sid) ->
 % local
 % -spec credit_streams(qconn(), boolean()) -> qconn().
 credit_streams(C, Uni) ->
-    R = flow_credit_streams(qconn_flow(C), quicconfig_max_streams(qconn_cfg(C)), Uni),
+    R = flow_credit_streams(qconn_flow(C), cfg_max_streams(qconn_cfg(C)), Uni),
     C1 = qconn_with_flow(C, al_car(R)),
     case (al_cdr(R) > 0) of
         true -> queue_frame(C1, 2, {fmaxstreams, (not al_truthy(Uni)), al_cdr(R)});
@@ -1683,58 +1495,12 @@ stream_rx(C, Sid, Off, D, Fin) ->
         false -> qconn_with_flow(put_stream(C, streamrxres_st(R)), streamrxres_fl(R))
     end.
 
-%% Validate a receive-side stream frame (STREAM, RESET_STREAM, STREAM_DATA_BLOCKED), implicitly opening peer streams.
-% local
-% -spec recv_part_frame(qconn(), integer(), string()) -> qconn().
-recv_part_frame(C, Sid, What) ->
-    Local = local_sid(C, Sid),
-    Uni = uni_sid(Sid),
-    Fl = qconn_flow(C),
-    Idx = (Sid bsr 2),
-    case (al_truthy(Local) andalso al_truthy(Uni)) of
-        true -> fail(C, 5, (What ++ " on send-only stream"));
-        false -> case maps:is_key(Sid, qconn_streams(C)) of
-            true -> C;
-            false -> case al_truthy(Local) of
-                true -> case (Idx < qflow_next_bidi(Fl)) of
-                    true -> C;
-                    false -> fail(C, 5, (What ++ " on unopened stream"))
-                end;
-                false -> Cnt = case al_truthy(Uni) of
-                    true -> qflow_peer_uni_count(Fl);
-                    false -> qflow_peer_bidi_count(Fl)
-                end,
-                Lim = case al_truthy(Uni) of
-                    true -> qflow_our_max_uni(Fl);
-                    false -> qflow_our_max_bidi(Fl)
-                end,
-                case (Idx < Cnt) of
-                    true -> C;
-                    false -> case (Idx >= Lim) of
-                        true -> fail(C, 4, "stream limit exceeded");
-                        false -> open_peer_streams(C, Uni, Cnt, Idx)
-                    end
-                end
-            end
-        end
-    end.
-
-%% Route a STREAM frame, opening peer streams implicitly and enforcing direction and limits.
-% local
-% -spec on_stream(qconn(), integer(), integer(), string(), boolean()) -> qconn().
-on_stream(C, Sid, Off, D, Fin) ->
-    C1 = recv_part_frame(C, Sid, "STREAM"),
-    case (al_truthy(conn_done(C1)) orelse (not maps:is_key(Sid, qconn_streams(C1)))) of
-        true -> C1;
-        false -> stream_rx(C1, Sid, Off, D, Fin)
-    end.
-
 %% RESET_STREAM from the peer: validate final size and flow limits (RFC 9000 Sections 4.5, 19.4),
 %% drop buffered data, return credit and collect the stream once both directions are done.
 % local
 % -spec on_reset(qconn(), integer(), integer(), integer()) -> qconn().
 on_reset(C, Sid, Code, Final) ->
-    C1 = recv_part_frame(C, Sid, "RESET_STREAM"),
+    C1 = check_part_frame(C, nil, Sid, "RESET_STREAM"),
     case (al_truthy(conn_done(C1)) orelse (not maps:is_key(Sid, qconn_streams(C1)))) of
         true -> C1;
         false ->
@@ -1764,7 +1530,7 @@ reset_local(C, Sid, Code) ->
                 false ->
                     maybe_gc(
                         queue_frame(
-                            put_stream(C, qstream_with_tx_buf(qstream_with_tx_reset(St, true), "")),
+                            put_stream(C, qstream_with_tx_pos(qstream_with_tx_buf(qstream_with_tx_reset(St, true), ""), 0)),
                             2,
                             {fresetstream, Sid, Code, qstream_tx_off(St)}
                         ),
@@ -1792,39 +1558,7 @@ on_max_stream_data(C, Sid, N) ->
             end
     end.
 
-%% Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid: a receive-only
-%% (peer unidirectional) stream or an unopened local stream is STREAM_STATE_ERROR (RFC 9000 Sections
-%% 19.5 and 19.10), and an unopened peer bidirectional stream is opened implicitly (Section 3.2).
-% local
-% -spec send_part_frame(qconn(), integer(), string()) -> qconn().
-send_part_frame(C, Sid, What) ->
-    Local = local_sid(C, Sid),
-    Uni = uni_sid(Sid),
-    Fl = qconn_flow(C),
-    Idx = (Sid bsr 2),
-    case (al_truthy(Uni) andalso (not al_truthy(Local))) of
-        true -> fail(C, 5, (What ++ " on receive-only stream"));
-        false -> case maps:is_key(Sid, qconn_streams(C)) of
-            true -> C;
-            false -> case al_truthy(Local) of
-                true -> case (Idx < case al_truthy(Uni) of
-                    true -> qflow_next_uni(Fl);
-                    false -> qflow_next_bidi(Fl)
-                end) of
-                    true -> C;
-                    false -> fail(C, 5, (What ++ " on unopened stream"))
-                end;
-                false -> case (Idx < qflow_peer_bidi_count(Fl)) of
-                    true -> C;
-                    false -> case (Idx >= qflow_our_max_bidi(Fl)) of
-                        true -> fail(C, 4, "stream limit exceeded");
-                        false -> open_peer_streams(C, nil, qflow_peer_bidi_count(Fl), Idx)
-                    end
-                end
-            end
-        end
-    end.
-
+%% Validate a STOP_SENDING or MAX_STREAM_DATA frame, both about our sending part of sid.
 %% Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
 %% max-path-resps responses are queued.
 % local
@@ -1854,15 +1588,6 @@ count_path_resps(Fs, Acc) ->
                     _ -> Acc
                 end
             )
-    end.
-
-%% Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14).
-% local
-% -spec on_blocked(qconn(), integer(), integer()) -> qconn().
-on_blocked(C, Kind, Sid) ->
-    case (Kind =:= 21) of
-        true -> recv_part_frame(C, Sid, "STREAM_DATA_BLOCKED");
-        false -> C
     end.
 
 %% Queue RETIRE_CONNECTION_ID frames for sequence numbers retired by retire_prior_to.
@@ -1896,22 +1621,26 @@ on_new_conn_id(C, Seq, Ret, Cid, Tok) ->
 % -spec on_app_frame(qconn(), qframe()) -> qconn().
 on_app_frame(C, F) ->
     case F of
-        {fstream, Sid, Off, D, Fin} -> on_stream(C, Sid, Off, D, Fin);
-        {fresetstream, Sid_1, Code, Final} -> on_reset(C, Sid_1, Code, Final);
-        {fstopsending, Sid_2, Code_1} -> C1 = send_part_frame(C, Sid_2, "STOP_SENDING"),
-        case al_truthy(conn_done(C1)) of
+        {fstream, Sid, Off, D, Fin} -> C1 = check_part_frame(C, nil, Sid, "STREAM"),
+        case (al_truthy(conn_done(C1)) orelse (not maps:is_key(Sid, qconn_streams(C1)))) of
             true -> C1;
-            false -> reset_local(C1, Sid_2, Code_1)
+            false -> stream_rx(C1, Sid, Off, D, Fin)
+        end;
+        {fresetstream, Sid_1, Code, Final} -> on_reset(C, Sid_1, Code, Final);
+        {fstopsending, Sid_2, Code_1} -> C1_1 = check_part_frame(C, true, Sid_2, "STOP_SENDING"),
+        case al_truthy(conn_done(C1_1)) of
+            true -> C1_1;
+            false -> reset_local(C1_1, Sid_2, Code_1)
         end;
         {fmaxdata, N} -> Fl = qconn_flow(C),
         case (N =< qflow_peer_max_data(Fl)) of
             true -> C;
             false -> enqueue_all(qconn_with_flow(C, qflow_with_peer_max_data(Fl, N)), maps:keys(qconn_streams(C)))
         end;
-        {fmaxstreamdata, Sid_3, N_1} -> C1_1 = send_part_frame(C, Sid_3, "MAX_STREAM_DATA"),
-        case al_truthy(conn_done(C1_1)) of
-            true -> C1_1;
-            false -> on_max_stream_data(C1_1, Sid_3, N_1)
+        {fmaxstreamdata, Sid_3, N_1} -> C1_2 = check_part_frame(C, true, Sid_3, "MAX_STREAM_DATA"),
+        case al_truthy(conn_done(C1_2)) of
+            true -> C1_2;
+            false -> on_max_stream_data(C1_2, Sid_3, N_1)
         end;
         {fmaxstreams, Bidi, N_2} -> Fl_1 = qconn_flow(C),
         Lim = imin(N_2, max_stream_count()),
@@ -1922,7 +1651,10 @@ on_app_frame(C, F) ->
                 false -> qflow_with_peer_max_uni(Fl_1, imax(Lim, qflow_peer_max_uni(Fl_1)))
             end
         );
-        {fblocked, Kind, Sid_4, _} -> on_blocked(C, Kind, Sid_4);
+        {fblocked, Kind, Sid_4, _} -> case (Kind =:= 21) of
+            true -> check_part_frame(C, nil, Sid_4, "STREAM_DATA_BLOCKED");
+            false -> C
+        end;
         {fnewconnid, Seq, Ret, Cid, Tok} -> on_new_conn_id(C, Seq, Ret, Cid, Tok);
         {fretireconnid, Seq_1} -> R = acr_quic_cc:cids_retire_local(qconn_cids(C), Seq_1),
         case (not (al_cdr(R) =:= 0)) of
@@ -2028,6 +1760,84 @@ accept_packet(C, I, H, Up, Now) ->
         end
     end.
 
+%% Rotate local 1-RTT write keys to the next key phase, preserving the header protection key.
+% local
+% -spec rotate_tx_keys(qconn()) -> qconn().
+rotate_tx_keys(C) ->
+    Sp = qconn_sp2(C),
+    Tx = qspace_tx(Sp),
+    R = acr_quic_tx:ku_rotate_tx(qconn_ku(C), qhs_cipher(qconn_hs(C)), qspace_next_pn(Sp)),
+    Ntx = make_qkeys(al_car(al_cdr(R)), al_cdr(al_cdr(R)), qkeys_hp(Tx)),
+    qconn_with_ku(cset(C, 2, qspace_with_tx(Sp, Ntx)), al_car(R)).
+
+%% Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
+% local
+% -spec commit_1rtt_ku(qconn(), qspace(), qkeys(), acr_quic_tx:kuopenres(), integer(), acr_quic_tx:qkeyup()) -> qconn().
+commit_1rtt_ku(C, Sp, Rx, Res, St, Ku2) ->
+    case (St =:= 1) of
+        true ->
+            case (acr_quic_tx:qkeyup_first_rx_pn(Ku2) =:= acr_quic_tx:qkeyup_first_rx_pn(qconn_ku(C))) of
+                true -> C;
+                false -> qconn_with_ku(C, Ku2)
+            end;
+        false ->
+            Nrx = make_qkeys(acr_quic_tx:kuopenres_rx_key(Res), acr_quic_tx:kuopenres_rx_iv(Res), qkeys_hp(Rx)),
+            C1 = qconn_with_ku(cset(C, 2, qspace_with_rx(Sp, Nrx)), Ku2),
+            case al_truthy(acr_quic_tx:kuopenres_rotate_tx(Res)) of
+                true -> rotate_tx_keys(C1);
+                false -> C1
+            end
+    end.
+
+%% Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
+%% and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
+% local
+% -spec on_1rtt_packet(qconn(), string(), qhdr(), integer()) -> qconn().
+on_1rtt_packet(C, Pkt, H, Now) ->
+    Sp = qconn_sp2(C),
+    Rx = qspace_rx(Sp),
+    Res = acr_quic_tx:ku_unprotect_1rtt(
+        qconn_ku(C),
+        qhs_cipher(qconn_hs(C)),
+        Pkt,
+        qhdr_pnoff(H),
+        qhdr_end(H),
+        qkeys_key(Rx),
+        qkeys_iv(Rx),
+        qkeys_hp(Rx),
+        qspace_largest_rx(Sp)
+    ),
+    St = acr_quic_tx:kuopenres_status(Res),
+    Ku2 = acr_quic_tx:kuopenres_ku(Res),
+    case (St =:= 0) of
+        true -> C1 = qconn_with_ku(C, Ku2),
+        case (acr_quic_tx:qkeyup_rx_fails(Ku2) >= acr_quic_tx:qkeyup_integ_limit(Ku2)) of
+            true -> fail(C1, 15, "AEAD_LIMIT_REACHED");
+            false -> C1
+        end;
+        false -> case ((St =:= 2) andalso (not (qconn_state(C) =:= 1))) of
+            true -> fail(C, 14, "KEY_UPDATE_ERROR");
+            false -> case ((St =:= 2) andalso al_truthy(reserved_set(nil, acr_quic_tx:kuopenres_b0(Res)))) of
+                true -> fail(C, 10, "reserved header bits set");
+                false -> case ((St =:= 2) andalso
+                    al_truthy(quic_pn_window_dup(qspace_rx_ranges(Sp), qspace_rx_floor(Sp), acr_quic_tx:kuopenres_pn(Res)))) of
+                    true -> C;
+                    false -> accept_packet(
+                        commit_1rtt_ku(C, Sp, Rx, Res, St, Ku2),
+                        2,
+                        H,
+                        make_qpacket(
+                            acr_quic_tx:kuopenres_pn(Res),
+                            acr_quic_tx:kuopenres_payload(Res),
+                            acr_quic_tx:kuopenres_b0(Res)
+                        ),
+                        Now
+                    )
+                end
+            end
+        end
+    end.
+
 %% Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
 %% Initials with a non-empty token (RFC 9000 Section 17.2.2).
 % local
@@ -2060,13 +1870,16 @@ on_packet(C, Pkt, H, Now) ->
                     true -> qconn_with_early(C, (qconn_early(C) ++ [Pkt]));
                     false -> C
                 end;
-                false -> case al_truthy(keys_ok(qspace_rx(Sp))) of
-                    true -> Up = unprotect_any(Pkt, H, qspace_rx(Sp), qspace_largest_rx(Sp)),
-                    case (Up =:= nil orelse Up =:= []) of
-                        true -> C;
-                        false -> accept_packet(C, I, H, Up, Now)
-                    end;
-                    false -> C
+                false -> case ((I =:= 2) andalso al_truthy(keys_ok(qspace_rx(Sp)))) of
+                    true -> on_1rtt_packet(C, Pkt, H, Now);
+                    false -> case al_truthy(keys_ok(qspace_rx(Sp))) of
+                        true -> Up = unprotect_any(Pkt, H, qspace_rx(Sp), qspace_largest_rx(Sp)),
+                        case (Up =:= nil orelse Up =:= []) of
+                            true -> C;
+                            false -> accept_packet(C, I, H, Up, Now)
+                        end;
+                        false -> C
+                    end
                 end
             end
     end.
@@ -2156,57 +1969,88 @@ on_mig_dgram(C, D, Ip, Port, Now) ->
                 true -> C;
                 false ->
                     Sp2 = qconn_sp2(C),
-                    Up = quic_unprotect(D, H, qspace_rx(Sp2), qspace_largest_rx(Sp2)),
-                    case ((Up =:= nil orelse Up =:= []) orelse
-                        al_truthy(quic_pn_window_dup(qspace_rx_ranges(Sp2), qspace_rx_floor(Sp2), qpacket_pn(Up)))) of
-                        true -> C;
-                        false ->
-                            Fs = quic_decode_frames(qpacket_payload(Up)),
-                            case (Fs =:= nil orelse Fs =:= []) of
+                    Rx = qspace_rx(Sp2),
+                    Res = acr_quic_tx:ku_unprotect_1rtt(
+                        qconn_ku(C),
+                        qhs_cipher(qconn_hs(C)),
+                        D,
+                        qhdr_pnoff(H),
+                        qhdr_end(H),
+                        qkeys_key(Rx),
+                        qkeys_iv(Rx),
+                        qkeys_hp(Rx),
+                        qspace_largest_rx(Sp2)
+                    ),
+                    St = acr_quic_tx:kuopenres_status(Res),
+                    Ku2 = acr_quic_tx:kuopenres_ku(Res),
+                    case (St =:= 0) of
+                        true -> C1 = qconn_with_ku(C, Ku2),
+                        case (acr_quic_tx:qkeyup_rx_fails(Ku2) >= acr_quic_tx:qkeyup_integ_limit(Ku2)) of
+                            true -> fail(C1, 15, "AEAD_LIMIT_REACHED");
+                            false -> C1
+                        end;
+                        false -> case al_truthy(reserved_set(nil, acr_quic_tx:kuopenres_b0(Res))) of
+                            true -> case (St =:= 2) of
+                                true -> fail(C, 10, "reserved header bits set");
+                                false -> C
+                            end;
+                            false -> case al_truthy(quic_pn_window_dup(qspace_rx_ranges(Sp2), qspace_rx_floor(Sp2), acr_quic_tx:kuopenres_pn(Res))) of
                                 true -> C;
-                                false ->
-                                    P0 = qconn_path(C),
-                                    case ((Ip =:= acr_quic_cc:qpath_ip(P0)) andalso
-                                        (Port =:= acr_quic_cc:qpath_port(P0)) andalso
-                                        (al_len(acr_quic_cc:qpath_challenge(P0)) > 0) andalso
-                                        al_truthy(has_path_resp(Fs, acr_quic_cc:qpath_challenge(P0)))) of
-                                        true ->
-                                            C1 = qconn_with_cc(C, acr_quic_cc:cubic_on_path_change(qconn_cc(C), qconn_ip(C), Ip)),
-                                            accept_packet(
-                                                qconn_with_path(qconn_with_port(qconn_with_ip(C1, Ip), Port), acr_quic_cc:path_clear(P0)),
-                                                2,
-                                                H,
-                                                Up,
-                                                Now
-                                            );
-                                        false ->
-                                            P1 = acr_quic_cc:path_start_probe(P0, Ip, Port, al_len(D), Now),
-                                            Chal = acr_quic_cc:qpath_challenge(P1),
-                                            Rchal = first_path_chal(Fs),
-                                            Pfs = case (al_len(Rchal) > 0) of
-                                                true -> [{fpathresponse, Rchal}, {fpathchallenge, Chal}];
-                                                false -> [{fpathchallenge, Chal}]
-                                            end,
-                                            Pn = qspace_next_pn(Sp2),
-                                            La = qspace_largest_acked(Sp2),
-                                            Raw = quic_encode_frames(Pfs),
-                                            Pl = case al_truthy(acr_quic_cc:path_amp_ok(P1, 1200)) of
-                                                true -> pad_short_1200(Raw, al_len(qconn_dcid(C)), Pn, La);
-                                                false -> Raw
-                                            end,
-                                            Ppkt = quic_protect_short(qconn_dcid(C), Pn, La, Pl, qspace_tx(Sp2)),
-                                            Ok = acr_quic_cc:path_amp_ok(P1, al_len(Ppkt)),
-                                            P2 = case al_truthy(Ok) of
-                                                true -> acr_quic_cc:qpath_with_probe(acr_quic_cc:path_add_tx(P1, al_len(Ppkt)), Ppkt);
-                                                false -> P1
-                                            end,
-                                            C1_1 = case al_truthy(Ok) of
-                                                true -> cset(C, 2, qspace_with_next_pn(Sp2, al_wrap((Pn + 1))));
-                                                false -> C
-                                            end,
-                                            accept_packet(qconn_with_path(C1_1, P2), 2, H, Up, Now)
-                                    end
+                                false -> Up = make_qpacket(
+                                    acr_quic_tx:kuopenres_pn(Res),
+                                    acr_quic_tx:kuopenres_payload(Res),
+                                    acr_quic_tx:kuopenres_b0(Res)
+                                ),
+                                Fs = quic_decode_frames(qpacket_payload(Up)),
+                                case (Fs =:= nil orelse Fs =:= []) of
+                                    true -> C;
+                                    false ->
+                                        C0 = commit_1rtt_ku(C, Sp2, Rx, Res, St, Ku2),
+                                        Sp2b = qconn_sp2(C0),
+                                        P0 = qconn_path(C0),
+                                        case ((Ip =:= acr_quic_cc:qpath_ip(P0)) andalso
+                                            (Port =:= acr_quic_cc:qpath_port(P0)) andalso
+                                            (al_len(acr_quic_cc:qpath_challenge(P0)) > 0) andalso
+                                            al_truthy(has_path_resp(Fs, acr_quic_cc:qpath_challenge(P0)))) of
+                                            true ->
+                                                C1_1 = qconn_with_cc(C0, acr_quic_cc:cubic_on_path_change(qconn_cc(C0), qconn_ip(C0), Ip)),
+                                                accept_packet(
+                                                    qconn_with_path(qconn_with_port(qconn_with_ip(C1_1, Ip), Port), acr_quic_cc:path_clear(P0)),
+                                                    2,
+                                                    H,
+                                                    Up,
+                                                    Now
+                                                );
+                                            false ->
+                                                P1 = acr_quic_cc:path_start_probe(P0, Ip, Port, al_len(D), Now),
+                                                Rchal = first_path_chal(Fs),
+                                                Pfs = case (al_len(Rchal) > 0) of
+                                                    true -> [{fpathresponse, Rchal}, {fpathchallenge, acr_quic_cc:qpath_challenge(P1)}];
+                                                    false -> [{fpathchallenge, acr_quic_cc:qpath_challenge(P1)}]
+                                                end,
+                                                Pn = qspace_next_pn(Sp2b),
+                                                Tx = qspace_tx(Sp2b),
+                                                Pr = acr_quic_tx:mig_finish_probe(
+                                                    P1,
+                                                    qhs_cipher(qconn_hs(C0)),
+                                                    acr_quic_tx:qkeyup_tx_phase(qconn_ku(C0)),
+                                                    qconn_dcid(C0),
+                                                    Pn,
+                                                    qspace_largest_acked(Sp2b),
+                                                    quic_encode_frames(Pfs),
+                                                    qkeys_key(Tx),
+                                                    qkeys_iv(Tx),
+                                                    qkeys_hp(Tx)
+                                                ),
+                                                C1_2 = case al_truthy(al_cdr(Pr)) of
+                                                    true -> cset(C0, 2, qspace_with_next_pn(Sp2b, al_wrap((Pn + 1))));
+                                                    false -> C0
+                                                end,
+                                                accept_packet(qconn_with_path(C1_2, al_car(Pr)), 2, H, Up, Now)
+                                        end
+                                end
                             end
+                        end
                     end
             end
     end.
@@ -2225,7 +2069,11 @@ on_dgram(C, D, Ip, Port, Now) ->
             end;
             false -> case (qconn_state(C) =:= 3) of
                 true -> C;
-                false -> C1_1 = pkt_loop(qconn_with_rx_bytes(C, al_wrap((qconn_rx_bytes(C) + al_len(D)))), D, Now),
+                false -> C0 = case al_truthy(qconn_validated(C)) of
+                    true -> C;
+                    false -> qconn_with_rx_bytes(C, al_wrap((qconn_rx_bytes(C) + al_len(D))))
+                end,
+                C1_1 = pkt_loop(C0, D, Now),
                 case ((qconn_state(C1_1) =:= 1) andalso
                     (not al_truthy(qconn_client(C1_1))) andalso
                     (not al_null(qconn_early(C1_1)))) of
@@ -2251,27 +2099,18 @@ on_dgrams(C, Ds, Now) ->
             )
     end.
 
+%% Build a fresh offline connection for deterministic quic-debug-* test hooks.
+% local
+% -spec debug_conn(boolean(), string(), integer(), quicconfig(), string()) -> qconn().
+debug_conn(Client, Ip, Port, Cfg, Seed) ->
+    new_conn(Client, -1, Ip, Port, "peerscid", "ourscid1", "origdcid", Cfg, Seed, 0, nil, 0, nil, nil).
+
 %% Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 %% starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
 %% contiguous-offset accept-queue app-pending rx-max-data).
 % -spec quic_debug_frames(quicconfig(), boolean(), integer(), list(qframe())) -> list(integer()).
 quic_debug_frames(Cfg, Client, I, Fs) ->
-    C0 = new_conn(
-        Client,
-        -1,
-        "",
-        0,
-        "peerscid",
-        "ourscid1",
-        "origdcid",
-        Cfg,
-        sha256("acr_quic debug"),
-        0,
-        nil,
-        0,
-        nil,
-        nil
-    ),
+    C0 = debug_conn(Client, "", 0, Cfg, sha256("acr_quic debug")),
     C = frames_loop(
         case (I =:= 2) of
             true -> qconn_with_state(C0, 1);
@@ -2327,27 +2166,7 @@ debug_dgrams_loop(C, I, Ds, Acc) ->
 %% after each datagram.
 % -spec quic_debug_dgrams(quicconfig(), boolean(), integer(), list(string())) -> list(list(integer())).
 quic_debug_dgrams(Cfg, Client, I, Ds) ->
-    debug_dgrams_loop(
-        new_conn(
-            Client,
-            -1,
-            "",
-            0,
-            "peerscid",
-            "ourscid1",
-            "origdcid",
-            Cfg,
-            sha256("acr_quic debug"),
-            0,
-            nil,
-            0,
-            nil,
-            nil
-        ),
-        I,
-        Ds,
-        nil
-    ).
+    debug_dgrams_loop(debug_conn(Client, "", 0, Cfg, sha256("acr_quic debug")), I, Ds, nil).
 
 %% Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
 %% time 10 + pn and carries MAX_DATA pn.
@@ -2401,36 +2220,11 @@ debug_ptos(C, K) ->
 
 %% Test hook: an established connection with application keys whose application space has packets 0,
 %% step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-%% the payload of one packet at time now, then runs ptos PTO expiries. Reports (err-code in-flight
-%% bytes-in-flight largest-acked cwnd lost queued-frames pn-sum loss-deadline pto-deadline queued-digest)
-%% of that space, pn-sum being the sum of the packet numbers still in flight.
+%% the payload of one packet at time now, then runs ptos PTO expiries.
 % -spec quic_debug_acks(quicconfig(), integer(), integer(), list(qframe()), integer(), integer()) -> list(integer()).
 quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
     K = quic_derive_keys(sha256("acr_quic debug acks")),
-    C0 = install_keys(
-        qconn_with_state(
-            new_conn(
-                nil,
-                -1,
-                "",
-                0,
-                "peerscid",
-                "ourscid1",
-                "origdcid",
-                Cfg,
-                sha256("acr_quic debug"),
-                0,
-                nil,
-                0,
-                nil,
-                nil
-            ),
-            1
-        ),
-        2,
-        K,
-        K
-    ),
+    C0 = install_keys(qconn_with_state(debug_conn(nil, "", 0, Cfg, sha256("acr_quic debug")), 1), 2, K, K),
     Sp = cspace(C0, 2),
     Sent = debug_sent(0, N, imax(Step, 1), sntip()),
     C1 = qconn_with_cc(
@@ -2475,32 +2269,10 @@ debug_mig_loop(C, Ds, Now) ->
 quic_debug_mig(Cfg, Seed, Ds) ->
     K = quic_derive_keys(sha256("acr_quic debug mig")),
     Cc0 = qcong_with_srtt(qcong_with_cwnd(acr_quic_cc:cubic_new_cong(), 60000), 20000000),
-    C0 = qconn_with_cc(
-        install_keys(
-            qconn_with_state(
-                new_conn(
-                    nil,
-                    -1,
-                    "10.0.0.1",
-                    4433,
-                    "peerscid",
-                    "ourscid1",
-                    "origdcid",
-                    Cfg,
-                    Seed,
-                    0,
-                    nil,
-                    0,
-                    nil,
-                    nil
-                ),
-                1
-            ),
-            2,
-            K,
-            K
-        ),
-        Cc0
+    C00 = debug_conn(nil, "10.0.0.1", 4433, Cfg, Seed),
+    C0 = qconn_with_hs(
+        qconn_with_cc(install_keys(qconn_with_state(C00, 1), 2, K, K), Cc0),
+        qhs_with_cipher(qconn_hs(C00), acr_quic_crypto:cipher_chacha20_poly1305())
     ),
     C = debug_mig_loop(C0, Ds, 1000),
     [
@@ -2510,6 +2282,50 @@ quic_debug_mig(Cfg, Seed, Ds) ->
         al_str(qcong_srtt(qconn_cc(C))),
         acr_quic_cc:qpath_challenge(qconn_path(C)),
         al_str(al_len(acr_quic_cc:qpath_probe(qconn_path(C))))
+    ].
+
+%% Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap.
+% -spec quic_debug_ku(quicconfig(), integer(), string(), string(), integer(), integer(), integer(), integer(), list({string(), {string(), integer()}})) -> list(integer()).
+quic_debug_ku(Cfg, Cipher, TxSec, RxSec, St0, IntegLim, ConfLim, Mode, Ds) ->
+    Tk = quic_derive_keys_for(Cipher, TxSec),
+    Rk = quic_derive_keys_for(Cipher, RxSec),
+    Ku0 = acr_quic_tx:qkeyup_with_conf_limit(
+        acr_quic_tx:qkeyup_with_integ_limit(acr_quic_tx:ku_init(Cipher, TxSec, RxSec), IntegLim),
+        ConfLim
+    ),
+    C00 = debug_conn((St0 =:= 0), "10.0.0.1", 4433, Cfg, sha256("debug-ku")),
+    C0 = qconn_with_flow(
+        qconn_with_ku(
+            qconn_with_hs(
+                install_keys(qconn_with_state(C00, St0), 2, Tk, Rk),
+                qhs_with_cipher(qconn_hs(C00), Cipher)
+            ),
+            Ku0
+        ),
+        qflow_with_peer_max_udp(qflow_with_peer_max_data(qconn_flow(C00), 65536), 65527)
+    ),
+    Res = case (Mode =:= 0) of
+        true -> al_cons(debug_mig_loop(C0, Ds, 1000), "");
+        false -> case (Mode =:= 1) of
+            true -> build_packet(qconn_with_ku(C0, acr_quic_tx:qkeyup_with_tx_pkts(Ku0, ConfLim)), 2, [{fping}], 1000);
+            false -> C1 = qconn_with_sendq(
+                put_stream(C0, acr_quic_tx:stream_append_tx(new_stream(1, 65536, 65536), zeros(2000), nil)),
+                [1]
+            ),
+            Np = next_packet(C1, 2),
+            build_packet(al_car(Np), 2, al_cdr(Np), 1000)
+        end
+    end,
+    Ku = qconn_ku(al_car(Res)),
+    [
+        qconn_err_code(al_car(Res)),
+        acr_quic_tx:qkeyup_rx_phase(Ku),
+        acr_quic_tx:qkeyup_tx_phase(Ku),
+        acr_quic_tx:qkeyup_updates(Ku),
+        acr_quic_tx:qkeyup_rx_fails(Ku),
+        acr_quic_tx:qkeyup_tx_pkts(Ku),
+        qspace_next_pn(qconn_sp2(al_car(Res))),
+        al_len(al_cdr(Res))
     ].
 
 %% ACK frame for the received ranges of a space.
@@ -2546,49 +2362,26 @@ fill_streams(C, Room, Acc, Tries) ->
             case (not maps:is_key(Sid, qconn_streams(C))) of
                 true -> fill_streams(qconn_with_sendq(C, Rest), Room, Acc, Tries);
                 false ->
-                    St = maps:get(Sid, qconn_streams(C), nil),
-                    Fl = qconn_flow(C),
-                    Buf = qstream_tx_buf(St),
-                    Blen = al_len(Buf),
-                    Off = qstream_tx_off(St),
-                    Hdr = al_wrap((3 + al_wrap((quic_vlq_len(Sid) + quic_vlq_len(Off))))),
-                    Credit = imin(al_wrap((qstream_tx_max(St) - Off)), al_wrap((qflow_peer_max_data(Fl) - qflow_tx_data(Fl)))),
-                    N = imax(0, imin(imin(Blen, Credit), imin(1000, al_wrap((Room - Hdr))))),
-                    FinNow = case al_truthy(qstream_tx_fin(St)) of
-                        true ->
-                            ((not al_truthy(qstream_tx_fin_sent(St))) andalso (N =:= Blen));
-                        false -> nil
-                    end,
-                    case (al_truthy(qstream_tx_reset(St)) orelse ((N =:= 0) andalso (not al_truthy(FinNow)))) of
+                    Fs = acr_quic_tx:fill_one_stream(maps:get(Sid, qconn_streams(C), nil), qconn_flow(C), Sid, Room),
+                    case (not al_truthy(acr_quic_tx:fillstep_ok(Fs))) of
                         true -> fill_streams(qconn_with_sendq(C, Rest), Room, Acc, al_wrap((Tries + 1)));
                         false ->
-                            St2 = qstream_with_tx_fin_sent(
-                                qstream_with_tx_off(qstream_with_tx_buf(St, al_sub(Buf, N, Blen)), al_wrap((Off + N))),
-                                case qstream_tx_fin_sent(St) of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        FinNow
-                                end
-                            ),
-                            More = stream_sendable(St2),
+                            Nq = case al_truthy(acr_quic_tx:fillstep_more(Fs)) of
+                                true -> (Rest ++ [Sid]);
+                                false -> Rest
+                            end,
                             C1 = qconn_with_flow(
-                                qconn_with_sendq(
-                                    put_stream(C, St2),
-                                    case al_truthy(More) of
-                                        true -> (Rest ++ [Sid]);
-                                        false -> Rest
-                                    end
-                                ),
-                                qflow_with_tx_data(Fl, al_wrap((qflow_tx_data(Fl) + N)))
+                                qconn_with_sendq(put_stream(C, acr_quic_tx:fillstep_st(Fs)), Nq),
+                                acr_quic_tx:fillstep_fl(Fs)
                             ),
-                            C2 = case al_truthy(FinNow) of
+                            C2 = case al_truthy(acr_quic_tx:fillstep_fin(Fs)) of
                                 true -> maybe_gc(C1, Sid);
                                 false -> C1
                             end,
                             fill_streams(
                                 C2,
-                                al_wrap((Room - al_wrap((Hdr + N)))),
-                                al_cons({fstream, Sid, Off, al_sub(Buf, 0, N), FinNow}, Acc),
+                                al_wrap((Room - acr_quic_tx:fillstep_used(Fs))),
+                                al_cons({fstream, Sid, acr_quic_tx:fillstep_off(Fs), acr_quic_tx:fillstep_data(Fs), acr_quic_tx:fillstep_fin(Fs)}, Acc),
                                 Tries
                             )
                     end
@@ -2606,29 +2399,51 @@ next_packet(C, I) ->
         true -> [make_ack(Sp)];
         false -> nil
     end,
-    Room = al_wrap((case (I =:= 2) of
-    true -> 1140;
-    false -> 1080
-end - case (Ack =:= nil orelse Ack =:= []) of
+    BaseRoom = case (I =:= 2) of
+        true -> acr_quic_tx:app_frame_room(quicconfig_max_dgram(qconn_cfg(C)), qflow_peer_max_udp(qconn_flow(C)));
+        false -> 1080
+    end,
+    Room = al_wrap((BaseRoom - case (Ack =:= nil orelse Ack =:= []) of
     true -> 0;
     false -> al_len(quic_encode_frame(al_car(Ack)))
 end)),
     Can = ((qcong_probes(Cc) > 0) orelse (al_wrap((qcong_bif(Cc) + 1200)) =< qcong_cwnd(Cc))),
     Sp1 = qspace_with_ack_pending(Sp, nil),
     case (not al_truthy(Can)) of
-        true -> al_cons(cset(C, I, Sp1), Ack);
-        false ->
-            Tp = take_pending(qspace_pending(Sp1), Room, nil),
+        true -> al_cons(case al_truthy(qspace_ack_pending(Sp)) of
+    true -> cset(C, I, Sp1);
+    false -> C
+end, Ack);
+        false -> case al_null(qspace_pending(Sp1)) of
+            true -> C0 = case al_truthy(qspace_ack_pending(Sp)) of
+                true -> cset(C, I, Sp1);
+                false -> C
+            end,
+            case ((I =:= 2) andalso (qconn_state(C0) =:= 1) andalso (not al_null(qconn_sendq(C0)))) of
+                true ->
+                    Fr = fill_streams(C0, Room, nil, 0),
+                    al_cons(al_car(Fr), case (Ack =:= nil orelse Ack =:= []) of
+    true -> lists:reverse(al_cdr(Fr));
+    false -> (Ack ++ lists:reverse(al_cdr(Fr)))
+end);
+                false -> al_cons(C0, Ack)
+            end;
+            false -> Tp = take_pending(qspace_pending(Sp1), Room, nil),
             Taken = al_car(Tp),
             Used = al_len(quic_encode_frames(Taken)),
-            C0 = cset(C, I, qspace_with_pending(Sp1, al_cdr(Tp))),
-            C1 = qconn_with_path_resps(C0, imax(0, al_wrap((qconn_path_resps(C0) - count_path_resps(Taken, 0))))),
+            C0_1 = cset(C, I, qspace_with_pending(Sp1, al_cdr(Tp))),
+            Dpr = count_path_resps(Taken, 0),
+            C1 = case (Dpr > 0) of
+                true -> qconn_with_path_resps(C0_1, imax(0, al_wrap((qconn_path_resps(C0_1) - Dpr))));
+                false -> C0_1
+            end,
             case ((I =:= 2) andalso (qconn_state(C) =:= 1)) of
                 true ->
-                    Fr = fill_streams(C1, al_wrap((Room - Used)), nil, 0),
-                    al_cons(al_car(Fr), append(Ack, lists:reverse(Taken), lists:reverse(al_cdr(Fr))));
+                    Fr_1 = fill_streams(C1, al_wrap((Room - Used)), nil, 0),
+                    al_cons(al_car(Fr_1), append(Ack, lists:reverse(Taken), lists:reverse(al_cdr(Fr_1))));
                 false -> al_cons(C1, (Ack ++ lists:reverse(Taken)))
             end
+        end
     end.
 
 %% True when fs contains PATH_CHALLENGE or PATH_RESPONSE (must be padded to 1200 B per RFC 9000 Section 8.2.1).
@@ -2648,110 +2463,116 @@ has_path_frame(Fs) ->
 %% Protect frames as the next packet of space i and return (updated-conn . wire-packet-or-empty-if-dropped).
 % local
 % -spec build_packet(qconn(), integer(), list(qframe()), integer()) -> {qconn(), string()}.
-build_packet(C, I, Fs, Now) ->
-    Sp = cspace(C, I),
-    Pn = qspace_next_pn(Sp),
-    La = qspace_largest_acked(Sp),
-    Elic = frames_eliciting(Fs),
-    Raw = quic_encode_frames(Fs),
-    Payload = case (I =:= 0) of
-        true -> pad_min(Raw, 1162);
-        false -> case ((I =:= 2) andalso al_truthy(has_path_frame(Fs)) andalso al_truthy(amp_ok(C, 1200))) of
-            true -> pad_short_1200(Raw, al_len(qconn_dcid(C)), Pn, La);
-            false -> Raw
-        end
+build_packet(C0, I, Fs, Now) ->
+    Ku0 = qconn_ku(C0),
+    C = case ((I =:= 2) andalso (acr_quic_tx:qkeyup_tx_pkts(Ku0) >= acr_quic_tx:qkeyup_conf_limit(Ku0))) of
+        true ->
+            case al_truthy(acr_quic_tx:ku_can_initiate(Ku0, qspace_largest_acked(qconn_sp2(C0)))) of
+                true -> rotate_tx_keys(C0);
+                false -> fail(C0, 15, "AEAD_LIMIT_REACHED")
+            end;
+        false -> C0
     end,
-    Pkt = case (I =:= 2) of
-        true -> quic_protect_short(qconn_dcid(C), Pn, La, Payload, qspace_tx(Sp));
+    case al_truthy(conn_done(C)) of
+        true -> al_cons(C, "");
         false ->
-            quic_protect_long(
-                case (I =:= 0) of
-                    true -> 0;
-                    false -> 2
-                end,
+            Sp = cspace(C, I),
+            Pn = qspace_next_pn(Sp),
+            Elic = frames_eliciting(Fs),
+            Tx = qspace_tx(Sp),
+            Pkt = acr_quic_tx:protect_space_pkt(
+                I,
+                qhs_cipher(qconn_hs(C)),
+                acr_quic_tx:qkeyup_tx_phase(qconn_ku(C)),
                 qconn_dcid(C),
                 qconn_scid(C),
-                "",
                 Pn,
-                La,
-                Payload,
-                qspace_tx(Sp)
-            )
-    end,
-    Cnt = qconn_cnt(C),
-    App = case (I =:= 2) of true -> Elic; false -> nil end,
-    Every = quicconfig_drop_every(qconn_cfg(C)),
-    Drop = case al_truthy(App) of
-        true ->
-            ((Every > 0) andalso (al_mod(qcnt_app_elic(Cnt), Every) =:= al_wrap((Every - 1))));
-        false -> nil
-    end,
-    Cc = qconn_cc(C),
-    Sp2 = qspace_with_next_pn(
-        case al_truthy(Elic) of
-            true -> qspace_with_sent(Sp, sn_put(qspace_sent(Sp), make_qsent(Pn, Now, al_len(Pkt), Fs)));
-            false -> Sp
-        end,
-        al_wrap((Pn + 1))
-    ),
-    Cc2 = case al_truthy(Elic) of
-        true ->
-            qcong_with_probes(
-                qcong_with_bif(Cc, al_wrap((qcong_bif(Cc) + al_len(Pkt)))),
-                imax(0, al_wrap((qcong_probes(Cc) - 1)))
-            );
-        false -> Cc
-    end,
-    Cnt2 = qcnt_with_dropped(
-        qcnt_with_app_elic(
-            qcnt_with_sent(Cnt, al_wrap((qcnt_sent(Cnt) + 1))),
-            al_wrap((qcnt_app_elic(Cnt) + case al_truthy(App) of
-                true -> 1;
-                false -> 0
-            end))
-        ),
-        al_wrap((qcnt_dropped(Cnt) + case al_truthy(Drop) of
-            true -> 1;
-            false -> 0
-        end))
-    ),
-    al_cons(add_tx(qconn_with_cnt(qconn_with_cc(cset(C, I, Sp2), Cc2), Cnt2), al_len(Pkt)), case al_truthy(Drop) of
+                qspace_largest_acked(Sp),
+                quic_encode_frames(Fs),
+                qkeys_key(Tx),
+                qkeys_iv(Tx),
+                qkeys_hp(Tx),
+                case al_truthy(has_path_frame(Fs)) of true -> amp_ok(C, 1200); false -> nil end
+            ),
+            Cnt = qconn_cnt(C),
+            App = case (I =:= 2) of true -> Elic; false -> nil end,
+            Every = quicconfig_drop_every(qconn_cfg(C)),
+            Drop = case al_truthy(App) of
+                true ->
+                    ((Every > 0) andalso (al_mod(qcnt_app_elic(Cnt), Every) =:= al_wrap((Every - 1))));
+                false -> nil
+            end,
+            Cc = qconn_cc(C),
+            Sp2 = qspace_with_next_pn(
+                case al_truthy(Elic) of
+                    true -> qspace_with_sent(Sp, sn_put(qspace_sent(Sp), make_qsent(Pn, Now, al_len(Pkt), Fs)));
+                    false -> Sp
+                end,
+                al_wrap((Pn + 1))
+            ),
+            Cc2 = case al_truthy(Elic) of
+                true ->
+                    qcong_with_probes(
+                        qcong_with_bif(Cc, al_wrap((qcong_bif(Cc) + al_len(Pkt)))),
+                        imax(0, al_wrap((qcong_probes(Cc) - 1)))
+                    );
+                false -> Cc
+            end,
+            Cnt2 = qcnt_with_dropped(
+                qcnt_with_app_elic(
+                    qcnt_with_sent(Cnt, al_wrap((qcnt_sent(Cnt) + 1))),
+                    al_wrap((qcnt_app_elic(Cnt) + case al_truthy(App) of
+                        true -> 1;
+                        false -> 0
+                    end))
+                ),
+                al_wrap((qcnt_dropped(Cnt) + case al_truthy(Drop) of
+                    true -> 1;
+                    false -> 0
+                end))
+            ),
+            C1 = case (I =:= 2) of
+                true -> qconn_with_ku(C, acr_quic_tx:ku_inc_tx_pkts(qconn_ku(C)));
+                false -> C
+            end,
+            al_cons(add_tx(qconn_with_cnt(qconn_with_cc(cset(C1, I, Sp2), Cc2), Cnt2), al_len(Pkt)), case al_truthy(Drop) of
     true -> "";
     false -> Pkt
-end).
-
-%% Transmit a reversed packet list: direct sendto for 1 packet, sendmmsg(2) batch for 2+.
-% local
-% !caps: !io
-% -spec tx_batch(qconn(), list(string())) -> integer().
-tx_batch(C, Acc) ->
-    case (Acc =:= nil orelse Acc =:= []) of
-        true -> 0;
-        false -> case al_null(al_cdr(Acc)) of
-            true -> acr_net:acr_udp_send_to_opt(qconn_fd(C), qconn_ip(C), qconn_port(C), al_car(Acc), 0),
-            1;
-            false -> acr_net:udp_send_batch(qconn_fd(C), qconn_ip(C), qconn_port(C), lists:reverse(Acc), 0)
-        end
+end)
     end.
 
-%% Collect packets for space i up to burst cap and transmit them via sendmmsg(2) batching.
+%% Transmit accumulated burst acc via GSO/sendmmsg and update QGso only when telemetry changed.
+% local
+% !caps: !io
+% -spec flush_gso(qconn(), list(string())) -> qconn().
+flush_gso(C, Acc) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> C;
+        false ->
+            G0 = qconn_gso(C),
+            G1 = acr_quic_tx:tx_gso_send(qconn_fd(C), qconn_ip(C), qconn_port(C), Acc, G0),
+            case ((acr_quic_tx:qgso_ok(G0) =:= acr_quic_tx:qgso_ok(G1)) andalso
+                (acr_quic_tx:qgso_bursts(G0) =:= acr_quic_tx:qgso_bursts(G1))) of
+                true -> C;
+                false -> qconn_with_gso(C, G1)
+            end
+    end.
+
+%% Collect packets for space i up to burst cap and transmit via UDP_SEGMENT GSO with sendmmsg fallback.
 % local
 % !caps: !io
 % -spec flush_batch(qconn(), integer(), integer(), integer(), integer(), list(string())) -> qconn().
 flush_batch(C, I, Now, N, Lim, Acc) ->
     case ((N >= Lim) orelse
+        al_truthy(conn_done(C)) orelse
         (not al_truthy(keys_ok(qspace_tx(cspace(C, I))))) orelse
         (not al_truthy(amp_ok(C, max_pkt())))) of
-        true ->
-            tx_batch(C, Acc),
-            C;
+        true -> flush_gso(C, Acc);
         false ->
             R = next_packet(C, I),
             Fs = al_cdr(R),
             case (Fs =:= nil orelse Fs =:= []) of
-                true ->
-                    tx_batch(al_car(R), Acc),
-                    al_car(R);
+                true -> flush_gso(al_car(R), Acc);
                 false ->
                     Bp = build_packet(al_car(R), I, Fs, Now),
                     flush_batch(
@@ -2773,17 +2594,21 @@ flush_batch(C, I, Now, N, Lim, Acc) ->
 % !caps: !io
 % -spec flush_space(qconn(), integer(), integer(), integer()) -> qconn().
 flush_space(C, I, Now, N) ->
-    flush_batch(
-        C,
-        I,
-        Now,
-        N,
-        case (I =:= 2) of
-            true -> acr_quic_cc:cubic_burst_cap(qconn_cc(C));
-            false -> 16
-        end,
-        nil
-    ).
+    case (not al_truthy(keys_ok(qspace_tx(cspace(C, I))))) of
+        true -> C;
+        false ->
+            flush_batch(
+                C,
+                I,
+                Now,
+                N,
+                case (I =:= 2) of
+                    true -> acr_quic_cc:cubic_burst_cap(qconn_cc(C));
+                    false -> 16
+                end,
+                nil
+            )
+    end.
 
 %% Send any pending migration PATH_CHALLENGE/PATH_RESPONSE probe to the candidate peer address.
 % local
@@ -2841,22 +2666,12 @@ flush(C, Now) ->
 % local
 % -spec close_space(qconn()) -> integer().
 close_space(C) ->
-    case al_truthy(keys_ok(qspace_tx(qconn_sp2(C)))) of
-        true -> case (qconn_state(C) =:= 1) of
-            true -> 2;
-            false -> case al_truthy(keys_ok(qspace_tx(qconn_sp1(C)))) of
-                true -> 1;
-                false -> 2
-            end
-        end;
-        false -> case al_truthy(keys_ok(qspace_tx(qconn_sp1(C)))) of
-            true -> 1;
-            false -> case al_truthy(keys_ok(qspace_tx(qconn_sp0(C)))) of
-                true -> 0;
-                false -> -1
-            end
-        end
-    end.
+    acr_quic_tx:close_space_idx(
+        keys_ok(qspace_tx(qconn_sp0(C))),
+        keys_ok(qspace_tx(qconn_sp1(C))),
+        keys_ok(qspace_tx(qconn_sp2(C))),
+        qconn_state(C)
+    ).
 
 %% Send CONNECTION_CLOSE immediately and enter the closing state; application errors are sent as
 %% APPLICATION_ERROR (0x0c) outside 1-RTT (RFC 9000 Section 10.2.3).
@@ -2877,31 +2692,21 @@ end, 0, Reason}
         true -> cspace(C, 0);
         false -> cspace(C, I)
     end,
-    Pn = qspace_next_pn(Sp),
-    La = qspace_largest_acked(Sp),
-    Payload = case (I =:= 0) of
-        true -> pad_min(quic_encode_frame(F), 1162);
-        false -> quic_encode_frame(F)
-    end,
-    Pkt = case (I < 0) of
-        true -> "";
-        false -> case (I =:= 2) of
-            true -> quic_protect_short(qconn_dcid(C), Pn, La, Payload, qspace_tx(Sp));
-            false -> quic_protect_long(
-                case (I =:= 0) of
-                    true -> 0;
-                    false -> 2
-                end,
-                qconn_dcid(C),
-                qconn_scid(C),
-                "",
-                Pn,
-                La,
-                Payload,
-                qspace_tx(Sp)
-            )
-        end
-    end,
+    Tx = qspace_tx(Sp),
+    Pkt = acr_quic_tx:protect_space_pkt(
+        I,
+        qhs_cipher(qconn_hs(C)),
+        acr_quic_tx:qkeyup_tx_phase(qconn_ku(C)),
+        qconn_dcid(C),
+        qconn_scid(C),
+        qspace_next_pn(Sp),
+        qspace_largest_acked(Sp),
+        quic_encode_frame(F),
+        qkeys_key(Tx),
+        qkeys_iv(Tx),
+        qkeys_hp(Tx),
+        nil
+    ),
     Sendable = case (al_len(Pkt) > 0) of true -> amp_ok(C, al_len(Pkt)); false -> nil end,
     _S = case al_truthy(Sendable) of
         true -> acr_net:acr_udp_send_to_opt(qconn_fd(C), qconn_ip(C), qconn_port(C), Pkt, 0);
@@ -2954,18 +2759,25 @@ read_ready(C, Sid) ->
             case (qstream_rx_reset(St) >= 0) of
                 true -> make_rdres(C, 2, "", nil);
                 false -> case (qstream_rx_ready_len(St) > 0) of
-                    true -> N = qstream_rx_ready_len(St),
-                    Data = bytes_concat(lists:reverse(qstream_rx_ready(St))),
-                    St2 = qstream_with_fin_delivered(qstream_with_rx_ready_len(qstream_with_rx_ready(St, nil), 0), Fin),
-                    C1 = consume_credit(C, St2, N),
+                    true -> P = acr_quic_tx:pull_rx_chunks(qstream_rx_ready(St), qstream_rx_ready_len(St), Fin, 3600),
+                    Data = acr_quic_tx:rxpull_data(P),
+                    Pfin = acr_quic_tx:rxpull_fin(P),
+                    St2 = qstream_with_fin_delivered(
+                        qstream_with_rx_ready_len(
+                            qstream_with_rx_ready(St, acr_quic_tx:rxpull_rest(P)),
+                            acr_quic_tx:rxpull_rest_len(P)
+                        ),
+                        Pfin
+                    ),
+                    C1 = consume_credit(C, St2, al_len(Data)),
                     make_rdres(
-                        case al_truthy(Fin) of
+                        case al_truthy(Pfin) of
                             true -> maybe_gc(C1, Sid);
                             false -> C1
                         end,
                         1,
                         Data,
-                        Fin
+                        Pfin
                     );
                     false -> case al_truthy(Fin) of
                         true -> make_rdres(maybe_gc(put_stream(C, qstream_with_fin_delivered(St, true)), Sid), 1, "", true);
@@ -2981,6 +2793,16 @@ read_ready(C, Sid) ->
             end
     end.
 
+%% Send a read reply in either QRRpc (for combined open+send+recv) or QRData shape.
+% local
+% !caps: !actors
+% -spec reply_read(qpend(), string(), boolean(), boolean()) -> boolean().
+reply_read(P, Data, Fin, Ok) ->
+    case al_truthy(qpend_rpc(P)) of
+        true -> (qpend_reply(P) ! {qrrpc, qpend_tag(P), qpend_sid(P), Data, Fin, Ok});
+        false -> (qpend_reply(P) ! {qrdata, qpend_tag(P), Data, Fin, Ok})
+    end.
+
 %% Answer or keep pending stream reads.
 % local
 % !caps: !actors
@@ -2993,18 +2815,41 @@ service_reads(C, Ps, Keep, Now) ->
             R = read_ready(C, qpend_sid(P)),
             St = rdres_status(R),
             case (St =:= 1) of
-                true -> (qpend_reply(P) ! {qrdata, qpend_tag(P), rdres_data(R), rdres_fin(R), true}),
+                true -> reply_read(P, rdres_data(R), rdres_fin(R), true),
                 service_reads(rdres_c(R), al_cdr(Ps), Keep, Now);
                 false -> case (St =:= 2) of
-                    true -> (qpend_reply(P) ! {qrdata, qpend_tag(P), "", nil, nil}),
+                    true -> reply_read(P, "", nil, nil),
                     service_reads(rdres_c(R), al_cdr(Ps), Keep, Now);
                     false -> case (qpend_deadline(P) =< Now) of
-                        true -> (qpend_reply(P) ! {qrdata, qpend_tag(P), "", nil, true}),
+                        true -> reply_read(P, "", nil, true),
                         service_reads(rdres_c(R), al_cdr(Ps), Keep, Now);
                         false -> service_reads(rdres_c(R), al_cdr(Ps), al_cons(P, Keep), Now)
                     end
                 end
             end
+    end.
+
+%% Reply to an accept-stream waiter, optionally bundling ready bidi request bytes + FIN (rpc = t).
+% local
+% !caps: !actors
+% -spec deliver_accept(qconn(), qpend(), integer()) -> qconn().
+deliver_accept(C, P, Sid) ->
+    case (not al_truthy(qpend_rpc(P))) of
+        true -> (qpend_reply(P) ! {qrint, qpend_tag(P), Sid}),
+        C;
+        false -> case al_truthy(uni_sid(Sid)) of
+            true -> (qpend_reply(P) ! {qrrpc, qpend_tag(P), Sid, "", nil, true}),
+            C;
+            false -> R = read_ready(C, Sid),
+            case (rdres_status(R) =:= 1) of
+                true ->
+                    (qpend_reply(P) ! {qrrpc, qpend_tag(P), Sid, rdres_data(R), rdres_fin(R), true}),
+                    rdres_c(R);
+                false ->
+                    (qpend_reply(P) ! {qrrpc, qpend_tag(P), Sid, "", nil, true}),
+                    C
+            end
+        end
     end.
 
 %% Hand newly opened peer streams to waiting accept-stream calls.
@@ -3018,10 +2863,17 @@ service_accepts(C, Ps, Keep, Now) ->
             P = al_car(Ps),
             Ns = qconn_new_streams(C),
             case (not (Ns =:= nil orelse Ns =:= [])) of
-                true -> (qpend_reply(P) ! {qrint, qpend_tag(P), al_car(Ns)}),
-                service_accepts(qconn_with_new_streams(C, al_cdr(Ns)), al_cdr(Ps), Keep, Now);
+                true -> service_accepts(
+                    deliver_accept(qconn_with_new_streams(C, al_cdr(Ns)), P, al_car(Ns)),
+                    al_cdr(Ps),
+                    Keep,
+                    Now
+                );
                 false -> case ((qconn_state(C) >= 2) orelse (qpend_deadline(P) =< Now)) of
-                    true -> (qpend_reply(P) ! {qrint, qpend_tag(P), -1}),
+                    true -> case al_truthy(qpend_rpc(P)) of
+                        true -> (qpend_reply(P) ! {qrrpc, qpend_tag(P), -1, "", nil, nil});
+                        false -> (qpend_reply(P) ! {qrint, qpend_tag(P), -1})
+                    end,
                     service_accepts(C, al_cdr(Ps), Keep, Now);
                     false -> service_accepts(C, al_cdr(Ps), al_cons(P, Keep), Now)
                 end
@@ -3048,28 +2900,23 @@ service_readys(C, Ps, Keep, Now) ->
             end
     end.
 
-%% Answer every kind of pending call.
+%% Answer every kind of pending call (skipping empty waiter lists to avoid redundant QConn copies).
 % local
 % !caps: !actors
 % -spec service(qconn(), integer()) -> qconn().
 service(C, Now) ->
-    C1 = service_reads(C, qconn_reads(C), nil, Now),
-    C2 = service_accepts(C1, qconn_accepts(C1), nil, Now),
-    service_readys(C2, qconn_readys(C2), nil, Now).
-
-%% True when every byte queued on every stream was sent and acknowledged.
-% local
-% -spec all_acked(qconn()) -> boolean().
-all_acked(C) ->
-    (al_null(qconn_sendq(C)) andalso
-        al_null(qspace_pending(qconn_sp2(C))) andalso
-        (sn_count(qspace_sent(qconn_sp2(C))) =:= 0)).
-
-%% Number of open streams.
-% local
-% -spec stream_count(qconn()) -> integer().
-stream_count(C) ->
-    al_len(maps:keys(qconn_streams(C))).
+    C1 = case al_null(qconn_reads(C)) of
+        true -> C;
+        false -> service_reads(C, qconn_reads(C), nil, Now)
+    end,
+    C2 = case al_null(qconn_accepts(C1)) of
+        true -> C1;
+        false -> service_accepts(C1, qconn_accepts(C1), nil, Now)
+    end,
+    case al_null(qconn_readys(C2)) of
+        true -> C2;
+        false -> service_readys(C2, qconn_readys(C2), nil, Now)
+    end.
 
 %% Snapshot connection statistics.
 % local
@@ -3090,7 +2937,7 @@ stats_of(C) ->
         al_wrap(al_div(qcong_srtt(Cc), 1000)),
         qconn_peer_code(C),
         qconn_local_code(C),
-        stream_count(C),
+        al_len(maps:keys(qconn_streams(C))),
         qconn_dcid(C)
     ).
 
@@ -3120,11 +2967,7 @@ api_send(C, Sid, Data, Fin) ->
                 al_truthy(qstream_tx_reset(St)) orelse
                 (al_truthy(uni_sid(Sid)) andalso (not al_truthy(local_sid(C, Sid))))) of
                 true -> [C];
-                false ->
-                    al_cons(enqueue_send(
-    put_stream(C, qstream_with_tx_fin(qstream_with_tx_buf(St, (qstream_tx_buf(St) ++ Data)), Fin)),
-    Sid
-), true)
+                false -> al_cons(enqueue_send(put_stream(C, acr_quic_tx:stream_append_tx(St, Data, Fin)), Sid), true)
             end
     end.
 
@@ -3143,27 +2986,24 @@ pend_deadline(Ps, Best) ->
 next_deadline(C) ->
     Calls = pend_deadline(qconn_reads(C), pend_deadline(qconn_accepts(C), pend_deadline(qconn_readys(C), -1))),
     Cr = qconn_close_req(C),
-    Crd = case (Cr =:= nil orelse Cr =:= []) of
-        true -> -1;
-        false -> qpend_deadline(Cr)
-    end,
-    case (qconn_state(C) >= 2) of
-        true -> dl_min(Calls, qconn_linger(C));
-        false ->
-            dl_min(
-                dl_min(Calls, Crd),
-                dl_min(
-                    case (al_truthy(qconn_client(C)) orelse (not (qconn_state(C) =:= 0))) of
-                        true -> -1;
-                        false -> al_wrap((qconn_born(C) + hs_timeout_ns(C)))
-                    end,
-                    dl_min(
-                        al_wrap((qconn_last_rx(C) + al_wrap((quicconfig_idle_ms(qconn_cfg(C)) * 1000000)))),
-                        dl_min(pto_any(C), dl_min(loss_deadline(C, 0), dl_min(loss_deadline(C, 1), loss_deadline(C, 2))))
-                    )
-                )
-            )
-    end.
+    acr_quic_tx:ku_next_deadline(
+        qconn_state(C),
+        qconn_client(C),
+        Calls,
+        case (Cr =:= nil orelse Cr =:= []) of
+            true -> -1;
+            false -> qpend_deadline(Cr)
+        end,
+        qconn_linger(C),
+        qconn_born(C),
+        hs_timeout_ns(C),
+        qconn_last_rx(C),
+        quicconfig_idle_ms(qconn_cfg(C)),
+        pto_any(C),
+        loss_deadline(C, 0),
+        loss_deadline(C, 1),
+        loss_deadline(C, 2)
+    ).
 
 %% Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout.
 % local
@@ -3178,26 +3018,18 @@ on_timer(C, Now) ->
                 true -> on_pto(C1);
                 false -> C1
             end,
-            case ((al_wrap((Now - qconn_last_rx(C2))) >= al_wrap((quicconfig_idle_ms(qconn_cfg(C2)) * 1000000))) orelse
-                ((not al_truthy(qconn_client(C2))) andalso
-                    (qconn_state(C2) =:= 0) andalso
-                    (al_wrap((Now - qconn_born(C2))) >= hs_timeout_ns(C2)))) of
+            case al_truthy(acr_quic_tx:conn_idle_expired(
+                Now,
+                qconn_last_rx(C2),
+                quicconfig_idle_ms(qconn_cfg(C2)),
+                qconn_client(C2),
+                qconn_state(C2),
+                qconn_born(C2),
+                hs_timeout_ns(C2)
+            )) of
                 true -> qconn_with_state(C2, 3);
                 false -> C2
             end
-    end.
-
-%% Fail pending reads that can no longer complete and close requests once the connection closed.
-% local
-% !caps: !actors
-% -spec finish_close_req(qconn()) -> qconn().
-finish_close_req(C) ->
-    Cr = qconn_close_req(C),
-    case (Cr =:= nil orelse Cr =:= []) of
-        true -> C;
-        false ->
-            (qpend_reply(Cr) ! {qrbool, qpend_tag(Cr), true}),
-            qconn_with_close_req(C, nil)
     end.
 
 %% Apply fatal errors and graceful close requests, notify the endpoint and set the linger deadline
@@ -3207,19 +3039,25 @@ finish_close_req(C) ->
 % -spec check_close(qconn(), integer()) -> qconn().
 check_close(C, Now) ->
     Cr = qconn_close_req(C),
+    DoneAll = (al_null(qconn_sendq(C)) andalso
+        al_null(qspace_pending(qconn_sp2(C))) andalso
+        (sn_count(qspace_sent(qconn_sp2(C))) =:= 0)),
     C1 = case ((qconn_err_code(C) >= 0) andalso (qconn_state(C) < 2)) of
         true -> local_close(C, nil, qconn_err_code(C), qconn_err_reason(C), Now);
         false -> case ((not (Cr =:= nil orelse Cr =:= [])) andalso
             (qconn_state(C) < 2) andalso
-            ((qconn_state(C) =:= 0) orelse al_truthy(all_acked(C)) orelse (qpend_deadline(Cr) =< Now))) of
+            ((qconn_state(C) =:= 0) orelse al_truthy(DoneAll) orelse (qpend_deadline(Cr) =< Now))) of
             true -> local_close(C, true, qconn_close_code(C), qconn_close_reason(C), Now);
             false -> C
         end
     end,
     Done = (qconn_state(C1) >= 2),
-    C2 = case al_truthy(Done) of
-        true -> finish_close_req(C1);
-        false -> C1
+    Cr1 = qconn_close_req(C1),
+    C2 = case ((not al_truthy(Done)) orelse (Cr1 =:= nil orelse Cr1 =:= [])) of
+        true -> C1;
+        false ->
+            (qpend_reply(Cr1) ! {qrbool, qpend_tag(Cr1), true}),
+            qconn_with_close_req(C1, nil)
     end,
     Ep = qconn_endpoint(C2),
     case (al_truthy(Done) andalso (qconn_linger(C2) =:= 0)) of
@@ -3289,14 +3127,7 @@ api_migrate(C) ->
             case (Popped =:= nil orelse Popped =:= []) of
                 true -> [C];
                 false ->
-                    V6 = (bytes_find_byte(qconn_ip(C), 0, 58) >= 0),
-                    B = acr_net:acr_udp_bind_opt(
-                        case al_truthy(V6) of
-                            true -> "::";
-                            false -> "0.0.0.0"
-                        end,
-                        0
-                    ),
+                    B = acr_quic_tx:bind_any_udp(qconn_ip(C)),
                     case (B =:= nil orelse B =:= []) of
                         true -> [C];
                         false ->
@@ -3307,7 +3138,7 @@ api_migrate(C) ->
                             OldRd = qconn_rd(C),
                             _Cl = case (OldRd =:= nil orelse OldRd =:= []) of
                                 true -> true;
-                                false -> close_after_reader(OldRd, qconn_fd(C))
+                                false -> acr_quic_tx:close_after_reader_generic(OldRd, qconn_fd(C))
                             end,
                             Nt = acr_quic_cc:path_next_token(qconn_path(C), qconn_ip(C), qconn_port(C)),
                             P1 = acr_quic_cc:path_record_client_chal(al_car(Nt), al_cdr(Nt), sys_time_ns()),
@@ -3356,7 +3187,7 @@ conn_exit(C) ->
     begin
         Rd = qconn_rd(C),
         case (al_truthy(qconn_client(C)) andalso (not (Rd =:= nil orelse Rd =:= []))) of
-            true -> close_after_reader(Rd, qconn_fd(C));
+            true -> acr_quic_tx:close_after_reader_generic(Rd, qconn_fd(C));
             false -> nil
         end
     end,
@@ -3376,6 +3207,78 @@ conn_step(C) ->
         false -> conn_loop(C3)
     end.
 
+%% Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
+% local
+% -spec api_key_update(qconn()) -> {qconn(), boolean()}.
+api_key_update(C) ->
+    case ((not (qconn_state(C) =:= 1)) orelse
+        (not al_truthy(acr_quic_tx:ku_can_initiate(qconn_ku(C), qspace_largest_acked(qconn_sp2(C)))))) of
+        true -> [C];
+        false -> al_cons(queue_frame(rotate_tx_keys(C), 2, {fping}), true)
+    end.
+
+%% Handle QRecv on the fast path: reply immediately if data/EOF/error is already buffered, else park.
+% local
+% !caps: (!io !actors)
+% -spec handle_recv(qconn(), pid(), integer(), integer(), integer()) -> atom().
+handle_recv(C, Reply, Tag, Sid, Tmo) ->
+    R = read_ready(C, Sid),
+    St = rdres_status(R),
+    case (St =:= 1) of
+        true -> (Reply ! {qrdata, Tag, rdres_data(R), rdres_fin(R), true}),
+        C1 = rdres_c(R),
+        case al_null(qspace_pending(qconn_sp2(C1))) of
+            true -> conn_loop(C1);
+            false -> conn_step(C1)
+        end;
+        false -> case (St =:= 2) of
+            true -> (Reply ! {qrdata, Tag, "", nil, nil}),
+            conn_loop(C);
+            false -> case (Tmo =< 0) of
+                true -> (Reply ! {qrdata, Tag, "", nil, true}),
+                conn_loop(C);
+                false -> conn_loop(
+                    qconn_with_reads(
+                        C,
+                        (qconn_reads(C) ++ [make_qpend(Reply, Tag, Sid, deadline_after(sys_time_ns(), Tmo), nil)])
+                    )
+                )
+            end
+        end
+    end.
+
+%% Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter.
+% local
+% !caps: (!io !actors)
+% -spec handle_open_rpc(qconn(), pid(), integer(), string(), integer()) -> atom().
+handle_open_rpc(C, Reply, Tag, Data, Tmo) ->
+    case (qconn_app_goaway(C) >= 0) of
+        true ->
+            (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
+            conn_loop(C);
+        false ->
+            Ro = api_open(C, true),
+            case (al_cdr(Ro) < 0) of
+                true ->
+                    (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
+                    conn_loop(al_car(Ro));
+                false ->
+                    Rs = api_send(al_car(Ro), al_cdr(Ro), Data, true),
+                    case (not al_truthy(al_cdr(Rs))) of
+                        true ->
+                            (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
+                            conn_loop(al_car(Rs));
+                        false ->
+                            conn_step(
+                                qconn_with_reads(
+                                    al_car(Rs),
+                                    (qconn_reads(al_car(Rs)) ++ [make_qpend(Reply, Tag, al_cdr(Ro), deadline_after(sys_time_ns(), Tmo), true)])
+                                )
+                            )
+                    end
+            end
+    end.
+
 %% Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
 %% reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
 % local
@@ -3393,120 +3296,186 @@ conn_loop(C) ->
         {qdgrams, Ds} -> conn_step(drain_dgrams(on_dgrams(C, Ds, sys_time_ns()), 0));
         {qopen, Reply, Tag, Bidi} -> R = api_open(C, Bidi),
         (Reply ! {qrint, Tag, al_cdr(R)}),
-        conn_step(al_car(R));
+        conn_loop(al_car(R));
         {qsend, Reply_1, Tag_1, Sid, Data, Fin} -> R_1 = api_send(C, Sid, Data, Fin),
         (Reply_1 ! {qrbool, Tag_1, al_cdr(R_1)}),
         conn_step(al_car(R_1));
-        {qrecv, Reply_2, Tag_2, Sid_1, Tmo} -> conn_step(
-            qconn_with_reads(
-                C,
-                (qconn_reads(C) ++ [make_qpend(Reply_2, Tag_2, Sid_1, deadline_after(sys_time_ns(), Tmo))])
-            )
-        );
-        {qreset, Reply_3, Tag_3, Sid_2, Code} -> Ok = ((qconn_state(C) =:= 1) andalso
-            maps:is_key(Sid_2, qconn_streams(C)) andalso
-            (not (al_truthy(uni_sid(Sid_2)) andalso (not al_truthy(local_sid(C, Sid_2)))))),
-        (Reply_3 ! {qrbool, Tag_3, Ok}),
+        {qsendasync, Sid_1, Data_1, Fin_1} -> conn_step(al_car(api_send(C, Sid_1, Data_1, Fin_1)));
+        {qsendpart, Sid_2, Data_2} -> conn_loop(al_car(api_send(C, Sid_2, Data_2, nil)));
+        {qopensend, Reply_2, Tag_2, Bidi_1, Data_3, Fin_2} -> Ro = api_open(C, Bidi_1),
+        case (al_cdr(Ro) < 0) of
+            true ->
+                (Reply_2 ! {qrint, Tag_2, -1}),
+                conn_loop(al_car(Ro));
+            false ->
+                Rs = api_send(al_car(Ro), al_cdr(Ro), Data_3, Fin_2),
+                (Reply_2 ! {qrint, Tag_2, case al_truthy(al_cdr(Rs)) of
+    true -> al_cdr(Ro);
+    false -> -1
+end}),
+                conn_step(al_car(Rs))
+        end;
+        {qopenbuf, Reply_3, Tag_3, Data_4} -> case (qconn_app_goaway(C) >= 0) of
+            true ->
+                (Reply_3 ! {qrint, Tag_3, -1}),
+                conn_loop(C);
+            false ->
+                Ro_1 = api_open(C, true),
+                case (al_cdr(Ro_1) < 0) of
+                    true ->
+                        (Reply_3 ! {qrint, Tag_3, -1}),
+                        conn_loop(al_car(Ro_1));
+                    false ->
+                        Rs_1 = api_send(al_car(Ro_1), al_cdr(Ro_1), Data_4, nil),
+                        (Reply_3 ! {qrint, Tag_3, case al_truthy(al_cdr(Rs_1)) of
+    true -> al_cdr(Ro_1);
+    false -> -1
+end}),
+                        conn_loop(al_car(Rs_1))
+                end
+        end;
+        {qsendrecv, Reply_4, Tag_4, Sid_3, Data_5, Tmo} -> Rs_2 = api_send(C, Sid_3, Data_5, true),
+        case (not al_truthy(al_cdr(Rs_2))) of
+            true ->
+                (Reply_4 ! {qrrpc, Tag_4, Sid_3, "", nil, nil}),
+                conn_loop(al_car(Rs_2));
+            false ->
+                conn_step(
+                    qconn_with_reads(
+                        al_car(Rs_2),
+                        (qconn_reads(al_car(Rs_2)) ++ [make_qpend(Reply_4, Tag_4, Sid_3, deadline_after(sys_time_ns(), Tmo), true)])
+                    )
+                )
+        end;
+        {qopensendrecv, Reply_5, Tag_5, Data_6, Tmo_1} -> handle_open_rpc(C, Reply_5, Tag_5, Data_6, Tmo_1);
+        {qsetgoaway, Reply_6, Tag_6, Id} -> (Reply_6 ! {qrbool, Tag_6, true}),
+        conn_loop(qconn_with_app_goaway(C, Id));
+        {qrecv, Reply_7, Tag_7, Sid_4, Tmo_2} -> handle_recv(C, Reply_7, Tag_7, Sid_4, Tmo_2);
+        {qreset, Reply_8, Tag_8, Sid_5, Code} -> Ok = ((qconn_state(C) =:= 1) andalso
+            maps:is_key(Sid_5, qconn_streams(C)) andalso
+            (not (al_truthy(uni_sid(Sid_5)) andalso (not al_truthy(local_sid(C, Sid_5)))))),
+        (Reply_8 ! {qrbool, Tag_8, Ok}),
         conn_step(
             case al_truthy(Ok) of
-                true -> reset_local(C, Sid_2, Code);
+                true -> reset_local(C, Sid_5, Code);
                 false -> C
             end
         );
-        {qacceptstream, Reply_4, Tag_4, Tmo_1} -> conn_step(
-            qconn_with_accepts(
-                C,
-                (qconn_accepts(C) ++ [make_qpend(Reply_4, Tag_4, -1, deadline_after(sys_time_ns(), Tmo_1))])
-            )
-        );
-        {qwaitready, Reply_5, Tag_5, Tmo_2} -> conn_step(
+        {qacceptstream, Reply_9, Tag_9, Tmo_3} -> Ns = qconn_new_streams(C),
+        case (not (Ns =:= nil orelse Ns =:= [])) of
+            true ->
+                (Reply_9 ! {qrint, Tag_9, al_car(Ns)}),
+                conn_loop(qconn_with_new_streams(C, al_cdr(Ns)));
+            false ->
+                conn_step(
+                    qconn_with_accepts(
+                        C,
+                        (qconn_accepts(C) ++ [make_qpend(Reply_9, Tag_9, -1, deadline_after(sys_time_ns(), Tmo_3), nil)])
+                    )
+                )
+        end;
+        {qacceptstreamdata, Reply_10, Tag_10, Tmo_4} -> Ns_1 = qconn_new_streams(C),
+        case (not (Ns_1 =:= nil orelse Ns_1 =:= [])) of
+            true ->
+                C1 = deliver_accept(
+                    qconn_with_new_streams(C, al_cdr(Ns_1)),
+                    make_qpend(Reply_10, Tag_10, -1, 0, true),
+                    al_car(Ns_1)
+                ),
+                case al_null(qspace_pending(qconn_sp2(C1))) of
+                    true -> conn_loop(C1);
+                    false -> conn_step(C1)
+                end;
+            false ->
+                conn_loop(
+                    qconn_with_accepts(
+                        C,
+                        (qconn_accepts(C) ++ [make_qpend(Reply_10, Tag_10, -1, deadline_after(sys_time_ns(), Tmo_4), true)])
+                    )
+                )
+        end;
+        {qwaitready, Reply_11, Tag_11, Tmo_5} -> conn_step(
             qconn_with_readys(
                 C,
-                (qconn_readys(C) ++ [make_qpend(Reply_5, Tag_5, -1, deadline_after(sys_time_ns(), Tmo_2))])
+                (qconn_readys(C) ++ [make_qpend(Reply_11, Tag_11, -1, deadline_after(sys_time_ns(), Tmo_5), nil)])
             )
         );
-        {qclose, Reply_6, Tag_6, Code_1, Reason} -> case ((qconn_state(C) >= 2) orelse (not al_null(qconn_close_req(C)))) of
+        {qclose, Reply_12, Tag_12, Code_1, Reason} -> case ((qconn_state(C) >= 2) orelse (not al_null(qconn_close_req(C)))) of
             true ->
-                (Reply_6 ! {qrbool, Tag_6, true}),
+                (Reply_12 ! {qrbool, Tag_12, true}),
                 conn_step(C);
             false ->
                 conn_step(
                     qconn_with_close_reason(
                         qconn_with_close_code(
-                            qconn_with_close_req(C, make_qpend(Reply_6, Tag_6, -1, deadline_after(sys_time_ns(), 2000))),
+                            qconn_with_close_req(C, make_qpend(Reply_12, Tag_12, -1, deadline_after(sys_time_ns(), 2000), nil)),
                             Code_1
                         ),
                         Reason
                     )
                 )
         end;
-        {qmigrate, Reply_7, Tag_7} -> R_2 = api_migrate(C),
-        (Reply_7 ! {qrbool, Tag_7, al_cdr(R_2)}),
+        {qmigrate, Reply_13, Tag_13} -> R_2 = api_migrate(C),
+        (Reply_13 ! {qrbool, Tag_13, al_cdr(R_2)}),
         conn_step(al_car(R_2));
-        {qinfo, Reply_8, Tag_8} -> (Reply_8 ! {qrinfo, Tag_8, stats_of(C)}),
+        {qkeyupdate, Reply_14, Tag_14} -> R_3 = api_key_update(C),
+        (Reply_14 ! {qrbool, Tag_14, al_cdr(R_3)}),
+        conn_step(al_car(R_3));
+        {qkuinfo, Reply_15, Tag_15} -> Ku = qconn_ku(C),
+        (Reply_15 ! {qrpair, Tag_15, acr_quic_tx:qkeyup_tx_phase(Ku), acr_quic_tx:qkeyup_updates(Ku)}),
+        conn_loop(C);
+        {qgsoinfo, Reply_16, Tag_16} -> G = qconn_gso(C),
+        (Reply_16 ! {qrpair, Tag_16, acr_quic_tx:qgso_bursts(G), acr_quic_tx:qgso_pkts(G)}),
+        conn_loop(C);
+        {qinfo, Reply_17, Tag_17} -> (Reply_17 ! {qrinfo, Tag_17, stats_of(C)}),
         conn_loop(C);
         _ -> conn_loop(C)
     after Ms ->
         conn_step(on_timer(C, sys_time_ns()))
     end.
 
-%% Forward batched datagrams from the UDP socket via recvmmsg(2) until the owner exits or kills the reader.
+%% Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.
+% local
+% !caps: !actors
+% -spec send_chunk_list(pid(), list(list({string(), {string(), list(integer())}}))) -> boolean().
+send_chunk_list(Target, Cs) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> true;
+        false ->
+            G = al_car(Cs),
+            case al_null(al_cdr(G)) of
+                true ->
+                    X = al_car(G),
+                    (Target ! {qdgram, al_car(X), al_car(al_cdr(X)), al_car(al_cdr(al_cdr(X)))});
+                false -> (Target ! {qdgrams, G})
+            end,
+            send_chunk_list(Target, al_cdr(Cs))
+    end.
+
+%% Forward batched datagrams from the UDP socket via UDP_GRO or recvmmsg(2) until owner exits.
 % local
 % !caps: (!io !actors)
-% -spec reader_loop(integer(), pid()) -> atom().
-reader_loop(Fd, Target) ->
-    Batch = acr_net:udp_recv_batch(Fd, 4096, 16, 100),
+% -spec reader_loop(integer(), pid(), boolean()) -> atom().
+reader_loop(Fd, Target, Gro) ->
+    Batch = acr_quic_tx:recv_dgram_batch(Fd, Gro),
     case (Batch =:= nil orelse Batch =:= []) of
         true -> nil;
-        false -> case al_null(al_cdr(Batch)) of
-            true -> R = al_car(Batch),
-            (Target ! {qdgram, al_car(R), al_car(al_cdr(R)), al_car(al_cdr(al_cdr(R)))});
-            false -> (Target ! {qdgrams, Batch})
-        end
+        false -> send_chunk_list(Target, acr_quic_tx:chunk_dgrams(Batch))
     end,
     receive
         [down, _, _] -> 'owner-down'
     after 0 ->
-        reader_loop(Fd, Target)
+        reader_loop(Fd, Target, Gro)
     end.
 
-%% Reader actor entry: monitor the owner so the reader never outlives it.
+%% Reader actor entry: monitor the owner and enable UDP_GRO when supported by the kernel.
 % local
 % !caps: (!io !actors)
 % -spec reader_start(integer(), pid()) -> atom().
 reader_start(Fd, Target) ->
+    Gro = acr_net:acr_udp_set_gro(Fd, true),
     erlang:monitor(process, Target),
-    reader_loop(Fd, Target).
-
-%% Kill a monitored socket reader and wait for its :DOWN notice, re-sending the kill up to tries
-%% times (2 s each); true only once the exit is confirmed, so callers close the socket only then.
-% local
-% !caps: (!io !actors)
-% -spec stop_reader(pid(), integer()) -> boolean().
-stop_reader(Rd, Tries) ->
-    case (Tries =< 0) of
-        true -> nil;
-        false ->
-            acr_supervisor:exit_actor(Rd, kill),
-            receive
-                [down, P, _] when (P =:= Rd) -> true
-            after 2000 ->
-                stop_reader(Rd, al_wrap((Tries - 1)))
-            end
-    end.
-
-%% Close fd only after the reader's exit is confirmed; an unconfirmed reader leaks the socket
-%% rather than risk it reading a reused descriptor.
-% local
-% !caps: (!io !actors)
-% -spec close_after_reader(pid(), integer()) -> boolean().
-close_after_reader(Rd, Fd) ->
-    case al_truthy(stop_reader(Rd, 10)) of
-        true ->
-            acr_net:acr_udp_close(Fd),
-            true;
-        false -> nil
-    end.
+    reader_loop(Fd, Target, Gro).
 
 %% Client connection actor: own the UDP socket and reader, run the connection (conn-exit closes socket/reader).
 % local
@@ -3638,16 +3607,47 @@ ep_route(Ep, D, Ip, Port) ->
         end
     end.
 
-%% Route a batch of datagrams returned by udp-recv-batch.
+%% Route a batch of datagrams returned by udp-recv-batch/acr-udp-recv-gro, coalescing consecutive
+%% datagrams targeting the same connection pid into 4 KiB-slab-friendly QDgrams messages.
 % local
 % !caps: (!io !actors !fs-ro)
-% -spec ep_route_batch(qep(), list({string(), {string(), list(integer())}})) -> qep().
-ep_route_batch(Ep, Ds) ->
+% -spec ep_route_run(qep(), list({string(), {string(), list(integer())}}), pid() | nil, list({string(), {string(), list(integer())}})) -> qep().
+ep_route_run(Ep, Ds, Cur, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
-        true -> Ep;
+        true ->
+            case (Cur =:= nil orelse Cur =:= []) of
+                true -> nil;
+                false -> send_chunk_list(Cur, acr_quic_tx:chunk_dgrams(lists:reverse(Acc)))
+            end,
+            Ep;
         false ->
             It = al_car(Ds),
-            ep_route_batch(ep_route(Ep, al_car(It), al_car(al_cdr(It)), al_car(al_cdr(al_cdr(It)))), al_cdr(Ds))
+            Dcid = dgram_dcid(al_car(It)),
+            Conns = qep_conns(Ep),
+            case maps:is_key(Dcid, Conns) of
+                true ->
+                    P = maps:get(Dcid, Conns, nil),
+                    case ((not (Cur =:= nil orelse Cur =:= [])) andalso (P =:= Cur)) of
+                        true -> ep_route_run(Ep, al_cdr(Ds), Cur, al_cons(It, Acc));
+                        false ->
+                            case (Cur =:= nil orelse Cur =:= []) of
+                                true -> nil;
+                                false -> send_chunk_list(Cur, acr_quic_tx:chunk_dgrams(lists:reverse(Acc)))
+                            end,
+                            ep_route_run(Ep, al_cdr(Ds), P, [It])
+                    end;
+                false ->
+                    case (Cur =:= nil orelse Cur =:= []) of
+                        true -> nil;
+                        false -> send_chunk_list(Cur, acr_quic_tx:chunk_dgrams(lists:reverse(Acc)))
+                    end,
+                    ep_route_run(
+                        ep_route(Ep, al_car(It), al_car(al_cdr(It)), al_car(al_cdr(al_cdr(It)))),
+                        al_cdr(Ds),
+                        nil,
+                        nil
+                    )
+            end
     end.
 
 %% A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
@@ -3666,12 +3666,6 @@ ep_down(Ep, P) ->
         ),
         list_drop_eq(qep_ready(Ep), P, nil)
     ).
-
-%% Remove routing entries of a closed connection.
-% local
-% -spec ep_forget(#{string() => pid()}, list(string())) -> #{string() => pid()}.
-ep_forget(Conns, Cids) ->
-    map_del_keys(Conns, Cids).
 
 %% Match ready connections with accept waiters and expire waiters.
 % local
@@ -3692,32 +3686,6 @@ ep_service(Ep, Ws, Keep, Now) ->
                     false -> ep_service(Ep, al_cdr(Ws), al_cons(W, Keep), Now)
                 end
             end
-    end.
-
-%% Force-kill every still-live server connection actor (their :DOWN notices drain qep-live).
-% local
-% !caps: !actors
-% -spec ep_kill_all(list(pid())) -> boolean().
-ep_kill_all(Ps) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> true;
-        false ->
-            acr_supervisor:exit_actor(al_car(Ps), kill),
-            ep_kill_all(al_cdr(Ps))
-    end.
-
-%% Close every connection still routed by the endpoint.
-% local
-% !caps: !actors
-% -spec ep_close_all(list(pid()), list(pid())) -> boolean().
-ep_close_all(Ps, Seen) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> true;
-        false -> case al_truthy(member(al_car(Ps), Seen)) of
-            true -> ep_close_all(al_cdr(Ps), Seen);
-            false -> (al_car(Ps) ! {qclose, self(), 0, 0, "listener closed"}),
-            ep_close_all(al_cdr(Ps), al_cons(al_car(Ps), Seen))
-        end
     end.
 
 %% Endpoint event loop (message arms re-read the clock after waking); after QStop it waits for every server connection actor to exit, force-killing
@@ -3743,7 +3711,11 @@ ep_loop(Ep, Rd) ->
     case ((not (St =:= nil orelse St =:= [])) andalso
         ((al_len(qep_live(Ep)) =:= 0) orelse
             ((qpend_deadline(St) =< Now) andalso (qep_kills(Ep) >= 10)))) of
-        true -> Clean = case (al_len(qep_live(Ep)) =:= 0) of true -> stop_reader(Rd, 10); false -> nil end,
+        true -> Clean = case (al_len(qep_live(Ep)) =:= 0) of
+            true ->
+                acr_quic_tx:stop_reader_generic(Rd, 10);
+            false -> nil
+        end,
         case al_truthy(Clean) of
             true -> acr_net:acr_udp_close(qep_fd(Ep));
             false -> nil
@@ -3752,22 +3724,25 @@ ep_loop(Ep, Rd) ->
         (qpend_reply(St) ! {qrbool, qpend_tag(St), Clean}),
         stopped;
         false -> case ((not (St =:= nil orelse St =:= [])) andalso (qpend_deadline(St) =< Now)) of
-            true -> ep_kill_all(maps:keys(qep_live(Ep))),
+            true -> acr_quic_tx:kill_all_generic(maps:keys(qep_live(Ep))),
             ep_loop(
                 qep_with_kills(
-                    qep_with_stopping(Ep, make_qpend(qpend_reply(St), qpend_tag(St), -1, deadline_after(Now, 2000))),
+                    qep_with_stopping(
+                        Ep,
+                        make_qpend(qpend_reply(St), qpend_tag(St), -1, deadline_after(Now, 2000), nil)
+                    ),
                     al_wrap((qep_kills(Ep) + 1))
                 ),
                 Rd
             );
             false -> receive
                 {qdgram, D, Ip, Port} -> ep_loop(ep_route(Ep, D, Ip, Port), Rd);
-                {qdgrams, Ds} -> ep_loop(ep_route_batch(Ep, Ds), Rd);
+                {qdgrams, Ds} -> ep_loop(ep_route_run(Ep, Ds, nil, nil), Rd);
                 {qconnup, P} -> ep_loop(
                     ep_service(qep_with_ready(Ep, (qep_ready(Ep) ++ [P])), qep_waiters(Ep), nil, sys_time_ns()),
                     Rd
                 );
-                {qconndown, Cids} -> ep_loop(qep_with_conns(Ep, ep_forget(qep_conns(Ep), Cids)), Rd);
+                {qconndown, Cids} -> ep_loop(qep_with_conns(Ep, map_del_keys(qep_conns(Ep), Cids)), Rd);
                 {qregcids, P_1, Cids_1} -> ep_loop(
                     case maps:is_key(P_1, qep_live(Ep)) of
                         true -> qep_with_conns(Ep, map_put_val(qep_conns(Ep), Cids_1, P_1));
@@ -3782,7 +3757,7 @@ ep_loop(Ep, Rd) ->
                 ep_loop(
                     ep_service(
                         Ep,
-                        (qep_waiters(Ep) ++ [make_qpend(Reply_1, Tag_1, -1, deadline_after(T1, Tmo))]),
+                        (qep_waiters(Ep) ++ [make_qpend(Reply_1, Tag_1, -1, deadline_after(T1, Tmo), nil)]),
                         nil,
                         T1
                     ),
@@ -3793,9 +3768,13 @@ ep_loop(Ep, Rd) ->
                         (Reply_2 ! {qrbool, Tag_2, nil}),
                         ep_loop(Ep, Rd);
                     false ->
-                        ep_close_all(maps:keys(qep_live(Ep)), nil),
+                        acr_quic_tx:close_all_generic(
+                            maps:keys(qep_live(Ep)),
+                            nil,
+                            {qclose, self(), 0, 0, "listener closed"}
+                        ),
                         ep_loop(
-                            qep_with_stopping(Ep, make_qpend(Reply_2, Tag_2, -1, deadline_after(sys_time_ns(), 3000))),
+                            qep_with_stopping(Ep, make_qpend(Reply_2, Tag_2, -1, deadline_after(sys_time_ns(), 3000), nil)),
                             Rd
                         )
                 end;
@@ -3908,14 +3887,7 @@ quic_connect_cipher(Host, Port, Cfg, Tmo, CipherPref) ->
         true -> "127.0.0.1";
         false -> Host
     end,
-    V6 = (bytes_find_byte(Ip, 0, 58) >= 0),
-    B = acr_net:acr_udp_bind_opt(
-        case al_truthy(V6) of
-            true -> "::";
-            false -> "0.0.0.0"
-        end,
-        0
-    ),
+    B = acr_quic_tx:bind_any_udp(Ip),
     case (B =:= nil orelse B =:= []) of
         true -> nil;
         false ->
@@ -3977,6 +3949,122 @@ quic_stream_send(C, Sid, Data, Fin) ->
     Tag = call_tag(),
     call_bool(C, {qsend, self(), Tag, Sid, Data, Fin}, Tag, 10000).
 
+%% Send chunks asynchronously via QSendPart (leading <= 3600 B chunks) + QSendAsync (final chunk + FIN).
+% local
+% !caps: !actors
+% -spec send_async_chunks(pid(), integer(), list(string()), boolean()) -> boolean().
+send_async_chunks(P, Sid, Cs, Fin) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> true;
+        false -> case al_null(al_cdr(Cs)) of
+            true -> (P ! {qsendasync, Sid, al_car(Cs), Fin});
+            false -> (P ! {qsendpart, Sid, al_car(Cs)}),
+            send_async_chunks(P, Sid, al_cdr(Cs), Fin)
+        end
+    end.
+
+%% Queue data (and optionally FIN) on a stream asynchronously in <= 3600 B slab-friendly chunks.
+% !caps: !actors
+% -spec quic_stream_send_async(quicconn(), integer(), string(), boolean()) -> boolean().
+quic_stream_send_async(C, Sid, Data, Fin) ->
+    send_async_chunks(quicconn_pid(C), Sid, acr_quic_tx:split_send_chunks(Data, 3600), Fin).
+
+%% Send middle chunks via QSendPart and the final chunk + FIN via QSendRecv.
+% local
+% !caps: !actors
+% -spec rpc_send_rest(pid(), integer(), list(string()), integer(), integer()) -> boolean().
+rpc_send_rest(P, Sid, Cs, Tag, Tmo) ->
+    case al_null(al_cdr(Cs)) of
+        true -> (P ! {qsendrecv, self(), Tag, Sid, al_car(Cs), Tmo});
+        false ->
+            (P ! {qsendpart, Sid, al_car(Cs)}),
+            rpc_send_rest(P, Sid, al_cdr(Cs), Tag, Tmo)
+    end.
+
+%% Open a stream and queue data (and optionally FIN) in one actor message; returns stream id or -1.
+% !caps: (!io !actors)
+% -spec quic_open_send(quicconn(), boolean(), string(), boolean()) -> integer().
+quic_open_send(C, Bidi, Data, Fin) ->
+    Tag = call_tag(),
+    call_int(C, {qopensend, self(), Tag, Bidi, Data, Fin}, Tag, 10000).
+
+%% Open a bidi stream, send data+FIN in <= 3600 B slab-friendly chunks, and wait up to tmo ms for the
+%% first response chunk as (sid . (data . fin)), or nil (also nil once quic-set-goaway was set).
+% !caps: (!io !actors)
+% -spec quic_stream_rpc(quicconn(), string(), integer()) -> {integer(), {string(), boolean()}} | nil.
+quic_stream_rpc(C, Data, Tmo) ->
+    Tag = call_tag(),
+    P = quicconn_pid(C),
+    case (al_len(Data) =< 3600) of
+        true ->
+            (P ! {qopensendrecv, self(), Tag, Data, Tmo}),
+            quic_await(
+                Tag,
+                al_wrap((Tmo + 5000)),
+                {qrrpc, tg, sid, d, fin, ok},
+                case al_truthy(ok) of
+                    true -> [sid | al_cons(d, fin)];
+                    false -> nil
+                end,
+                nil
+            );
+        false ->
+            Cs = acr_quic_tx:split_send_chunks(Data, 3600),
+            Sid = call_int(C, {qopenbuf, self(), Tag, al_car(Cs)}, Tag, 10000),
+            case (Sid < 0) of
+                true -> nil;
+                false ->
+                    Rtag = call_tag(),
+                    rpc_send_rest(P, Sid, al_cdr(Cs), Rtag, Tmo),
+                    quic_await(
+                        Rtag,
+                        al_wrap((Tmo + 5000)),
+                        {qrrpc, tg, s2, d, fin, ok},
+                        case al_truthy(ok) of
+                            true -> [s2 | al_cons(d, fin)];
+                            false -> nil
+                        end,
+                        nil
+                    )
+            end
+    end.
+
+%% Record an application-level GOAWAY id on the QUIC connection so quic-stream-rpc fails fast without an extra RPC.
+% !caps: (!io !actors)
+% -spec quic_set_goaway(quicconn(), integer()) -> boolean().
+quic_set_goaway(C, Id) ->
+    Tag = call_tag(),
+    call_bool(C, {qsetgoaway, self(), Tag, Id}, Tag, 5000).
+
+%% Initiate an RFC 9001 Section 6.2 self-initiated 1-RTT Key Update; returns nil if not yet permitted.
+% !caps: (!io !actors)
+% -spec quic_key_update(quicconn()) -> boolean().
+quic_key_update(C) ->
+    Tag = call_tag(),
+    call_bool(C, {qkeyupdate, self(), Tag}, Tag, 10000).
+
+%% Send a request and wait for its QRPair reply, returning defval on timeout.
+% local
+% !caps: (!io !actors)
+% -spec call_pair(quicconn(), qmsg(), integer(), {integer(), integer()}) -> {integer(), integer()}.
+call_pair(C, Msg, Tag, Defval) ->
+    (quicconn_pid(C) ! Msg),
+    quic_await(Tag, 5000, {qrpair, tg, a, b}, al_cons(a, b), Defval).
+
+%% Return (tx-key-phase . completed-key-updates) for a connection, or (-1 . -1) if closed.
+% !caps: (!io !actors)
+% -spec quic_key_phase(quicconn()) -> {integer(), integer()}.
+quic_key_phase(C) ->
+    Tag = call_tag(),
+    call_pair(C, {qkuinfo, self(), Tag}, Tag, al_cons(-1, -1)).
+
+%% Return (gso-bursts . gso-packets) transmitted on this connection, or (0 . 0) if closed.
+% !caps: (!io !actors)
+% -spec quic_gso_stats(quicconn()) -> {integer(), integer()}.
+quic_gso_stats(C) ->
+    Tag = call_tag(),
+    call_pair(C, {qgsoinfo, self(), Tag}, Tag, al_cons(0, 0)).
+
 %% Receive available stream data: (data . fin), ("" . nil) on timeout, nil on reset/close/error.
 % !caps: (!io !actors)
 % -spec quic_stream_recv(quicconn(), integer(), integer()) -> {string(), boolean()} | nil.
@@ -4006,6 +4094,12 @@ quic_stream_reset(C, Sid, Code) ->
 % -spec quic_accept_stream_async(quicconn(), integer(), integer()) -> boolean().
 quic_accept_stream_async(C, Tag, Tmo) ->
     (quicconn_pid(C) ! {qacceptstream, self(), Tag, Tmo}).
+
+%% Ask for the next peer-initiated stream plus any already-buffered bidi data; reply is (QRRpc tag sid data fin ok).
+% !caps: !actors
+% -spec quic_accept_stream_data_async(quicconn(), integer(), integer()) -> boolean().
+quic_accept_stream_data_async(C, Tag, Tmo) ->
+    (quicconn_pid(C) ! {qacceptstreamdata, self(), Tag, Tmo}).
 
 %% Wait up to tmo ms for the next peer-initiated stream id, or -1.
 % !caps: (!io !actors)

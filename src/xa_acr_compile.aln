@@ -757,7 +757,7 @@
               (us i64 0))
           (while (< us 4)
             (let ((up i64 (xchg i64 (i64->ptr (+ ub (shl us 3))) 0 0)))
-              (if (!= up 0) (call-void "rt_pal_munmap_raw" up 65536)))
+              (if (!= up 0) (call-void "rt_pal_munmap_raw" up 69632)))
             (set! us (+ us 1))))
         (if (!= tbl 0)
           (progn

@@ -131,6 +131,12 @@ def xa_acr_p_hook_info(nm):
             return ["rt_acr_udp_recv_batch", "io", 4]
         elif al_equal(b, "__acr_rt_udp_send_batch"):
             return ["rt_acr_udp_send_batch", "io", 5]
+        elif al_equal(b, "__acr_rt_udp_set_gro"):
+            return ["rt_acr_udp_set_gro", "io", 2]
+        elif al_equal(b, "__acr_rt_udp_send_gso"):
+            return ["rt_acr_udp_send_gso", "io", 6]
+        elif al_equal(b, "__acr_rt_udp_recv_gro"):
+            return ["rt_acr_udp_recv_gro", "io", 3]
         elif al_equal(b, "__acr_rt_udp_close"):
             return ["rt_acr_udp_close", "io", 1]
         elif al_equal(b, "__acr_rt_recv_i64_vec"):

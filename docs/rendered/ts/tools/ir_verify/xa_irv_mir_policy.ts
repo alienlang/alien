@@ -2006,14 +2006,16 @@ function xavAmirRtArityAcr(nm: string): bigint {
   } else if (al_truthy(stringEqAt(nm, 7n, "udp_"))) {
     if (al_equal(nm, "rt_acr_udp_close")) {
       return 1n;
-    } else if (al_equal(nm, "rt_acr_udp_bind")) {
+    } else if ((al_equal(nm, "rt_acr_udp_bind") || al_equal(nm, "rt_acr_udp_set_gro"))) {
       return 2n;
-    } else if (al_equal(nm, "rt_acr_udp_recv_from")) {
+    } else if ((al_equal(nm, "rt_acr_udp_recv_from") || al_equal(nm, "rt_acr_udp_recv_gro"))) {
       return 3n;
-    } else if (al_equal(nm, "rt_acr_udp_recv_batch")) {
+    } else if ((al_equal(nm, "rt_acr_udp_recv_batch") || al_equal(nm, "rt_acr_udp_gro_split"))) {
       return 4n;
     } else if ((al_equal(nm, "rt_acr_udp_send_batch") || al_equal(nm, "rt_acr_udp_send_to"))) {
       return 5n;
+    } else if (al_equal(nm, "rt_acr_udp_send_gso")) {
+      return 6n;
     } else {
       return -1n;
     }
