@@ -14987,6 +14987,8 @@ export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown
     zeroBytes(2048n),
     label("rt_mmap_tab"),
     zeroBytes(8208n),
+    label("rt_uring_tab"),
+    zeroBytes(8208n),
     align8(),
     label("m4b_shani_shuf"),
     xaRtActEmitU32sOnto([66051n, 67438087n, 134810123n, 202182159n]),

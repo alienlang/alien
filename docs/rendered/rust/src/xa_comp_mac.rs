@@ -1651,6 +1651,14 @@ pub fn xa_builtin_info_u(name: Val) -> Val {
         vec![4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
     } else if (name == "uring-batch-pread-u8") {
         vec![3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
+    } else if (name == "uring-open") {
+        vec![1, "rt_b_uring_open", "rt_clo_uring_open"]
+    } else if (name == "uring-close") {
+        vec![1, "rt_b_uring_close", "rt_clo_uring_close"]
+    } else if (name == "uring-ring-pwrite-sync") {
+        vec![5, "rt_b_uring_ring_pwrite_sync", "rt_clo_uring_ring_pwrite_sync"]
+    } else if (name == "uring-ring-pread-u8") {
+        vec![4, "rt_b_uring_ring_pread_u8", "rt_clo_uring_ring_pread_u8"]
     } else {
         xa_builtin_info_u8(name)
     }

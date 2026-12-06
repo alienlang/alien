@@ -3383,6 +3383,14 @@ func xaAirLRtBuiltinHi(hn any) any {
 		return []any{4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"}
 	} else if alEqual(hn, "uring-batch-pread-u8") {
 		return []any{3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"}
+	} else if alEqual(hn, "uring-open") {
+		return []any{1, 1, "rt_b_uring_open", "fs-ro"}
+	} else if alEqual(hn, "uring-close") {
+		return []any{1, 1, "rt_b_uring_close", "fs-ro"}
+	} else if alEqual(hn, "uring-ring-pwrite-sync") {
+		return []any{5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"}
+	} else if alEqual(hn, "uring-ring-pread-u8") {
+		return []any{4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"}
 	} else {
 		return nil
 	}

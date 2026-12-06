@@ -2207,9 +2207,13 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "unix-write-bounded") ||
           al_equal(nm, "unix-close"))) {
           return "net";
-        } else if ((al_equal(nm, "uring-probe") || al_equal(nm, "uring-batch-pread-u8"))) {
+        } else if ((al_equal(nm, "uring-probe") ||
+          al_equal(nm, "uring-batch-pread-u8") ||
+          al_equal(nm, "uring-open") ||
+          al_equal(nm, "uring-close") ||
+          al_equal(nm, "uring-ring-pread-u8"))) {
           return "fs-ro";
-        } else if (al_equal(nm, "uring-batch-pwrite-sync")) {
+        } else if ((al_equal(nm, "uring-batch-pwrite-sync") || al_equal(nm, "uring-ring-pwrite-sync"))) {
           return "fs-rw";
         } else {
           return null;
