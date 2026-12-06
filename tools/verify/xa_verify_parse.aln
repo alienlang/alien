@@ -742,6 +742,22 @@
      hdr)
     (t nil)))
 
+;; Split a def header's parameter tail at a Wave-T15 `:where` keyword into `(cons pre post)`: `post` is nil
+;; without one and the `(:where c ...)` tail with one, so module flattening can read both halves.
+(def xan-mod-where-split (ps acc)
+  (cond
+    ((not (pairp ps)) (cons (reverse acc) nil))
+    ((eq (car ps) ':where) (cons (reverse acc) ps))
+    (t (xan-mod-where-split (cdr ps) (cons (car ps) acc)))))
+
+;; Read a def header that may carry a `:where` tail: `(cons hdr post)` with `hdr` the pre-`:where` header as
+;; xan-parse-def-header reads it (nil when unreadable) and `post` the `(:where ...)` tail or nil.
+(def xan-mod-parse-where-hdr (h)
+  (if (and (pairp h) (xan-proper-list-p h))
+    (let ((sp (xan-mod-where-split (cdr h) nil)))
+      (cons (xan-parse-def-header (if (null (car sp)) (car h) (cons (car h) (car sp)))) (cdr sp)))
+    (cons (xan-parse-def-header h) nil)))
+
 ;; Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
 ;; admitting Wave-T9B effect binders (!e) alongside value type parameters.
 (def xan-validate-tparams-loop (tps seen ctx)
@@ -1021,7 +1037,7 @@
                 (let ((a1 (put adtset vn (if (null fspecs) 'nullary 'ctor))))
                   (xan-mod-add-data-vars tname (cdr vars) fr a1))))))))))
 
-;; Collect and validate symbol names from an (export ...) declaration, rejecting duplicates.
+;; Collect and validate symbol names from an (export ...) declaration, keeping each distinct name once.
 (def xan-mod-collect-exps (syms mname exps seen)
   (if (null syms)
     (cons t (cons exps seen))
@@ -1029,9 +1045,26 @@
       (if (or (not (symbolp s)) (null s) (eq s t) (xan-has-slash-p (str s)))
         (xan-err-cat "Module error: invalid export in module " mname)
         (let ((nm (string-downcase (str s))))
+          ;; A repeated name is one export, as in the compiler: the reader folds case, so `(export Conv conv)`
+          ;; legitimately names a trait and its same-spelled method once each.
           (if (has seen nm)
-            (cons nil (cat "Module error: duplicate export '" nm "' in module " mname))
+            (xan-mod-collect-exps (cdr syms) mname exps seen)
             (xan-mod-collect-exps (cdr syms) mname (cons nm exps) (put seen nm t))))))))
+
+;; A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+(def xan-mod-assoc-entry-p (e)
+  (and (pairp e) (symbolp (car e)) (not (null (car e))) (equal (string-downcase (str (car e))) ":type")))
+
+;; Lowercased name an associated type declaration `(:type Name Bound ...)` introduces into its module's type
+;; scope (exported and imported as `m/Name`, like the compiler); a missing, qualified or builtin name fails.
+(def xan-mod-assoc-name (e mname)
+  (let ((nm (if (pairp (cdr e)) (cadr e) nil)))
+    (cond
+      ((or (not (symbolp nm)) (null nm) (eq nm t) (xan-has-slash-p (str nm)))
+       (xan-err-cat "Module error: malformed associated type in module " mname))
+      ((xan-decl-reserved-type-name-p (string-downcase (str nm)))
+       (cons nil (cat "Module error: associated type '" (string-downcase (str nm)) "' shadows a builtin type name in module " mname)))
+      (t (cons t (string-downcase (str nm)))))))
 
 ;; Register the names a module-scoped trait declaration introduces: the trait name itself, so an impl and a
 ;; bound can resolve it like a type, and every method name, so a call inside the module qualifies to it.
@@ -1042,6 +1075,9 @@
      (xan-mod-scan-trait-items (cddr items) mname defmap typmap))
     ((not (and (pairp (car items)) (xan-proper-list-p (car items)) (symbolp (car (car items)))))
      (xan-err-cat "Module error: malformed trait member in module " mname))
+    ((xan-mod-assoc-entry-p (car items))
+     (xan-let-ok ((an (xan-mod-assoc-name (car items) mname)))
+       (xan-mod-scan-trait-items (cdr items) mname defmap (put typmap an t))))
     (t
      (let* ((it (car items))
             (msym (if (xan-def-head-p (car it)) (if (pairp (cdr it)) (cadr it) nil) (car it))))
@@ -1051,12 +1087,20 @@
          (xan-mod-scan-trait-items (cdr items) mname
            (put defmap (string-downcase (str msym)) t) typmap))))))
 
+;; True when every entry of a trait header's parameter list is a non-nil symbol; the Wave-T15 trait pass still
+;; checks distinctness, keywords and reserved spellings after flattening, as it does for a top-level trait.
+(def xan-mod-tyvar-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (not (eq (car xs) t)))) nil)
+    (t (xan-mod-tyvar-list-p (cdr xs)))))
+
 ;; Validate a module-scoped trait header and index the names it contributes to its module's scope.
 (def xan-mod-scan-trait (f mname defmap typmap)
   (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
-    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx>= (xan-proper-list-len hdr) 2)
                   (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t))
-                  (not (xan-has-slash-p (str (car hdr))))))
+                  (not (xan-has-slash-p (str (car hdr)))) (xan-mod-tyvar-list-p (cdr hdr))))
       (xan-err-cat "Module error: malformed trait header in module " mname)
       (let ((tn (string-downcase (str (car hdr)))))
         ;; A trait name lives in the type namespace, never as a call head, so it is held to the same rule a
@@ -1085,7 +1129,7 @@
              (xan-let-ok ((er (xan-mod-collect-exps (cdr f) mname exps expseen)))
                (xan-mod-scan-body (cdr body) mname (car er) (cdr er) defmap typmap adtset imps)))
             ((xan-def-head-p hd)
-             (let ((hdr (if (pairp (cdr f)) (xan-parse-def-header (cadr f)) nil)))
+             (let ((hdr (if (pairp (cdr f)) (car (xan-mod-parse-where-hdr (cadr f))) nil)))
                (cond
                  ((or (fx< (xan-proper-list-len f) 4) (null hdr)
                       (xan-has-slash-p (str (car hdr))) (not (xan-proper-list-p (nth 2 f))))
@@ -1828,6 +1872,9 @@
          (cons sr (cons (car items) acc)))))
     ((not (and (pairp (car items)) (xan-proper-list-p (car items)) (symbolp (car (car items)))))
      (cons nil "Module error: malformed trait member"))
+    ((xan-mod-assoc-entry-p (car items))
+     (xan-let-ok ((ar (xan-mod-rw-assoc-decl (car items) cur-mod ltyps impenv mods)))
+       (xan-mod-rw-trait-items (cdr items) cur-mod ldefs ltyps impenv mods tps (cons ar acc))))
     ((xan-def-head-p (car (car items)))
      (xan-let-ok ((dr (xan-mod-rw-trait-def (car items) cur-mod ldefs ltyps impenv mods tps nil)))
        (xan-mod-rw-trait-items (cdr items) cur-mod ldefs ltyps impenv mods tps (cons dr acc))))
@@ -1835,54 +1882,77 @@
      (xan-let-ok ((sr (xan-mod-rw-method-spec (car items) cur-mod ldefs ltyps impenv mods tps)))
        (xan-mod-rw-trait-items (cdr items) cur-mod ldefs ltyps impenv mods tps (cons sr acc))))))
 
-;; Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
-;; module m becomes m's own trait with m's own method names and no two modules can collide on either.
+;; Flatten a trait's `(:type Name Bound ...)` declaration: the name becomes the module member `m__name` (the
+;; spelling every reference in the module's type scope resolves to) and each bound resolves as a trait name.
+(def xan-mod-rw-assoc-decl (e cur-mod ltyps impenv mods)
+  (xan-let-ok ((an (xan-mod-assoc-name e (if (null cur-mod) "<top>" cur-mod)))
+               (bs (xan-mod-rw-trait-names (cddr e) cur-mod ltyps impenv mods nil)))
+    (cons t (cons (car e) (cons (if (null cur-mod) (cadr e) (xan-mod-qual-sym cur-mod an)) bs)))))
+
+;; Flatten an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports to
+;; the trait's own `m__name` member (an unresolvable name stays bare, so the trait pass refuses it) and `T` is
+;; rewritten as a type with the impl's own type parameters kept.
+(def xan-mod-rw-assoc-bind (e cur-mod ltyps impenv mods tps)
+  (if (not (and (xan-proper-list-p e) (fx= (xan-proper-list-len e) 3) (symbolp (cadr e)) (not (null (cadr e)))))
+    (cons nil "Module error: malformed associated type binding, expected (:type Name T)")
+    (xan-let-ok ((nr (xan-mod-rewrite-sym (cadr e) cur-mod (map) ltyps impenv mods tps))
+                 (tr (xan-mod-rw-type (nth 2 e) cur-mod ltyps impenv mods tps)))
+      (cons t (list (car e) nr tr)))))
+
+;; Flatten a module-scoped `(trait (Name tv ...) ...)` into a qualified top-level trait, so a trait declared in
+;; module m becomes m's own trait with m's own method and associated type names and no two modules collide.
+;; A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 (def xan-mod-rw-trait (f cur-mod ldefs ltyps impenv mods)
   (let ((hdr (if (pairp (cdr f)) (cadr f) nil)))
-    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
-                  (symbolp (car hdr)) (symbolp (nth 1 hdr)) (not (null (car hdr)))
-                  (not (null (nth 1 hdr)))))
-      (cons nil "Module error: malformed trait header, expected (trait (Name a) method ...)")
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx>= (xan-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr))) (xan-mod-tyvar-list-p (cdr hdr))))
+      (cons nil "Module error: malformed trait header, expected (trait (Name a ...) method ...)")
       (let* ((tn (car hdr))
-             (tv (nth 1 hdr))
+             (tvs (cdr hdr))
              (ntn (if (null cur-mod) tn (xan-mod-qual-sym cur-mod (string-downcase (str tn)))))
-             (tps (xan-mod-bind-syms (list tv) (map))))
+             (tps (xan-mod-bind-syms tvs (map))))
         (xan-let-ok ((mr (xan-mod-rw-trait-items (cddr f) cur-mod ldefs ltyps impenv mods tps nil)))
-          (cons t (list (cons 'trait (cons (list ntn tv) mr)))))))))
+          (cons t (list (cons 'trait (cons (cons ntn tvs) mr)))))))))
 
 ;; Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
-;; declaration used, so an impl's lowered method is the one its trait declares.
+;; declaration used, so an impl's lowered method is the one its trait declares; a Wave-T15 `(:type Name T)`
+;; binding resolves its name in the type scope instead.
 (def xan-mod-rw-impl-defs (ds cur-mod ldefs ltyps impenv mods tps nmfx acc)
   (if (null ds)
     (cons t (reverse acc))
-    (xan-let-ok ((dr (xan-mod-rw-trait-def (car ds) cur-mod ldefs ltyps impenv mods tps nmfx)))
+    (xan-let-ok ((dr (if (xan-mod-assoc-entry-p (car ds))
+                       (xan-mod-rw-assoc-bind (car ds) cur-mod ltyps impenv mods tps)
+                       (xan-mod-rw-trait-def (car ds) cur-mod ldefs ltyps impenv mods tps nmfx))))
       (xan-mod-rw-impl-defs (cdr ds) cur-mod ldefs ltyps impenv mods tps nmfx (cons dr acc)))))
 
-;; Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
-;; `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+;; Flatten a module-scoped `(impl (Trait T ...) def ...)`, including the parameterized
+;; `(impl ((a Ord)) (Ord (list a)) def ...)` and bare `(impl (a b) (C a (list b)) ...)` shapes, into a qualified
+;; top-level impl block. The parameterized shape is told apart by the trait pass's own rule (`xan-t15-pimpl-p`),
+;; so flattening and trait lowering never disagree about a form, and an N-ary header rewrites every type.
 (def xan-mod-rw-impl (f cur-mod ldefs ltyps impenv mods)
-  (let* ((a1 (if (pairp (cdr f)) (cadr f) nil))
-         (parm (and (pairp a1) (xan-proper-list-p a1) (pairp (car a1))))
-         (hdr (if parm (if (pairp (cddr f)) (nth 2 f) nil) a1))
+  (let* ((parm (xan-t15-pimpl-p f))
+         (a1 (if (pairp (cdr f)) (cadr f) nil))
+         (hdr (if parm (nth 2 f) a1))
          (cons-ps (if parm a1 nil))
          (ds
            (cond
-             (parm (if (pairp (cddr f)) (cdr (cddr f)) nil))
+             (parm (cdr (cddr f)))
              ((pairp (cdr f)) (cddr f))
              (t nil))))
-    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx= (xan-proper-list-len hdr) 2)
-                  (symbolp (car hdr)) (not (null (car hdr)))))
-      (cons nil "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+    (if (not (and (pairp hdr) (xan-proper-list-p hdr) (fx>= (xan-proper-list-len hdr) 2)
+                  (symbolp (car hdr)) (not (null (car hdr))) (xan-proper-list-p ds)
+                  (or (not parm) (xan-proper-list-p cons-ps))))
+      (cons nil "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
       (let ((tps (xan-mod-bind-syms (xan-mod-impl-tyvars cons-ps nil) (map))))
         (xan-let-ok ((trn (xan-mod-rewrite-sym (car hdr) cur-mod (map) ltyps impenv mods (map)))
                      (cps (xan-mod-rw-hdr-params cons-ps cur-mod ltyps impenv mods nil))
-                     (tyr (xan-mod-rw-type (nth 1 hdr) cur-mod ltyps impenv mods tps))
+                     (tyr (xan-mod-rw-type-list (cdr hdr) cur-mod ltyps impenv mods tps nil))
                      (dr (xan-mod-rw-impl-defs ds cur-mod ldefs ltyps impenv mods tps
                            (xan-mod-trait-prefix trn (car hdr)) nil)))
           (cons t (list (cons 'impl
                               (if parm
-                                (cons cps (cons (list trn tyr) dr))
-                                (cons (list trn tyr) dr))))))))))
+                                (cons cps (cons (cons trn tyr) dr))
+                                (cons (cons trn tyr) dr))))))))))
 
 ;; Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
 (def xan-mod-impl-tyvars (ps acc)
@@ -1896,6 +1966,67 @@
   (let ((ntn (if (null cur-mod) tn (xan-mod-qual-sym cur-mod (string-downcase (str tn))))))
     (if (null tps) ntn (cons ntn tps))))
 
+;; Qualify the constraints of a Wave-T15 `:where` tail in module scope, exactly as the compiler's module pass
+;; does: each trait name resolves through the module's own declarations and imports, and every type argument
+;; and both sides of an `(= (m/Elem c) T)` equality are rewritten as types with the header's parameters `tps` kept.
+(def xan-mod-rw-where-cons (cs cur-mod ltyps impenv mods tps acc)
+  (cond
+    ((null cs) (cons t (reverse acc)))
+    ((not (pairp cs)) (cons nil "Module error: malformed :where constraint list"))
+    (t
+     (let ((c (car cs)))
+       (cond
+         ((and (pairp c) (xan-proper-list-p c) (eq (car c) '=))
+          (xan-let-ok ((r (xan-mod-rw-type-list (cdr c) cur-mod ltyps impenv mods tps nil)))
+            (xan-mod-rw-where-cons (cdr cs) cur-mod ltyps impenv mods tps (cons (cons (car c) r) acc))))
+         ((and (pairp c) (xan-proper-list-p c) (symbolp (car c)) (not (null (car c))))
+          (xan-let-ok ((tn (xan-mod-rewrite-sym (car c) cur-mod (map) ltyps impenv mods (map)))
+                       (r (xan-mod-rw-type-list (cdr c) cur-mod ltyps impenv mods tps nil)))
+            (xan-mod-rw-where-cons (cdr cs) cur-mod ltyps impenv mods tps (cons (cons tn r) acc))))
+         ;; Anything else is left verbatim for the Wave-T15 header validator to refuse.
+         (t (xan-mod-rw-where-cons (cdr cs) cur-mod ltyps impenv mods tps (cons c acc))))))))
+
+;; Flatten one def/defun/def-/defun-local form into qualified top-level form: its name, its generic header (the
+;; Wave-T9C constraint entries and a Wave-T15 `:where` tail alike), its parameters, return spec and body.
+(def xan-mod-rw-def-form (f cur-mod ldefs ltyps impenv mods)
+  (let* ((hd (car f))
+         (hw (if (pairp (cdr f)) (xan-mod-parse-where-hdr (cadr f)) (cons nil nil)))
+         (hdr (car hw))
+         (wtail (cdr hw)))
+    (if (or (fx< (xan-proper-list-len f) 4) (null hdr)
+            (not (xan-proper-list-p (nth 2 f))))
+      (cons nil "Module error: malformed def/defun form")
+      (let* ((nm (car hdr))
+             (raw-ps (cdr hdr))
+             (nnm (if (null cur-mod) nm (xan-mod-qual-sym cur-mod (string-downcase (str nm)))))
+             (ps (nth 2 f)))
+        (xan-let-ok ((sp (xan-split-def-params raw-ps (cat "def " (str nm))))
+                     (rps (xan-mod-rw-hdr-params raw-ps cur-mod ltyps impenv mods nil)))
+          (let ((tp-set (xan-mod-bind-syms (car sp) (map))))
+            (xan-let-ok ((wr (xan-mod-rw-where-cons (cdr wtail) cur-mod ltyps impenv mods tp-set nil)))
+              (let ((nhdr (cond
+                            ((not (null wtail)) (cons nnm (xan-append-fast rps (cons (car wtail) wr))))
+                            ((null raw-ps) nnm)
+                            (t (cons nnm rps)))))
+                (xan-let-ok ((pr (xan-mod-rw-params ps cur-mod ldefs ltyps impenv mods tp-set (map) nil)))
+                  (xan-mod-rw-def-tail f hd nhdr (car pr) (cdr pr) cur-mod ldefs ltyps impenv mods tp-set))))))))))
+
+;; Rewrite the `-> R [cap] contracts... body...` tail of a def being flattened and assemble the qualified form.
+(def xan-mod-rw-def-tail (f hd nhdr ps1 bnd cur-mod ldefs ltyps impenv mods tp-set)
+  (let* ((rest0 (cddr (cdr f)))
+         (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
+    (xan-let-ok ((rr (if has-ret
+                       (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods tp-set bnd)
+                       (cons t nil))))
+      (let* ((rest1 (if has-ret (cddr rest0) rest0))
+             (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
+             (cap-tok (if has-cap (car rest1) nil))
+             (rest2 (if has-cap (cdr rest1) rest1)))
+        (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods tp-set bnd nil)))
+          (let* ((tail1 (if has-cap (cons cap-tok br) br))
+                 (tail2 (if has-ret (cons '-> (cons rr tail1)) tail1)))
+            (cons t (list (cons hd (cons nhdr (cons ps1 tail2)))))))))))
+
 ;; Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 (def xan-mod-rw-form (f cur-mod ldefs ltyps impenv mods)
   (if (or (not (pairp f)) (not (xan-proper-list-p f)) (not (symbolp (car f))))
@@ -1906,35 +2037,7 @@
          (cons t nil))
         ((eq hd 'trait) (xan-mod-rw-trait f cur-mod ldefs ltyps impenv mods))
         ((eq hd 'impl) (xan-mod-rw-impl f cur-mod ldefs ltyps impenv mods))
-        ((xan-def-head-p hd)
-         (let ((hdr (if (pairp (cdr f)) (xan-parse-def-header (cadr f)) nil)))
-           (if (or (fx< (xan-proper-list-len f) 4) (null hdr)
-                   (not (xan-proper-list-p (nth 2 f))))
-             (cons nil "Module error: malformed def/defun form")
-             (let* ((nm (car hdr))
-                    (raw-ps (cdr hdr))
-                    (nnm (if (null cur-mod) nm (xan-mod-qual-sym cur-mod (string-downcase (str nm)))))
-                    (ps (nth 2 f)))
-               (xan-let-ok ((sp (xan-split-def-params raw-ps (cat "def " (str nm))))
-                            (rps (xan-mod-rw-hdr-params raw-ps cur-mod ltyps impenv mods nil)))
-                 (let ((tp-set (xan-mod-bind-syms (car sp) (map)))
-                       (nhdr (if (null raw-ps) nnm (cons nnm rps))))
-                   (xan-let-ok ((pr (xan-mod-rw-params ps cur-mod ldefs ltyps impenv mods tp-set (map) nil)))
-                     (let* ((ps1 (car pr))
-                            (bnd (cdr pr))
-                            (rest0 (cddr (cdr f)))
-                            (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
-                       (xan-let-ok ((rr (if has-ret
-                                          (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods tp-set bnd)
-                                          (cons t nil))))
-                         (let* ((rest1 (if has-ret (cddr rest0) rest0))
-                                (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
-                                (cap-tok (if has-cap (car rest1) nil))
-                                (rest2 (if has-cap (cdr rest1) rest1)))
-                           (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods tp-set bnd nil)))
-                             (let* ((tail1 (if has-cap (cons cap-tok br) br))
-                                    (tail2 (if has-ret (cons '-> (cons rr tail1)) tail1)))
-                               (cons t (list (cons hd (cons nhdr (cons ps1 tail2)))))))))))))))))
+        ((xan-def-head-p hd) (xan-mod-rw-def-form f cur-mod ldefs ltyps impenv mods))
         ((eq hd 'type)
          (let ((hdr (if (fx= (xan-proper-list-len f) 3) (xan-parse-type-header (cadr f)) nil)))
            (if (null hdr)
@@ -2023,7 +2126,8 @@
         (t
          (xan-mod-collect-all (cdr forms) mods mod-order top-imps (cons f top-forms)))))))
 
-;; Method names one trait declaration introduces, in declaration order.
+;; Member names one trait declaration introduces, in declaration order: its methods and, as in the compiler's
+;; module pass, its associated types, so exporting a trait exports `m/Elem` with it.
 (def xan-mod-trait-method-names (items acc)
   (cond
     ((null items) (reverse acc))
@@ -2033,7 +2137,7 @@
      (reverse acc))
     (t
      (let* ((it (car items))
-            (msym (if (xan-def-head-p (car it)) (if (pairp (cdr it)) (cadr it) nil) (car it))))
+            (msym (if (or (xan-def-head-p (car it)) (xan-mod-assoc-entry-p it)) (if (pairp (cdr it)) (cadr it) nil) (car it))))
        (xan-mod-trait-method-names (cdr items)
          (if (symbolp msym) (cons (string-downcase (str msym)) acc) acc))))))
 
@@ -2076,18 +2180,31 @@
                    (fr (xan-mod-rw-form-list (at minfo 6) mn (at minfo 1) (at minfo 2) ier mods nil)))
         (xan-mod-flatten-mods (cdr morder) mods (xan-rev-append fr acc))))))
 
-;; Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads.
+;; Add the associated type names a top-level trait body declares to the top-level type scope.
+(def xan-mod-top-assoc-typs (items acc)
+  (cond
+    ((not (pairp items)) acc)
+    ((and (xan-mod-assoc-entry-p (car items)) (pairp (cdr (car items))) (symbolp (cadr (car items)))
+          (not (null (cadr (car items)))))
+     (xan-mod-top-assoc-typs (cdr items) (put acc (string-downcase (str (cadr (car items)))) t)))
+    (t (xan-mod-top-assoc-typs (cdr items) acc))))
+
+;; Collect top-level struct, data, type alias and associated type names so top-level signatures recognize local
+;; type heads, and an unqualified import never captures a name the program itself declares.
 (def xan-mod-collect-top-typs (forms acc)
   (if (null forms)
     acc
     (let ((f (car forms)))
-      (if (and (pairp f) (xan-proper-list-p f) (pairp (cdr f)) (symbolp (car f))
-               (or (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data) (eq (car f) 'type)))
-        (let ((hdr (xan-parse-type-header (cadr f))))
-          (if (null hdr)
-            (xan-mod-collect-top-typs (cdr forms) acc)
-            (xan-mod-collect-top-typs (cdr forms) (put acc (string-downcase (str (car hdr))) t))))
-        (xan-mod-collect-top-typs (cdr forms) acc)))))
+      (cond
+        ((and (pairp f) (xan-proper-list-p f) (eq (car f) 'trait))
+         (xan-mod-collect-top-typs (cdr forms) (xan-mod-top-assoc-typs (cddr f) acc)))
+        ((and (pairp f) (xan-proper-list-p f) (pairp (cdr f)) (symbolp (car f))
+              (or (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data) (eq (car f) 'type)))
+         (let ((hdr (xan-parse-type-header (cadr f))))
+           (if (null hdr)
+             (xan-mod-collect-top-typs (cdr forms) acc)
+             (xan-mod-collect-top-typs (cdr forms) (put acc (string-downcase (str (car hdr))) t)))))
+        (t (xan-mod-collect-top-typs (cdr forms) acc))))))
 
 ;; Collect top-level def/defun/def-/defun-local names so top-level value definitions are not hijacked by unqualified imports.
 (def xan-mod-collect-top-defs (forms acc)
@@ -2096,7 +2213,7 @@
     (let ((f (car forms)))
       (if (and (pairp f) (xan-proper-list-p f) (pairp (cdr f)) (symbolp (car f))
                (xan-def-head-p (car f)))
-        (let ((hdr (xan-parse-def-header (cadr f))))
+        (let ((hdr (car (xan-mod-parse-where-hdr (cadr f)))))
           (if (null hdr)
             (xan-mod-collect-top-defs (cdr forms) acc)
             (xan-mod-collect-top-defs (cdr forms) (put acc (string-downcase (str (car hdr))) t))))
