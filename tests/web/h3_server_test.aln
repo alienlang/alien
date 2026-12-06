@@ -196,6 +196,35 @@
         "h3=\":2\""))
     27))
 
+;; Wave-4: the pure admission gate rejects host/authority disagreement and content-length/body disagreement
+;; (RFC 9114 4.1.2, 4.3.1), keeping parity with what acr_h3 already enforces on the wire.
+(def- test-w4-framing () -> i64
+  (let ((c (h3s/h3servercfg-with-strict-host-allowlist (h3s/h3-default-cfg) (list "a.test"))))
+    (check "w4 host equal ok" (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test")) "") nil) 0))
+    (check "w4 host case-insensitive ok"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "A.Test")) "") nil) 0))
+    (check "w4 host mismatch 400"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "evil.test")) "") nil) 400))
+    (check "w4 duplicate host 400"
+      (fx= (h3s/h3-admit-request c (mk-req "GET" "a.test" (list (cons "host" "a.test") (cons "host" "a.test")) "") nil) 400))
+    (check "w4 content-length match ok"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3")) "abc") nil) 0))
+    (check "w4 content-length zero empty ok"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "0")) "") nil) 0))
+    (check "w4 content-length short 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "2")) "abc") nil) 400))
+    (check "w4 content-length long 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "4")) "abc") nil) 400))
+    (check "w4 content-length non-numeric 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "+3")) "abc") nil) 400))
+    (check "w4 content-length overflow 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "99999999999999999999")) "abc") nil) 400))
+    (check "w4 duplicate content-length 400"
+      (fx= (h3s/h3-admit-request c (mk-req "POST" "a.test" (list (cons "content-length" "3") (cons "content-length" "3")) "abc") nil) 400))
+    (check "w4 alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+    (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+    13))
+
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
 ;; ---------------------------------------------------------------------------
@@ -408,7 +437,7 @@
 
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
-  (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (test-admit-finalize))))))
+  (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
          (reqs (fx+ (run-live) (run-bound))))
     (print (cat "PASS h3_server_test: units=" (str units) " live-requests=" (str reqs)))
     0))

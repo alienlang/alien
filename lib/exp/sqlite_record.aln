@@ -155,17 +155,18 @@
   ;; varint, the bodies end exactly at bend, at most maxn fields, and (UTF-16 databases) translated TEXT
   ;; stays within the string limit. Returns the field count or -1. Allocation-free.
   (def- check-fields ((s str) (hp i64) (hend i64) (bp i64) (bend i64) (n i64) (maxn i64) (enc i64)) -> i64
-    (cond ((fx>= hp hend) (if (fx= bp bend) n -1))
-          ((fx< (byte s hp) 12)
-           (let ((next (fx+ bp (serial-size (byte s hp)))))
-             (if (or (fx> next bend) (fx>= n maxn)) -1 (check-fields s (fx+ hp 1) hend next bend (fx+ n 1) maxn enc))))
-          (t (bind ((st i64) (q i64)) (h/varint-size s hp hend)
-               (let* ((size (serial-size st)) (next (fx+ bp size)))
-                 (cond ((or (fx< q 0) (fx> next bend) (fx>= n maxn)) -1)
-                       ((and (fx> enc 1) (fx>= st 13) (fx= (fxand st 1) 1) (fx> (fx* size 3) (fx* 2 (h/max-string)))
-                             (null (utf16-to-utf8 s bp size (fx= enc 3))))
-                        -1)
-                       (t (check-fields s q hend next bend (fx+ n 1) maxn enc))))))))
+    (if (fx>= hp hend) (if (fx= bp bend) n -1)
+      (let ((b (byte s hp)))
+        (if (fx< b 128)
+          ;; A one-byte serial type describes at most 57 body bytes, even for UTF-16 text.
+          (let ((next (fx+ bp (serial-size b))))
+            (if (or (fx> next bend) (fx>= n maxn)) -1 (check-fields s (fx+ hp 1) hend next bend (fx+ n 1) maxn enc)))
+          (bind ((st i64) (q i64)) (h/varint-size s hp hend)
+            (let* ((size (serial-size st)) (next (fx+ bp size)))
+              (cond ((or (fx< q 0) (fx> next bend) (fx>= n maxn)) -1)
+                    ((and (fx> enc 1) (fx>= st 13) (fx= (fxand st 1) 1) (fx> (fx* size 3) (fx* 2 (h/max-string)))
+                          (null (utf16-to-utf8 s bp size (fx= enc 3)))) -1)
+                    (t (check-fields s q hend next bend (fx+ n 1) maxn enc)))))))))
 
   ;; Value of stored field n (serial type st at body offset bp) under table semantics: the INTEGER PRIMARY
   ;; KEY reads the rowid and REAL-affinity columns realify (sem); raw shapes keep the stored value.
@@ -174,6 +175,11 @@
           ((fx= n ipk) (SqlInt rowid))
           ((and (fx= (at real n) 1) (fx< st 10) (not (fx= st 7)) (not (fx= st 0))) (SqlReal (h/int-to-f64 (dc-pow2 d) (int-at s st bp 0))))
           (t (field-value! d s bp st))))
+
+  ;; Reads IEEE-754 directly, preserving the canonical NaN representation of the old decoder.
+  (def- real-at ((d Dec) (s str) (p i64)) -> f64
+    (let ((v (bytes-f64be-at s p)))
+      (if (f64= v v) v (h/f64-from-bits (dc-pow2 d) (h/be32 s p) (h/be32 s (fx+ p 4))))))
 
   ;; Value of a field already validated by check-fields (TEXT translation cannot fail), dispatched on
   ;; the serial type in one step.
@@ -186,7 +192,7 @@
       (4 (SqlInt (h/be32s s p)))
       (5 (SqlInt (fxor (fxshl (signed (h/be16 s p) 16) 32) (h/be32 s (fx+ p 2)))))
       (6 (SqlInt (h/int64-of (h/be32 s p) (h/be32 s (fx+ p 4)))))
-      (7 (SqlReal (h/f64-from-bits (dc-pow2 d) (h/be32 s p) (h/be32 s (fx+ p 4)))))
+      (7 (SqlReal (real-at d s p)))
       (8 (SqlInt 0))
       (9 (SqlInt 1))
       (10 (SqlNull))
@@ -418,7 +424,7 @@
       (if (fx< f 0) (match (cursor-value cu c) ((SqlReal x) x) (_ default))
         (bind ((st i64) (bp i64)) (field-pos (cu-src cu) (cu-hp cu) (cu-bp cu) f)
           (let ((s (cu-src cu)))
-            (cond ((fx= st 7) (h/f64-from-bits (dc-pow2 (cu-dec cu)) (h/be32 s bp) (h/be32 s (fx+ bp 4))))
+            (cond ((fx= st 7) (real-at (cu-dec cu) s bp))
                   ((and (real-col? cu c) (or (and (fx> st 0) (fx< st 7)) (fx= st 8) (fx= st 9)))
                    (h/int-to-f64 (dc-pow2 (cu-dec cu)) (int-at s st bp 0)))
                   (t default)))))))

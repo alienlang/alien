@@ -1235,11 +1235,121 @@ func xaeTestT12Binder() any {
 																													xaeMakeEnv(),
 																												),
 																												func() any {
-																													return xaeAssertErrMsg(
-																														"t12-binder-self-cycle-with-matching-binder",
-																														"(type A (A a (> a 0))) (def f ((z A)) -> i64 z) 1",
-																														"Type error: cyclic type alias",
-																														xaeMakeEnv(),
+																													return alAnd(
+																														xaeAssertErrMsg(
+																															"t12-binder-self-cycle-with-matching-binder",
+																															"(type A (A a (> a 0))) (def f ((z A)) -> i64 z) 1",
+																															"Type error: cyclic type alias",
+																															xaeMakeEnv(),
+																														),
+																														func() any {
+																															return alAnd(
+																																xaeAssertErrMsg(
+																																	"t14-decl-list-typo-rejected",
+																																	"(def f ((xs (list (or 'get 'post)))) -> i64 (if (pairp xs) (case (car xs) ((get) 1) ((geet) 2) (t 0)) 0)) 1",
+																																	"Type error: unreachable case arm key 'geet",
+																																	xaeMakeEnv(),
+																																),
+																																func() any {
+																																	return alAnd(
+																																		xaeAssertErrMsg(
+																																			"t14-decl-generic-typo-rejected",
+																																			"(def (id a) ((x a)) -> a x) (def f ((m (or 'get 'post))) -> i64 (case (id m) ((get) 1) ((geet) 2) (t 0))) 1",
+																																			"Type error: unreachable case arm key 'geet",
+																																			xaeMakeEnv(),
+																																		),
+																																		func() any {
+																																			return alAnd(
+																																				xaeAssertErrMsg(
+																																					"t14-decl-opt-narrow-typo-rejected",
+																																					"(def f ((m (? (or 'get 'post)))) -> i64 (if m (case m ((get) 1) ((geet) 2) (t 0)) 0)) 1",
+																																					"Type error: unreachable case arm key 'geet",
+																																					xaeMakeEnv(),
+																																				),
+																																				func() any {
+																																					return alAnd(
+																																						xaeAssertRun(
+																																							"t14-false-branch-narrow-ok",
+																																							"(def f ((x (or 'get 'post 'put))) -> i64 (if (eq x 'get) 0 (case x ((post) 2) ((put) 3)))) (f 'put)",
+																																							3,
+																																							xaeMakeEnv(),
+																																						),
+																																						func() any {
+																																							return alAnd(
+																																								xaeAssertRun(
+																																									"t14-false-branch-cond-ok",
+																																									"(def f ((x (or 'get 'post 'put))) -> i64 (cond ((eq x 'get) 1) ((eq x 'post) 2) (t (case x ((put) 3))))) (f 'put)",
+																																									3,
+																																									xaeMakeEnv(),
+																																								),
+																																								func() any {
+																																									return alAnd(
+																																										xaeAssertErrMsg(
+																																											"t14-ref-opt-param-violation",
+																																											"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((p (? Port))) -> i64 (if p p 0)) (f 0)",
+																																											"Contract violation (requires) in f",
+																																											xaeMakeEnvCt(),
+																																										),
+																																										func() any {
+																																											return alAnd(
+																																												xaeAssertRun(
+																																													"t14-ref-opt-nil-ok",
+																																													"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((p (? Port))) -> (? Port) p) (list (f nil) (f 80))",
+																																													[]any{nil, 80},
+																																													xaeMakeEnvCt(),
+																																												),
+																																												func() any {
+																																													return alAnd(
+																																														xaeAssertErrMsg(
+																																															"t14-ref-values-slot1-violation",
+																																															"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((a i64) (b i64)) -> (values Port Port) (values a b)) (f 80 0)",
+																																															"Contract violation (ensures) in f",
+																																															xaeMakeEnvCt(),
+																																														),
+																																														func() any {
+																																															return alAnd(
+																																																xaeAssertErrMsg(
+																																																	"t14-ref-let-violation",
+																																																	"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((x i64)) -> i64 (let (((p Port) x)) p)) (f 0)",
+																																																	"Contract violation (let) in let",
+																																																	xaeMakeEnvCt(),
+																																																),
+																																																func() any {
+																																																	return alAnd(
+																																																		xaeAssertErrMsg(
+																																																			"t14-ref-letstar-violation",
+																																																			"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((x i64)) -> i64 (let* (((p Port) x) ((q Port) (+ p 1))) q)) (f 65535)",
+																																																			"Contract violation (let*) in let*",
+																																																			xaeMakeEnvCt(),
+																																																		),
+																																																		func() any {
+																																																			return xaeAssertErrMsg(
+																																																				"t14-ref-bind-violation",
+																																																				"(type Port (i64 p (and (>= p 1) (<= p 65535)))) (def f ((x i64)) -> i64 (bind ((p Port) (q Port)) (values x 0) (+ p q))) (f 80)",
+																																																				"Contract violation (bind) in bind",
+																																																				xaeMakeEnvCt(),
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
 																													)
 																												},
 																											)

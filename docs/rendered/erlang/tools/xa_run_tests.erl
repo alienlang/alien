@@ -2731,8 +2731,18 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
         "bench/linalg_fft/run_bench.aln",
+        "bench/bzip2_xz/run.aln",
+        "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
-        "bench/audio/bench_audio.aln"
+        "bench/audio/bench_audio.aln",
+        "bench/tsdb/run.aln",
+        "bench/tsdb/driver.aln",
+        "bench/tsdb/fixtures.aln",
+        "bench/search/run.aln",
+        "bench/search/bm25_alien.aln",
+        "bench/search/hnsw_alien.aln",
+        "bench/raster/scene.aln",
+        "bench/raster/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2758,6 +2768,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/air_m6_selfhost.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
+        "tests/exp_bzip2_xz_test.aln",
+        "tests/exp_bzip2_xz_edge_test.aln",
+        "tests/run_exp_bzip2_xz_oracle.aln",
         "tests/exp_script_pure_test.aln",
         "tests/exp_script_os_test.aln",
         "tests/exp_script_raises_test.aln",
@@ -2880,7 +2893,21 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_audio_hostile_test.aln",
         "tests/exp_audio_oracle_test.aln",
         "tests/exp_audio_regress_test.aln",
-        "tests/exp_audio_mem_test.aln"
+        "tests/exp_audio_mem_test.aln",
+        "tests/exp_tsdb_test.aln",
+        "tests/exp_tsdb_hostile_test.aln",
+        "tests/exp_tsdb_regress_test.aln",
+        "tests/exp_search_test.aln",
+        "tests/exp_search_hostile_test.aln",
+        "tests/exp_geo_test.aln",
+        "tests/exp_geo_hostile_test.aln",
+        "tests/exp_geo_regress_test.aln",
+        "tests/exp_xlsx_test.aln",
+        "tests/exp_xlsx_regress_test.aln",
+        "tests/exp_xlsx_hostile_test.aln",
+        "tests/exp_xlsx_oracle_test.aln",
+        "tests/exp_raster_test.aln",
+        "tests/exp_raster_hostile_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3162,6 +3189,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-deflate-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["deflate"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-bzip2-xz-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bzip2xz"]),
             EnvS,
             Wd,
             nil
@@ -3530,6 +3565,46 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-audio-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["audio"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-tsdb-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tsdb"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-search-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["search"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-geo-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geo"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-xlsx-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["xlsx"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-raster-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raster"]),
             EnvS,
             Wd,
             nil

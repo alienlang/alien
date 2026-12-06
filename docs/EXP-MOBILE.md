@@ -406,7 +406,7 @@ All work runs in `<worktree>` (`feat/exp-mobile`) with strict contract-first pha
 
 ## 10. Live 60 FPS `AlienPic` Showcase & High-FPS Capture Pipeline
 
-The [`examples/mobile/alienpic.aln`](../examples/mobile/alienpic.aln) 10,000-photo sharing feed demonstrates all three stages end-to-end on real Apple Silicon **iPhone 17 Pro (`iOS 26.2`)** and **Android 15 Cuttlefish (`SDK 35`)** targets: (1) virtualized 10K scroll across 6 alien locations starring the [`docs/assets/alien-logo.svg`](assets/alien-logo.svg) mascot (generated deterministically by [`examples/mobile/alienpic_gen_assets.c`](../examples/mobile/alienpic_gen_assets.c)), (2) GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation, and (3) a 1-line live hot reload mid-zoom preserving scroll, zoom, and like state.
+The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) 10,000-photo sharing feed demonstrates all three stages end-to-end on real Apple Silicon **iPhone 17 Pro (`iOS 26.2`)** and **Android 15 (`SDK 35`)** targets: (1) virtualized 10K scroll across 60 bespoke alien selfie and group lifestyle photos (`10` per world across 6 alien locations in [`examples/alienpic/assets/`](../examples/alienpic/assets/)), (2) GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation, and (3) a 1-line live hot reload mid-zoom preserving scroll, zoom, and like state.
 
 ![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/mobile-iteration-ios.gif)
 
@@ -414,8 +414,8 @@ The [`examples/mobile/alienpic.aln`](../examples/mobile/alienpic.aln) 10,000-pho
 
 | Platform (60 FPS Continuous Live Capture) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
 |---|---:|---:|---:|---|
-| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator)** | **0.11 ms** p50 (`0.64 ms` max, 194 frames) | **0.23 ms** p50 (128 frames) | **21.9 ms** (`56.9 ms` poll) vs. **2.61 s** warm `swiftc` (**119x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
-| **Android 15 (`Cuttlefish` SDK 35)** | **0.46 ms** p50 (`4.31 ms` max, 152 frames) | **0.69 ms** p50 (80 frames) | **12.4 ms** (`245 ms` adb) vs. **12.12 s** SDK (**978x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **iOS 26.2 (`iPhone 17 Pro` M1 Simulator)** | **0.14 ms** p50 (`1.05 ms` max, 194 frames) | **0.28 ms** p50 (128 frames) | **29.7 ms** (`64.7 ms` poll) vs. **2.50 s** warm `swiftc` (**84x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
+| **Android 15 (`SDK 35` Emulator)** | **0.35 ms** p50 (`1.28 ms` max, 126 frames) | **0.53 ms** p50 (80 frames) | **14.9 ms** (`23.1 ms` adb) vs. **4.53 s** SDK (**304x faster**) | **Preserved** (`#13`, `2.4x`, `1285`) |
 
 Reproduce and verify the committed 50 FPS GIFs, 60 FPS Full-HD compositor ([`bench/mobile/render_iteration_video.c`](../bench/mobile/render_iteration_video.c)), and JSON timings ([`iteration_timings_ios.json`](../bench/mobile/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/mobile/iteration_timings_android.json)):
 
@@ -424,4 +424,5 @@ build/alien-run bench/mobile/render_iteration_gif.aln --check
 build/alien-run bench/mobile/render_iteration_gif.aln \
   --mp4-ios /path/to/alienpic_ios_60fps.mp4 \
   --mp4-android /path/to/alienpic_android_60fps.mp4
+build/alien-run bench/mobile/render_iteration_gif.aln --combine
 ```

@@ -92,6 +92,14 @@
     (checked "native build" (list cc "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-o" (cat dir "/native") (cat src "/baseline.c")))
     (make-arm "alien-after" (list driver) t)))
 
+;; Optional native Rust reference uses the same invocation and checksum as C.
+(def- rust-arm ((src str) (dir str)) -> (list Arm) (!io !exec !fs-ro)
+  (let ((rustc (sh/which "rustc")) (out (cat dir "/native-rust")))
+    (if (stringp rustc)
+      (progn (checked "Rust build" (list rustc "-C" "opt-level=3" "-o" out (cat src "/baseline.rs")))
+             (list (make-arm "native-rust" (list out) nil)))
+      (progn (print "[SKIP] native-rust: rustc not found") nil))))
+
 ;; Optional engines are never downloaded by this driver.
 (def- optional-arm ((path str) (label str) (alien bool)) -> (list Arm) (!io !fs-ro)
   (cond
@@ -144,7 +152,7 @@
               (native (make-arm "native-c" (list (cat dir "/native")) nil))
               (arms (append (optional-arm before "alien-before" t)
                       (list after (make-arm "node-v8" (list node (cat src "/baseline.mjs")) nil))
-                      (optional-arm wazero "wazero" nil) (list native)))
+                      (optional-arm wazero "wazero" nil) (list native) (rust-arm src dir)))
               (pin (list limit "-k" "2" "120" taskset "-c" core)))
          (print (cat "# cpu=" core " reps=" (str n) " node=" (checked "Node version" (list node "--version"))))
          (print (cat "# start: " (checked "uptime" (list uptime))))

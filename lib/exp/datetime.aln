@@ -12,6 +12,7 @@
           date-to-iso-week iso-week-to-date datetime-to-epoch-secs epoch-secs-to-datetime
           date-add-days date-add-months date-diff-days datetime-cmp
           date-parse date-format time-parse time-format datetime-parse datetime-format
+          datetime-parse-span datetime-append! date-append!
           duration-parse duration-format CronExpr cron-parse cron-matches? cron-next cron-next-n cron-prev)
   (import result :as res)
 
@@ -36,9 +37,46 @@
   ;; Last epoch day that can be displayed in the civil domain.
   (def- last-day () -> i64 2932896)
 
-  ;; Checks inclusive bounds before any fixnum-only operations.
+  ;; Inline fixnum-narrowing macro for civil date validation without generic dispatch or month-days calls for days <= 28.
+  (defmacro date-ok-m (y m d)
+    (list 'and (list 'fx>= y 0) (list 'fx<= y 9999) (list 'fx>= m 1) (list 'fx<= m 12)
+          (list 'fx>= d 1) (list 'or (list 'fx<= d 28) (list 'fx<= d (list 'month-days y m)))))
+
+  ;; Inline fixnum wall-clock validation without helper call overhead.
+  (defmacro time-ok-m (h m s ns)
+    (list 'and (list 'fx>= h 0) (list 'fx<= h 23) (list 'fx>= m 0) (list 'fx<= m 59)
+          (list 'fx>= s 0) (list 'fx<= s 59) (list 'fx>= ns 0) (list 'fx<= ns 999999999)))
+
+  ;; Inline 2-digit ASCII LUT lookup (little-endian u16) with zero function call overhead.
+  (defmacro d2-m (lut n)
+    (list 'bytes-u16-at lut (list 'fxshl n 1)))
+
+  ;; Inline 2-digit ASCII SWAR parser at a bounds-checked offset; returns -1 on any non-digit.
+  (defmacro parse-d2-m (s idx)
+    (list 'let (list (list '__d2w (list 'bytes-u16-at s idx)))
+          (list 'if (list 'and (list 'fx= (list 'fxand '__d2w 61680) 12336)
+                          (list 'fx= (list 'fxand (list 'fx+ '__d2w 1542) 61680) 12336))
+                (list 'let (list (list '__d2d (list 'fx- '__d2w 12336)))
+                      (list 'fx+ (list 'fx* (list 'fxand '__d2d 15) 10) (list 'fxshr '__d2d 8)))
+                -1)))
+
+  ;; Inline 4-digit ASCII SWAR parser at a bounds-checked offset; returns -1 on any non-digit.
+  (defmacro parse-d4-m (s idx)
+    (list 'let (list (list '__d4w (list 'bytes-u32-at s idx)))
+          (list 'if (list 'and (list 'fx= (list 'fxand '__d4w 4042322160) 808464432)
+                          (list 'fx= (list 'fxand (list 'fx+ '__d4w 101058054) 4042322160) 808464432))
+                (list 'let (list (list '__d4d (list 'fx- '__d4w 808464432)))
+                      (list 'fx+ (list 'fx* (list 'fxand '__d4d 15) 1000)
+                            (list 'fx+ (list 'fx* (list 'fxand (list 'fxshr '__d4d 8) 15) 100)
+                                  (list 'fx+ (list 'fx* (list 'fxand (list 'fxshr '__d4d 16) 15) 10)
+                                        (list 'fxshr '__d4d 24)))))
+                -1)))
+
+  ;; Checks inclusive bounds using flow-narrowed fixnum comparisons before falling back to arbitrary-precision integers.
   (def- (in-range? a) ((x a) (lo i64) (hi i64)) -> bool
-    (and (numberp x) (let ((n (int x))) (and (>= n lo) (<= n hi)))))
+    (if (fixnump x)
+      (let ((n (int x))) (and (fx>= n lo) (fx<= n hi)))
+      (and (numberp x) (let ((n (int x))) (and (>= n lo) (<= n hi))))))
 
   ;; Applies the Gregorian century rule to a bounded year, including ISO fringe years.
   (def- leap? ((y i64)) -> bool
@@ -46,24 +84,27 @@
 
   ;; February is the only month whose length depends on the year.
   (def- month-days ((y i64) (m i64)) -> i64
-    (cond ((fx= m 2) (if (leap? y) 29 28))
-          ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30)
-          (t 31)))
+    (if (fx= m 2) (if (leap? y) 29 28) (fx- (byte "0303232332323" m) 20)))
 
   ;; Accepts only real dates in the supported four-digit civil domain.
   (def- (date-valid? a) ((d (CivilDate a))) -> bool
-    (let ((y (civildate-year d)) (m (civildate-month d)))
-      (and (in-range? y 0 9999) (in-range? m 1 12)
-           (in-range? (civildate-day d) 1 (month-days (int y) (int m))))))
+    (let ((y (civildate-year d)) (m (civildate-month d)) (dy (civildate-day d)))
+      (if (and (fixnump y) (fixnump m) (fixnump dy))
+        (let ((yi (int y)) (mi (int m)) (di (int dy))) (date-ok-m yi mi di))
+        (and (in-range? y 0 9999) (in-range? m 1 12)
+             (in-range? dy 1 (month-days (int y) (int m)))))))
 
   ;; Excludes 24:00, leap seconds, and non-normalized nanoseconds.
   (def- (time-valid? a) ((v (CivilTime a))) -> bool
-    (and (in-range? (civiltime-hour v) 0 23) (in-range? (civiltime-minute v) 0 59)
-         (in-range? (civiltime-second v) 0 59) (in-range? (civiltime-nanos v) 0 999999999)))
+    (let ((h (civiltime-hour v)) (m (civiltime-minute v)) (s (civiltime-second v)) (ns (civiltime-nanos v)))
+      (if (and (fixnump h) (fixnump m) (fixnump s) (fixnump ns))
+        (let ((hi (int h)) (mi (int m)) (si (int s)) (ni (int ns))) (time-ok-m hi mi si ni))
+        (and (in-range? h 0 23) (in-range? m 0 59)
+             (in-range? s 0 59) (in-range? ns 0 999999999)))))
 
   ;; Bounds numeric offsets even when no RFC 3339 serialization is requested.
   (def- (offset-valid? a) ((off a)) -> bool
-    (in-range? off -86340 86340))
+    (if (fixnump off) (let ((o (int off))) (and (fx>= o -86340) (fx<= o 86340))) (in-range? off -86340 86340)))
 
   ;; All consumers validate the complete value before trusting its fields.
   (def- (datetime-valid? a b c) ((v (DateTime a b c))) -> bool
@@ -72,34 +113,47 @@
 
   ;; Reports Gregorian leap status for a supported year, not for invalid inputs.
   (def (leap-year? a) ((y a)) -> (res/Result bool str)
-    (if (in-range? y 0 9999) (res/Ok (leap? (int y))) (res/Err "datetime: year out of range")))
+    (cond
+      ((fixnump y)
+       (let ((yi (int y))) (if (and (fx>= yi 0) (fx<= yi 9999)) (res/Ok (leap? yi)) (res/Err "datetime: year out of range"))))
+      ((in-range? y 0 9999) (res/Ok (leap? (int y))))
+      (t (res/Err "datetime: year out of range"))))
 
   ;; Looks up the month length after validating the year and month.
   (def (days-in-month a b) ((y a) (m b)) -> (res/Result i64 str)
-    (if (and (in-range? y 0 9999) (in-range? m 1 12))
-      (res/Ok (month-days (int y) (int m)))
-      (res/Err "datetime: year or month out of range")))
+    (cond
+      ((and (fixnump y) (fixnump m))
+       (let ((yi (int y)) (mi (int m)))
+         (if (and (fx>= yi 0) (fx<= yi 9999) (fx>= mi 1) (fx<= mi 12))
+           (res/Ok (month-days yi mi))
+           (res/Err "datetime: year or month out of range"))))
+      ((and (in-range? y 0 9999) (in-range? m 1 12))
+       (res/Ok (month-days (int y) (int m))))
+      (t (res/Err "datetime: year or month out of range"))))
 
-  ;; Converts March-based era coordinates to days relative to 1970-01-01.
+  ;; Converts March-based era coordinates to days relative to 1970-01-01 using exact division-free shifts.
   (def- days-raw ((y i64) (m i64) (d i64)) -> i64
     (let* ((ym (if (fx<= m 2) (fx- y 1) y))
-           (era (fx/ ym 400))
-           (yoe (fx- ym (fx* era 400)))
+           (ys (fx+ ym 400))
+           (era (fxshr (fx* ys 41944) 24))
+           (yoe (fx- ys (fx* era 400)))
            (mp (if (fx> m 2) (fx- m 3) (fx+ m 9)))
-           (doy (fx+ (fx/ (fx+ (fx* 153 mp) 2) 5) (fx- d 1)))
-           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fx/ yoe 4) (fx/ yoe 100))) doy)))
-      (fx- (fx+ (fx* era 146097) doe) 719468)))
+           (doy (fx+ (fxshr (fx* (fx+ (fx* 153 mp) 2) 13108) 16) (fx- d 1)))
+           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fxshr yoe 2) (fxshr (fx* yoe 5243) 19))) doy)))
+      (fx- (fx+ (fx* era 146097) doe) 865565)))
 
-  ;; Inverts the era, correcting for the exceptional final day of an era.
+  ;; Inverts the era without hardware divisions, correcting for the exceptional final day of an era.
   (def- civil-raw ((days i64)) -> (CivilDate i64)
-    (let* ((z (fx+ days 719468))
-           (era (fx/ z 146097))
-           (doe (fx- z (fx* era 146097)))
-           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
-           (y (fx+ yoe (fx* era 400)))
-           (doy (fx- doe (fx+ (fx* 365 yoe) (fx- (fx/ yoe 4) (fx/ yoe 100)))))
-           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
-           (d (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+    (let* ((zs (fx+ days 865565))
+           (era (fxshr (fx* zs 7525902) 40))
+           (doe (fx- zs (fx* era 146097)))
+           (adj (fx- (fx+ (fx- doe (fxshr (fx* doe 47068135) 36)) (fxshr (fx* doe 1881489) 36))
+                     (if (fx= doe 146096) 1 0)))
+           (yoe (fxshr (fx* adj 188272540) 36))
+           (y (fx+ yoe (fx* (fx- era 1) 400)))
+           (doy (fx- doe (fx+ (fx* 365 yoe) (fx- (fxshr yoe 2) (fxshr (fx* yoe 5243) 19)))))
+           (mp (fxshr (fx* (fx+ (fx* 5 doy) 2) 6854) 20))
+           (d (fx+ (fx- doy (fxshr (fx* (fx+ (fx* 153 mp) 2) 13108) 16)) 1))
            (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))))
       (make-civildate (if (fx<= m 2) (fx+ y 1) y) m d)))
 
@@ -109,27 +163,66 @@
 
   ;; Returns the signed number of civil days since 1970-01-01.
   (def (civil-to-days a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (if (date-valid? d) (res/Ok (date-days d)) (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (if (date-ok-m yi mi di) (res/Ok (days-raw yi mi di)) (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d) (res/Ok (date-days d)))
+        (t (res/Err "datetime: invalid civil date")))))
 
   ;; Rejects out-of-range day counts before narrowing to bounded calendar arithmetic.
   (def (days-to-civil a) ((days a)) -> (res/Result (CivilDate i64) str)
-    (if (in-range? days (first-day) (last-day))
-      (res/Ok (civil-raw (int days)))
-      (res/Err "datetime: civil day out of range")))
+    (cond
+      ((fixnump days)
+       (let ((di (int days)))
+         (if (and (fx>= di -719528) (fx<= di 2932896))
+           (res/Ok (civil-raw di))
+           (res/Err "datetime: civil day out of range"))))
+      ((in-range? days (first-day) (last-day))
+       (res/Ok (civil-raw (int days))))
+      (t (res/Err "datetime: civil day out of range"))))
 
-  ;; Anchors the weekday to Thursday, 1970-01-01, using a nonnegative remainder.
+  ;; Anchors the weekday to Thursday, 1970-01-01, using a division-free nonnegative remainder.
   (def- weekday ((days i64)) -> i64
-    (fxmod (fx+ days 4) 7))
+    (let* ((s (fx+ days 719534)) (q (fxshr (fx* s 9817068106) 36)))
+      (fx- s (fx* q 7))))
 
   ;; Reports the civil weekday with Sunday numbered zero.
   (def (day-of-week a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (if (date-valid? d) (res/Ok (weekday (date-days d))) (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (if (date-ok-m yi mi di) (res/Ok (weekday (days-raw yi mi di))) (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d) (res/Ok (weekday (date-days d))))
+        (t (res/Err "datetime: invalid civil date")))))
 
-  ;; Counts from January 1, inclusive.
+  ;; Cumulative days before the first of month m in a common year.
+  (def- cum-month-days ((m i64)) -> i64
+    (case m
+      (1 0) (2 31) (3 59) (4 90) (5 120) (6 151)
+      (7 181) (8 212) (9 243) (10 273) (11 304) (else 334)))
+
+  ;; Counts from January 1, inclusive, without era conversion.
   (def (day-of-year a) ((d (CivilDate a))) -> (res/Result i64 str)
-    (if (date-valid? d)
-      (res/Ok (fx+ (fx- (date-days d) (days-raw (int (civildate-year d)) 1 1)) 1))
-      (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (if (date-ok-m yi mi di)
+             (res/Ok (fx+ (fx+ (cum-month-days mi) di) (if (and (fx> mi 2) (leap? yi)) 1 0)))
+             (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d)
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (res/Ok (fx+ (fx+ (cum-month-days mi) di) (if (and (fx> mi 2) (leap? yi)) 1 0)))))
+        (t (res/Err "datetime: invalid civil date")))))
 
   ;; Shifts the weekday origin to Monday for ISO week arithmetic.
   (def- iso-dow-raw ((days i64)) -> i64
@@ -162,26 +255,54 @@
 
   ;; Adds civil days while checking the delta before any possibly overflowing arithmetic.
   (def (date-add-days a b) ((d (CivilDate a)) (delta b)) -> (res/Result (CivilDate i64) str)
-    (if (date-valid? d)
-      (let ((days (date-days d)))
-        (if (in-range? delta (fx- (first-day) days) (fx- (last-day) days))
-          (res/Ok (civil-raw (fx+ days (int delta))))
-          (res/Err "datetime: civil day overflow")))
-      (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump delta))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)) (dl (int delta)))
+           (if (date-ok-m yi mi di)
+             (let ((days (days-raw yi mi di)))
+               (if (and (fx>= dl (fx- -719528 days)) (fx<= dl (fx- 2932896 days)))
+                 (res/Ok (civil-raw (fx+ days dl)))
+                 (res/Err "datetime: civil day overflow")))
+             (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d)
+         (let ((days (date-days d)))
+           (if (in-range? delta (fx- (first-day) days) (fx- (last-day) days))
+             (res/Ok (civil-raw (fx+ days (int delta))))
+             (res/Err "datetime: civil day overflow"))))
+        (t (res/Err "datetime: invalid civil date")))))
 
   ;; Adds across year boundaries and clamps to the last day of shorter months.
   (def (date-add-months a b) ((d (CivilDate a)) (delta b)) -> (res/Result (CivilDate i64) str)
-    (if (date-valid? d)
-      (let ((index (fx+ (fx* (int (civildate-year d)) 12) (fx- (int (civildate-month d)) 1))))
-        (if (in-range? delta (fx- index) (fx- 119999 index))
-          (let* ((target (fx+ index (int delta)))
-                 (y (fx/ target 12))
-                 (m (fx+ (fxmod target 12) 1))
-                 (last (month-days y m))
-                 (day (int (civildate-day d))))
-            (res/Ok (make-civildate y m (if (fx< day last) day last))))
-          (res/Err "datetime: civil month overflow")))
-      (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump delta))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)) (dl (int delta)))
+           (if (date-ok-m yi mi di)
+             (let ((index (fx+ (fx* yi 12) (fx- mi 1))))
+               (if (and (fx>= dl (fx- 0 index)) (fx<= dl (fx- 119999 index)))
+                 (let* ((target (fx+ index dl))
+                        (ny (fxshr (fx* target 174763) 21))
+                        (nm (fx+ (fx- target (fx* ny 12)) 1))
+                        (last (month-days ny nm)))
+                   (res/Ok (make-civildate ny nm (if (fx< di last) di last))))
+                 (res/Err "datetime: civil month overflow")))
+             (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d)
+         (let ((index (fx+ (fx* (int y) 12) (fx- (int m) 1))))
+           (if (in-range? delta (fx- index) (fx- 119999 index))
+             (let* ((target (fx+ index (int delta)))
+                    (ny (fxshr (fx* target 174763) 21))
+                    (nm (fx+ (fx- target (fx* ny 12)) 1))
+                    (last (month-days ny nm))
+                    (day (int dy)))
+               (res/Ok (make-civildate ny nm (if (fx< day last) day last))))
+             (res/Err "datetime: civil month overflow"))))
+        (t (res/Err "datetime: invalid civil date")))))
 
   ;; Computes the signed civil day difference a minus b.
   (def (date-diff-days a b) ((a (CivilDate a)) (b (CivilDate b))) -> (res/Result i64 str)
@@ -200,21 +321,55 @@
 
   ;; Drops the fractional second, rounding the UTC instant toward negative infinity.
   (def (datetime-to-epoch-secs a b c) ((v (DateTime a b c))) -> (res/Result i64 str)
-    (if (datetime-valid? v) (res/Ok (epoch-raw v)) (res/Err "datetime: invalid timestamp or offset")))
+    (let* ((d (datetime-date v))
+           (tm (datetime-time v))
+           (off (datetime-offset-secs v))
+           (y (civildate-year d))
+           (m (civildate-month d))
+           (dy (civildate-day d))
+           (h (civiltime-hour tm))
+           (mi (civiltime-minute tm))
+           (sc (civiltime-second tm))
+           (ns (civiltime-nanos tm)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
+               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
+           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+             (res/Ok (fx- (fx+ (fx* (days-raw yi mi2 di) 86400) (fx+ (fx* hi 3600) (fx+ (fx* mni 60) sci))) oi))
+             (res/Err "datetime: invalid timestamp or offset"))))
+        ((datetime-valid? v) (res/Ok (epoch-raw v)))
+        (t (res/Err "datetime: invalid timestamp or offset")))))
 
-  ;; Builds a zero-nanosecond wall time from a bounded second of day.
+  ;; Builds a zero-nanosecond wall time from a bounded second of day without hardware divisions.
   (def- secs-time ((secs i64)) -> (CivilTime i64)
-    (make-civiltime (fx/ secs 3600) (fxmod (fx/ secs 60) 60) (fxmod secs 60) 0))
+    (let* ((h (fxshr (fx* secs 2386093) 33))
+           (rem (fx- secs (fx* h 3600)))
+           (m (fxshr (fx* rem 34953) 21)))
+      (make-civiltime h m (fx- rem (fx* m 60)) 0)))
 
   ;; Stops before offset addition if the local result would lie outside the civil domain.
   (def (epoch-secs-to-datetime a b) ((epoch a) (off b)) -> (res/Result (DateTime i64 i64 i64) str)
     (cond
+      ((and (fixnump epoch) (fixnump off))
+       (let ((ei (int epoch)) (oi (int off)))
+         (cond
+           ((or (fx< oi -86340) (fx> oi 86340)) (res/Err "datetime: offset out of range"))
+           ((or (fx< ei (fx- -62167219200 oi)) (fx> ei (fx- 253402300799 oi)))
+            (res/Err "datetime: epoch second out of range"))
+           (t (let* ((ls (fx+ (fx+ ei oi) 62167219200))
+                     (q (fx/ ls 86400))
+                     (rem (fx- ls (fx* q 86400))))
+                (res/Ok (make-datetime (civil-raw (fx- q 719528)) (secs-time rem) oi)))))))
       ((not (offset-valid? off)) (res/Err "datetime: offset out of range"))
       ((not (in-range? epoch (fx- (fx* (first-day) 86400) (int off))
                          (fx- (fx+ (fx* (last-day) 86400) 86399) (int off))))
        (res/Err "datetime: epoch second out of range"))
-      (t (let ((local (fx+ (int epoch) (int off))))
-           (res/Ok (make-datetime (civil-raw (fx/ local 86400)) (secs-time (fxmod local 86400)) (int off)))))))
+      (t (let* ((oi (int off))
+                (ls (fx+ (fx+ (int epoch) oi) 62167219200))
+                (q (fx/ ls 86400))
+                (rem (fx- ls (fx* q 86400))))
+           (res/Ok (make-datetime (civil-raw (fx- q 719528)) (secs-time rem) oi))))))
 
   ;; Provides a three-way order without losing nanoseconds or constructing large epoch nanoseconds.
   (def (datetime-cmp a b c d e f) ((a (DateTime a b c)) (b (DateTime d e f))) -> (res/Result i64 str)
@@ -232,30 +387,39 @@
   (def- digit? ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Reads a nonempty bounded span of digits, with -1 for any non-digit.
-  (def- fixed-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx= i end)
-      acc
-      (let ((b (peek s i)))
-        (if (digit? b) (fixed-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48))) -1))))
+  ;; Decodes a bounds-checked span of ASCII decimal digits without per-byte bounds checks, returning -1 on error.
+  (def- fast-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (fast-digits s (fx+ i 1) end (fx+ (fx* acc 10) d))
+          -1))))
 
-  ;; Pads a decimal fraction on the right to the common nanosecond scale.
-  (def- nanos-pad ((n i64) (width i64)) -> i64
-    (if (fx= width 9) n (nanos-pad (fx* n 10) (fx+ width 1))))
+  ;; Scales a decimal fraction of width 1..9 digits directly to nanoseconds.
+  (def- nanos-scale ((width i64)) -> i64
+    (case width
+      (1 100000000) (2 10000000) (3 1000000) (4 100000)
+      (5 10000) (6 1000) (7 100) (8 10) (else 1)))
 
   ;; Requires one through nine digits so no fractional precision is silently lost.
   (def- read-nanos ((s str) (start i64) (end i64)) -> i64
     (let ((width (fx- end start)))
-      (if (and (fx> width 0) (fx<= width 9))
-        (let ((n (fixed-digits s start end 0)))
-          (if (fx< n 0) -1 (nanos-pad n width)))
-        -1)))
+      (cond
+        ((fx= width 3)
+         (let ((d01 (parse-d2-m s start)) (d2 (fx- (byte s (fx+ start 2)) 48)))
+           (if (and (fx>= d01 0) (fx>= d2 0) (fx<= d2 9))
+             (fx* (fx+ (fx* d01 10) d2) 1000000)
+             -1)))
+        ((and (fx> width 0) (fx<= width 9))
+         (let ((n (fast-digits s start end 0)))
+           (if (fx< n 0) -1 (fx* n (nanos-scale width)))))
+        (t -1))))
 
-  ;; Parses the fixed civil prefix shared by date-only and timestamp syntax.
+  ;; Parses the fixed civil prefix from a string of length >= 10 without intermediate wrappers.
   (def- parse-date-prefix ((s str)) -> (res/Result (CivilDate i64) str)
-    (if (and (fx= (peek s 4) 45) (fx= (peek s 7) 45))
-      (let ((d (make-civildate (fixed-digits s 0 4 0) (fixed-digits s 5 7 0) (fixed-digits s 8 10 0))))
-        (if (date-valid? d) (res/Ok d) (res/Err "datetime: invalid civil date")))
+    (if (and (fx= (byte s 4) 45) (fx= (byte s 7) 45))
+      (let ((y (parse-d4-m s 0)) (m (parse-d2-m s 5)) (d (parse-d2-m s 8)))
+        (if (date-ok-m y m d) (res/Ok (make-civildate y m d)) (res/Err "datetime: invalid civil date")))
       (res/Err "datetime: expected YYYY-MM-DD")))
 
   ;; Requires the extended ISO four-digit form with no trailing bytes.
@@ -265,93 +429,244 @@
   ;; Parses a wall-time substring bounded by the enclosing format.
   (def- parse-time-span ((s str) (start i64) (end i64)) -> (res/Result (CivilTime i64) str)
     (let ((base (fx+ start 8)))
-      (if (and (fx>= end base) (fx= (peek s (fx+ start 2)) 58) (fx= (peek s (fx+ start 5)) 58))
-        (let ((v (make-civiltime (fixed-digits s start (fx+ start 2) 0)
-                                 (fixed-digits s (fx+ start 3) (fx+ start 5) 0)
-                                 (fixed-digits s (fx+ start 6) base 0)
-                                 (cond ((fx= end base) 0)
-                                       ((fx= (peek s base) 46) (read-nanos s (fx+ base 1) end))
-                                       (t -1)))))
-          (if (time-valid? v) (res/Ok v) (res/Err "datetime: invalid civil time")))
+      (if (and (fx>= end base) (fx= (byte s (fx+ start 2)) 58) (fx= (byte s (fx+ start 5)) 58))
+        (let ((hr (parse-d2-m s start))
+              (mi (parse-d2-m s (fx+ start 3)))
+              (sc (parse-d2-m s (fx+ start 6)))
+              (ns (cond ((fx= end base) 0)
+                        ((fx= (byte s base) 46) (read-nanos s (fx+ base 1) end))
+                        (t -1))))
+          (if (time-ok-m hr mi sc ns)
+            (res/Ok (make-civiltime hr mi sc ns))
+            (res/Err "datetime: invalid civil time")))
         (res/Err "datetime: expected HH:MM:SS[.fraction]"))))
 
   ;; Parses a local time without any date, offset, or end-of-day alias.
   (def time-parse ((s str)) -> (res/Result (CivilTime i64) str)
     (parse-time-span s 0 (len s)))
 
-  ;; Decodes an RFC 3339 numeric offset; -1 is reserved as the invalid sentinel.
+  ;; Decodes an RFC 3339 numeric offset at a bounds-checked position; -1 is reserved as the invalid sentinel.
   (def- parse-offset ((s str) (at i64)) -> i64
-    (let ((sgn (peek s at))
-          (h (fixed-digits s (fx+ at 1) (fx+ at 3) 0))
-          (m (fixed-digits s (fx+ at 4) (fx+ at 6) 0)))
-      (if (and (or (fx= sgn 43) (fx= sgn 45)) (fx= (peek s (fx+ at 3)) 58)
-               (in-range? h 0 23) (in-range? m 0 59))
-        (let ((n (fx+ (fx* h 3600) (fx* m 60))))
-          (cond ((fx= sgn 43) n) ((fx= n 0) -1) (t (fx- n))))
+    (let ((sgn (byte s at)))
+      (if (and (or (fx= sgn 43) (fx= sgn 45)) (fx= (byte s (fx+ at 3)) 58))
+        (let ((h (parse-d2-m s (fx+ at 1))) (m (parse-d2-m s (fx+ at 4))))
+          (if (and (fx>= h 0) (fx<= h 23) (fx>= m 0) (fx<= m 59))
+            (let ((n (fx+ (fx* h 3600) (fx* m 60))))
+              (cond ((fx= sgn 43) n) ((fx= n 0) -1) (t (fx- n))))
+            -1))
         -1)))
 
-  ;; Parses a fixed offset timestamp, rejecting RFC 3339's unknown-local-offset marker -00:00.
-  (def datetime-parse ((s str)) -> (res/Result (DateTime i64 i64 i64) str)
-    (let ((n (len s)) (sep (peek s 10)))
-      (if (and (in-range? n 20 35) (or (fx= sep 84) (fx= sep 116) (fx= sep 32)))
-        (let* ((tail (peek s (fx- n 1)))
+  ;; Parses a fixed offset timestamp from s[start..end) without allocating a line substring.
+  (def datetime-parse-span ((s str) (start i64) (end i64)) -> (res/Result (DateTime i64 i64 i64) str)
+    (let ((slen (len s)) (n (fx- end start)))
+      (if (and (fx>= start 0) (fx<= end slen) (fx>= n 20) (fx<= n 35)
+               (let ((sep (byte s (fx+ start 10)))) (or (fx= sep 84) (fx= sep 116) (fx= sep 32))))
+        (let* ((tail (byte s (fx- end 1)))
                (z? (or (fx= tail 90) (fx= tail 122)))
-               (end (fx- n (if z? 1 6)))
-               (off (if z? 0 (parse-offset s end))))
-          (if (fx= off -1)
-            (res/Err "datetime: invalid or unknown UTC offset")
-            (match (parse-date-prefix s)
-              ((res/Err msg) (res/Err msg))
-              ((res/Ok d)
-               (match (parse-time-span s 11 end)
-                 ((res/Err msg) (res/Err msg))
-                 ((res/Ok v) (res/Ok (make-datetime d v off))))))))
+               (tend (fx- end (if z? 1 6)))
+               (off (if z? 0 (parse-offset s tend)))
+               (tbase (fx+ start 19)))
+          (cond
+            ((fx= off -1) (res/Err "datetime: invalid or unknown UTC offset"))
+            ((or (not (fx= (byte s (fx+ start 4)) 45)) (not (fx= (byte s (fx+ start 7)) 45)))
+             (res/Err "datetime: expected YYYY-MM-DD"))
+            (t (let ((y (parse-d4-m s start)) (m (parse-d2-m s (fx+ start 5))) (d (parse-d2-m s (fx+ start 8))))
+                 (cond
+                   ((not (date-ok-m y m d)) (res/Err "datetime: invalid civil date"))
+                   ((or (fx< tend tbase) (not (fx= (byte s (fx+ start 13)) 58)) (not (fx= (byte s (fx+ start 16)) 58)))
+                    (res/Err "datetime: expected HH:MM:SS[.fraction]"))
+                   (t (let ((hr (parse-d2-m s (fx+ start 11))) (mi (parse-d2-m s (fx+ start 14)))
+                            (sc (parse-d2-m s (fx+ start 17)))
+                            (ns (cond ((fx= tend tbase) 0)
+                                      ((fx= (byte s tbase) 46) (read-nanos s (fx+ tbase 1) tend))
+                                      (t -1))))
+                        (if (time-ok-m hr mi sc ns)
+                          (res/Ok (make-datetime (make-civildate y m d) (make-civiltime hr mi sc ns) off))
+                          (res/Err "datetime: invalid civil time")))))))))
         (res/Err "datetime: invalid timestamp syntax"))))
 
-  ;; Zero-pads a finite decimal field for the extended wire forms.
-  (def- zero-pad ((s str) (width i64)) -> str
-    (let ((count (fx- width (len s))))
-      (if (fx<= count 0) s (cat (sub "000000000" 0 count) s))))
+  ;; Parses a fixed offset timestamp in one pass with inline SWAR digit decoding and zero intermediate wrappers.
+  (def datetime-parse ((s str)) -> (res/Result (DateTime i64 i64 i64) str)
+    (datetime-parse-span s 0 (len s)))
 
-  ;; Trims only trailing decimal zeros, leaving the fraction exact.
-  (def- fraction-width ((s str) (n i64)) -> i64
-    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (fraction-width s (fx- n 1)) n))
+  ;; Emits decimal digits of v starting at power-of-10 place p directly into out.
+  (def- push-frac-digits! ((out !strbuf) (v i64) (p i64)) -> !strbuf
+    (if (fx<= p 0) out
+      (let* ((q (fx/ v p)) (rem (fx- v (fx* q p))))
+        (push-frac-digits! (strbuf-push-byte! out (fx+ q 48)) rem (fx/ p 10)))))
 
-  ;; Omits the fractional suffix at zero and otherwise prints significant nanoseconds.
+  ;; Strips trailing decimal zeros from a 9-digit nanosecond value and writes .digits into out.
+  (def- push-frac-trim! ((out !strbuf) (v i64) (w i64)) -> !strbuf
+    (let ((q3 (fx/ v 1000)))
+      (if (and (fx> w 3) (fx= (fx* q3 1000) v))
+        (push-frac-trim! out q3 (fx- w 3))
+        (let ((q1 (fx/ v 10)))
+          (if (fx= (fx* q1 10) v)
+            (push-frac-trim! out q1 (fx- w 1))
+            (push-frac-digits! (strbuf-push-byte! out 46) v (nanos-scale (fx- 10 w))))))))
+
+  ;; Omits the fractional suffix at zero and otherwise prints significant nanoseconds (used by duration-format).
   (def- fraction-text ((nanos i64)) -> str
-    (if (fx= nanos 0) ""
-      (let ((s (zero-pad (str nanos) 9)))
-        (cat "." (sub s 0 (fraction-width s 9))))))
+    (if (fx= nanos 0) "" (strbuf-to-str (push-frac-trim! (strbuf-new 12) nanos 9))))
 
-  ;; Formats a validated civil date for either wire form.
-  (def- (date-text a) ((d (CivilDate a))) -> str
-    (cat (zero-pad (str (int (civildate-year d))) 4) "-"
-         (zero-pad (str (int (civildate-month d))) 2) "-" (zero-pad (str (int (civildate-day d))) 2)))
+  ;; Appends a validated civil date YYYY-MM-DD directly into out using inline word stores.
+  (def- push-date-fx! ((out !strbuf) (y i64) (m i64) (d i64)) -> !strbuf
+    (let* ((lut "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+           (yhi (fxshr (fx* y 671089) 26))
+           (ylo (fx- y (fx* yhi 100)))
+           (w7 (fxor (d2-m lut yhi) (fxor (fxshl (d2-m lut ylo) 16) (fxor (fxshl 45 32) (fxshl (d2-m lut m) 40)))))
+           (dd (d2-m lut d))
+           ((o0 !strbuf) (strbuf-push-u56! out w7)))
+      (strbuf-push-u16! (strbuf-push-byte! o0 45) dd)))
 
-  ;; Formats a validated wall time without its enclosing UTC offset.
-  (def- (time-text a) ((v (CivilTime a))) -> str
-    (cat (zero-pad (str (int (civiltime-hour v))) 2) ":" (zero-pad (str (int (civiltime-minute v))) 2) ":"
-         (zero-pad (str (int (civiltime-second v))) 2) (fraction-text (int (civiltime-nanos v)))))
+  ;; Formats a validated civil date directly into a fresh string.
+  (def- fmt-date-fx ((y i64) (m i64) (d i64)) -> str
+    (strbuf-to-str (push-date-fx! (strbuf-new 16) y m d)))
+
+  ;; Appends canonical YYYY-MM-DD directly into out when d is valid; leaves out unchanged when invalid.
+  (def (date-append! a) ((out !strbuf) (d (CivilDate a))) -> !strbuf
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (if (date-ok-m yi mi di) (push-date-fx! out yi mi di) out)))
+        ((date-valid? d) (push-date-fx! out (int y) (int m) (int dy)))
+        (t out))))
 
   ;; Emits a canonical civil date, retaining leading year zeros.
   (def (date-format a) ((d (CivilDate a))) -> (res/Result str str)
-    (if (date-valid? d) (res/Ok (date-text d)) (res/Err "datetime: invalid civil date")))
+    (let ((y (civildate-year d))
+          (m (civildate-month d))
+          (dy (civildate-day d)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy))
+         (let ((yi (int y)) (mi (int m)) (di (int dy)))
+           (if (date-ok-m yi mi di) (res/Ok (fmt-date-fx yi mi di)) (res/Err "datetime: invalid civil date"))))
+        ((date-valid? d) (res/Ok (fmt-date-fx (int y) (int m) (int dy))))
+        (t (res/Err "datetime: invalid civil date")))))
+
+  ;; Formats a validated wall time directly into a single strbuf using two inline u32 stores.
+  (def- fmt-time-fx ((h i64) (m i64) (s i64) (ns i64)) -> str
+    (let* ((lut "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+           (dm (d2-m lut m))
+           (w0 (fxor (d2-m lut h) (fxor (fxshl 58 16) (fxshl (fxand dm 255) 24))))
+           (w1 (fxor (fxshr dm 8) (fxor (fxshl 58 8) (fxshl (d2-m lut s) 16))))
+           ((o0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 20) w0) w1)))
+      (strbuf-to-str (if (fx= ns 0) o0 (push-frac-trim! o0 ns 9)))))
 
   ;; Emits a canonical wall time with no redundant fractional zeros.
   (def (time-format a) ((v (CivilTime a))) -> (res/Result str str)
-    (if (time-valid? v) (res/Ok (time-text v)) (res/Err "datetime: invalid civil time")))
+    (let ((h (civiltime-hour v))
+          (m (civiltime-minute v))
+          (s (civiltime-second v))
+          (ns (civiltime-nanos v)))
+      (cond
+        ((and (fixnump h) (fixnump m) (fixnump s) (fixnump ns))
+         (let ((hi (int h)) (mi (int m)) (si (int s)) (ni (int ns)))
+           (if (time-ok-m hi mi si ni) (res/Ok (fmt-time-fx hi mi si ni)) (res/Err "datetime: invalid civil time"))))
+        ((time-valid? v)
+         (res/Ok (fmt-time-fx (int h) (int m) (int s) (int ns))))
+        (t (res/Err "datetime: invalid civil time")))))
 
-  ;; Emits Z or a minute-aligned offset without changing the local wall time.
-  (def- offset-text ((off i64)) -> str
-    (if (fx= off 0) "Z"
-      (let ((m (fx/ (if (fx< off 0) (fx- off) off) 60)))
-        (cat (if (fx< off 0) "-" "+") (zero-pad (str (fx/ m 60)) 2) ":" (zero-pad (str (fxmod m 60)) 2)))))
+  ;; Appends a validated RFC 3339 timestamp directly into out using packed 56-bit and 32-bit stores.
+  (def- push-datetime-fx! ((out !strbuf) (y i64) (m i64) (d i64) (h i64) (mi i64) (sc i64) (ns i64) (off i64)
+                           (mins i64)) -> !strbuf
+    (let* ((lut "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+           (yhi (fxshr (fx* y 671089) 26))
+           (ylo (fx- y (fx* yhi 100)))
+           (w0 (fxor (d2-m lut yhi) (fxor (fxshl (d2-m lut ylo) 16) (fxor (fxshl 45 32) (fxshl (d2-m lut m) 40)))))
+           (w1 (fxor 45 (fxor (fxshl (d2-m lut d) 8) (fxor (fxshl 84 24) (fxor (fxshl (d2-m lut h) 32) (fxshl 58 48))))))
+           (dmi (d2-m lut mi))
+           (dsc (d2-m lut sc))
+           ((o0 !strbuf) (strbuf-push-u56! (strbuf-push-u56! out w0) w1)))
+      (if (fx= ns 0)
+        (if (fx= off 0)
+          (let* ((w2 (fxor dmi (fxor (fxshl 58 16) (fxshl (fxand dsc 255) 24))))
+                 (w3 (fxor (fxshr dsc 8) (fxshl 90 8))))
+            (strbuf-push-u16! (strbuf-push-u32! o0 w2) w3))
+          (let* ((oh (fxshr (fx* mins 34953) 21))
+                 (om (fx- mins (fx* oh 60)))
+                 (doh (d2-m lut oh))
+                 (sgn (if (fx< off 0) 45 43))
+                 (w2 (fxor dmi (fxor (fxshl 58 16) (fxor (fxshl dsc 24) (fxor (fxshl sgn 40) (fxshl (fxand doh 255) 48))))))
+                 (w3 (fxor (fxshr doh 8) (fxor (fxshl 58 8) (fxshl (d2-m lut om) 16)))))
+            (strbuf-push-u32! (strbuf-push-u56! o0 w2) w3)))
+        (let* ((w2 (fxor dmi (fxor (fxshl 58 16) (fxshl (fxand dsc 255) 24))))
+               ((o1 !strbuf) (push-frac-trim! (strbuf-push-byte! (strbuf-push-u32! o0 w2) (fxshr dsc 8)) ns 9)))
+          (if (fx= off 0)
+            (strbuf-push-byte! o1 90)
+            (let* ((oh (fxshr (fx* mins 34953) 21))
+                   (om (fx- mins (fx* oh 60)))
+                   (w4 (fxor (if (fx< off 0) 45 43) (fxor (fxshl (d2-m lut oh) 8) (fxshl 58 24)))))
+              (strbuf-push-u16! (strbuf-push-u32! o1 w4) (d2-m lut om))))))))
+
+  ;; Formats a validated RFC 3339 timestamp into a fresh string.
+  (def- fmt-datetime-fx ((y i64) (m i64) (d i64) (h i64) (mi i64) (sc i64) (ns i64) (off i64) (mins i64)) -> str
+    (strbuf-to-str (push-datetime-fx! (strbuf-new 36) y m d h mi sc ns off mins)))
+
+  ;; Appends canonical RFC 3339 directly into out when v is valid and minute-aligned; leaves out unchanged otherwise.
+  (def (datetime-append! a b c) ((out !strbuf) (v (DateTime a b c))) -> !strbuf
+    (let* ((d (datetime-date v))
+           (tm (datetime-time v))
+           (off (datetime-offset-secs v))
+           (y (civildate-year d))
+           (m (civildate-month d))
+           (dy (civildate-day d))
+           (h (civiltime-hour tm))
+           (mi (civiltime-minute tm))
+           (sc (civiltime-second tm))
+           (ns (civiltime-nanos tm)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
+               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
+           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+             (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                    (mins (fxshr (fx* abs-off 559241) 25)))
+               (if (fx= (fx* mins 60) abs-off)
+                 (push-datetime-fx! out yi mi2 di hi mni sci nsi oi mins)
+                 out))
+             out)))
+        ((datetime-valid? v)
+         (let* ((oi (int off)) (abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                (mins (fxshr (fx* abs-off 559241) 25)))
+           (if (fx= (fx* mins 60) abs-off)
+             (push-datetime-fx! out (int y) (int m) (int dy) (int h) (int mi) (int sc) (int ns) oi mins)
+             out)))
+        (t out))))
 
   ;; Refuses sub-minute numeric offsets rather than silently changing the instant on serialization.
   (def (datetime-format a b c) ((v (DateTime a b c))) -> (res/Result str str)
-    (if (and (datetime-valid? v) (fx= (fxmod (int (datetime-offset-secs v)) 60) 0))
-      (res/Ok (cat (date-text (datetime-date v)) "T" (time-text (datetime-time v)) (offset-text (int (datetime-offset-secs v)))))
-      (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))
+    (let* ((d (datetime-date v))
+           (tm (datetime-time v))
+           (off (datetime-offset-secs v))
+           (y (civildate-year d))
+           (m (civildate-month d))
+           (dy (civildate-day d))
+           (h (civiltime-hour tm))
+           (mi (civiltime-minute tm))
+           (sc (civiltime-second tm))
+           (ns (civiltime-nanos tm)))
+      (cond
+        ((and (fixnump y) (fixnump m) (fixnump dy) (fixnump h) (fixnump mi) (fixnump sc) (fixnump ns) (fixnump off))
+         (let ((yi (int y)) (mi2 (int m)) (di (int dy))
+               (hi (int h)) (mni (int mi)) (sci (int sc)) (nsi (int ns)) (oi (int off)))
+           (if (and (date-ok-m yi mi2 di) (time-ok-m hi mni sci nsi) (fx>= oi -86340) (fx<= oi 86340))
+             (let* ((abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                    (mins (fxshr (fx* abs-off 559241) 25)))
+               (if (fx= (fx* mins 60) abs-off)
+                 (res/Ok (fmt-datetime-fx yi mi2 di hi mni sci nsi oi mins))
+                 (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))
+             (res/Err "datetime: invalid timestamp or non-RFC 3339 offset"))))
+        ((datetime-valid? v)
+         (let* ((oi (int off)) (abs-off (if (fx< oi 0) (fx- 0 oi) oi))
+                (mins (fxshr (fx* abs-off 559241) 25)))
+           (if (fx= (fx* mins 60) abs-off)
+             (res/Ok (fmt-datetime-fx (int y) (int m) (int dy) (int h) (int mi) (int sc) (int ns) oi mins))
+             (res/Err "datetime: invalid timestamp or non-RFC 3339 offset"))))
+        (t (res/Err "datetime: invalid timestamp or non-RFC 3339 offset")))))
 
   ;; Carries the number and the first unconsumed byte; -1 means missing or oversized.
   (struct (ScanNat n) (val n) (end i64))
@@ -732,5 +1047,4 @@
     (cond
       ((not (in-range? n 0 100000)) (res/Err "datetime: cron count out of range"))
       ((not (datetime-valid? v)) (res/Err "datetime: invalid cron timestamp or offset"))
-      (t (cron-take cron v (int n) nil))))
-)
+      (t (cron-take cron v (int n) nil)))))

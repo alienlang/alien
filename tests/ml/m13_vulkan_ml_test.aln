@@ -37,7 +37,9 @@
         (imp (read-file "ext/ml/rt_vulkan_ops.c"))
         (spv (read-file "ext/ml/rt_vulkan_spirv.h"))
         (drv (read-file "tests/ml/fixtures/m13_vulkan_driver.c"))
-        (rt (read-file "ext/ml/alien_ml_rt.c")))
+        (rt (read-file "ext/ml/alien_ml_rt.c"))
+        (dispatch (read-file "ext/ml/rt_vulkan_dispatch.c"))
+        (dispatch-h (read-file "ext/ml/rt_vulkan_dispatch.h")))
     (expect-all! "rt_vulkan_ops.c" imp
       (list "dlopen(" "dlsym(ctx->dl, \"vkGetInstanceProcAddr\")" "\"libvulkan.so.1\"" "\"libvulkan.so\""
         "\"libMoltenVK.dylib\"" "RT_VULKAN_ERR_UNAVAILABLE" "active_handles" "rt_spv_verify(" "RT_VK_GEN_MASK"
@@ -60,8 +62,13 @@
     (expect-absent! "rt_vulkan_ops.c" imp "#include <vulkan")
     (expect-absent! "rt_vulkan_spirv.h" spv "#include <shaderc")
     (expect-absent! "rt_vulkan_spirv.h" spv "#include <glslang")
-    (expect-absent! "alien_ml_rt.c" rt "rt_vulkan")
-    (print "[PASS] Static audit: dlopen loader, minimal Vulkan 1.1 ABI, SPIR-V emitter/verifier, 8-op driver, alien_ml_rt.c untouched")
+    (expect-contains! "alien_ml_rt.c" rt "#include \"rt_vulkan_dispatch.h\"")
+    (expect-all! "rt_vulkan_dispatch.c" dispatch
+      (list "rt_vulkan_run_job(" "rt_vulkan_upload(" "rt_vulkan_download(" "rt_vulkan_free("))
+    (expect-absent! "alien_ml_rt.c" rt "#include <vulkan")
+    (expect-absent! "rt_vulkan_dispatch.c" dispatch "#include <vulkan")
+    (expect-absent! "rt_vulkan_dispatch.h" dispatch-h "#include <vulkan")
+    (print "[PASS] Static audit: dlopen loader, Vulkan ABI, SPIR-V verifier, 8-op driver, SDK-free runtime dispatch")
     t))
 
 ;; Returns the strict C11 flag list shared by every native build of the driver.

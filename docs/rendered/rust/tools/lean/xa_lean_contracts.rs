@@ -407,10 +407,10 @@ pub fn xal_contract_int_list(xs: Val, vt: Val, tsigs: Val, tenv: Val, wrap_fn: V
 
 /// Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools.
 pub fn xal_contract_term(expr: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
-    xal_taint_result(
-        expr,
-        tsigs,
-        xal_contract_term_core(expr, vt, tsigs, tenv, xal_strip_utd(expected_k))
+    let ek = xal_strip_utd(expected_k);
+    xal_opt_coerce_res(
+        xal_taint_result(expr, tsigs, xal_contract_term_core(expr, vt, tsigs, tenv, ek)),
+        ek
     )
 }
 
@@ -979,12 +979,19 @@ fn xal_contract_term_u8_vectors(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: 
 fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val, vmap: Val, sop: Val, smap: Val, dmap: Val) -> Val {
     if (al_eq(hd, sym("null")) && (len_2 == 1)) {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, None);
-        if ((!r.is_none()) && al_truthy(&(xal_list_kind_p(head(r))))) {
+        if r.is_none() {
+            None
+        } else if al_truthy(&(xal_list_kind_p(head(r)))) {
             cons(sym("bool"), concat("(", tail(r), ").isEmpty"))
+        } else if al_truthy(&(xal_opt_kind_p(head(r)))) {
+            cons(sym("bool"), concat("(", tail(r), ").isNone"))
         } else {
             None
         }
-    } else if ((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) &&
+    } else if ((al_eq(hd, sym("length")) ||
+            al_eq(hd, sym("len")) ||
+            al_eq(hd, sym("string-length")) ||
+            al_eq(hd, sym("vec-len"))) &&
         (len_2 == 1)) {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, None);
         if r.is_none() {
@@ -992,6 +999,8 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
         } else if (al_truthy(&(xaln_tag_p(r, sym("str")))) &&
             (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length")))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").utf8ByteSize)"))
+        } else if (al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec"))) {
+            cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
         } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
             (al_eq(hd, sym("len")) && al_truthy(&(xal_typed_vec_len_kind_p(head(r)))))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
@@ -1000,27 +1009,54 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
         }
     } else if (al_eq(hd, sym("if")) && (len_2 == 3)) {
         let cond_e = nth(0, args);
-        let pc = xal_contract_prop(cond_e, vt, tsigs, tenv);
-        let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
-        let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
-        let rt0 = xal_contract_term(nth(1, args), vt_t, tsigs, tenv, expected_k);
-        let exp_b = (if (!expected_k.is_none()) { expected_k } else { (if rt0.is_none() { None } else { head(rt0) }) });
-        let rf = xal_contract_term(nth(2, args), vt_f, tsigs, tenv, exp_b);
-        let rt = if (rt0.is_none() && (!rf.is_none()) && expected_k.is_none()) {
-            xal_contract_term(nth(1, args), vt_t, tsigs, tenv, head(rf))
+        let ov = xal_opt_if_var(cond_e, vt);
+        if (!ov.is_none()) {
+            let v = al_at(ov, 0);
+            let ik = al_at(ov, 1);
+            let null_then = al_at(ov, 2);
+            let lv = xal_contract_var(v, vt);
+            let e_none = (if al_truthy(&(null_then)) { nth(1, args) } else { nth(2, args) });
+            let e_some = (if al_truthy(&(null_then)) { nth(2, args) } else { nth(1, args) });
+            let vt_some = map_put(vt, v, ik);
+            let rn0 = xal_contract_term(e_none, vt, tsigs, tenv, expected_k);
+            let exp_s = (if (!expected_k.is_none()) { expected_k } else { (if rn0.is_none() { None } else { head(rn0) }) });
+            let rs = xal_contract_term(e_some, vt_some, tsigs, tenv, exp_s);
+            let rn = if (rn0.is_none() && (!rs.is_none()) && expected_k.is_none()) {
+                xal_contract_term(e_none, vt, tsigs, tenv, head(rs))
+            } else {
+                rn0
+            };
+            if ((!rn.is_none()) && (!rs.is_none()) && (!(xal_kind_join(head(rn), head(rs))).is_none())) {
+                cons(
+                    xal_kind_join(head(rn), head(rs)),
+                    concat("(match ", lv, " with | none => ", tail(rn), " | some ", lv, " => ", tail(rs), ")")
+                )
+            } else {
+                None
+            }
         } else {
-            rt0
-        };
-        if ((!pc.is_none()) &&
-            (!rt.is_none()) &&
-            (!rf.is_none()) &&
-            (!(xal_kind_join(head(rt), head(rf))).is_none())) {
-            cons(
-                xal_kind_join(head(rt), head(rf)),
-                concat("(if _h : ", pc, " then ", tail(rt), " else ", tail(rf), ")")
-            )
-        } else {
-            None
+            let pc = xal_contract_prop(cond_e, vt, tsigs, tenv);
+            let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
+            let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
+            let rt0 = xal_contract_term(nth(1, args), vt_t, tsigs, tenv, expected_k);
+            let exp_b = (if (!expected_k.is_none()) { expected_k } else { (if rt0.is_none() { None } else { head(rt0) }) });
+            let rf = xal_contract_term(nth(2, args), vt_f, tsigs, tenv, exp_b);
+            let rt = if (rt0.is_none() && (!rf.is_none()) && expected_k.is_none()) {
+                xal_contract_term(nth(1, args), vt_t, tsigs, tenv, head(rf))
+            } else {
+                rt0
+            };
+            if ((!pc.is_none()) &&
+                (!rt.is_none()) &&
+                (!rf.is_none()) &&
+                (!(xal_kind_join(head(rt), head(rf))).is_none())) {
+                cons(
+                    xal_kind_join(head(rt), head(rf)),
+                    concat("(if _h : ", pc, " then ", tail(rt), " else ", tail(rf), ")")
+                )
+            } else {
+                None
+            }
         }
     } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
         (len_2 >= 2) &&
@@ -1083,7 +1119,11 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
     } else if al_eq(expr, true) {
         cons(sym("bool"), "true")
     } else if expr.is_none() {
-        cons(sym("bool"), "false")
+        if al_truthy(&(xal_opt_kind_p(expected_k))) {
+            cons(expected_k, concat("(none : ", xal_kind_lean_type(expected_k), ")"))
+        } else {
+            cons(sym("bool"), "false")
+        }
     } else if stringp(expr) {
         cons(sym("str"), xal_lean_str(expr))
     } else if (!xal_t12_symlit_name(expr).is_none()) {
@@ -1415,15 +1455,32 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
             }
         } else if (al_eq(hd, sym("if")) && (len_2 == 3)) {
             let cond_e = nth(0, args);
-            let pc = xal_contract_prop(cond_e, vt, tsigs, tenv);
-            let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
-            let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
-            let pt = xal_contract_prop(nth(1, args), vt_t, tsigs, tenv);
-            let pf = xal_contract_prop(nth(2, args), vt_f, tsigs, tenv);
-            if ((!pc.is_none()) && (!pt.is_none()) && (!pf.is_none())) {
-                concat("(if _h : ", pc, " then ", pt, " else ", pf, ")")
+            let ov = xal_opt_if_var(cond_e, vt);
+            if (!ov.is_none()) {
+                let v = al_at(ov, 0);
+                let ik = al_at(ov, 1);
+                let null_then = al_at(ov, 2);
+                let lv = xal_contract_var(v, vt);
+                let e_none = (if al_truthy(&(null_then)) { nth(1, args) } else { nth(2, args) });
+                let e_some = (if al_truthy(&(null_then)) { nth(2, args) } else { nth(1, args) });
+                let pn = xal_contract_prop(e_none, vt, tsigs, tenv);
+                let ps = xal_contract_prop(e_some, map_put(vt, v, ik), tsigs, tenv);
+                if ((!pn.is_none()) && (!ps.is_none())) {
+                    concat("(match ", lv, " with | none => ", pn, " | some ", lv, " => ", ps, ")")
+                } else {
+                    None
+                }
             } else {
-                None
+                let pc = xal_contract_prop(cond_e, vt, tsigs, tenv);
+                let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
+                let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
+                let pt = xal_contract_prop(nth(1, args), vt_t, tsigs, tenv);
+                let pf = xal_contract_prop(nth(2, args), vt_f, tsigs, tenv);
+                if ((!pc.is_none()) && (!pt.is_none()) && (!pf.is_none())) {
+                    concat("(if _h : ", pc, " then ", pt, " else ", pf, ")")
+                } else {
+                    None
+                }
             }
         } else {
             let rt = xal_contract_term(expr, vt, tsigs, tenv, sym("bool"));
@@ -1707,6 +1764,7 @@ pub fn xal_dec_atom(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
             al_eq(k, sym("u8vec")) ||
             al_eq(k, sym("f32vec")) ||
             al_eq(k, sym("f64vec")) ||
+            al_eq(k, sym("bvec")) ||
             al_truthy(&(xal_list_kind_p(k))) ||
             (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("data")))))) {
             concat("sizeOf ", s)
