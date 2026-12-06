@@ -2955,6 +2955,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_fft_test.aln",
 		"tests/exp_linalg_test.aln",
 		"tests/exp_linalg_fft_oracle_test.aln",
+		"tests/exp_binfmt_test.aln",
+		"tests/exp_binfmt_hostile_test.aln",
+		"tests/exp_binfmt_oracle_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3592,6 +3595,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-linalg-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"linalg"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-binfmt-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"binfmt"}),
 			envS,
 			wd,
 			nil,
