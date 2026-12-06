@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -509,7 +509,7 @@ pub fn xa_macho_decode_pcrel(w: Val, pos: Val) -> Val {
     if ((op6 == 335544320) || (op6 == 2483027968)) {
         let tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))));
         cons(sym("b26"), cons(tgt, (op6 == 2483027968)))
-    } else if (((w & 4278190096) == 1409286144) ||
+    } else if (((w & 4278190080) == 1409286144) ||
         ((w & 2113929216) == 872415232) ||
         ((w & 989855744) == 402653184)) {
         cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4)))))
@@ -625,10 +625,26 @@ pub fn xa_macho_resolve_b26(b26s: Val, roots: Val, c2r: Val, off_sym: Val, patch
     }
 }
 
+/// Return true if any text-section symbol definition has a non-4-byte-aligned offset.
+pub fn xa_macho_has_unaligned_text_p(defs: Val) -> Val {
+    if defs.is_none() {
+        None
+    } else if (al_eq(xa_obj_sym_sec(head(defs)), sym("text")) && (!((xa_obj_sym_off(head(defs)) & 3) == 0))) {
+        true
+    } else {
+        xa_macho_has_unaligned_text_p(tail(defs))
+    }
+}
+
 /// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+/// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 pub fn xa_macho_analyze_text(text_str: Val, text_sz: Val, locals: Val, globals: Val, trelocs: Val) -> Val {
     if (text_sz <= 0) {
         vec![None, HashMap::new(), HashMap::new(), None]
+    } else if ((!((text_sz & 3) == 0)) ||
+        al_truthy(&(xa_macho_has_unaligned_text_p(locals))) ||
+        al_truthy(&(xa_macho_has_unaligned_text_p(globals)))) {
+        vec![vec![0], map_put(HashMap::new(), 0, true), HashMap::new(), None]
     } else {
         let c0 = xa_macho_collect_text_cands(locals, text_sz, xa_macho_collect_text_cands(globals, text_sz, vec![0]));
         let cands = xa_macho_sort_ints_asc(c0);
