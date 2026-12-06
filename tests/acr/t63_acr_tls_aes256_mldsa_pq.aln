@@ -340,8 +340,9 @@
     t))
 
 ;; Alien client against openssl s_server presenting an OpenSSL-generated ML-DSA-level certificate, trusted as its CA.
+;; Pass -sigalgs explicitly so system OpenSSL crypto-policies that omit ML-DSA from default SignatureAlgorithms still negotiate it.
 (def- ossl-server-mldsa ((dir str) (lv str) (pref str)) -> bool (!io !fs-ro !exec)
-  (let* ((s (start-s-server (cat dir "/ml" lv ".pem") (cat dir "/ml" lv ".key") nil 1))
+  (let* ((s (start-s-server (cat dir "/ml" lv ".pem") (cat dir "/ml" lv ".key") (list "-sigalgs" (cat "mldsa" lv)) 1))
          (g (www-get (cdr s) (map 'ca-pem (cat dir "/ml" lv ".pem") 'cipher-pref pref) nil)))
     (proc-wait (car s))
     (check (cat "Alien -> s_server ML-DSA-" lv " certificate + CertificateVerify" (if (equal pref "") "" (cat " (" pref ")")))
@@ -355,8 +356,8 @@
          (key (need "ml key" (tls/acr-tls-parse-ec-key (read-file (cat dir "/ml" lv ".key")))))
          (cfg (need "ml cfg" (tls/acr-tls-server-cfg-opts cert (cdr key) (map 'key-kind (cat "mldsa" lv)))))
          (lr (start-echo cfg 1))
-         (o (sc-run (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr)) " -tls1_3 -CAfile "
-                         pemf " -verify_return_error -servername localhost")
+         (o (sc-run (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr))
+                         " -tls1_3 -sigalgs mldsa" lv " -CAfile " pemf " -verify_return_error -servername localhost")
               (cat dir "/oml" lv ".txt") (list (cons "hello-mldsa" "echo:hello-mldsa"))))
          (tags (finish-echo (car lr))))
     (check (cat "PKCS #8 ML-DSA-" lv " key parses as mldsa" lv)
@@ -392,13 +393,16 @@
       (has-sub (at g3 2) "id-ml-dsa-44:id-ml-dsa-65:id-ml-dsa-87"))
     t))
 
-;; Generate the OpenSSL Ed25519 and ML-DSA-44/65/87 self-signed certificates into dir.
+;; Generate the OpenSSL Ed25519 and ML-DSA-44/65/87 self-signed certificates into dir (notBefore backdated 1h).
 (def- gen-script ((dir str)) -> str
   (cat "set -e; cd " dir "; "
+       "NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v-1H +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+       "NA=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v+2d +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+       "if [ -n \"$NB\" ] && [ -n \"$NA\" ]; then WIN=\"-not_before $NB -not_after $NA\"; else WIN='-days 2'; fi; "
        "openssl req -x509 -newkey ed25519 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 "
-       "-keyout ed.key -out ed.pem -days 2 2>/dev/null; "
+       "-keyout ed.key -out ed.pem $WIN 2>/dev/null; "
        "for l in 44 65 87; do openssl req -x509 -newkey mldsa$l -nodes -subj /CN=localhost "
-       "-addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout ml$l.key -out ml$l.pem -days 2 2>/dev/null; done"))
+       "-addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout ml$l.key -out ml$l.pem $WIN 2>/dev/null; done"))
 
 ;; Run the OpenSSL checks when openssl 3.5+ with ML-DSA and ML-KEM, timeout and mktemp exist, else report [SKIP].
 (def- run-openssl () -> bool (!io !fs !fs-ro !exec !actors)
