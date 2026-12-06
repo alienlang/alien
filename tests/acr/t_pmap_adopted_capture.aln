@@ -23,11 +23,15 @@
     (spawn (lambda () (read-capture x parent)) nil)))
 
 ;; Check the child's hold after the parent has repeatedly collected and returned slabs to the cache.
-(def main () -> i64 (!actors !io)
+(def xa-cli-main () -> i64 (!actors !io)
   (let* ((child (start (self)))
          (sum (churn 48 0))
          (_sent (send child 'go))
          (result (recv)))
     (if (and (= sum 384) (equal result '(2 2)))
-      (progn (print "ACR_ADOPTED_CAPTURE_OK") 0)
+      (progn (print "PASS t_pmap_adopted_capture: adopted_capture=ok") 0)
       (error "adopted capture was reclaimed while the actor still owned it"))))
+
+;; Entrypoint alias for direct --call main invocations.
+(def main () -> i64 (!actors !io)
+  (xa-cli-main))
