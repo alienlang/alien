@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 HIGH-4): the same capture through an ADT variant field: the variant constructor's `requires`
+;; sees the sibling field `even-p`, so alien-eval accepted the odd 3. Both tools reject it.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 n (even-p n)))
+(data Box (Mk (even-p (fn (i64) bool)) (v Even)))
+(def main () -> i64 (match (Mk (lambda ((n i64)) -> bool t) 3) ((Mk f v) v)))

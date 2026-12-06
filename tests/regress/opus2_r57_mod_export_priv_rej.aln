@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 MED-2): a refined alias predicate is expanded at every use site, so exporting `Even` over a
+;; private `def-` helper compiled but left `geo/Even` unusable outside `geo` ("symbol even-p is not exported", even
+;; without --check-contracts). The export itself is now rejected with an actionable diagnostic.
+(module geo
+  (export Even mk)
+  (def- even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type Even (i64 n (even-p n)))
+  (def mk ((x Even)) -> i64 x))
+(import geo)
+(def caller ((x geo/Even)) -> i64 x)
+(def main () -> (list i64) (list (geo/mk 4) (caller 6)))
