@@ -12695,6 +12695,8 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
         zero_bytes(2048),
         label("rt_proc_tab"),
         zero_bytes(2048),
+        label("rt_mmap_tab"),
+        zero_bytes(8200),
         align8(),
         label("m4b_shani_shuf"),
         xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]),

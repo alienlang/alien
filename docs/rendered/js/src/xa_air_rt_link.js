@@ -160,6 +160,7 @@ function xaAirRtFullDataFormsPal(pal) {
       xaAirRtW1dData(),
       xaAirRtW1sData(),
       xaAirRtW1fData(),
+      xaAirRtW1uData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       pal
@@ -177,6 +178,7 @@ function xaAirRtFullMergedForms() {
     xaAirRtW1dRoutines(),
     xaAirRtW1sRoutines(),
     xaAirRtW1fRoutines(),
+    xaAirRtW1uRoutines(),
     xaAirRtW2sRoutines(),
     xaAirRtW2pRoutines(),
     xaAirRtPalRoutines()
@@ -210,6 +212,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtW1dData(),
       xaAirRtW1sData(),
       xaAirRtW1fData(),
+      xaAirRtW1uData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       xaAirRtPalData(),
@@ -221,6 +224,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtW1dRoutines(),
       xaAirRtW1sRoutines(),
       xaAirRtW1fRoutines(),
+      xaAirRtW1uRoutines(),
       xaAirRtW2sRoutines(),
       xaAirRtW2pRoutines(),
       xaAirRtPalRoutines(),
@@ -583,7 +587,17 @@ function xaAirRtBcloTable() {
     ["fd_fdatasync", 1n],
     ["fd_ftruncate", 2n],
     ["fd_fsync_dir", 1n],
-    ["fd_flock", 2n]
+    ["fd_flock", 2n],
+    ["fd_mmap_ro", 3n],
+    ["fd_munmap", 1n],
+    ["fd_mmap_len", 1n],
+    ["fd_mmap_read_u8", 3n],
+    ["fd_mmap_read_i64", 2n],
+    ["fd_mmap_read_i64_vec", 3n],
+    ["fd_mmap_read_f64_vec", 3n],
+    ["uring_probe", 0n],
+    ["uring_batch_pwrite_sync", 4n],
+    ["uring_batch_pread_u8", 3n]
   ], m2);
   return m3;
 }
@@ -1931,7 +1945,8 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_rl_stdin_poison",
     "rt_proc_tab",
     "rt_has_avx2_fma",
-    "rt_has_sha_ni"
+    "rt_has_sha_ni",
+    "rt_mmap_tab"
   ];
   const all = xaAppendFast(
     xaAirRtJitFilterKeys(mapKeys(lmap), null),

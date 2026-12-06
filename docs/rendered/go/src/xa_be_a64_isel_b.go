@@ -2160,6 +2160,10 @@ func xaBeA64SysNum(sname any) any {
 		return 82
 	} else if alEqual(sname, "fdatasync") {
 		return 83
+	} else if alEqual(sname, "io_uring_setup") {
+		return 425
+	} else if alEqual(sname, "io_uring_enter") {
+		return 426
 	} else if alEqual(sname, "exit") {
 		return 93
 	} else if alEqual(sname, "exit_group") {
