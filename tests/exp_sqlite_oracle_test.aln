@@ -186,7 +186,7 @@
       "                \"h blob default x'cafe'\", 'i text default 12345678901', \"j numeric default '0012'\", 'k default true',"
       "                'l integer default (5)', 'm text default -0.0', \"n real default '1e3'\", 'o default false', 'p int default -2147483648',"
       "                \"q text default 'x''y'\", 'r float default 2.5e-3', 's default +9', \"t numeric default ' 1e2 '\", 'u text default 0x1F',"
-      "                'v integer default 1.0', 'w default dflt_word']:"
+      "                'v integer default 1.0', 'w default dflt_word', 'x generated real default 8', 'y generated always real default 9']:"
       "        con.execute('alter table al add column ' + col)"
       "    con.execute('begin')"
       "    for i in range(30, 40):"
