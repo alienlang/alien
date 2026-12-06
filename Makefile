@@ -78,9 +78,8 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln c
 # CLI driver.
 # Linker forms are assembled in their original order, from the scope scanner through the CLI driver.
 XAO_LINKER_MODULES := tools/link/xa_xao_scope.aln tools/xao_linker/xa_xao_objects.aln tools/xao_linker/xa_xao_elf.aln tools/xao_linker/xa_xao_interfaces.aln tools/xao_linker/xa_xao_build.aln tools/xao_linker/xa_xao_self_test.aln tools/xao_linker/xa_xao_cli.aln tools/xa_xao_linker.aln
-# alien-eval source shards, in concatenation order: the module-scope scanner shard, the driver (every macro
-# and the reader, evaluator and CLI the later shards build on), the word-builtin handlers, then the Wave-T12
-# shards and suites.
+# alien-eval source shards, in concatenation order: scope scanner, reference evaluator, CLI driver,
+# word builtins, then the later language features and their suites.
 EVAL_MODULES := tools/eval/xa_eval_scope.aln tools/eval/xa_eval_core.aln tools/eval/xa_eval_control.aln tools/eval/xa_eval_types.aln tools/eval/xa_eval_traits.aln tools/eval/xa_eval_hot.aln tools/eval/xa_eval_builtins.aln tools/eval/xa_eval_modules.aln tools/eval/xa_eval_validate.aln tools/eval/xa_eval_match.aln tools/eval/xa_eval_dispatch.aln tools/eval/xa_eval_tests_a.aln tools/eval/xa_eval_tests_b.aln tools/xa_eval_ext.aln tools/eval/xa_eval_word.aln tools/eval/xa_eval_t12.aln tools/eval/xa_eval_t11_tests.aln tools/eval/xa_eval_t12_tests.aln
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
 # alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
