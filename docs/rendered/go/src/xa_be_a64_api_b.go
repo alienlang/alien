@@ -1056,7 +1056,7 @@ func xaBeA64CcswColdCalleeP(lbl any) any {
 func xaBeA64CcswReadsFlagsP(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"):
+	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"), alSym("fcsel-d"):
 		return true
 	default:
 		return nil

@@ -1242,6 +1242,8 @@ def xav_air_op_rows() -> list[Any]:
         ["l.fsqrt", 1, 1, None],
         ["l.fma", 3, 3, None],
         ["l.fmsub", 3, 3, None],
+        ["l.fmin", 2, 2, None],
+        ["l.fmax", 2, 2, None],
         ["l.fcmp", 2, 3, None],
         ["l.fence", 0, 1, None],
         ["l.fp.get", 0, 0, True],
@@ -2587,6 +2589,11 @@ def xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiSt
         return al_or(
             xav_air_dst1_err(dsts, "float", op),
             lambda: xav_air_opnds_in_err(args, d0, val_ty, op, 0)
+        )
+    elif (al_equal(op, "l.fmin") or al_equal(op, "l.fmax")):
+        return al_or(
+            xav_air_dst1_err(dsts, "f64", op),
+            lambda: xav_air_opnds_in_err(args, "f64", val_ty, op, 0)
         )
     elif al_equal(op, "l.cvt.i64.f64"):
         return al_or(

@@ -809,6 +809,23 @@
          (r (xa-be-wasm-op2 (xa-air-inst-args ins) vt fx mc acc)))
     (cons (xa-be-wasm-set (xa-air-v-dst-name d) vt fx (cons (if f32p o32 o64) (car r))) (cdr r))))
 
+;; Lower l.fmin / l.fmax (exact `(a < b) ? a : b` / `(a > b) ? a : b`) as `select a b (f64.lt|f64.gt a b)`: the
+;; ordered compare is false on NaN, so NaN and equal (signed-zero) operands pick `b` as on x86-64 and AArch64 (never
+;; the NaN-propagating, zero-ordering `f64.min` / `f64.max`).
+(def xa-be-wasm-fminmax (ins fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (d (car (xa-air-inst-dsts ins)))
+         (tf (get fx "tf"))
+         (tf2 (get fx "tf2"))
+         (r0 (xa-be-wasm-op (nth 0 args) 124 nil fx mc acc))
+         (a0 (xa-obj-wasm-local-set tf (car r0)))
+         (r1 (xa-be-wasm-op (nth 1 args) 124 nil fx (cdr r0) a0))
+         (a1 (xa-obj-wasm-local-set tf2 (car r1)))
+         (ab (xa-obj-wasm-local-get tf2 (xa-obj-wasm-local-get tf a1)))
+         (cmp (cons (if (equal (str (xa-air-inst-op ins)) "l.fmin") 99 100)
+                (xa-obj-wasm-local-get tf2 (xa-obj-wasm-local-get tf ab)))))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d) 124 fx (xa-obj-wasm-select cmp)) (cdr r1))))
+
 ;; Lower l.fcmp (pred a b) producing b1, covering ordered and unordered IEEE predicates.
 (def xa-be-wasm-fcmp (ins fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -1377,6 +1394,7 @@
       ("l.fma" (xa-be-wasm-emit-fma ins fx mc acc))
       ("l.fmsub" (xa-be-wasm-emit-fma-ex ins t fx mc acc))
       ("l.fcmp" (xa-be-wasm-fcmp ins fx mc acc))
+      (("l.fmin" "l.fmax") (xa-be-wasm-fminmax ins fx mc acc))
       (("l.zext" "l.sext" "l.trunc" "l.bitcast" "l.not" "l.neg" "l.clz" "l.ctz" "l.popcnt" "l.bswap"
         "l.fsqrt" "l.cvt.i64.f64" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32")
        (xa-be-wasm-emit-unary ins op fx mc acc))
