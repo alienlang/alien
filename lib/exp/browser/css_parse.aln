@@ -6,10 +6,15 @@
   (export CssDecl make-cssdecl cssdecl-p cssdecl-prop cssdecl-val cssdecl-important
           CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order
           CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found
+          CompiledRule make-compiledrule compiledrule-rule compiledrule-sel
           css-parse-stylesheet css-parse-inline-decls css-specificity-of
-          css-selector-matches-elem? css-resolve-style-for-elem)
+          css-compile-sheet-selectors
+          css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node)
 
   (import result :as res)
+  (import exp.html5 :as h5)
+  (import exp.css_selector :as cs)
+  (import exp.css_selector_parse :as csp)
   (import exp.browser.limits :as lim)
   (import exp.browser.aml_ast :as ast)
   (import exp.browser.aml_style :as st)
@@ -31,6 +36,11 @@
   (struct CssSheet
     (rules (list CssRule))
     (urls-found (list str)))
+
+  ;; CssRule paired with an optional pre-compiled Selectors Level 4 CssSelector for fast matching.
+  (struct CompiledRule
+    (rule CssRule)
+    (sel (? csp/CssSelector)))
 
   ;; Trim leading/trailing ASCII whitespace.
   (def- ws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
@@ -78,8 +88,34 @@
            (spec-scan s (+ i 1) n ids cls (+ tags 1)))
           (t (spec-scan s (+ i 1) n ids cls tags))))))
 
+  ;; Compute CSS Selectors Level 4 specificity score (a*10000 + b*100 + c) via exp.css_selector,
+  ;; falling back to spec-scan on non-standard tokens.
+  (def- spec-triple-max ((ts (list (list i64))) (best i64)) -> i64
+    (if (null ts)
+      best
+      (let* ((tr (car ts))
+             (a (if (>= (len tr) 1) (at tr 0) 0))
+             (b (if (>= (len tr) 2) (at tr 1) 0))
+             (c (if (>= (len tr) 3) (at tr 2) 0))
+             (sc (+ (* a 10000) (* b 100) c)))
+        (spec-triple-max (cdr ts) (if (> sc best) sc best)))))
+
   (def css-specificity-of ((sel str)) -> i64
-    (spec-scan (trim sel) 0 (len (trim sel)) 0 0 0))
+    (let ((tr (trim sel)))
+      (match (cs/css-specificity tr)
+        ((res/Ok xs) (spec-triple-max xs 0))
+        ((res/Err _) (spec-scan tr 0 (len tr) 0 0 0)))))
+
+  ;; Pre-compile every rule's selector in a stylesheet once for O(1) reuse across DOM nodes.
+  (def- compile-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
+    (if (null rs)
+      (reverse acc)
+      (let* ((r (car rs))
+             (csel (match (cs/css-compile (cssrule-selector r)) ((res/Ok s) s) ((res/Err _) nil))))
+        (compile-rules-loop (cdr rs) (cons (make-compiledrule r csel) acc)))))
+
+  (def css-compile-sheet-selectors ((sheet CssSheet)) -> (list CompiledRule)
+    (compile-rules-loop (csssheet-rules sheet) nil))
 
   ;; Extract ALL url(...) and @import "..." URLs from a CSS slice for complete security mediation (M1 fix).
   (def- extract-all-urls-loop ((orig str) (lo str) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -334,6 +370,18 @@
           ((equal p "margin") (apply-decls (cdr ds) vars (st/style-with-margin-all cs (parse-css-len-q4 v)) disp-none))
           ((equal p "gap") (apply-decls (cdr ds) vars (st/style-with-gap cs (parse-css-len-q4 v)) disp-none))
           ((equal p "border-radius") (apply-decls (cdr ds) vars (st/style-with-radius cs (parse-css-len-q4 v)) disp-none))
+          ((equal p "border-color")
+           (match (parse-css-color v)
+             ((res/Ok c)
+              (let ((bw0 (ast/computedstyle-border-w-q4 cs)))
+                (apply-decls (cdr ds) vars (st/style-with-border cs (if (> bw0 16) bw0 16) c) disp-none)))
+             ((res/Err _) (apply-decls (cdr ds) vars cs disp-none))))
+          ((equal p "border-width")
+           (let ((bw (parse-css-len-q4 v)))
+             (apply-decls (cdr ds) vars (if (>= bw 0) (st/style-with-border cs bw (ast/computedstyle-border-rgba cs)) cs) disp-none)))
+          ((equal p "grid-template-columns")
+           (let ((gc (extract-first-px v 0 (len v))))
+             (apply-decls (cdr ds) vars (if (and (> gc 0) (<= gc 64)) (st/style-with-grid-cols cs gc) cs) disp-none)))
           ((equal p "font-size")
            (let ((q (parse-css-len-q4 v)))
              (apply-decls (cdr ds) vars (if (> q 0) (st/style-with-font-size cs q) cs) disp-none)))
@@ -395,6 +443,33 @@
     (let ((l (lim/browser-clamp-limits limits)))
       (match (collect-matched-rules (csssheet-rules sheet) tag id-val classes 0
                                     (lim/browserlimits-max-selector-work l) nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sorted-rules)
+         (let* ((pr (flatten-rule-decls sorted-rules nil nil))
+                (isp (split-imp inline-decls nil nil))
+                (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
+           (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))))))
+
+  ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4.
+  (def- collect-matched-h5 ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
+                             (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
+    (cond
+      ((null crs) (res/Ok acc))
+      ((>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      (t
+       (let* ((cr (car crs))
+              (r (compiledrule-rule cr))
+              (csel (compiledrule-sel cr))
+              (hit (if (null csel) nil (cs/css-matches-compiled? doc node-id csel))))
+         (collect-matched-h5 (cdr crs) doc node-id (+ work 1) max-work
+                             (if hit (insert-rule-sorted r acc) acc))))))
+
+  ;; Resolve ComputedStyle + display:none for a WHATWG HtmlDoc element using full CSS Selectors Level 4.
+  (def css-resolve-style-for-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
+                                        (inline-decls (list CssDecl)) (limits lim/BrowserLimits))
+      -> (res/Result (pair ast/ComputedStyle bool) str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (collect-matched-h5 compiled-rules doc node-id 0 (lim/browserlimits-max-selector-work l) nil)
         ((res/Err e) (res/Err e))
         ((res/Ok sorted-rules)
          (let* ((pr (flatten-rule-decls sorted-rules nil nil))

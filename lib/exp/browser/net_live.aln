@@ -1,0 +1,203 @@
+;;; lib/exp/browser/net_live.aln -- Live HTTP/1.1 & pinned-TLS HTTPS host transport adapter for AlienBrowser.
+;;; Consumes acr_net + acr_http read-only (zero custom cryptography) and enforces pure policy gates from
+;;; exp.browser.net + exp.browser.sec_url: DNS-rebind IP pinning (validating every resolved IP against
+;;; UrlPolicy before connecting), per-hop redirect validation (max 5 hops, no HTTPS->HTTP downgrade),
+;;; canonical AlienBrowser Accept negotiation, and bounded whole-buffer decompression.
+;;; Compile callers with: build/alien --acr --lib-dir lib ...
+
+(module exp.browser.net_live
+  (export LiveFetchResp make-livefetchresp livefetchresp-p
+          livefetchresp-final-url livefetchresp-final-origin livefetchresp-status
+          livefetchresp-content-type livefetchresp-body livefetchresp-raw-sha256
+          livefetchresp-hops livefetchresp-pinned-ip livefetchresp-headers
+          net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned)
+
+  (import result :as res)
+  (import acr_net :as anet)
+  (import acr_http :as http)
+  (import acr_http_client :as hc)
+  (import exp.deflate :as z)
+  (import exp.browser.verify_sec :as vs)
+  (import exp.browser.limits :as lim)
+  (import exp.browser.sec_url :as u)
+  (import exp.browser.sec_validate :as sv)
+
+  ;; Verified live HTTP/HTTPS fetch response with authenticated final origin and raw payload SHA-256.
+  (struct LiveFetchResp
+    (final-url str)
+    (final-origin u/Origin)
+    (status i64)
+    (content-type str)
+    (body str)
+    (raw-sha256 str)
+    (hops i64)
+    (pinned-ip str)
+    (headers (map str str)))
+
+  ;; Validate every resolved IP against UrlPolicy (blocks DNS rebinding to private/loopback/metadata IPs!).
+  (def- validate-ip-list ((ips (list str)) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
+    (if (null ips)
+      (res/Err "ERR_DNS_SSRF: no public/permitted IP address resolved for host")
+      (let* ((ip (car ips))
+             (is-v6 (>= (bytes-find-byte ip 0 58) 0))
+             (probe (cat scheme "://" (if is-v6 (cat "[" ip "]") ip) ":" (str port) "/")))
+        (match (u/sec-url-parse probe upol)
+          ((res/Ok _) (res/Ok ip))
+          ((res/Err _) (validate-ip-list (cdr ips) scheme port upol))))))
+
+  ;; Resolve hostname via pure RFC-1035 acr_net DNS and pin the first UrlPolicy-approved IP (zero TOCTOU rebind).
+  (def net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
+      -> (res/Result str str) (!io !fs-ro !try)
+    (let* ((orig (u/safeurl-origin su))
+           (host (u/origin-host orig))
+           (scheme (u/origin-scheme orig))
+           (port (u/origin-port orig)))
+      (if (equal host "localhost")
+        (if (u/urlpolicy-allow-loopback upol)
+          (res/Ok "127.0.0.1")
+          (res/Err "ERR_SSRF: localhost blocked by UrlPolicy"))
+        (let ((ips (anet/acr-dns-resolve host timeout-ms)))
+          (if (null ips)
+            (res/Err (cat "ERR_DNS: failed to resolve host " host))
+            (validate-ip-list ips scheme port upol))))))
+
+  ;; Convert HttpFetchPlan header pair-list into a map and force the canonical Host header for IP-pinned sockets.
+  (def- pairs-to-hdr-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null ps) acc (pairs-to-hdr-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; Flatten acr_http response header map (values may be str or list of str) into lowercase (map str str).
+  (def- flatten-hdr-val ((v any)) -> str
+    (cond
+      ((stringp v) v)
+      ((and (pairp v) (stringp (car v))) (car v))
+      (t "")))
+
+  (def- normalize-resp-hdrs ((hm any) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (flatten-hdr-val (get hm k))))
+        (normalize-resp-hdrs hm (cdr ks) (put acc (bytes-ascii-downcase k) v)))))
+
+  ;; Build request path including optional query string.
+  (def- req-path-of ((su u/SafeUrl)) -> str
+    (let ((p (u/safeurl-path su)) (q (u/safeurl-query su)))
+      (let ((p0 (if (= (len p) 0) "/" p)))
+        (if (= (len q) 0) p0 (cat p0 "?" q)))))
+
+  ;; Format canonical Host header preserving non-default port.
+  (def- host-hdr-of ((orig u/Origin)) -> str
+    (let ((h (u/origin-host orig)) (s (u/origin-scheme orig)) (p (u/origin-port orig)))
+      (if (or (and (equal s "http") (= p 80)) (and (equal s "https") (= p 443)))
+        h
+        (cat h ":" (str p)))))
+
+  ;; True for HTTP 301/302/303/307/308 redirect status codes.
+  (def- is-redirect-status? ((st i64)) -> bool
+    (or (= st 301) (= st 302) (= st 303) (= st 307) (= st 308)))
+
+  ;; Canonical AlienBrowser live Accept header requesting .amlb binary first, then .aml text, then HTML fallback.
+  (def- live-accept-header () -> str
+    "application/vnd.alien.aml+bin, application/vnd.alien.aml+sexp;q=0.9, text/html;q=0.5")
+
+  ;; Strip Cookie/Authorization headers on cross-origin redirect hops.
+  (def- strip-cred-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((k (bytes-ascii-downcase (car (car hs)))))
+        (if (or (equal k "cookie") (equal k "authorization"))
+          (strip-cred-hdrs (cdr hs) acc)
+          (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
+
+  ;; Bounded gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
+  (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
+    (let* ((max-resp (lim/browserlimits-max-response-bytes l))
+           (max-ratio (lim/browserlimits-max-decompress-ratio l))
+           (in-len (len raw-body))
+           (enc (bytes-ascii-downcase encoding)))
+      (if (> in-len max-resp)
+        (res/Err "ERR_LIMIT: compressed response exceeds max_response_bytes")
+        (let* ((scaled (* in-len max-ratio))
+               (with-floor (if (< scaled 65536) 65536 scaled))
+               (eff-max (if (< with-floor max-resp) with-floor max-resp)))
+          (cond
+            ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
+            ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
+            ((equal enc "deflate")
+             (match (z/zlib-decompress-limit raw-body eff-max)
+               ((res/Ok out) (res/Ok out))
+               ((res/Err _) (z/deflate-decompress-limit raw-body eff-max))))
+            (t (res/Err (cat "ERR_ENCODING: unsupported live Content-Encoding " enc))))))))
+
+  ;; Perform one IP-pinned HTTP/HTTPS fetch hop, recursively following validated redirects (<= 5 hops).
+  (def- fetch-hop-loop ((su u/SafeUrl) (hdr-pairs (list (pair str str))) (hops i64)
+                        (upol u/UrlPolicy) (lims lim/BrowserLimits) (pinned-tls-pub str)
+                        (timeout-ms i64)) -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+    (let* ((orig (u/safeurl-origin su))
+           (sid (u/safeurl-scheme-id su)))
+      (if (= sid (vs/SCHEME-AML))
+        (res/Err "ERR_SCHEME: aml: built-in URLs are resolved locally without network fetch")
+        (match (net-resolve-and-pin-ip su upol timeout-ms)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pinned-ip)
+           (let* ((hdrs0 (pairs-to-hdr-map hdr-pairs (map)))
+                  (hdrs (put hdrs0 "Host" (host-hdr-of orig)))
+                  (rpath (req-path-of su))
+                  (port (u/origin-port orig))
+                  (raw-resp
+                    (cond
+                      ((= sid (vs/SCHEME-HTTP))
+                       (http/acr-http-request pinned-ip port "GET" rpath hdrs "" timeout-ms))
+                      ((and (= sid (vs/SCHEME-HTTPS)) (= (len pinned-tls-pub) 32))
+                       (hc/https-fetch-pinned-impl pinned-ip port "GET" rpath hdrs ""
+                                                   pinned-tls-pub timeout-ms))
+                      (t nil))))
+             (if (null raw-resp)
+               (if (and (= sid (vs/SCHEME-HTTPS)) (not (= (len pinned-tls-pub) 32)))
+                 (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte pinned TLS key via net-live-fetch-pinned")
+                 (res/Err (cat "ERR_NET: transport request failed for " (u/safeurl-canonical su))))
+               (let* ((st (get raw-resp (quote :status)))
+                      (rhm (get raw-resp (quote :headers)))
+                      (nhdrs (if (mapp rhm) (normalize-resp-hdrs rhm (map-keys rhm) (map)) (map)))
+                      (loc (get-or nhdrs "location" "")))
+                 (if (and (is-redirect-status? st) (> (len loc) 0))
+                   (match (u/sec-url-resolve su loc upol)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok next-su)
+                      (match (u/sec-url-check-redirect hops su next-su t upol)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _)
+                         (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
+                                (hdrs1 (if same? hdr-pairs (strip-cred-hdrs hdr-pairs nil))))
+                           ;; M9 FIX: fail closed on cross-origin HTTPS redirect when carrying a single-origin TLS pin.
+                           (if (and (not same?) (= (u/safeurl-scheme-id next-su) (vs/SCHEME-HTTPS))
+                                    (> (len pinned-tls-pub) 0))
+                             (res/Err "ERR_TLS_PIN: cross-origin HTTPS redirect refused under single-origin TLS pin")
+                             (fetch-hop-loop next-su hdrs1 (+ hops 1) upol lims pinned-tls-pub timeout-ms)))))))
+                   (let* ((enc (get-or nhdrs "content-encoding" ""))
+                          (ct (get-or nhdrs "content-type" "application/octet-stream"))
+                          (raw-body (get raw-resp (quote :body))))
+                     (match (live-decompress-bounded enc raw-body lims)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok body)
+                        (res/Ok (make-livefetchresp (u/safeurl-canonical su) orig st ct body (sha256 raw-body)
+                                  hops pinned-ip nhdrs))))))))))))))
+
+  ;; Prepare and execute a live HTTP fetch (with DNS-rebind IP pinning, redirect validation, Accept negotiation).
+  (def net-live-fetch ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+    (net-live-fetch-pinned raw-url upol limits "" timeout-ms))
+
+  ;; Execute a live HTTPS (32-byte pinned TLS 1.3 peer key) or HTTP fetch with full security gates.
+  (def net-live-fetch-pinned ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+                              (pinned-tls-pub str) (timeout-ms i64))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
+    (match (u/sec-url-parse raw-url upol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok su)
+       (if (= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
+         (res/Err "ERR_SCHEME: data: URLs forbidden for top-level navigation")
+         (let ((hdrs (list (cons "accept" (live-accept-header))
+                           (cons "accept-encoding" "gzip, deflate")
+                           (cons "referrer-policy" "no-referrer")
+                           (cons "user-agent" "AlienBrowser/1.0"))))
+           (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms)))))))
