@@ -69,7 +69,7 @@ export class GestureController {
   }
   change(e, id, el) { if (el.type === "checkbox" && this.h.bound(id, TOGGLE)) this.h.emitDirect(this.rec(TOGGLE, id, { arg1: +el.checked }), e); }
   input(e, id, el) {
-    el.amRev = (el.amRev + 1) >>> 0 || 1;
+    el.amRev = (((el.amRev & ~1) + 2) >>> 0) || 2;
     if (this.h.bound(id, TEXT)) this.h.emitDirect(this.rec(TEXT, id, { arg1: el.amRev, str: el.value }), e);
   }
   begin(id, kind, pts) {
