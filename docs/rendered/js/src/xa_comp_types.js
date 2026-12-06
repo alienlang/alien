@@ -1672,6 +1672,12 @@ function xaTypBuiltinArgType(hn, argc, idx) {
           } else {
             return 1n;
           }
+        } else if ((al_equal(argc, 2n) && al_equal(hn, "f64-vec-make"))) {
+          if (al_equal(idx, 0n)) {
+            return 1n;
+          } else {
+            return 0n;
+          }
         } else if ((al_equal(argc, 1n) && al_equal(hn, "force"))) {
           return "future";
         } else {
@@ -1773,7 +1779,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
         } else if ((al_equal(argc, 2n) && al_equal(idx, 0n) && al_equal(hn, "has"))) {
           return "map";
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       case 100n:

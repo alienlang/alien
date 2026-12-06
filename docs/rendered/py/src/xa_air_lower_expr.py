@@ -678,7 +678,8 @@ def xa_air_l_uniq_fresh_base(bn, argc):
         return "i64-vec"
     elif ((al_num_eq(argc, 1) and al_equal(bn, "f64-vec-from-list")) or
         (al_num_eq(argc, 2) and
-            (al_equal(bn, "f64-vec-add") or
+            (al_equal(bn, "f64-vec-make") or
+                al_equal(bn, "f64-vec-add") or
                 al_equal(bn, "f64-vec-mul") or
                 al_equal(bn, "f64-vec-scale") or
                 al_equal(bn, "ffi-read-f64-vec")))):

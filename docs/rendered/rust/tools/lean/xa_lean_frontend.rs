@@ -1051,7 +1051,7 @@ pub fn xal_builtin_arity_problem(hd: Val, args: Val) -> Val {
 }
 
 /// Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-/// bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+/// bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
 // local
 fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
     if al_eq(op, sym("bytes-find-non-ascii")) {
@@ -1065,7 +1065,7 @@ fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
             } else {
                 {
                     let __xar_case_k = op;
-                    if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") {
+                    if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("bytes-f64-at") || __xar_case_k == sym("bytes-f32-at") || __xar_case_k == sym("bytes-f64be-at") || __xar_case_k == sym("bytes-ascii-upcase") || __xar_case_k == sym("bytes-ascii-downcase") {
                         true
                     } else {
                         None
@@ -2079,6 +2079,8 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                 )
             } else if al_truthy(&(xal_pure_special_p(expr))) {
                 cons(None, concat("Lean verify error: special form cannot be used as value: ", expr.to_string()))
+            } else if al_truthy(&(xal_unmodeled_bytes_p(expr))) {
+                cons(None, concat("No Lean model for native primitive ", expr.to_string(), " in ", ctx))
             } else if ((((!allowed.is_none()) && allowed.contains_key(expr)) || al_truthy(&(xal_pure_builtin_p(expr)))) &&
                 (!((!vmap.is_none()) && vmap.contains_key(expr) && (al_at(vmap.get(expr), 2)).is_none()))) {
                 cons(

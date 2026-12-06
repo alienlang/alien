@@ -1261,7 +1261,7 @@ export function xalBuiltinArityProblem(hd: unknown, args: unknown): unknown {
 
 /**
  * Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
- * bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+ * bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
  */
 // local
 function xalUnmodeledBytesP(op: string): boolean {
@@ -1285,6 +1285,11 @@ function xalUnmodeledBytesP(op: string): boolean {
                   case sym("strbuf-push-u32!"):
                   case sym("strbuf-push-u56!"):
                   case sym("strbuf-push-u64!"):
+                  case sym("bytes-f64-at"):
+                  case sym("bytes-f32-at"):
+                  case sym("bytes-f64be-at"):
+                  case sym("bytes-ascii-upcase"):
+                  case sym("bytes-ascii-downcase"):
                   {
                     return true;
                   }
@@ -2518,6 +2523,8 @@ export function xalCheckExprPureLoop(stk: unknown, ctx: unknown, allowed: unknow
         return cons(null, ("Lean verify error: effectful op/function cannot be used as value: " + al_str(expr)));
       } else if (al_truthy(xalPureSpecialP(expr))) {
         return cons(null, ("Lean verify error: special form cannot be used as value: " + al_str(expr)));
+      } else if (al_truthy(xalUnmodeledBytesP(expr))) {
+        return cons(null, ("No Lean model for native primitive " + al_str(expr) + " in " + ctx));
       } else if (((((!(allowed === null)) && allowed.has(expr)) || al_truthy(xalPureBuiltinP(expr))) &&
         (!((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))))) {
         return cons(null, ("Lean verify error: first-class function value is unsupported: " + al_str(expr)));

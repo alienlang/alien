@@ -1832,6 +1832,12 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				} else {
 					return 1
 				}
+			} else if (alEqual(argc, 2) && alEqual(hn, "f64-vec-make")) {
+				if alEqual(idx, 0) {
+					return 1
+				} else {
+					return 0
+				}
 			} else if (alEqual(argc, 1) && alEqual(hn, "force")) {
 				return "future"
 			} else {
@@ -1922,7 +1928,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "has")) {
 				return "map"
 			} else {
-				return 0
+				return xaWordArgType(hn, argc, idx)
 			}
 		case 100, 103, 109:
 			if (alEqual(argc, 1) && alEqual(hn, "monitor")) {

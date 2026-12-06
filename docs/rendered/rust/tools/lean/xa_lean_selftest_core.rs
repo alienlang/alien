@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 38 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1697,6 +1697,78 @@ pub fn xal_st_bare_ctor_reject() -> Val {
             "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted"
         } else {
             concat("rejected=", (if al_truthy(&(rej)) { "t" } else { "nil" }), " good=", (if al_truthy(&(good_ok)) { "t" } else { "nil" }))
+        }
+    )
+}
+
+/// One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
+// local
+fn xal_st_native_prim_srcs(ops: Vec<String>, call: bool, acc: Vec<String>) -> Vec<String> {
+    if ops.is_none() {
+        acc
+    } else {
+        xal_st_native_prim_srcs(tail(ops), call, cons(
+            if al_truthy(&(call)) {
+                concat("(def f (a b) (", head(ops), " a b))")
+            } else {
+                concat("(def g () ", head(ops), ")")
+            },
+            acc
+        ))
+    }
+}
+
+/// Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
+/// position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
+/// binding that reuses a primitive's name is still an ordinary variable.
+// !caps: !io
+pub fn xal_st_native_prim_reject() -> Val {
+    let ops = vec![
+        "bytes-find-non-ascii",
+        "u8-vec-copy-str",
+        "strbuf-push-backref!",
+        "bytes-u16-at",
+        "bytes-u56-at",
+        "bytes-u16be-at",
+        "bytes-u32be-at",
+        "fxmulhi",
+        "strbuf-push-u16!",
+        "strbuf-push-u32!",
+        "strbuf-push-u56!",
+        "strbuf-push-u64!",
+        "bytes-f64-at",
+        "bytes-f32-at",
+        "bytes-f64be-at",
+        "bytes-ascii-upcase",
+        "bytes-ascii-downcase"
+    ];
+    let calls = xal_st_native_prim_srcs(ops, true, None);
+    let values = xal_st_native_prim_srcs(ops, None, None);
+    let alias = vec![
+        "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)",
+        "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"
+    ];
+    let good = xal_parse_lisp("(def ok-p (bytes-f64-at) bytes-f64-at) (def ok-l () (let ((fxmulhi 3)) (+ fxmulhi 1)))");
+    let good_ok = if al_truthy(&(head(good))) {
+        xal_st_translates_with_p(tail(good), "NativeOk", "")
+    } else {
+        None
+    };
+    let needle = "No Lean model for native primitive ";
+    let call_rej = xal_st_all_rejected_with_p(calls, needle);
+    let val_rej = xal_st_all_rejected_with_p(append(values, alias), needle);
+    let pass = if al_truthy(&(call_rej)) {
+        (if al_truthy(&(val_rej)) { good_ok } else { None })
+    } else {
+        None
+    };
+    xal_st_report(
+        "native-primitive-fail-closed",
+        pass,
+        if al_truthy(&(pass)) {
+            "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+        } else {
+            concat("calls=", (if al_truthy(&(call_rej)) { "t" } else { "nil" }), " values=", (if al_truthy(&(val_rej)) { "t" } else { "nil" }), " good=", (if al_truthy(&(good_ok)) { "t" } else { "nil" }))
         }
     )
 }

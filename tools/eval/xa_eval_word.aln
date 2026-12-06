@@ -1,4 +1,5 @@
-;;; tools/eval/xa_eval_word.aln -- alien-eval handlers for the word-access and multiply-high builtins.
+;;; tools/eval/xa_eval_word.aln -- alien-eval handlers for the word-access, multiply-high, float-load, f64-vec-make
+;;; and ASCII case builtins.
 ;;; The string word loads check the string and offset before calling the native builtin, so they raise the
 ;;; compiled-code errors ("Expected string", "Index out of bounds"); `fxmulhi` checks fixnum operands like `fxxor`;
 ;;; the strbuf integer appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their errors.
@@ -25,11 +26,27 @@
 ;; Eight-byte little-endian append (a BigInt contributes its low 64 bits).
 (xae-def-b xae-b-strbuf-push-u64 "strbuf-push-u64!" strbuf-push-u64! any any)
 
+;; Little-endian f64, little-endian f32 (widened exactly) and big-endian f64 string loads.
+(xae-def-b-bytes-at xae-b-bytes-f64-at "bytes-f64-at" 8 bytes-f64-at)
+;; Little-endian IEEE single widened to f64.
+(xae-def-b-bytes-at xae-b-bytes-f32-at "bytes-f32-at" 4 bytes-f32-at)
+;; Big-endian IEEE double.
+(xae-def-b-bytes-at xae-b-bytes-f64be-at "bytes-f64be-at" 8 bytes-f64be-at)
+
+;; An f64-vec of n copies of a number; the native builtin raises the compiled-code size and fill errors.
+(xae-def-b xae-b-f64-vec-make "f64-vec-make" f64-vec-make any any)
+
+;; ASCII-only case maps (the string itself when no byte changes).
+(xae-def-b xae-b-bytes-ascii-upcase "bytes-ascii-upcase" bytes-ascii-upcase str)
+;; ASCII-only lowercase map.
+(xae-def-b xae-b-bytes-ascii-downcase "bytes-ascii-downcase" bytes-ascii-downcase str)
+
 ;; Registers the word builtins in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
   (xae-reg-builtins m
     '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
-      strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!)))
+      strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
+      bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make bytes-ascii-upcase bytes-ascii-downcase)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -43,4 +60,10 @@
     (strbuf-push-u32! (xae-b-strbuf-push-u32 arg-vals genv))
     (strbuf-push-u56! (xae-b-strbuf-push-u56 arg-vals genv))
     (strbuf-push-u64! (xae-b-strbuf-push-u64 arg-vals genv))
+    (bytes-f64-at (xae-b-bytes-f64-at arg-vals genv))
+    (bytes-f32-at (xae-b-bytes-f32-at arg-vals genv))
+    (bytes-f64be-at (xae-b-bytes-f64be-at arg-vals genv))
+    (f64-vec-make (xae-b-f64-vec-make arg-vals genv))
+    (bytes-ascii-upcase (xae-b-bytes-ascii-upcase arg-vals genv))
+    (bytes-ascii-downcase (xae-b-bytes-ascii-downcase arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

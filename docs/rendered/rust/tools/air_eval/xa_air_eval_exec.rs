@@ -145,7 +145,7 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     }
                 )
             }
-            "rt_w1d_in_nursery" | "rt_w1d_strbuf_writable" => {
+            "rt_w1d_in_nursery" | "rt_w1d_strbuf_writable" | "rt_w1d_vec_writable" => {
                 xaire_req_arity(1, rname, vals, (true, vec![xaire_mk_i64(0)]))
             }
             "rt_b_f64_add" | "rt_b_f64_sub" | "rt_b_f64_mul" | "rt_b_f64_div" => {
@@ -446,6 +446,17 @@ fn xaire_call_rt_num_str(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val
                         } else {
                             xaire_trap("type", "rt_b_string_downcase expects string")
                         }
+                    )
+                )
+            }
+            "rt_b_bytes_ascii_upcase" | "rt_b_bytes_ascii_downcase" => {
+                xaire_req_arity(
+                    1,
+                    rname,
+                    vals,
+                    xaire_ok_star_(
+                        (dv(xaire_deref_mem(nth(0, vals), dgen, mem)))(),
+                        (if (!stringp(dv)) { xaire_trap("type", "Expected string") } else { (if (rname == "rt_b_bytes_ascii_upcase") { (true, vec![xaire_wrap_arena(bytes_ascii_upcase(dv), astk)]) } else { (true, vec![xaire_wrap_arena(bytes_ascii_downcase(dv), astk)]) }) })
                     )
                 )
             }
@@ -1204,6 +1215,11 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
             } else {
                 (true, xaire_mk_int_typed(word, mty))
             }
+        } else if (stringp(dv) &&
+            ((mty == "f64") || (mty == "f32")) &&
+            (off >= 14) &&
+            (((off - 14) + (if (mty == "f64") { 8 } else { 4 })) <= dv.len())) {
+            (true, xaire_mk_f64((if (mty == "f64") { bytes_f64_at(dv, (off - 14)) } else { bytes_f32_at(dv, (off - 14)) })))
         } else if (mapp(dv) && (off == 3)) {
             (true, xaire_mk_i64(xaire_map_count(dv)))
         } else if (mapp(dv) && (off == 11)) {
@@ -1271,7 +1287,7 @@ fn xaire_host_str_load(s: String, o: i64, w: i64, k: i64, acc: Val) -> Val {
 }
 
 /// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-/// words anywhere in the string object).
+/// words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty: Val, dgen: XaaeGenSet) -> Val {
     let (okd, dv) = xaire_deref(base, dgen);
     if okd.is_none() {
@@ -1305,6 +1321,13 @@ pub fn xaire_host_loadx_shortcut(base: Val, idx: Val, scale: Val, disp: Val, mty
             (sym("err"), vec![sym("trap"), "bounds", concat("l.loadx ", mty.to_string(), " outside the string object")])
         } else {
             (true, xaire_mk_int_typed(word, mty))
+        }
+    } else if (stringp(dv) && ((mty == "f64") || (mty == "f32"))) {
+        let p = (((idx * scale) + disp) - 14);
+        if ((p < 0) || ((p + (if (mty == "f64") { 8 } else { 4 })) > dv.len())) {
+            (sym("err"), vec![sym("trap"), "bounds", concat("l.loadx ", mty.to_string(), " outside the string payload")])
+        } else {
+            (true, xaire_mk_f64((if (mty == "f64") { bytes_f64_at(dv, p) } else { bytes_f32_at(dv, p) })))
         }
     } else {
         (None, None)

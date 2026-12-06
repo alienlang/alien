@@ -645,7 +645,13 @@ export function xaAirRtBcloTable(): unknown {
     ["strbuf_push_u16", 2n],
     ["strbuf_push_u32", 2n],
     ["strbuf_push_u56", 2n],
-    ["strbuf_push_u64", 2n]
+    ["strbuf_push_u64", 2n],
+    ["bytes_f64_at", 2n],
+    ["bytes_f32_at", 2n],
+    ["bytes_f64be_at", 2n],
+    ["f64_vec_make", 2n],
+    ["bytes_ascii_upcase", 1n],
+    ["bytes_ascii_downcase", 1n]
   ], m3);
   return m4;
 }

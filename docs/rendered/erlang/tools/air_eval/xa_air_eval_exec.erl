@@ -124,7 +124,7 @@ xaire_call_rt(Rname, Vals, St) ->
                     end
                 end
             );
-            AlCase_9 when AlCase_9 =:= "rt_w1d_in_nursery"; AlCase_9 =:= "rt_w1d_strbuf_writable" -> xaire_req_arity(1, Rname, Vals, {values, true, [xaire_mk_i64(0)]});
+            AlCase_9 when AlCase_9 =:= "rt_w1d_in_nursery"; AlCase_9 =:= "rt_w1d_strbuf_writable"; AlCase_9 =:= "rt_w1d_vec_writable" -> xaire_req_arity(1, Rname, Vals, {values, true, [xaire_mk_i64(0)]});
             AlCase_10 when AlCase_10 =:= "rt_b_f64_add"; AlCase_10 =:= "rt_b_f64_sub"; AlCase_10 =:= "rt_b_f64_mul"; AlCase_10 =:= "rt_b_f64_div" -> xaire_req_arity(
                 2,
                 Rname,
@@ -384,6 +384,21 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                     case is_list(dv) of
                         true -> {values, true, [xaire_wrap_arena(string:lowercase(dv), astk)]};
                         false -> xaire_trap("type", "rt_b_string_downcase expects string")
+                    end
+                )
+            );
+            AlCase_6 when AlCase_6 =:= "rt_b_bytes_ascii_upcase"; AlCase_6 =:= "rt_b_bytes_ascii_downcase" -> xaire_req_arity(
+                1,
+                Rname,
+                Vals,
+                xaire_ok_star_(
+                    (dv(xaire_deref_mem(al_nth(0, Vals), dgen, mem)))(),
+                    case (not is_list(dv)) of
+                        true -> xaire_trap("type", "Expected string");
+                        false -> case (Rname =:= "rt_b_bytes_ascii_upcase") of
+                            true -> {values, true, [xaire_wrap_arena(bytes_ascii_upcase(dv), astk)]};
+                            false -> {values, true, [xaire_wrap_arena(bytes_ascii_downcase(dv), astk)]}
+                        end
                     end
                 )
             );
@@ -1146,42 +1161,56 @@ xaire_host_load_shortcut(Op, Mty, Base, Off, Dgen) ->
                                                                                     true -> {values, nil, nil};
                                                                                     false -> {values, true, xaire_mk_int_typed(Word, Mty)}
                                                                                 end;
-                                                                                false -> case (is_map(Dv) andalso (Off == 3)) of
-                                                                                    true -> {values, true, xaire_mk_i64(xaire_map_count(Dv))};
-                                                                                    false -> case (is_map(Dv) andalso (Off == 11)) of
-                                                                                        true -> case (xaire_map_count(Dv) == 0) of
-                                                                                            true -> {values, true, nil};
-                                                                                            false -> {values, true, ['xaire-hamt-fallback']}
-                                                                                        end;
-                                                                                        false -> case (al_truthy(xaire_tag_head_p(Dv, 'xaire-hamt-fallback')) andalso (Off == 3)) of
-                                                                                            true -> {values, true, xaire_mk_i64(4294967296)};
-                                                                                            false -> case (((Dv =:= true) orelse ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv))) andalso
-                                                                                                (Mty =:= "val") andalso
-                                                                                                (Off == 5)) of
-                                                                                                true -> {values, true, case (Dv =:= true) of
+                                                                                false -> case (is_list(Dv) andalso
+                                                                                    ((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
+                                                                                    (Off >= 14) andalso
+                                                                                    (((Off - 14) + case (Mty =:= "f64") of
+                                                                                        true -> 8;
+                                                                                        false -> 4
+                                                                                    end) =< al_len(Dv))) of
+                                                                                    true -> {values, true, xaire_mk_f64(
+    case (Mty =:= "f64") of
+        true -> bytes_f64_at(Dv, (Off - 14));
+        false -> bytes_f32_at(Dv, (Off - 14))
+    end
+)};
+                                                                                    false -> case (is_map(Dv) andalso (Off == 3)) of
+                                                                                        true -> {values, true, xaire_mk_i64(xaire_map_count(Dv))};
+                                                                                        false -> case (is_map(Dv) andalso (Off == 11)) of
+                                                                                            true -> case (xaire_map_count(Dv) == 0) of
+                                                                                                true -> {values, true, nil};
+                                                                                                false -> {values, true, ['xaire-hamt-fallback']}
+                                                                                            end;
+                                                                                            false -> case (al_truthy(xaire_tag_head_p(Dv, 'xaire-hamt-fallback')) andalso (Off == 3)) of
+                                                                                                true -> {values, true, xaire_mk_i64(4294967296)};
+                                                                                                false -> case (((Dv =:= true) orelse ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv))) andalso
+                                                                                                    (Mty =:= "val") andalso
+                                                                                                    (Off == 5)) of
+                                                                                                    true -> {values, true, case (Dv =:= true) of
     true -> "t";
     false -> string:lowercase(symbol_to_string(Dv))
 end};
-                                                                                                false -> case ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv) andalso (Off == 13)) of
-                                                                                                    true -> {values, true, xaire_mk_i64(0)};
-                                                                                                    false -> case (Off == -5) of
-                                                                                                        true -> St5 = xaire_host_tag5_subtag(Dv),
-                                                                                                        case (St5 =:= nil orelse St5 =:= []) of
-                                                                                                            true -> {values, nil, nil};
-                                                                                                            false ->
-                                                                                                                Totb = case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
-                                                                                                                    true -> (16 + (al_len(Dv) * 8));
-                                                                                                                    false -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of
-                                                                                                                        true -> case (al_nth(1, Dv) =:= "vec") of
-                                                                                                                            true -> (16 + (xaire_list_len(al_nth(2, Dv)) * 8));
-                                                                                                                            false -> ((1 + xaire_list_len(al_nth(2, Dv))) * 8)
-                                                                                                                        end;
-                                                                                                                        false -> 16
-                                                                                                                    end
-                                                                                                                end,
-                                                                                                                {values, true, xaire_mk_i64(((Totb * 256) + St5))}
-                                                                                                        end;
-                                                                                                        false -> {values, nil, nil}
+                                                                                                    false -> case ((not (Dv =:= nil orelse Dv =:= [])) andalso is_atom(Dv) andalso (Off == 13)) of
+                                                                                                        true -> {values, true, xaire_mk_i64(0)};
+                                                                                                        false -> case (Off == -5) of
+                                                                                                            true -> St5 = xaire_host_tag5_subtag(Dv),
+                                                                                                            case (St5 =:= nil orelse St5 =:= []) of
+                                                                                                                true -> {values, nil, nil};
+                                                                                                                false ->
+                                                                                                                    Totb = case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of
+                                                                                                                        true -> (16 + (al_len(Dv) * 8));
+                                                                                                                        false -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of
+                                                                                                                            true -> case (al_nth(1, Dv) =:= "vec") of
+                                                                                                                                true -> (16 + (xaire_list_len(al_nth(2, Dv)) * 8));
+                                                                                                                                false -> ((1 + xaire_list_len(al_nth(2, Dv))) * 8)
+                                                                                                                            end;
+                                                                                                                            false -> 16
+                                                                                                                        end
+                                                                                                                    end,
+                                                                                                                    {values, true, xaire_mk_i64(((Totb * 256) + St5))}
+                                                                                                            end;
+                                                                                                            false -> {values, nil, nil}
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -1243,7 +1272,7 @@ xaire_host_str_load(S, O, W, K, Acc) ->
     end.
 
 %% Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-%% words anywhere in the string object).
+%% words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 % -spec xaire_host_loadx_shortcut(any(), any(), any(), any(), any(), xaae_gen_set()) -> any().
 xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
     {values, Okd, Dv} = xaire_deref(Base, Dgen),
@@ -1289,7 +1318,24 @@ xaire_host_loadx_shortcut(Base, Idx, Scale, Disp, Mty, Dgen) ->
                                 true -> {values, err, [trap, "bounds", ("l.loadx " ++ al_str(Mty) ++ " outside the string object")]};
                                 false -> {values, true, xaire_mk_int_typed(Word, Mty)}
                             end;
-                            false -> {values, nil, nil}
+                            false -> case (is_list(Dv) andalso ((Mty =:= "f64") orelse (Mty =:= "f32"))) of
+                                true -> P = (((Idx * Scale) + Disp) - 14),
+                                case ((P < 0) orelse
+                                    ((P + case (Mty =:= "f64") of
+                                        true -> 8;
+                                        false -> 4
+                                    end) > al_len(Dv))) of
+                                    true -> {values, err, [trap, "bounds", ("l.loadx " ++ al_str(Mty) ++ " outside the string payload")]};
+                                    false ->
+                                        {values, true, xaire_mk_f64(
+    case (Mty =:= "f64") of
+        true -> bytes_f64_at(Dv, P);
+        false -> bytes_f32_at(Dv, P)
+    end
+)}
+                                end;
+                                false -> {values, nil, nil}
+                            end
                         end
                     end
                 end

@@ -21,7 +21,8 @@
   (or (equal op "h.f64.box")
       (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
            (let ((callee (str (xa-air-v-op-arg1 (car args)))))
-             (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64"))))))
+             (or (equal callee "rt_b_at") (equal callee "rt_b_f32_vec_ref") (string-eq-at callee 0 "rt_b_f64")
+                 (xa-word-rt-f64-p callee))))))
 
 ;; Seed a block's aliases and kinds, and collect only potential box producers and raw unbox definitions.
 ;; Candidate classification waits until edge kinds and vector-read substitutions are complete.
@@ -370,6 +371,7 @@
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
               t)
              ((xa-air-h2l-tvec-float-p (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl)) t)
+             ((xa-air-h2l-word-f64-p cname args valtbl) t)
              (t nil))))
         (t nil)))))
 

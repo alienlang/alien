@@ -1977,7 +1977,10 @@ pub fn xa_o2_f64abi_all_f64_loop(stk: Val, kenv: Val, tenv: Val, ftypes: Val, st
                         (nth(1, args) <= xa_o2_f64abi_st_raw_f64_nf(xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_), stypes))) ||
                     ((argc == 2) &&
                         ((hn == "f64-vec-ref") || (hn == "at")) &&
-                        (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec"))) {
+                        (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec")) ||
+                    ((argc == 2) &&
+                        al_truthy(&(xa_word_f64load_p(hn))) &&
+                        (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "str"))) {
                     xa_o2_f64abi_all_f64_loop(rem, kenv, tenv, ftypes, stypes, funs, fn_, curset)
                 } else {
                     None
@@ -2295,6 +2298,17 @@ pub fn xa_o2_f64abi_step_call_f64(hn: Val, args: Val, argc: Val, rem: Val, kenv:
             ((hn == "at") &&
                 (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec"))) &&
         (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "f64-vec") &&
+        al_truthy(&(xa_o2_f64abi_fixexpr_p(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn_)))) {
+        cons(
+            sym("ok"),
+            cons(
+                vec![head(args), sym("gpr"), None, kenv, tenv],
+                cons(vec![nth(1, args), sym("gpr"), None, kenv, tenv], rem)
+            )
+        )
+    } else if ((argc == 2) &&
+        al_truthy(&(xa_word_f64load_p(hn))) &&
+        (xa_o2_f64abi_expr_typ(head(args), tenv, ftypes, stypes, funs, fn_) == "str") &&
         al_truthy(&(xa_o2_f64abi_fixexpr_p(nth(1, args), kenv, tenv, ftypes, stypes, funs, fn_)))) {
         cons(
             sym("ok"),

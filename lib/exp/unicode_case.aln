@@ -268,7 +268,7 @@
                                                  (t b)))
                     s (fx+ i 1) e op))))
 
-  ;; Writes the ASCII run s[j..e) mapped under op (long lowercasing runs through the native string-downcase), after
+  ;; Writes the ASCII run s[j..e) mapped under op (long lowercasing runs through the native bytes-ascii-downcase), after
   ;; the unchanged input s[copied..j), then continues at e.
   (def- put-ascii ((s str) (n i64) (op i64) (tk bool) (j i64) (e i64) (copied i64) (out !strbuf)) -> (res/Result str str)
     (cond
@@ -282,7 +282,7 @@
   ;; Writes the mapped ASCII run s[j..e) (out already holds everything before j), then continues at e.
   (def- ascii-run ((s str) (n i64) (op i64) (tk bool) (j i64) (e i64) (out !strbuf)) -> (res/Result str str)
     (if (and (fx>= (fx- e j) 32) (not (fx= op 1)))
-      (cloop s n op tk e e (strbuf-push-str! out (string-downcase (sub s j e))))
+      (cloop s n op tk e e (strbuf-push-str! out (bytes-ascii-downcase (sub s j e))))
       (cloop s n op tk e e (push-ascii out s j e op))))
 
   ;; The two-byte mapping table of op (cd/lower2 for 0, cd/upper2 for 1, cd/fold2 for 3).
@@ -414,13 +414,14 @@
         (t (tloop s n tk j j ws seen (push-code (strbuf-push-slice! out s copied i) code cp eop))))))
 
   ;; s lowercased (op 0), uppercased (1), fully case folded (3) or simply case folded (4); Err for ill-formed UTF-8
-  ;; or a result over 64 MiB. Without Turkic rules, ops 0, 3 and 4 first lowercase all ASCII natively
-  ;; (string-downcase), since no other code point maps to or from ASCII context.
+  ;; or a result over 64 MiB. Without Turkic rules, every op first maps all ASCII natively (bytes-ascii-upcase for
+  ;; op 1, bytes-ascii-downcase otherwise, word at a time), since no other code point maps to or from ASCII context;
+  ;; text that is then all ASCII is the result.
   (def map-case ((s str) (op i64) (tk bool)) -> (res/Result str str)
     (let ((n (len s)))
-      (if (or tk (fx= op 1))
+      (if tk
         (cloop s n op tk 0 0 (strbuf-new 0))
-        (let ((d (string-downcase s)))
+        (let ((d (if (fx= op 1) (bytes-ascii-upcase s) (bytes-ascii-downcase s))))
           (if (fx>= (bytes-find-non-ascii d 0) n) (res/Ok d) (cloop d n op nil 0 0 (strbuf-new 0)))))))
 
   ;; s titlecased per UAX #29 word: the first Cased code point of each word to titlecase, the rest to lowercase.
