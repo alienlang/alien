@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R94 H2: a macro-generated `(data myadt (mb/pub x))` inside module ma was checked only for a `/` in its type name, so
+;; its variant constructor `mb/pub` silently replaced module mb's exported `pub`: main printed (nil #(4416360 0)) in
+;; every mode. A `/` in a variant name (or in a struct, defstruct or variant field name) is rejected now.
+(module mk
+  (export defd)
+  (defmacro defd () '(data myadt (mb/pub x))))
+(module mb
+  (export pub b-get)
+  (def pub (x) 1)
+  (def b-get () (pub 0)))
+(module ma
+  (export a-get)
+  (import mk)
+  (defd)
+  (def a-get () (myadt-p nil)))
+
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))
