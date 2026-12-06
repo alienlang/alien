@@ -856,6 +856,7 @@
                                  "t_r28_acr_idle_reclaim"
                                  "t_r16_acr_madvise_inward"
                                  "t_w9d_cblk_msg_leak"
+                                 "t_w11b_scale_wake_n4"
                                  "t_w9b_runtime_perf"
                                  "t_w9a_sched_chain"
                                  "t_r48_acr_pfold_tree_spawn_args"

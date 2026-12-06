@@ -276226,6 +276226,9 @@ oF U2 ^ !oF0 xA8w
     (label "acr_old_pool_bytes") (quad-data 0)
     (label "acr_old_pool_hits") (quad-data 0)
     (label "acr_old_pool_misses") (quad-data 0)
+    ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
+    ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct.
+    (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
     (label "acr_vdso_clock_fn") (quad-data 0)
     (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
@@ -276273,7 +276276,7 @@ oF U2 ^ !oF0 xA8w
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
     "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
-    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_wake_stats"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -276428,6 +276431,9 @@ oF U2 ^ !oF0 xA8w
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
     (data "acr_d_env_old_pool_cap" "raw" "ALIEN_ACR_OLD_POOL_CAP=")
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
+    (data "acr_d_env_wake_stats" "raw" "ALIEN_ACR_WAKE_STATS=")
+    (data "acr_d_wake_stat_names" "raw"
+      "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
     (data "acr_d_vdso_sym_a64" "raw" "__kernel_clock_gettime")
@@ -277915,6 +277921,7 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
     (list "rt_acr_old_bucket" (list "i64") (list "i64"))
     (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_pool_cap" nil (list "i64"))
     (list "rt_acr_old_alloc" (list "i64") (list "i64"))
     (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
     (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
@@ -277928,11 +277935,23 @@ oF U2 ^ !oF0 xA8w
     (list "rt_acr_now_ns" nil (list "i64"))
     (list "rt_acr_sys_time_ns" nil (list "val"))))
 
+;; Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+(def- xa-acr-rt-expected-sigs-wake ()
+  (list
+    (list "rt_acr_rebase_range" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_count_range" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_rebase_pairs" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_park_heap_direct" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_wake_stats_probe" nil (list "i64"))
+    (list "rt_acr_wake_stat" (list "i64") nil)
+    (list "rt_acr_wake_stat_fb" nil nil)
+    (list "rt_acr_wake_stat_ok" (list "i64" "i64" "i64" "i64" "i64") nil)))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
   (xa-append-fast
     (xa-append-fast
-      (xa-acr-rt-expected-sigs-w9b)
+      (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
       (list
       (list "rt_acr_parse_env_u64" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_parse_sim_seed" nil (list "i64"))
@@ -279309,18 +279328,24 @@ oF U2 ^ !oF0 xA8w
         (ret q)))
 
     ;; Inverse of rt_acr_spk_pack: store the next stream value into each of the n qwords at p whose bitmap bit is set
-    ;; (the caller cleared the TC ranges first). Returns the advanced stream pointer.
+    ;; (the caller cleared the TC ranges first). Visits only set bits (ctz per bitmap word chunk, n <= 64), so a
+    ;; restore costs one step per live word instead of one per qword. Returns the advanced stream pointer.
     (routine "rt_acr_spk_unpack" ((p i64) (n i64) (bm i64) (bit0 i64) (q0 i64)) -> (i64)
       (attrs noguard)
       (let ((i i64 0)
             (q i64 q0))
         (while (< i n)
-          (let ((bit i64 (+ bit0 i)))
-            (if (!= (and (load i64 (i64->ptr (+ bm (shl (shr bit 6) 3))) 0) (shl 1 (and bit 63))) 0)
-              (progn
-                (storex i64 (i64->ptr p) i 8 0 (load i64 (i64->ptr q) 0))
-                (set! q (+ q 8)))))
-          (set! i (+ i 1)))
+          (let* ((bit i64 (+ bit0 i))
+                 (sh i64 (and bit 63))
+                 (room i64 (- 64 sh))
+                 (take i64 (if (< (- n i) room) (- n i) room))
+                 (wv0 i64 (shr (load i64 (i64->ptr (+ bm (shl (shr bit 6) 3))) 0) sh))
+                 (wv i64 (if (< take 64) (and wv0 (- (shl 1 take) 1)) wv0)))
+            (while (!= wv 0)
+              (storex i64 (i64->ptr p) (+ i (ctz wv)) 8 0 (load i64 (i64->ptr q) 0))
+              (set! q (+ q 8))
+              (set! wv (and wv (- wv 1))))
+            (set! i (+ i take))))
         (ret q)))
 
     ;; Sparse TC snapshot at s: a 2-qword bitmap over the 110 qwords of the rt_acr_tc_snapshot ranges, then the
@@ -279424,9 +279449,18 @@ oF U2 ^ !oF0 xA8w
     ;; releasing everything on OOM (including ALIEN_ACR_SIM_TC_OOM); the caller then reaps the actor as an error exit.
     (routine "rt_acr_stk_attach" ((act i64)) -> (i64)
       (attrs noguard)
-      (let ((blk i64 (load i64 (i64->ptr act) 248))
-            (ntc i64 0)
-            (nfresh i64 0))
+      (let* ((blk i64 (load i64 (i64->ptr act) 248))
+             (bend i64 (+ blk (shl (+ (load i64 (i64->ptr blk) 0) 1) 6)))
+             (tp i64 (+ blk 64))
+             (tch i64 0)
+             (ntc i64 0)
+             (nfresh i64 0))
+        ;; Touch every remaining line of the cold block up front so its misses overlap each other and the TC and slot
+        ;; pops below instead of stalling the snapshot unpack and stack copy one line at a time.
+        (while (u< tp bend)
+          (set! tch (xor tch (load i64 (i64->ptr tp) 0)))
+          (set! tp (+ tp 64)))
+        (if (== tch 1) (spin-hint))
         (if (== (load i64 (i64->ptr (sym-addr "acr_sim_tc_oom")) 0) 0)
           (let-mv ((tc0 i64) (fr0 i64)) (call "rt_acr_tc_alloc_ex")
             (set! ntc tc0)
@@ -279469,10 +279503,16 @@ oF U2 ^ !oF0 xA8w
             (store i64 (i64->ptr (+ ntc 120)) 0 rb)
             (store i64 (i64->ptr (+ ntc 504)) 0
               (+ stk (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0)))
-            ;; Saved hp/hl: x86-64 r12/r13 at +24/+16, AArch64 x27/x26 at +80/+72.
-            (store i64 (i64->ptr (+ srsp (if (!= x64 0) 24 80))) 0 ns)
-            (store i64 (i64->ptr (+ srsp (if (!= x64 0) 16 72))) 0 (+ ns nsz))
-            (store i64 (i64->ptr blk) 24 0)
+            ;; Saved hp/hl: x86-64 r12/r13 at +24/+16, AArch64 x27/x26 at +80/+72. A pid/pair-only heap image restored
+            ;; here (no rt_acr_park_restore GC) leaves hp past its hlen bytes and the block freed.
+            (let ((hd i64 (call "rt_acr_park_heap_direct" ntc blk srsp ns)))
+              (store i64 (i64->ptr (+ srsp (if (!= x64 0) 24 80))) 0 (+ ns (if (!= hd 0) (load i64 (i64->ptr blk) 16) 0)))
+              (store i64 (i64->ptr (+ srsp (if (!= x64 0) 16 72))) 0 (+ ns nsz))
+              (store i64 (i64->ptr blk) 24 0)
+              (if (!= hd 0)
+                (progn
+                  (store i64 (i64->ptr act) 248 0)
+                  (call-void "rt_acr_cblk_free" blk))))
             (store i64 (i64->ptr act) 24 srsp)
             (store i64 (i64->ptr act) 40 stk)
             (store-rel i64 (i64->ptr act) 32 ntc)
@@ -279762,6 +279802,9 @@ oF U2 ^ !oF0 xA8w
             (while (!= cur 0)
               (if (== (load i64 (i64->ptr cur) 0) lid)
                 (progn
+                  ;; Load the mailbox line (+64..127) before the pin's locked RMW so a cold descriptor's two misses
+                  ;; overlap instead of serializing ahead of the sender's mailbox lock.
+                  (if (== (load i64 (i64->ptr cur) 88) 2) (spin-hint))
                   (xadd i64 (i64->ptr cur) 208 1)
                   (call-void "rt_spin_unlock" lk)
                   (ret cur)))
@@ -280770,12 +280813,23 @@ oF U2 ^ !oF0 xA8w
             (let-mv ((_old i64) (ok b1)) (cas i64 bp 0 cur (+ cur sz))
               (if ok (ret 1)))))))
 
+    ;; Decoded old-gen pool byte cap. An unset cap (0, e.g. a main-thread GC before the first spawn) is probed once from
+    ;; ALIEN_ACR_OLD_POOL_CAP (default 64 MiB) and published by CAS; the -1 --lib shutdown sentinel stays 0 (disabled).
+    (routine "rt_acr_old_pool_cap" () -> (i64)
+      (attrs noguard)
+      (let* ((cp i64 (sym-addr "acr_old_pool_cap"))
+             (raw i64 (load-acq i64 (i64->ptr cp) 0)))
+        (if (== raw 0)
+          (let ((ocap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824)))
+            (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr cp) 0 0 (+ ocap 1))
+              (set! raw (if ok (+ ocap 1) old)))))
+        (ret (if (> raw 0) (- raw 1) 0))))
+
     ;; Allocate a zero-filled old-gen slab of sz bytes from the worker magazine or global bucket pool, else mmap.
     (routine "rt_acr_old_alloc" ((sz i64)) -> (i64)
       (attrs noguard)
       (let* ((b i64 (call "rt_acr_old_bucket" sz))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+             (cap i64 (if (>= b 0) (call "rt_acr_old_pool_cap") 0)))
         (if (and (>= b 0) (> cap 0))
           (progn
             (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4)))))
@@ -280819,8 +280873,7 @@ oF U2 ^ !oF0 xA8w
       (if (== sz (call "rt_acr_cap_pgz"))
         (tailcall "rt_acr_cap_release" p sz))
       (let* ((b i64 (call "rt_acr_old_bucket" sz))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+             (cap i64 (if (>= b 0) (call "rt_acr_old_pool_cap") 0)))
         (if (and (>= b 0) (> cap 0))
           (if (!= (call "rt_acr_old_pool_reserve" sz cap) 0)
             (progn
@@ -280859,8 +280912,7 @@ oF U2 ^ !oF0 xA8w
     (routine "rt_acr_old_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
       (attrs noguard)
       (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
-             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864)))
+             (cap i64 (call "rt_acr_old_pool_cap"))
              (keep_b i64 (if (<= pcap 16) 0 (if (<= cap 1048576) 0 (if (< cap 4194304) 1048576 4194304))))
              (ba i64 (sym-addr "acr_old_pool_bytes"))
              (lk i64 (sym-addr "acr_old_pool_lock"))
@@ -283043,6 +283095,152 @@ oF U2 ^ !oF0 xA8w
           (ret (fix-word (shl now 3))))
         (ret (call-rt "rt_u64_to_val" now))))))
 
+;; Emit the GC-free restore of a stack-detached actor's pid/pair-only parked heap (a copy plus a linear root rebase).
+(def- xa-acr-rt-sched-park-direct ()
+  '(
+    ;; Add delta to every word in [s, e) that the minor GC would forward as a pointer into the image [hb, hb + hlen):
+    ;; tag 1..6 and the tagged word inside the image, the test of rt_w1s_gc_scan_range_minor and of the copy loop's
+    ;; pair scan (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan). Counts nothing, so the default path stays lean.
+    (routine "rt_acr_rebase_range" ((s i64) (e i64) (hb i64) (hlen i64) (delta i64)) -> ()
+      (attrs noguard)
+      (let ((p i64 s))
+        (while (u< p e)
+          (let ((v i64 (load i64 (i64->ptr p) 0)))
+            (if (and (u< (- v hb) hlen) (u< (- (and v 7) 1) 6))
+              (store i64 (i64->ptr p) 0 (+ v delta))))
+          (set! p (+ p 8)))))
+
+    ;; ALIEN_ACR_WAKE_STATS=1 only: count the words in [s, e) that rt_acr_rebase_range would rebase (same test,
+    ;; nothing written), run before the rebase so direct_root is exact.
+    (routine "rt_acr_count_range" ((s i64) (e i64) (hb i64) (hlen i64)) -> (i64)
+      (attrs noguard)
+      (let ((p i64 s)
+            (n i64 0))
+        (while (u< p e)
+          (let ((v i64 (load i64 (i64->ptr p) 0)))
+            (if (and (u< (- v hb) hlen) (u< (- (and v 7) 1) 6)) (set! n (+ n 1))))
+          (set! p (+ p 8)))
+        (ret n)))
+
+    ;; Rebase both fields of every pair in the copied image [q, e) that point into the old image [hb, hb + hlen),
+    ;; inlining rt_acr_rebase_range's test (the minor GC pair scan's: tags 1..6 only) with no per-pair call.
+    (routine "rt_acr_rebase_pairs" ((q i64) (e i64) (hb i64) (hlen i64) (delta i64)) -> ()
+      (attrs noguard)
+      (while (u< q e)
+        (if (== (load i64 (i64->ptr q) 0) 6152)
+          (let ((a i64 (load i64 (i64->ptr q) 8))
+                (d i64 (load i64 (i64->ptr q) 16)))
+            (if (and (u< (- a hb) hlen) (u< (- (and a 7) 1) 6)) (store i64 (i64->ptr q) 8 (+ a delta)))
+            (if (and (u< (- d hb) hlen) (u< (- (and d 7) 1) 6)) (store i64 (i64->ptr q) 16 (+ d delta)))
+            (set! q (+ q 24)))
+          (set! q (+ q 16)))))
+
+    ;; rt_acr_stk_attach's zero-GC restore of block blk's evacuated heap into the empty nursery ns, run on the scheduler
+    ;; before the actor resumes, instead of rt_acr_park_restore's minor GC. Taken only when every object in the image
+    ;; is a 16-byte pid box or a 24-byte pair (headers 4168 / 6152, the only layouts admitted, so every interior
+    ;; pointer is a pair field) and the restored TC tc proves the GC would see no root beyond the counted stack slots,
+    ;; the switch-frame root registers and the TC root ranges (no old or alternate generation, remset, weak symbols,
+    ;; futures, shared binaries, JIT roots, FFI segments, extra args, arenas, sandbox or main-thread statics). Copies
+    ;; the image, then rebases exactly the words the minor GC would forward: the counted GC slots of every frame on the
+    ;; fp chain from the switch frame at srsp, the saved root registers (x86-64 r15/r14/rbx, AArch64 x19..x22),
+    ;; TC+232..264, +65480 and +69744..69800, and the pair fields. Returns 1 when restored (the caller frees blk),
+    ;; else 0 with nothing written. Under ALIEN_ACR_WAKE_STATS=1 it counts outcomes (rt_acr_wake_stat); with stats off
+    ;; (state 1) each outcome adds one load and one untaken branch.
+    (routine "rt_acr_park_heap_direct" ((tc i64) (blk i64) (srsp i64) (ns i64)) -> (i64)
+      (attrs noguard)
+      (let* ((hlen i64 (load i64 (i64->ptr blk) 16))
+             (hb i64 (+ blk 64))
+             (pairs i64 0))
+        (if (or (<= hlen 0) (> hlen 1024) (!= (and hlen 7) 0)) (ret 0))
+        (let ((p i64 hb))
+          (while (u< p (+ hb hlen))
+            (let ((h i64 (load i64 (i64->ptr p) 0)))
+              (if (== h 4168)
+                (set! p (+ p 16))
+                (if (== h 6152)
+                  (progn
+                    (set! p (+ p 24))
+                    (set! pairs 1))
+                  (progn
+                    (if (!= (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0) 1) (call-void "rt_acr_wake_stat_fb"))
+                    (ret 0))))))
+          (if (!= p (+ hb hlen)) (ret 0)))
+        (let ((tp ptr (i64->ptr tc)))
+          (if (or (!= (load i64 tp 40) 0) (!= (load i64 tp 64) 0) (!= (load i64 tp 72) 0) (!= (load i64 tp 96) 0)
+                  (!= (load i64 tp 104) 0) (!= (load i64 tp 112) 0) (!= (load i64 tp 128) 0) (!= (load i64 tp 200) 0)
+                  (== (load i64 tp 272) 0) (!= (load i64 tp 280) 0) (!= (load i64 tp 320) 0) (!= (load i64 tp 400) 0)
+                  (!= (load i64 tp 480) 0) (!= (load i64 tp 65496) 0) (!= (load i64 tp 69648) 0)
+                  (!= (load i64 tp 69720) 0) (!= (load i64 tp 70056) 0))
+            (ret 0)))
+        (memcpy (i64->ptr ns) (i64->ptr hb) hlen)
+        (let* ((delta i64 (- ns hb))
+               (x64 i64 (if (== (arch-id) 0) 1 0))
+               (rs i64 (+ srsp (if (!= x64 0) 0 16)))
+               (fp i64 (load i64 (i64->ptr (+ srsp (if (!= x64 0) 40 0))) 0)))
+          (if (!= (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0) 1)
+            (call-void "rt_acr_wake_stat_ok" tc srsp hb hlen pairs))
+          (call-void "rt_acr_rebase_range" rs (+ rs (if (!= x64 0) 16 32)) hb hlen delta)
+          (if (!= x64 0) (call-void "rt_acr_rebase_range" (+ srsp 32) (+ srsp 40) hb hlen delta))
+          (while (and (!= fp 0) (== (and fp 7) 0))
+            (let ((n i64 (load i64 (i64->ptr (- fp 8)) 0)))
+              (if (and (> n 0) (< n 65536))
+                (call-void "rt_acr_rebase_range" (- fp (shl (+ n 1) 3)) (- fp 8) hb hlen delta)))
+            (set! fp (load i64 (i64->ptr fp) 0)))
+          (call-void "rt_acr_rebase_range" (+ tc 232) (+ tc 264) hb hlen delta)
+          (call-void "rt_acr_rebase_range" (+ tc 65480) (+ tc 65488) hb hlen delta)
+          (call-void "rt_acr_rebase_range" (+ tc 69744) (+ tc 69800) hb hlen delta)
+          (if (!= pairs 0) (call-void "rt_acr_rebase_pairs" ns (+ ns hlen) hb hlen delta))
+          ;; Zero the old image before the caller frees the block, so a stale reference reads null headers rather than
+          ;; plausible objects until the block is reused.
+          (memset (i64->ptr hb) (trunc i8 0) hlen)
+          (ret 1))))))
+
+;; Emit the opt-in ALIEN_ACR_WAKE_STATS wake-restore counters: a one-shot env probe and a counter bump that reports
+;; each counter's first event on stderr, so tests can prove which restore path ran; all counting runs only when on.
+(def- xa-acr-rt-sched-wake-stats ()
+  '(
+    ;; Read ALIEN_ACR_WAKE_STATS (0..1, default 0) once and publish acr_wake_stats state 1 (off) or 2 (on). Embedded
+    ;; --lib startup does not populate rt_cli_envp, so the lookup finds nothing and reads the default (off).
+    (routine "rt_acr_wake_stats_probe" () -> (i64)
+      (attrs noguard)
+      (let ((st i64 (+ 1 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_wake_stats")) 21 0 0 1))))
+        (store-rel i64 (i64->ptr (sym-addr "acr_wake_stats")) 0 st)
+        (ret st)))
+
+    ;; Atomically bump wake counter k (0 direct_ok, 1 direct_pair, 2 direct_root, 3 fallback_gc) and, on its first
+    ;; event, write the 26-byte "ACR-WAKE-STAT <name>" line to stderr.
+    (routine "rt_acr_wake_stat" ((k i64)) -> ()
+      (attrs noguard)
+      (let ((old i64 (xadd i64 (i64->ptr (sym-addr "acr_wake_stats")) (+ 8 (shl k 3)) 1)))
+        (if (== old 0)
+          (sys-void write 2 (+ (val->i64 (data "acr_d_wake_stat_names")) (* k 26)) 26))))
+
+    ;; Probe the setting on first use, then count fallback_gc (a nonempty mixed image left to the minor GC) when on.
+    (routine "rt_acr_wake_stat_fb" () -> ()
+      (attrs noguard)
+      (let ((st i64 (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0)))
+        (if (== st 0) (set! st (call "rt_acr_wake_stats_probe")))
+        (if (== st 2) (call-void "rt_acr_wake_stat" 3))))
+
+    ;; Probe the setting on first use; when on, record a committed direct restore (after the copy, before any rebase):
+    ;; direct_ok, direct_pair when the image holds a pair, and direct_root when a saved root register or TC root range
+    ;; holds a word the rebase will move.
+    (routine "rt_acr_wake_stat_ok" ((tc i64) (srsp i64) (hb i64) (hlen i64) (pairs i64)) -> ()
+      (attrs noguard)
+      (let ((st i64 (load i64 (i64->ptr (sym-addr "acr_wake_stats")) 0)))
+        (if (== st 0) (set! st (call "rt_acr_wake_stats_probe")))
+        (if (== st 2)
+          (let* ((x64 i64 (if (== (arch-id) 0) 1 0))
+                 (rs i64 (+ srsp (if (!= x64 0) 0 16)))
+                 (rr i64 (call "rt_acr_count_range" rs (+ rs (if (!= x64 0) 16 32)) hb hlen)))
+            (if (!= x64 0) (set! rr (+ rr (call "rt_acr_count_range" (+ srsp 32) (+ srsp 40) hb hlen))))
+            (set! rr (+ rr (call "rt_acr_count_range" (+ tc 232) (+ tc 264) hb hlen)))
+            (set! rr (+ rr (call "rt_acr_count_range" (+ tc 65480) (+ tc 65488) hb hlen)))
+            (set! rr (+ rr (call "rt_acr_count_range" (+ tc 69744) (+ tc 69800) hb hlen)))
+            (call-void "rt_acr_wake_stat" 0)
+            (if (!= pairs 0) (call-void "rt_acr_wake_stat" 1))
+            (if (!= rr 0) (call-void "rt_acr_wake_stat" 2))))))))
+
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
 (def xa-acr-rt-sched-routines ()
@@ -283060,7 +283258,9 @@ oF U2 ^ !oF0 xA8w
     ,@(xa-acr-rt-sched-startup)
     ,@(xa-acr-rt-sched-actor-catch)
     ,@(xa-acr-rt-sched-actor-start)
-    ,@(xa-acr-rt-sched-actor-exit)))
+    ,@(xa-acr-rt-sched-actor-exit)
+    ,@(xa-acr-rt-sched-park-direct)
+    ,@(xa-acr-rt-sched-wake-stats)))
 
 ;;; ============================================================================
 ;;; src/xa_acr_dirty_io.aln -- Dirty I/O ABI, State & Epoll
