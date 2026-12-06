@@ -1,0 +1,785 @@
+;;; lib/exp/git_pack.aln -- Pure Git Packfile v2 (.pack), Pack Index v2 (.idx), and Delta Engine
+;;;
+;;; 100% pure (--caps none --strict-types). Implements zero-copy fanout binary search on raw .idx
+;;; bytes, 64-bit large offset decoding, exact-cap zlib inflation, OFS_DELTA and REF_DELTA
+;;; resolution with cycle and depth guards, and strbuf-based delta application.
+
+(module exp.git_pack
+  (import result :as res)
+  (import exp.deflate :as zlib)
+  (import exp.crypto_hash :as ch)
+  (import exp.git_obj :as obj)
+  (export GitIdx make-gitidx gitidx-raw gitidx-count gitidx-pack-checksum gitidx-idx-checksum
+          idx-parse-with idx-parse idx-find-index idx-offset-at idx-find-offset idx-oid-at idx-crc-at
+          apply-delta
+          GitPackHeader make-gitpackheader gitpackheader-version gitpackheader-num-objects gitpackheader-checksum
+          GitPack make-gitpack gitpack-raw gitpack-version gitpack-num-objects gitpack-checksum gitpack-idx
+          GitPackCache pack-cache-new pack-cache-get pack-cache-put pack-cache-mark-base pack-cache-count
+          pack-parse-header-with pack-parse-header pack-verify-checksum pack-open-with pack-open
+          pack-read-at-rec pack-read-at-with pack-read-object-with pack-read-object
+          pack-list-entries-with pack-list-entries)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pack Index v2 (.idx)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed Git pack index v2 referencing the original raw bytes for zero-copy binary search.
+  (struct GitIdx
+    (raw str)
+    (count i64)
+    (oid-off i64)
+    (crc-off i64)
+    (off32-off i64)
+    (off64-off i64)
+    (large-count i64)
+    (pack-checksum str)
+    (idx-checksum str))
+
+  ;; Verify that the 256-entry big-endian u32 fanout table at bytes 8..1032 is non-decreasing.
+  (def- check-fanout ((raw str) (i i64) (prev i64)) -> (res/Result i64 str)
+    (if (fx= i 256)
+      (res/Ok prev)
+      (let ((cur (obj/be32-at raw (fx+ 8 (fxshl i 2)))))
+        (if (fx< cur prev)
+          (res/Err "git: non-monotonic idx fanout table")
+          (check-fanout raw (fx+ i 1) cur)))))
+
+  ;; Parse and validate a Git pack index v2 buffer under lim, verifying its SHA-1 trailer when enabled.
+  (def idx-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIdx str)
+    (let ((n (len raw))
+          (cl (obj/clamp-limits lim)))
+      (cond
+        ((fx< n 1072) (res/Err "git: truncated idx file"))
+        ((not (fx= (obj/be32-at raw 0) 4285812579)) (res/Err "git: bad idx magic"))
+        ((not (fx= (obj/be32-at raw 4) 2)) (res/Err "git: unsupported idx version"))
+        (t
+         (match (check-fanout raw 0 0)
+           ((res/Err m) (res/Err m))
+           ((res/Ok cnt)
+            (let ((avail (fx- n 1072)))
+              (if (fx> cnt (fx/ avail 28))
+                (res/Err "git: idx table exceeds file size")
+                (let ((rem (fx- avail (fx* cnt 28))))
+                  (if (not (fx= (fxand rem 7) 0))
+                    (res/Err "git: misaligned idx 64-bit offset table")
+                    (let ((pack-sha (sub raw (fx- n 40) (fx- n 20)))
+                          (idx-sha (sub raw (fx- n 20) n)))
+                      (if (and (obj/gitlimits-verify-checksums cl)
+                               (not (equal (ch/sha1-span raw 0 (fx- n 20)) idx-sha)))
+                        (res/Err "git: idx sha1 checksum mismatch")
+                        (res/Ok (make-gitidx
+                                  raw cnt 1032
+                                  (fx+ 1032 (fx* cnt 20))
+                                  (fx+ 1032 (fx* cnt 24))
+                                  (fx+ 1032 (fx* cnt 28))
+                                  (fxshr rem 3)
+                                  pack-sha idx-sha))))))))))))))
+
+  ;; Parse and validate a Git pack index v2 buffer using default-limits.
+  (def idx-parse ((raw str)) -> (res/Result GitIdx str)
+    (idx-parse-with raw (obj/default-limits)))
+
+  ;; Binary search the sorted 20-byte OID table in raw[1032..] over half-open index range [lo, hi).
+  (def- idx-bsearch ((raw str) (oid20 str) (lo i64) (hi i64)) -> (res/Option i64)
+    (if (fx>= lo hi)
+      (res/None)
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (off (fx+ 1032 (fx* mid 20)))
+             (cmp (obj/oid-compare-at raw off oid20)))
+        (cond
+          ((fx= cmp 0) (res/Some mid))
+          ((fx< cmp 0) (idx-bsearch raw oid20 (fx+ mid 1) hi))
+          (t (idx-bsearch raw oid20 lo mid))))))
+
+  ;; Find the 0-based table index of raw 20-byte oid20 inside idx using its fanout table.
+  (def idx-find-index ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
+    (if (not (fx= (len oid20) 20))
+      (res/Err "git: oid must be 20 raw bytes")
+      (let* ((raw (gitidx-raw idx))
+             (b0 (byte oid20 0))
+             (lo (if (fx= b0 0) 0 (obj/be32-at raw (fx+ 8 (fxshl (fx- b0 1) 2)))))
+             (hi (obj/be32-at raw (fx+ 8 (fxshl b0 2)))))
+        (res/Ok (idx-bsearch raw oid20 lo hi)))))
+
+  ;; Decode the packfile byte offset for 0-based entry i of idx, resolving 64-bit large offsets safely.
+  (def idx-offset-at ((idx GitIdx) (i i64)) -> (res/Result i64 str)
+    (if (or (fx< i 0) (fx>= i (gitidx-count idx)))
+      (res/Err "git: idx entry index out of range")
+      (let* ((raw (gitidx-raw idx))
+             (v (obj/be32-at raw (fx+ (gitidx-off32-off idx) (fxshl i 2)))))
+        (if (fx< v 2147483648)
+          (res/Ok v)
+          (let ((lidx (fxand v 2147483647)))
+            (if (fx>= lidx (gitidx-large-count idx))
+              (res/Err "git: idx 64-bit offset index out of range")
+              (let ((off64 (obj/be64-at raw (fx+ (gitidx-off64-off idx) (fxshl lidx 3)))))
+                (if (fx< off64 0)
+                  (res/Err "git: idx 64-bit offset overflow")
+                  (res/Ok off64)))))))))
+
+  ;; Look up raw 20-byte oid20 in idx and return its byte offset inside the companion packfile.
+  (def idx-find-offset ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
+    (match (idx-find-index idx oid20)
+      ((res/Err m) (res/Err m))
+      ((res/Ok opt)
+       (match opt
+         ((res/None) (res/Ok (res/None)))
+         ((res/Some i)
+          (match (idx-offset-at idx i)
+            ((res/Err m) (res/Err m))
+            ((res/Ok off) (res/Ok (res/Some off)))))))))
+
+  ;; Return the raw 20-byte OID at 0-based entry i of idx.
+  (def idx-oid-at ((idx GitIdx) (i i64)) -> (res/Result str str)
+    (if (or (fx< i 0) (fx>= i (gitidx-count idx)))
+      (res/Err "git: idx entry index out of range")
+      (let ((p (fx+ (gitidx-oid-off idx) (fx* i 20))))
+        (res/Ok (sub (gitidx-raw idx) p (fx+ p 20))))))
+
+  ;; Return the unsigned 32-bit CRC32 at 0-based entry i of idx.
+  (def idx-crc-at ((idx GitIdx) (i i64)) -> (res/Result i64 str)
+    (if (or (fx< i 0) (fx>= i (gitidx-count idx)))
+      (res/Err "git: idx entry index out of range")
+      (res/Ok (obj/be32-at (gitidx-raw idx) (fx+ (gitidx-crc-off idx) (fxshl i 2))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Git Delta Instruction Engine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode a LEB128 unsigned integer from delta starting at pos, returning (value . next-pos).
+  (def- delta-varint ((delta str) (pos i64) (dlen i64) (acc i64) (shift i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= pos dlen) (res/Err "git: truncated delta size header"))
+      ((fx>= shift 56) (res/Err "git: delta size varint overflow"))
+      (t
+       (let* ((b (byte delta pos))
+              (nxt (fxor acc (fxshl (fxand b 127) shift))))
+         (if (fx= (fxand b 128) 0)
+           (res/Ok (cons nxt (fx+ pos 1)))
+           (delta-varint delta (fx+ pos 1) dlen nxt (fx+ shift 7)))))))
+
+  ;; Execute Git delta copy and insert instructions from delta[pos..dlen) into affine strbuf out.
+  (def- delta-exec ((base str) (src-sz i64) (delta str) (pos i64) (dlen i64)
+                    (dst-sz i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= pos dlen)
+      (if (fx= (strbuf-len out) dst-sz)
+        (res/Ok (strbuf-to-str out))
+        (res/Err "git: delta output size mismatch"))
+      (let* ((cmd (byte delta pos))
+             (p0 (fx+ pos 1)))
+        (cond
+          ((not (fx= (fxand cmd 128) 0))
+           (let* ((n0 (if (fx= (fxand cmd 1) 0) 0 1))
+                  (n1 (if (fx= (fxand cmd 2) 0) 0 1))
+                  (n2 (if (fx= (fxand cmd 4) 0) 0 1))
+                  (n3 (if (fx= (fxand cmd 8) 0) 0 1))
+                  (n4 (if (fx= (fxand cmd 16) 0) 0 1))
+                  (n5 (if (fx= (fxand cmd 32) 0) 0 1))
+                  (n6 (if (fx= (fxand cmd 64) 0) 0 1))
+                  (need (fx+ (fx+ (fx+ n0 n1) (fx+ n2 n3)) (fx+ (fx+ n4 n5) n6))))
+             (if (fx> p0 (fx- dlen need))
+               (res/Err "git: truncated delta copy instruction")
+               (let* ((o0 (if (fx= n0 1) (byte delta p0) 0))
+                      (p1 (fx+ p0 n0))
+                      (o1 (if (fx= n1 1) (fxshl (byte delta p1) 8) 0))
+                      (p2 (fx+ p1 n1))
+                      (o2 (if (fx= n2 1) (fxshl (byte delta p2) 16) 0))
+                      (p3 (fx+ p2 n2))
+                      (o3 (if (fx= n3 1) (fxshl (byte delta p3) 24) 0))
+                      (p4 (fx+ p3 n3))
+                      (s0 (if (fx= n4 1) (byte delta p4) 0))
+                      (p5 (fx+ p4 n4))
+                      (s1 (if (fx= n5 1) (fxshl (byte delta p5) 8) 0))
+                      (p6 (fx+ p5 n5))
+                      (s2 (if (fx= n6 1) (fxshl (byte delta p6) 16) 0))
+                      (p7 (fx+ p6 n6))
+                      (cp-off (fxor (fxor o0 o1) (fxor o2 o3)))
+                      (cp-sz0 (fxor (fxor s0 s1) s2))
+                      (cp-sz (if (fx= cp-sz0 0) 65536 cp-sz0)))
+                 (cond
+                   ((or (fx< cp-off 0) (fx> cp-off (fx- src-sz cp-sz)))
+                    (res/Err "git: delta copy out of base bounds"))
+                   ((fx> (fx+ (strbuf-len out) cp-sz) dst-sz)
+                    (res/Err "git: delta copy exceeds target size"))
+                   (t (delta-exec base src-sz delta p7 dlen dst-sz
+                                  (strbuf-push-slice! out base cp-off (fx+ cp-off cp-sz)))))))))
+          ((fx> cmd 0)
+           (cond
+             ((fx> p0 (fx- dlen cmd)) (res/Err "git: truncated delta insert instruction"))
+             ((fx> (fx+ (strbuf-len out) cmd) dst-sz) (res/Err "git: delta insert exceeds target size"))
+             (t (delta-exec base src-sz delta (fx+ p0 cmd) dlen dst-sz
+                            (strbuf-push-slice! out delta p0 (fx+ p0 cmd))))))
+          (t (res/Err "git: reserved delta opcode 0"))))))
+
+  ;; Peek only the declared target output size of a Git delta stream without allocating output buffers.
+  (def- delta-peek-dst-size ((delta str)) -> (res/Result i64 str)
+    (let ((dlen (len delta)))
+      (match (delta-varint delta 0 dlen 0 0)
+        ((res/Err m) (res/Err m))
+        ((res/Ok s-res)
+         (match (delta-varint delta (cdr s-res) dlen 0 0)
+           ((res/Err m) (res/Err m))
+           ((res/Ok d-res) (res/Ok (car d-res))))))))
+
+  ;; Apply a Git binary delta stream to base, enforcing max-out (clamped to 64 MiB) before allocation.
+  (def apply-delta ((base str) (delta str) (max-out i64)) -> (res/Result str str)
+    (let* ((dlen (len delta))
+           (blen (len base))
+           (cap (cond ((fx< max-out 0) 0) ((fx> max-out (obj/max-string-bytes)) (obj/max-string-bytes)) (t max-out))))
+      (match (delta-varint delta 0 dlen 0 0)
+        ((res/Err m) (res/Err m))
+        ((res/Ok s-res)
+         (if (not (fx= (car s-res) blen))
+           (res/Err "git: delta base size mismatch")
+           (match (delta-varint delta (cdr s-res) dlen 0 0)
+             ((res/Err m) (res/Err m))
+             ((res/Ok d-res)
+              (let ((dst-sz (car d-res)))
+                (if (fx> dst-sz cap)
+                  (res/Err "git: delta target exceeds max-object-bytes")
+                  (delta-exec base blen delta (cdr d-res) dlen dst-sz (strbuf-new dst-sz)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Packfile v2 (.pack) Structures, Cache, and Entry Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed 12-byte PACK header and 20-byte trailing SHA-1 checksum.
+  (struct GitPackHeader (version i64) (num-objects i64) (checksum str))
+
+  ;; Opened Git packfile v2 holding its raw bytes, header metadata, and optional companion index.
+  (struct GitPack (raw str) (version i64) (num-objects i64) (checksum str) (idx (? GitIdx)))
+
+  ;; Bounded immutable cache of decoded pack objects, their delta chain depths, and reusable fixed-Huffman tables.
+  (struct GitPackCache
+    (entries (map i64 obj/GitObject))
+    (depths (map i64 i64))
+    (bytes i64)
+    (max-entries i64)
+    (max-bytes i64)
+    (last-depth i64)
+    (zctx zlib/DeflateCtx))
+
+  ;; Parsed pack entry header describing entry type, inflated size, stream offset, and delta base reference.
+  (struct PackEntryHdr (kind-code i64) (size i64) (data-pos i64) (ofs-base i64) (ref-oid str))
+
+  ;; Create an empty pack object cache bounded to max-entries objects and max-bytes total payload bytes.
+  (def pack-cache-new ((max-entries i64) (max-bytes i64)) -> GitPackCache
+    (make-gitpackcache (map) (map) 0 (if (fx< max-entries 0) 0 max-entries)
+                       (if (fx< max-bytes 0) 0 max-bytes) 0 (zlib/deflate-fixed-ctx)))
+
+  ;; Return the number of cached objects currently retained in cache.
+  (def pack-cache-count ((cache GitPackCache)) -> i64
+    (len (gitpackcache-entries cache)))
+
+  ;; Look up a cached decoded object by composite key (pack-id << 40 | offset).
+  (def pack-cache-get ((cache GitPackCache) (ckey i64)) -> (? obj/GitObject)
+    (get (gitpackcache-entries cache) ckey))
+
+  ;; Record that the most recently resolved object (e.g. a loose object) has delta chain depth 0.
+  (def pack-cache-mark-base ((cache GitPackCache)) -> GitPackCache
+    (gitpackcache-with-last-depth cache 0))
+
+  ;; Insert obj into cache under ckey with delta chain depth d, evicting cleanly if bounds are reached.
+  (def- pack-cache-put-depth ((cache GitPackCache) (ckey i64) (o obj/GitObject) (d i64)) -> GitPackCache
+    (let* ((sz (obj/gitobject-size o))
+           (max-e (gitpackcache-max-entries cache))
+           (max-b (gitpackcache-max-bytes cache))
+           (zc (gitpackcache-zctx cache)))
+      (if (or (fx<= max-e 0) (fx<= max-b 0) (fx> sz 8388608) (fx> sz max-b))
+        (gitpackcache-with-last-depth cache d)
+        (let ((ents (gitpackcache-entries cache))
+              (deps (gitpackcache-depths cache))
+              (cur-b (gitpackcache-bytes cache)))
+          (if (or (fx>= (len ents) max-e) (fx> (fx+ cur-b sz) max-b))
+            (make-gitpackcache (put (map) ckey o) (put (map) ckey d) sz max-e max-b d zc)
+            (make-gitpackcache (put ents ckey o) (put deps ckey d) (fx+ cur-b sz) max-e max-b d zc))))))
+
+  ;; Insert obj into cache under ckey (depth 0), evicting cleanly if bounds are reached.
+  (def pack-cache-put ((cache GitPackCache) (ckey i64) (o obj/GitObject)) -> GitPackCache
+    (pack-cache-put-depth cache ckey o 0))
+
+  ;; Parse a Git packfile v2 header under lim, optionally validating its trailing 20-byte SHA-1 checksum.
+  (def pack-parse-header-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitPackHeader str)
+    (let ((n (len raw))
+          (cl (obj/clamp-limits lim)))
+      (cond
+        ((fx< n 32) (res/Err "git: truncated packfile"))
+        ((not (bytes-span-eq raw 0 "PACK")) (res/Err "git: bad pack magic"))
+        ((not (fx= (obj/be32-at raw 4) 2)) (res/Err "git: unsupported pack version"))
+        (t
+         (let ((cnt (obj/be32-at raw 8))
+               (sha (sub raw (fx- n 20) n)))
+           (cond
+             ((fx> cnt (fxshr (fx- n 32) 3)) (res/Err "git: pack object count exceeds file size"))
+             ((and (obj/gitlimits-verify-checksums cl)
+                   (not (equal (ch/sha1-span raw 0 (fx- n 20)) sha)))
+              (res/Err "git: packfile sha1 checksum mismatch"))
+             (t (res/Ok (make-gitpackheader 2 cnt sha)))))))))
+
+  ;; Parse a Git packfile v2 header using default-limits.
+  (def pack-parse-header ((raw str)) -> (res/Result GitPackHeader str)
+    (pack-parse-header-with raw (obj/default-limits)))
+
+  ;; Explicitly verify the trailing 20-byte SHA-1 checksum of a raw packfile buffer.
+  (def pack-verify-checksum ((raw str)) -> (res/Result bool str)
+    (let ((n (len raw)))
+      (if (fx< n 32)
+        (res/Err "git: truncated packfile")
+        (let ((sha (sub raw (fx- n 20) n)))
+          (if (equal (ch/sha1-span raw 0 (fx- n 20)) sha)
+            (res/Ok t)
+            (res/Err "git: packfile sha1 checksum mismatch"))))))
+
+  ;; Open a Git packfile v2 with an optional companion .idx v2 buffer, checking header and checksum alignment.
+  (def pack-open-with ((pack-raw str) (idx-raw (? str)) (lim obj/GitLimits)) -> (res/Result GitPack str)
+    (match (pack-parse-header-with pack-raw lim)
+      ((res/Err m) (res/Err m))
+      ((res/Ok hdr)
+       (if (null idx-raw)
+         (res/Ok (make-gitpack pack-raw (gitpackheader-version hdr) (gitpackheader-num-objects hdr)
+                               (gitpackheader-checksum hdr) nil))
+         (match (idx-parse-with idx-raw lim)
+           ((res/Err m) (res/Err m))
+           ((res/Ok idx)
+            (cond
+              ((not (equal (gitidx-pack-checksum idx) (gitpackheader-checksum hdr)))
+               (res/Err "git: idx pack checksum does not match packfile"))
+              ((not (fx= (gitidx-count idx) (gitpackheader-num-objects hdr)))
+               (res/Err "git: idx object count does not match packfile"))
+              (t (res/Ok (make-gitpack pack-raw (gitpackheader-version hdr) (gitpackheader-num-objects hdr)
+                                       (gitpackheader-checksum hdr) idx))))))))))
+
+  ;; Open a Git packfile v2 with optional companion .idx v2 using default-limits.
+  (def pack-open ((pack-raw str) (idx-raw (? str))) -> (res/Result GitPack str)
+    (pack-open-with pack-raw idx-raw (obj/default-limits)))
+
+  ;; Continue decoding the variable-length size bytes of a pack entry header after its first byte.
+  (def- read-entry-size ((raw str) (pos i64) (end i64) (acc i64) (shift i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= pos end) (res/Err "git: truncated pack entry size"))
+      ((fx>= shift 56) (res/Err "git: pack entry size overflow"))
+      (t
+       (let* ((b (byte raw pos))
+              (nxt (fxor acc (fxshl (fxand b 127) shift))))
+         (if (fx= (fxand b 128) 0)
+           (res/Ok (cons nxt (fx+ pos 1)))
+           (read-entry-size raw (fx+ pos 1) end nxt (fx+ shift 7)))))))
+
+  ;; Decode Git's OFS_DELTA negative base offset encoding (adding 1 before each continuation shift).
+  ;; Rejects acc >= 2^53 - 1 before shifting so (acc + 1) << 7 never overflows signed 61-bit fixnums.
+  (def- read-ofs-delta ((raw str) (pos i64) (end i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= pos end) (res/Err "git: truncated ofs-delta offset"))
+      ((or (fx< acc 0) (fx>= acc 9007199254740991)) (res/Err "git: ofs-delta offset overflow"))
+      (t
+       (let* ((b (byte raw pos))
+              (nxt (fxor (fxshl (fx+ acc 1) 7) (fxand b 127))))
+         (if (fx= (fxand b 128) 0)
+           (res/Ok (cons nxt (fx+ pos 1)))
+           (read-ofs-delta raw (fx+ pos 1) end nxt))))))
+
+  ;; Decode the pack entry header starting at byte offset inside pack-raw.
+  (def- parse-entry-hdr ((raw str) (offset i64) (pack-end i64)) -> (res/Result PackEntryHdr str)
+    (if (or (fx< offset 12) (fx>= offset pack-end))
+      (res/Err "git: pack entry offset out of bounds")
+      (let* ((b0 (byte raw offset))
+             (tcode (fxand (fxshr b0 4) 7))
+             (sz0 (fxand b0 15))
+             (sz-res (if (fx= (fxand b0 128) 0)
+                       (res/Ok (cons sz0 (fx+ offset 1)))
+                       (read-entry-size raw (fx+ offset 1) pack-end sz0 4))))
+        (match sz-res
+          ((res/Err m) (res/Err m))
+          ((res/Ok sp)
+           (let ((sz (car sp))
+                 (p (cdr sp)))
+             (cond
+               ((or (fx= tcode 0) (fx= tcode 5)) (res/Err "git: invalid pack object type"))
+               ((fx<= tcode 4) (res/Ok (make-packentryhdr tcode sz p -1 "")))
+               ((fx= tcode 6)
+                (if (fx>= p pack-end)
+                  (res/Err "git: truncated ofs-delta base offset")
+                  (let* ((c0 (byte raw p))
+                         (ofs-res (if (fx= (fxand c0 128) 0)
+                                    (res/Ok (cons (fxand c0 127) (fx+ p 1)))
+                                    (read-ofs-delta raw (fx+ p 1) pack-end (fxand c0 127)))))
+                    (match ofs-res
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok op)
+                       (let ((neg (car op))
+                             (base-off (fx- offset (car op))))
+                         (if (or (fx<= neg 0) (fx< base-off 12) (fx>= base-off offset))
+                           (res/Err "git: invalid ofs-delta base offset")
+                           (res/Ok (make-packentryhdr 6 sz (cdr op) base-off "")))))))))
+               (t
+                (if (fx> p (fx- pack-end 20))
+                  (res/Err "git: truncated ref-delta base oid")
+                  (res/Ok (make-packentryhdr 7 sz (fx+ p 20) -1 (sub raw p (fx+ p 20)))))))))))))
+
+  ;; Finalize a decoded pack object, validating or computing its SHA-1 when verify-checksums is enabled.
+  (def- finish-pack-obj ((kind obj/GitObjType) (payload str) (expected-oid (? str))
+                         (cl obj/GitLimits) (depth i64)) -> (res/Result obj/GitObject str)
+    (let* ((ver (obj/gitlimits-verify-checksums cl))
+           (has-exp (not (null expected-oid)))
+           (need-hash (or (and ver has-exp) (and (fx= depth 0) (not has-exp)))))
+      (cond
+        ((and has-exp (not (fx= (len expected-oid) 20)))
+         (res/Err "git: expected oid must be 20 bytes"))
+        (need-hash
+         (let ((oid (obj/git-hash-object kind payload)))
+           (if (and ver has-exp (not (equal oid expected-oid)))
+             (res/Err "git: pack object sha1 mismatch")
+             (res/Ok (obj/make-gitobject kind oid (len payload) payload)))))
+        (t
+         (let ((oid (if (stringp expected-oid) expected-oid "")))
+           (res/Ok (obj/make-gitobject kind oid (len payload) payload)))))))
+
+  ;; Inflate the entry zlib stream at data-pos with exact uncompressed byte cap sz using prebuilt fixed tables.
+  (def- inflate-entry ((raw str) (data-pos i64) (sz i64) (cap i64) (zc zlib/DeflateCtx)) -> (res/Result (pair str i64) str)
+    (if (fx> sz cap)
+      (res/Err "git: pack entry exceeds max-object-bytes")
+      (match (zlib/zlib-decompress-at-ctx raw data-pos sz zc)
+        ((res/Err m) (res/Err (cat "git: pack " m)))
+        ((res/Ok span)
+         (if (not (fx= (len (car span)) sz))
+           (res/Err "git: pack inflated size mismatch")
+           (res/Ok span))))))
+
+  ;; Apply a delta payload onto a resolved base tuple (base-obj, state, cache), enforcing cumulative chain depth.
+  (def- (apply-pack-delta s)
+    ((bres (tuple obj/GitObject s GitPackCache)) (payload str) (expected-oid (? str))
+     (cl obj/GitLimits) (depth i64) (ckey i64))
+    -> (res/Result (tuple obj/GitObject s GitPackCache) str)
+    (let* ((base-o (at bres 0))
+           (st1 (at bres 1))
+           (c1 (at bres 2))
+           (my-depth (fx+ (gitpackcache-last-depth c1) 1)))
+      (if (fx> (fx+ depth my-depth) (obj/gitlimits-max-delta-depth cl))
+        (res/Err "git: delta chain exceeds max-delta-depth")
+        (match (apply-delta (obj/gitobject-data base-o) payload (obj/gitlimits-max-object-bytes cl))
+          ((res/Err m) (res/Err m))
+          ((res/Ok built)
+           (match (finish-pack-obj (obj/gitobject-kind base-o) built expected-oid cl depth)
+             ((res/Err m) (res/Err m))
+             ((res/Ok final-o) (res/Ok (vec final-o st1 (pack-cache-put-depth c1 ckey final-o my-depth))))))))))
+
+  ;; Decode one pack entry at offset with OFS_DELTA/REF_DELTA resolution, depth/cycle guards, and base cache.
+  (def (pack-read-at-rec s !e)
+    ((pack-raw str) (pack-id i64) (offset i64) (expected-oid (? str))
+     (lim obj/GitLimits) (depth i64) (active-ofs (map i64 bool)) (active-oids (map str bool))
+     (cache GitPackCache) (st s)
+     (ref-loader (fn (s str i64 (map i64 bool) (map str bool) GitPackCache)
+                   (res/Result (tuple obj/GitObject s GitPackCache) str) !e)))
+    -> (res/Result (tuple obj/GitObject s GitPackCache) str) !e
+    (let* ((cl (obj/clamp-limits lim))
+           (n (len pack-raw))
+           (ckey (fxor (fxshl pack-id 40) offset)))
+      (cond
+        ((fx< n 32) (res/Err "git: truncated packfile"))
+        ((fx> depth (obj/gitlimits-max-delta-depth cl)) (res/Err "git: delta chain exceeds max-delta-depth"))
+        ((has active-ofs ckey) (res/Err "git: delta cycle detected"))
+        (t
+         (let ((cached (pack-cache-get cache ckey)))
+           (if (not (null cached))
+             (let ((cd (get-or (gitpackcache-depths cache) ckey 0)))
+               (if (fx> (fx+ depth cd) (obj/gitlimits-max-delta-depth cl))
+                 (res/Err "git: delta chain exceeds max-delta-depth")
+                 (match (finish-pack-obj (obj/gitobject-kind cached) (obj/gitobject-data cached) expected-oid cl depth)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok final-o) (res/Ok (vec final-o st (gitpackcache-with-last-depth cache cd)))))))
+             (match (parse-entry-hdr pack-raw offset (fx- n 20))
+               ((res/Err m) (res/Err m))
+               ((res/Ok hdr)
+                (let* ((max-obj (obj/gitlimits-max-object-bytes cl))
+                       (max-dec (obj/gitlimits-max-decompressed-bytes cl))
+                       (cap (if (fx< max-obj max-dec) max-obj max-dec)))
+                  (match (inflate-entry pack-raw (packentryhdr-data-pos hdr) (packentryhdr-size hdr) cap
+                                        (gitpackcache-zctx cache))
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok span)
+                     (let ((payload (car span))
+                           (tcode (packentryhdr-kind-code hdr)))
+                       (cond
+                         ((fx<= tcode 4)
+                          (match (obj/obj-type-from-code tcode)
+                            ((res/Err m) (res/Err m))
+                            ((res/Ok kind)
+                             (match (finish-pack-obj kind payload expected-oid cl depth)
+                               ((res/Err m) (res/Err m))
+                               ((res/Ok final-o)
+                                (res/Ok (vec final-o st (pack-cache-put-depth cache ckey final-o 0))))))))
+                         ((fx= tcode 6)
+                          (match (pack-read-at-rec pack-raw pack-id (packentryhdr-ofs-base hdr) nil cl
+                                                   (fx+ depth 1) (put active-ofs ckey t) active-oids cache st ref-loader)
+                            ((res/Err m) (res/Err m))
+                            ((res/Ok bres) (apply-pack-delta bres payload expected-oid cl depth ckey))))
+                         (t
+                          (let ((ref-oid (packentryhdr-ref-oid hdr)))
+                            (if (has active-oids ref-oid)
+                              (res/Err "git: ref-delta cycle detected")
+                              (match (funcall ref-loader st ref-oid (fx+ depth 1)
+                                              (put active-ofs ckey t) (put active-oids ref-oid t) cache)
+                                ((res/Err m) (res/Err m))
+                                ((res/Ok bres) (apply-pack-delta bres payload expected-oid cl depth ckey)))))))))))))))))))
+
+  ;; Entry point for decoding a packfile object at byte offset with an external REF_DELTA resolver.
+  (def (pack-read-at-with s !e)
+    ((pack-raw str) (pack-id i64) (offset i64) (expected-oid (? str))
+     (lim obj/GitLimits) (cache GitPackCache) (st s)
+     (ref-loader (fn (s str i64 (map i64 bool) (map str bool) GitPackCache)
+                   (res/Result (tuple obj/GitObject s GitPackCache) str) !e)))
+    -> (res/Result (tuple obj/GitObject s GitPackCache) str) !e
+    (pack-read-at-rec pack-raw pack-id offset expected-oid lim 0 (map) (map) cache st ref-loader))
+
+  ;; Resolve a REF_DELTA base OID within a single self-contained GitPack using its companion .idx.
+  (def- single-pack-ref-loader ((pack GitPack) (lim obj/GitLimits) (ref-oid str) (depth i64)
+                                 (active-ofs (map i64 bool)) (active-oids (map str bool))
+                                 (cache GitPackCache))
+    -> (res/Result (tuple obj/GitObject GitPack GitPackCache) str)
+    (let ((idx (gitpack-idx pack)))
+      (if (null idx)
+        (res/Err "git: ref-delta requires pack index")
+        (match (idx-find-offset idx ref-oid)
+          ((res/Err m) (res/Err m))
+          ((res/Ok opt)
+           (match opt
+             ((res/None) (res/Err "git: missing ref-delta base object"))
+             ((res/Some off)
+              (pack-read-at-rec (gitpack-raw pack) 0 off ref-oid lim depth active-ofs active-oids cache pack
+                                (lambda ((p GitPack) (oid str) (d i64) (ao (map i64 bool)) (ai (map str bool))
+                                         (c GitPackCache))
+                                  -> (res/Result (tuple obj/GitObject GitPack GitPackCache) str)
+                                  (single-pack-ref-loader p lim oid d ao ai c))))))))))
+
+  ;; Look up and decode raw 20-byte oid20 from a GitPack with companion .idx, threading cache.
+  (def pack-read-object-with ((pack GitPack) (oid20 str) (lim obj/GitLimits) (cache GitPackCache))
+    -> (res/Result (pair obj/GitObject GitPackCache) str)
+    (let ((idx (gitpack-idx pack)))
+      (if (null idx)
+        (res/Err "git: pack has no index")
+        (match (idx-find-offset idx oid20)
+          ((res/Err m) (res/Err m))
+          ((res/Ok opt)
+           (match opt
+             ((res/None) (res/Err "git: object not found in pack"))
+             ((res/Some off)
+              (match (pack-read-at-with (gitpack-raw pack) 0 off oid20 lim cache pack
+                                        (lambda ((p GitPack) (oid str) (d i64) (ao (map i64 bool)) (ai (map str bool))
+                                                 (c GitPackCache))
+                                          -> (res/Result (tuple obj/GitObject GitPack GitPackCache) str)
+                                          (single-pack-ref-loader p lim oid d ao ai c)))
+                ((res/Err m) (res/Err m))
+                ((res/Ok res3) (res/Ok (cons (at res3 0) (at res3 2))))))))))))
+
+  ;; Look up and decode raw 20-byte oid20 from a GitPack using default-limits and a fresh cache.
+  (def pack-read-object ((pack GitPack) (oid20 str)) -> (res/Result obj/GitObject str)
+    (match (pack-read-object-with pack oid20 (obj/default-limits) (pack-cache-new 256 16777216))
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Standalone Sequential Packfile Iteration (No .idx Required)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deferred pack entry captured during sequential scanning so out-of-order REF_DELTAs resolve cleanly.
+  (struct RawPackItem (offset i64) (kind-code i64) (ofs-base i64) (ref-oid str) (payload str))
+
+  ;; Scan all num-objects pack entries sequentially from offset 12, charging every inflated entry against rem.
+  (def- scan-pack-items ((raw str) (pos i64) (pack-end i64) (left i64) (cap i64) (rem i64) (zc zlib/DeflateCtx)
+                         (items (list RawPackItem)) (by-off (map i64 RawPackItem)))
+    -> (res/Result (tuple (list RawPackItem) (map i64 RawPackItem) i64) str)
+    (if (fx= left 0)
+      (if (fx= pos pack-end)
+        (res/Ok (vec (reverse items) by-off rem))
+        (res/Err "git: trailing bytes after pack entries"))
+      (match (parse-entry-hdr raw pos pack-end)
+        ((res/Err m) (res/Err m))
+        ((res/Ok hdr)
+         (let ((esz (packentryhdr-size hdr)))
+           (if (fx> esz rem)
+             (res/Err "git: pack total decompressed bytes exceeds limit")
+             (let ((ecap (if (fx< cap rem) cap rem)))
+               (match (inflate-entry raw (packentryhdr-data-pos hdr) esz ecap zc)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok span)
+                  (let* ((pay (car span))
+                         (it (make-rawpackitem pos (packentryhdr-kind-code hdr) (packentryhdr-ofs-base hdr)
+                                               (packentryhdr-ref-oid hdr) pay)))
+                    (scan-pack-items raw (cdr span) pack-end (fx- left 1) cap (fx- rem (len pay)) zc
+                                     (cons it items) (put by-off pos it))))))))))))
+
+  ;; Pre-resolve all non-delta items into an offset map and OID map to anchor subsequent delta passes.
+  (def- seed-base-items ((items (list RawPackItem)) (by-off (map i64 obj/GitObject))
+                         (by-oid (map str obj/GitObject)))
+    -> (res/Result (pair (map i64 obj/GitObject) (map str obj/GitObject)) str)
+    (if (null items)
+      (res/Ok (cons by-off by-oid))
+      (let* ((it (car items))
+             (tc (rawpackitem-kind-code it)))
+        (if (fx> tc 4)
+          (seed-base-items (cdr items) by-off by-oid)
+          (match (obj/obj-type-from-code tc)
+            ((res/Err m) (res/Err m))
+            ((res/Ok kind)
+             (let* ((data (rawpackitem-payload it))
+                    (oid (obj/git-hash-object kind data))
+                    (o (obj/make-gitobject kind oid (len data) data)))
+               (seed-base-items (cdr items) (put by-off (rawpackitem-offset it) o) (put by-oid oid o)))))))))
+
+  ;; Materialize one delta payload against base-o while charging its output bytes against rem before allocation.
+  (def- materialize-delta-item ((base-o obj/GitObject) (payload str) (max-obj i64) (rem i64))
+    -> (res/Result (pair obj/GitObject i64) str)
+    (match (delta-peek-dst-size payload)
+      ((res/Err m) (res/Err m))
+      ((res/Ok dst-sz)
+       (cond
+         ((fx> dst-sz max-obj) (res/Err "git: delta target exceeds max-object-bytes"))
+         ((fx> dst-sz rem) (res/Err "git: pack total decompressed bytes exceeds limit"))
+         (t
+          (match (apply-delta (obj/gitobject-data base-o) payload max-obj)
+            ((res/Err m) (res/Err m))
+            ((res/Ok built)
+             (let* ((k (obj/gitobject-kind base-o))
+                    (oid (obj/git-hash-object k built))
+                    (o (obj/make-gitobject k oid (len built) built)))
+               (res/Ok (cons o (fx- rem (len built))))))))))))
+
+  ;; Resolve one scanned item by offset, memoizing resolved bases and enforcing depth, cycle, and total byte budgets.
+  (def- resolve-item ((off i64) (raw-map (map i64 RawPackItem)) (by-off (map i64 obj/GitObject))
+                      (by-oid (map str obj/GitObject)) (d-off (map i64 i64)) (d-oid (map str i64))
+                      (rem i64) (cl obj/GitLimits) (depth i64) (active (map i64 bool)))
+    -> (res/Result (tuple obj/GitObject (map i64 obj/GitObject) (map str obj/GitObject) (map i64 i64) (map str i64) i64) str)
+    (let ((hit (get by-off off)))
+      (cond
+        ((not (null hit)) (res/Ok (vec hit by-off by-oid d-off d-oid rem)))
+        ((fx> depth (obj/gitlimits-max-delta-depth cl)) (res/Err "git: delta chain exceeds max-delta-depth"))
+        ((has active off) (res/Err "git: delta cycle detected"))
+        (t
+         (let ((it (get raw-map off)))
+           (if (null it)
+             (res/Err "git: missing delta base offset")
+             (let ((tc (rawpackitem-kind-code it))
+                   (next-act (put active off t))
+                   (max-d (obj/gitlimits-max-delta-depth cl))
+                   (max-obj (obj/gitlimits-max-object-bytes cl)))
+               (cond
+                 ((fx= tc 6)
+                  (match (resolve-item (rawpackitem-ofs-base it) raw-map by-off by-oid d-off d-oid rem cl
+                                       (fx+ depth 1) next-act)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok bres)
+                     (let* ((base-o (at bres 0))
+                            (m-off (at bres 1))
+                            (m-oid (at bres 2))
+                            (m-doff (at bres 3))
+                            (m-doid (at bres 4))
+                            (rem1 (at bres 5))
+                            (nd (fx+ (get-or m-doff (rawpackitem-ofs-base it) 0) 1)))
+                       (if (fx> nd max-d)
+                         (res/Err "git: delta chain exceeds max-delta-depth")
+                         (match (materialize-delta-item base-o (rawpackitem-payload it) max-obj rem1)
+                           ((res/Err m) (res/Err m))
+                           ((res/Ok mp)
+                            (let ((o (car mp))
+                                  (rem2 (cdr mp)))
+                              (res/Ok (vec o (put m-off off o) (put m-oid (obj/gitobject-oid o) o)
+                                           (put m-doff off nd) (put m-doid (obj/gitobject-oid o) nd) rem2))))))))))
+                 ((fx= tc 7)
+                  (let* ((roid (rawpackitem-ref-oid it))
+                         (base-o (get by-oid roid)))
+                    (if (null base-o)
+                      (res/Err "git: unresolved ref-delta base in standalone pack")
+                      (let ((nd (fx+ (get-or d-oid roid 0) 1)))
+                        (if (fx> nd max-d)
+                          (res/Err "git: delta chain exceeds max-delta-depth")
+                          (match (materialize-delta-item base-o (rawpackitem-payload it) max-obj rem)
+                            ((res/Err m) (res/Err m))
+                            ((res/Ok mp)
+                             (let ((o (car mp))
+                                   (rem2 (cdr mp)))
+                               (res/Ok (vec o (put by-off off o) (put by-oid (obj/gitobject-oid o) o)
+                                            (put d-off off nd) (put d-oid (obj/gitobject-oid o) nd) rem2))))))))))
+                 (t (res/Err "git: invalid pack item state"))))))))))
+
+  ;; Resolve remaining REF_DELTA items iteratively across passes, bounding passes by max-delta-depth and rem bytes.
+  (def- resolve-all-pass ((items (list RawPackItem)) (raw-map (map i64 RawPackItem))
+                          (by-off (map i64 obj/GitObject)) (by-oid (map str obj/GitObject))
+                          (d-off (map i64 i64)) (d-oid (map str i64)) (rem i64)
+                          (cl obj/GitLimits) (pass i64) (progressed bool) (pending (list RawPackItem)))
+    -> (res/Result (pair (map i64 obj/GitObject) (map str obj/GitObject)) str)
+    (if (null items)
+      (cond
+        ((null pending) (res/Ok (cons by-off by-oid)))
+        ((not progressed) (res/Err "git: unresolved or cyclic ref-delta chain in pack"))
+        ((fx> pass (obj/gitlimits-max-delta-depth cl)) (res/Err "git: delta chain exceeds max-delta-depth"))
+        (t (resolve-all-pass (reverse pending) raw-map by-off by-oid d-off d-oid rem cl (fx+ pass 1) nil nil)))
+      (let* ((it (car items))
+             (off (rawpackitem-offset it)))
+        (cond
+          ((has by-off off)
+           (resolve-all-pass (cdr items) raw-map by-off by-oid d-off d-oid rem cl pass progressed pending))
+          ((and (fx= (rawpackitem-kind-code it) 7) (not (has by-oid (rawpackitem-ref-oid it))))
+           (resolve-all-pass (cdr items) raw-map by-off by-oid d-off d-oid rem cl pass progressed (cons it pending)))
+          (t
+           (match (resolve-item off raw-map by-off by-oid d-off d-oid rem cl 0 (map))
+             ((res/Err m) (res/Err m))
+             ((res/Ok r6)
+              (resolve-all-pass (cdr items) raw-map (at r6 1) (at r6 2) (at r6 3) (at r6 4) (at r6 5)
+                                cl pass t pending))))))))
+
+  ;; Collect resolved objects in exact on-disk pack entry order.
+  (def- collect-pack-objs ((items (list RawPackItem)) (by-off (map i64 obj/GitObject))
+                           (acc (list obj/GitObject))) -> (res/Result (list obj/GitObject) str)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (let ((o (get by-off (rawpackitem-offset (car items)))))
+        (if (null o)
+          (res/Err "git: missing resolved pack object")
+          (collect-pack-objs (cdr items) by-off (cons o acc))))))
+
+  ;; Pre-check declared delta target sizes against max-obj and remaining pack byte budget before materialization.
+  (def- check-pack-delta-budget ((items (list RawPackItem)) (max-obj i64) (rem i64)) -> (res/Result bool str)
+    (if (null items)
+      (res/Ok t)
+      (let ((it (car items)))
+        (if (fx<= (rawpackitem-kind-code it) 4)
+          (check-pack-delta-budget (cdr items) max-obj rem)
+          (match (delta-peek-dst-size (rawpackitem-payload it))
+            ((res/Err m) (res/Err m))
+            ((res/Ok dst-sz)
+             (cond
+               ((fx> dst-sz max-obj) (res/Err "git: delta target exceeds max-object-bytes"))
+               ((fx> dst-sz rem) (res/Err "git: pack total decompressed bytes exceeds limit"))
+               (t (check-pack-delta-budget (cdr items) max-obj (fx- rem dst-sz))))))))))
+
+  ;; Sequentially parse and materialize every object in a standalone .pack buffer under lim, enforcing total bytes.
+  (def pack-list-entries-with ((pack-raw str) (lim obj/GitLimits)) -> (res/Result (list obj/GitObject) str)
+    (let ((cl (obj/clamp-limits lim)))
+      (match (pack-parse-header-with pack-raw cl)
+        ((res/Err m) (res/Err m))
+        ((res/Ok hdr)
+         (let* ((cnt (gitpackheader-num-objects hdr))
+                (max-obj (obj/gitlimits-max-object-bytes cl))
+                (max-dec (obj/gitlimits-max-decompressed-bytes cl))
+                (cap (if (fx< max-obj max-dec) max-obj max-dec)))
+           (if (fx> cnt (obj/gitlimits-max-revwalk-commits cl))
+             (res/Err "git: pack object count exceeds limit")
+             (match (scan-pack-items pack-raw 12 (fx- (len pack-raw) 20) cnt cap max-dec (zlib/deflate-fixed-ctx) nil (map))
+               ((res/Err m) (res/Err m))
+               ((res/Ok scanned)
+                (let ((items (at scanned 0))
+                      (raw-map (at scanned 1))
+                      (rem1 (at scanned 2)))
+                  (match (check-pack-delta-budget items max-obj rem1)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok _)
+                     (match (seed-base-items items (map) (map))
+                       ((res/Err m) (res/Err m))
+                       ((res/Ok seeded)
+                        (match (resolve-all-pass items raw-map (car seeded) (cdr seeded) (map) (map) rem1 cl 0 nil nil)
+                          ((res/Err m) (res/Err m))
+                          ((res/Ok resolved) (collect-pack-objs items (car resolved) nil))))))))))))))))
+
+  ;; Sequentially parse and materialize every object in a standalone .pack buffer using default-limits.
+  (def pack-list-entries ((pack-raw str)) -> (res/Result (list obj/GitObject) str)
+    (pack-list-entries-with pack-raw (obj/default-limits))))
