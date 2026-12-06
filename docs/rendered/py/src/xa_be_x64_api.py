@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2032,19 +2032,40 @@ def xa_be_x64_map_or_nil(m):
     else:
         return m
 
+# MIR build (with the `nogc-fns` callee set) plus allocation `(air-fn mir-res ra-res)`: small constants live across a
+# safepoint are first cloned at their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function
+# is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
+# larger. The O(N) fast allocator does neither.
+def xa_be_x64_ra_remat(air_fn0, fast_ra_p, check_p, target, nogc_fns):
+    air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
+    mir0 = xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns)
+    ra0 = (
+        xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
+        if al_truthy(fast_ra_p)
+        else xa_air_ra_allocate_opts(nth(0, mir0), target, check_p)
+    )
+    fn1 = (None if al_truthy(fast_ra_p) else xa_air_ra_remat_fn(air_fn, nth(0, mir0), ra0, target))
+    if (fn1 is None):
+        return [air_fn, mir0, ra0]
+    else:
+        mir1 = xa_be_x64_build_mir_nogc(fn1, target, nogc_fns)
+        ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
+        if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
+            return [fn1, mir1, ra1]
+        else:
+            return [air_fn, mir0, ra0]
+
 # Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-def xa_be_x64_compile_fn_ra_sv_td(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td, nogc_fns):
-    mir_res = xa_be_x64_build_mir_nogc(air_l_fn, target, nogc_fns)
+def xa_be_x64_compile_fn_ra_sv_td(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, td, nogc_fns):
+    rm = xa_be_x64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, nogc_fns)
+    air_l_fn = nth(0, rm)
+    mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
     vmap = nth(1, mir_res)
     vrep_m = nth(2, mir_res)
     bmap = nth(3, mir_res)
     clo_self_vids = nth(4, mir_res)
-    ra_res = (
-        xa_air_ra_allocate_fast_opts(mfn, target, check_p)
-        if al_truthy(fast_ra_p)
-        else xa_air_ra_allocate_opts(mfn, target, check_p)
-    )
+    ra_res = nth(2, rm)
     ra_chk = (xa_air_ra_check_result(mfn, target, ra_res) if al_truthy(check_p) else [True, None])
     if (nth(0, ra_chk) is None):
         return xa_air_err(("Post-RA check failed in " + (xa_air_fn_name(air_l_fn) + (": " + xa_be_x64_join_errs(nth(1, ra_chk))))))

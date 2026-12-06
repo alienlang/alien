@@ -1594,9 +1594,9 @@ function xaAirOptSelftest() {
       )
     )
   );
-  const fails = xaAirOptStCollectFails(checks, null);
+  const fails = append(xaAirOptStCollectFails(checks, null), xaAirOptLicmSelftest());
   if ((fails === null)) {
-    return [true, "xa-air-opt-selftest", xaListLen(checks)];
+    return [true, "xa-air-opt-selftest", al_wrap((xaListLen(checks) + 1n))];
   } else {
     return [null, "xa-air-opt-selftest", fails];
   }
