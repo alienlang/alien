@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 13 fns, 0 structs | 7 effectful]
 % effects: sys-exec=1
 -module(alien_mod).
--export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xav_run_ct_mode/2, xa_cli_main/0]).
 
 %% The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
 %% the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives (including
@@ -19,6 +19,11 @@ xav_print_help() ->
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2"),
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file"),
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"),
+    print("  --ct-check <fn>:<i,j,...>"),
+    print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over"),
+    print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file"),
+    print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)"),
+    print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)"),
     print(xav_self_test_usage()),
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
@@ -93,7 +98,10 @@ xav_default_cfg() ->
     M_6 = al_put(M_5, "jobs", 8),
     M_7 = al_put(M_6, "verbose", nil),
     M_8 = al_put(M_7, "help", nil),
-    M_8.
+    M_9 = al_put(M_8, "ct-specs", nil),
+    M_10 = al_put(M_9, "ct-declass", nil),
+    M_11 = al_put(M_10, "ct-level", "both"),
+    M_11.
 
 %% Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 % -spec xav_parse_pos_int_loop(string(), integer(), integer(), integer()) -> any().
@@ -148,12 +156,39 @@ xav_parse_args_loop(Args, Cfg) ->
                                             true -> al_cons(nil, "missing value for --air-file");
                                             false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "air-file", al_car(Rem)))
                                         end;
-                                        false -> case (A =:= "--compiler") of
+                                        false -> case (A =:= "--ct-check") of
                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> al_cons(nil, "missing value for --compiler");
-                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                true -> al_cons(nil, "missing value for --ct-check");
+                                                false ->
+                                                    xav_parse_args_loop(
+                                                        al_cdr(Rem),
+                                                        al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), [al_car(Rem)]))
+                                                    )
                                             end;
-                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                            false -> case (A =:= "--ct-declassify") of
+                                                true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                    true -> al_cons(nil, "missing value for --ct-declassify");
+                                                    false ->
+                                                        xav_parse_args_loop(
+                                                            al_cdr(Rem),
+                                                            al_put(Cfg, "ct-declass", al_cons(al_car(Rem), maps:get("ct-declass", Cfg, nil)))
+                                                        )
+                                                end;
+                                                false -> case (A =:= "--ct-level") of
+                                                    true -> case ((Rem =:= nil orelse Rem =:= []) orelse
+                                                        (not ((al_car(Rem) =:= "a") orelse (al_car(Rem) =:= "b") orelse (al_car(Rem) =:= "both")))) of
+                                                        true -> al_cons(nil, "invalid --ct-level value (expected a, b or both)");
+                                                        false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-level", al_car(Rem)))
+                                                    end;
+                                                    false -> case (A =:= "--compiler") of
+                                                        true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                            true -> al_cons(nil, "missing value for --compiler");
+                                                            false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                        end;
+                                                        false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -212,6 +247,48 @@ xav_run_file_mode(Cfg, Td, T0) ->
             end
     end.
 
+%% Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
+%% --file produced by the compiler; returns exit code 0 only when every check passes.
+% !caps: (!io !fs-ro !exec !try)
+% -spec xav_run_ct_mode(xai_cfg_map(), any()) -> integer().
+xav_run_ct_mode(Cfg, T0) ->
+    Specs = maps:get("ct-specs", Cfg, nil),
+    Lvl = maps:get("ct-level", Cfg, nil),
+    Dc = maps:get("ct-declass", Cfg, nil),
+    case (not al_null(maps:get("air-file", Cfg, nil))) of
+        true -> case al_truthy(xcb_run_dump(maps:get("air-file", Cfg, nil), Specs, "dump", Lvl, Dc, xav_make_rt_tables())) of
+            true -> 0;
+            false -> 1
+        end;
+        false -> case al_null(maps:get("file", Cfg, nil)) of
+            true -> xav_err("--ct-check requires --file <aln> or --air-file <dump>");
+            false -> case (not al_truthy(xav_file_exists_p(maps:get("file", Cfg, nil)))) of
+                true -> xav_err(("source file not found: " ++ maps:get("file", Cfg, nil)));
+                false -> case (not al_truthy(xav_file_exists_p(maps:get("compiler", Cfg, nil)))) of
+                    true -> xav_err(("compiler not found: " ++ maps:get("compiler", Cfg, nil)));
+                    false -> TdRes = xav_mktemp_dir(),
+                    case al_null(al_car(TdRes)) of
+                        true -> xav_err(al_cdr(TdRes));
+                        false ->
+                            Ok = xcb_run_file(
+                                maps:get("compiler", Cfg, nil),
+                                maps:get("file", Cfg, nil),
+                                al_cdr(TdRes),
+                                Specs,
+                                Lvl,
+                                Dc
+                            ),
+                            xav_rm_rf(al_cdr(TdRes)),
+                            case al_truthy(Ok) of
+                                true -> 0;
+                                false -> 1
+                            end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
 % !caps: (!io !fs !exec !actors !try)
 xa_cli_main() ->
@@ -223,44 +300,47 @@ xa_cli_main() ->
             Cfg = xav_fill_defaults(al_cdr(Pres)),
             case al_truthy(maps:get("help", Cfg, nil)) of
                 true -> xav_print_help();
-                false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
-                    true -> Ap = maps:get("air-file", Cfg, nil),
-                    {values, Ok, Msg, Af, Mf, Mi} = xav_verify_air_file(Ap),
-                    case al_truthy(Ok) of
-                        true ->
-                            xav_finish(
-                                nil,
-                                T0,
-                                true,
-                                ("air-file=" ++ Ap ++ " air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi))
-                            );
-                        false -> xav_finish(nil, T0, nil, (Ap ++ ": " ++ Msg))
-                    end;
-                    false -> case (al_truthy(maps:get("self-test", Cfg, nil)) orelse
-                        al_truthy(maps:get("check-encoder", Cfg, nil)) orelse
-                        (not al_null(maps:get("file", Cfg, nil)))) of
-                        true -> Comp = maps:get("compiler", Cfg, nil),
-                        case (not al_truthy(xav_file_exists_p(Comp))) of
-                            true -> xav_err(("compiler not found: " ++ Comp));
-                            false ->
-                                TdRes = xav_mktemp_dir(),
-                                case al_null(al_car(TdRes)) of
-                                    true -> xav_err(al_cdr(TdRes));
-                                    false ->
-                                        Td = al_cdr(TdRes),
-                                        case al_truthy(maps:get("self-test", Cfg, nil)) of
-                                            true -> {values, Ok_1, Msg_1} = xav_run_self_test(Comp, Td, maps:get("verbose", Cfg, nil), maps:get("jobs", Cfg, nil)),
-                                            xav_finish(Td, T0, Ok_1, Msg_1);
-                                            false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
-                                                true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
-                                                xav_finish(Td, T0, Ok_2, Msg_2);
-                                                false -> xav_run_file_mode(Cfg, Td, T0)
-                                            end
-                                        end
-                                end
+                false -> case (not al_null(maps:get("ct-specs", Cfg, nil))) of
+                    true -> xav_run_ct_mode(Cfg, T0);
+                    false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
+                        true -> Ap = maps:get("air-file", Cfg, nil),
+                        {values, Ok, Msg, Af, Mf, Mi} = xav_verify_air_file(Ap),
+                        case al_truthy(Ok) of
+                            true ->
+                                xav_finish(
+                                    nil,
+                                    T0,
+                                    true,
+                                    ("air-file=" ++ Ap ++ " air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi))
+                                );
+                            false -> xav_finish(nil, T0, nil, (Ap ++ ": " ++ Msg))
                         end;
-                        false -> xav_print_help(),
-                        1
+                        false -> case (al_truthy(maps:get("self-test", Cfg, nil)) orelse
+                            al_truthy(maps:get("check-encoder", Cfg, nil)) orelse
+                            (not al_null(maps:get("file", Cfg, nil)))) of
+                            true -> Comp = maps:get("compiler", Cfg, nil),
+                            case (not al_truthy(xav_file_exists_p(Comp))) of
+                                true -> xav_err(("compiler not found: " ++ Comp));
+                                false ->
+                                    TdRes = xav_mktemp_dir(),
+                                    case al_null(al_car(TdRes)) of
+                                        true -> xav_err(al_cdr(TdRes));
+                                        false ->
+                                            Td = al_cdr(TdRes),
+                                            case al_truthy(maps:get("self-test", Cfg, nil)) of
+                                                true -> {values, Ok_1, Msg_1} = xav_run_self_test(Comp, Td, maps:get("verbose", Cfg, nil), maps:get("jobs", Cfg, nil)),
+                                                xav_finish(Td, T0, Ok_1, Msg_1);
+                                                false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
+                                                    true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
+                                                    xav_finish(Td, T0, Ok_2, Msg_2);
+                                                    false -> xav_run_file_mode(Cfg, Td, T0)
+                                                end
+                                            end
+                                    end
+                            end;
+                            false -> xav_print_help(),
+                            1
+                        end
                     end
                 end
             end
