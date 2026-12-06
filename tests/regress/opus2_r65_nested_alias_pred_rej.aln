@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-3): a refinement spec nested in a `list` type inside an alias predicate is the type application
+;; it spells (R62 MED-3); alien-eval never walked alias predicates.
+(type A (i64 p (= (let (((b (list (i64 q (> q 0)))) (list p))) p) p)))
+(def f ((x A)) -> i64 x)
+(def main () -> i64 (f 5))
