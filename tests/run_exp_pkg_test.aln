@@ -3461,7 +3461,13 @@
     (run-pure-a64 repo-dir alien tmp-dir "exp_peg" "tests/exp_peg_test.aln")
     (run-modes repo-dir alien "exp_peg_hostile crafted + 80,000 mutants (0 raises) --strict-types --caps io,fs-ro,try"
       "tests/exp_peg_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
-    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_hostile" "tests/exp_peg_hostile_test.aln" "io,fs-ro,try")))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_hostile" "tests/exp_peg_hostile_test.aln" "io,fs-ro,try")
+    (run-modes repo-dir alien "exp_peg_r74 literal steps, rendering budget, name caps --strict-types --caps try"
+      "tests/exp_peg_r74_regress_test.aln" (list "--strict-types" "--caps" "try") "PEG_R74_OK ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_r74" "tests/exp_peg_r74_regress_test.aln" "try")
+    (run-modes repo-dir alien "exp_peg_r76 UTF-8-safe quote clipping, missing-arrow quote, literal step overrun --strict-types --caps try"
+      "tests/exp_peg_r76_regress_test.aln" (list "--strict-types" "--caps" "try") "PEG_R76_OK ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_r76" "tests/exp_peg_r76_regress_test.aln" "try")))
 
 ;; Bound the pure edge process externally. GNU time adds peak RSS without giving the test filesystem caps.
 (def- run-physics2d-edges ((repo-dir str) (alien str) (tmp-dir str) (flags (list str)) (tally (pair i64 i64)))
@@ -3573,6 +3579,16 @@
       (run-modes repo-dir alien "time series numerical review regressions H1-H5 M1-M2"
         "tests/exp_timeseries_regress_test.aln" flags "TIMESERIES_REGRESS_OK" (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_regress" "tests/exp_timeseries_regress_test.aln" "TIMESERIES_REGRESS_OK")
+      (run-modes repo-dir alien "time series scale invariance (ACF/PACF/AR/rolling std/ETS at 2^-997..2^664) + PELT spike cost R74"
+        "tests/exp_timeseries_r74_regress_test.aln" flags "TIMESERIES_R74_OK" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_r74" "tests/exp_timeseries_r74_regress_test.aln" "TIMESERIES_R74_OK")
+      (run-modes repo-dir alien "time series R76 (fail-closed ETS sigma, overflowing rolling spread, extreme ACF centering, PELT costs)"
+        "tests/exp_timeseries_r76_regress_test.aln" flags "TIMESERIES_R76_OK" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_r76" "tests/exp_timeseries_r76_regress_test.aln" "TIMESERIES_R76_OK")
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "time series R76 rescaled ACF and AR(0) allocation on 2^20 tiny lanes"
+        "tests/exp_timeseries_r76_regress_test.aln" flags
+        (list (cons "acf-alloc" (mem-limits 12582912 20971520 0)) (cons "ar0-alloc" (mem-limits 12582912 12582912 0)))
+        "TIMESERIES_R76_ALLOC_OK" (mem-limits 12582912 12582912 0) (list 'o2 'o2gc))
       (run-peak-live-cases-rt repo-dir alien tmp-dir "time series 50000 malformed and edge trials"
         "tests/exp_timeseries_edge_test.aln" flags (list "main") "TIMESERIES_EDGE_OK TRIALS=50000"
         (vec 524288 67108864 0 30) (list 'o2 'o2gc)))))
