@@ -4,7 +4,7 @@
  *
  * Compares SQLite3, LMDB, DuckDB, RocksDB, LevelDB, and Valkey/Redis OSS
  * head-to-head against AlienDB on identical deterministic datasets, queries,
- * and verified bit-exact checksums (W1, W2, W3, W4a, W4b, and W7 TAO).
+ * and verified bit-exact checksums (W1, W2, W3, W4a, W4b, and W7 AlienGraph).
  *
  * Example build command (enable available engines via -DHAVE_*):
  *   g++ -O3 -std=c++17 -Wall -Wextra -pthread \
@@ -88,14 +88,14 @@ int64_t sqlite3_column_int64(sqlite3_stmt *stmt, int iCol);
 
 namespace {
 
-// Expected bit-exact checksums shared with bench_aliendb.aln and bench_tao_alndb.aln.
+// Expected bit-exact checksums shared with bench_aliendb.aln and bench_graph_alndb.aln.
 constexpr int64_t kAccountsN = 50000;
 constexpr int64_t kChkW1 = 24997750000LL;
 constexpr int64_t kChkW2 = 2499075000LL;
 constexpr int64_t kChkW3 = 37493998820LL;
 
-constexpr int64_t kTaoUsers = 10000;
-constexpr int64_t kTaoDeg = 20;
+constexpr int64_t kGraphNodes = 10000;
+constexpr int64_t kGraphDeg = 20;
 constexpr int64_t kChkT1 = 9996700000LL;
 constexpr int64_t kChkT2 = 2499750000LL;
 constexpr int64_t kChkT3 = 4000000LL;
@@ -294,33 +294,33 @@ void run_sqlite_accounts(const char *label, const std::string &path, const char 
     sqlite3_close(db);
 }
 
-void run_sqlite_tao() {
+void run_sqlite_graph() {
     sqlite3 *db = nullptr;
-    die_sql(sqlite3_open(":memory:", &db), "tao open");
+    die_sql(sqlite3_open(":memory:", &db), "graph open");
     die_sql(sqlite3_exec(
                 db,
-                "CREATE TABLE tao_objects (id INTEGER PRIMARY KEY, otype INTEGER NOT NULL, "
+                "CREATE TABLE graph_objects (id INTEGER PRIMARY KEY, otype INTEGER NOT NULL, "
                 "version INTEGER NOT NULL, score INTEGER NOT NULL);"
-                "CREATE TABLE tao_assocs (id1 INTEGER NOT NULL, atype INTEGER NOT NULL, "
+                "CREATE TABLE graph_edges (id1 INTEGER NOT NULL, atype INTEGER NOT NULL, "
                 "id2 INTEGER NOT NULL, time INTEGER NOT NULL, PRIMARY KEY (id1, atype, id2));"
-                "CREATE INDEX idx_tao_range ON tao_assocs (id1, atype, time DESC, id2 DESC);",
+                "CREATE INDEX idx_graph_range ON graph_edges (id1, atype, time DESC, id2 DESC);",
                 nullptr, nullptr, nullptr),
-            "tao ddl");
+            "graph ddl");
 
     sqlite3_stmt *inso = nullptr, *insa = nullptr;
-    die_sql(sqlite3_prepare_v2(db, "INSERT INTO tao_objects VALUES (?1, 1, 1, ?2)", -1, &inso, nullptr), "inso");
-    die_sql(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO tao_assocs VALUES (?1, 1, ?2, ?3)", -1, &insa, nullptr),
+    die_sql(sqlite3_prepare_v2(db, "INSERT INTO graph_objects VALUES (?1, 1, 1, ?2)", -1, &inso, nullptr), "inso");
+    die_sql(sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO graph_edges VALUES (?1, 1, ?2, ?3)", -1, &insa, nullptr),
             "insa");
 
     double t0 = now_ms();
     die_sql(sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr), "beg");
-    for (int64_t u = 0; u < kTaoUsers; u++) {
+    for (int64_t u = 0; u < kGraphNodes; u++) {
         sqlite3_bind_int64(inso, 1, u);
         sqlite3_bind_int64(inso, 2, gen_bal(u));
         sqlite3_step(inso);
         sqlite3_reset(inso);
-        for (int64_t d = 0; d < kTaoDeg; d++) {
-            int64_t v = (u + 1 + d * 37LL) % kTaoUsers;
+        for (int64_t d = 0; d < kGraphDeg; d++) {
+            int64_t v = (u + 1 + d * 37LL) % kGraphNodes;
             int64_t ts = 1000000LL + u * 31LL + d * 17LL;
             sqlite3_bind_int64(insa, 1, u);
             sqlite3_bind_int64(insa, 2, v);
@@ -333,54 +333,54 @@ void run_sqlite_tao() {
     double load_ms = now_ms() - t0;
 
     sqlite3_stmt *qobj = nullptr;
-    die_sql(sqlite3_prepare_v2(db, "SELECT score FROM tao_objects WHERE id = ?1", -1, &qobj, nullptr), "qobj");
+    die_sql(sqlite3_prepare_v2(db, "SELECT score FROM graph_objects WHERE id = ?1", -1, &qobj, nullptr), "qobj");
     int64_t chk1 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
-        sqlite3_bind_int64(qobj, 1, (i * 2654435761LL) % kTaoUsers);
+        sqlite3_bind_int64(qobj, 1, (i * 2654435761LL) % kGraphNodes);
         if (sqlite3_step(qobj) == SQLITE_ROW) chk1 += sqlite3_column_int64(qobj, 0);
         sqlite3_reset(qobj);
     }
     double t1_ms = now_ms() - t0;
-    assert_chk("SQLite3 TAO", "T1", chk1, kChkT1);
+    assert_chk("SQLite3 Graph", "T1", chk1, kChkT1);
 
     sqlite3_stmt *qrng = nullptr;
     die_sql(sqlite3_prepare_v2(
-                db, "SELECT id2 FROM tao_assocs WHERE id1 = ?1 AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 10",
+                db, "SELECT id2 FROM graph_edges WHERE id1 = ?1 AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 10",
                 -1, &qrng, nullptr),
             "qrng");
     int64_t chk2 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 50000; i++) {
-        sqlite3_bind_int64(qrng, 1, (i * 7919LL) % kTaoUsers);
+        sqlite3_bind_int64(qrng, 1, (i * 7919LL) % kGraphNodes);
         while (sqlite3_step(qrng) == SQLITE_ROW) chk2 += sqlite3_column_int64(qrng, 0);
         sqlite3_reset(qrng);
     }
     double t2_ms = now_ms() - t0;
-    assert_chk("SQLite3 TAO", "T2", chk2, kChkT2);
+    assert_chk("SQLite3 Graph", "T2", chk2, kChkT2);
 
     sqlite3_stmt *qcnt = nullptr;
-    die_sql(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM tao_assocs WHERE id1 = ?1 AND atype = 1", -1, &qcnt, nullptr),
+    die_sql(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM graph_edges WHERE id1 = ?1 AND atype = 1", -1, &qcnt, nullptr),
             "qcnt");
     int64_t chk3 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
-        sqlite3_bind_int64(qcnt, 1, (i * 7919LL) % kTaoUsers);
+        sqlite3_bind_int64(qcnt, 1, (i * 7919LL) % kGraphNodes);
         if (sqlite3_step(qcnt) == SQLITE_ROW) chk3 += sqlite3_column_int64(qcnt, 0);
         sqlite3_reset(qcnt);
     }
     double t3_ms = now_ms() - t0;
-    assert_chk("SQLite3 TAO", "T3", chk3, kChkT3);
+    assert_chk("SQLite3 Graph", "T3", chk3, kChkT3);
 
     sqlite3_stmt *qfof = nullptr;
     die_sql(sqlite3_prepare_v2(
-                db, "SELECT id2 FROM tao_assocs WHERE id1 = ?1 AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 5",
+                db, "SELECT id2 FROM graph_edges WHERE id1 = ?1 AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 5",
                 -1, &qfof, nullptr),
             "qfof");
     int64_t chk4 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 5000; i++) {
-        int64_t root = (i * 313LL) % kTaoUsers;
+        int64_t root = (i * 313LL) % kGraphNodes;
         int64_t h1[5];
         int n1 = 0;
         sqlite3_bind_int64(qfof, 1, root);
@@ -393,11 +393,11 @@ void run_sqlite_tao() {
         }
     }
     double t4_ms = now_ms() - t0;
-    assert_chk("SQLite3 TAO", "T4", chk4, kChkT4);
+    assert_chk("SQLite3 Graph", "T4", chk4, kChkT4);
 
     std::printf(
         "%-26s | T0=%.2f | T1=%.2f | T2=%.2f | T3=%.2f | T4=%.2f\n",
-        "SQLite3 TAO (:memory:)", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
+        "SQLite3 Graph (:memory:)", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
 
     sqlite3_finalize(inso);
     sqlite3_finalize(insa);
@@ -577,37 +577,37 @@ void run_lmdb_accounts() {
         "LMDB 0.9.33 (SYNC)", w4b_sync_ms);
 }
 
-void run_lmdb_tao() {
-    TempDir dir("oss_lmdb_tao");
+void run_lmdb_graph() {
+    TempDir dir("oss_lmdb_graph");
     MDB_env *env = nullptr;
-    die_mdb(mdb_env_create(&env), "tao create");
-    die_mdb(mdb_env_set_mapsize(env, 256ULL * 1024ULL * 1024ULL), "tao mapsize");
-    die_mdb(mdb_env_set_maxdbs(env, 8), "tao maxdbs");
-    die_mdb(mdb_env_open(env, dir.path().c_str(), MDB_NOSYNC | MDB_NOMETASYNC, 0644), "tao open");
+    die_mdb(mdb_env_create(&env), "graph create");
+    die_mdb(mdb_env_set_mapsize(env, 256ULL * 1024ULL * 1024ULL), "graph mapsize");
+    die_mdb(mdb_env_set_maxdbs(env, 8), "graph maxdbs");
+    die_mdb(mdb_env_open(env, dir.path().c_str(), MDB_NOSYNC | MDB_NOMETASYNC, 0644), "graph open");
 
     MDB_txn *txn = nullptr;
     MDB_dbi dbi_obj = 0, dbi_assoc = 0, dbi_cnt = 0;
-    die_mdb(mdb_txn_begin(env, nullptr, 0, &txn), "tao ddl");
+    die_mdb(mdb_txn_begin(env, nullptr, 0, &txn), "graph ddl");
     die_mdb(mdb_dbi_open(txn, "obj", MDB_CREATE, &dbi_obj), "dbi obj");
     die_mdb(mdb_dbi_open(txn, "assoc", MDB_CREATE, &dbi_assoc), "dbi assoc");
     die_mdb(mdb_dbi_open(txn, "cnt", MDB_CREATE, &dbi_cnt), "dbi cnt");
-    die_mdb(mdb_txn_commit(txn), "tao ddl com");
+    die_mdb(mdb_txn_commit(txn), "graph ddl com");
 
     double t0 = now_ms();
-    die_mdb(mdb_txn_begin(env, nullptr, 0, &txn), "tao load");
-    for (int64_t u = 0; u < kTaoUsers; u++) {
+    die_mdb(mdb_txn_begin(env, nullptr, 0, &txn), "graph load");
+    for (int64_t u = 0; u < kGraphNodes; u++) {
         uint8_t uk[8];
         encode_be64(uk, static_cast<uint64_t>(u));
         int64_t sc = gen_bal(u);
         MDB_val k{sizeof(uk), uk}, d{sizeof(sc), &sc};
         die_mdb(mdb_put(txn, dbi_obj, &k, &d, 0), "put obj");
 
-        int64_t cnt = kTaoDeg;
+        int64_t cnt = kGraphDeg;
         MDB_val cd{sizeof(cnt), &cnt};
         die_mdb(mdb_put(txn, dbi_cnt, &k, &cd, 0), "put cnt");
 
-        for (int64_t deg = 0; deg < kTaoDeg; deg++) {
-            int64_t v = (u + 1 + deg * 37LL) % kTaoUsers;
+        for (int64_t deg = 0; deg < kGraphDeg; deg++) {
+            int64_t v = (u + 1 + deg * 37LL) % kGraphNodes;
             int64_t ts = 1000000LL + u * 31LL + deg * 17LL;
             uint8_t ak[24];
             encode_be64(ak, static_cast<uint64_t>(u));
@@ -617,28 +617,28 @@ void run_lmdb_tao() {
             die_mdb(mdb_put(txn, dbi_assoc, &amk, &amd, 0), "put assoc");
         }
     }
-    die_mdb(mdb_txn_commit(txn), "tao load com");
+    die_mdb(mdb_txn_commit(txn), "graph load com");
     double load_ms = now_ms() - t0;
 
-    die_mdb(mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn), "tao rd");
+    die_mdb(mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn), "graph rd");
     int64_t chk1 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
         uint8_t uk[8];
-        encode_be64(uk, static_cast<uint64_t>((i * 2654435761LL) % kTaoUsers));
+        encode_be64(uk, static_cast<uint64_t>((i * 2654435761LL) % kGraphNodes));
         MDB_val k{sizeof(uk), uk}, d{0, nullptr};
         if (mdb_get(txn, dbi_obj, &k, &d) == 0) chk1 += *static_cast<const int64_t *>(d.mv_data);
     }
     double t1_ms = now_ms() - t0;
-    assert_chk("LMDB TAO", "T1", chk1, kChkT1);
+    assert_chk("LMDB Graph", "T1", chk1, kChkT1);
 
     MDB_cursor *cur = nullptr;
-    die_mdb(mdb_cursor_open(txn, dbi_assoc, &cur), "tao cur");
+    die_mdb(mdb_cursor_open(txn, dbi_assoc, &cur), "graph cur");
     int64_t chk2 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 50000; i++) {
         uint8_t pfx[24];
-        encode_be64(pfx, static_cast<uint64_t>((i * 7919LL) % kTaoUsers));
+        encode_be64(pfx, static_cast<uint64_t>((i * 7919LL) % kGraphNodes));
         std::memset(pfx + 8, 0, 16);
         MDB_val k{sizeof(pfx), pfx}, d{0, nullptr};
         int rc = mdb_cursor_get(cur, &k, &d, MDB_SET_RANGE);
@@ -648,24 +648,24 @@ void run_lmdb_tao() {
         }
     }
     double t2_ms = now_ms() - t0;
-    assert_chk("LMDB TAO", "T2", chk2, kChkT2);
+    assert_chk("LMDB Graph", "T2", chk2, kChkT2);
 
     int64_t chk3 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
         uint8_t uk[8];
-        encode_be64(uk, static_cast<uint64_t>((i * 7919LL) % kTaoUsers));
+        encode_be64(uk, static_cast<uint64_t>((i * 7919LL) % kGraphNodes));
         MDB_val k{sizeof(uk), uk}, d{0, nullptr};
         if (mdb_get(txn, dbi_cnt, &k, &d) == 0) chk3 += *static_cast<const int64_t *>(d.mv_data);
     }
     double t3_ms = now_ms() - t0;
-    assert_chk("LMDB TAO", "T3", chk3, kChkT3);
+    assert_chk("LMDB Graph", "T3", chk3, kChkT3);
 
     int64_t chk4 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 5000; i++) {
         uint8_t pfx[24];
-        encode_be64(pfx, static_cast<uint64_t>((i * 313LL) % kTaoUsers));
+        encode_be64(pfx, static_cast<uint64_t>((i * 313LL) % kGraphNodes));
         std::memset(pfx + 8, 0, 16);
         int64_t h1[5];
         int n1 = 0;
@@ -687,7 +687,7 @@ void run_lmdb_tao() {
         }
     }
     double t4_ms = now_ms() - t0;
-    assert_chk("LMDB TAO", "T4", chk4, kChkT4);
+    assert_chk("LMDB Graph", "T4", chk4, kChkT4);
 
     mdb_cursor_close(cur);
     mdb_txn_abort(txn);
@@ -695,7 +695,7 @@ void run_lmdb_tao() {
 
     std::printf(
         "%-26s | T0=%.2f | T1=%.2f | T2=%.2f | T3=%.2f | T4=%.2f\n",
-        "LMDB 0.9.33 TAO", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
+        "LMDB 0.9.33 Graph", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
 }
 
 #endif  // HAVE_LMDB
@@ -848,30 +848,30 @@ void run_duckdb_accounts() {
     duckdb_close(&db);
 }
 
-void run_duckdb_tao() {
+void run_duckdb_graph() {
     duckdb_database db = nullptr;
     duckdb_connection conn = nullptr;
-    die_duck(duckdb_open(nullptr, &db), "tao open");
-    die_duck(duckdb_connect(db, &conn), "tao conn");
+    die_duck(duckdb_open(nullptr, &db), "graph open");
+    die_duck(duckdb_connect(db, &conn), "graph conn");
 
     duck_exec(conn,
-              "CREATE TABLE tao_objects (id BIGINT PRIMARY KEY, otype BIGINT NOT NULL, "
+              "CREATE TABLE graph_objects (id BIGINT PRIMARY KEY, otype BIGINT NOT NULL, "
               "version BIGINT NOT NULL, score BIGINT NOT NULL);"
-              "CREATE TABLE tao_assocs (id1 BIGINT NOT NULL, atype BIGINT NOT NULL, "
+              "CREATE TABLE graph_edges (id1 BIGINT NOT NULL, atype BIGINT NOT NULL, "
               "id2 BIGINT NOT NULL, time BIGINT NOT NULL);");
 
     double t0 = now_ms();
     duckdb_appender app_o = nullptr, app_a = nullptr;
-    die_duck(duckdb_appender_create(conn, nullptr, "tao_objects", &app_o), "app o");
-    die_duck(duckdb_appender_create(conn, nullptr, "tao_assocs", &app_a), "app a");
-    for (int64_t u = 0; u < kTaoUsers; u++) {
+    die_duck(duckdb_appender_create(conn, nullptr, "graph_objects", &app_o), "app o");
+    die_duck(duckdb_appender_create(conn, nullptr, "graph_edges", &app_a), "app a");
+    for (int64_t u = 0; u < kGraphNodes; u++) {
         duckdb_append_int64(app_o, u);
         duckdb_append_int64(app_o, 1);
         duckdb_append_int64(app_o, 1);
         duckdb_append_int64(app_o, gen_bal(u));
         die_duck(duckdb_appender_end_row(app_o), "end o");
-        for (int64_t deg = 0; deg < kTaoDeg; deg++) {
-            int64_t v = (u + 1 + deg * 37LL) % kTaoUsers;
+        for (int64_t deg = 0; deg < kGraphDeg; deg++) {
+            int64_t v = (u + 1 + deg * 37LL) % kGraphNodes;
             int64_t ts = 1000000LL + u * 31LL + deg * 17LL;
             duckdb_append_int64(app_a, u);
             duckdb_append_int64(app_a, 1);
@@ -884,22 +884,22 @@ void run_duckdb_tao() {
     die_duck(duckdb_appender_close(app_a), "close a");
     duckdb_appender_destroy(&app_o);
     duckdb_appender_destroy(&app_a);
-    duck_exec(conn, "CREATE INDEX idx_tao_id1 ON tao_assocs (id1);");
+    duck_exec(conn, "CREATE INDEX idx_graph_id1 ON graph_edges (id1);");
     double load_ms = now_ms() - t0;
 
     duckdb_prepared_statement qobj = nullptr, qrng = nullptr, qcnt = nullptr, qfof = nullptr;
-    die_duck(duckdb_prepare(conn, "SELECT score FROM tao_objects WHERE id = ?", &qobj), "qobj");
+    die_duck(duckdb_prepare(conn, "SELECT score FROM graph_objects WHERE id = ?", &qobj), "qobj");
     die_duck(duckdb_prepare(
                  conn,
-                 "SELECT id2 FROM tao_assocs WHERE id1 = ? AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 10",
+                 "SELECT id2 FROM graph_edges WHERE id1 = ? AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 10",
                  &qrng),
              "qrng");
-    die_duck(duckdb_prepare(conn, "SELECT CAST(COUNT(*) AS BIGINT) FROM tao_assocs WHERE id1 = ? AND atype = 1",
+    die_duck(duckdb_prepare(conn, "SELECT CAST(COUNT(*) AS BIGINT) FROM graph_edges WHERE id1 = ? AND atype = 1",
                             &qcnt),
              "qcnt");
     die_duck(duckdb_prepare(
                  conn,
-                 "SELECT id2 FROM tao_assocs WHERE id1 = ? AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 5",
+                 "SELECT id2 FROM graph_edges WHERE id1 = ? AND atype = 1 ORDER BY time DESC, id2 DESC LIMIT 5",
                  &qfof),
              "qfof");
 
@@ -907,42 +907,42 @@ void run_duckdb_tao() {
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
         duckdb_result res;
-        duckdb_bind_int64(qobj, 1, (i * 2654435761LL) % kTaoUsers);
+        duckdb_bind_int64(qobj, 1, (i * 2654435761LL) % kGraphNodes);
         die_duck(duckdb_execute_prepared(qobj, &res), "t1");
         chk1 += duck_sum_i64_col0(&res);
         duckdb_destroy_result(&res);
     }
     double t1_ms = now_ms() - t0;
-    assert_chk("DuckDB TAO", "T1", chk1, kChkT1);
+    assert_chk("DuckDB Graph", "T1", chk1, kChkT1);
 
     int64_t chk2 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 50000; i++) {
         duckdb_result res;
-        duckdb_bind_int64(qrng, 1, (i * 7919LL) % kTaoUsers);
+        duckdb_bind_int64(qrng, 1, (i * 7919LL) % kGraphNodes);
         die_duck(duckdb_execute_prepared(qrng, &res), "t2");
         chk2 += duck_sum_i64_col0(&res);
         duckdb_destroy_result(&res);
     }
     double t2_ms = now_ms() - t0;
-    assert_chk("DuckDB TAO", "T2", chk2, kChkT2);
+    assert_chk("DuckDB Graph", "T2", chk2, kChkT2);
 
     int64_t chk3 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
         duckdb_result res;
-        duckdb_bind_int64(qcnt, 1, (i * 7919LL) % kTaoUsers);
+        duckdb_bind_int64(qcnt, 1, (i * 7919LL) % kGraphNodes);
         die_duck(duckdb_execute_prepared(qcnt, &res), "t3");
         chk3 += duck_sum_i64_col0(&res);
         duckdb_destroy_result(&res);
     }
     double t3_ms = now_ms() - t0;
-    assert_chk("DuckDB TAO", "T3", chk3, kChkT3);
+    assert_chk("DuckDB Graph", "T3", chk3, kChkT3);
 
     int64_t chk4 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 5000; i++) {
-        int64_t root = (i * 313LL) % kTaoUsers;
+        int64_t root = (i * 313LL) % kGraphNodes;
         int64_t h1[5];
         int n1 = 0;
         {
@@ -969,11 +969,11 @@ void run_duckdb_tao() {
         }
     }
     double t4_ms = now_ms() - t0;
-    assert_chk("DuckDB TAO", "T4", chk4, kChkT4);
+    assert_chk("DuckDB Graph", "T4", chk4, kChkT4);
 
     std::printf(
         "%-26s | T0=%.2f | T1=%.2f | T2=%.2f | T3=%.2f | T4=%.2f\n",
-        "DuckDB 1.1.3 TAO", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
+        "DuckDB 1.1.3 Graph", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
 
     duckdb_destroy_prepare(&qobj);
     duckdb_destroy_prepare(&qrng);
@@ -1147,16 +1147,16 @@ void run_rocksdb_accounts() {
         "RocksDB 9.7.3 (sync=on)", w4b_sync_ms);
 }
 
-void run_rocksdb_tao() {
-    TempDir dir("oss_rocks_tao");
+void run_rocksdb_graph() {
+    TempDir dir("oss_rocks_graph");
     rocksdb::Options opts = make_rocks_options();
     rocksdb::DB *db = nullptr;
-    die_rocks(rocksdb::DB::Open(opts, dir.path(), &db), "tao open");
+    die_rocks(rocksdb::DB::Open(opts, dir.path(), &db), "graph open");
 
     double t0 = now_ms();
     {
         rocksdb::WriteBatch batch;
-        for (int64_t u = 0; u < kTaoUsers; u++) {
+        for (int64_t u = 0; u < kGraphNodes; u++) {
             uint8_t ok[9];
             ok[0] = 'O';
             encode_be64(ok + 1, static_cast<uint64_t>(u));
@@ -1167,12 +1167,12 @@ void run_rocksdb_tao() {
             uint8_t ck[9];
             ck[0] = 'C';
             encode_be64(ck + 1, static_cast<uint64_t>(u));
-            int64_t cnt = kTaoDeg;
+            int64_t cnt = kGraphDeg;
             batch.Put(rocksdb::Slice(reinterpret_cast<const char *>(ck), sizeof(ck)),
                       rocksdb::Slice(reinterpret_cast<const char *>(&cnt), sizeof(cnt)));
 
-            for (int64_t deg = 0; deg < kTaoDeg; deg++) {
-                int64_t v = (u + 1 + deg * 37LL) % kTaoUsers;
+            for (int64_t deg = 0; deg < kGraphDeg; deg++) {
+                int64_t v = (u + 1 + deg * 37LL) % kGraphNodes;
                 int64_t ts = 1000000LL + u * 31LL + deg * 17LL;
                 uint8_t ak[25];
                 ak[0] = 'A';
@@ -1185,7 +1185,7 @@ void run_rocksdb_tao() {
         }
         rocksdb::WriteOptions wo;
         wo.sync = false;
-        die_rocks(db->Write(wo, &batch), "tao load");
+        die_rocks(db->Write(wo, &batch), "graph load");
     }
     double load_ms = now_ms() - t0;
 
@@ -1196,13 +1196,13 @@ void run_rocksdb_tao() {
     for (int64_t i = 0; i < 200000; i++) {
         uint8_t ok[9];
         ok[0] = 'O';
-        encode_be64(ok + 1, static_cast<uint64_t>((i * 2654435761LL) % kTaoUsers));
+        encode_be64(ok + 1, static_cast<uint64_t>((i * 2654435761LL) % kGraphNodes));
         if (db->Get(ro, rocksdb::Slice(reinterpret_cast<const char *>(ok), sizeof(ok)), &val_buf).ok()) {
             chk1 += *reinterpret_cast<const int64_t *>(val_buf.data());
         }
     }
     double t1_ms = now_ms() - t0;
-    assert_chk("RocksDB TAO", "T1", chk1, kChkT1);
+    assert_chk("RocksDB Graph", "T1", chk1, kChkT1);
 
     int64_t chk2 = 0;
     {
@@ -1211,7 +1211,7 @@ void run_rocksdb_tao() {
         for (int64_t i = 0; i < 50000; i++) {
             uint8_t pfx[9];
             pfx[0] = 'A';
-            encode_be64(pfx + 1, static_cast<uint64_t>((i * 7919LL) % kTaoUsers));
+            encode_be64(pfx + 1, static_cast<uint64_t>((i * 7919LL) % kGraphNodes));
             rocksdb::Slice ps(reinterpret_cast<const char *>(pfx), sizeof(pfx));
             int got = 0;
             for (it->Seek(ps); got < 10 && it->Valid() && it->key().starts_with(ps); it->Next(), got++) {
@@ -1221,20 +1221,20 @@ void run_rocksdb_tao() {
         delete it;
     }
     double t2_ms = now_ms() - t0;
-    assert_chk("RocksDB TAO", "T2", chk2, kChkT2);
+    assert_chk("RocksDB Graph", "T2", chk2, kChkT2);
 
     int64_t chk3 = 0;
     t0 = now_ms();
     for (int64_t i = 0; i < 200000; i++) {
         uint8_t ck[9];
         ck[0] = 'C';
-        encode_be64(ck + 1, static_cast<uint64_t>((i * 7919LL) % kTaoUsers));
+        encode_be64(ck + 1, static_cast<uint64_t>((i * 7919LL) % kGraphNodes));
         if (db->Get(ro, rocksdb::Slice(reinterpret_cast<const char *>(ck), sizeof(ck)), &val_buf).ok()) {
             chk3 += *reinterpret_cast<const int64_t *>(val_buf.data());
         }
     }
     double t3_ms = now_ms() - t0;
-    assert_chk("RocksDB TAO", "T3", chk3, kChkT3);
+    assert_chk("RocksDB Graph", "T3", chk3, kChkT3);
 
     int64_t chk4 = 0;
     {
@@ -1243,7 +1243,7 @@ void run_rocksdb_tao() {
         for (int64_t i = 0; i < 5000; i++) {
             uint8_t pfx[9];
             pfx[0] = 'A';
-            encode_be64(pfx + 1, static_cast<uint64_t>((i * 313LL) % kTaoUsers));
+            encode_be64(pfx + 1, static_cast<uint64_t>((i * 313LL) % kGraphNodes));
             rocksdb::Slice ps(reinterpret_cast<const char *>(pfx), sizeof(pfx));
             int64_t h1[5];
             int n1 = 0;
@@ -1262,13 +1262,13 @@ void run_rocksdb_tao() {
         delete it;
     }
     double t4_ms = now_ms() - t0;
-    assert_chk("RocksDB TAO", "T4", chk4, kChkT4);
+    assert_chk("RocksDB Graph", "T4", chk4, kChkT4);
 
     delete db;
 
     std::printf(
         "%-26s | T0=%.2f | T1=%.2f | T2=%.2f | T3=%.2f | T4=%.2f\n",
-        "RocksDB 9.7.3 TAO", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
+        "RocksDB 9.7.3 Graph", load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
 }
 
 #endif  // HAVE_ROCKSDB
@@ -1791,14 +1791,14 @@ void run_valkey_suite() {
         "%-26s | W1=%.2f | W2=- | W3=- | W4a=- | W4b=%.2f\n",
         "Valkey 8.0.1 (1-RTT)", w1_rtt_ms, w4b_rtt_ms);
 
-    // ---- W7 TAO Social Graph on Valkey (HGET / ZREVRANGE / ZCARD pipelined) ----
+    // ---- W7 AlienGraph Entity-Link Graph on Valkey (HGET / ZREVRANGE / ZCARD pipelined) ----
     const char *flush = "*1\r\n$7\r\nFLUSHDB\r\n";
     cli.send_all(flush, std::strlen(flush));
     cli.expect_simple_or_int();
 
     t0 = now_ms();
-    for (int64_t base = 0; base < kTaoUsers; base += 100) {
-        int64_t end = (base + 100 < kTaoUsers) ? (base + 100) : kTaoUsers;
+    for (int64_t base = 0; base < kGraphNodes; base += 100) {
+        int64_t end = (base + 100 < kGraphNodes) ? (base + 100) : kGraphNodes;
         pbuf.clear();
         for (int64_t u = base; u < end; u++) {
             pbuf.append("*4\r\n$4\r\nHSET\r\n$3\r\nobj\r\n");
@@ -1810,8 +1810,8 @@ void run_valkey_suite() {
             int alen = std::snprintf(akey, sizeof(akey), "adj:%" PRId64, u);
             pbuf.append("*42\r\n$4\r\nZADD\r\n");
             append_resp_arg(pbuf, akey, static_cast<size_t>(alen));
-            for (int64_t deg = 0; deg < kTaoDeg; deg++) {
-                int64_t v = (u + 1 + deg * 37LL) % kTaoUsers;
+            for (int64_t deg = 0; deg < kGraphDeg; deg++) {
+                int64_t v = (u + 1 + deg * 37LL) % kGraphNodes;
                 int64_t ts = 1000000LL + u * 31LL + deg * 17LL;
                 append_resp_i64(pbuf, ts);
                 append_resp_i64(pbuf, v);
@@ -1823,7 +1823,7 @@ void run_valkey_suite() {
             cli.expect_simple_or_int();
         }
     }
-    double tao_load_ms = now_ms() - t0;
+    double graph_load_ms = now_ms() - t0;
 
     // T1: 200k HGET obj <u> (pipelined)
     int64_t chk1 = 0;
@@ -1833,13 +1833,13 @@ void run_valkey_suite() {
         pbuf.clear();
         for (int64_t i = base; i < end; i++) {
             pbuf.append("*3\r\n$4\r\nHGET\r\n$3\r\nobj\r\n");
-            append_resp_i64(pbuf, (i * 2654435761LL) % kTaoUsers);
+            append_resp_i64(pbuf, (i * 2654435761LL) % kGraphNodes);
         }
         cli.send_all(pbuf.data(), pbuf.size());
         for (int64_t i = base; i < end; i++) chk1 += cli.read_bulk_i64();
     }
     double t1_ms = now_ms() - t0;
-    assert_chk("Valkey TAO", "T1", chk1, kChkT1);
+    assert_chk("Valkey Graph", "T1", chk1, kChkT1);
 
     // T2: 50k ZREVRANGE adj:<u> 0 9 (pipelined)
     int64_t chk2 = 0;
@@ -1850,7 +1850,7 @@ void run_valkey_suite() {
         pbuf.clear();
         for (int64_t i = base; i < end; i++) {
             char akey[32];
-            int64_t u = (i * 7919LL) % kTaoUsers;
+            int64_t u = (i * 7919LL) % kGraphNodes;
             int alen = std::snprintf(akey, sizeof(akey), "adj:%" PRId64, u);
             pbuf.append("*4\r\n$9\r\nZREVRANGE\r\n");
             append_resp_arg(pbuf, akey, static_cast<size_t>(alen));
@@ -1863,7 +1863,7 @@ void run_valkey_suite() {
         }
     }
     double t2_ms = now_ms() - t0;
-    assert_chk("Valkey TAO", "T2", chk2, kChkT2);
+    assert_chk("Valkey Graph", "T2", chk2, kChkT2);
 
     // T3: 200k ZCARD adj:<u> (pipelined)
     int64_t chk3 = 0;
@@ -1873,7 +1873,7 @@ void run_valkey_suite() {
         pbuf.clear();
         for (int64_t i = base; i < end; i++) {
             char akey[32];
-            int64_t u = (i * 7919LL) % kTaoUsers;
+            int64_t u = (i * 7919LL) % kGraphNodes;
             int alen = std::snprintf(akey, sizeof(akey), "adj:%" PRId64, u);
             pbuf.append("*2\r\n$5\r\nZCARD\r\n");
             append_resp_arg(pbuf, akey, static_cast<size_t>(alen));
@@ -1882,9 +1882,9 @@ void run_valkey_suite() {
         for (int64_t i = base; i < end; i++) chk3 += cli.read_int_reply();
     }
     double t3_ms = now_ms() - t0;
-    assert_chk("Valkey TAO", "T3", chk3, kChkT3);
+    assert_chk("Valkey Graph", "T3", chk3, kChkT3);
 
-    // T4: 5k 2-hop FoF (pipelined in batches of 100 roots: hop1 then hop2)
+    // T4: 5k 2-hop traversal (pipelined in batches of 100 roots: hop1 then hop2)
     int64_t chk4 = 0;
     std::vector<int64_t> hop1_all;
     hop1_all.reserve(500);
@@ -1894,7 +1894,7 @@ void run_valkey_suite() {
         pbuf.clear();
         for (int64_t i = base; i < end; i++) {
             char akey[32];
-            int64_t u = (i * 313LL) % kTaoUsers;
+            int64_t u = (i * 313LL) % kGraphNodes;
             int alen = std::snprintf(akey, sizeof(akey), "adj:%" PRId64, u);
             pbuf.append("*4\r\n$9\r\nZREVRANGE\r\n");
             append_resp_arg(pbuf, akey, static_cast<size_t>(alen));
@@ -1921,11 +1921,11 @@ void run_valkey_suite() {
         }
     }
     double t4_ms = now_ms() - t0;
-    assert_chk("Valkey TAO", "T4", chk4, kChkT4);
+    assert_chk("Valkey Graph", "T4", chk4, kChkT4);
 
     std::printf(
         "%-26s | T0=%.2f | T1=%.2f | T2=%.2f | T3=%.2f | T4=%.2f\n",
-        "Valkey 8.0.1 TAO (pipe)", tao_load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
+        "Valkey 8.0.1 Graph (pipe)", graph_load_ms, t1_ms, t2_ms, t3_ms, t4_ms);
 }
 
 #endif  // HAVE_VALKEY
@@ -1952,28 +1952,28 @@ int main(int argc, char **argv) {
                             "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;");
         run_sqlite_accounts("SQLite3 WAL sync=NORMAL", dir.path() + "/sq_norm.db",
                             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-        run_sqlite_tao();
+        run_sqlite_graph();
     }
 #endif
 
 #ifdef HAVE_LMDB
     if (want("lmdb")) {
         run_lmdb_accounts();
-        run_lmdb_tao();
+        run_lmdb_graph();
     }
 #endif
 
 #ifdef HAVE_DUCKDB
     if (want("duckdb")) {
         run_duckdb_accounts();
-        run_duckdb_tao();
+        run_duckdb_graph();
     }
 #endif
 
 #ifdef HAVE_ROCKSDB
     if (want("rocksdb")) {
         run_rocksdb_accounts();
-        run_rocksdb_tao();
+        run_rocksdb_graph();
     }
 #endif
 

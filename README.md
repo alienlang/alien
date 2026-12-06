@@ -518,20 +518,20 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
-## AlienDB: Embedded, Distributed ACR & Unified Social-Graph Database (`exp.db`)
+## AlienDB: Embedded, Distributed ACR & Unified Entity-Link Graph Database (`exp.db`)
 
-**AlienDB (`exp.db`)** is an opt-in, pure-by-default, formally verified database ([`lib/exp/db/`](lib/exp/db/), 15 modules) built directly on Alien's type system, hygienic macros, Lean 4 verifier, and ACR green-actor runtime. One immutable core (`DbSnap`) serves embedded mobile/desktop `--lib` workloads, multi-shard distributed ACR clusters, 3-process TCP Raft consensus with Tier 2 `fdatasync` WAL, PostgreSQL v3.0 Extended Query wire clients, and a unified **TAO social graph + 2-tier Leader/Follower cache** ([AlienDB User Guide](docs/ALIEN-DB-GUIDE.md) · [Design Spec](docs/ALIEN-DB-DESIGN.md)).
+**AlienDB (`exp.db`)** is an opt-in, pure-by-default, formally verified database ([`lib/exp/db/`](lib/exp/db/), 15 modules) built directly on Alien's type system, hygienic macros, Lean 4 verifier, and ACR green-actor runtime. One immutable core (`DbSnap`) serves embedded mobile/desktop `--lib` workloads, multi-shard distributed ACR clusters, 3-process TCP Raft consensus with Tier 2 `fdatasync` WAL, PostgreSQL v3.0 Extended Query wire clients, and a unified **AlienGraph typed entity-link graph + 2-tier Leader/Follower cache** ([AlienDB User Guide](docs/ALIEN-DB-GUIDE.md) · [Design Spec](docs/ALIEN-DB-DESIGN.md)).
 
-- **Native performance across 7 databases:** Beats SQLite3, LMDB, DuckDB, RocksDB, LevelDB, and Valkey/Redis across PK lookups (**8.3x vs LMDB, 12.9x vs SQLite3**), secondary indexes (**5.7x–12.8x**), 1M-row SIMD columnar scans (**7.7x vs DuckDB, 31.1x vs SQLite3**), 50k bulk ingest (**2.4x–4.7x**), buffered group-commit WAL (**2.34 ms** vs LevelDB 3.47 ms & RocksDB 4.37 ms), and all 5 TAO social-graph workloads (**4.1x–13.5x vs LMDB, 8.2x–48.3x vs SQLite3**).
+- **Native performance across 7 databases:** Beats SQLite3, LMDB, DuckDB, RocksDB, LevelDB, and Valkey/Redis across PK lookups (**8.3x vs LMDB, 12.9x vs SQLite3**), secondary indexes (**5.7x–12.8x**), 1M-row SIMD columnar scans (**7.7x vs DuckDB, 31.1x vs SQLite3**), 50k bulk ingest (**2.4x–4.7x**), buffered group-commit WAL (**2.34 ms** vs LevelDB 3.47 ms & RocksDB 4.37 ms), and all 5 AlienGraph entity-link workloads (**4.1x–13.5x vs LMDB, 8.2x–48.3x vs SQLite3**).
 - **Verified & crash-hardened:** **10** mechanically extracted Lean 4 contracts (`--verify-native` / `--verify`, 215 VCs, `0 sorry`) + **38** Wave-56 sealed Lean 4 safety theorems (`bench/verify/db/AlienDbSafety.lean`, `0 sorry`), **100** deterministic `ChaosDisk` crash seeds, **1,400+** differential fuzz seeds (`tests/db/fuzz_db_test.aln`), and a live **3-process `SIGKILL` TCP Raft failover test** (~327 ms election, ~78 ms catch-up).
 - **Zero-ETL & SQL interoperability:** Compiles schemas and queries to native HAMT/B+Tree/SIMD loops *and* renders parameterized PostgreSQL/SQLite SQL (`sql_render.aln`), serves `exp.sql` compatibility (`sql_compat.aln`) and live PostgreSQL v3.0 Extended Query + First-Committer-Wins SI transactions (`acr_pg_srv.aln`), and cross-compiles to Linux, macOS, iOS, and Android via `--lib`.
 
-**Typed Schema, Verified Transaction, SIMD Query, TAO Graph & SQL Rendering** (one pure `--caps none` source):
+**Typed Schema, Verified Transaction, SIMD Query, AlienGraph & SQL Rendering** (one pure `--caps none` source):
 
 ```lisp
 (import exp.db.dsl :as dsl)
 (import exp.db.sql_render :as sr)
-(import exp.db.tao :as tao)
+(import exp.db.graph :as gr)
 
 ;; Compile-time typed table + PK lookup + 4x-unrolled SIMD filtered-SUM scan + SQL ASTs
 (dsl/deftable Account 1 "account"
@@ -549,17 +549,17 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
                 (= (+ (tuple-get result 0) (tuple-get result 1)) (+ src dst)))
   (tuple (- src amt) (+ dst amt)))
 
-;; Unified TAO social graph (packed cache-line B+Tree: O(1) count, fast time-ordered range, atomic inverses)
-(let* ((g0 (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend))
-       (g1 (tao/tao-assoc-add (tao/tao-obj-add (tao/tao-obj-add g0 1 'user "alice") 2 'user "bob")
-                              1 'friend 2 1700000001 "close"))
+;; Unified AlienGraph (packed cache-line B+Tree: O(1) count, fast time-ordered range, atomic inverses)
+(let* ((g0 (gr/graph-register-inverse (gr/graph-empty) 'peer 'peer))
+       (g1 (gr/graph-edge-add (gr/graph-obj-add (gr/graph-obj-add g0 1 'service "gateway") 2 'service "router")
+                              1 'peer 2 1700000001 "primary"))
        (sql-pg (sr/db-render-query (sr/DialectPostgres) (q-sum-rich-ast 500))))
-  (tuple (tao/tao-assoc-count g1 1 'friend) (tao/tao-assoc-range g1 1 'friend 0 10) sql-pg))
+  (tuple (gr/graph-edge-count g1 1 'peer) (gr/graph-edge-range g1 1 'peer 0 10) sql-pg))
 ```
 
 **Head-to-Head Benchmarks (3-run median, ms; bit-exact verified checksums across all engines):**
 
-| Engine | W1: 500k PK | W2: 50k Idx | W3: 1M Agg | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / WAL) | TAO Load / `obj` / `rng` / `cnt` / FoF |
+| Engine | W1: 500k PK | W2: 50k Idx | W3: 1M Agg | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / WAL) | Graph Load / `obj` / `rng` / `cnt` / 2-hop |
 |---|---:|---:|---:|---:|---:|---:|
 | **AlienDB `-O2`** | **17.48** | **5.55** | **1.03** col | **10.98** | **0.55** / **4.16** (**2.34** gc100) | **24.4 / 3.28 / 6.88 / 4.97 / 2.44** |
 | **LMDB 0.9.33** | 145.14 | 31.86 | 5.53 | 29.02 | -- / 12.67 (`NOSYNC`) | 56.7 / 44.2 / 28.5 / 42.2 / 13.9 |
@@ -570,9 +570,9 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 | **DuckDB 1.1.3** | 65,937.55 | 6,606.99 | 7.96 | 26.15 | 523.15 | 48.8 / 26,362 / 21,762 / 59,557 / 13,139 |
 
 - **Tier 2 real `fdatasync` group-commit (`W4b`, batch=50):** **30.0 ms** (66,500 power-loss-durable txns/s). **8-shard ACR (`W5`, 160k reads):** **0.36 ms** (~180x vs 8-file SQLite3 pthreads).
-- **Real mobile hardware (`--lib` / static AArch64):** On **Apple M4 Pro** (same-process C-ABI vs Apple `-lsqlite3`), AlienDB runs `W1` in **13.01 ms** vs 158.26 ms (**12.2x**), `W2` in **11.13 ms** vs 29.73 ms (**2.7x**), `W3` in **0.62 ms** vs 20.23 ms (**32.6x**), and `W7` TAO in **16.95 ms**. On **Android 15 AArch64**, AlienDB runs `W3` in **0.98 ms**, Tier 2 `fdatasync` `W4b` in **6.01 ms** (**4.40 ms** gc50), and TAO `obj_get` / `assoc_range` / 2-hop FoF in **3.53 / 13.60 / 3.79 ms**.
+- **Real mobile hardware (`--lib` / static AArch64):** On **Apple M4 Pro** (same-process C-ABI vs Apple `-lsqlite3`), AlienDB runs `W1` in **13.01 ms** vs 158.26 ms (**12.2x**), `W2` in **11.13 ms** vs 29.73 ms (**2.7x**), `W3` in **0.62 ms** vs 20.23 ms (**32.6x**), and `W7` AlienGraph in **16.95 ms**. On **Android 15 AArch64**, AlienDB runs `W3` in **0.98 ms**, Tier 2 `fdatasync` `W4b` in **6.01 ms** (**4.40 ms** gc50), and AlienGraph `obj_get` / `edge_range` / 2-hop in **3.53 / 13.60 / 3.79 ms**.
 
-**Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** ([60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [DSL & SI](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-expdbdsl) · [Tier 2 WAL](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal) · [TAO Social Graph](docs/ALIEN-DB-GUIDE.md#6-unified-tao-social-graph--2-tier-acr-cache-expdbtao-expdbtao_acr) · [3-Process TCP Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp) · [PG v3 Wire](docs/ALIEN-DB-GUIDE.md#8-sql-rendering-sql-compatibility--postgresql-v30-wire-server) · [Mobile `--lib`](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) · [Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)) and **[AlienDB Design Specification](docs/ALIEN-DB-DESIGN.md)**.
+**Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** ([60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [DSL & SI](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-expdbdsl) · [Tier 2 WAL](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal) · [AlienGraph](docs/ALIEN-DB-GUIDE.md#6-unified-aliengraph--2-tier-acr-cache-expdbgraph-expdbgraph_acr) · [3-Process TCP Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp) · [PG v3 Wire](docs/ALIEN-DB-GUIDE.md#8-sql-rendering-sql-compatibility--postgresql-v30-wire-server) · [Mobile `--lib`](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) · [Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)) and **[AlienDB Design Specification](docs/ALIEN-DB-DESIGN.md)**.
 
 ---
 
@@ -795,7 +795,7 @@ For full 7-language steady-state, 6-language concurrency, Alien-ML, verification
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `trait`/`impl`, `int`/`num`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
-| **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Opt-in verified embedded, distributed ACR, and unified TAO social-graph database (`lib/exp/db/`): DSL macros, MVCC/FCW SI, packed B+Tree, SIMD `ColSegment`, Tier 2 `fdatasync` WAL, 3-process TCP Raft, PG v3 Extended Query server, `--lib` mobile C-ABI, 48 Lean 4 theorems, and 7-DB benchmarks ([Design Spec](docs/ALIEN-DB-DESIGN.md)) |
+| **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Opt-in verified embedded, distributed ACR, and unified AlienGraph entity-link database (`lib/exp/db/`): DSL macros, MVCC/FCW SI, packed B+Tree, SIMD `ColSegment`, Tier 2 `fdatasync` WAL, 3-process TCP Raft, PG v3 Extended Query server, `--lib` mobile C-ABI, 48 Lean 4 theorems, and 7-DB benchmarks ([Design Spec](docs/ALIEN-DB-DESIGN.md)) |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md), [CPU ANN](docs/ML-ANN.md)) |
 | **[Alien-Mobile (`exp.mobile`)](docs/EXP-MOBILE.md)** | Opt-in cross-platform native iOS UIKit & Android View UI engine (`lib/exp/mobile/`, `ext/mobile/`): checked pure frontend, verified `AMBC v1` hot-reload VM & freestanding AOT C11 (`ios-arm64`, `android-arm64`, `wasm32`), `<1 MiB` widget slab, and 50 FPS live-device [`AlienPic`](examples/mobile/alienpic.aln) showcase ([Examples & CLI](examples/mobile/README.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |

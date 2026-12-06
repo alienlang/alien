@@ -30,7 +30,7 @@ extern const char *alien_last_error(void);
 
 extern int64_t alndb_bench_pk_500k(int64_t n_rows, int64_t n_lookups);
 extern int64_t alndb_bench_idx_50k(int64_t n_rows, int64_t n_queries);
-extern int64_t alndb_bench_tao_200k(int64_t n_users, int64_t n_edges);
+extern int64_t alndb_bench_graph_200k(int64_t n_nodes, int64_t n_edges);
 extern int64_t alndb_wal_crc32c(int64_t len);
 extern int64_t alndb_validate_transfer(int64_t src_bal, int64_t dst_bal, int64_t amount);
 extern int64_t alndb_query_sum_ge(int64_t n_rows, int64_t threshold);
@@ -190,11 +190,11 @@ int main(void) {
     bv = alndb_bench_idx_50k(0, 10);    check_alien_err("idx(0,10)");
     if (bv != 0) { fprintf(stderr, "FAIL: bad-input idx\n"); cleanup_and_exit(1); }
 
-    bv = alndb_bench_tao_200k(0, 10);   check_alien_err("tao(0,10)");
-    if (bv != 0) { fprintf(stderr, "FAIL: bad-input tao\n"); cleanup_and_exit(1); }
+    bv = alndb_bench_graph_200k(0, 10);   check_alien_err("graph(0,10)");
+    if (bv != 0) { fprintf(stderr, "FAIL: bad-input graph\n"); cleanup_and_exit(1); }
 
-    bv = alndb_bench_tao_200k(-5, 10);  check_alien_err("tao(-5,10)");
-    if (bv != 0) { fprintf(stderr, "FAIL: bad-input tao neg\n"); cleanup_and_exit(1); }
+    bv = alndb_bench_graph_200k(-5, 10);  check_alien_err("graph(-5,10)");
+    if (bv != 0) { fprintf(stderr, "FAIL: bad-input graph neg\n"); cleanup_and_exit(1); }
 
     bv = alndb_wal_crc32c(-1);          check_alien_err("crc(-1)");
     if (bv != 0) { fprintf(stderr, "FAIL: bad-input crc neg\n"); cleanup_and_exit(1); }
@@ -305,17 +305,17 @@ int main(void) {
     }
     printf("  Checksums match: OK\n\n");
 
-    /* ---- W7: TAO social graph ---- */
-    printf("--- W7: TAO 10k users, 200k edges ---\n");
+    /* ---- W7: AlienGraph entity-link graph ---- */
+    printf("--- W7: AlienGraph 10k nodes, 200k edges ---\n");
 
     t0 = now_ms();
-    int64_t alien_tao = alndb_bench_tao_200k(10000, 200000);
-    double alien_tao_ms = now_ms() - t0;
-    check_alien_err("W7 tao");
+    int64_t alien_graph = alndb_bench_graph_200k(10000, 200000);
+    double alien_graph_ms = now_ms() - t0;
+    check_alien_err("W7 graph");
 
-    printf("  AlienDB TAO: %7.2f ms  checksum=%lld\n", alien_tao_ms, (long long)alien_tao);
-    if (alien_tao == 0) {
-        fprintf(stderr, "FAIL: W7 TAO checksum is zero\n");
+    printf("  AlienDB AlienGraph: %7.2f ms  checksum=%lld\n", alien_graph_ms, (long long)alien_graph);
+    if (alien_graph == 0) {
+        fprintf(stderr, "FAIL: W7 AlienGraph checksum is zero\n");
         cleanup_and_exit(1);
     }
     printf("  Checksum non-zero: OK\n\n");
