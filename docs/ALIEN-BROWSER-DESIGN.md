@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-browser-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-browser-icon.svg">
+    <img src="assets/alien-browser-icon.svg" alt="AlienBrowser icon" width="44">
+  </picture>
+</p>
+
 # AlienBrowser: Capability-Isolated, Formally-Validated Browser for AlienOS
 
 - **Status**: Approved v3.2 (Unanimous APPROVE across three independent adversarial reviewers after five review rounds)
