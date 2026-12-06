@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 114 fns, 14 structs | 56 effectful]
+% [Alien pure view (erlang) | 115 fns, 14 structs | 56 effectful]
 % effects: spawn=3
 -module(acr_raft).
--export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
+-export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_role_of/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
 -export_type([raftcommand/0]).
 
 %% A Raft log record carrying its originating term, absolute index, and state-machine command.
@@ -26,6 +26,9 @@
 %% Transport router state: replica pids, partition labels, liveness, discovery table, cached leader, and chaos.
 -record(raftrouterst, {n, nodes, groups, alive, terms, roles, cached_leader, next_ref, drop_every, dup_every, reorder_every, counter, held_from, held_to, held, stat_fwd, stat_drop, stat_dup, stat_reord}).
 
+%% Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
+%% -type raftrole() :: follower | candidate | leader.
+
 %% Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
 -type raftcommand() :: {atom(), string(), string(), string()}.
 
@@ -48,7 +51,7 @@
 %% -type rafttickmsg() :: {tickstop}.
 
 %% Messages accepted by the transport router (peer RPC forwarding, discovery, and test controls).
-%% -type raftroutermsg() :: {routerattach, #{integer() => pid()}} | {routerrpc, integer(), integer(), raftrpc()} | {routerrole, integer(), integer(), atom()} | {routernewref, pid()} | {routerclient, pid(), integer(), integer(), raftclientreq()} | {routerinspect, pid(), integer(), integer()} | {routerleader, pid(), integer()} | {routerpartition, pid(), integer(), list(integer()), list(integer())} | {routerheal, pid(), integer()} | {routeralive, pid(), integer(), integer(), boolean()} | {routersnapshot, pid(), integer()} | {routerchaos, pid(), integer(), integer(), integer(), integer()} | {routerstats, pid(), integer()} | {routerstop, pid(), integer()}.
+%% -type raftroutermsg() :: {routerattach, #{integer() => pid()}} | {routerrpc, integer(), integer(), raftrpc()} | {routerrole, integer(), integer(), raftrole()} | {routernewref, pid()} | {routerclient, pid(), integer(), integer(), raftclientreq()} | {routerinspect, pid(), integer(), integer()} | {routerleader, pid(), integer()} | {routerpartition, pid(), integer(), list(integer()), list(integer())} | {routerheal, pid(), integer()} | {routeralive, pid(), integer(), integer(), boolean()} | {routersnapshot, pid(), integer()} | {routerchaos, pid(), integer(), integer(), integer(), integer()} | {routerstats, pid(), integer()} | {routerstop, pid(), integer()}.
 
 % module acr_raft
 
@@ -388,9 +391,22 @@ list_last_entry(Entries) ->
         end
     end.
 
+%% Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+%% unknown role.
+% -spec raft_role_of(atom()) -> raftrole().
+raft_role_of(Role) ->
+    case Role of
+        follower -> follower;
+        candidate -> candidate;
+        leader -> leader;
+        _ -> error(("raft: unknown role: " ++ al_str(Role)))
+    end.
+
 %% Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
+%% role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
 % -spec raft_make_node(integer(), integer(), atom(), integer() | nil, list(raftlogentry()), integer(), integer(), integer()) -> raftnodestate().
-raft_make_node(Id, Term, Role, VotedFor, Entries, CommitIndex, SnapIdx, SnapTerm) ->
+raft_make_node(Id, Term, Role0, VotedFor, Entries, CommitIndex, SnapIdx, SnapTerm) ->
+    Role = raft_role_of(Role0),
     Last = list_last_entry(Entries),
     LastIndex = case (Last =:= nil orelse Last =:= []) of
         true -> SnapIdx;
@@ -1406,12 +1422,13 @@ node_restart(Rt) ->
 node_tick(Rt) ->
     St = raftnodert_st(Rt),
     Idle = al_wrap((raftnodert_idle(Rt) + 1)),
-    case (raftnodestate_role(St) =:= leader) of
-        true -> leader_round(Rt);
-        false -> case (Idle >= election_ticks(St, raftnodert_n(Rt))) of
+    case raftnodestate_role(St) of
+        leader -> leader_round(Rt);
+        AlCase_1 when AlCase_1 =:= follower; AlCase_1 =:= candidate -> case (Idle >= election_ticks(St, raftnodert_n(Rt))) of
             true -> start_election(raftnodert_with_idle(Rt, 0));
             false -> raftnodert_with_idle(Rt, Idle)
-        end
+        end;
+        _ -> nil
     end.
 
 %% Stop the private ticker actor, if one was started.
@@ -2113,6 +2130,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_null(nil) -> true;
 al_null([]) -> true;

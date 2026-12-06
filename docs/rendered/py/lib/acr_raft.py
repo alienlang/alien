@@ -1,7 +1,8 @@
-# [Alien pure view (python) | 114 fns, 14 structs | 56 effectful]
+# [Alien pure view (python) | 115 fns, 14 structs | 56 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Literal
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -42,7 +43,10 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_raft
 
-# export: raftcommand, raftlogentry, raftnodestate, raftcluster, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+# export: raftcommand, raftlogentry, raftnodestate, raftcluster, raftrole, make-raftlogentry, make-raftnodestate, raftlogentry-term, raftlogentry-index, raftlogentry-cmd, raftnodestate-id, raftnodestate-term, raftnodestate-role, raftnodestate-voted-for, raftnodestate-log, raftnodestate-last-index, raftnodestate-last-term, raftnodestate-commit-index, raftnodestate-last-applied, raftnodestate-snapshot-index, raftnodestate-snapshot-term, raftnodestate-snapshot-kv, raftnodestate-kv, raftnodestate-next-index, raftnodestate-match-index, raftnodestate-alive, raft-role-of, raft-majority, raft-log-up-to-date, raft-term-at, raft-log-length, raft-log-entries, raft-make-node, raft-request-vote, raft-handle-vote-reply, raft-become-leader, raft-client-append, raft-append-entries, raft-handle-append-reply, raft-advance-commit, raft-install-snapshot, raft-handle-snapshot-reply, raft-compact-log, raft-apply-committed, raft-read-ready, raft-cluster-start, raft-kv-put, raft-kv-get, raft-kv-del, raft-kv-cas, raft-kv-put-on, raft-kv-get-on, raft-kv-del-on, raft-kv-cas-on, raft-partition, raft-heal, raft-kill-node, raft-restart-node, raft-set-chaos, raft-chaos-stats, raft-leader, raft-await-leader, raft-node-state, raft-snapshot, raft-cluster-stop
+
+# Raft server role (section 5.1); a closed union so role dispatch is exhaustive and typo-proof.
+type AcrRaft__RaftRole = Literal["follower", "candidate", "leader"]
 
 # Fixed-shape command tuple storing tag, key, expected/current value, and replacement value.
 type AcrRaft__RaftCommand = tuple[str, str, str, str]
@@ -60,7 +64,7 @@ class AcrRaft__RaftLogEntry:
 class AcrRaft__RaftNodeState:
     id: int
     term: int
-    role: str
+    role: AcrRaft__RaftRole
     voted_for: int | None
     log: dict[int, AcrRaft__RaftLogEntry]
     last_index: int
@@ -235,7 +239,7 @@ class AcrRaft__RouterRpc:
 class AcrRaft__RouterRole:
     id: int
     term: int
-    role: str
+    role: AcrRaft__RaftRole
 
 @dataclass(frozen=True)
 class AcrRaft__RouterNewRef:
@@ -348,7 +352,7 @@ class AcrRaft__RaftRouterSt:
     groups: dict[int, int]
     alive: dict[int, bool]
     terms: dict[int, int]
-    roles: dict[int, str]
+    roles: dict[int, AcrRaft__RaftRole]
     cached_leader: int
     next_ref: int
     drop_every: int
@@ -510,8 +514,23 @@ def acr_raft__list_last_entry(entries: list[AcrRaft__RaftLogEntry]) -> AcrRaft__
     else:
         return acr_raft__list_last_entry(tail(entries))
 
+# Narrow a caller-supplied role symbol into RaftRole (e.g. before make-raftnodestate), aborting on an
+# unknown role.
+def acr_raft__raft_role_of(role: str) -> AcrRaft__RaftRole:
+    __xar_case_k = role
+    if al_equal(__xar_case_k, sym("follower")):
+        return sym("follower")
+    elif al_equal(__xar_case_k, sym("candidate")):
+        return sym("candidate")
+    elif al_equal(__xar_case_k, sym("leader")):
+        return sym("leader")
+    else:
+        raise RuntimeError(("raft: unknown role: " + str(role)))
+
 # Build a replica from a chronological entry list (unit tests); kv is rebuilt by applying commits.
-def acr_raft__raft_make_node(id: int, term: int, role: str, voted_for: int | None, entries: list[AcrRaft__RaftLogEntry], commit_index: int, snap_idx: int, snap_term: int) -> AcrRaft__RaftNodeState:
+# role stays a plain sym for existing callers and is narrowed (unknown roles abort) here.
+def acr_raft__raft_make_node(id: int, term: int, role0: str, voted_for: int | None, entries: list[AcrRaft__RaftLogEntry], commit_index: int, snap_idx: int, snap_term: int) -> AcrRaft__RaftNodeState:
+    role = acr_raft__raft_role_of(role0)
     last = acr_raft__list_last_entry(entries)
     last_index = (snap_idx if (last is None) else acr_raft__raftlogentry_index(last))
     last_term = (snap_term if (last is None) else acr_raft__raftlogentry_term(last))
@@ -1435,12 +1454,16 @@ def acr_raft__node_restart(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
 def acr_raft__node_tick(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
     st = acr_raft__raftnodert_st(rt)
     idle = al_wrap((acr_raft__raftnodert_idle(rt) + 1))
-    if al_eq(acr_raft__raftnodestate_role(st), sym("leader")):
+    __xar_case_k = acr_raft__raftnodestate_role(st)
+    if al_equal(__xar_case_k, sym("leader")):
         return acr_raft__leader_round(rt)
-    elif (idle >= acr_raft__election_ticks(st, acr_raft__raftnodert_n(rt))):
-        return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt, 0))
+    elif al_equal(__xar_case_k, sym("follower")) or al_equal(__xar_case_k, sym("candidate")):
+        if (idle >= acr_raft__election_ticks(st, acr_raft__raftnodert_n(rt))):
+            return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt, 0))
+        else:
+            return acr_raft__raftnodert_with_idle(rt, idle)
     else:
-        return acr_raft__raftnodert_with_idle(rt, idle)
+        return None
 
 # Stop the private ticker actor, if one was started.
 # local

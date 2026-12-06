@@ -438,7 +438,7 @@
            (wn (qos-head-wait (qosst-nm st) now))
            (wl (qos-head-wait (qosst-lo st) now))
            (share (fx>= (qosst-streak st) (qosst-burst st)))
-           (lower
+           ((lower (? sym))
              (cond
                ((and (fx>= wl 0) (fx>= wl wn)) ':low)
                ((fx>= wn 0) ':normal)
