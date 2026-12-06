@@ -112,19 +112,23 @@
       ((ident-cont-p (at s i)) (ident-simple-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; True when lowercase name collides with SQL reserved keywords.
+  ;; Keywords PostgreSQL, SQLite or exp.sql reserve as identifiers; an unquoted one (a column named to, left or with)
+  ;; breaks the rendered statement and every exp.sql projection in exp.db.sql_compat, so these are always quoted.
+  (def- sql-reserved-words () -> str
+    (cat "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by"
+         "|having|distinct|all|union|exists|between|like|is|into|alter|begin|commit|rollback|insert|update|delete"
+         "|create|drop|check|user|primary|key|values|and|or|not|null|true|false|intersect|except|inner|left|right"
+         "|full|outer|cross|natural|using|escape|when|then|else|unique|references|foreign|constraint|with|cast"
+         "|collate|glob|isnull|notnull|analyse|analyze|any|array|asymmetric|both|column|current_catalog"
+         "|current_date|current_role|current_time|current_timestamp|current_user|deferrable|do|fetch|for|grant"
+         "|initially|lateral|leading|localtime|localtimestamp|only|placing|returning|session_user|some|symmetric"
+         "|system_user|to|trailing|variadic|window|authorization|binary|collation|concurrently|current_schema"
+         "|freeze|ilike|overlaps|similar|tablesample|verbose|add|autoincrement|filter|indexed|nothing|over"
+         "|transaction|"))
+
+  ;; True when a simple lowercase identifier collides with a reserved SQL keyword of any target dialect.
   (def- sql-reserved-p ((low str)) -> bool
-    (or (equal low "select") (equal low "from") (equal low "where") (equal low "table")
-        (equal low "index") (equal low "order") (equal low "group") (equal low "limit")
-        (equal low "offset") (equal low "default") (equal low "desc") (equal low "asc")
-        (equal low "in") (equal low "as") (equal low "set") (equal low "case") (equal low "end")
-        (equal low "join") (equal low "on") (equal low "by") (equal low "having") (equal low "distinct")
-        (equal low "all") (equal low "union") (equal low "exists") (equal low "between") (equal low "like")
-        (equal low "is") (equal low "into") (equal low "alter") (equal low "begin") (equal low "commit")
-        (equal low "rollback") (equal low "insert") (equal low "update") (equal low "delete")
-        (equal low "create") (equal low "drop") (equal low "check") (equal low "user") (equal low "primary")
-        (equal low "key") (equal low "values") (equal low "and") (equal low "or")
-        (equal low "not") (equal low "null") (equal low "true") (equal low "false")))
+    (fx>= (string-find (sql-reserved-words) (cat "|" low "|") 0) 0))
 
   ;; Double any embedded double-quote character inside an identifier string.
   (def- escape-dquotes-loop ((s str) (i i64) (n i64) (acc (list str))) -> str

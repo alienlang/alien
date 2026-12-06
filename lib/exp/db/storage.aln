@@ -244,7 +244,23 @@
                                            ((res/Ok wfd)
                                             (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl wfd lkfd)))))))))))))))))))))))))))))
 
-  ;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem.
+  ;; Adopt epoch new-ep once its MANIFEST rename succeeded: recovery now reads only ckpt/wal.<new-ep>, so the handle
+  ;; must never append to wal.<old-ep> again. A failed dir fsync (Tier 2) or new-WAL open fences the writer instead.
+  (def- ckpt-adopt ((ddb DiskDb) (new-ep i64)) -> DiskDb (!fs !try)
+    (let* ((dir (diskdb-dir ddb))
+           (dmode (diskdb-mode ddb))
+           (old-ep (diskdb-epoch ddb))
+           (sync-ok (match (safe-fsync-dir dir) ((res/Ok _) t) ((res/Err _) nil)))
+           (durable (or sync-ok (match dmode (DurableTier2Sync nil) (_ t))))
+           (wfd-r (open-wal-fd (wal-path dir new-ep)))
+           (wfd (match wfd-r ((res/Ok fd) fd) ((res/Err _) (NO-FD))))
+           (_c (close-wal-fd (diskdb-wal-fd ddb)))
+           (_u (if durable (and (try-unlink (ckpt-path dir old-ep)) (try-unlink (wal-path dir old-ep))) nil))
+           (eng (if (and durable (>= wfd 0)) (diskdb-engine ddb) (fence-engine (diskdb-engine ddb)))))
+      (make-diskdb dir dmode new-ep 36 (diskdb-ckpt-thresh ddb) eng (diskdb-crc-tbl ddb) wfd (diskdb-lock-fd ddb))))
+
+  ;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem. Err means MANIFEST still selects
+  ;; epoch E (the old handle stays valid); after the rename it returns the E+1 handle, fenced if that switch is uncertain.
   (def disk-db-checkpoint ((ddb DiskDb)) -> (res/Result DiskDb dbt/DbErr) (!fs !try)
     (match (diskdb-mode ddb)
       (DurableMemory (res/Ok ddb))
@@ -276,20 +292,7 @@
                           ((res/Ok _)
                            (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
                              ((res/Err e) (res/Err e))
-                             ((res/Ok _)
-                              (match (safe-fsync-dir dir)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok _)
-                                 (match (match dmode (DurableMemory (res/Ok (NO-FD))) (_ (open-wal-fd (wal-path dir new-ep))))
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok new-wfd)
-                                    ;; Close old WAL fd only after new one is open and manifest committed.
-                                    (let* ((_ (close-wal-fd (diskdb-wal-fd ddb)))
-                                           (_1 (try-unlink (ckpt-path dir old-ep)))
-                                           (_2 (try-unlink (wal-path dir old-ep))))
-                                      (res/Ok (make-diskdb dir dmode new-ep 36
-                                                           (diskdb-ckpt-thresh ddb) (diskdb-engine ddb)
-                                                           (diskdb-crc-tbl ddb) new-wfd (diskdb-lock-fd ddb))))))))))))))))))))))))))
+                             ((res/Ok _) (res/Ok (ckpt-adopt ddb new-ep))))))))))))))))))))
 
   ;; Open and recover an existing database, auto-rolling epoch E -> E+1 if a torn tail was discarded.
   (def disk-db-open ((dir str) (max-rows i64) (ckpt-thresh i64))
