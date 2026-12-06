@@ -422,23 +422,23 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
 // local
-function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, nogc: unknown, acc: unknown): unknown {
+function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, nogc: unknown, nhrCtx: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnTdNogc(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc);
+    const res = xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc, nhrCtx);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
+      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, nhrCtx, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
     }
   }
 }
 
-/** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts. */
+/** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts. */
 export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, acc: unknown): unknown {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), acc);
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), acc);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -598,13 +598,30 @@ xa_be_x64_emit_x64_c_main(EntryFnLbl, NurseryBytes) ->
     ],
     xa_append_fast(A1, A2).
 
-%% Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-xa_be_x64_compile_fn_td_nogc(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, Td, NogcFns) ->
+%% Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context.
+xa_be_x64_compile_fn_td_nhr(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, Td, NogcFns, NhrCtx) ->
     WideSite = xa_be_x64_wide_abi_site(Fn),
     case (WideSite =:= nil orelse WideSite =:= []) of
-        true -> xa_be_x64_compile_fn_ra_sv_td(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, nil, Td, NogcFns);
+        true ->
+            xa_be_x64_compile_fn_ra_sv_td_nhr(
+                Fn,
+                FnLblMap,
+                DataMap,
+                Cmod,
+                FastRaP,
+                CheckP,
+                RaTgt,
+                nil,
+                Td,
+                NogcFns,
+                NhrCtx
+            );
         false -> xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " ++ (WideSite ++ (" in " ++ al_str(xa_air_fn_name(Fn))))))
     end.
+
+%% Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+xa_be_x64_compile_fn_td_nogc(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, Td, NogcFns) ->
+    xa_be_x64_compile_fn_td_nhr(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, Td, NogcFns, local).
 
 %% Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
 xa_be_x64_compile_fn_td(Fn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, RaTgt, Td) ->

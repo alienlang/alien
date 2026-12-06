@@ -1013,6 +1013,7 @@ function xaAirRtW1dHelperPart01() {
       sym("->"),
       null,
       [sym("attrs"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
       [
         sym("let*"),
         [

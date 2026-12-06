@@ -352,20 +352,31 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
 # local
-def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, nogc, acc):
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, nogc, nhr_ctx, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_x64_compile_fn_td_nogc(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td, nogc)
+        res = xa_be_x64_compile_fn_td_nhr(
+            head(funcs),
+            fn_lbl_map,
+            data_map,
+            cmod,
+            None,
+            None,
+            ra_tgt,
+            td,
+            nogc,
+            nhr_ctx
+        )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
-            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
 
-# Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+# Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), acc)
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):

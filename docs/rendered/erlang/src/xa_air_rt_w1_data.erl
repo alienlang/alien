@@ -774,6 +774,7 @@ xa_air_rt_w1d_helper_part_01() ->
             '->',
             nil,
             [attrs, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let*',
                 [

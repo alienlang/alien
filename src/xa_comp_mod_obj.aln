@@ -233,16 +233,17 @@
         (if (not (null h2)) (car (cdr h2)) nil)))))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
-(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td nogc acc)
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td nogc nhr-ctx acc)
   (if (null funcs) (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-td-nogc (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td nogc)))
+    (let ((res (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td nogc nhr-ctx)))
       (if (xa-air-err-p res) (error (cdr res))
         (let ((pl (cdr res)))
-          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td nogc
+          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td nogc nhr-ctx
             (cons (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)) acc)))))))
-;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
-  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td (xa-be-x64-compute-nogc-fns funcs) acc))
+  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td
+    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) acc))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 (def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)

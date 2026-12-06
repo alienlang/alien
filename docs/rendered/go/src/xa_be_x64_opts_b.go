@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1219,9 +1219,43 @@ func xaBeX64RcsBanEntryLive(csList any, entryIn any, interf any) any {
 	}
 }
 
+// Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
+// local
+func xaBeX64RcsKeptRawOffs(pairs any, dropOffM any, acc any) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(pairs)
+		return xaBeX64RcsKeptRawOffs(
+			alTail(pairs),
+			dropOffM,
+			func() any { if alHas(dropOffM, alTail(p)) { return acc }; return alCons(p, acc) }(),
+		)
+	}
+}
+
+// Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`.
+// local
+func xaBeX64RcsPatchHdr(xs any, oldHdr any, newHdr any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (alEqual(alHead(xs), []any{18, 5}) &&
+		pairp(alTail(xs)) &&
+		alEqual(nth(1, xs), []any{1, 5, 4}) &&
+		pairp(alTail(alTail(xs))) &&
+		alEqual(nth(2, xs), []any{20, oldHdr})) {
+		return xaRevPrepend(
+			alCons([]any{20, newHdr}, alCons([]any{1, 5, 4}, alCons([]any{18, 5}, acc))),
+			alTail(alTail(alTail(xs))),
+		)
+	} else {
+		return xaBeX64RcsPatchHdr(alTail(xs), oldHdr, newHdr, alCons(alHead(xs), acc))
+	}
+}
+
 // Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-// remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
-// 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+// remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+// header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
 func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, callArityM any) any {
 	if ((ir == nil) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
@@ -1238,7 +1272,8 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 			return ir
 		}
 	} else {
-		sb := xaBeX64RcsBuildSaved(xaBeX64FrSavedRawOffs(fr), nil, map[any]any{}, 0)
+		sraw := xaBeX64FrSavedRawOffs(fr)
+		sb := xaBeX64RcsBuildSaved(sraw, nil, map[any]any{}, 0)
 		csList := nth(0, sb)
 		csOffM := nth(1, sb)
 		csMask := nth(2, sb)
@@ -1277,7 +1312,10 @@ func xaBeX64RemapCalleeSaved(ir any, fr any, cloSelfVids any, hasFpGetP any, cal
 					if (alLen(remapM) == 0) {
 						return ir
 					} else {
-						irRw := xaBeX64RcsRewrite(ir, remapM, dropOffM, nil)
+						irRw0 := xaBeX64RcsRewrite(ir, remapM, dropOffM, nil)
+						oldHdr := xaBeX64NhrHdrTag(sraw)
+						newHdr := func() any { if (oldHdr == 0) { return 0 }; return xaBeX64NhrHdrTag(xaBeX64RcsKeptRawOffs(sraw, dropOffM, nil)) }()
+						irRw := func() any { if (oldHdr == newHdr) { return irRw0 }; return xaBeX64RcsPatchHdr(irRw0, oldHdr, newHdr, nil) }()
 						if ((!alTruthy(hasCall)) &&
 							(alLen(dropOffM) == xaListLen(csList)) &&
 							alTruthy(xaBeX64RcsCanStripFrameP(irRw, nil))) {
@@ -1356,9 +1394,9 @@ func xaBeX64SwPureRw(ins any, allowGsiP any) any {
 	}
 }
 
-// True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking.
+// True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking.
 func xaBeX64SwCsRegP(r any) any {
-	return ((r == 3) || (r == 14) || (r == 15))
+	return ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15))
 }
 
 // True when `r` is a caller-saved GPR (`rax,rcx,rdx,rsi,rdi,r8,r9,r10`, never `rsp`/`rbp`/`r11`/`r12`/`r13`) safe as
@@ -1367,9 +1405,11 @@ func xaBeX64SwCallerSrcP(r any) any {
 	return ((r == 0) || (r == 1) || (r == 2) || (r == 6) || (r == 7) || (r == 8) || (r == 9) || (r == 10))
 }
 
-// Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
+// Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 func xaBeX64SwCsReadsOkP(rmask any, csCopyM any) any {
 	return ((((rmask & 8) == 0) || alHas(csCopyM, 3)) &&
+		(((rmask & 4096) == 0) || alHas(csCopyM, 12)) &&
+		(((rmask & 8192) == 0) || alHas(csCopyM, 13)) &&
 		(((rmask & 16384) == 0) || alHas(csCopyM, 14)) &&
 		(((rmask & 32768) == 0) || alHas(csCopyM, 15)))
 }
@@ -1377,6 +1417,8 @@ func xaBeX64SwCsReadsOkP(rmask any, csCopyM any) any {
 // Verify no callee-saved GPR read by `rmask` maps via `cs-copy-m` to a source register already overwritten in `written`.
 func xaBeX64SwCsSrcsUnclobP(rmask any, csCopyM any, written any) any {
 	return ((((rmask & 8) == 0) || ((written & alWrap(alShl(1, alGet(csCopyM, 3)))) == 0)) &&
+		(((rmask & 4096) == 0) || ((written & alWrap(alShl(1, alGet(csCopyM, 12)))) == 0)) &&
+		(((rmask & 8192) == 0) || ((written & alWrap(alShl(1, alGet(csCopyM, 13)))) == 0)) &&
 		(((rmask & 16384) == 0) || ((written & alWrap(alShl(1, alGet(csCopyM, 14)))) == 0)) &&
 		(((rmask & 32768) == 0) || ((written & alWrap(alShl(1, alGet(csCopyM, 15)))) == 0)))
 }
@@ -1480,10 +1522,7 @@ func xaBeX64SwSplitPro(xs any, phase any, preAcc any, proAcc any, nsp any, spill
 			if ((op == 3) &&
 				(nth(1, ins) == 5) &&
 				(nth(2, ins) < -8) &&
-				alTruthy(func() any {
-					r := nth(3, ins)
-					return ((r == 3) || (r == 14) || (r == 15))
-				}())) {
+				alTruthy(xaBeX64SwCsRegP(nth(3, ins)))) {
 				return xaBeX64SwSplitPro(alTail(xs), 4, preAcc, alCons(ins, proAcc), nsp, spillM)
 			} else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < -8) && alEqual(nth(3, ins), 7)) {
 				return xaBeX64SwSplitPro(alTail(xs), 4, preAcc, alCons(ins, proAcc), nsp, spillM)
@@ -1516,18 +1555,15 @@ func xaBeX64SwSplitPro(xs any, phase any, preAcc any, proAcc any, nsp any, spill
 	}
 }
 
-// Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
+// Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
 func xaBeX64SwParseEpi(xs any, nrest any) any {
 	if (xs == nil) {
 		return nil
-	} else if ((nrest < 3) &&
+	} else if ((nrest < 5) &&
 		(alHead(alHead(xs)) == 2) &&
 		(nth(2, alHead(xs)) == 5) &&
 		(nth(3, alHead(xs)) < 0) &&
-		alTruthy(func() any {
-			r := nth(1, alHead(xs))
-			return ((r == 3) || (r == 14) || (r == 15))
-		}())) {
+		alTruthy(xaBeX64SwCsRegP(nth(1, alHead(xs))))) {
 		return xaBeX64SwParseEpi(alTail(xs), alWrap((nrest + 1)))
 	} else if (alEqual(alHead(xs), []any{1, 4, 5}) &&
 		pairp(alTail(xs)) &&

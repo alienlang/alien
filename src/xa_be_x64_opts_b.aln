@@ -595,9 +595,26 @@
           (put interf cs 65535)
           interf)))))
 
+;; Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
+(def- xa-be-x64-rcs-kept-raw-offs (pairs drop-off-m acc)
+  (if (null pairs)
+    (reverse acc)
+    (let ((p (car pairs)))
+      (xa-be-x64-rcs-kept-raw-offs (cdr pairs) drop-off-m
+        (if (has drop-off-m (cdr p)) acc (cons p acc))))))
+
+;; Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`.
+(def- xa-be-x64-rcs-patch-hdr (xs old-hdr new-hdr acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (equal (car xs) '(18 5)) (pairp (cdr xs)) (equal (nth 1 xs) '(1 5 4))
+          (pairp (cdr (cdr xs))) (equal (nth 2 xs) (list 20 old-hdr)))
+     (xa-rev-prepend (cons (list 20 new-hdr) (cons '(1 5 4) (cons '(18 5) acc))) (cdr (cdr (cdr xs)))))
+    (t (xa-be-x64-rcs-patch-hdr (cdr xs) old-hdr new-hdr (cons (car xs) acc)))))
+
 ;; Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-;; remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
-;; 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+;; remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+;; header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
 (def xa-be-x64-remap-callee-saved (ir fr clo-self-vids has-fp-get-p call-arity-m)
   (cond
     ((or (null ir)
@@ -613,7 +630,8 @@
        (xa-be-x64-rcs-strip-frame ir nil nil)
        ir))
     (t
-     (let* ((sb (xa-be-x64-rcs-build-saved (xa-be-x64-fr-saved-raw-offs fr) nil (map) 0))
+     (let* ((sraw (xa-be-x64-fr-saved-raw-offs fr))
+          (sb (xa-be-x64-rcs-build-saved sraw nil (map) 0))
           (cs-list (nth 0 sb))
           (cs-off-m (nth 1 sb))
           (cs-mask (nth 2 sb))
@@ -642,7 +660,12 @@
                       (drop-off-m (cdr asgn)))
                  (if (fx= (map-len remap-m) 0)
                    ir
-                   (let ((ir-rw (xa-be-x64-rcs-rewrite ir remap-m drop-off-m nil)))
+                   (let* ((ir-rw0 (xa-be-x64-rcs-rewrite ir remap-m drop-off-m nil))
+                          (old-hdr (xa-be-x64-nhr-hdr-tag sraw))
+                          (new-hdr (if (fx= old-hdr 0) 0
+                                     (xa-be-x64-nhr-hdr-tag (xa-be-x64-rcs-kept-raw-offs sraw drop-off-m nil))))
+                          (ir-rw (if (fx= old-hdr new-hdr) ir-rw0
+                                   (xa-be-x64-rcs-patch-hdr ir-rw0 old-hdr new-hdr nil))))
                      (if (and (not has-call)
                               (fx= (map-len drop-off-m) (xa-list-len cs-list))
                               (xa-be-x64-rcs-can-strip-frame-p ir-rw nil))
@@ -686,24 +709,28 @@
   (let ((pi (xa-be-x64-sw-pure-info ins allow-gsi-p)))
     (if (null pi) -1 (fxor (car pi) (cdr pi)))))
 
-;; True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking.
+;; True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking.
 (def xa-be-x64-sw-cs-reg-p (r)
-  (or (fx= r 3) (fx= r 14) (fx= r 15)))
+  (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
 
 ;; True when `r` is a caller-saved GPR (`rax,rcx,rdx,rsi,rdi,r8,r9,r10`, never `rsp`/`rbp`/`r11`/`r12`/`r13`) safe as
 ;; a sunk entry-copy source (none has low 3 bits == 4, so SIB substitution is always legal).
 (def xa-be-x64-sw-caller-src-p (r)
   (or (fx= r 0) (fx= r 1) (fx= r 2) (fx= r 6) (fx= r 7) (fx= r 8) (fx= r 9) (fx= r 10)))
 
-;; Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
+;; Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 (def xa-be-x64-sw-cs-reads-ok-p (rmask cs-copy-m)
   (and (or (fx= (fxand rmask 8) 0) (has cs-copy-m 3))
+       (or (fx= (fxand rmask 4096) 0) (has cs-copy-m 12))
+       (or (fx= (fxand rmask 8192) 0) (has cs-copy-m 13))
        (or (fx= (fxand rmask 16384) 0) (has cs-copy-m 14))
        (or (fx= (fxand rmask 32768) 0) (has cs-copy-m 15))))
 
 ;; Verify no callee-saved GPR read by `rmask` maps via `cs-copy-m` to a source register already overwritten in `written`.
 (def xa-be-x64-sw-cs-srcs-unclob-p (rmask cs-copy-m written)
   (and (or (fx= (fxand rmask 8) 0) (fx= (fxand written (fxshl 1 (get cs-copy-m 3))) 0))
+       (or (fx= (fxand rmask 4096) 0) (fx= (fxand written (fxshl 1 (get cs-copy-m 12))) 0))
+       (or (fx= (fxand rmask 8192) 0) (fx= (fxand written (fxshl 1 (get cs-copy-m 13))) 0))
        (or (fx= (fxand rmask 16384) 0) (fx= (fxand written (fxshl 1 (get cs-copy-m 14))) 0))
        (or (fx= (fxand rmask 32768) 0) (fx= (fxand written (fxshl 1 (get cs-copy-m 15))) 0))))
 
@@ -775,7 +802,7 @@
         (4
          (cond
            ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8)
-                 (let ((r (nth 3 ins))) (or (fx= r 3) (fx= r 14) (fx= r 15))))
+                 (xa-be-x64-sw-cs-reg-p (nth 3 ins)))
             (xa-be-x64-sw-split-pro (cdr xs) 4 pre-acc (cons ins pro-acc) nsp spill-m))
            ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (equal (nth 3 ins) 7))
             (xa-be-x64-sw-split-pro (cdr xs) 4 pre-acc (cons ins pro-acc) nsp spill-m))
@@ -789,12 +816,12 @@
            (list (reverse pre-acc) (reverse pro-acc) xs spill-m)))
         (else nil)))))
 
-;; Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
+;; Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
 (def xa-be-x64-sw-parse-epi (xs nrest)
   (cond
     ((null xs) nil)
-    ((and (fx< nrest 3) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5) (fx< (nth 3 (car xs)) 0)
-          (let ((r (nth 1 (car xs)))) (or (fx= r 3) (fx= r 14) (fx= r 15))))
+    ((and (fx< nrest 5) (fx= (car (car xs)) 2) (fx= (nth 2 (car xs)) 5) (fx< (nth 3 (car xs)) 0)
+          (xa-be-x64-sw-cs-reg-p (nth 1 (car xs))))
      (xa-be-x64-sw-parse-epi (cdr xs) (fx+ nrest 1)))
     ((and (equal (car xs) '(1 4 5)) (pairp (cdr xs)) (equal (nth 1 xs) '(19 5)) (pairp (cdr (cdr xs))))
      (let* ((tm (nth 2 xs))

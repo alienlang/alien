@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1926,6 +1926,57 @@ export function xaBeX64MapSavedRegs(regs: XaBeX64StrList, basePos: bigint, acc: 
   }
 }
 
+/** Scan uncounted `(reg-name . rbp-off)` pairs to collect qword slot indices `q12`/`q13` (`(-off)/8` in 2..6). */
+// local
+function xaBeX64NhrHdrScan(pairs: unknown, q12: unknown, q13: unknown): unknown {
+  if ((pairs === null)) {
+    if (((q12 === 0n) && (q13 === 0n))) {
+      return 0n;
+    } else {
+      return (1515870720n | (al_wrap((q12 << 4n)) | q13));
+    }
+  } else {
+    const p = head(pairs);
+    const rn = head(p);
+    const q = (al_wrap((0n - tail(p))) >> 3n);
+    if (al_equal(rn, "r12")) {
+      if (((q >= 2n) && (q <= 6n))) {
+        return xaBeX64NhrHdrScan(tail(pairs), q, q13);
+      } else {
+        throw new Error("x64: r12 save slot out of compact no-heap-regs range");
+      }
+    } else if (al_equal(rn, "r13")) {
+      if (((q >= 2n) && (q <= 6n))) {
+        return xaBeX64NhrHdrScan(tail(pairs), q12, q);
+      } else {
+        throw new Error("x64: r13 save slot out of compact no-heap-regs range");
+      }
+    } else {
+      return xaBeX64NhrHdrScan(tail(pairs), q12, q13);
+    }
+  }
+}
+
+/**
+ * Compute the uncounted `[rbp - 8]` header immediate: `0` normally, or `0x5A5A5A00 | (q12 << 4) | q13` when `r12`/`r13`
+ * are saved (skipped by GC since `>= 65536`; walked and cleared by `rt_restore_heap_regs` on error traps).
+ */
+export function xaBeX64NhrHdrTag(savedRawOffs: unknown): unknown {
+  return xaBeX64NhrHdrScan(savedRawOffs, 0n, 0n);
+}
+
+/** True when a register name list contains either nursery heap register (`r12` or `r13`). */
+// local
+function xaBeX64HasHeapRegP(regs: unknown): unknown {
+  if ((regs === null)) {
+    return null;
+  } else if ((al_equal(head(regs), "r12") || al_equal(head(regs), "r13"))) {
+    return true;
+  } else {
+    return xaBeX64HasHeapRegP(tail(regs));
+  }
+}
+
 /** Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM). */
 export function xaBeX64CountParamsKinds(params: unknown, gcnt: bigint, fcnt: bigint): XaBeX64I64Pair {
   if ((params === null)) {
@@ -2626,6 +2677,11 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const savedRoots = xaBeX64ExtractRootRegs(xaAirRaResSavedRoots(raRes), null);
   const kRoots = xaListLen(savedRoots);
   const effCounted = (al_truthy(raCounted) ? raCounted : al_bool((maxStage > 0n)));
+  const _nhrChk = (
+    (al_truthy(effCounted) && al_truthy(xaBeX64HasHeapRegP(savedRoots)))
+      ? (() => { throw new Error("x64: r12/r13 cannot be allocated in a counted GC frame"); })()
+      : null
+  );
   const effNgcRa = (al_truthy(effCounted) ? (al_truthy(raCounted) ? raNgc : kRoots) : 0n);
   const nTot = (al_truthy(effCounted) ? al_wrap((effNgcRa + maxStage)) : 0n);
   const stageStart = effNgcRa;
@@ -2685,19 +2741,23 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const topUsed = al_wrap((8n * al_wrap((1n + nTot))));
   const savedRawRegs = (al_truthy(effCounted) ? null : savedRoots);
   const nSavedRaw = xaListLen(savedRawRegs);
+  const savedRawOffs = xaBeX64MapSavedRegs(savedRawRegs, topUsed, null);
+  const posAfterSaved = al_wrap((topUsed + al_wrap((8n * nSavedRaw))));
   const posAfter16 = (
     (n16 > 0n)
       ? (() => {
-        const first16 = xaBeX64AlignUp(topUsed, 16n);
+        const first16 = xaBeX64AlignUp(posAfterSaved, 16n);
         return al_wrap((first16 + al_wrap((16n * n16))));
       })()
-      : topUsed
+      : posAfterSaved
   );
-  const rmap0 = ((n16 > 0n) ? xaBeX64Map16bSlots(s16, xaBeX64AlignUp(topUsed, 16n), new Map()) : new Map());
-  const savedRawOffs = xaBeX64MapSavedRegs(savedRawRegs, posAfter16, null);
-  const posAfterSaved = al_wrap((posAfter16 + al_wrap((8n * nSavedRaw))));
-  const rmap1 = xaBeX64Map8bSlots(s8, posAfterSaved, rmap0);
-  const posAfter8 = al_wrap((posAfterSaved + al_wrap((8n * n8))));
+  const rmap0 = (
+    (n16 > 0n)
+      ? xaBeX64Map16bSlots(s16, xaBeX64AlignUp(posAfterSaved, 16n), new Map())
+      : new Map()
+  );
+  const rmap1 = xaBeX64Map8bSlots(s8, posAfter16, rmap0);
+  const posAfter8 = al_wrap((posAfter16 + al_wrap((8n * n8))));
   const profOff = ((profFid === null) ? 0n : al_wrap((0n - al_wrap((posAfter8 + 8n)))));
   const posAfterProf = ((profFid === null) ? posAfter8 : al_wrap((posAfter8 + 8n)));
   const tmpBase = xaBeX64AlignUp(posAfterProf, 16n);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1521,6 +1521,46 @@ def xa_be_x64_map_saved_regs(regs: XaBeX64StrList, base_pos: int, acc: XaBeX64Re
         npos = al_wrap((base_pos + 8))
         return xa_be_x64_map_saved_regs(tail(regs), npos, cons(cons(head(regs), al_wrap((0 - npos))), acc))
 
+# Scan uncounted `(reg-name . rbp-off)` pairs to collect qword slot indices `q12`/`q13` (`(-off)/8` in 2..6).
+# local
+def xa_be_x64_nhr_hdr_scan(pairs, q12, q13):
+    if (pairs is None):
+        if (al_num_eq(q12, 0) and al_num_eq(q13, 0)):
+            return 0
+        else:
+            return (1515870720 | (al_wrap((q12 << 4)) | q13))
+    else:
+        p = head(pairs)
+        rn = head(p)
+        q = (al_wrap((0 - tail(p))) >> 3)
+        if al_equal(rn, "r12"):
+            if ((q >= 2) and (q <= 6)):
+                return xa_be_x64_nhr_hdr_scan(tail(pairs), q, q13)
+            else:
+                raise RuntimeError("x64: r12 save slot out of compact no-heap-regs range")
+        elif al_equal(rn, "r13"):
+            if ((q >= 2) and (q <= 6)):
+                return xa_be_x64_nhr_hdr_scan(tail(pairs), q12, q)
+            else:
+                raise RuntimeError("x64: r13 save slot out of compact no-heap-regs range")
+        else:
+            return xa_be_x64_nhr_hdr_scan(tail(pairs), q12, q13)
+
+# Compute the uncounted `[rbp - 8]` header immediate: `0` normally, or `0x5A5A5A00 | (q12 << 4) | q13` when `r12`/`r13`
+# are saved (skipped by GC since `>= 65536`; walked and cleared by `rt_restore_heap_regs` on error traps).
+def xa_be_x64_nhr_hdr_tag(saved_raw_offs):
+    return xa_be_x64_nhr_hdr_scan(saved_raw_offs, 0, 0)
+
+# True when a register name list contains either nursery heap register (`r12` or `r13`).
+# local
+def xa_be_x64_has_heap_reg_p(regs):
+    if (regs is None):
+        return None
+    elif (al_equal(head(regs), "r12") or al_equal(head(regs), "r13")):
+        return True
+    else:
+        return xa_be_x64_has_heap_reg_p(tail(regs))
+
 # Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
 def xa_be_x64_count_params_kinds(params, gcnt: int, fcnt: int) -> XaBeX64I64Pair:
     if (params is None):
@@ -2144,6 +2184,11 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     saved_roots = xa_be_x64_extract_root_regs(xa_air_ra_res_saved_roots(ra_res), None)
     k_roots = xa_list_len(saved_roots)
     eff_counted = (ra_counted if al_truthy(ra_counted) else al_bool((max_stage > 0)))
+    _nhr_chk = (
+        raise_err("x64: r12/r13 cannot be allocated in a counted GC frame")
+        if (al_truthy(eff_counted) and al_truthy(xa_be_x64_has_heap_reg_p(saved_roots)))
+        else None
+    )
     eff_ngc_ra = ((ra_ngc if al_truthy(ra_counted) else k_roots) if al_truthy(eff_counted) else 0)
     n_tot = (al_wrap((eff_ngc_ra + max_stage)) if al_truthy(eff_counted) else 0)
     stage_start = eff_ngc_ra
@@ -2207,16 +2252,19 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     top_used = al_wrap((8 * al_wrap((1 + n_tot))))
     saved_raw_regs = (None if al_truthy(eff_counted) else saved_roots)
     n_saved_raw = xa_list_len(saved_raw_regs)
+    saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, top_used, None)
+    pos_after_saved = al_wrap((top_used + al_wrap((8 * n_saved_raw))))
     pos_after_16 = (
-        (lambda first16: al_wrap((first16 + al_wrap((16 * n16)))))(xa_be_x64_align_up(top_used, 16))
+        (
+            lambda first16:
+                al_wrap((first16 + al_wrap((16 * n16))))
+        )(xa_be_x64_align_up(pos_after_saved, 16))
         if (n16 > 0)
-        else top_used
+        else pos_after_saved
     )
-    rmap0 = (xa_be_x64_map_16b_slots(s16, xa_be_x64_align_up(top_used, 16), {}) if (n16 > 0) else {})
-    saved_raw_offs = xa_be_x64_map_saved_regs(saved_raw_regs, pos_after_16, None)
-    pos_after_saved = al_wrap((pos_after_16 + al_wrap((8 * n_saved_raw))))
-    rmap1 = xa_be_x64_map_8b_slots(s8, pos_after_saved, rmap0)
-    pos_after_8 = al_wrap((pos_after_saved + al_wrap((8 * n8))))
+    rmap0 = (xa_be_x64_map_16b_slots(s16, xa_be_x64_align_up(pos_after_saved, 16), {}) if (n16 > 0) else {})
+    rmap1 = xa_be_x64_map_8b_slots(s8, pos_after_16, rmap0)
+    pos_after_8 = al_wrap((pos_after_16 + al_wrap((8 * n8))))
     prof_off = (0 if (prof_fid is None) else al_wrap((0 - al_wrap((pos_after_8 + 8)))))
     pos_after_prof = (pos_after_8 if (prof_fid is None) else al_wrap((pos_after_8 + 8)))
     tmp_base = xa_be_x64_align_up(pos_after_prof, 16)

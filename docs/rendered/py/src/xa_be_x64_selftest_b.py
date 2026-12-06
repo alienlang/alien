@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -583,11 +583,11 @@ def xa_be_x64_emit_x64_c_main(entry_fn_lbl, nursery_bytes):
     ]
     return xa_append_fast(a1, a2)
 
-# Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-def xa_be_x64_compile_fn_td_nogc(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns):
+# Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context.
+def xa_be_x64_compile_fn_td_nhr(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns, nhr_ctx):
     wide_site = xa_be_x64_wide_abi_site(fn)
     if (wide_site is None):
-        return xa_be_x64_compile_fn_ra_sv_td(
+        return xa_be_x64_compile_fn_ra_sv_td_nhr(
             fn,
             fn_lbl_map,
             data_map,
@@ -597,10 +597,15 @@ def xa_be_x64_compile_fn_td_nogc(fn, fn_lbl_map, data_map, cmod, fast_ra_p, chec
             ra_tgt,
             None,
             td,
-            nogc_fns
+            nogc_fns,
+            nhr_ctx
         )
     else:
         return xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wide_site + (" in " + str(xa_air_fn_name(fn))))))
+
+# Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+def xa_be_x64_compile_fn_td_nogc(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns):
+    return xa_be_x64_compile_fn_td_nhr(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns, sym("local"))
 
 # Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
 def xa_be_x64_compile_fn_td(fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td):

@@ -689,6 +689,7 @@ fn xa_air_rt_w2s_guard_part_02() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
                 sym("let"),
                 vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
@@ -798,6 +799,7 @@ fn xa_air_rt_w2s_guard_part_03() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
                 sym("let"),
                 vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],

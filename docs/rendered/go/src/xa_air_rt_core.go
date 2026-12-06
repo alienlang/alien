@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 24 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -619,6 +619,217 @@ func xaAirRtCoreIoErrPart1() any {
 				[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}},
 			},
 		},
+	}
+}
+
+// Core I/O and error-trap routines rt_restore_heap_regs and rt_fatal_str (part 1b of xa-air-rt-core-io-err-routines).
+// local
+func xaAirRtCoreIoErrPart1b() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_restore_heap_regs",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("aarch64"), []any{alSym("ret")}},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
+							[]any{
+								alSym("sb_fp"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), alSym("tc"), 0},
+										[]any{
+											alSym("!="),
+											[]any{
+												alSym("load"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 320}},
+												0,
+											},
+											0,
+										},
+									},
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 344}},
+										0,
+									},
+									0,
+								},
+							},
+							[]any{
+								alSym("ct"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("tc"), 0},
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 208}},
+										0,
+									},
+									0,
+								},
+							},
+							[]any{
+								alSym("ct_fp"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("u>="), alSym("ct"), 4096},
+										[]any{alSym("=="), []any{alSym("and"), alSym("ct"), 7}, 0},
+									},
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ct")}, 8},
+									0,
+								},
+							},
+							[]any{alSym("cur_fp"), alSym("i64"), []any{alSym("fp-get")}},
+							[]any{
+								alSym("stop0"),
+								alSym("i64"),
+								[]any{alSym("if"), []any{alSym("u>"), alSym("sb_fp"), alSym("cur_fp")}, alSym("sb_fp"), 0},
+							},
+							[]any{
+								alSym("stop_fp"),
+								alSym("i64"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("u>"), alSym("ct_fp"), alSym("cur_fp")},
+										[]any{
+											alSym("or"),
+											[]any{alSym("=="), alSym("stop0"), 0},
+											[]any{alSym("u<"), alSym("ct_fp"), alSym("stop0")},
+										},
+									},
+									alSym("ct_fp"),
+									alSym("stop0"),
+								},
+							},
+							[]any{alSym("steps"), alSym("i64"), 0},
+						},
+						[]any{
+							alSym("while"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u>="), alSym("cur_fp"), 4096},
+								[]any{alSym("=="), []any{alSym("and"), alSym("cur_fp"), 7}, 0},
+								[]any{alSym("<"), alSym("steps"), 65536},
+								[]any{
+									alSym("or"),
+									[]any{alSym("=="), alSym("stop_fp"), 0},
+									[]any{alSym("u<"), alSym("cur_fp"), alSym("stop_fp")},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("hdr"),
+										alSym("i64"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur_fp"), 8}},
+											0,
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("shr"), alSym("hdr"), 8}, 5921370},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{alSym("q12"), alSym("i64"), []any{alSym("and"), []any{alSym("shr"), alSym("hdr"), 4}, 15}},
+											[]any{alSym("q13"), alSym("i64"), []any{alSym("and"), alSym("hdr"), 15}},
+										},
+										[]any{
+											alSym("store"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("cur_fp"), 8}},
+											0,
+											0,
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("and"), []any{alSym(">="), alSym("q12"), 2}, []any{alSym("<="), alSym("q12"), 6}},
+											[]any{
+												alSym("hp-set"),
+												[]any{
+													alSym("load"),
+													alSym("i64"),
+													[]any{
+														alSym("i64->ptr"),
+														[]any{alSym("-"), alSym("cur_fp"), []any{alSym("shl"), alSym("q12"), 3}},
+													},
+													0,
+												},
+											},
+										},
+										[]any{
+											alSym("if"),
+											[]any{alSym("and"), []any{alSym(">="), alSym("q13"), 2}, []any{alSym("<="), alSym("q13"), 6}},
+											[]any{
+												alSym("hl-set"),
+												[]any{
+													alSym("load"),
+													alSym("i64"),
+													[]any{
+														alSym("i64->ptr"),
+														[]any{alSym("-"), alSym("cur_fp"), []any{alSym("shl"), alSym("q13"), 3}},
+													},
+													0,
+												},
+											},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("prev_fp"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur_fp")}, 0},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("or"),
+										[]any{alSym("u<="), alSym("prev_fp"), alSym("cur_fp")},
+										[]any{alSym("u>"), []any{alSym("-"), alSym("prev_fp"), alSym("cur_fp")}, 16777216},
+										[]any{alSym("!="), []any{alSym("and"), alSym("prev_fp"), 7}, 0},
+									},
+									[]any{alSym("break")},
+								},
+								[]any{alSym("set!"), alSym("cur_fp"), alSym("prev_fp")},
+								[]any{alSym("set!"), alSym("steps"), []any{alSym("+"), alSym("steps"), 1}},
+							},
+						},
+					},
+				},
+			},
+		},
 		[]any{
 			alSym("routine"),
 			"rt_fatal_str",
@@ -626,6 +837,7 @@ func xaAirRtCoreIoErrPart1() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
 			[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")},
 			[]any{alSym("call-void"), "rt_fatal_nl", alSym("msg")},
@@ -1257,6 +1469,7 @@ func xaAirRtCoreIoErrPart3() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -1465,6 +1678,7 @@ func xaAirRtCoreIoErrPart4() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -1577,7 +1791,8 @@ func xaAirRtCoreIoErrRoutines() any {
 	__th_1 := xaAirRtCoreIoErrPart4()
 	__th_2 := xaAppendFast(xaAirRtCoreIoErrPart3(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtCoreIoErrPart2(), __th_2)
-	return xaAppendFast(xaAirRtCoreIoErrPart1(), __th_3)
+	__th_4 := xaAppendFast(xaAirRtCoreIoErrPart1b(), __th_3)
+	return xaAppendFast(xaAirRtCoreIoErrPart1(), __th_4)
 }
 
 // Core allocator and copying-GC routines rt_alloc through rt_gc_sweep_syms (part 1 of 2 of xa-air-rt-core-gc-routines).

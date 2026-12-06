@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1101,9 +1101,39 @@ pub fn xa_be_x64_rcs_ban_entry_live(cs_list: Val, entry_in: Val, interf: Val) ->
     }
 }
 
+/// Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
+// local
+fn xa_be_x64_rcs_kept_raw_offs(pairs: Val, drop_off_m: Val, acc: Val) -> Val {
+    if pairs.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(pairs);
+        xa_be_x64_rcs_kept_raw_offs(tail(pairs), drop_off_m, (if drop_off_m.contains_key(tail(p)) { acc } else { cons(p, acc) }))
+    }
+}
+
+/// Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`.
+// local
+fn xa_be_x64_rcs_patch_hdr(xs: Val, old_hdr: Val, new_hdr: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if ((head(xs) == vec![18, 5]) &&
+        pairp(tail(xs)) &&
+        (nth(1, xs) == vec![1, 5, 4]) &&
+        pairp(tail(tail(xs))) &&
+        (nth(2, xs) == vec![20, old_hdr])) {
+        xa_rev_prepend(
+            cons(vec![20, new_hdr], cons(vec![1, 5, 4], cons(vec![18, 5], acc))),
+            tail(tail(tail(xs)))
+        )
+    } else {
+        xa_be_x64_rcs_patch_hdr(tail(xs), old_hdr, new_hdr, cons(head(xs), acc))
+    }
+}
+
 /// Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-/// remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
-/// 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+/// remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+/// header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
 pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val) -> Val {
     if (ir.is_none() ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
@@ -1120,7 +1150,8 @@ pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp
             ir
         }
     } else {
-        let sb = xa_be_x64_rcs_build_saved(xa_be_x64_fr_saved_raw_offs(fr), None, HashMap::new(), 0);
+        let sraw = xa_be_x64_fr_saved_raw_offs(fr);
+        let sb = xa_be_x64_rcs_build_saved(sraw, None, HashMap::new(), 0);
         let cs_list = nth(0, sb);
         let cs_off_m = nth(1, sb);
         let cs_mask = nth(2, sb);
@@ -1153,7 +1184,18 @@ pub fn xa_be_x64_remap_callee_saved(ir: Val, fr: Val, clo_self_vids: Val, has_fp
                     if (remap_m.len() == 0) {
                         ir
                     } else {
-                        let ir_rw = xa_be_x64_rcs_rewrite(ir, remap_m, drop_off_m, None);
+                        let ir_rw0 = xa_be_x64_rcs_rewrite(ir, remap_m, drop_off_m, None);
+                        let old_hdr = xa_be_x64_nhr_hdr_tag(sraw);
+                        let new_hdr = if (old_hdr == 0) {
+                            0
+                        } else {
+                            xa_be_x64_nhr_hdr_tag(xa_be_x64_rcs_kept_raw_offs(sraw, drop_off_m, None))
+                        };
+                        let ir_rw = if (old_hdr == new_hdr) {
+                            ir_rw0
+                        } else {
+                            xa_be_x64_rcs_patch_hdr(ir_rw0, old_hdr, new_hdr, None)
+                        };
                         if ((!al_truthy(&(has_call))) &&
                             (drop_off_m.len() == xa_list_len(cs_list)) &&
                             al_truthy(&(xa_be_x64_rcs_can_strip_frame_p(ir_rw, None)))) {
@@ -1249,9 +1291,9 @@ pub fn xa_be_x64_sw_pure_rw(ins: Val, allow_gsi_p: Val) -> Val {
     }
 }
 
-/// True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking.
+/// True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking.
 pub fn xa_be_x64_sw_cs_reg_p(r: Val) -> Val {
-    ((r == 3) || ((r == 14) || (r == 15)))
+    ((r == 3) || ((r == 12) || ((r == 13) || ((r == 14) || (r == 15)))))
 }
 
 /// True when `r` is a caller-saved GPR (`rax,rcx,rdx,rsi,rdi,r8,r9,r10`, never `rsp`/`rbp`/`r11`/`r12`/`r13`) safe as
@@ -1263,13 +1305,19 @@ pub fn xa_be_x64_sw_caller_src_p(r: Val) -> Val {
     )
 }
 
-/// Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
+/// Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 pub fn xa_be_x64_sw_cs_reads_ok_p(rmask: Val, cs_copy_m: Val) -> Val {
     (
         (((rmask & 8) == 0) || cs_copy_m.contains_key(3)) &&
         (
-            (((rmask & 16384) == 0) || cs_copy_m.contains_key(14)) &&
-            (((rmask & 32768) == 0) || cs_copy_m.contains_key(15))
+            (((rmask & 4096) == 0) || cs_copy_m.contains_key(12)) &&
+            (
+                (((rmask & 8192) == 0) || cs_copy_m.contains_key(13)) &&
+                (
+                    (((rmask & 16384) == 0) || cs_copy_m.contains_key(14)) &&
+                    (((rmask & 32768) == 0) || cs_copy_m.contains_key(15))
+                )
+            )
         )
     )
 }
@@ -1279,8 +1327,14 @@ pub fn xa_be_x64_sw_cs_srcs_unclob_p(rmask: Val, cs_copy_m: Val, written: Val) -
     (
         (((rmask & 8) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(3) & 63)))) == 0)) &&
         (
-            (((rmask & 16384) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(14) & 63)))) == 0)) &&
-            (((rmask & 32768) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(15) & 63)))) == 0))
+            (((rmask & 4096) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(12) & 63)))) == 0)) &&
+            (
+                (((rmask & 8192) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(13) & 63)))) == 0)) &&
+                (
+                    (((rmask & 16384) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(14) & 63)))) == 0)) &&
+                    (((rmask & 32768) == 0) || ((written & al_wrap((1 << (cs_copy_m.get(15) & 63)))) == 0))
+                )
+            )
         )
     )
 }
@@ -1384,10 +1438,7 @@ pub fn xa_be_x64_sw_split_pro(xs: Val, phase: Val, pre_acc: Val, pro_acc: Val, n
                 if ((op == 3) &&
                     (nth(1, ins) == 5) &&
                     (nth(2, ins) < -8) &&
-                    al_truthy(&({
-                        let r = nth(3, ins);
-                        ((r == 3) || ((r == 14) || (r == 15)))
-                    }))) {
+                    al_truthy(&(xa_be_x64_sw_cs_reg_p(nth(3, ins))))) {
                     xa_be_x64_sw_split_pro(tail(xs), 4, pre_acc, cons(ins, pro_acc), nsp, spill_m)
                 } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < -8) && (nth(3, ins) == 7)) {
                     xa_be_x64_sw_split_pro(tail(xs), 4, pre_acc, cons(ins, pro_acc), nsp, spill_m)
@@ -1416,18 +1467,15 @@ pub fn xa_be_x64_sw_split_pro(xs: Val, phase: Val, pre_acc: Val, pro_acc: Val, n
     }
 }
 
-/// Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
+/// Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
 pub fn xa_be_x64_sw_parse_epi(xs: Val, nrest: Val) -> Val {
     if xs.is_none() {
         None
-    } else if ((nrest < 3) &&
+    } else if ((nrest < 5) &&
         (head(head(xs)) == 2) &&
         (nth(2, head(xs)) == 5) &&
         (nth(3, head(xs)) < 0) &&
-        al_truthy(&({
-            let r = nth(1, head(xs));
-            ((r == 3) || ((r == 14) || (r == 15)))
-        }))) {
+        al_truthy(&(xa_be_x64_sw_cs_reg_p(nth(1, head(xs)))))) {
         xa_be_x64_sw_parse_epi(tail(xs), al_wrap((nrest + 1)))
     } else if ((head(xs) == vec![1, 4, 5]) &&
         pairp(tail(xs)) &&

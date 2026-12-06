@@ -364,6 +364,7 @@ xa_air_rt_w2s_guard_part_02() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let',
                 [[sb, i64, ['tc-load', sandbox]]],
@@ -442,6 +443,7 @@ xa_air_rt_w2s_guard_part_03() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
             [
                 'let',
                 [[sb, i64, ['tc-load', sandbox]]],

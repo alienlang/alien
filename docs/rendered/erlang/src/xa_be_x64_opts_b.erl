@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 114 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_mv_prescan/2, xa_be_x64_mv_user_call_p/1, xa_be_x64_mv_step/5, xa_be_x64_mv_rw_blk/6, xa_be_x64_mv_scan_live_p/2, xa_be_x64_mv_all_live_p/2, xa_be_x64_mv_any_dead_p/6, xa_be_x64_mv_dead_in_blk_p/5, xa_be_x64_dead_mv_clear/3, xa_be_x64_peephole_sv/9, xa_be_x64_peephole_ex/8, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_rcs_build_saved/4, xa_be_x64_rcs_check/3, xa_be_x64_rcs_mask_sr/3, xa_be_x64_rcs_def_mask/2, xa_be_x64_rcs_upd_interf/5, xa_be_x64_rcs_interf_blk/8, xa_be_x64_rcs_interf_blks/9, xa_be_x64_rcs_assign/5, xa_be_x64_rcs_r/2, xa_be_x64_rcs_subst_ins/2, xa_be_x64_rcs_rewrite/4, xa_be_x64_rcs_can_strip_frame_p/2, xa_be_x64_rcs_strip_frame/3, xa_be_x64_rcs_ban_entry_live/3, xa_be_x64_remap_callee_saved/5, xa_be_x64_sw_pure_info/2, xa_be_x64_sw_pure_rw/2, xa_be_x64_sw_cs_reg_p/1, xa_be_x64_sw_caller_src_p/1, xa_be_x64_sw_cs_reads_ok_p/2, xa_be_x64_sw_cs_srcs_unclob_p/3, xa_be_x64_sw_subst_body/6, xa_be_x64_sw_split_pro/6, xa_be_x64_sw_parse_epi/2, xa_be_x64_sw_parse_exit_body/4, xa_be_x64_sw_parse_split_exit/4, xa_be_x64_sw_prefix_cands/5, xa_be_x64_sw_collect_exits/7, xa_be_x64_sw_build_stub/5, xa_be_x64_sw_scan_prefix/9, xa_be_x64_sw_arg_reg_idx/1, xa_be_x64_sw_val_param_map/3, xa_be_x64_sw_save_args/5, xa_be_x64_sw_args_mask/2, xa_be_x64_sw_pro_hdr/1, xa_be_x64_sw_find_lbl/3, xa_be_x64_blk_has_mv_dst_p/4, xa_be_x64_fn_has_mv_call_loop/4, xa_be_x64_ir_reads_mv_p/1, xa_be_x64_sw_fc_callee_ok_p/3, xa_be_x64_sw_fc_setup/8, xa_be_x64_sw_fc_check/5, xa_be_x64_sw_parse_fast_call/6, xa_be_x64_sw_push_args/2, xa_be_x64_sw_reload_args/3, xa_be_x64_sw_inject_lbls/4, xa_be_x64_sw_mini_save_args/5, xa_be_x64_sw_rewrite_pfx/13, xa_be_x64_shrink_wrap_ex/8, xa_be_x64_shrink_wrap/5, xa_be_x64_cold_lbl_set/5, xa_be_x64_ext_tail_lbls/2, xa_be_x64_scan_short_ret/3, xa_be_x64_fix_ext_jcc_loop/4, xa_be_x64_ext_jcc_used/3, xa_be_x64_guard_ext_tails/3, xa_be_x64_fix_ext_jcc/4, xa_be_x64_ccw_entry_mask/1, xa_be_x64_ccw_split_cold/3, xa_be_x64_ccw_split_pro/6, xa_be_x64_ccw_collect_lbls/2, xa_be_x64_ccw_cs_set/2, xa_be_x64_ccw_peel_entry_copies/3, xa_be_x64_ccw_check_cold/2, xa_be_x64_ccw_match_epi/2, xa_be_x64_ccw_ins_gpr_mask/1, xa_be_x64_ccw_scan_hot/8, xa_be_x64_ccw_assign_cs/6, xa_be_x64_ccw_assign_raw/5, xa_be_x64_ccw_cold_fdead_ok_p/2, xa_be_x64_ccw_alloc_hc/3, xa_be_x64_ccw_r11_dead_p/4, xa_be_x64_ccw_cold_live_u/4, xa_be_x64_ccw_vals_mask/3, xa_be_x64_ccw_rw_hot/8, xa_be_x64_ccw_cs_mask/2, xa_be_x64_ccw_ins_cs_def/2, xa_be_x64_ccw_def_edge/7, xa_be_x64_ccw_def_seed_ch/5, xa_be_x64_ccw_def_pass/15, xa_be_x64_ccw_def_fix/12, xa_be_x64_ccw_hc_defs_ok_p/7, xa_be_x64_ccw_hc_cs_moves/5, xa_be_x64_ccw_hc_raw_moves/3, xa_be_x64_ccw_build_hc/12, xa_be_x64_ccw_rw_cold/5, xa_be_x64_ccw_ch_cs_moves/3, xa_be_x64_ccw_ch_raw_moves/3, xa_be_x64_ccw_ch_restores/2, xa_be_x64_ccw_build_ch/7, xa_be_x64_cold_call_wrap/9]).
 
@@ -1005,9 +1005,41 @@ xa_be_x64_rcs_ban_entry_live(CsList, EntryIn, Interf) ->
             )
     end.
 
+%% Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`.
+% local
+xa_be_x64_rcs_kept_raw_offs(Pairs, DropOffM, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Pairs),
+            xa_be_x64_rcs_kept_raw_offs(
+                al_cdr(Pairs),
+                DropOffM,
+                case maps:is_key(al_cdr(P), DropOffM) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
+    end.
+
+%% Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`.
+% local
+xa_be_x64_rcs_patch_hdr(Xs, OldHdr, NewHdr, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_car(Xs) =:= [18, 5]) andalso
+            al_pairp(al_cdr(Xs)) andalso
+            (al_nth(1, Xs) =:= [1, 5, 4]) andalso
+            al_pairp(al_cdr(al_cdr(Xs))) andalso
+            (al_nth(2, Xs) =:= [20, OldHdr])) of
+            true -> xa_rev_prepend([[20, NewHdr] | [[1, 5, 4] | al_cons([18, 5], Acc)]], al_cdr(al_cdr(al_cdr(Xs))));
+            false -> xa_be_x64_rcs_patch_hdr(al_cdr(Xs), OldHdr, NewHdr, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
 %% Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
-%% remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
-%% 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+%% remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+%% header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
 xa_be_x64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallArityM) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
@@ -1022,7 +1054,8 @@ xa_be_x64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallArityM) ->
                 true -> xa_be_x64_rcs_strip_frame(Ir, nil, nil);
                 false -> Ir
             end;
-            false -> Sb = xa_be_x64_rcs_build_saved(xa_be_x64_fr_saved_raw_offs(Fr), nil, #{}, 0),
+            false -> Sraw = xa_be_x64_fr_saved_raw_offs(Fr),
+            Sb = xa_be_x64_rcs_build_saved(Sraw, nil, #{}, 0),
             CsList = al_nth(0, Sb),
             CsOffM = al_nth(1, Sb),
             CsMask = al_nth(2, Sb),
@@ -1073,7 +1106,16 @@ end),
                                     case (al_len(RemapM) =:= 0) of
                                         true -> Ir;
                                         false ->
-                                            IrRw = xa_be_x64_rcs_rewrite(Ir, RemapM, DropOffM, nil),
+                                            IrRw0 = xa_be_x64_rcs_rewrite(Ir, RemapM, DropOffM, nil),
+                                            OldHdr = xa_be_x64_nhr_hdr_tag(Sraw),
+                                            NewHdr = case (OldHdr =:= 0) of
+                                                true -> 0;
+                                                false -> xa_be_x64_nhr_hdr_tag(xa_be_x64_rcs_kept_raw_offs(Sraw, DropOffM, nil))
+                                            end,
+                                            IrRw = case (OldHdr =:= NewHdr) of
+                                                true -> IrRw0;
+                                                false -> xa_be_x64_rcs_patch_hdr(IrRw0, OldHdr, NewHdr, nil)
+                                            end,
                                             case ((not al_truthy(HasCall)) andalso
                                                 (al_len(DropOffM) =:= xa_list_len(CsList)) andalso
                                                 al_truthy(xa_be_x64_rcs_can_strip_frame_p(IrRw, nil))) of
@@ -1130,9 +1172,9 @@ xa_be_x64_sw_pure_rw(Ins, AllowGsiP) ->
         false -> (al_car(Pi) bor al_cdr(Pi))
     end.
 
-%% True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking.
+%% True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking.
 xa_be_x64_sw_cs_reg_p(R) ->
-    ((R =:= 3) orelse (R =:= 14) orelse (R =:= 15)).
+    ((R =:= 3) orelse (R =:= 12) orelse (R =:= 13) orelse (R =:= 14) orelse (R =:= 15)).
 
 %% True when `r` is a caller-saved GPR (`rax,rcx,rdx,rsi,rdi,r8,r9,r10`, never `rsp`/`rbp`/`r11`/`r12`/`r13`) safe as
 %% a sunk entry-copy source (none has low 3 bits == 4, so SIB substitution is always legal).
@@ -1146,9 +1188,11 @@ xa_be_x64_sw_caller_src_p(R) ->
         (R =:= 9) orelse
         (R =:= 10)).
 
-%% Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
+%% Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 xa_be_x64_sw_cs_reads_ok_p(Rmask, CsCopyM) ->
     ((((Rmask band 8) =:= 0) orelse maps:is_key(3, CsCopyM)) andalso
+        (((Rmask band 4096) =:= 0) orelse maps:is_key(12, CsCopyM)) andalso
+        (((Rmask band 8192) =:= 0) orelse maps:is_key(13, CsCopyM)) andalso
         (((Rmask band 16384) =:= 0) orelse maps:is_key(14, CsCopyM)) andalso
         (((Rmask band 32768) =:= 0) orelse maps:is_key(15, CsCopyM))).
 
@@ -1156,6 +1200,10 @@ xa_be_x64_sw_cs_reads_ok_p(Rmask, CsCopyM) ->
 xa_be_x64_sw_cs_srcs_unclob_p(Rmask, CsCopyM, Written) ->
     ((((Rmask band 8) =:= 0) orelse
             ((Written band al_wrap((1 bsl (maps:get(3, CsCopyM, nil) band 63)))) =:= 0)) andalso
+        (((Rmask band 4096) =:= 0) orelse
+            ((Written band al_wrap((1 bsl (maps:get(12, CsCopyM, nil) band 63)))) =:= 0)) andalso
+        (((Rmask band 8192) =:= 0) orelse
+            ((Written band al_wrap((1 bsl (maps:get(13, CsCopyM, nil) band 63)))) =:= 0)) andalso
         (((Rmask band 16384) =:= 0) orelse
             ((Written band al_wrap((1 bsl (maps:get(14, CsCopyM, nil) band 63)))) =:= 0)) andalso
         (((Rmask band 32768) =:= 0) orelse
@@ -1263,10 +1311,7 @@ xa_be_x64_sw_split_pro(Xs, Phase, PreAcc, ProAcc, Nsp, SpillM) ->
                 4 -> case ((Op =:= 3) andalso
                     (al_nth(1, Ins) =:= 5) andalso
                     (al_nth(2, Ins) < -8) andalso
-                    al_truthy(begin
-                        R_1 = al_nth(3, Ins),
-                        ((R_1 =:= 3) orelse (R_1 =:= 14) orelse (R_1 =:= 15))
-                    end)) of
+                    al_truthy(xa_be_x64_sw_cs_reg_p(al_nth(3, Ins)))) of
                     true -> xa_be_x64_sw_split_pro(al_cdr(Xs), 4, PreAcc, al_cons(Ins, ProAcc), Nsp, SpillM);
                     false -> case ((Op =:= 142) andalso
                         (al_nth(1, Ins) =:= 5) andalso
@@ -1281,14 +1326,14 @@ xa_be_x64_sw_split_pro(Xs, Phase, PreAcc, ProAcc, Nsp, SpillM) ->
                     (al_nth(1, Ins) =:= 5) andalso
                     (al_nth(2, Ins) < -8) andalso
                     al_truthy(begin
-                        R_2 = al_nth(3, Ins),
-                        ((R_2 =:= 0) orelse
-                            (R_2 =:= 1) orelse
-                            (R_2 =:= 2) orelse
-                            (R_2 =:= 6) orelse
-                            (R_2 =:= 7) orelse
-                            (R_2 =:= 8) orelse
-                            (R_2 =:= 9))
+                        R_1 = al_nth(3, Ins),
+                        ((R_1 =:= 0) orelse
+                            (R_1 =:= 1) orelse
+                            (R_1 =:= 2) orelse
+                            (R_1 =:= 6) orelse
+                            (R_1 =:= 7) orelse
+                            (R_1 =:= 8) orelse
+                            (R_1 =:= 9))
                     end)) of
                     true ->
                         xa_be_x64_sw_split_pro(
@@ -1305,18 +1350,15 @@ xa_be_x64_sw_split_pro(Xs, Phase, PreAcc, ProAcc, Nsp, SpillM) ->
             end
     end.
 
-%% Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
+%% Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil.
 xa_be_x64_sw_parse_epi(Xs, Nrest) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
-        false -> case ((Nrest < 3) andalso
+        false -> case ((Nrest < 5) andalso
             (al_car(al_car(Xs)) =:= 2) andalso
             (al_nth(2, al_car(Xs)) =:= 5) andalso
             (al_nth(3, al_car(Xs)) < 0) andalso
-            al_truthy(begin
-                R = al_nth(1, al_car(Xs)),
-                ((R =:= 3) orelse (R =:= 14) orelse (R =:= 15))
-            end)) of
+            al_truthy(xa_be_x64_sw_cs_reg_p(al_nth(1, al_car(Xs))))) of
             true -> xa_be_x64_sw_parse_epi(al_cdr(Xs), al_wrap((Nrest + 1)));
             false -> case ((al_car(Xs) =:= [1, 4, 5]) andalso
                 al_pairp(al_cdr(Xs)) andalso
