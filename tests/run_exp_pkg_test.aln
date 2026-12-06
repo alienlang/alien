@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...
 ;;;   (default: all)
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
+;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
@@ -4146,10 +4147,67 @@
         "tests/exp_slam_edge_test.aln" flags (list "main") "SLAM_EDGE_OK trials=50000 raises=0 nonfinite_ok=0"
         (vec 2097152 67108864 0 30) (list 'o2 'o2gc)))))
 
+;; Hashes the pure control oracle transcript, printing diagnostics on failure.
+(def- control-transcript ((repo-dir str) (args (list str)) (sha str) (timeout-bin str)) -> str (!io !exec)
+  (let ((res (sh/exec-in-dir repo-dir nil (append (list timeout-bin "30") args) "")))
+    (if (and (fx= (at res 0) 0) (s/contains (at res 1) "CONTROL_ORACLES_OK"))
+      (let ((digest (sh/exec-cmd (list sha) (at res 1))))
+        (if (fx= (at digest 0) 0) (s/trim (at digest 1)) ""))
+      (progn (print (cat (at res 1) (at res 2))) ""))))
+
+;; Verifies exact bit-for-bit SHA-256 parity across -O1, -O2, GC64K, and AArch64 -O2.
+(def- control-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((sha (sh/which "sha256sum")) (timeout-bin (sh/which "timeout")))
+    (if (or (null sha) (null timeout-bin))
+      (progn (print "[SKIP] exp.control SHA-256 transcript parity: sha256sum or timeout not found") tally)
+      (let* ((src "tests/exp_control_test.aln") (b1 (sh/path-join tmp-dir "control_o1"))
+             (b2 (sh/path-join tmp-dir "control_o2")) (ba (sh/path-join tmp-dir "control_a64"))
+             (qemu (sh/find-qemu-aarch64))
+             (flags (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin"))
+             (c1 (run-marker-check repo-dir "exp.control oracle build -O1" (append (list alien "-O1") (append flags (list b1))) nil nil tally))
+             (c2 (run-marker-check repo-dir "exp.control oracle build -O2" (append (list alien "-O2") (append flags (list b2))) nil nil c1))
+             (c3 (if qemu (run-marker-check repo-dir "exp.control oracle build AArch64 -O2"
+                            (append (list alien "-O2" "--target" "aarch64-linux") (append flags (list ba))) nil nil c2)
+                   (progn (print "[SKIP] exp.control AArch64: qemu-aarch64 not found") c2)))
+             (h1 (control-transcript repo-dir (list b1 "--call" "main") sha timeout-bin))
+             (h2 (control-transcript repo-dir (list b2 "--call" "main") sha timeout-bin))
+             (hg (control-transcript repo-dir (list b2 "--gc-size" "65536" "--call" "main") sha timeout-bin))
+             (ha (if qemu (control-transcript repo-dir (list qemu ba "--call" "main") sha timeout-bin) h1)))
+        (if (and (equal h1 "8ce73e24241600d4cf688e9aee4b1cb467f25d24083b2855352c5641b7a544df  -")
+              (equal h1 h2) (equal h1 hg) (equal h1 ha))
+          (progn (print (cat "[PASS] exp.control oracles and SHA-256 parity: " h1)) (cons (fx+ (car c3) 1) (cdr c3)))
+          (progn (print (cat "[FAIL] exp.control SHA-256: " h1 " | " h2 " | " hg " | " ha)) (cons (car c3) (fx+ (cdr c3) 1))))))))
+
+;; Bounds wall time, live heap, allocations, and RSS on 50,000 hostile/wide-int trials.
+(def- control-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((b (sh/path-join tmp-dir "control_edge")) (tm (sh/find-gnu-time))
+         (built (run-marker-check repo-dir "exp.control edge build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_control_edge_test.aln" "--bin" b) nil nil tally))
+         (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" b) (list b)))
+         (bounds (vec 2097152 134217728 (if tm 32768 0) 30)) (marker "CONTROL_EDGE_OK trials=50000 raises=0"))
+    (if tm nil (print "[SKIP] exp.control edge RSS: GNU time not found"))
+    (if (sh/file-p b)
+      (->> built
+        (run-peak-live-case cmd "exp.control 50000 hostile trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp.control 50000 hostile trials GC64K" "main" marker bounds))
+      built)))
+
+;; Runs the pure state-space control, Riccati DARE/CARE LQR/LQG, and ADMM MPC verification suite.
+(def- run-control ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (scicomp-compiles repo-dir alien tmp-dir (list "control_num" "control_ss" "control_lqr" "control_mpc"))
+    (control-parity repo-dir alien tmp-dir)
+    (control-edge repo-dir alien tmp-dir)
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_control_edge" "tests/exp_control_edge_test.aln"
+      "CONTROL_EDGE_OK trials=50000 raises=0")))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir t0) t0))
+         (ctrl (if (or all-p (equal section "control")) (run-control repo-dir alien tmp-dir t0) t0))
+         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir ctrl) ctrl))
          (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir spice) spice))
          (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir bio) bio))
          (smt-t (if (or all-p (equal section "smt")) (run-smt repo-dir alien tmp-dir cp-t) cp-t))
@@ -4566,7 +4624,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "cfd" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "all" "pkg" "fs" "pure" "cfd" "control" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -4646,7 +4704,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
