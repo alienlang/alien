@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -42,6 +42,14 @@ def xa_be_wasm_loc(name, fx):
         raise RuntimeError(("xa-be-wasm: unknown SSA value " + str(name) + " in " + str(fx.get("name"))))
     else:
         return i
+
+# Tagged word of SSA value name when it is a rematerialized constant (xa-be-wasm-kconst-map), else nil.
+def xa_be_wasm_kconst_of(name, fx):
+    km = fx.get("kconst")
+    if (km is None):
+        return None
+    else:
+        return km.get(name)
 
 # Wasm valtype of an SSA value's local.
 def xa_be_wasm_lvt(name, fx):
@@ -251,10 +259,14 @@ def xa_be_wasm_op(op, want, boxed, fx, mc, acc):
     tag = xa_air_v_op_tag(op)
     a1 = xa_air_v_op_arg1(op)
     if al_eq(tag, sym("var")):
-        return cons(
-            xa_be_wasm_conv(xa_be_wasm_lvt(a1, fx), want, xa_obj_wasm_local_get(xa_be_wasm_loc(a1, fx), acc)),
-            mc
-        )
+        kw = xa_be_wasm_kconst_of(a1, fx)
+        if (kw is None):
+            return cons(
+                xa_be_wasm_conv(xa_be_wasm_lvt(a1, fx), want, xa_obj_wasm_local_get(xa_be_wasm_loc(a1, fx), acc)),
+                mc
+            )
+        else:
+            return cons(xa_be_wasm_conv(126, want, xa_obj_wasm_i64_const(kw, acc)), mc)
     elif al_eq(tag, sym("imm-i")):
         if al_truthy(boxed):
             r = xa_be_wasm_int_val(a1, mc, acc)
@@ -602,7 +614,8 @@ def xa_be_wasm_spill(names, fx, acc):
                 )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
         )(acc))
 
-# Reload the given val names from their shadow slots (the GC may have moved them).
+# Reload the given val names from their shadow slots (the GC may have moved them). The slot keeps the value: a
+# collection forwards every slot of a live frame, and the arena-exit scrub clears the dead ones before a rewind.
 def xa_be_wasm_reload(names, fx, acc):
     if (names is None):
         return acc
@@ -614,16 +627,7 @@ def xa_be_wasm_reload(names, fx, acc):
                     lambda __th_2:
                         (
                             lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        xa_obj_wasm_mem(55, 3, al_wrap((8 * k)), __th_6)
-                                                )(xa_obj_wasm_i64_const(0, __th_5))
-                                        )(xa_obj_wasm_local_get(fx.get("tsb"), __th_4))
-                                )(xa_obj_wasm_local_set(xa_be_wasm_loc(head(names), fx), __th_3))
+                                xa_obj_wasm_local_set(xa_be_wasm_loc(head(names), fx), __th_3)
                         )(xa_obj_wasm_mem(41, 3, al_wrap((8 * k)), __th_2))
                 )(xa_obj_wasm_local_get(fx.get("tsb"), __th_1))
         )(acc))
@@ -631,6 +635,24 @@ def xa_be_wasm_reload(names, fx, acc):
 # Val names live across the safepoint at (bi, ii).
 def xa_be_wasm_across(bi, ii, fx):
     return fx.get("across").get(al_wrap((al_wrap((bi * 100000)) + ii)))
+
+# The names of xs to spill at safepoint (bi, ii): those whose slot does not already hold their current local value
+# on every path there (xa-be-wasm-ssync-skip), in order.
+def xa_be_wasm_unsynced(bi, ii, xs, fx):
+    sk = fx.get("ssync").get(al_wrap((al_wrap((bi * 100000)) + ii)))
+    if (sk is None):
+        return xs
+    else:
+        return xa_be_wasm_ssync_drop(xs, sk, None)
+
+# Names of xs that set map sk does not hold, in order.
+def xa_be_wasm_ssync_drop(xs, sk, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (sk.get(head(xs)) is None):
+        return xa_be_wasm_ssync_drop(tail(xs), sk, cons(head(xs), acc))
+    else:
+        return xa_be_wasm_ssync_drop(tail(xs), sk, acc)
 
 # Store each operand (as an i64 word) into consecutive stage slots starting at frame slot K.
 def xa_be_wasm_stage(args, j, fx, mc, acc):
@@ -783,7 +805,7 @@ def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
     nm = xa_air_v_callee_name(args)
     sp = xa_be_wasm_safepoint_p(ins, mc.get("nogc"))
     xs = (xa_be_wasm_across(bi, ii, fx) if al_truthy(sp) else None)
-    a0 = xa_be_wasm_spill(xs, fx, acc)
+    a0 = xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc)
     cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, a0)
     a1 = xa_be_wasm_recv(xa_air_inst_dsts(ins), nth(2, cr), xa_be_wasm_info_nres(nth(3, cr)), fx, nth(0, cr))
     return cons(xa_be_wasm_reload(xs, fx, a1), nth(1, cr))
@@ -822,7 +844,7 @@ def xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc):
     args = xa_air_inst_args(ins)
     cargs = tail(args)
     xs = xa_be_wasm_across(bi, ii, fx)
-    a0 = xa_be_wasm_spill(xs, fx, acc)
+    a0 = xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc)
     r1 = xa_be_wasm_stage(cargs, 0, fx, mc, a0)
     r2 = xa_be_wasm_clo_callee(head(args), xa_list_len(cargs), None, fx, tail(r1), head(r1))
     a3 = xa_obj_wasm_call_indirect(xa_be_wasm_clo_type(), head(r2))
@@ -837,10 +859,7 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
     xs = xa_be_wasm_across(bi, ii, fx)
     ta = fx.get("ta")
     tb = fx.get("tb")
-    imm_p = (
-        al_eq(xa_air_v_op_tag(op_n), sym("imm-i")) and
-        (al_bool((xa_air_v_op_arg1(op_n) > 0)) and al_bool((xa_air_v_op_arg1(op_n) <= 536870912)))
-    )
+    imm_p = xa_be_wasm_alloc_imm_p(op_n)
     slow_idx = nth(0, xa_be_wasm_fn_info("rt_alloc_slow", mc))
     r0 = (
         (
@@ -862,7 +881,7 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                         lget(ta),
                         gset(xa_be_wasm_g_hp()),
                         else_(),
-                        xa_be_wasm_spill(xs, fx),
+                        xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
                         i64(sz),
                         call(slow_idx),
                         xa_be_wasm_reload(xs, fx),
@@ -881,7 +900,7 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                             tail(r)
                         )
                 )(xa_be_wasm_op(op_n, 126, None, fx, mc, a1))
-        )(xa_be_wasm_spill(xs, fx, acc))
+        )(xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc))
     )
     a2 = xa_be_wasm_asm(head(r0), ltee(tb), op(167))
     r3 = xa_be_wasm_op(op_h, 126, None, fx, tail(r0), a2)
@@ -897,7 +916,7 @@ def xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc):
     xs = xa_be_wasm_across(bi, ii, fx)
     tb = fx.get("tb")
     vfill = (
-        xa_be_wasm_val_p(xa_air_v_op_arg1(op_v), fx.get("valtbl"))
+        xa_be_wasm_val_p(xa_air_v_op_arg1(op_v), fx.get("lvtbl"))
         if al_eq(xa_air_v_op_tag(op_v), sym("var"))
         else None
     )
@@ -906,7 +925,7 @@ def xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc):
         if (al_eq(xa_air_v_op_tag(op_h), sym("imm-i")) and al_num_eq((xa_air_v_op_arg1(op_h) % 256), 104))
         else 8
     )
-    a1 = xa_be_wasm_spill(xs, fx, acc)
+    a1 = xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc)
     r1 = xa_be_wasm_op(op_n, 126, None, fx, mc, a1)
     a2 = (
         lambda __th_1:
@@ -981,7 +1000,7 @@ def xa_be_wasm_emit_clo_new(ins, bi, ii, fx, mc, acc):
                                         )(xa_obj_wasm_i64_const(nenv, __th_4))
                                 )(xa_obj_wasm_i64_const(arity, __th_3))
                         )(xa_obj_wasm_i64_const(head(sr), __th_2))
-                )(xa_be_wasm_spill(xs, fx, __th_1))
+                )(xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, __th_1))
         )(acc)
         r = xa_be_wasm_clo_fill(envs, 0, fx, tail(sr), a1)
         return cons(xa_be_wasm_set(dname, 126, fx, xa_obj_wasm_local_get(tb, head(r))), tail(r))
@@ -1687,7 +1706,7 @@ def xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc):
     args = xa_air_inst_args(ins)
     dsts = xa_air_inst_dsts(ins)
     xs = xa_be_wasm_across(bi, ii, fx)
-    a0 = xa_be_wasm_spill(xs, fx, acc)
+    a0 = xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc)
     if (xa_list_len(dsts) <= 1):
         r = (
             xa_be_wasm_op(head(args), 126, None, fx, mc, a0)
@@ -2042,9 +2061,13 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
         op,
         "h.const"(
             (
-                lambda r:
-                    cons(xa_be_wasm_set(d0, xa_be_wasm_lvt(d0, fx), fx, head(r)), tail(r))
-            )(xa_be_wasm_op(head(args), xa_be_wasm_lvt(d0, fx), True, fx, mc, acc))
+                cons(acc, mc)
+                if (not (xa_be_wasm_kconst_of(d0, fx) is None))
+                else (
+                    lambda r:
+                        cons(xa_be_wasm_set(d0, xa_be_wasm_lvt(d0, fx), fx, head(r)), tail(r))
+                )(xa_be_wasm_op(head(args), xa_be_wasm_lvt(d0, fx), True, fx, mc, acc))
+            )
         ),
         "l.add"("l.ptr.add")(xa_be_wasm_alu(ins, 124, 106, fx, mc, acc)),
         "l.sub"(xa_be_wasm_alu(ins, 125, 107, fx, mc, acc)),
@@ -2199,7 +2222,7 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
                     cons(
                         xa_be_wasm_asm(
                             acc,
-                            xa_be_wasm_spill(xs, fx),
+                            xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
                             call(nth(0, xa_be_wasm_fn_info("rt_arena_enter", mc))),
                             xa_be_wasm_reload(xs, fx)
                         ),
@@ -2251,7 +2274,7 @@ def xa_be_wasm_emit_call_ext(ins, bi, ii, fx, mc, acc):
         cargs = tail(tail(args))
         pvts = nth(1, imp)
         xs = xa_be_wasm_across(bi, ii, fx)
-        a0 = xa_be_wasm_spill(xs, fx, acc)
+        a0 = xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc)
         r = xa_be_wasm_ext_args(cargs, pvts, fx, mc, a0)
         a1 = (
             lambda __th_1:
@@ -3097,7 +3120,14 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     sp = xa_be_wasm_seed_params(fps, eps, 0, {}, {})
     al = xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None)
     next = nth(2, al)
-    cfg = xa_be_wasm_cfg_info(blks, valtbl)
+    kcs = xa_be_wasm_kconst_map(blks, nb, nth(1, al), dm)
+    kc = head(kcs)
+    lvtbl = (
+        valtbl
+        if al_num_eq(al_len(tail(kcs)), 0)
+        else xa_be_wasm_kconst_valtbl(map_keys(tail(kcs)), valtbl)
+    )
+    cfg = xa_be_wasm_cfg_info(blks, lvtbl)
     infos = nth(2, cfg)
     layout = xa_be_wasm_label_marks(blks, infos, 0, nb, cons({}, {}))
     levels = xa_be_wasm_label_levels(head(layout), 0, nb, 0, {})
@@ -3105,8 +3135,9 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     entry_only = al_eq(al_len(back), (0 if (back.get(0) is None) else 1))
     dispatch = (None if al_truthy(entry_only) else xa_be_wasm_dispatch_plan(back, levels, 0, nb, 0, {}, None))
     livein = xa_be_wasm_live_fix(infos, {}, nb)
-    across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, mc.get("nogc"), {})
+    across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, lvtbl, mc.get("nogc"), {})
     sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
+    bparams = xa_be_wasm_bparams(blks, 0, nb, {})
     k = tail(sl)
     scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, {}, None, None)
     s = nth(0, scan)
@@ -3126,44 +3157,47 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     __th_1 = {}
     __th_2 = xa_be_wasm_mput("name", xa_air_fn_name(fn), __th_1)
     __th_3 = xa_be_wasm_mput("valtbl", valtbl, __th_2)
-    __th_4 = xa_be_wasm_mput("loc", nth(0, al), __th_3)
-    __th_5 = xa_be_wasm_mput("lvt", nth(1, al), __th_4)
-    __th_6 = xa_be_wasm_mput("ltypes", xa_be_wasm_revcat(temps, nth(3, al)), __th_5)
-    __th_7 = xa_be_wasm_mput("ta", next, __th_6)
-    __th_8 = xa_be_wasm_mput("tb", al_wrap((next + 1)), __th_7)
-    __th_9 = xa_be_wasm_mput("tc", al_wrap((next + 2)), __th_8)
-    __th_10 = xa_be_wasm_mput("tf", al_wrap((next + 3)), __th_9)
-    __th_11 = xa_be_wasm_mput("tf2", al_wrap((next + 4)), __th_10)
-    __th_12 = xa_be_wasm_mput("tg", al_wrap((next + 5)), __th_11)
-    __th_13 = xa_be_wasm_mput("tg2", al_wrap((next + 6)), __th_12)
-    __th_14 = xa_be_wasm_mput("ti", al_wrap((next + 7)), __th_13)
-    __th_15 = xa_be_wasm_mput("ti2", al_wrap((next + 8)), __th_14)
-    __th_16 = xa_be_wasm_mput("tpc", al_wrap((next + 9)), __th_15)
-    __th_17 = xa_be_wasm_mput("tsb", al_wrap((next + 10)), __th_16)
-    __th_18 = xa_be_wasm_mput("tlow", al_wrap((next + 11)), __th_17)
-    __th_19 = xa_be_wasm_mput("tprev", al_wrap((next + 12)), __th_18)
-    __th_20 = xa_be_wasm_mput("slots", head(sl), __th_19)
-    __th_21 = xa_be_wasm_mput("K", k, __th_20)
-    __th_22 = xa_be_wasm_mput("S", s, __th_21)
-    __th_23 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_22)
-    __th_24 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_23)
-    __th_25 = xa_be_wasm_mput("alloca", nth(2, scan), __th_24)
-    __th_26 = xa_be_wasm_mput("framed", framed, __th_25)
-    __th_27 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"), __th_26)
-    __th_28 = xa_be_wasm_mput("across", across, __th_27)
-    __th_29 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_28)
-    __th_30 = xa_be_wasm_mput("bparams", xa_be_wasm_bparams(blks, 0, nb, {}), __th_29)
-    __th_31 = xa_be_wasm_mput("nb", nb, __th_30)
-    __th_32 = xa_be_wasm_mput("back", al_bool((al_len(back) > 0)), __th_31)
-    __th_33 = xa_be_wasm_mput("dispatch", head(dispatch), __th_32)
-    __th_34 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_33)
-    __th_35 = xa_be_wasm_mput("label-levels", levels, __th_34)
-    __th_36 = xa_be_wasm_mput("nlabels", al_len(head(layout)), __th_35)
-    __th_37 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_36)
-    __th_38 = xa_be_wasm_mput("rets", rets, __th_37)
-    __th_39 = xa_be_wasm_mput("dm", dm, __th_38)
-    __th_40 = xa_be_wasm_mput("flm", flm, __th_39)
-    return xa_be_wasm_mput("rt-p", rt_p, __th_40)
+    __th_4 = xa_be_wasm_mput("kconst", kc, __th_3)
+    __th_5 = xa_be_wasm_mput("lvtbl", lvtbl, __th_4)
+    __th_6 = xa_be_wasm_mput("loc", nth(0, al), __th_5)
+    __th_7 = xa_be_wasm_mput("lvt", nth(1, al), __th_6)
+    __th_8 = xa_be_wasm_mput("ltypes", xa_be_wasm_revcat(temps, nth(3, al)), __th_7)
+    __th_9 = xa_be_wasm_mput("ta", next, __th_8)
+    __th_10 = xa_be_wasm_mput("tb", al_wrap((next + 1)), __th_9)
+    __th_11 = xa_be_wasm_mput("tc", al_wrap((next + 2)), __th_10)
+    __th_12 = xa_be_wasm_mput("tf", al_wrap((next + 3)), __th_11)
+    __th_13 = xa_be_wasm_mput("tf2", al_wrap((next + 4)), __th_12)
+    __th_14 = xa_be_wasm_mput("tg", al_wrap((next + 5)), __th_13)
+    __th_15 = xa_be_wasm_mput("tg2", al_wrap((next + 6)), __th_14)
+    __th_16 = xa_be_wasm_mput("ti", al_wrap((next + 7)), __th_15)
+    __th_17 = xa_be_wasm_mput("ti2", al_wrap((next + 8)), __th_16)
+    __th_18 = xa_be_wasm_mput("tpc", al_wrap((next + 9)), __th_17)
+    __th_19 = xa_be_wasm_mput("tsb", al_wrap((next + 10)), __th_18)
+    __th_20 = xa_be_wasm_mput("tlow", al_wrap((next + 11)), __th_19)
+    __th_21 = xa_be_wasm_mput("tprev", al_wrap((next + 12)), __th_20)
+    __th_22 = xa_be_wasm_mput("slots", head(sl), __th_21)
+    __th_23 = xa_be_wasm_mput("K", k, __th_22)
+    __th_24 = xa_be_wasm_mput("S", s, __th_23)
+    __th_25 = xa_be_wasm_mput("N", al_wrap((k + s)), __th_24)
+    __th_26 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(r, 16) + nat)), __th_25)
+    __th_27 = xa_be_wasm_mput("alloca", nth(2, scan), __th_26)
+    __th_28 = xa_be_wasm_mput("framed", framed, __th_27)
+    __th_29 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard"), __th_28)
+    __th_30 = xa_be_wasm_mput("across", across, __th_29)
+    __th_31 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(blks, infos, nb, across, bparams), __th_30)
+    __th_32 = xa_be_wasm_mput("bidx", nth(1, cfg), __th_31)
+    __th_33 = xa_be_wasm_mput("bparams", bparams, __th_32)
+    __th_34 = xa_be_wasm_mput("nb", nb, __th_33)
+    __th_35 = xa_be_wasm_mput("back", al_bool((al_len(back) > 0)), __th_34)
+    __th_36 = xa_be_wasm_mput("dispatch", head(dispatch), __th_35)
+    __th_37 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_36)
+    __th_38 = xa_be_wasm_mput("label-levels", levels, __th_37)
+    __th_39 = xa_be_wasm_mput("nlabels", al_len(head(layout)), __th_38)
+    __th_40 = xa_be_wasm_mput("res", xa_be_wasm_res_vts(rets), __th_39)
+    __th_41 = xa_be_wasm_mput("rets", rets, __th_40)
+    __th_42 = xa_be_wasm_mput("dm", dm, __th_41)
+    __th_43 = xa_be_wasm_mput("flm", flm, __th_42)
+    return xa_be_wasm_mput("rt-p", rt_p, __th_43)
 
 # Emit one block's instructions and terminator.
 def xa_be_wasm_emit_blk(b, bi, fx, mc, acc):

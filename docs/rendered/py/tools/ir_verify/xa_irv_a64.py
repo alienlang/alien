@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 82 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1348,6 +1348,12 @@ def xav_a64_check_ptr_escape(ins: list[Any], st: list[Any], base: int, lo: int, 
                 (al_num_eq(lo, 8) and al_num_eq(nth(1, ins), 29)) or
                 (al_num_eq(lo, 16) and (nth(1, ins) in al_at(st, 15))))):
             return ""
+        elif (al_eq(op, sym("stp-off")) and
+            al_truthy(is_crec) and
+            al_num_eq(lo, 0) and
+            al_num_eq(nth(2, ins), 29) and
+            (not al_num_eq((al_at(st, 17) & xav_bit(nth(1, ins))), 0))):
+            return ""
         else:
             return (fn_name + "@" + str(idx) + ": forbidden store escaping TC/frame/stack pointer to memory")
 
@@ -1362,6 +1368,65 @@ def xav_a64_stk_base_off(base: int, st: list[Any]) -> tuple[bool, int]:
         return (True, (al_at(st, 15)).get(base))
     else:
         return (None, 0)
+
+# Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+# handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+# local
+def xav_a64_code_lbl_mark() -> int:
+    return -1152921504606846975
+
+# True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+# provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+# local
+def xav_a64_crec_field_ok_p(rt: int, f: int, st: list[Any]) -> bool:
+    if al_num_eq(f, 0):
+        return (al_bool((rt < 31)) and al_bool((not al_num_eq((al_at(st, 17) & xav_bit(rt)), 0))))
+    elif al_num_eq(f, 8):
+        return al_bool(al_num_eq(rt, 29))
+    elif al_num_eq(f, 16):
+        return al_bool((rt in al_at(st, 15)))
+    elif al_num_eq(f, 24):
+        return (
+            al_bool((rt in al_at(st, 13))) and
+            al_bool(al_num_eq((al_at(st, 13)).get(rt), xav_a64_code_lbl_mark()))
+        )
+    else:
+        return None
+
+# True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+# or the `stp-off` {previous top, x29} head at field 0.
+# local
+def xav_a64_crec_store_ok_p(ins: list[Any], f: int, st: list[Any]) -> bool:
+    if al_eq(head(ins), sym("str-x")):
+        return xav_a64_crec_field_ok_p(nth(1, ins), f, st)
+    elif al_eq(head(ins), sym("stp-off")):
+        return (
+            (
+                xav_a64_crec_field_ok_p(nth(2, ins), 8, st)
+                if al_truthy(xav_a64_crec_field_ok_p(nth(1, ins), 0, st))
+                else None
+            )
+            if al_num_eq(f, 0)
+            else None
+        )
+    else:
+        return None
+
+# True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+# installs the TC initial catch frame (x28 + 8704).
+# local
+def xav_a64_catch_top_src_ok_p(ins: list[Any], st: list[Any]) -> bool:
+    rt = nth(1, ins)
+    return (
+        al_eq(head(ins), sym("str-x")) and
+        (
+            al_bool((rt < 31)) and
+            (
+                al_bool((not al_num_eq(((al_at(st, 17) | al_at(st, 19)) & xav_bit(rt)), 0))) or
+                (al_bool((rt in al_at(st, 14))) and al_bool(al_num_eq((al_at(st, 14)).get(rt), 8704)))
+            )
+        )
+    )
 
 # Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 # for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
@@ -1396,7 +1461,7 @@ def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: 
                 return ""
             elif (al_eq(op, sym("stp-pre")) and al_num_eq(base, 31)):
                 nsp = al_wrap((al_at(st, 0) + lo))
-                lim = (al_at(st, 3) if al_truthy(al_at(st, 1)) else 0)
+                lim = (al_at(st, 3) if (al_truthy(al_at(st, 1)) or al_truthy(al_at(st, 2))) else 0)
                 if ((lo < 0) and al_num_eq((nsp & 15), 0) and (al_wrap((nsp + 16)) <= lim)):
                     return ""
                 else:
@@ -1408,7 +1473,7 @@ def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: 
                     okb, boff = xav_a64_stk_base_off(base, st)
                     elo = al_wrap((boff + lo))
                     ehi = al_wrap((boff + hi))
-                    lim = (al_at(st, 3) if al_truthy(al_at(st, 1)) else 0)
+                    lim = (al_at(st, 3) if (al_truthy(al_at(st, 1)) or al_truthy(al_at(st, 2))) else 0)
                     if (al_num_eq(base, 31) and (not al_num_eq((al_at(st, 0) & 15), 0))):
                         return (fn_name + "@" + str(idx) + ": unaligned stack pointer sp on sp-relative store")
                     elif (elo < al_at(st, 0)):
@@ -1421,16 +1486,25 @@ def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: 
                 boff = (0 if al_num_eq(base, 28) else tc_ptrs.get(base))
                 elo = al_wrap((boff + lo))
                 ehi = al_wrap((boff + hi))
-                if al_truthy(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p)):
-                    return ""
-                else:
+                if (not al_truthy(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))):
                     return (fn_name + "@" + str(idx) + ": forbidden write to private TC slot [x28 + " + str(elo) + "]")
+                elif ((elo < 8736) and
+                    (ehi > 8704) and
+                    (not al_truthy(xav_a64_crec_store_ok_p(ins, al_wrap((elo - 8704)), st)))):
+                    return (fn_name + "@" + str(idx) + ": unverified catch record field store at [x28 + " + str(elo) + "]")
+                elif ((elo < 216) and
+                    (ehi > 208) and
+                    ((not al_num_eq(elo, 208)) or
+                        (not al_num_eq(ehi, 216)) or
+                        (not al_truthy(xav_a64_catch_top_src_ok_p(ins, st))))):
+                    return (fn_name + "@" + str(idx) + ": catch top [x28 + 208] set to an unverified catch record")
+                else:
+                    return ""
             elif ((base < 31) and (not al_num_eq((crec_m & xav_bit(base)), 0))):
-                if (al_eq(op, sym("str-x")) and
-                    (al_num_eq(lo, 0) or al_num_eq(lo, 8) or al_num_eq(lo, 16) or al_num_eq(lo, 24))):
+                if al_truthy(xav_a64_crec_store_ok_p(ins, lo, st)):
                     return ""
                 else:
-                    return (fn_name + "@" + str(idx) + ": out-of-bounds store to catch record at offset " + str(lo))
+                    return (fn_name + "@" + str(idx) + ": unverified catch record field store at offset " + str(lo))
             elif ((base < 31) and
                 (not al_num_eq(((unk_m | (al_at(st, 17) | al_at(st, 18))) & xav_bit(base)), 0))):
                 return (fn_name + "@" + str(idx) + ": store through unknown-offset frame/TC pointer x" + str(base))
@@ -1661,7 +1735,7 @@ def xav_a64_step_ubnds(ins: list[Any], ubnds: XaiIntIntMap, um: int, wmask: int)
             return (map_put(ubnds, rd, ubnds.get(rn)), (um | xav_bit(rd)))
         else:
             return xav_a64_ubnd_kill(ubnds, um, wmask)
-    elif al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("and-bm0")):
+    elif al_equal(__xar_case_k, sym("and-bm")):
         rd = nth(1, ins)
         immr = nth(3, ins)
         imms = nth(4, ins)
@@ -1704,7 +1778,11 @@ def xav_a64_step_ubnds(ins: list[Any], ubnds: XaiIntIntMap, um: int, wmask: int)
 # local
 def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int) -> XaiIntIntMap:
     op = head(ins)
-    if (al_eq(op, sym("movz")) and (nth(1, ins) < 31)):
+    if (al_eq(op, sym("adr-lbl")) and
+        (nth(1, ins) < 31) and
+        al_truthy(xav_a64_local_lbl_p(nth(2, ins)))):
+        return map_put(consts, nth(1, ins), xav_a64_code_lbl_mark())
+    elif (al_eq(op, sym("movz")) and (nth(1, ins) < 31)):
         rd = nth(1, ins)
         imm = nth(2, ins)
         hw = nth(3, ins)
@@ -1758,7 +1836,15 @@ def xav_a64_step_frame(ins: list[Any], st: list[Any], wmask: int, fn_name: str, 
     elif (al_eq(op, sym("ldp-post")) and al_num_eq(nth(3, ins), 31)):
         d = al_wrap((8 * nth(4, ins)))
         nsp = al_wrap((sp + d))
-        if ((d > 0) and al_num_eq((d & 15), 0) and (nsp <= (fpo if al_truthy(fr) else 0))):
+        if ((not al_num_eq((wmask & (xav_bit(29) | xav_bit(30))), 0)) and
+            (not (al_equal(ins, [sym("ldp-post"), 9, 30, 31, 2]) and
+                (not al_num_eq((al_at(st, 20) & 4), 0)) and
+                (al_at(st, 21) < 0) and
+                al_num_eq(sp, al_at(st, 21))))):
+            return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": ldp-post reloads x29/x30 from an unverified stack slot"))
+        elif ((d > 0) and
+            al_num_eq((d & 15), 0) and
+            (nsp <= (fpo if (al_truthy(fr) or al_truthy(fps)) else 0))):
             return (True, nsp, fr, fps, fpo, "")
         else:
             return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": unbalanced ldp-post on sp"))
@@ -1794,7 +1880,7 @@ def xav_a64_step_frame(ins: list[Any], st: list[Any], wmask: int, fn_name: str, 
             )
             if (not al_num_eq((nsp & 15), 0)):
                 return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": unaligned stack pointer sp (" + str(nsp) + ")"))
-            elif (nsp > (fpo if al_truthy(fr) else 0)):
+            elif (nsp > (fpo if (al_truthy(fr) or al_truthy(fps)) else 0)):
                 return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": stack pointer sp raised above frame base"))
             else:
                 return (True, nsp, fr, fps, fpo, "")
@@ -1802,7 +1888,9 @@ def xav_a64_step_frame(ins: list[Any], st: list[Any], wmask: int, fn_name: str, 
         if (al_num_eq(nth(2, ins), 31) and (nth(3, ins) in consts)):
             mag = consts.get(nth(3, ins))
             nsp = (al_wrap((sp - mag)) if al_eq(op, sym("sub-ext")) else al_wrap((sp + mag)))
-            if ((mag > 0) and al_num_eq((nsp & 15), 0) and (nsp <= (fpo if al_truthy(fr) else 0))):
+            if ((mag > 0) and
+                al_num_eq((nsp & 15), 0) and
+                (nsp <= (fpo if (al_truthy(fr) or al_truthy(fps)) else 0))):
                 return (True, nsp, fr, fps, fpo, "")
             else:
                 return (None, sp, fr, fps, fpo, (fn_name + "@" + str(idx) + ": unaligned or out-of-range sp ext adjustment"))
@@ -1882,7 +1970,13 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             al_eq(op, sym("ldursb-x"))) and
         (rbit > 0)):
         is_tc, toff = xav_a64_tc_base_off(nth(2, ins), tc_in)
-        if (not al_truthy(is_tc)):
+        if ((not al_truthy(is_tc)) and
+            al_eq(op, sym("ldr-x")) and
+            al_num_eq(nth(3, ins), 0) and
+            (nth(2, ins) < 31) and
+            (not al_num_eq(((ctop_in | crec_in) & xav_bit(nth(2, ins))), 0))):
+            return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
+        elif (not al_truthy(is_tc)):
             return (tc0, stk0, unk0, ctop0, ccand0, crec0)
         elif (al_eq(op, sym("ldr-x")) and al_num_eq(al_wrap((toff + nth(3, ins))), 208)):
             return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)

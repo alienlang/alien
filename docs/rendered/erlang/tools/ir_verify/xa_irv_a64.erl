@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -1314,7 +1314,14 @@ end + Lo));
                                     ((Lo =:= 8) andalso (al_nth(1, Ins) =:= 29)) orelse
                                     ((Lo =:= 16) andalso maps:is_key(al_nth(1, Ins), al_at(St, 15))))) of
                                 true -> "";
-                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden store escaping TC/frame/stack pointer to memory")
+                                false -> case ((Op =:= 'stp-off') andalso
+                                    al_truthy(IsCrec) andalso
+                                    (Lo =:= 0) andalso
+                                    (al_nth(2, Ins) =:= 29) andalso
+                                    (not ((al_at(St, 17) band xav_bit(al_nth(1, Ins))) =:= 0))) of
+                                    true -> "";
+                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden store escaping TC/frame/stack pointer to memory")
+                                end
                             end
                         end
                     end
@@ -1336,6 +1343,65 @@ xav_a64_stk_base_off(Base, St) ->
             end
         end
     end.
+
+%% Marker value in `consts` (slot 13) of a register holding a local code label address from `adr-lbl` (a catch
+%% handler); a far-negative fixnum, so arithmetic with it never yields an accepted offset or size.
+% local
+% -spec xav_a64_code_lbl_mark() -> integer().
+xav_a64_code_lbl_mark() ->
+    -1152921504606846975.
+
+%% True when register rt may be stored into catch record field f (byte offset): 0 the previous catch top (catch-top
+%% provenance), 8 the frame pointer x29, 16 a stack pointer, 24 a local code label (the handler).
+% local
+% -spec xav_a64_crec_field_ok_p(integer(), integer(), list()) -> boolean().
+xav_a64_crec_field_ok_p(Rt, F, St) ->
+    case (F =:= 0) of
+        true -> ((Rt < 31) andalso (not ((al_at(St, 17) band xav_bit(Rt)) =:= 0)));
+        false -> case (F =:= 8) of
+            true -> (Rt =:= 29);
+            false -> case (F =:= 16) of
+                true -> maps:is_key(Rt, al_at(St, 15));
+                false -> case (F =:= 24) of
+                    true -> (maps:is_key(Rt, al_at(St, 13)) andalso
+                        (maps:get(Rt, al_at(St, 13), nil) =:= xav_a64_code_lbl_mark()));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when store ins writes catch record fields from field offset f only with verified values: one `str-x` field,
+%% or the `stp-off` {previous top, x29} head at field 0.
+% local
+% -spec xav_a64_crec_store_ok_p(list(), integer(), list()) -> boolean().
+xav_a64_crec_store_ok_p(Ins, F, St) ->
+    case (al_car(Ins) =:= 'str-x') of
+        true -> xav_a64_crec_field_ok_p(al_nth(1, Ins), F, St);
+        false -> case (al_car(Ins) =:= 'stp-off') of
+            true -> case (F =:= 0) of
+                true ->
+                    case al_truthy(xav_a64_crec_field_ok_p(al_nth(1, Ins), 0, St)) of
+                        true ->
+                            xav_a64_crec_field_ok_p(al_nth(2, Ins), 8, St);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+%% installs the TC initial catch frame (x28 + 8704).
+% local
+% -spec xav_a64_catch_top_src_ok_p(list(), list()) -> boolean().
+xav_a64_catch_top_src_ok_p(Ins, St) ->
+    Rt = al_nth(1, Ins),
+    ((al_car(Ins) =:= 'str-x') andalso
+        (Rt < 31) andalso
+        ((not (((al_at(St, 17) bor al_at(St, 19)) band xav_bit(Rt)) =:= 0)) orelse
+            (maps:is_key(Rt, al_at(St, 14)) andalso (maps:get(Rt, al_at(St, 14), nil) =:= 8704)))).
 
 %% Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 %% for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
@@ -1370,7 +1436,7 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx) ->
                         true -> "";
                         false -> case ((Op =:= 'stp-pre') andalso (Base =:= 31)) of
                             true -> Nsp = al_wrap((al_at(St, 0) + Lo)),
-                            Lim = case al_truthy(al_at(St, 1)) of
+                            Lim = case (al_truthy(al_at(St, 1)) orelse al_truthy(al_at(St, 2))) of
                                 true -> al_at(St, 3);
                                 false -> 0
                             end,
@@ -1385,7 +1451,7 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx) ->
                                         {values, Okb, Boff} = xav_a64_stk_base_off(Base, St),
                                         Elo = al_wrap((Boff + Lo)),
                                         Ehi = al_wrap((Boff + Hi)),
-                                        Lim_1 = case al_truthy(al_at(St, 1)) of
+                                        Lim_1 = case (al_truthy(al_at(St, 1)) orelse al_truthy(al_at(St, 2))) of
                                             true -> al_at(St, 3);
                                             false -> 0
                                         end,
@@ -1407,14 +1473,26 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx) ->
                                     end,
                                     Elo_1 = al_wrap((Boff_1 + Lo)),
                                     Ehi_1 = al_wrap((Boff_1 + Hi)),
-                                    case al_truthy(xav_a64_tc_store_span_ok_p(Elo_1, Ehi_1, StrictP)) of
-                                        true -> "";
-                                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to private TC slot [x28 + " ++ al_str(Elo_1) ++ "]")
+                                    case (not al_truthy(xav_a64_tc_store_span_ok_p(Elo_1, Ehi_1, StrictP))) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to private TC slot [x28 + " ++ al_str(Elo_1) ++ "]");
+                                        false -> case ((Elo_1 < 8736) andalso
+                                            (Ehi_1 > 8704) andalso
+                                            (not al_truthy(xav_a64_crec_store_ok_p(Ins, al_wrap((Elo_1 - 8704)), St)))) of
+                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at [x28 + " ++ al_str(Elo_1) ++ "]");
+                                            false -> case ((Elo_1 < 216) andalso
+                                                (Ehi_1 > 208) andalso
+                                                ((not (Elo_1 =:= 208)) orelse
+                                                    (not (Ehi_1 =:= 216)) orelse
+                                                    (not al_truthy(xav_a64_catch_top_src_ok_p(Ins, St))))) of
+                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
+                                                false -> ""
+                                            end
+                                        end
                                     end;
                                     false -> case ((Base < 31) andalso (not ((CrecM band xav_bit(Base)) =:= 0))) of
-                                        true -> case ((Op =:= 'str-x') andalso ((Lo =:= 0) orelse (Lo =:= 8) orelse (Lo =:= 16) orelse (Lo =:= 24))) of
+                                        true -> case al_truthy(xav_a64_crec_store_ok_p(Ins, Lo, St)) of
                                             true -> "";
-                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": out-of-bounds store to catch record at offset " ++ al_str(Lo))
+                                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at offset " ++ al_str(Lo))
                                         end;
                                         false -> case ((Base < 31) andalso
                                             (not (((UnkM bor (al_at(St, 17) bor al_at(St, 18))) band xav_bit(Base)) =:= 0))) of
@@ -1717,7 +1795,7 @@ xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
             true -> {values, al_put(Ubnds, Rd_1, maps:get(Rn, Ubnds, nil)), (Um bor xav_bit(Rd_1))};
             false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
         end;
-        AlCase_1 when AlCase_1 =:= 'and-bm'; AlCase_1 =:= 'and-bm0' -> Rd_2 = al_nth(1, Ins),
+        'and-bm' -> Rd_2 = al_nth(1, Ins),
         Immr = al_nth(3, Ins),
         Imms = al_nth(4, Ins),
         case ((Rd_2 < 31) andalso (Immr =:= 0) andalso (Imms >= 0) andalso (Imms =< 30)) of
@@ -1734,12 +1812,12 @@ xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
                 false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
             end
         end;
-        AlCase_2 when AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'ldur-b'; AlCase_2 =:= 'ldr-rb' -> Rd_4 = al_nth(1, Ins),
+        AlCase_1 when AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldr-rb' -> Rd_4 = al_nth(1, Ins),
         case (Rd_4 < 31) of
             true -> {values, al_put(Ubnds, Rd_4, 256), (Um bor xav_bit(Rd_4))};
             false -> {values, Ubnds, Um}
         end;
-        AlCase_3 when AlCase_3 =:= 'ldr-h'; AlCase_3 =:= 'ldur-h'; AlCase_3 =:= 'ldr-rh' -> Rd_5 = al_nth(1, Ins),
+        AlCase_2 when AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldr-rh' -> Rd_5 = al_nth(1, Ins),
         case (Rd_5 < 31) of
             true -> {values, al_put(Ubnds, Rd_5, 65536), (Um bor xav_bit(Rd_5))};
             false -> {values, Ubnds, Um}
@@ -1757,30 +1835,35 @@ xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
 % -spec xav_a64_step_consts(list(), xai_int_int_map(), integer()) -> xai_int_int_map().
 xav_a64_step_consts(Ins, Consts, Wmask) ->
     Op = al_car(Ins),
-    case ((Op =:= movz) andalso (al_nth(1, Ins) < 31)) of
-        true -> Rd = al_nth(1, Ins),
-        Imm = al_nth(2, Ins),
-        Hw = al_nth(3, Ins),
-        case (Hw =< 2) of
-            true -> al_put(Consts, Rd, al_wrap((Imm bsl (al_wrap((Hw * 16)) band 63))));
-            false -> maps:remove(Rd, Consts)
-        end;
-        false -> case ((Op =:= movk) andalso
-            (al_nth(1, Ins) < 31) andalso
-            maps:is_key(al_nth(1, Ins), Consts) andalso
-            (al_nth(3, Ins) =< 2)) of
-            true -> Rd_1 = al_nth(1, Ins),
-            Imm_1 = al_nth(2, Ins),
-            Sh = al_wrap((al_nth(3, Ins) * 16)),
-            Old = maps:get(Rd_1, Consts, nil),
-            Cleared = (Old band (al_wrap((65535 bsl (Sh band 63))) bxor 281474976710655)),
-            al_put(Consts, Rd_1, (Cleared bor al_wrap((Imm_1 bsl (Sh band 63)))));
-            false -> case ((Op =:= 'mov-rr') andalso
+    case ((Op =:= 'adr-lbl') andalso
+        (al_nth(1, Ins) < 31) andalso
+        al_truthy(xav_a64_local_lbl_p(al_nth(2, Ins)))) of
+        true -> al_put(Consts, al_nth(1, Ins), xav_a64_code_lbl_mark());
+        false -> case ((Op =:= movz) andalso (al_nth(1, Ins) < 31)) of
+            true -> Rd = al_nth(1, Ins),
+            Imm = al_nth(2, Ins),
+            Hw = al_nth(3, Ins),
+            case (Hw =< 2) of
+                true -> al_put(Consts, Rd, al_wrap((Imm bsl (al_wrap((Hw * 16)) band 63))));
+                false -> maps:remove(Rd, Consts)
+            end;
+            false -> case ((Op =:= movk) andalso
                 (al_nth(1, Ins) < 31) andalso
-                (al_nth(2, Ins) < 31) andalso
-                maps:is_key(al_nth(2, Ins), Consts)) of
-                true -> al_put(Consts, al_nth(1, Ins), maps:get(al_nth(2, Ins), Consts, nil));
-                false -> xav_a64_del_mask_loop(Consts, Wmask, 0)
+                maps:is_key(al_nth(1, Ins), Consts) andalso
+                (al_nth(3, Ins) =< 2)) of
+                true -> Rd_1 = al_nth(1, Ins),
+                Imm_1 = al_nth(2, Ins),
+                Sh = al_wrap((al_nth(3, Ins) * 16)),
+                Old = maps:get(Rd_1, Consts, nil),
+                Cleared = (Old band (al_wrap((65535 bsl (Sh band 63))) bxor 281474976710655)),
+                al_put(Consts, Rd_1, (Cleared bor al_wrap((Imm_1 bsl (Sh band 63)))));
+                false -> case ((Op =:= 'mov-rr') andalso
+                    (al_nth(1, Ins) < 31) andalso
+                    (al_nth(2, Ins) < 31) andalso
+                    maps:is_key(al_nth(2, Ins), Consts)) of
+                    true -> al_put(Consts, al_nth(1, Ins), maps:get(al_nth(2, Ins), Consts, nil));
+                    false -> xav_a64_del_mask_loop(Consts, Wmask, 0)
+                end
             end
         end
     end.
@@ -1814,14 +1897,21 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                 false -> case ((Op =:= 'ldp-post') andalso (al_nth(3, Ins) =:= 31)) of
                     true -> D_1 = al_wrap((8 * al_nth(4, Ins))),
                     Nsp = al_wrap((Sp + D_1)),
-                    case ((D_1 > 0) andalso
-                        ((D_1 band 15) =:= 0) andalso
-                        (Nsp =< case al_truthy(Fr) of
-                            true -> Fpo;
-                            false -> 0
-                        end)) of
-                        true -> {values, true, Nsp, Fr, Fps, Fpo, ""};
-                        false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unbalanced ldp-post on sp")}
+                    case ((not ((Wmask band (xav_bit(29) bor xav_bit(30))) =:= 0)) andalso
+                        (not ((Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
+                            (not ((al_at(St, 20) band 4) =:= 0)) andalso
+                            (al_at(St, 21) < 0) andalso
+                            (Sp =:= al_at(St, 21))))) of
+                        true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": ldp-post reloads x29/x30 from an unverified stack slot")};
+                        false -> case ((D_1 > 0) andalso
+                            ((D_1 band 15) =:= 0) andalso
+                            (Nsp =< case (al_truthy(Fr) orelse al_truthy(Fps)) of
+                                true -> Fpo;
+                                false -> 0
+                            end)) of
+                            true -> {values, true, Nsp, Fr, Fps, Fpo, ""};
+                            false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unbalanced ldp-post on sp")}
+                        end
                     end;
                     false -> case (Ins =:= ['mov-rr', 29, 31]) of
                         true -> case (al_truthy(Fps) andalso (not al_truthy(Fr)) andalso (Sp =:= Fpo)) of
@@ -1850,7 +1940,7 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                             end,
                                             case (not ((Nsp_1 band 15) =:= 0)) of
                                                 true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned stack pointer sp (" ++ al_str(Nsp_1) ++ ")")};
-                                                false -> case (Nsp_1 > case al_truthy(Fr) of
+                                                false -> case (Nsp_1 > case (al_truthy(Fr) orelse al_truthy(Fps)) of
                                                     true -> Fpo;
                                                     false -> 0
                                                 end) of
@@ -1869,7 +1959,7 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                                 end,
                                                 case ((Mag_1 > 0) andalso
                                                     ((Nsp_2 band 15) =:= 0) andalso
-                                                    (Nsp_2 =< case al_truthy(Fr) of
+                                                    (Nsp_2 =< case (al_truthy(Fr) orelse al_truthy(Fps)) of
                                                         true -> Fpo;
                                                         false -> 0
                                                     end)) of
@@ -1974,13 +2064,20 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                 (Op =:= 'ldursb-x')) andalso
             (Rbit > 0)) of
             true -> {values, IsTc, Toff} = xav_a64_tc_base_off(al_nth(2, Ins), TcIn),
-            case (not al_truthy(IsTc)) of
-                true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
-                false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + al_nth(3, Ins))) =:= 208)) of
-                    true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
-                    false -> case al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((Toff + al_nth(3, Ins))))) of
-                        true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
-                        false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
+            case ((not al_truthy(IsTc)) andalso
+                (Op =:= 'ldr-x') andalso
+                (al_nth(3, Ins) =:= 0) andalso
+                (al_nth(2, Ins) < 31) andalso
+                (not (((CtopIn bor CrecIn) band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
+                false -> case (not al_truthy(IsTc)) of
+                    true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                    false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + al_nth(3, Ins))) =:= 208)) of
+                        true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
+                        false -> case al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((Toff + al_nth(3, Ins))))) of
+                            true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
+                            false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
+                        end
                     end
                 end
             end;
