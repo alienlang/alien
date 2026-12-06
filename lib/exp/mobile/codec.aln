@@ -16,7 +16,7 @@
           BpBindEvent BpSetFrame BpListWindow BpScrollTo BpScrollRestore
           AmbpPacket make-ambppacket ambppacket-p
           ambppacket-flags ambppacket-view-epoch ambppacket-frame-seq ambppacket-ops
-          encode-ambp decode-ambp
+          encode-ambp decode-ambp encode-ambp-profile decode-ambp-profile
           AmevRecord make-amevrecord amevrecord-p
           amevrecord-kind amevrecord-target-node-id amevrecord-handler-id
           amevrecord-timestamp-ms amevrecord-arg0 amevrecord-arg1 amevrecord-arg2
@@ -30,7 +30,7 @@
           amefrecord-effect-id amefrecord-kind amefrecord-payload
           AmefPacket make-amefpacket amefpacket-p
           amefpacket-code-epoch amefpacket-effects
-          encode-amef decode-amef
+          encode-amef decode-amef encode-amef-profile decode-amef-profile
           AmmqReq make-ammqreq ammqreq-p
           ammqreq-req-id ammqreq-font-id ammqreq-font-weight ammqreq-font-size-q4
           ammqreq-max-w-q4 ammqreq-max-lines ammqreq-text
@@ -336,8 +336,17 @@
            ((sb3 !strbuf) (sb-i64 sb2 offset)))
       (sb-u32 sb3 jseq)))
 
-  ;; Encode all AMBP v1 opcodes directly into a unique strbuf while enforcing the 4 MiB cap.
-  (def- enc-bp-ops-sb ((ops (list BpOp)) (sb !strbuf)) -> (res/Result str i64)
+  ;; True iff the scalar value's wire bits pass am_prop_i32_valid for an admitted profile prop.
+  (def- bp-i32-admitted? ((profile i64) (pid i64) (val i64)) -> bool
+    (and (p/am-profile-prop-i32-p profile pid) (p/am-prop-i32-valid-p pid (i32-view val))))
+
+  ;; True iff pid is a scalar or string prop admitted by profile (AM_BP_UNSET_PROP).
+  (def- bp-prop-admitted? ((profile i64) (pid i64)) -> bool
+    (or (p/am-profile-prop-i32-p profile pid) (p/am-profile-prop-str-p profile pid)))
+
+  ;; Encode all AMBP v1 opcodes into a unique strbuf, enforcing the 4 MiB cap and the
+  ;; profile's view/prop/event admission exactly as am_ambp_next_op_profile decodes it.
+  (def- enc-bp-ops-sb ((profile i64) (ops (list BpOp)) (sb !strbuf)) -> (res/Result str i64)
     (if (null ops)
       (res/Ok (strbuf-to-str sb))
       (let ((cur-len (strbuf-len sb))
@@ -345,19 +354,19 @@
         (match (car ops)
           ((BpCreate nid kind)
            (cond
-             ((or (= nid 0) (< kind 0) (> kind 11)) (res/Err (p/AM-ERR-INVALID)))
+             ((or (= nid 0) (not (p/am-profile-view-admitted-p profile kind))) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 6) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
              (t
               (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-CREATE)))
                      ((sb2 !strbuf) (sb-u32 sb1 nid))
                      ((sb3 !strbuf) (sb-u8 sb2 kind)))
-                (enc-bp-ops-sb rest sb3)))))
+                (enc-bp-ops-sb profile rest sb3)))))
           ((BpSetRoot nid)
            (if (> (+ cur-len 5) 4194304)
              (res/Err (p/AM-ERR-FRAME-LIMIT))
              (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-SET-ROOT)))
                     ((sb2 !strbuf) (sb-u32 sb1 nid)))
-               (enc-bp-ops-sb rest sb2))))
+               (enc-bp-ops-sb profile rest sb2))))
           ((BpPresentStack entries)
            (let ((d (len entries)))
              (if (> d 255)
@@ -370,20 +379,20 @@
                     (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-PRESENT-STACK)))
                            ((sb2 !strbuf) (sb-u8 sb1 d))
                            ((sb3 !strbuf) (sb-pres-entries sb2 entries)))
-                      (enc-bp-ops-sb rest sb3))))))))
+                      (enc-bp-ops-sb profile rest sb3))))))))
           ((BpRemoveChild pid cid)
            (if (> (+ cur-len 9) 4194304)
              (res/Err (p/AM-ERR-FRAME-LIMIT))
              (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-REMOVE-CHILD)))
                     ((sb2 !strbuf) (sb-u32 sb1 pid))
                     ((sb3 !strbuf) (sb-u32 sb2 cid)))
-               (enc-bp-ops-sb rest sb3))))
+               (enc-bp-ops-sb profile rest sb3))))
           ((BpDestroy nid)
            (if (> (+ cur-len 5) 4194304)
              (res/Err (p/AM-ERR-FRAME-LIMIT))
              (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-DESTROY)))
                     ((sb2 !strbuf) (sb-u32 sb1 nid)))
-               (enc-bp-ops-sb rest sb2))))
+               (enc-bp-ops-sb profile rest sb2))))
           ((BpMoveChild pid cid tidx)
            (if (> (+ cur-len 13) 4194304)
              (res/Err (p/AM-ERR-FRAME-LIMIT))
@@ -391,7 +400,7 @@
                     ((sb2 !strbuf) (sb-u32 sb1 pid))
                     ((sb3 !strbuf) (sb-u32 sb2 cid))
                     ((sb4 !strbuf) (sb-u32 sb3 tidx)))
-               (enc-bp-ops-sb rest sb4))))
+               (enc-bp-ops-sb profile rest sb4))))
           ((BpInsertChild pid cid idx)
            (if (> (+ cur-len 13) 4194304)
              (res/Err (p/AM-ERR-FRAME-LIMIT))
@@ -399,21 +408,21 @@
                     ((sb2 !strbuf) (sb-u32 sb1 pid))
                     ((sb3 !strbuf) (sb-u32 sb2 cid))
                     ((sb4 !strbuf) (sb-u32 sb3 idx)))
-               (enc-bp-ops-sb rest sb4))))
+               (enc-bp-ops-sb profile rest sb4))))
           ((BpSetPropI32 nid pid val)
            (cond
-             ((not (p/am-prop-is-i32 pid)) (res/Err (p/AM-ERR-INVALID)))
+             ((not (bp-i32-admitted? profile pid val)) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 11) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
              (t
               (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-SET-PROP-I32)))
                      ((sb2 !strbuf) (sb-u32 sb1 nid))
                      ((sb3 !strbuf) (sb-u16 sb2 pid))
                      ((sb4 !strbuf) (sb-u32 sb3 val)))
-                (enc-bp-ops-sb rest sb4)))))
+                (enc-bp-ops-sb profile rest sb4)))))
           ((BpSetPropStr nid pid val)
            (let ((slen (len val)))
              (cond
-               ((not (p/am-prop-is-str pid)) (res/Err (p/AM-ERR-INVALID)))
+               ((not (p/am-profile-prop-str-p profile pid)) (res/Err (p/AM-ERR-INVALID)))
                ((> slen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
                ((not (utf8-valid? val)) (res/Err (p/AM-ERR-UTF8)))
                ((> (+ cur-len 9 slen) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
@@ -423,26 +432,26 @@
                        ((sb3 !strbuf) (sb-u16 sb2 pid))
                        ((sb4 !strbuf) (sb-u16 sb3 slen))
                        ((sb5 !strbuf) (strbuf-push-str! sb4 val)))
-                  (enc-bp-ops-sb rest sb5))))))
+                  (enc-bp-ops-sb profile rest sb5))))))
           ((BpUnsetProp nid pid)
            (cond
-             ((not (or (p/am-prop-is-i32 pid) (p/am-prop-is-str pid))) (res/Err (p/AM-ERR-INVALID)))
+             ((not (bp-prop-admitted? profile pid)) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 7) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
              (t
               (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-UNSET-PROP)))
                      ((sb2 !strbuf) (sb-u32 sb1 nid))
                      ((sb3 !strbuf) (sb-u16 sb2 pid)))
-                (enc-bp-ops-sb rest sb3)))))
+                (enc-bp-ops-sb profile rest sb3)))))
           ((BpBindEvent nid evk hid)
            (cond
-             ((or (< evk 1) (> evk 9)) (res/Err (p/AM-ERR-INVALID)))
+             ((not (p/am-profile-event-admitted-p profile evk)) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 10) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
              (t
               (let* (((sb1 !strbuf) (sb-u8 sb (p/AM-BP-BIND-EVENT)))
                      ((sb2 !strbuf) (sb-u32 sb1 nid))
                      ((sb3 !strbuf) (sb-u8 sb2 evk))
                      ((sb4 !strbuf) (sb-u32 sb3 hid)))
-                (enc-bp-ops-sb rest sb4)))))
+                (enc-bp-ops-sb profile rest sb4)))))
           ((BpSetFrame nid x y w h)
            (cond
              ((or (< w 0) (< h 0)
@@ -451,31 +460,32 @@
                   (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
               (res/Err (p/AM-ERR-OVERFLOW)))
              ((> (+ cur-len 21) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
-             (t (enc-bp-ops-sb rest (sb-bp-set-frame sb nid x y w h)))))
+             (t (enc-bp-ops-sb profile rest (sb-bp-set-frame sb nid x y w h)))))
           ((BpListWindow nid lid tot fi ei ih ch woy rsy sgen jseq)
            (cond
              ((or (= lid 0) (< fi 0) (< ei fi) (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
                   (< rsy 0) (< ch 0) (< woy 0))
               (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 57) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
-             (t (enc-bp-ops-sb rest (sb-bp-list-window sb nid lid tot fi ei ih ch woy rsy sgen jseq)))))
+             (t (enc-bp-ops-sb profile rest (sb-bp-list-window sb nid lid tot fi ei ih ch woy rsy sgen jseq)))))
           ((BpScrollTo nid ty jseq)
            (cond
              ((< ty 0) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 17) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
-             (t (enc-bp-ops-sb rest (sb-bp-scroll sb (p/AM-BP-SCROLL-TO) nid ty jseq)))))
+             (t (enc-bp-ops-sb profile rest (sb-bp-scroll sb (p/AM-BP-SCROLL-TO) nid ty jseq)))))
           ((BpScrollRestore nid rsy jseq)
            (cond
              ((< rsy 0) (res/Err (p/AM-ERR-INVALID)))
              ((> (+ cur-len 17) 4194304) (res/Err (p/AM-ERR-FRAME-LIMIT)))
-             (t (enc-bp-ops-sb rest (sb-bp-scroll sb (p/AM-BP-SCROLL-RESTORE) nid rsy jseq)))))))))
+             (t (enc-bp-ops-sb profile rest (sb-bp-scroll sb (p/AM-BP-SCROLL-RESTORE) nid rsy jseq)))))))))
 
-  ;; Encode an AmbpPacket into a byte-exact AMBP v1 buffer.
-  (def encode-ambp ((pkt AmbpPacket)) -> (res/Result str i64)
+  ;; Encode an AmbpPacket under profile into a byte-exact AMBP v1 buffer.
+  (def encode-ambp-profile ((profile i64) (pkt AmbpPacket)) -> (res/Result str i64)
     (let* ((flags (ambppacket-flags pkt))
            (ops (ambppacket-ops pkt))
            (n (len ops)))
       (cond
+        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
         ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
         ((> n (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
         (t
@@ -488,7 +498,11 @@
                 ((sb4 !strbuf) (sb-u32 sb3 (ambppacket-view-epoch pkt)))
                 ((sb5 !strbuf) (sb-u32 sb4 (ambppacket-frame-seq pkt)))
                 ((sb6 !strbuf) (sb-u32 sb5 n)))
-           (enc-bp-ops-sb ops sb6))))))
+           (enc-bp-ops-sb profile ops sb6))))))
+
+  ;; Encode an AmbpPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMBP v1 buffer.
+  (def encode-ambp ((pkt AmbpPacket)) -> (res/Result str i64)
+    (encode-ambp-profile (p/AM-PROFILE-LEGACY-V1) pkt))
 
   ;; Decode count presentation entries from buf starting at pos.
   (def- dec-bp-pres-loop ((buf str) (pos i64) (blen i64) (rem i64)
@@ -512,8 +526,8 @@
                 (dec-bp-pres-loop buf end blen (- rem 1)
                                   (cons (make-bppresententry sid rnid pk title) acc))))))))))
 
-  ;; Decode one AMBP v1 opcode at pos in buf, returning (op . next-pos).
-  (def- dec-bp-op ((buf str) (pos i64) (blen i64)) -> (res/Result (pair BpOp i64) i64)
+  ;; Decode one AMBP v1 opcode at pos in buf under profile admission, returning (op . next-pos).
+  (def- dec-bp-op ((profile i64) (buf str) (pos i64) (blen i64)) -> (res/Result (pair BpOp i64) i64)
     (if (>= pos blen)
       (res/Err (p/AM-ERR-INVALID))
       (let ((opc (rd-u8 buf pos))
@@ -524,7 +538,7 @@
              (res/Err (p/AM-ERR-INVALID))
              (let ((nid (rd-u32 buf p1))
                    (kind (rd-u8 buf (+ p1 4))))
-               (if (or (= nid 0) (> kind 11))
+               (if (or (= nid 0) (not (p/am-profile-view-admitted-p profile kind)))
                  (res/Err (p/AM-ERR-INVALID))
                  (res/Ok (cons (BpCreate nid kind) (+ p1 5)))))))
           ((= opc (p/AM-BP-SET-ROOT))
@@ -562,7 +576,7 @@
              (let ((nid (rd-u32 buf p1))
                    (pid (rd-u16 buf (+ p1 4)))
                    (val (rd-i32 buf (+ p1 6))))
-               (if (not (p/am-prop-is-i32 pid))
+               (if (not (bp-i32-admitted? profile pid val))
                  (res/Err (p/AM-ERR-INVALID))
                  (res/Ok (cons (BpSetPropI32 nid pid val) (+ p1 10)))))))
           ((= opc (p/AM-BP-SET-PROP-STR))
@@ -573,8 +587,8 @@
                     (slen (rd-u16 buf (+ p1 6)))
                     (end (+ p1 8 slen)))
                (cond
-                 ((not (p/am-prop-is-str pid)) (res/Err (p/AM-ERR-INVALID)))
                  ((> end blen) (res/Err (p/AM-ERR-INVALID)))
+                 ((not (p/am-profile-prop-str-p profile pid)) (res/Err (p/AM-ERR-INVALID)))
                  (t
                   (let ((s (sub buf (+ p1 8) end)))
                     (if (not (utf8-valid? s))
@@ -585,7 +599,7 @@
              (res/Err (p/AM-ERR-INVALID))
              (let ((nid (rd-u32 buf p1))
                    (pid (rd-u16 buf (+ p1 4))))
-               (if (not (or (p/am-prop-is-i32 pid) (p/am-prop-is-str pid)))
+               (if (not (bp-prop-admitted? profile pid))
                  (res/Err (p/AM-ERR-INVALID))
                  (res/Ok (cons (BpUnsetProp nid pid) (+ p1 6)))))))
           ((= opc (p/AM-BP-BIND-EVENT))
@@ -594,7 +608,7 @@
              (let ((nid (rd-u32 buf p1))
                    (evk (rd-u8 buf (+ p1 4)))
                    (hid (rd-u32 buf (+ p1 5))))
-               (if (or (< evk 1) (> evk 9))
+               (if (not (p/am-profile-event-admitted-p profile evk))
                  (res/Err (p/AM-ERR-INVALID))
                  (res/Ok (cons (BpBindEvent nid evk hid) (+ p1 9)))))))
           ((= opc (p/AM-BP-SET-FRAME))
@@ -654,20 +668,21 @@
           (t (res/Err (p/AM-ERR-INVALID)))))))
 
   ;; Decode rem AMBP opcodes and verify exact buffer consumption.
-  (def- dec-bp-ops-loop ((buf str) (pos i64) (blen i64) (rem i64)
+  (def- dec-bp-ops-loop ((profile i64) (buf str) (pos i64) (blen i64) (rem i64)
                         (acc (list BpOp))) -> (res/Result (list BpOp) i64)
     (if (<= rem 0)
       (if (= pos blen)
         (res/Ok (reverse acc))
         (res/Err (p/AM-ERR-INVALID)))
-      (match (dec-bp-op buf pos blen)
+      (match (dec-bp-op profile buf pos blen)
         ((res/Err e) (res/Err e))
-        ((res/Ok pr) (dec-bp-ops-loop buf (cdr pr) blen (- rem 1) (cons (car pr) acc))))))
+        ((res/Ok pr) (dec-bp-ops-loop profile buf (cdr pr) blen (- rem 1) (cons (car pr) acc))))))
 
-  ;; Decode and strictly validate an AMBP v1 wire buffer.
-  (def decode-ambp ((buf str)) -> (res/Result AmbpPacket i64)
+  ;; Decode and strictly validate an AMBP v1 wire buffer under profile admission.
+  (def decode-ambp-profile ((profile i64) (buf str)) -> (res/Result AmbpPacket i64)
     (let ((blen (len buf)))
-      (if (or (< blen (p/AM-AMBP-HDR-SIZE)) (> blen 4194304))
+      (if (or (not (p/am-profile-valid-p profile))
+              (< blen (p/AM-AMBP-HDR-SIZE)) (> blen 4194304))
         (res/Err (p/AM-ERR-INVALID))
         (let ((magic (rd-u32 buf 0))
               (ver (rd-u16 buf 4))
@@ -681,9 +696,13 @@
             ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
             (t
-             (match (dec-bp-ops-loop buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)
+             (match (dec-bp-ops-loop profile buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))
                ((res/Ok ops) (res/Ok (make-ambppacket flags vep fseq ops))))))))))
+
+  ;; Decode and strictly validate an AMBP v1 wire buffer under AM_PROFILE_LEGACY_V1.
+  (def decode-ambp ((buf str)) -> (res/Result AmbpPacket i64)
+    (decode-ambp-profile (p/AM-PROFILE-LEGACY-V1) buf))
 
   ;; ---------------------------------------------------------------------------
   ;; AMEV v1 wire types, encoder, and decoder (20-byte header + 44-byte records)
@@ -939,6 +958,9 @@
             ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
             ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+            ;; am_amev_decode_profile rejects a count the buffer cannot hold before any record (so a
+            ;; truncated batch is INVALID even when its first record would fail UTF-8 validation).
+            ((> cnt (/ (- blen (p/AM-AMEV-HDR-SIZE)) (p/AM-AMEV-REC-HDR-SIZE))) (res/Err (p/AM-ERR-INVALID)))
             (t
              (match (dec-amev-recs-profile profile buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))
@@ -963,8 +985,8 @@
     (code-epoch i64)
     (effects (list AmefRecord)))
 
-  ;; Encode AMEF records while enforcing the 256 KiB cap.
-  (def- enc-amef-recs ((es (list AmefRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
+  ;; Encode AMEF records of profile-admitted effect kinds while enforcing the 256 KiB cap.
+  (def- enc-amef-recs ((profile i64) (es (list AmefRecord)) (acc (list str)) (tot i64)) -> (res/Result (list str) i64)
     (if (null es)
       (res/Ok (reverse acc))
       (let* ((e (car es))
@@ -972,7 +994,7 @@
              (pay (amefrecord-payload e))
              (plen (len pay)))
         (cond
-          ((or (< k 1) (> k 5)) (res/Err (p/AM-ERR-INVALID)))
+          ((not (p/am-profile-effect-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
           ((> plen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           (t
            (let* ((rec (bytes-concat (list (wr-u32 (amefrecord-effect-id e))
@@ -983,25 +1005,31 @@
                   (nb (+ tot (len rec))))
              (if (> nb 262144)
                (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE))
-               (enc-amef-recs (cdr es) (cons rec acc) nb))))))))
+               (enc-amef-recs profile (cdr es) (cons rec acc) nb))))))))
 
-  ;; Encode an AmefPacket into a byte-exact AMEF v1 buffer.
-  (def encode-amef ((pkt AmefPacket)) -> (res/Result str i64)
+  ;; Encode an AmefPacket under profile (AM_EFF_NATIVE needs UI_V1) into a byte-exact AMEF v1 buffer.
+  (def encode-amef-profile ((profile i64) (pkt AmefPacket)) -> (res/Result str i64)
     (let* ((es (amefpacket-effects pkt))
            (n (len es)))
-      (if (> n (p/AM-MAX-EFFECTS-LIVE))
-        (res/Err (p/AM-ERR-EFFECT-CAP))
-        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEF))
-                                       (wr-u16 (p/AM-PROTO-VERSION))
-                                       (wr-u16 0)
-                                       (wr-u32 (amefpacket-code-epoch pkt))
-                                       (wr-u32 n)))))
-          (match (enc-amef-recs es nil (p/AM-AMEF-HDR-SIZE))
-            ((res/Err e) (res/Err e))
-            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+      (cond
+        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
+        ((> n (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
+        (t
+         (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEF))
+                                        (wr-u16 (p/AM-PROTO-VERSION))
+                                        (wr-u16 0)
+                                        (wr-u32 (amefpacket-code-epoch pkt))
+                                        (wr-u32 n)))))
+           (match (enc-amef-recs profile es nil (p/AM-AMEF-HDR-SIZE))
+             ((res/Err e) (res/Err e))
+             ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
+
+  ;; Encode an AmefPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEF v1 buffer.
+  (def encode-amef ((pkt AmefPacket)) -> (res/Result str i64)
+    (encode-amef-profile (p/AM-PROFILE-LEGACY-V1) pkt))
 
   ;; Decode rem AMEF records from buf and enforce exact consumption.
-  (def- dec-amef-recs ((buf str) (pos i64) (blen i64) (rem i64)
+  (def- dec-amef-recs ((profile i64) (buf str) (pos i64) (blen i64) (rem i64)
                        (acc (list AmefRecord))) -> (res/Result (list AmefRecord) i64)
     (cond
       ((<= rem 0)
@@ -1014,15 +1042,17 @@
               (plen (rd-u16 buf (+ pos 6)))
               (end (+ pos 8 plen)))
          (cond
-           ((or (< k 1) (> k 5) (not (= rsv 0)) (> end blen)) (res/Err (p/AM-ERR-INVALID)))
+           ((or (not (p/am-profile-effect-admitted-p profile k)) (not (= rsv 0)) (> end blen))
+            (res/Err (p/AM-ERR-INVALID)))
            (t
-            (dec-amef-recs buf end blen (- rem 1)
+            (dec-amef-recs profile buf end blen (- rem 1)
                            (cons (make-amefrecord eid k (sub buf (+ pos 8) end)) acc))))))))
 
-  ;; Decode and strictly validate an AMEF v1 wire buffer.
-  (def decode-amef ((buf str)) -> (res/Result AmefPacket i64)
+  ;; Decode and strictly validate an AMEF v1 wire buffer under profile effect admission.
+  (def decode-amef-profile ((profile i64) (buf str)) -> (res/Result AmefPacket i64)
     (let ((blen (len buf)))
-      (if (or (< blen (p/AM-AMEF-HDR-SIZE)) (> blen 262144))
+      (if (or (not (p/am-profile-valid-p profile))
+              (< blen (p/AM-AMEF-HDR-SIZE)) (> blen 262144))
         (res/Err (p/AM-ERR-INVALID))
         (let ((magic (rd-u32 buf 0))
               (ver (rd-u16 buf 4))
@@ -1035,9 +1065,13 @@
             ((not (= flags 0)) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
             (t
-             (match (dec-amef-recs buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)
+             (match (dec-amef-recs profile buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))
                ((res/Ok es) (res/Ok (make-amefpacket cep es))))))))))
+
+  ;; Decode and strictly validate an AMEF v1 wire buffer under AM_PROFILE_LEGACY_V1.
+  (def decode-amef ((buf str)) -> (res/Result AmefPacket i64)
+    (decode-amef-profile (p/AM-PROFILE-LEGACY-V1) buf))
 
   ;; ---------------------------------------------------------------------------
   ;; AMMQ v1 and AMMR v1 wire types, encoders, and decoders (24-byte header)
