@@ -3377,7 +3377,8 @@ xa_o2_cse_bi2_p(Hn, Args, Rtenv, Mset, Ctxinfo) ->
                         "=",
                         "bytes-skip-ws",
                         "bytes-scan-atom",
-                        "bytes-u32-at"
+                        "bytes-u32-at",
+                        "bytes-crc32c"
                     )
             end
         end

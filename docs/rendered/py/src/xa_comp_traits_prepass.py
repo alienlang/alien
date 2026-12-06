@@ -1817,7 +1817,9 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "fd-mmap-read-u8") or
                 al_equal(nm, "fd-mmap-read-i64") or
                 al_equal(nm, "fd-mmap-read-i64-vec") or
-                al_equal(nm, "fd-mmap-read-f64-vec")):
+                al_equal(nm, "fd-mmap-read-f64-vec") or
+                al_equal(nm, "fd-mmap-read-i32-vec") or
+                al_equal(nm, "fd-mmap-read-f32-vec")):
                 return "fs-ro"
             elif (al_equal(nm, "fd-open") or
                 al_equal(nm, "fd-close") or
@@ -2541,6 +2543,7 @@ def xa_static_fix_expr_p(expr, pfix, funs):
                         "bytes-skip-ws",
                         "bytes-scan-atom",
                         "bytes-find-byte",
+                        "bytes-crc32c",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

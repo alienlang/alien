@@ -708,7 +708,7 @@ export function xaAirH2lMarkF64Arg(opnd: unknown, origOpnd: unknown, b: unknown,
   } else {
     const vn = xaAirVOpArg1(opnd);
     const db = xaSbGetVal(vn, defBlk);
-    if ((((db === null) || (!(db === b))) && (!(al_truthy(xaSbHasP(vn, pbox)))))) {
+    if ((((db === null) || (db > b)) && (!(al_truthy(xaSbHasP(vn, pbox)))))) {
       return xaSbPut(vn, true, mb0);
     } else if ((al_truthy(isBin) &&
       (!(al_truthy(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) ||
@@ -756,11 +756,16 @@ export function xaAirH2lFpMarkEdgeArgs(args: unknown, qs: unknown, b: unknown, s
     const a = head(args);
     const q = (pairp(qs) ? head(qs) : null);
     const rv = (al_eq(xaAirVOpTag(a), sym("var")) ? xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0n) : null);
+    const db = ((rv === null) ? null : xaSbGetVal(rv, defBlk));
     const keep = (
       (!(rv === null))
         ? (
           pairp(q)
-            ? (al_truthy(xaSbHasP(nth(0n, q), conv)) ? al_equal(xaSbGetVal(rv, defBlk), b) : null)
+            ? (
+              al_truthy(xaSbHasP(nth(0n, q), conv))
+                ? (al_bool((!(db === null))) && al_bool((db <= b)))
+                : null
+            )
             : null
         )
         : null
@@ -1387,7 +1392,8 @@ export function xaAirH2lBlksLoop(blocks: unknown, b: unknown, nb: unknown, valtb
     const battrs = xaAirBlkAttrs(blk);
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
-    const st1 = xaAirH2lStSetF64map(xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st)), seed);
+    const st0 = xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st));
+    const st1 = ((b === 0n) ? xaAirH2lStSetF64map(st0, seed) : st0);
     const vs1 = xaAirH2lStVs(st1);
     const fz = ((vs1 === null) ? null : xaSbGetVal(b, al_vec_ref(vs1, 7n)));
     if ((!(fz === null))) {

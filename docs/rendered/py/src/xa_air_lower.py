@@ -2652,6 +2652,52 @@ def xa_air_l_rt_builtin_lo(hn):
         return [3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"]
     elif al_equal(hn, "fd-mmap-read-f64-vec"):
         return [3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-i32-vec"):
+        return [3, 3, "rt_b_fd_mmap_read_i32_vec", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-f32-vec"):
+        return [3, 3, "rt_b_fd_mmap_read_f32_vec", "fs-ro"]
+    elif al_equal(hn, "bytes-crc32c"):
+        return [3, 3, "rt_b_bytes_crc32c", None]
+    elif al_equal(hn, "bytes-to-i64-vec"):
+        return [3, 3, "rt_b_bytes_to_i64_vec", None]
+    elif al_equal(hn, "bytes-to-f64-vec"):
+        return [3, 3, "rt_b_bytes_to_f64_vec", None]
+    elif al_equal(hn, "bytes-to-i32-vec"):
+        return [3, 3, "rt_b_bytes_to_i32_vec", None]
+    elif al_equal(hn, "bytes-to-f32-vec"):
+        return [3, 3, "rt_b_bytes_to_f32_vec", None]
+    elif al_equal(hn, "bytes-from-tvec"):
+        return [3, 3, "rt_b_bytes_from_tvec", None]
+    elif al_equal(hn, "i32-vec-filter-range"):
+        return [5, 5, "rt_b_i32_vec_filter_range", None]
+    elif al_equal(hn, "f64-vec-filter-sel"):
+        return [5, 5, "rt_b_f64_vec_filter_sel", None]
+    elif al_equal(hn, "i32-vec-hist"):
+        return [4, 4, "rt_b_i32_vec_hist", None]
+    elif al_equal(hn, "f64-vec-scatter-add"):
+        return [5, 5, "rt_b_f64_vec_scatter_add", None]
+    elif al_equal(hn, "i64-vec-radix-part8"):
+        return [4, 4, "rt_b_i64_vec_radix_part8", None]
+    elif al_equal(hn, "i32-vec-pack-cond"):
+        return [7, 7, "rt_b_i32_vec_pack_cond", None]
+    elif al_equal(hn, "i64-vec-count-distinct-sel"):
+        return [2, 2, "rt_b_i64_vec_count_distinct_sel", None]
+    elif al_equal(hn, "i64-vec-hash-sum"):
+        return [4, 4, "rt_b_i64_vec_hash_sum", None]
+    elif al_equal(hn, "f64-vec-mul-add1"):
+        return [3, 3, "rt_b_f64_vec_mul_add1", None]
+    elif al_equal(hn, "f64-vec-scatter-add2"):
+        return [6, 6, "rt_b_f64_vec_scatter_add2", None]
+    elif al_equal(hn, "i32-vec-filter-sel"):
+        return [4, 4, "rt_b_i32_vec_filter_sel", None]
+    elif al_equal(hn, "f64-vec-dot-sel"):
+        return [3, 3, "rt_b_f64_vec_dot_sel", None]
+    elif al_equal(hn, "i32-vec-mask-range"):
+        return [5, 5, "rt_b_i32_vec_mask_range", None]
+    elif al_equal(hn, "f64-vec-mask-filter"):
+        return [6, 6, "rt_b_f64_vec_mask_filter", None]
+    elif al_equal(hn, "f64-vec-mask-dot"):
+        return [4, 4, "rt_b_f64_vec_mask_dot", None]
     elif al_equal(hn, "__xa_b_f64"):
         return [1, 1, "rt_b_f64", None]
     elif al_equal(hn, "__xa_slice_chk"):

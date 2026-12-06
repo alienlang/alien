@@ -2457,7 +2457,9 @@ xa_op_required_cap(Hname0) ->
                         (Nm =:= "fd-mmap-read-u8") orelse
                         (Nm =:= "fd-mmap-read-i64") orelse
                         (Nm =:= "fd-mmap-read-i64-vec") orelse
-                        (Nm =:= "fd-mmap-read-f64-vec")) of
+                        (Nm =:= "fd-mmap-read-f64-vec") orelse
+                        (Nm =:= "fd-mmap-read-i32-vec") orelse
+                        (Nm =:= "fd-mmap-read-f32-vec")) of
                         true -> "fs-ro";
                         false -> case ((Nm =:= "fd-open") orelse
                             (Nm =:= "fd-close") orelse
@@ -3297,6 +3299,7 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                                         "bytes-skip-ws",
                                         "bytes-scan-atom",
                                         "bytes-find-byte",
+                                        "bytes-crc32c",
                                         "slice-len",
                                         "slice-ref",
                                         "f64-vec-len",

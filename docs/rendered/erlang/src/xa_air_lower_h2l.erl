@@ -137,7 +137,7 @@ xa_air_h2l_st_set_kinds(St, KindMap, DataMap) ->
         ])
     ).
 
-%% Replace the intra-block boxed-to-unboxed `f64` tracking map (reset at block boundaries).
+%% Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 xa_air_h2l_st_set_f64map(St, F64map) ->
     C = al_at(St, 5),
     case (al_at(C, 6) =:= F64map) of
@@ -542,26 +542,44 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                             false -> case ((Rtn =:= "rt_b_i64_vec_make") orelse
                                                                                 (Rtn =:= "rt_b_i64_vec_from_list") orelse
                                                                                 (Rtn =:= "rt_b_i64_vec_set") orelse
-                                                                                (Rtn =:= "rt_fbip_i64_vec_set")) of
+                                                                                (Rtn =:= "rt_fbip_i64_vec_set") orelse
+                                                                                (Rtn =:= "rt_b_fd_mmap_read_i64_vec") orelse
+                                                                                (Rtn =:= "rt_b_bytes_to_i64_vec") orelse
+                                                                                (Rtn =:= "rt_b_i32_vec_hist")) of
                                                                                 true -> "i64-vec";
                                                                                 false -> case ((Rtn =:= "rt_b_f64_vec_from_list") orelse
                                                                                     (Rtn =:= "rt_b_f64_vec_set") orelse
-                                                                                    (Rtn =:= "rt_fbip_f64_vec_set")) of
+                                                                                    (Rtn =:= "rt_fbip_f64_vec_set") orelse
+                                                                                    (Rtn =:= "rt_b_fd_mmap_read_f64_vec") orelse
+                                                                                    (Rtn =:= "rt_b_bytes_to_f64_vec") orelse
+                                                                                    (Rtn =:= "rt_b_f64_vec_scatter_add") orelse
+                                                                                    (Rtn =:= "rt_b_f64_vec_mul_add1")) of
                                                                                     true -> "f64-vec";
                                                                                     false -> case ((Rtn =:= "rt_b_i32_vec_make") orelse
                                                                                         (Rtn =:= "rt_b_i32_vec_from_list") orelse
                                                                                         (Rtn =:= "rt_b_i32_vec_set") orelse
-                                                                                        (Rtn =:= "rt_fbip_i32_vec_set")) of
+                                                                                        (Rtn =:= "rt_fbip_i32_vec_set") orelse
+                                                                                        (Rtn =:= "rt_b_fd_mmap_read_i32_vec") orelse
+                                                                                        (Rtn =:= "rt_b_bytes_to_i32_vec") orelse
+                                                                                        (Rtn =:= "rt_b_i32_vec_filter_range") orelse
+                                                                                        (Rtn =:= "rt_b_f64_vec_filter_sel") orelse
+                                                                                        (Rtn =:= "rt_b_i32_vec_pack_cond") orelse
+                                                                                        (Rtn =:= "rt_b_i32_vec_filter_sel")) of
                                                                                         true -> "i32-vec";
                                                                                         false -> case ((Rtn =:= "rt_b_f32_vec_make") orelse
                                                                                             (Rtn =:= "rt_b_f32_vec_from_list") orelse
                                                                                             (Rtn =:= "rt_b_f32_vec_set") orelse
-                                                                                            (Rtn =:= "rt_fbip_f32_vec_set")) of
+                                                                                            (Rtn =:= "rt_fbip_f32_vec_set") orelse
+                                                                                            (Rtn =:= "rt_b_fd_mmap_read_f32_vec") orelse
+                                                                                            (Rtn =:= "rt_b_bytes_to_f32_vec")) of
                                                                                             true -> "f32-vec";
                                                                                             false -> case ((Rtn =:= "rt_b_u8_vec_make") orelse
                                                                                                 (Rtn =:= "rt_b_u8_vec_from_list") orelse
                                                                                                 (Rtn =:= "rt_b_u8_vec_set") orelse
-                                                                                                (Rtn =:= "rt_fbip_u8_vec_set")) of
+                                                                                                (Rtn =:= "rt_fbip_u8_vec_set") orelse
+                                                                                                (Rtn =:= "rt_b_fd_mmap_read_u8") orelse
+                                                                                                (Rtn =:= "rt_b_i32_vec_mask_range") orelse
+                                                                                                (Rtn =:= "rt_b_f64_vec_mask_filter")) of
                                                                                                 true -> "u8-vec";
                                                                                                 false -> case (Rtn =:= "rt_b_future") of
                                                                                                     true -> "future";
@@ -580,6 +598,8 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                                         (Rtn =:= "rt_b_bytes_scan_atom") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_byte") orelse
                                                                                                         al_truthy(xa_word_rt_fix_p(Rtn)) orelse
+                                                                                                        (Rtn =:= "rt_b_bytes_crc32c") orelse
+                                                                                                        (Rtn =:= "rt_b_i64_vec_count_distinct_sel") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_byte_in") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_json_special") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_skip_json_ws") orelse

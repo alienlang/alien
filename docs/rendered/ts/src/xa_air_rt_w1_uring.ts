@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 34 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 37 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -889,6 +889,150 @@ export function xaAirRtW1uFdMmapReadF64VecRoutine(): unknown {
         ]
       ]
     ]
+  ];
+}
+
+/** Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88). */
+export function xaAirRtW1uMmapReadVec4Routine(): unknown {
+  return [
+    sym("routine"),
+    "rt_w1u_mmap_read_vec4",
+    [
+      [sym("handle_v"), sym("val")],
+      [sym("boff_v"), sym("val")],
+      [sym("count_v"), sym("val")],
+      [sym("subtag"), sym("i64")]
+    ],
+    sym("->"),
+    [sym("val")],
+    [sym("call-void"), "rt_w1s_chk_cap", 2n],
+    [
+      sym("if"),
+      [
+        sym("or"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("handle_v")], 7n], 0n],
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("boff_v")], 7n], 0n],
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("count_v")], 7n], 0n]
+      ],
+      [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+    ],
+    [
+      sym("let*"),
+      [
+        [sym("handle"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("handle_v")], 3n]],
+        [sym("boff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("boff_v")], 3n]],
+        [sym("count"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("count_v")], 3n]]
+      ],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("<="), sym("handle"), 0n],
+          [sym("<"), sym("boff"), 0n],
+          [sym("<"), sym("count"), 0n],
+          [sym("u>"), sym("count"), 16777216n]
+        ],
+        [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [null]]]
+      ],
+      [
+        sym("let"),
+        [[sym("nbytes"), sym("i64"), [sym("shl"), sym("count"), 2n]]],
+        [
+          sym("if"),
+          [sym("=="), [sym("call"), "rt_w1u_check_range", sym("handle"), sym("boff"), sym("nbytes")], 0n],
+          [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [null]]]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16n, sym("nbytes")], 7n], -8n]],
+            [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+            [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+          ],
+          [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], sym("subtag")]],
+          [sym("store"), sym("i64"), sym("pp"), 8n, sym("count")],
+          [
+            sym("if"),
+            [sym(">"), sym("nbytes"), 0n],
+            [
+              sym("store"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("+"), sym("p"), [sym("-"), sym("totb"), 8n]]],
+              0n,
+              0n
+            ]
+          ],
+          [
+            sym("let"),
+            [[sym("vv"), sym("val"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]],
+            [sym("if"), [sym("=="), sym("nbytes"), 0n], [sym("ret"), sym("vv")]],
+            [
+              sym("let"),
+              [[sym("info"), sym("ptr"), [sym("alloca"), 8n]]],
+              [
+                sym("let"),
+                [[sym("base"), sym("i64"), [sym("call"), "rt_w1u_acquire_reader", sym("handle"), sym("info")]]],
+                [
+                  sym("if"),
+                  [sym("=="), sym("base"), 0n],
+                  [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [null]]]
+                ],
+                [
+                  sym("let"),
+                  [[sym("mlen"), sym("i64"), [sym("load"), sym("i64"), sym("info"), 0n]]],
+                  [
+                    sym("if"),
+                    [
+                      sym("or"),
+                      [sym("u>"), sym("boff"), sym("mlen")],
+                      [sym("u>"), sym("nbytes"), [sym("-"), sym("mlen"), sym("boff")]]
+                    ],
+                    [
+                      sym("progn"),
+                      [sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                      [sym("call-void"), "rt_w1s_io_err"],
+                      [sym("ret"), [null]]
+                    ]
+                  ],
+                  [
+                    sym("memcpy"),
+                    [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("vv")], 5n], 16n]],
+                    [sym("i64->ptr"), [sym("+"), sym("base"), sym("boff")]],
+                    sym("nbytes")
+                  ],
+                  [sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                  [sym("ret"), sym("vv")]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184). */
+export function xaAirRtW1uFdMmapReadI32VecRoutine(): unknown {
+  return [
+    sym("routine"),
+    "rt_b_fd_mmap_read_i32_vec",
+    [[sym("handle_v"), sym("val")], [sym("boff_v"), sym("val")], [sym("count_v"), sym("val")]],
+    sym("->"),
+    [sym("val")],
+    [sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 184n]
+  ];
+}
+
+/** fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88). */
+export function xaAirRtW1uFdMmapReadF32VecRoutine(): unknown {
+  return [
+    sym("routine"),
+    "rt_b_fd_mmap_read_f32_vec",
+    [[sym("handle_v"), sym("val")], [sym("boff_v"), sym("val")], [sym("count_v"), sym("val")]],
+    sym("->"),
+    [sym("val")],
+    [sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 88n]
   ];
 }
 
@@ -3460,6 +3604,9 @@ export function xaAirRtW1uRoutines(): unknown {
     xaAirRtW1uFdMmapReadI64Routine(),
     xaAirRtW1uFdMmapReadI64VecRoutine(),
     xaAirRtW1uFdMmapReadF64VecRoutine(),
+    xaAirRtW1uMmapReadVec4Routine(),
+    xaAirRtW1uFdMmapReadI32VecRoutine(),
+    xaAirRtW1uFdMmapReadF32VecRoutine(),
     xaAirRtW1uUringProbeRoutine(),
     xaAirRtW1uPwriteFallbackRoutine(),
     xaAirRtW1uPreadFallbackRoutine(),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3387,6 +3387,56 @@ func xaBeX64EmitInNursery(d0 any, opObj any, locMap any, vmap any, fr any, dataM
 	return xaBeX64StoreGpr(dloc, rd, __th_15)
 }
 
+// Inline x86-64 fast path for `call.rt rt_w1d_vec_writable(obj) -> i64`: accepts nursery
+// (`obj >=u gs:[16] && obj >=u gs:[65488] && obj <u r13`) OR thread-local old space
+// (`gs:[65488] == 0 && gs:[65496] == 0 && gs:[320] == 0 && gs:[40] <=u obj <u gs:[56]`).
+// local
+func xaBeX64EmitVecWritable(d0 any, opObj any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dloc := xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)
+	dg := xaBeX64OpGprId(dloc)
+	rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+	loldR := xaBeX64NewLbl(".Lvw_o_", st)
+	lold := alHead(loldR)
+	lnoR := xaBeX64NewLbl(".Lvw_n_", alTail(loldR))
+	lno := alHead(lnoR)
+	ldnR := xaBeX64NewLbl(".Lvw_d_", alTail(lnoR))
+	ldn := alHead(ldnR)
+	__th_1 := alTail(ldnR)
+	__th_2 := xaBeX64LoadOpGpr(opObj, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+	__th_3 := xaBeX64Emit([]any{70, 10, 16}, __th_2)
+	__th_4 := xaBeX64Emit([]any{22, 11, 10}, __th_3)
+	__th_5 := xaBeX64Emit([]any{5, "b", lold}, __th_4)
+	__th_6 := xaBeX64Emit([]any{70, 10, 65488}, __th_5)
+	__th_7 := xaBeX64Emit([]any{22, 11, 10}, __th_6)
+	__th_8 := xaBeX64Emit([]any{5, "b", lold}, __th_7)
+	__th_9 := xaBeX64Emit([]any{22, 11, 13}, __th_8)
+	__th_10 := xaBeX64Emit([]any{5, "ae", lold}, __th_9)
+	__th_11 := xaBeX64Emit([]any{4, rd, 1}, __th_10)
+	__th_12 := xaBeX64Emit([]any{7, ldn}, __th_11)
+	__th_13 := xaBeX64Emit([]any{0, lold}, __th_12)
+	__th_14 := xaBeX64Emit([]any{70, 10, 65488}, __th_13)
+	__th_15 := xaBeX64Emit([]any{28, 10, 10}, __th_14)
+	__th_16 := xaBeX64Emit([]any{5, "ne", lno}, __th_15)
+	__th_17 := xaBeX64Emit([]any{70, 10, 65496}, __th_16)
+	__th_18 := xaBeX64Emit([]any{28, 10, 10}, __th_17)
+	__th_19 := xaBeX64Emit([]any{5, "ne", lno}, __th_18)
+	__th_20 := xaBeX64Emit([]any{70, 10, 320}, __th_19)
+	__th_21 := xaBeX64Emit([]any{28, 10, 10}, __th_20)
+	__th_22 := xaBeX64Emit([]any{5, "ne", lno}, __th_21)
+	__th_23 := xaBeX64Emit([]any{70, 10, 40}, __th_22)
+	__th_24 := xaBeX64Emit([]any{22, 11, 10}, __th_23)
+	__th_25 := xaBeX64Emit([]any{5, "b", lno}, __th_24)
+	__th_26 := xaBeX64Emit([]any{70, 10, 56}, __th_25)
+	__th_27 := xaBeX64Emit([]any{22, 11, 10}, __th_26)
+	__th_28 := xaBeX64Emit([]any{5, "ae", lno}, __th_27)
+	__th_29 := xaBeX64Emit([]any{4, rd, 1}, __th_28)
+	__th_30 := xaBeX64Emit([]any{7, ldn}, __th_29)
+	__th_31 := xaBeX64Emit([]any{0, lno}, __th_30)
+	__th_32 := xaBeX64Emit([]any{4, rd, 0}, __th_31)
+	__th_33 := xaBeX64Emit([]any{0, ldn}, __th_32)
+	return xaBeX64StoreGpr(dloc, rd, __th_33)
+}
+
 func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {
 	rtName := xaAirVCalleeName(args)
 	cargs := alTail(args)
@@ -3394,6 +3444,8 @@ func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl 
 	st0 := func() any { if (xaListLen(dsts) > 1) { return xaBeX64Emit([]any{150, 224, 0}, st) }; return st }()
 	if (alEqual(rtName, "rt_w1d_in_nursery") && (xaListLen(cargs) == 1) && (xaListLen(dsts) == 1)) {
 		return xaBeX64EmitInNursery(alHead(dsts), alHead(cargs), locMap, vmap, fr, dataMap, st0)
+	} else if (alEqual(rtName, "rt_w1d_vec_writable") && (xaListLen(cargs) == 1) && (xaListLen(dsts) == 1)) {
+		return xaBeX64EmitVecWritable(alHead(dsts), alHead(cargs), locMap, vmap, fr, dataMap, st0)
 	} else if alTruthy(varP) {
 		argc := xaListLen(cargs)
 		st1 := xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 107 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -234,6 +234,59 @@ function xaBeX64VpcmpgtbQ64(dst: unknown, src1: unknown, src2: unknown): unknown
   const modrm = (192n | (al_wrap(((dst & 7n) << 3n)) | (src2 & 7n)));
   const lo = (196n | (al_wrap((b1 << 8n)) | (al_wrap((b2 << 16n)) | al_wrap((100n << 24n)))));
   const hi = (modrm | 2035456n);
+  return (lo | al_wrap((hi << 32n)));
+}
+
+/** Encode AVX2 `vpcmpgtd ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 66 ModRM` + 3-byte NOP `0F 1F 00`). */
+// local
+function xaBeX64VpcmpgtdQ64(dst: unknown, src1: unknown, src2: unknown): unknown {
+  const rb = ((dst >= 8n) ? 0n : 1n);
+  const bb = ((src2 >= 8n) ? 0n : 1n);
+  const b1 = (al_wrap((rb << 7n)) | (64n | (al_wrap((bb << 5n)) | 1n)));
+  const b2 = (al_wrap((al_wrap((15n - src1)) << 3n)) | 5n);
+  const modrm = (192n | (al_wrap(((dst & 7n) << 3n)) | (src2 & 7n)));
+  const lo = (196n | (al_wrap((b1 << 8n)) | (al_wrap((b2 << 16n)) | al_wrap((102n << 24n)))));
+  const hi = (modrm | 2035456n);
+  return (lo | al_wrap((hi << 32n)));
+}
+
+/** Encode AVX `vmovmskps r32, ymm_src` (3-byte VEX `C4 b1 7C 50 ModRM` + 3-byte NOP `0F 1F 00`). */
+// local
+function xaBeX64VmovmskpsQ64(dg: unknown, sx: unknown): unknown {
+  const rb = ((dg >= 8n) ? 0n : 1n);
+  const bb = ((sx >= 8n) ? 0n : 1n);
+  const b1 = (al_wrap((rb << 7n)) | (64n | (al_wrap((bb << 5n)) | 1n)));
+  const modrm = (192n | (al_wrap(((dg & 7n) << 3n)) | (sx & 7n)));
+  const lo = (196n | (al_wrap((b1 << 8n)) | (al_wrap((124n << 16n)) | al_wrap((80n << 24n)))));
+  const hi = (modrm | 2035456n);
+  return (lo | al_wrap((hi << 32n)));
+}
+
+/** Encode AVX `vmovmskpd r32, ymm_src` (3-byte VEX `C4 b1 7D 50 ModRM` + 3-byte NOP `0F 1F 00`). */
+// local
+function xaBeX64VmovmskpdQ64(dg: unknown, sx: unknown): unknown {
+  const rb = ((dg >= 8n) ? 0n : 1n);
+  const bb = ((sx >= 8n) ? 0n : 1n);
+  const b1 = (al_wrap((rb << 7n)) | (64n | (al_wrap((bb << 5n)) | 1n)));
+  const modrm = (192n | (al_wrap(((dg & 7n) << 3n)) | (sx & 7n)));
+  const lo = (196n | (al_wrap((b1 << 8n)) | (al_wrap((125n << 16n)) | al_wrap((80n << 24n)))));
+  const hi = (modrm | 2035456n);
+  return (lo | al_wrap((hi << 32n)));
+}
+
+/**
+ * Encode AVX `vcmppd ymm_dst, ymm_src1, ymm_src2, imm` prefixed with canonical 2-byte NOP `66 90`
+ * with `imm` in `{0 (EQ_OQ), 1 (LT_OS)}` (< 8, so the 8-byte word fits strictly inside a positive 57-bit fixnum).
+ */
+// local
+function xaBeX64VcmppdQ64(dst: unknown, src1: unknown, src2: unknown, imm: unknown): unknown {
+  const rb = ((dst >= 8n) ? 0n : 1n);
+  const bb = ((src2 >= 8n) ? 0n : 1n);
+  const b1 = (al_wrap((rb << 7n)) | (64n | (al_wrap((bb << 5n)) | 1n)));
+  const b2 = (al_wrap((al_wrap((15n - src1)) << 3n)) | 5n);
+  const modrm = (192n | (al_wrap(((dst & 7n) << 3n)) | (src2 & 7n)));
+  const lo = (102n | (al_wrap((144n << 8n)) | (al_wrap((196n << 16n)) | al_wrap((b1 << 24n)))));
+  const hi = (b2 | (al_wrap((194n << 8n)) | (al_wrap((modrm << 16n)) | al_wrap((imm << 24n)))));
   return (lo | al_wrap((hi << 32n)));
 }
 
@@ -2034,12 +2087,18 @@ export function xaBeX64VBinopOpc(opstr: unknown, ety: unknown, tb: unknown): unk
     } else if (al_equal(opstr, "v.cmpeq")) {
       if (al_equal(ety, "i8")) {
         return 131n;
+      } else if (al_equal(ety, "f64")) {
+        return sym("vcmpeqpd");
       } else {
         return null;
       }
     } else if (al_equal(opstr, "v.cmpgt")) {
       if (al_equal(ety, "i8")) {
         return sym("vpcmpgtb");
+      } else if (al_equal(ety, "i32")) {
+        return sym("vpcmpgtd");
+      } else if (al_equal(ety, "f64")) {
+        return sym("vcmpgtpd");
       } else {
         return null;
       }
@@ -2113,6 +2172,12 @@ export function xaBeX64VFastBinop(opstr: unknown, args: unknown, d0Xloc: unknown
   } else if ((tb === 32n)) {
     if (al_eq(opc, sym("vpcmpgtb"))) {
       return xaBeX64Emit([46n, xaBeX64VpcmpgtbQ64(dx, ax, bx)], st);
+    } else if (al_eq(opc, sym("vpcmpgtd"))) {
+      return xaBeX64Emit([46n, xaBeX64VpcmpgtdQ64(dx, ax, bx)], st);
+    } else if (al_eq(opc, sym("vcmpeqpd"))) {
+      return xaBeX64Emit([46n, xaBeX64VcmppdQ64(dx, ax, bx, 0n)], st);
+    } else if (al_eq(opc, sym("vcmpgtpd"))) {
+      return xaBeX64Emit([46n, xaBeX64VcmppdQ64(dx, bx, ax, 1n)], st);
     } else {
       return xaBeX64Emit([opc, dx, ax, bx], st);
     }
@@ -2205,6 +2270,20 @@ export function xaBeX64VFastBroadcast(srcOp: unknown, d0Xloc: unknown, d0Ty: unk
       const __th_1 = st;
       const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
       return xaBeX64Emit([133n, dx, dx], __th_2);
+    }
+  } else if (((tb === 32n) && al_equal(ety, "i32"))) {
+    const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
+    if ((sg >= 0n)) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
+      return xaBeX64Emit([166n, dx, dx], __th_2);
+    } else if ((al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i")))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(srcOp, 11n, locMap, vmap, fr, null, null, __th_1);
+      const __th_3 = xaBeX64Emit([79n, dx, 11n], __th_2);
+      return xaBeX64Emit([166n, dx, dx], __th_3);
+    } else {
+      return null;
     }
   } else if (((tb === 16n) && al_equal(ety, "i8"))) {
     const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);
@@ -2299,10 +2378,26 @@ export function xaBeX64EmitVFast(opstr: unknown, args: unknown, d0Xloc: unknown,
     const ety = nth(0n, xaBeX64VecInfo(sty));
     const tb = xaBeX64VBytes(sty);
     const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
-    const opc = ((!(al_equal(ety, "i8"))) ? null : ((tb === 32n) ? 132n : ((tb === 16n) ? 84n : null)));
+    const opc = ((al_equal(ety, "i8") && (tb === 32n)) ? 132n : ((al_equal(ety, "i8") && (tb === 16n)) ? 84n : ((al_equal(ety, "i32") && (tb === 32n)) ? sym("vmovmskps") : ((al_equal(ety, "f64") && (tb === 32n)) ? sym("vmovmskpd") : null))));
     const dg = xaBeX64OpGprId(d0Xloc);
     if (((opc === null) || (sx < 0n))) {
       return null;
+    } else if (al_eq(opc, sym("vmovmskps"))) {
+      if ((dg >= 0n)) {
+        return xaBeX64Emit([46n, xaBeX64VmovmskpsQ64(dg, sx)], st);
+      } else {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([46n, xaBeX64VmovmskpsQ64(11n, sx)], __th_1);
+        return xaBeX64StoreGpr(d0Xloc, 11n, __th_2);
+      }
+    } else if (al_eq(opc, sym("vmovmskpd"))) {
+      if ((dg >= 0n)) {
+        return xaBeX64Emit([46n, xaBeX64VmovmskpdQ64(dg, sx)], st);
+      } else {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([46n, xaBeX64VmovmskpdQ64(11n, sx)], __th_1);
+        return xaBeX64StoreGpr(d0Xloc, 11n, __th_2);
+      }
     } else if ((dg >= 0n)) {
       return xaBeX64Emit([opc, dg, sx], st);
     } else {

@@ -1837,10 +1837,18 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
     Attrs = xa_air_inst_attrs(Ins),
     InNursP = case al_truthy(X64P) of
         true ->
-            ((Opstr =:= "call.rt") andalso
-                (xa_air_v_callee_name(RawArgs) =:= "rt_w1d_in_nursery") andalso
-                (xa_list_len(RawArgs) =:= 2) andalso
-                (xa_list_len(DefVids) =:= 1));
+            case (Opstr =:= "call.rt") of
+                true ->
+                    case al_truthy(begin
+                        Cn = xa_air_v_callee_name(RawArgs),
+                        ((Cn =:= "rt_w1d_in_nursery") orelse (Cn =:= "rt_w1d_vec_writable"))
+                    end) of
+                        true ->
+                            ((xa_list_len(RawArgs) =:= 2) andalso (xa_list_len(DefVids) =:= 1));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end,
     CallP = case (not al_truthy(InNursP)) of true -> xa_air_v_any_call_op_p(Opstr); false -> nil end,

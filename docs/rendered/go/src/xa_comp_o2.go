@@ -3376,6 +3376,7 @@ func xaO2CseBi2P(hn any, args any, rtenv any, mset any, ctxinfo any) any {
 					"bytes-skip-ws",
 					"bytes-scan-atom",
 					"bytes-u32-at",
+					"bytes-crc32c",
 				)
 			},
 		)
