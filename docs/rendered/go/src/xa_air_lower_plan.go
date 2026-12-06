@@ -1970,13 +1970,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 		pgr := func() any { if (pguards == nil) { return alCons(vnames, st0) }; return xaAirLApplyPguardsLoop(vnames, pguards, st0, nil) }()
 		sr := func() any { if (rcc == nil) { return alCons(xaAirLMapVars(alHead(pgr), nil), alTail(pgr)) }; return xaAirLRccConvArgs(alHead(pgr), alHead(rcc), alTail(pgr), nil) }()
 		cvargs := alHead(sr)
-		__th_1 := alTail(sr)
-		__th_2 := xaAirLStSetLoophdr(__th_1)
-		__th_3 := xaAirLCloseBlk(
-			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), selfTgt, cvargs}}, nil, nil),
-			__th_2,
-		)
-		return xaAirLCont([]any{alSym("term")}, kstk, __th_3)
+		return xaAirLCont([]any{alSym("term")}, kstk, xaAirLS1SelfJump(vnames, cvargs, selfTgt, alTail(sr)))
 	} else if (pairp(xaAirLNthOrNil(data, 8)) && (retcnt == 1) && (rcc == nil) && (xaListLen(vnames) == 1)) {
 		r := xaAirLEmitSaccInline(fname, xaAirLNthOrNil(data, 8), alHead(vnames), st0)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))

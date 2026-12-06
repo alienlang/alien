@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2]).
+-export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2]).
 
 %% Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
 %% annotation without parsing it.
@@ -556,7 +556,8 @@ end);
             F = al_car(Fields),
             Qk = [quote, al_sym(al_car(F))],
             Req = al_nth(1, F),
-            G = xa_rec_field_guard(xa_rec_field_code(al_nth(2, F)), Mode, Ctx),
+            Fc = xa_rec_field_code(al_nth(2, F)),
+            G = xa_rec_field_guard(Fc, Mode, Ctx),
             case al_truthy(Req) of
                 true ->
                     xa_rec_guard_fields(
@@ -566,7 +567,10 @@ end);
                         Ctx,
                         case (G =:= nil orelse G =:= []) of
                             true -> al_cons(['__xa_b_map-has', V, Qk], Acc);
-                            false -> [xa_rec_field_read(V, Qk, G) | al_cons(['__xa_b_map-has', V, Qk], Acc)]
+                            false -> case al_truthy(xa_rec_nonnil_code_p(Fc)) of
+                                true -> al_cons(xa_rec_field_read(V, Qk, G), Acc);
+                                false -> [xa_rec_field_read(V, Qk, G) | al_cons(['__xa_b_map-has', V, Qk], Acc)]
+                            end
                         end,
                         (Nreq + 1),
                         Opts,
@@ -587,6 +591,54 @@ end);
                         OpenP
                     )
             end
+    end.
+
+%% True for a field type code whose runtime guard rejects `nil` (so a missing key, which `map-get` reads as `nil`, fails
+%% it): the non-nullable primitive kinds, records, and the plain-vector shapes (structs, tuples, `pvec`, length-indexed
+%% vectors), each of whose checks starts with a kind test `nil` never passes. `sym`, `list`, `bool`, `any`, symbol
+%% literals, `opt:` codes and unions may accept `nil` and keep their separate `map-has` presence test.
+xa_rec_nonnil_code_p(Fc) ->
+    case (Fc =:= 1) of
+        true -> true;
+        false -> case (not is_list(Fc)) of
+            true -> nil;
+            false -> case al_truthy(xa_typ_rec_code_p(Fc)) of
+                true -> true;
+                false -> case (((al_len(Fc) >= 7) andalso al_truthy(string_eq_at(Fc, 0, "struct:"))) orelse
+                    ((al_len(Fc) >= 4) andalso al_truthy(string_eq_at(Fc, 0, "tup:"))) orelse
+                    (Fc =:= "pvec")) of
+                    true -> true;
+                    false -> case (not al_null(xa_air_l_vn_spec(Fc))) of
+                        true -> true;
+                        false -> xa_air_l_cmod_in_str_list_p(
+                            Fc,
+                            [
+                                "i64",
+                                "int",
+                                "integer",
+                                "num",
+                                "number",
+                                "f64",
+                                "str",
+                                "pair",
+                                "fn",
+                                "vec",
+                                "map",
+                                "slice",
+                                "strbuf",
+                                "pid",
+                                "future",
+                                "i64-vec",
+                                "f64-vec",
+                                "f32-vec",
+                                "i32-vec",
+                                "u8-vec"
+                            ]
+                        )
+                    end
+                end
+            end
+        end
     end.
 
 %% Exactness conjunct of a closed record: the map holds exactly the required keys plus the present optional ones.
@@ -1376,11 +1428,376 @@ xa_rec_ref_scan_items(Items, Stk) ->
         end
     end.
 
+%% Body-wrapping guard `g` of record-typed parameter `p` prefixed by an inline `mapp` test: the predicate call proves
+%% nothing to AIR lowering, while the `mapp` conjunct refines `p` to kind `map` for the whole guarded body, so every
+%% `get`/`put` on the parameter takes the inline HAMT path. Any other guard is returned unchanged.
+xa_rec_param_guard_refine(P, Pt, G) ->
+    case ((not (G =:= nil orelse G =:= [])) andalso al_truthy(xa_typ_rec_code_p(Pt))) of
+        true -> ['and', ['__xa_b_mapp', P], G];
+        false -> G
+    end.
+
+%% True for a closed-world record kind (see `xa-air-l-cw-*`): `(M "<canon>")` for a value that passed, or provably
+%% satisfies, the record predicate of canonical text `canon`, or `(L (key . kind) ...)` for a map built by a literal
+%% `(map)` / keyword `map-put` chain holding exactly those distinct keys. Both are maps; a guard is never `L`.
+xa_rec_cw_k_p(K) ->
+    ((is_list(K) andalso K =/= []) andalso ((al_car(K) =:= m) orelse (al_car(K) =:= l))).
+
+%% Closed-world kind every value passing the record field guard of field type code `fc` has (mirroring
+%% `xa-rec-field-guard`): `'any` when the field has no guard, the AIR kind of a primitive guard, `(M canon)` for a
+%% nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
+%% `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
+xa_rec_cw_fkind(Fc) ->
+    case (is_list(Fc) andalso (al_len(Fc) >= 5) andalso al_truthy(string_eq_at(Fc, 0, "opt:"))) of
+        true ->
+            Ik = xa_rec_cw_fkind_nonopt(xa_air_l_strip_opt_pfx(Fc)),
+            case ((Ik =:= any) orelse (Ik =:= none) orelse (Ik =:= "list")) of
+                true -> Ik;
+                false -> al_cons(o, Ik)
+            end;
+        false -> xa_rec_cw_fkind_nonopt(Fc)
+    end.
+
+%% `xa-rec-cw-fkind` of a code without an `opt:` prefix.
+xa_rec_cw_fkind_nonopt(Fc) ->
+    case ((Fc =:= 0) orelse (Fc =:= nil orelse Fc =:= []) orelse (Fc =:= "bool")) of
+        true -> any;
+        false -> case (Fc =:= 1) of
+            true -> "fix";
+            false -> case al_truthy(xa_typ_rec_code_p(Fc)) of
+                true -> [m, xa_rec_code_canon(Fc)];
+                false -> case (not is_list(Fc)) of
+                    true -> none;
+                    false -> case al_truthy(xa_air_l_cmod_in_str_list_p(
+                        Fc,
+                        [
+                            "i64",
+                            "int",
+                            "integer",
+                            "f64",
+                            "str",
+                            "sym",
+                            "pair",
+                            "list",
+                            "map",
+                            "fn",
+                            "i64-vec",
+                            "f64-vec",
+                            "f32-vec",
+                            "i32-vec",
+                            "u8-vec"
+                        ]
+                    )) of
+                        true -> xa_air_l_guard_kind_sym(Fc);
+                        false -> none
+                    end
+                end
+            end
+        end
+    end.
+
+%% Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
+xa_rec_cw_fields(Canon) ->
+    Pr = xa_rec_parse(xa_rec_code_tree(("rec:" ++ Canon))),
+    al_cons(xa_rec_p_open(Pr), xa_rec_cw_fields_loop(xa_rec_p_fields(Pr), nil)).
+
+%% Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
+xa_rec_cw_fields_loop(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fs),
+            xa_rec_cw_fields_loop(
+                al_cdr(Fs),
+                al_cons([al_car(F), al_nth(1, F), xa_rec_cw_fkind(xa_rec_field_code(al_nth(2, F)))], Acc)
+            )
+    end.
+
+%% True when a value of kind `vk` passes a field guard of closed-world kind `fk`.
+xa_rec_cw_val_ok_p(Vk, Fk) ->
+    case (Fk =:= any) of
+        true -> true;
+        false -> case (Fk =:= none) of
+            true -> nil;
+            false -> xa_air_l_cw_sat_p(Vk, Fk)
+        end
+    end.
+
+%% Entry `(key . kind)` of key `k` in a literal kind's entry list, else nil.
+xa_rec_cw_ent(K, Ents) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Ents)) =:= K) of
+            true -> al_car(Ents);
+            false -> xa_rec_cw_ent(K, al_cdr(Ents))
+        end
+    end.
+
+%% Field `(key req fkind)` of key `k` in a closed-world field list, else nil.
+xa_rec_cw_field(K, Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Fs)) =:= K) of
+            true -> al_car(Fs);
+            false -> xa_rec_cw_field(K, al_cdr(Fs))
+        end
+    end.
+
+%% True when the literal entries `ents` satisfy every field of `fs`: a required field present, and each present field's
+%% value kind passing its guard.
+xa_rec_cw_lit_fields_ok_p(Fs, Ents) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> true;
+        false ->
+            F = al_car(Fs),
+            Hit = xa_rec_cw_ent(al_car(F), Ents),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> case al_truthy(al_nth(1, F)) of
+                    true -> nil;
+                    false -> xa_rec_cw_lit_fields_ok_p(al_cdr(Fs), Ents)
+                end;
+                false -> case al_truthy(xa_rec_cw_val_ok_p(al_cdr(Hit), al_nth(2, F))) of
+                    true -> xa_rec_cw_lit_fields_ok_p(al_cdr(Fs), Ents);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when every literal key is a declared field (the exactness a closed record's predicate checks).
+xa_rec_cw_lit_keys_in_p(Ents, Fs) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> true;
+        false -> case al_null(xa_rec_cw_field(al_car(al_car(Ents)), Fs)) of
+            true -> nil;
+            false -> xa_rec_cw_lit_keys_in_p(al_cdr(Ents), Fs)
+        end
+    end.
+
+%% True when every map of literal kind `lk` passes the record predicate of `canon`.
+xa_rec_cw_lit_sat_p(Lk, Canon) ->
+    Tb = xa_rec_cw_fields(Canon),
+    case al_truthy(xa_rec_cw_lit_fields_ok_p(al_cdr(Tb), al_cdr(Lk))) of
+        true ->
+            case al_car(Tb) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_rec_cw_lit_keys_in_p(al_cdr(Lk), al_cdr(Tb))
+            end;
+        false -> nil
+    end.
+
+%% True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
+%% satisfying it. Distinct canonical texts are never related, so any other shape keeps its guard.
+xa_rec_cw_sat_p(K, G) ->
+    case (K =:= G) of
+        true -> true;
+        false -> case (not (al_car(G) =:= m)) of
+            true -> nil;
+            false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= l)) of
+                true -> xa_rec_cw_lit_sat_p(K, al_nth(1, G));
+                false -> nil
+            end
+        end
+    end.
+
+%% Upper bound of two closed-world kinds at least one of which is a record kind: a literal joins the record it
+%% satisfies, and every other mix widens to plain `map` (joined on with the other side).
+xa_rec_cw_join_any(A, B) ->
+    case (not al_truthy(xa_rec_cw_k_p(B))) of
+        true -> xa_air_l_cw_join_nonopt("map", B);
+        false -> case (not al_truthy(xa_rec_cw_k_p(A))) of
+            true -> xa_air_l_cw_join_nonopt(A, "map");
+            false -> case (A =:= B) of
+                true -> A;
+                false -> case ((al_car(A) =:= m) andalso
+                    (al_car(B) =:= l) andalso
+                    al_truthy(xa_rec_cw_lit_sat_p(B, al_nth(1, A)))) of
+                    true -> A;
+                    false -> case ((al_car(B) =:= m) andalso
+                        (al_car(A) =:= l) andalso
+                        al_truthy(xa_rec_cw_lit_sat_p(A, al_nth(1, B)))) of
+                        true -> B;
+                        false -> "map"
+                    end
+                end
+            end
+        end
+    end.
+
+%% Keyword name of a quoted keyword literal argument AST (`':k` -> `":k"`), else nil.
+xa_rec_cw_qkey(X) ->
+    case al_truthy(xa_rec_kw_lit_p(X)) of
+        true -> xa_rec_kw_name(al_nth(1, X));
+        false -> nil
+    end.
+
+%% Closed-world frame of a builtin call: `(rput key bn)` for `put`/`map-put` with a quoted keyword key, `(rget key bn)`
+%% for a 2-argument `get`/`map-get` with one, `(rlit keys)` for a keyword-keyed `map` literal (or the empty
+%% `(make-map)` its sugar expands from), else `(bi bn argc)`.
+xa_rec_cw_bi_frame(Bn, Args, Argc) ->
+    case ((Argc =:= 3) andalso
+        ((Bn =:= "put") orelse (Bn =:= "map-put")) andalso
+        (not al_null(xa_rec_cw_qkey(al_nth(1, Args))))) of
+        true -> [rput, xa_rec_cw_qkey(al_nth(1, Args)), Bn];
+        false -> case ((Argc =:= 2) andalso
+            ((Bn =:= "get") orelse (Bn =:= "map-get")) andalso
+            (not al_null(xa_rec_cw_qkey(al_nth(1, Args))))) of
+            true -> [rget, xa_rec_cw_qkey(al_nth(1, Args)), Bn];
+            false -> case ((Argc =:= 0) andalso (Bn =:= "make-map")) of
+                true -> [rlit, nil];
+                false -> case ((Bn =:= "map") andalso (not (xa_rec_cw_lit_keys(Args, nil) =:= bad))) of
+                    true -> [rlit, xa_rec_cw_lit_keys(Args, nil)];
+                    false -> [bi, Bn, Argc]
+                end
+            end
+        end
+    end.
+
+%% Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
+%% the arguments pair up.
+xa_rec_cw_lit_keys(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((not (is_list(Args) andalso Args =/= [])) orelse
+            (not al_pairp(al_cdr(Args))) orelse
+            al_null(xa_rec_cw_qkey(al_car(Args)))) of
+            true -> bad;
+            false -> xa_rec_cw_lit_keys(al_cdr(al_cdr(Args)), al_cons(xa_rec_cw_qkey(al_car(Args)), Acc))
+        end
+    end.
+
+%% Literal kind of the entries `keys` with value kinds at the odd positions of `kinds` (push order), inserted in order
+%% like the `map-put` chain the literal lowers to, so a repeated key keeps its last value.
+xa_rec_cw_lit_kind(Keys, Kinds, Ents) ->
+    case ((Keys =:= nil orelse Keys =:= []) orelse
+        (not (is_list(Kinds) andalso Kinds =/= [])) orelse
+        (not al_pairp(al_cdr(Kinds)))) of
+        true -> al_cons(l, Ents);
+        false ->
+            xa_rec_cw_lit_kind(
+                al_cdr(Keys),
+                al_cdr(al_cdr(Kinds)),
+                xa_append_fast(
+                    xa_rec_cw_drop_ent(al_car(Keys), Ents, nil),
+                    [al_cons(al_car(Keys), xa_air_l_cw_k1(al_nth(1, Kinds)))]
+                )
+            )
+    end.
+
+%% Kind of a keyword `put` of a value of kind `kv` under key `k` into a map of kind `k0`: a record stays itself when the
+%% value passes the field's guard (or the key is an extra key of an open record), a literal records the entry, and
+%% anything else takes the builtin's own result kind.
+xa_rec_cw_put_kind(K, Bn, Ks, Ctx) ->
+    K0 = al_car(Ks),
+    Kv = al_nth(2, Ks),
+    case (K0 =:= bot) of
+        true -> bot;
+        false -> case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= m)) of
+            true -> Tb = xa_rec_cw_fields_memo(al_nth(1, K0), Ctx),
+            F = xa_rec_cw_field(K, al_cdr(Tb)),
+            case (F =:= nil orelse F =:= []) of
+                true -> case al_truthy(al_car(Tb)) of
+                    true -> K0;
+                    false -> "map"
+                end;
+                false -> case al_truthy(xa_rec_cw_val_ok_p(Kv, al_nth(2, F))) of
+                    true -> K0;
+                    false -> "map"
+                end
+            end;
+            false -> case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= l)) of
+                true -> al_cons(l, xa_append_fast(xa_rec_cw_drop_ent(K, al_cdr(K0), nil), [al_cons(K, Kv)]));
+                false -> xa_air_l_cw_bi_kind(Bn, 3, Ks)
+            end
+        end
+    end.
+
+%% Literal entries without key `k`.
+xa_rec_cw_drop_ent(K, Ents, Acc) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(al_car(Ents)) =:= K) of
+            true -> xa_rec_cw_drop_ent(K, al_cdr(Ents), Acc);
+            false -> xa_rec_cw_drop_ent(K, al_cdr(Ents), al_cons(al_car(Ents), Acc))
+        end
+    end.
+
+%% Kind of a keyword `get` of key `k` from a map of kind `k0`: a required record field's guard kind (nullable for an
+%% optional field), a literal entry's kind (`nil` when absent), else the builtin's own result kind.
+xa_rec_cw_get_kind(K, Bn, Ks, Ctx) ->
+    K0 = al_car(Ks),
+    case (K0 =:= bot) of
+        true -> bot;
+        false -> case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= m)) of
+            true -> F = xa_rec_cw_field(K, al_cdr(xa_rec_cw_fields_memo(al_nth(1, K0), Ctx))),
+            case ((F =:= nil orelse F =:= []) orelse (al_nth(2, F) =:= any) orelse (al_nth(2, F) =:= none)) of
+                true -> none;
+                false -> case al_truthy(al_nth(1, F)) of
+                    true -> al_nth(2, F);
+                    false -> xa_air_l_cw_join("nil", al_nth(2, F))
+                end
+            end;
+            false -> case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= l)) of
+                true -> E = xa_rec_cw_ent(K, al_cdr(K0)),
+                case (E =:= nil orelse E =:= []) of
+                    true -> "nil";
+                    false -> al_cdr(E)
+                end;
+                false -> xa_air_l_cw_bi_kind(Bn, 2, Ks)
+            end
+        end
+    end.
+
+%% Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
+%% context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
+xa_rec_cw_step(Fr, Vs, Ctx) ->
+    case (al_car(Fr) =:= rlit) of
+        true -> Pr = xa_air_l_cw_take(Vs, al_wrap((2 * xa_list_len(al_nth(1, Fr)))), nil),
+        al_cons(al_cons(xa_rec_cw_lit_kind(al_nth(1, Fr), al_car(Pr), nil), al_cdr(Pr)), Ctx);
+        false -> PutP = (al_car(Fr) =:= rput),
+        Pr_1 = xa_air_l_cw_take(
+            Vs,
+            case al_truthy(PutP) of
+                true -> 3;
+                false -> 2
+            end,
+            nil
+        ),
+        Ks = xa_air_l_cw_k1_all(al_car(Pr_1), nil),
+        K0 = al_car(Ks),
+        Ctx1 = case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= m)) of
+            true -> xa_rec_cw_memo_fill(al_nth(1, K0), Ctx);
+            false -> Ctx
+        end,
+        al_cons(al_cons(case al_truthy(PutP) of
+    true -> xa_rec_cw_put_kind(al_nth(1, Fr), al_nth(2, Fr), Ks, Ctx1);
+    false -> xa_rec_cw_get_kind(al_nth(1, Fr), al_nth(2, Fr), Ks, Ctx1)
+end, al_cdr(Pr_1)), Ctx1)
+    end.
+
+%% Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.
+xa_rec_cw_fields_memo(Canon, Ctx) ->
+    Hit = xa_sb_get_val(Canon, al_at(Ctx, 9)),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> xa_rec_cw_fields(Canon);
+        false -> Hit
+    end.
+
+%% Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
+xa_rec_cw_memo_fill(Canon, Ctx) ->
+    case al_truthy(xa_sb_has_p(Canon, al_at(Ctx, 9))) of
+        true -> Ctx;
+        false -> xa_air_l_cw_ctx_set(Ctx, 9, xa_sb_put(Canon, xa_rec_cw_fields(Canon), al_at(Ctx, 9)))
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

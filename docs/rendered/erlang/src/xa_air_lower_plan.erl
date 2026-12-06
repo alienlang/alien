@@ -1484,10 +1484,7 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                     false -> xa_air_l_rcc_conv_args(al_car(Pgr), al_car(Rcc), al_cdr(Pgr), nil)
                 end,
                 Cvargs = al_car(Sr),
-                _Th1 = al_cdr(Sr),
-                _Th2 = xa_air_l_st_set_loophdr(_Th1),
-                _Th3 = xa_air_l_close_blk(xa_air_mk_term("jump", [['blk-ref', SelfTgt, Cvargs]], nil, nil), _Th2),
-                xa_air_l_cont([term], Kstk, _Th3);
+                xa_air_l_cont([term], Kstk, xa_air_l_s1_self_jump(Vnames, Cvargs, SelfTgt, al_cdr(Sr)));
                 false -> case (al_pairp(xa_air_l_nth_or_nil(Data, 8)) andalso
                     (Retcnt =:= 1) andalso
                     (Rcc =:= nil orelse Rcc =:= []) andalso

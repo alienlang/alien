@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 218 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3576,6 +3576,43 @@ export function xaAirH2lBceDenyAdd(ks: unknown, deny: unknown): unknown {
   }
 }
 
+/** True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps). */
+export function xaAirH2lVsDomByP(x: unknown, b: unknown, idom: unknown, n: unknown): unknown {
+  if ((x === b)) {
+    return true;
+  } else if ((n <= 0n)) {
+    return null;
+  } else {
+    const d = xaSbGetVal(x, idom);
+    if ((d === null)) {
+      return null;
+    } else {
+      return xaAirH2lVsDomByP(d, b, idom, al_wrap((n - 1n)));
+    }
+  }
+}
+
+/**
+ * True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
+ * blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
+ * before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+ */
+export function xaAirH2lVsFwdEdgeP(ps: unknown, d: unknown, b: unknown, idom: unknown, seenD: unknown): unknown {
+  if ((ps === null)) {
+    return seenD;
+  } else if ((head(ps) === d)) {
+    if (al_truthy(seenD)) {
+      return null;
+    } else {
+      return xaAirH2lVsFwdEdgeP(tail(ps), d, b, idom, true);
+    }
+  } else if (al_truthy(xaAirH2lVsDomByP(head(ps), b, idom, 100000n))) {
+    return xaAirH2lVsFwdEdgeP(tail(ps), d, b, idom, seenD);
+  } else {
+    return null;
+  }
+}
+
 /**
  * Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
  * plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
@@ -3592,7 +3629,7 @@ export function xaAirH2lVsWalk(rpo: unknown, blocks: unknown, idom: unknown, pre
     const ml0 = ((base === null) ? new Map() : nth(1n, base));
     const plain0 = ((base === null) ? new Map() : nth(2n, base));
     const ps = ((base === null) ? null : xaSbGetVal(b, predsM));
-    const singleP = (pairp(ps) && (al_bool((tail(ps) === null)) && al_bool((head(ps) === d))));
+    const singleP = (pairp(ps) ? xaAirH2lVsFwdEdgeP(ps, d, b, idom, null) : null);
     const ml1 = (
       al_truthy(singleP)
         ? xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, al_vec_ref(acc, 2n), ml0)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -425,9 +425,33 @@ func xaAirLStRetguards(st any) any {
 	return alVecRef(alVecRef(st, 4), 14)
 }
 
-// Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
+// Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+// `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
 func xaAirLStSelftgt(st any) any {
-	return alHead(alVecRef(alVecRef(st, 4), 15))
+	x := alHead(alVecRef(alVecRef(st, 4), 15))
+	if pairp(x) {
+		return alHead(x)
+	} else {
+		return x
+	}
+}
+
+// Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil.
+func xaAirLStSelf1(st any) any {
+	x := alHead(alVecRef(alVecRef(st, 4), 15))
+	if pairp(x) {
+		return alTail(x)
+	} else {
+		return nil
+	}
+}
+
+// Install or replace the current function's self-tail guard-bypass plan.
+func xaAirLStSetSelf1(st any, plan any) any {
+	return xaAirLStWithCold(
+		st,
+		vecSet(alVecRef(st, 4), 15, alCons(alCons(xaAirLStSelftgt(st), plan), xaAirLStPguards(st))),
+	)
 }
 
 // Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
@@ -3894,7 +3918,7 @@ func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 			},
 			st,
 		)
-		return alCons(xaSbPut(sym, alHead(rr), env), xaAirLSaccCopy(origV, alHead(rr), alTail(rr)))
+		return alCons(xaSbPut(sym, alHead(rr), env), xaAirLRefineOwnCopy(sym, origV, alHead(rr), xaAirLSaccCopy(origV, alHead(rr), alTail(rr))))
 	} else {
 		return alCons(env, st)
 	}

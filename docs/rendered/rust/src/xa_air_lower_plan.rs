@@ -1720,13 +1720,7 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
             xa_air_l_rcc_conv_args(head(pgr), head(rcc), tail(pgr), None)
         };
         let cvargs = head(sr);
-        let __th_1 = tail(sr);
-        let __th_2 = xa_air_l_st_set_loophdr(__th_1);
-        let __th_3 = xa_air_l_close_blk(
-            xa_air_mk_term("jump", vec![vec![sym("blk-ref"), self_tgt, cvargs]], None, None),
-            __th_2
-        );
-        xa_air_l_cont(vec![sym("term")], kstk, __th_3)
+        xa_air_l_cont(vec![sym("term")], kstk, xa_air_l_s1_self_jump(vnames, cvargs, self_tgt, tail(sr)))
     } else if (pairp(xa_air_l_nth_or_nil(data, 8)) &&
         (retcnt == 1) &&
         rcc.is_none() &&

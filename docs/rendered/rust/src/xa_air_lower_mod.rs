@@ -516,7 +516,7 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Vec<Val>, rptypes: Vec<Val>,
     } else {
         let p = head(rparams);
         let pt = head(rptypes);
-        let g0 = xa_air_l_cmod_struct_guard_expr(p, pt, cmod);
+        let g0 = xa_rec_param_guard_refine(p, pt, xa_air_l_cmod_struct_guard_expr(p, pt, cmod));
         let g = xa_vecn_join_guard(g0, xa_vecn_param_len_guard(p, pt, tail(rparams), tail(rptypes)));
         let nbody = if g.is_none() {
             body
@@ -1180,7 +1180,9 @@ pub fn xa_air_l_cw_st_plain_len(k: Val) -> Val {
 /// AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 /// own subtag kind, the others are plain vectors.
 pub fn xa_air_l_cw_st_base(k: Val) -> Val {
-    if (al_eq(head(k), sym("s")) && al_eq(nth(1, k), sym("raw-f64-struct"))) {
+    if (al_eq(head(k), sym("m")) || al_eq(head(k), sym("l"))) {
+        "map"
+    } else if (al_eq(head(k), sym("s")) && al_eq(nth(1, k), sym("raw-f64-struct"))) {
         "raw-f64-struct"
     } else if (al_eq(head(k), sym("s")) && al_eq(nth(1, k), sym("raw-i64-struct"))) {
         "raw-i64-struct"
@@ -1199,6 +1201,8 @@ pub fn xa_air_l_cw_desc_kind_nonopt(d: Val) -> Val {
         d
     } else if al_truthy(&(xa_air_l_gk_or_p(d))) {
         sym("none")
+    } else if al_truthy(&(xa_air_l_gk_rec_p(d))) {
+        vec![sym("m"), nth(1, d)]
     } else if (pairp(d) &&
         (al_eq(head(d), sym("raw-f64-struct")) ||
             al_eq(head(d), sym("raw-i64-struct")) ||
@@ -1369,6 +1373,8 @@ pub fn xa_air_l_cw_join_nonopt(a: Val, b: Val) -> Val {
         sym("none")
     } else if (a == b) {
         a
+    } else if (al_truthy(&(xa_rec_cw_k_p(a))) || al_truthy(&(xa_rec_cw_k_p(b)))) {
+        xa_rec_cw_join_any(a, b)
     } else if (al_truthy(&(xa_air_l_cw_st_p(a))) && al_truthy(&(xa_air_l_cw_st_p(b)))) {
         xa_air_l_cw_st_join(a, b)
     } else if al_truthy(&(xa_air_l_cw_st_p(a))) {
@@ -1440,6 +1446,10 @@ pub fn xa_air_l_cw_sat_p(k: Val, g: Val) -> Val {
         }
     } else if al_truthy(&(xa_air_l_cw_opt_p(k))) {
         (if (g == "list") { xa_air_l_cw_sat_p(tail(k), "list") } else { None })
+    } else if al_truthy(&(xa_rec_cw_k_p(g))) {
+        xa_rec_cw_sat_p(k, g)
+    } else if al_truthy(&(xa_rec_cw_k_p(k))) {
+        xa_air_l_cw_sat_p("map", g)
     } else if al_truthy(&(xa_air_l_cw_st_p(g))) {
         xa_air_l_cw_st_sat_p(k, g)
     } else if (al_truthy(&(xa_air_l_cw_st_p(k))) && stringp(g)) {
@@ -1548,6 +1558,8 @@ pub fn xa_air_l_cw_bi_kind(bn: Val, argc: Val, kinds: Val) -> Val {
         let k0 = (if pairp(kinds) { head(kinds) } else { sym("none") });
         if al_eq(k0, sym("bot")) {
             sym("bot")
+        } else if al_truthy(&(xa_rec_cw_k_p(k0))) {
+            "map"
         } else if numberp(xa_air_l_cw_st_plain_len(k0)) {
             vec![sym("s"), sym("tup"), xa_air_l_cw_st_plain_len(k0)]
         } else if (al_truthy(&(xa_air_l_cw_st_p(k0))) &&
@@ -1636,8 +1648,6 @@ pub fn xa_air_l_cw_ret_kind(nm: Val, ctx: Val) -> Val {
 pub fn xa_air_l_cw_ret_desc_kind(d: Val) -> Val {
     if al_truthy(&(xa_air_l_gk_symlit_p(d))) {
         "symbol"
-    } else if al_truthy(&(xa_air_l_gk_rec_p(d))) {
-        "map"
     } else if (al_truthy(&(xa_air_l_gk_or_p(d))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(d))))) {
         "symbol"
     } else {
@@ -1681,7 +1691,8 @@ pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
     }
 }
 
-/// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+/// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
+/// rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
 /// where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 /// `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
@@ -1694,7 +1705,8 @@ pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
         (if (i == 5) { v } else { ctx[5] }),
         (if (i == 6) { v } else { ctx[6] }),
         (if (i == 7) { v } else { ctx[7] }),
-        (if (i == 8) { v } else { ctx[8] })
+        (if (i == 8) { v } else { ctx[8] }),
+        (if (i == 9) { v } else { ctx[9] })
     ]
 }
 
@@ -1711,7 +1723,8 @@ pub fn xa_air_l_cw_ctx_set_logged(ctx: Val, i: Val, v: Val, ev: Val) -> Val {
         ctx[5],
         ctx[6],
         (if lg.is_none() { None } else { cons(sym("log"), cons(ev, tail(lg))) }),
-        ctx[8]
+        ctx[8],
+        ctx[9]
     ]
 }
 
@@ -2228,13 +2241,13 @@ pub fn xa_air_l_cw_ev_call(hn: Val, args: Val, argc: Val, env: Val, ks: Val, vs:
         (!(xa_air_l_cw_vec_lit_kind(args, argc)).is_none())) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, xa_air_l_cw_vec_lit_kind(args, argc)], ks)), vs, ctx)
     } else if al_truthy(&(xa_bi_alias_p(hn))) {
-        xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("bi"), xa_bi_name(hn), argc], ks)), vs, ctx)
+        xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(xa_rec_cw_bi_frame(xa_bi_name(hn), args, argc), ks)), vs, ctx)
     } else if al_truthy(&(xa_sb_has_p(hn, head(env)))) {
         xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("popn"), argc, sym("none")], ks)), vs, ctx)
     } else {
         let sig = xa_sb_get_val(hn, ctx[1]);
         if sig.is_none() {
-            xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("bi"), hn, argc], ks)), vs, ctx)
+            xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(xa_rec_cw_bi_frame(hn, args, argc), ks)), vs, ctx)
         } else if (argc == nth(0, sig)) {
             xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons(vec![sym("call"), hn, argc, sig], ks)), vs, ctx)
         } else {
@@ -2615,6 +2628,9 @@ pub fn xa_air_l_cw_run(ks: Val, vs: Val, ctx: Val) -> Val {
             xa_air_l_cw_run(xa_air_l_cw_push_seq(nth(2, fr), head(br), rem), tail(vs), tail(br))
         } else if al_eq(tag, sym("thread")) {
             xa_air_l_cw_thread(nth(1, fr), nth(2, fr), rem, vs, ctx)
+        } else if (al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit"))) {
+            let r = xa_rec_cw_step(fr, vs, ctx);
+            xa_air_l_cw_run(rem, head(r), tail(r))
         } else {
             xa_air_l_cw_run(rem, vs, ctx)
         }
@@ -3097,7 +3113,10 @@ pub fn xa_air_l_cw_st_drops(cg: Val, proofs: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         xa_air_l_cw_st_drops(tail(cg), (if pairp(proofs) { tail(proofs) } else { None }), cons(
-            if al_truthy(&(al_or(xa_air_l_cw_st_p(head(cg)), || xa_air_l_cw_opt_p(head(cg))))) {
+            if al_truthy(&(al_or(
+                    xa_air_l_cw_st_p(head(cg)),
+                    || al_or(xa_air_l_cw_opt_p(head(cg)), || xa_rec_cw_k_p(head(cg)))
+                ))) {
                 (if pairp(proofs) { (if al_truthy(&(head(proofs))) { true } else { None }) } else { None })
             } else {
                 None
@@ -3120,7 +3139,7 @@ pub fn xa_air_l_cw_opt_refine_kind(inner: Val) -> Val {
         } else {
             None
         }
-    } else if al_truthy(&(xa_air_l_cw_st_p(inner))) {
+    } else if (al_truthy(&(xa_air_l_cw_st_p(inner))) || al_truthy(&(xa_rec_cw_k_p(inner)))) {
         xa_air_l_cw_st_base(inner)
     } else {
         None
@@ -4032,6 +4051,7 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
                 HashMap::new(),
                 None,
                 None,
+                HashMap::new(),
                 HashMap::new()
             ];
             let fx = xa_air_l_cw_fix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), HashMap::new());
@@ -4045,7 +4065,8 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
                 HashMap::new(),
                 None,
                 None,
-                ctx1[8]
+                ctx1[8],
+                ctx1[9]
             ];
             let sr = if tail(fx).is_none() {
                 xa_air_l_cw_scan_defs(defs, sqs, sctx, HashMap::new())

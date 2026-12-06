@@ -541,7 +541,7 @@ export function xaAirLCmodWrapParamGuardsRev(rparams: readonly unknown[], rptype
   } else {
     const p = head(rparams);
     const pt = head(rptypes);
-    const g0 = xaAirLCmodStructGuardExpr(p, pt, cmod);
+    const g0 = xaRecParamGuardRefine(p, pt, xaAirLCmodStructGuardExpr(p, pt, cmod));
     const g = xaVecnJoinGuard(g0, xaVecnParamLenGuard(p, pt, tail(rparams), tail(rptypes)));
     const nbody = (
       (g === null)
@@ -1207,7 +1207,9 @@ export function xaAirLCwStPlainLen(k: unknown): unknown {
  * own subtag kind, the others are plain vectors.
  */
 export function xaAirLCwStBase(k: unknown): unknown {
-  if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("raw-f64-struct")))) {
+  if ((al_eq(head(k), sym("m")) || al_eq(head(k), sym("l")))) {
+    return "map";
+  } else if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("raw-f64-struct")))) {
     return "raw-f64-struct";
   } else if ((al_eq(head(k), sym("s")) && al_eq(nth(1n, k), sym("raw-i64-struct")))) {
     return "raw-i64-struct";
@@ -1228,6 +1230,8 @@ export function xaAirLCwDescKindNonopt(d: unknown): unknown {
     return d;
   } else if (al_truthy(xaAirLGkOrP(d))) {
     return sym("none");
+  } else if (al_truthy(xaAirLGkRecP(d))) {
+    return [sym("m"), nth(1n, d)];
   } else if ((pairp(d) &&
     (al_eq(head(d), sym("raw-f64-struct")) ||
       al_eq(head(d), sym("raw-i64-struct")) ||
@@ -1402,6 +1406,8 @@ export function xaAirLCwJoinNonopt(a: unknown, b: unknown): unknown {
     return sym("none");
   } else if (al_equal(a, b)) {
     return a;
+  } else if ((al_truthy(xaRecCwKP(a)) || al_truthy(xaRecCwKP(b)))) {
+    return xaRecCwJoinAny(a, b);
   } else if ((al_truthy(xaAirLCwStP(a)) && al_truthy(xaAirLCwStP(b)))) {
     return xaAirLCwStJoin(a, b);
   } else if (al_truthy(xaAirLCwStP(a))) {
@@ -1477,6 +1483,10 @@ export function xaAirLCwSatP(k: unknown, g: unknown): unknown {
     }
   } else if (al_truthy(xaAirLCwOptP(k))) {
     return (al_equal(g, "list") ? xaAirLCwSatP(tail(k), "list") : null);
+  } else if (al_truthy(xaRecCwKP(g))) {
+    return xaRecCwSatP(k, g);
+  } else if (al_truthy(xaRecCwKP(k))) {
+    return xaAirLCwSatP("map", g);
   } else if (al_truthy(xaAirLCwStP(g))) {
     return xaAirLCwStSatP(k, g);
   } else if ((al_truthy(xaAirLCwStP(k)) && stringp(g))) {
@@ -1589,6 +1599,8 @@ export function xaAirLCwBiKind(bn: unknown, argc: unknown, kinds: unknown): unkn
     const k0 = (pairp(kinds) ? head(kinds) : sym("none"));
     if (al_eq(k0, sym("bot"))) {
       return sym("bot");
+    } else if (al_truthy(xaRecCwKP(k0))) {
+      return "map";
     } else if (numberp(xaAirLCwStPlainLen(k0))) {
       return [sym("s"), sym("tup"), xaAirLCwStPlainLen(k0)];
     } else if ((al_truthy(xaAirLCwStP(k0)) && al_eq(head(k0), sym("s")) && al_eq(nth(1n, k0), sym("tvec")))) {
@@ -1683,8 +1695,6 @@ export function xaAirLCwRetKind(nm: unknown, ctx: unknown): unknown {
 export function xaAirLCwRetDescKind(d: unknown): unknown {
   if (al_truthy(xaAirLGkSymlitP(d))) {
     return "symbol";
-  } else if (al_truthy(xaAirLGkRecP(d))) {
-    return "map";
   } else if ((al_truthy(xaAirLGkOrP(d)) && al_truthy(xaAirLCwAllSymlitP(tail(d))))) {
     return "symbol";
   } else {
@@ -1731,7 +1741,8 @@ export function xaAirLCwRetKindRk(sig: unknown, rk: unknown): unknown {
 }
 
 /**
- * Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+ * Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
+ * rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
  * where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
  * `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
  */
@@ -1745,7 +1756,8 @@ export function xaAirLCwCtxSet(ctx: unknown, i: unknown, v: unknown): unknown {
     ((i === 5n) ? v : al_vec_ref(ctx, 5n)),
     ((i === 6n) ? v : al_vec_ref(ctx, 6n)),
     ((i === 7n) ? v : al_vec_ref(ctx, 7n)),
-    ((i === 8n) ? v : al_vec_ref(ctx, 8n))
+    ((i === 8n) ? v : al_vec_ref(ctx, 8n)),
+    ((i === 9n) ? v : al_vec_ref(ctx, 9n))
   ];
 }
 
@@ -1764,7 +1776,8 @@ export function xaAirLCwCtxSetLogged(ctx: unknown, i: unknown, v: unknown, ev: u
     al_vec_ref(ctx, 5n),
     al_vec_ref(ctx, 6n),
     ((lg === null) ? null : cons(sym("log"), cons(ev, tail(lg)))),
-    al_vec_ref(ctx, 8n)
+    al_vec_ref(ctx, 8n),
+    al_vec_ref(ctx, 9n)
   ];
 }
 
@@ -2296,13 +2309,13 @@ export function xaAirLCwEvCall(hn: unknown, args: unknown, argc: unknown, env: u
     (!(xaAirLCwVecLitKind(args, argc) === null)))) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, xaAirLCwVecLitKind(args, argc)], ks)), vs, ctx);
   } else if (al_truthy(xaBiAliasP(hn))) {
-    return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("bi"), xaBiName(hn), argc], ks)), vs, ctx);
+    return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)), vs, ctx);
   } else if (al_truthy(xaSbHasP(hn, head(env)))) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx);
   } else {
     const sig = xaSbGetVal(hn, al_vec_ref(ctx, 1n));
     if ((sig === null)) {
-      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("bi"), hn, argc], ks)), vs, ctx);
+      return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons(xaRecCwBiFrame(hn, args, argc), ks)), vs, ctx);
     } else if ((argc === nth(0n, sig))) {
       return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("call"), hn, argc, sig], ks)), vs, ctx);
     } else {
@@ -2704,6 +2717,9 @@ export function xaAirLCwRun(ks: unknown, vs: unknown, ctx: unknown): unknown {
       return xaAirLCwRun(xaAirLCwPushSeq(nth(2n, fr), head(br), rem), tail(vs), tail(br));
     } else if (al_eq(tag, sym("thread"))) {
       return xaAirLCwThread(nth(1n, fr), nth(2n, fr), rem, vs, ctx);
+    } else if ((al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit")))) {
+      const r = xaRecCwStep(fr, vs, ctx);
+      return xaAirLCwRun(rem, head(r), tail(r));
     } else {
       return xaAirLCwRun(rem, vs, ctx);
     }
@@ -3206,7 +3222,7 @@ export function xaAirLCwStDrops(cg: unknown, proofs: unknown, acc: unknown): unk
   } else {
     return xaAirLCwStDrops(tail(cg), (pairp(proofs) ? tail(proofs) : null), cons(
       (
-        al_truthy(al_or(xaAirLCwStP(head(cg)), () => xaAirLCwOptP(head(cg))))
+        al_truthy(al_or(xaAirLCwStP(head(cg)), () => al_or(xaAirLCwOptP(head(cg)), () => xaRecCwKP(head(cg)))))
           ? (pairp(proofs) ? (al_truthy(head(proofs)) ? true : null) : null)
           : null
       ),
@@ -3230,7 +3246,7 @@ export function xaAirLCwOptRefineKind(inner: unknown): unknown {
     } else {
       return null;
     }
-  } else if (al_truthy(xaAirLCwStP(inner))) {
+  } else if ((al_truthy(xaAirLCwStP(inner)) || al_truthy(xaRecCwKP(inner)))) {
     return xaAirLCwStBase(inner);
   } else {
     return null;
@@ -4154,7 +4170,7 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
       const ir = xaAirLCwInferDefs(defs, sqs, new Map(), null);
       const names = tail(ir);
       const bottoms = xaAirLCwBotKinds(names, new Map());
-      const ctx0 = [cands, fnSigs, new Map(), new Map(), bottoms, new Map(), null, null, new Map()];
+      const ctx0 = [cands, fnSigs, new Map(), new Map(), bottoms, new Map(), null, null, new Map(), new Map()];
       const fx_2 = xaAirLCwFix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8n * xaListLen(names))) + 64n)), new Map());
       const ctx1 = head(fx_2);
       const sctx = [
@@ -4166,7 +4182,8 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
         new Map(),
         null,
         null,
-        al_vec_ref(ctx1, 8n)
+        al_vec_ref(ctx1, 8n),
+        al_vec_ref(ctx1, 9n)
       ];
       const sr = (
         (tail(fx_2) === null)
