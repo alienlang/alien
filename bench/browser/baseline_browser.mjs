@@ -63,6 +63,50 @@ function tileHashes(cs) {
   return out;
 }
 
+const GLYPH_MAP = {
+  65: 11117, 66: 27502, 67: 14627, 68: 27501, 69: 31183, 70: 31180, 71: 14699, 72: 23533,
+  73: 29847, 74: 4694,  75: 23469, 76: 18727, 77: 24557, 78: 23549, 79: 11114, 80: 27500,
+  81: 11131, 82: 27509, 83: 14478, 84: 29842, 85: 23407, 86: 23402, 87: 23421, 88: 23213,
+  89: 23186, 90: 29351, 48: 11114, 49: 11415, 50: 25255, 51: 25230, 52: 23497, 53: 31118,
+  54: 14831, 55: 29257, 56: 31599, 57: 11150, 32: 0,
+};
+const INSETS = [6, 3, 2, 1, 1, 0];
+
+function drawText3x5(buf32, x, y, sc, rgba, s) {
+  for (let i = 0; i < s.length; i++, x += sc * 4) {
+    let ch = s.charCodeAt(i);
+    if (ch >= 97 && ch <= 122) ch -= 32;
+    const m = GLYPH_MAP[ch] !== undefined ? GLYPH_MAP[ch] : 11114;
+    if (!m) continue;
+    for (let r = 0; r < 5; r++)
+      for (let c = 0; c < 3; c++)
+        if ((m >> (14 - (r * 3 + c))) & 1)
+          fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, rgba);
+  }
+}
+
+function paintFullFidelity(buf32, cs) {
+  const body = "Deterministic Q4 grid layout and capability audit.";
+  fillRect(buf32, 1280, 720, 0, 0, 1280, 720, 0, 0, 1280, 720, 0xff16110e);
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i];
+    const x0 = c.x, y0 = c.y, x1 = x0 + c.w, y1 = y0 + c.h;
+    if (x1 <= 0 || x0 >= 1280 || y1 <= 0 || y0 >= 720) continue;
+    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0 + 6, x1, y1 - 6, 0xff221b16);
+    for (let r = 0; r < 6; r++) {
+      const ins = INSETS[r];
+      fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0 + ins, y0 + r, x1 - ins, y0 + r + 1, 0xff221b16);
+      fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0 + ins, y1 - 1 - r, x1 - ins, y1 - r, 0xff221b16);
+    }
+    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0, x1, y0 + 1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y1 - 1, x1, y1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x0, y0 + 1, x0 + 1, y1 - 1, 0xff3d3630);
+    fillRect(buf32, 1280, 720, 0, 0, 1280, 720, x1 - 1, y0 + 1, x1, y1 - 1, 0xff3d3630);
+    drawText3x5(buf32, x0 + 10, y0 + 12, 2, 0xfff3ede6, c.title);
+    drawText3x5(buf32, x0 + 10, y0 + 30, 2, 0xfff3ede6, body);
+  }
+}
+
 function paintRegion(buf32, cx0, cy0, cx1, cy1, cs) {
   fillRect(buf32, 1280, 720, cx0, cy0, cx1, cy1, 0, 0, 1280, 720, 0xff16110e);
   for (let i = 0; i < cs.length; i++) {
@@ -101,6 +145,13 @@ for (let it = 0; it < 40; it++) {
 }
 const dPaint = Number(hr() - t2) / 40_000;
 
+const t2f = hr();
+for (let it = 0; it < 40; it++) {
+  paintFullFidelity(buf32, cards);
+  sink += buf32[0];
+}
+const dPaintFull = Number(hr() - t2f) / 40_000;
+
 cards[0].title = "Card #0*";
 const th1 = tileHashes(cards);
 const t3 = hr();
@@ -130,4 +181,4 @@ for (let it = 0; it < 10000; it++) {
 const dReact = Number(hr() - t5) / 10000;
 
 const rt = typeof Bun !== "undefined" ? "Bun-JSC" : "Node-V8";
-console.log(`${rt}: parse=${dParse.toFixed(0)} us | layout=${dLay.toFixed(0)} ns | paint720p=${dPaint.toFixed(0)} us | dirtyTile=${dDirty.toFixed(0)} us | tabVmCtx=${dIso.toFixed(0)} us | reactive=${dReact.toFixed(0)} ns (sink=${sink})`);
+console.log(`${rt}: parse=${dParse.toFixed(0)} us | layout=${dLay.toFixed(0)} ns | paint720p=${dPaint.toFixed(0)} us | paintFull=${dPaintFull.toFixed(0)} us | dirtyTile=${dDirty.toFixed(0)} us | tabVmCtx=${dIso.toFixed(0)} us | reactive=${dReact.toFixed(0)} ns (sink=${sink})`);
