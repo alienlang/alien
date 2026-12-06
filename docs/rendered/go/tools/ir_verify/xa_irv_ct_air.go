@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1059,6 +1059,8 @@ func xctRtKind(name string) any {
 		return "vset"
 	} else if alEqual(name, "rt_b_i64_vec_make") {
 		return "vmake"
+	} else if (alEqual(name, "rt_b_i64_vec_ntt") || alEqual(name, "rt_fbip_i64_vec_ntt")) {
+		return "vntt"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
 	} else if (alEqual(name, "rt_fbip_strbuf_push_u56") ||
@@ -1158,6 +1160,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		)
 		c2 := xctNeedFixnum(c1, a2, name, where)
 		return alValues(xctRgWriteLoop(c2, xctBaseIds(a0), 16, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0)
+	} else if alEqual(kind, "vntt") {
+		return xctRtNtt(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
 		c1 := xctNeedFixnum(
 			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),
@@ -1195,6 +1199,32 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 			nil,
 			"str",
 		), xctPtrAv(site, "str"))
+	}
+}
+
+// CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
+// public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+// input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
+// bit 60, so the content stays in fixnum range.
+func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	c1 := xctNeedPub(
+		xctNeedPub(c, a0, alCat("object pointer passed to ", name), where),
+		xctArg(args, 1),
+		alCat("mode passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(c1, xctArg(args, 2), alCat("offset passed to ", name), where),
+		xctArg(args, 3),
+		alCat("polynomial count passed to ", name),
+		where,
+	)
+	s, _ := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	if alEqual(name, "rt_fbip_i64_vec_ntt") {
+		return xctRgWriteLoop(c2, xctBaseIds(a0), 16, s, true), a0
+	} else {
+		return xctRgPut(c2, site, nil, s, true, "i64vec"), xctPtrAv(site, "i64vec")
 	}
 }
 

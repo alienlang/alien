@@ -1706,6 +1706,8 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
         vec![2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"]
     } else if (name == "i64-vec-hash-sum") {
         vec![4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"]
+    } else if (name == "i64-vec-ntt") {
+        vec![4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"]
     } else {
         xa_builtin_info_i32(name)
     }
@@ -3851,7 +3853,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) && (hname == "ffi-read-i64-vec")) ||
                 ((argc == 3) &&
                     al_truthy(&(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")))) ||
-                ((argc == 4) && (hname == "i32-vec-hist"))) {
+                ((argc == 4) && al_truthy(&(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt"))))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "i32-vec-make", "i32-vec-add")))) ||

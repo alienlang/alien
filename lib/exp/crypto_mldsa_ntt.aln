@@ -86,62 +86,16 @@
       -2939036 -2235985 -420899 -2286327 183443 -976891 1612842 -3545687
       -554416 3919660 -48306 -1362209 3937738 1400424 -846154 1976782))
 
-  ;; Walk a forward Cooley-Tukey block, reducing each output to bound the next layer.
-  (def- forward ((v !i64-vec) (i i64) (end i64) (step i64) (z i64)) -> !i64-vec
-    (if (fx= i end)
-      v
-      (let* ((j (fx+ i step))
-             (a (i64-vec-ref v i))
-             (b (montgomery-reduce (fx* z (i64-vec-ref v j))))
-             ((v !i64-vec) (put v i (reduce32 (fx+ a b)))))
-        (forward (put v j (reduce32 (fx- a b))) (fx+ i 1) end step z))))
-
-  ;; Walk a Gentleman-Sande block using the negated twiddle for the difference.
-  (def- backward ((v !i64-vec) (i i64) (end i64) (step i64) (z i64)) -> !i64-vec
-    (if (fx= i end)
-      v
-      (let* ((j (fx+ i step))
-             (a (i64-vec-ref v i))
-             (b (i64-vec-ref v j))
-             ((v !i64-vec) (put v i (reduce32 (fx+ a b)))))
-        (backward (put v j (montgomery-reduce (fx* z (fx- a b)))) (fx+ i 1) end step z))))
-
-  ;; Transform a full layer; public twiddle order is reversed for the inverse.
-  (def- layer ((v !i64-vec) (i i64) (end i64) (step i64) (k i64) (inv bool)) -> !i64-vec
-    (if (fx= i end)
-      v
-      (let* ((mid (fx+ i step))
-             (z (zeta k)))
-        (if inv
-          (layer (backward v i mid step (fx- 0 z)) (fx+ mid step) end step (fx- k 1) inv)
-          (layer (forward v i mid step z) (fx+ mid step) end step (fx+ k 1) inv)))))
-
-  ;; Walk the eight forward layers over the selected polynomial.
-  (def- forward-layers ((v !i64-vec) (o i64) (step i64) (k i64)) -> !i64-vec
-    (if (fx= step 0)
-      v
-      (forward-layers (layer v o (fx+ o 256) step k nil) o (fxshr step 1) (fxshl k 1))))
-
-  ;; Walk the eight inverse layers over the selected polynomial.
-  (def- backward-layers ((v !i64-vec) (o i64) (step i64) (k i64)) -> !i64-vec
-    (if (fx= step 256)
-      v
-      (backward-layers (layer v o (fx+ o 256) step k t) o (fxshl step 1) (fxshr k 1))))
-
-  ;; Apply R/256 to cancel the inverse transform's scale and the pointwise product's 1/R.
-  (def- inverse-scale ((v !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx= i end)
-      v
-      (let ((x (montgomery-reduce (fx* (i64-vec-ref v i) 41978))))
-        (inverse-scale (put v i x) (fx+ i 1) end))))
-
-  ;; Transform one polynomial to FIPS 204 NTT order, with unscaled residues.
+  ;; Transform one polynomial to FIPS 204 NTT order, with unscaled residues. The constant-time runtime builtin
+  ;; `i64-vec-ntt` (mode 0) runs the Cooley-Tukey layers 128..1 with the zeta twiddles, montgomery-reduce on each
+  ;; product and reduce32 on each output.
   (def ntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (forward-layers v o 128 1))
+    (i64-vec-ntt v 0 o 1))
 
-  ;; Invert one polynomial, yielding coefficients scaled by R (cancels the pointwise product's 1/R).
+  ;; Invert one polynomial, yielding coefficients scaled by R (cancels the pointwise product's 1/R): `i64-vec-ntt`
+  ;; mode 1 runs the Gentleman-Sande layers with the negated twiddles, then multiplies by R/256 (41978).
   (def invntt-at ((v !i64-vec) (o i64)) -> !i64-vec
-    (inverse-scale (backward-layers v o 1 255) o (fx+ o 256)))
+    (i64-vec-ntt v 1 o 1))
 
   ;; Write or accumulate count pointwise products (each scaled by 1/R).
   (def product-at ((v !i64-vec) (o i64) (a i64-vec) (ai i64) (b i64-vec) (bi i64) (count i64) (acc bool))

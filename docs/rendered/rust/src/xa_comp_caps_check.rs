@@ -855,7 +855,8 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         ((argc == 3) && (hn == "f64-beam-sort")) ||
         ((argc == 10) && (hn == "f32-vec-rng-select")) ||
         ((argc == 10) && (hn == "f32-beam-step")) ||
-        ((argc == 10) && (hn == "f32-beam-search"))) {
+        ((argc == 10) && (hn == "f32-beam-search")) ||
+        ((argc == 4) && (hn == "i64-vec-ntt"))) {
         0
     } else {
         -1
@@ -880,10 +881,7 @@ pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid
     let targ = nth(tidx, args);
     let bs = xa_uq_collect_ro_borrows(ro, env, None);
     let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
-    let k2 = cons(
-        vec![sym("ro-upd-done"), env, (if (hn == "f32-vec-rng-select") { "i32-vec" } else { "f64-vec" })],
-        k3
-    );
+    let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn)], k3);
     xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -168,7 +168,7 @@ function xaBeA64RtVariadicP(rtName) {
 /** Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint. */
 /** @param {string} rtName @returns {boolean} */
 function xaBeA64RtNogcP(rtName) {
-  if ((al_truthy(xaWordRtNogcP(rtName)) || al_truthy(xaAirFfiNogcP(rtName)))) {
+  if (al_truthy(xaWordRtNogcP(rtName))) {
     return true;
   } else {
     switch (al_len(rtName)) {
@@ -476,6 +476,8 @@ function xaBeA64RtFixedArity1(rtName) {
     return 1n;
   } else if (al_truthy(xaWordRtArity4P(rtName))) {
     return 4n;
+  } else if (al_truthy(xaWordRtArity3P(rtName))) {
+    return 3n;
   } else {
     switch (al_len(rtName)) {
       case 6n:
@@ -2578,16 +2580,15 @@ function xaBeA64LoadOpGpr(op, reg, locMap, vmap, fr, boxIntP, dataMap, st) {
   }
 }
 
-/**
- * Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
- * other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
- */
+/** Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns. */
 function xaBeA64LoadOpFprWithTmp(op, freg, tmpGpr, locMap, vmap, fr, dataMap, st) {
   const tag = xaAirVOpTag(op);
   if (al_eq(tag, sym("var"))) {
     return xaBeA64LoadFpr(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr), freg, fr, st);
   } else {
-    return xaBeA64LoadConstFpr(op, freg, tmpGpr, dataMap, st);
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadConstReg(op, tmpGpr, null, dataMap, __th_1);
+    return xaBeA64Emit([sym("fmov-dx"), freg, tmpGpr], __th_2);
   }
 }
 
@@ -3389,10 +3390,7 @@ function xaBeA64MirScanInst(ins, op, c0, valtbl, fnLblMap, sc) {
   }
 }
 
-/**
- * Compact 7-arg fused MIR + frame/callee-mask instruction loop
- * (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
- */
+/** Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`). */
 // local
 function xaBeA64MirInstsRevScan(insts, i, n, menv, acc, fmask, csSc) {
   if ((i >= n)) {
@@ -3402,13 +3400,7 @@ function xaBeA64MirInstsRevScan(insts, i, n, menv, acc, fmask, csSc) {
     const op = xaBeA64OpStr(xaAirInstOp(ins));
     const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
     const vmap = al_at(menv, 3n);
-    const mi = xaBeA64NhrDemoteCall(
-      xaBeA64MirInstOp(ins, op, c0, vmap, al_at(menv, 4n), al_at(menv, 6n), al_at(menv, 7n)),
-      ins,
-      op,
-      c0,
-      al_at(menv, 10n)
-    );
+    const mi = xaBeA64MirInstOp(ins, op, c0, vmap, al_at(menv, 4n), al_at(menv, 6n), al_at(menv, 7n));
     const cs0 = head(csSc);
     const sc0 = tail(csSc);
     const cs1 = (
@@ -3594,11 +3586,6 @@ function xaBeA64MirBlocksLoopScan(i, n, menv, blkAcc, bflags, csAcc, sc) {
 
 /** Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass. */
 function xaBeA64BuildMirWithScan(airFn, target, fnLblMap) {
-  return xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, null);
-}
-
-/** `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints. */
-function xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM) {
   const blocks = xaAirFnBlocks(airFn);
   const nblks = xaAirVNblks(blocks);
   const valtbl = xaAirFnValtbl(airFn);
@@ -3623,7 +3610,7 @@ function xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM) {
   );
   const allCallerClobs = xaAirRaTgtAllCaller(target);
   const mirVrepM = (al_truthy(xaBeA64VregsHasFpP(vregs, 0n, al_len(vregs))) ? vrepM : null);
-  const menv = [blocks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, valtbl, fnLblMap, nhrM];
+  const menv = [blocks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, valtbl, fnLblMap];
   const bres = xaBeA64MirBlocksLoopScan(0n, nblks, menv, null, 0n, null, [0n, null, null, new Map()]);
   return [
     xaAirRaMkMfn(
