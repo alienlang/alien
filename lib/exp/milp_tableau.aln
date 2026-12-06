@@ -1,6 +1,7 @@
 ;;; MILP-specific two-phase simplex. Unlike the generic LP API it exposes a recession witness
 ;;; and checks dual feasibility against the supplied objective before declaring a bound optimal.
 (module exp.milp_tableau
+  (import exp.milp_exact :as exact)
   (import exp.stats_num :as n)
   (export Relaxation LpOptimal LpInfeasible LpRay LpNumerical solve-lp)
 
@@ -76,11 +77,11 @@
                  (choose (or (fx< pick 0) (f64< q ratio) (and (f64= q ratio) (fx< (at b i) (at b pick))))))
             (leave t0 s (fx+ i 1) (if choose i pick) (if choose q ratio) min-pivot))))))
 
-  ;; The dual price of a basic slack is zero; a nonbasic slack carries its price in the objective row.
-  (def- prices ((t0 Tableau) (out !f64-vec) (j i64)) -> !f64-vec
+  ;; The dual price of a basic slack is zero; a nonbasic slack carries its price in the given objective row.
+  (def- prices ((t0 Tableau) (row i64) (out !f64-vec) (j i64)) -> !f64-vec
     (if (fx> j (tableau-p t0)) out
       (let* ((p (tableau-p t0)) (id (at (tableau-free t0) j)))
-        (prices t0 (if (fx>= id p) (put out (fx- id p) (n/max-f 0.0 (entry t0 (tableau-m t0) j))) out) (fx+ j 1)))))
+        (prices t0 row (if (fx>= id p) (put out (fx- id p) (n/max-f 0.0 (entry t0 row j))) out) (fx+ j 1)))))
 
   ;; Accumulates c_j - A'_j*y with a compensated sum and a per-column magnitude.
   (def- reduced ((a f64-vec) (y f64-vec) (w i64) (j i64) (i i64)
@@ -122,39 +123,94 @@
                      (v (f64+ (f64-vec-ref base r) d)))
                 (repair-prices a b c base (put out r v) (fx+ j 1)))))))))
 
-  ;; Reads either the feasible basic point or the change along an unblocked entering column.
+  ;; Nudges capped-column Farkas multipliers upward when roundoff left a tiny negative A'_j*pi.
+  (def- repair-farkas ((a f64-vec) (b f64-vec) (w i64) (base f64-vec) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx= j w) out
+      (bind ((resid f64) (scale f64)) (reduced a base w j 0 0.0 0.0 0.0)
+        (let ((r (if (and (n/finite? resid) (f64> resid 0.0)) (cap-row a b w j 0) -1)))
+          (if (fx< r 0) (repair-farkas a b w base out (fx+ j 1))
+            (let* ((bump (n/max-f (f64* resid 1.000001) (f64* 1e-15 (n/max-f 1.0 scale))))
+                   (d (f64/ bump (f64-vec-ref a (fx+ (fx* r w) j))))
+                   (v (f64+ (f64-vec-ref base r) d)))
+              (repair-farkas a b w base (put out r v) (fx+ j 1))))))))
+
+  ;; Copies column j of row-major a into a contiguous vector for exact Farkas verification.
+  (def- col-copy ((a f64-vec) (w i64) (j i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out (col-copy a w j (fx+ i 1) (put out i (f64-vec-ref a (fx+ (fx* i w) j))))))
+
+  ;; Verifies pi'*A_j >= 0 exactly for every column j.
+  (def- farkas-cols? ((a f64-vec) (pi f64-vec) (w i64) (j i64)) -> bool
+    (or (fx= j w)
+      (let ((col (col-copy a w j 0 (f64-vec-make (len pi) 0.0))))
+        (and (fx>= (exact/residual-sign col pi 0 0.0) 0) (farkas-cols? a pi w (fx+ j 1))))))
+
+  ;; Accumulates pi'*A_j with product-magnitude scale (negated sign matches reduced: <= 1e-12*scale means pi'*A_j >= -1e-12*scale).
+  (def- farkas-approx-cols? ((a f64-vec) (pi f64-vec) (w i64) (j i64)) -> bool
+    (or (fx= j w)
+      (bind ((resid f64) (scale f64)) (reduced a pi w j 0 0.0 0.0 0.0)
+        (and (n/finite? resid) (n/finite? scale) (not (f64> resid (f64* 1e-12 scale)))
+          (farkas-approx-cols? a pi w (fx+ j 1))))))
+
+  ;; Certifies infeasibility via exact Farkas's lemma, or scale-relative Farkas when split free columns prevent exact cancellation.
+  (def- farkas-infeasible? ((t0 Tableau) (a f64-vec) (b f64-vec)) -> bool
+    (let* ((m (tableau-m t0)) (p (tableau-p t0))
+           (pi0 (prices t0 (fx+ m 1) (f64-vec-make m 0.0) 0)))
+      (if (not (n/finite-vector? pi0)) nil
+        (or
+          (bind ((pb f64) (bsc f64)) (primal-residual b pi0 0 0 0.0 0.0 0.0)
+            (and (n/finite? pb) (n/finite? bsc) (f64< pb (f64* -1e-11 bsc)) (farkas-approx-cols? a pi0 p 0)))
+          (let ((pi (if (and (fx< (exact/residual-sign b pi0 0 0.0) 0) (farkas-cols? a pi0 p 0))
+                      pi0 (repair-farkas a b p pi0 (f64-vec-scale pi0 1.0) 0))))
+            (and (n/finite-vector? pi) (fx< (exact/residual-sign b pi 0 0.0) 0) (farkas-cols? a pi p 0)))))))
+
+  ;; Reads either the feasible basic point or the nonnegative direction along an unblocked entering column.
   (def- basis-values ((t0 Tableau) (out !f64-vec) (i i64) (col i64) (ray bool)) -> !f64-vec
     (if (fx= i (tableau-m t0)) out
       (let* ((id (at (tableau-basic t0) i)) (x (entry t0 i col)))
         (basis-values t0 (if (and (fx>= id 0) (fx< id (len out)))
-                           (put out id (if ray (f64- 0.0 x) (n/max-f 0.0 x))) out) (fx+ i 1) col ray))))
+                           (put out id (n/max-f 0.0 (if ray (f64- 0.0 x) x))) out) (fx+ i 1) col ray))))
+
+  ;; Computes the largest basic RHS magnitude so basis-drift checks scale with large feasible points.
+  (def- rhs-scale ((t0 Tableau) (i i64) (best f64)) -> f64
+    (if (fx= i (tableau-m t0)) best
+      (rhs-scale t0 (fx+ i 1) (n/max-f best (n/abs (entry t0 i (fx+ (tableau-p t0) 1)))))))
 
   ;; Rejects feasibility drift before extracting either the primal point or a direction.
-  (def- basic-ok? ((t0 Tableau) (i i64)) -> bool
+  (def- basic-ok-scaled? ((t0 Tableau) (i i64) (lim f64)) -> bool
     (or (fx= i (tableau-m t0))
-      (and (not (f64< (entry t0 i (fx+ (tableau-p t0) 1)) -1e-12)) (basic-ok? t0 (fx+ i 1)))))
+      (and (not (f64< (entry t0 i (fx+ (tableau-p t0) 1)) lim)) (basic-ok-scaled? t0 (fx+ i 1) lim))))
+
+  ;; Rejects feasibility drift relative to the current basic solution magnitude.
+  (def- basic-ok? ((t0 Tableau) (i i64)) -> bool
+    (basic-ok-scaled? t0 i (f64* -1e-12 (rhs-scale t0 0 1.0))))
 
   ;; Supplies the primal point in transformed coordinates without rounding integer variables.
   (def- primal ((t0 Tableau)) -> f64-vec
     (basis-values t0 (f64-vec-make (tableau-p t0) 0.0) 0 (fx+ (tableau-p t0) 1) nil))
 
-  ;; Rechecks transformed feasibility rather than relying on the tableau's basic RHS alone.
-  (def- primal-residual ((a f64-vec) (x f64-vec) (off i64) (j i64) (sum f64) (err f64)) -> f64
-    (if (fx= j (len x)) (f64+ sum err)
+  ;; Rechecks transformed feasibility with a compensated sum and term magnitude.
+  (def- primal-residual ((a f64-vec) (x f64-vec) (off i64) (j i64)
+                         (sum f64) (err f64) (scale f64)) -> (values f64 f64)
+    (if (fx= j (len x)) (values (f64+ sum err) scale)
       (let* ((v (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))) (z (f64+ sum v))
              (e (if (f64> (n/abs sum) (n/abs v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
-        (primal-residual a x off (fx+ j 1) z (f64+ err e)))))
+        (primal-residual a x off (fx+ j 1) z (f64+ err e) (f64+ scale (n/abs v))))))
 
-  ;; Checks the affine-transformed rows before passing the relaxation bound to branch-and-bound.
+  ;; Checks the affine-transformed rows relative to each row's active magnitude.
   (def- primal-ok? ((a f64-vec) (b f64-vec) (x f64-vec) (i i64)) -> bool
     (or (fx= i (len b))
-      (let ((r (primal-residual a x (fx* i (len x)) 0 (f64- 0.0 (f64-vec-ref b i)) 0.0)))
-        (and (n/finite? r) (not (f64> r 1e-9)) (primal-ok? a b x (fx+ i 1))))))
+      (let ((bi (f64-vec-ref b i)))
+        (bind ((r f64) (sc f64)) (primal-residual a x (fx* i (len x)) 0 (f64- 0.0 bi) 0.0 (n/max-f 1.0 (n/abs bi)))
+          (and (n/finite? r) (n/finite? sc) (not (f64> r (f64* 1e-9 sc))) (primal-ok? a b x (fx+ i 1)))))))
+
+  ;; Sums absolute product magnitudes of a dot product so cancelled objectives keep a fair tolerance scale.
+  (def- abs-dot ((u f64-vec) (v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len u)) acc (abs-dot u v (fx+ i 1) (f64+ acc (n/abs (f64* (f64-vec-ref u i) (f64-vec-ref v i)))))))
 
   ;; Preserves the conservative dual correction instead of pruning from a rounded primal objective.
   (def- optimal ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> Relaxation
     (let* ((x (primal t0)) (u (f64-vec-dot c x)) (v (f64-vec-dot b y)) (gap (f64- v u))
-           (scale (n/max-f 1.0 (n/max-f (n/abs u) (n/abs v)))))
+           (scale (n/max-f 1.0 (n/max-f (abs-dot c x 0 0.0) (abs-dot b y 0 0.0)))))
       (cond
         ((not (primal-ok? a b x 0)) (LpNumerical "milp: LP transformed primal certificate failed"))
         ((and (n/finite? u) (n/finite? v) (not (f64> (n/abs gap) (f64* 1e-9 scale))))
@@ -167,11 +223,28 @@
       (if (and (n/finite-vector? v) (dual-ok? a c v 0)) (optimal t0 a b c v)
         (LpNumerical "milp: LP reduced-cost certificate failed"))))
 
-  ;; The adapter must independently certify any recession direction in the original model.
-  (def- ray ((t0 Tableau) (s i64)) -> Relaxation
+  ;; Extracts the nonnegative recession direction induced by entering column s.
+  (def- ray-dir ((t0 Tableau) (s i64)) -> f64-vec
     (let* ((p (tableau-p t0)) (id (at (tableau-free t0) s))
            ((out !f64-vec) (if (fx< id p) (put (f64-vec-make p 0.0) id 1.0) (f64-vec-make p 0.0))))
-      (LpRay (primal t0) (basis-values t0 out 0 s t))))
+      (basis-values t0 out 0 s t)))
+
+  ;; Checks A*d <= 0 relative to each row's product magnitude (rejects single-term positive violations).
+  (def- ray-rows-ok? ((a f64-vec) (d f64-vec) (m i64) (i i64)) -> bool
+    (or (fx= i m)
+      (bind ((r f64) (sc f64)) (primal-residual a d (fx* i (len d)) 0 0.0 0.0 0.0)
+        (and (n/finite? r) (n/finite? sc) (not (f64> r (f64* 1e-12 sc))) (ray-rows-ok? a d m (fx+ i 1))))))
+
+  ;; Certifies a candidate recession direction against the original transformed matrix before falling back to tiny pivots.
+  (def- ray-ok? ((t0 Tableau) (a f64-vec) (c f64-vec) (s i64)) -> bool
+    (let ((d (ray-dir t0 s)))
+      (and (n/finite-vector? d) (ray-rows-ok? a d (tableau-m t0) 0)
+        (bind ((cd f64) (csc f64)) (primal-residual c d 0 0 0.0 0.0 0.0)
+          (and (n/finite? cd) (n/finite? csc) (f64> cd (f64* 1e-12 csc)))))))
+
+  ;; The adapter must independently certify any recession direction in the original model.
+  (def- ray ((t0 Tableau) (s i64)) -> Relaxation
+    (LpRay (primal t0) (ray-dir t0 s)))
 
   ;; Removes a zero artificial basic variable before optimizing the real objective.
   (def- remove-artificial ((t0 Tableau) (r i64) (j i64) (best i64) (mag f64)) -> i64
@@ -179,39 +252,50 @@
       (let* ((z (n/abs (entry t0 r j))) (ok (and (fx>= (at (tableau-free t0) j) 0) (f64> z mag))))
         (remove-artificial t0 r (fx+ j 1) (if ok j best) (if ok z mag)))))
 
-  ;; A zero auxiliary objective yields feasibility; a negative auxiliary optimum proves infeasibility.
+  ;; A zero auxiliary objective yields feasibility; a negative auxiliary optimum or Farkas proof yields infeasibility.
   (def- end-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (left i64)) -> Relaxation
     (let* ((m (tableau-m t0)) (p (tableau-p t0)) (rhs (fx+ p 1)) (q (entry t0 (fx+ m 1) rhs)))
       (cond
         ((f64< q -1e-12) (LpInfeasible))
+        ((and (fx= i 0) (f64< q 0.0) (farkas-infeasible? t0 a b)) (LpInfeasible))
         ((f64> q 1e-12) (LpNumerical "milp: inconsistent phase-I objective"))
         ((fx= i m) (iterate t0 a b c nil left))
         ((fx>= (at (tableau-basic t0) i) 0) (end-phase1 t0 a b c (fx+ i 1) left))
         ((f64> (n/abs (entry t0 i rhs)) 1e-12) (LpNumerical "milp: nonzero artificial variable"))
-        (t (let* ((s (remove-artificial t0 i 0 -1 0.0)) (k (fx+ (fx* i (fx+ p 2)) rhs))
+        (t (let* ((s (remove-artificial t0 i 0 -1 1e-12)) (k (fx+ (fx* i (fx+ p 2)) rhs))
                   (d (put (tableau-d t0) k 0.0)) (clean (make-tableau d (tableau-basic t0) (tableau-free t0) m p)))
              (cond ((fx< s 0) (iterate clean a b c nil left))
                ((fx= left 0) (LpNumerical "milp: LP pivot budget exhausted"))
                (t (iterate (pivot clean i s) a b c nil (fx- left 1)))))))))
 
-  ;; Attempts one pivot or returns a certified candidate direction, never ignoring a positive ratio.
+  ;; Attempts a stable pivot, checks genuine recession rays before falling back to tiny positive pivots.
   (def- step ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64) (s i64)) -> Relaxation
     (if (fx= left 0) (LpNumerical "milp: LP pivot budget exhausted")
-      (let* ((stable (leave t0 s 0 -1 0.0 1e-12))
-             (r (if (fx>= stable 0) stable (leave t0 s 0 -1 0.0 0.0))))
-        (cond ((fx>= r 0) (iterate (pivot t0 r s) a b c phase1 (fx- left 1)))
-          ((or phase1 (not (basic-ok? t0 0))) (LpNumerical "milp: invalid basic point for recession"))
-          (t (ray t0 s))))))
+      (let ((stable (leave t0 s 0 -1 0.0 1e-14)))
+        (cond
+          ((fx>= stable 0) (iterate (pivot t0 stable s) a b c phase1 (fx- left 1)))
+          ((and (not phase1) (basic-ok? t0 0) (ray-ok? t0 a c s)) (ray t0 s))
+          (t (let ((r (leave t0 s 0 -1 0.0 0.0)))
+               (cond ((fx>= r 0) (iterate (pivot t0 r s) a b c phase1 (fx- left 1)))
+                 ((or phase1 (not (basic-ok? t0 0))) (LpNumerical "milp: invalid basic point for recession"))
+                 (t (ray t0 s)))))))))
 
-  ;; A tiny genuine improving reduced cost may still pivot when the exact-scale dual check fails.
+  ;; Retries exact-scale entering columns in both phases when a tiny genuine pivot remains.
   (def- iterate ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64)) -> Relaxation
     (if (not (n/finite-vector? (tableau-d t0))) (LpNumerical "milp: non-finite LP tableau")
       (let* ((m (tableau-m t0)) (s (enter t0 (if phase1 (fx+ m 1) m) 0 -1 1e-12)))
         (cond
           ((fx>= s 0) (step t0 a b c phase1 left s))
-          (phase1 (end-phase1 t0 a b c 0 left))
+          (phase1
+           (let ((q (entry t0 (fx+ m 1) (fx+ (tableau-p t0) 1))))
+             (cond
+               ((or (f64< q -1e-12) (and (f64< q 0.0) (farkas-infeasible? t0 a b))) (LpInfeasible))
+               (t (let ((small (if (f64< q 0.0) (enter t0 (fx+ m 1) 0 -1 0.0) -1)))
+                    (if (and (fx>= small 0) (fx>= (leave t0 small 0 -1 0.0 0.0) 0))
+                      (step t0 a b c t left small)
+                      (end-phase1 t0 a b c 0 left)))))))
           ((not (basic-ok? t0 0)) (LpNumerical "milp: LP primal basis drift"))
-          (t (let ((y (prices t0 (f64-vec-make m 0.0) 0)))
+          (t (let ((y (prices t0 m (f64-vec-make m 0.0) 0)))
                (if (dual-ok? a c y 0) (optimal t0 a b c y)
                  (let ((small (enter t0 m 0 -1 0.0)))
                    (if (fx< small 0) (repaired t0 a b c y)
@@ -231,5 +315,5 @@
         (let* ((d (fill a b c (f64-vec-make cells 0.0) m p 0 0))
                (free (put (labels (i32-vec-make (fx+ p 1) 0) 0 0) p -1))
                (t0 (make-tableau d (labels (i32-vec-make m 0) 0 p) free m p)) (r (min-row b 1 0)))
-          (if (f64< (f64-vec-ref b r) -1e-12) (iterate (pivot t0 r p) a b c t (fx- limit 1))
+          (if (f64< (f64-vec-ref b r) 0.0) (iterate (pivot t0 r p) a b c t (fx- limit 1))
             (iterate t0 a b c nil limit)))))))

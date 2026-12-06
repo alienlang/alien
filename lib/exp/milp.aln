@@ -94,15 +94,15 @@
       ((res/None) (MilpInfeasible))
       ((res/Some b) (MilpOptimal (lp/candidate-value b) (lp/candidate-x b)))))
 
-  ;; An unbounded LP needs a strictly feasible integer point; a failed snap must still branch.
+  ;; An unbounded LP needs a feasible integer point; a failed snap branches strictly inside box.
   (def- accept ((model lp/Model) (job Job) (x f64-vec) (value f64) (ray bool) (rest Queue)
                 (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> MilpResult
-    (let* ((box (job-box job)) (exact (lp/snap model x (f64-vec-make (len x) 0.0) 0)))
-      (match (lp/certify model box exact ray)
+    (let* ((box (job-box job)) (exact (lp/snap model x (f64-vec-make (len x) 0.0) 0))
+           (j (lp/branch-index model box x 0 -1 0.0)))
+      (match (lp/certify model box exact ray (fx>= j 0))
         ((res/None)
-         (let ((j (lp/branch-index model x 0 -1 0.0)))
-           (if (fx< j 0) (MilpInvalid "milp: rounded point failed its primal certificate")
-             (search model (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) pivots best))))
+         (if (fx< j 0) (MilpInvalid "milp: rounded point failed its primal certificate")
+           (search model (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) pivots best)))
         ((res/Some b) (if ray (MilpUnbounded) (search model rest left ticket pivots (improve best b)))))))
 
   ;; Pops the smallest certified lower bound before spending one node of the relaxation budget.
@@ -122,7 +122,7 @@
                   ((lp/Bad e) (MilpInvalid e))
                   ((lp/Pending x value ray)
                    (if (prunable? model ray value best) (search model rest remaining ticket pivots best)
-                     (let ((j (lp/branch-index model x 0 -1 1e-9)))
+                     (let ((j (lp/branch-index model box x 0 -1 1e-9)))
                        (if (fx< j 0) (accept model job x value ray rest remaining ticket pivots best)
                          (search model (branches rest box j (f64-vec-ref x j) value ray ticket) remaining
                            (fx+ ticket 2) pivots best)))))))))))))

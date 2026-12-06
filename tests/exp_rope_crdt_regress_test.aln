@@ -187,9 +187,33 @@
          (decodes (ops-frame (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)
                                   (bytes-byte 1)))))))
 
+;; R8: per-replica Lamport clocks must strictly increase with seq (rejecting backwards clocks and duplicate keys).
+(def- t-r8 ((tl Tally)) -> Tally
+  (let* ((lim0 (rga/make-crdtlimits 100 0 100 1024 65536))
+         (op1 (rga/RgaIns 1 1 10 0 "a"))
+         (op-dec (rga/RgaIns 1 2 5 0 "b"))
+         (op-dup (rga/RgaIns 1 2 10 0 "c"))
+         (op-gap (rga/RgaIns 1 3 8 0 "z"))
+         (op-ok2 (rga/RgaIns 1 2 11 0 "b"))
+         (op-del-bad (rga/RgaDel 1 3 5 (pid 1 1)))
+         (op-del-ok (rga/RgaDel 1 3 12 (pid 1 1)))
+         (d1 (okd (rga/rga-apply-op (docl lim0 0) op1)))
+         (d2 (okd (rga/rga-apply-ops (docl lim0 0) (list op1 op-ok2 op-del-ok)))))
+    (->> tl
+      (ckb "R8 backwards per-replica Lamport rejected" (err-p (rga/rga-apply-op d1 op-dec)))
+      (ckb "R8 duplicate (lamport, replica) key rejected" (err-p (rga/rga-apply-op d1 op-dup)))
+      (ckb "R8 out-of-order seq gap with stale Lamport rejected" (err-p (rga/rga-apply-op d1 op-gap)))
+      (ckb "R8 queued backwards Lamport rejected on drain" (err-p (rga/rga-apply-ops (doc 0) (list op-dec op1))))
+      (ckb "R8 delete with backwards per-replica Lamport rejected"
+           (err-p (rga/rga-apply-ops (doc 0) (list (rga/RgaIns 1 1 1 0 "a") (rga/RgaIns 1 2 10 0 "b") op-del-bad))))
+      (ck "R8 strictly monotonic ops round-trip with max-pending 0" "b"
+          (match (cw/crdt-encode-rga-with lim0 d2)
+            ((r/Ok w) (text-of (cw/crdt-decode-rga w lim0)))
+            ((r/Err e) (cat "Err " e)))))))
+
 ;; Runs every regression group.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7))))
+  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (tally-fails tl)))))))

@@ -57,13 +57,13 @@
   ;; Limits: elements per document, pending ops, ops per wire frame, text bytes per insert op and wire frame bytes.
   (struct CrdtLimits (max-elements i64) (max-pending i64) (max-ops i64) (max-op-bytes i64) (max-frame-bytes i64))
 
-  ;; Replica state: local replica id, Lamport clock, per-replica integrated seqs, chunks of blocks in document order,
-  ;; block serial -> (chunk << 24 | block), element id -> block serial, delete records, pending ops keyed by
-  ;; (replica, seq), pending counts per replica, pending ops and pending insert code points (each reserves an
-  ;; element against max-elements), visible and total element counts, and limits.
-  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (chunks (vec Chunk)) (bpos i64-vec) (where (map i64 (pvec i64)))
-          (dels (map i64 DelRec)) (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64) (npins i64) (nvis i64)
-          (nall i64) (lim CrdtLimits))
+  ;; Replica state: local replica id, Lamport clock, per-replica integrated seqs and last Lamport stamps, chunks of
+  ;; blocks in document order, block serial -> (chunk << 24 | block), element id -> block serial, delete records,
+  ;; pending ops keyed by (replica, seq), pending counts per replica, pending ops and pending insert code points
+  ;; (each reserves an element against max-elements), visible and total element counts, and limits.
+  (struct RgaText (replica i64) (clock i64) (vc (map i64 i64)) (rlam (map i64 i64)) (chunks (vec Chunk)) (bpos i64-vec)
+          (where (map i64 (pvec i64))) (dels (map i64 DelRec)) (pending (map i64 RgaOp)) (prep (map i64 i64)) (npend i64)
+          (npins i64) (nvis i64) (nall i64) (lim CrdtLimits))
 
   ;; Default limits: 1M elements, 256K pending ops, 1M ops per frame, 1 MiB per insert op, 64 MiB per frame.
   (def crdt-default-limits () -> CrdtLimits
@@ -89,7 +89,7 @@
   ;; Empty document for replica r under lim (Err when r is out of range).
   (def rga-new-with ((lim CrdtLimits) (r i64)) -> (res/Result RgaText str)
     (if (cr/crdt-valid-replica-p r)
-      (res/Ok (make-rgatext r 0 (map) (vec) (i64-vec-make 0 0) (map) (map) (map) (map) 0 0 0 0 lim))
+      (res/Ok (make-rgatext r 0 (map) (map) (vec) (i64-vec-make 0 0) (map) (map) (map) (map) 0 0 0 0 lim))
       (res/Err "crdt: replica id out of range")))
 
   ;; Empty document for replica r under the default limits.
@@ -457,7 +457,9 @@
 
   ;; State bookkeeping after integrating seqs up to last of replica r with top stamp l.
   (def- advance ((d RgaText) (r i64) (last i64) (l i64)) -> RgaText
-    (rgatext-with-clock (rgatext-with-vc d (put (rgatext-vc d) r last)) (if (fx> l (rgatext-clock d)) l (rgatext-clock d))))
+    (rgatext-with-clock
+      (rgatext-with-rlam (rgatext-with-vc d (put (rgatext-vc d) r last)) (put (rgatext-rlam d) r l))
+      (if (fx> l (rgatext-clock d)) l (rgatext-clock d))))
 
   ;; Integrates a ready, validated insert whose stamp exceeds its origin's (q: the origin's position, or 'ready for
   ;; the document start).
@@ -476,13 +478,14 @@
     (advance (rgatext-with-dels (if (pos-p q) (kill-at d q) d) (put (rgatext-dels d) (pid r s) (make-delrec x l))) r s l))
 
   ;; Readiness of a validated op whose seqs do not straddle the integrated prefix (see trim-op): 'dup (already
-  ;; integrated), 'bad (breaks causality), 'wait (seq gap or missing origin/target), 'ready (origin is the document
-  ;; start) or the position of its origin or target (ready).
+  ;; integrated), 'bad (breaks causality or per-replica Lamport monotonicity), 'wait (seq gap or missing origin/target),
+  ;; 'ready (origin is the document start) or the position of its origin or target (ready).
   (def- readiness ((d RgaText) (op RgaOp)) -> (or sym Pos)
     (let* ((r (rga-op-replica op)) (s (rga-op-seq op)) (k (rga-op-span op)) (have (get-or (rgatext-vc d) r 0)))
       (cond
         ((fx<= (fx+ s (fx- k 1)) have) 'dup)
         ((fx<= s have) 'bad)
+        ((fx<= (rga-op-lamport op) (get-or (rgatext-rlam d) r 0)) 'bad)
         ((fx> s (fx+ have 1)) 'wait)
         (t (let* ((dep (match op ((RgaIns _r _s _l o _t) o) ((RgaDel _r _s _l x) x)))
                   (q (if (fx= dep 0) nil (find-elem d dep))))
