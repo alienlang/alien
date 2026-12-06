@@ -8,6 +8,19 @@ PATH="$PWD/build:$PATH" STATS_ML_CPU=0 ./bench/stats_ml/run.aln
 
 Choose an idle, allowed CPU with `STATS_ML_CPU`. `ALIEN_BIN` can override `build/alien`; `ALIEN_PYTHON_BIN` can select a Python interpreter with NumPy. The runner preflights `taskset` and will not time an unpinned run. A missing optional compiler or Python/NumPy arm is labeled `[SKIP]`.
 
+To interleave the unmodified #377 Alien arm with the current one, build it with the same compiler and set `STATS_ML_BEFORE_BIN`. The optional `STATS_ML_BEFORE_LBFGS_BIN` adds an L-BFGS-only control: old library with the current Rosenbrock callback.
+
+```sh
+before=$(mktemp -d)
+git archive 6aa130f43 lib bench/stats_ml | tar -x -C "$before"
+build/alien -O2 --caps io --strict-types --lib-dir "$before/lib" \
+  --file "$before/bench/stats_ml/workloads.aln" --bin "$before/alien-before"
+build/alien -O2 --caps io --strict-types --lib-dir "$before/lib" \
+  --file bench/stats_ml/workloads.aln --bin "$before/alien-lbfgs-control"
+PATH="$PWD/build:$PATH" STATS_ML_CPU=0 STATS_ML_BEFORE_BIN="$before/alien-before" \
+  STATS_ML_BEFORE_LBFGS_BIN="$before/alien-lbfgs-control" ./bench/stats_ml/run.aln
+```
+
 | Workload | Input | Timed regions |
 |---|---|---|
 | K-means++ | 50,000 × 32, 16 clusters, 20 Lloyd updates and final assignment | Fit |
@@ -15,7 +28,7 @@ Choose an idle, allowed CPU with `STATS_ML_CPU`. `ALIEN_BIN` can override `build
 | Histogram GBDT | 20,000 × 16, 50 regression trees, 256 bins, depth 6 | Train including quantile binning, inference |
 | Rosenbrock L-BFGS | 500 deterministic starts in 100 dimensions, history 12, gradient tolerance `1e-7` | All 500 solves |
 
-All arms generate the same data using Park-Miller and exactly representable dyadic coordinates. The C, Rust, and Go executables use independent native implementations and solve the same objectives. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-O -C target-cpu=native`; Go uses its standard optimizer with no Cgo. The NumPy arm covers only K-means++, using single-threaded BLAS assignments. The Alien library arm uses `-O2`, serial assignment, and a fixed 20-update fit for a fair single-CPU comparison; the normal `kmeans-fit` API stops early after assignments stabilize. Input generation and output serialization are excluded from the monotonic clocks.
+All arms generate the same data using Park-Miller and exactly representable dyadic coordinates. The C, Rust, and Go executables use independent native implementations and solve the same objectives. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-O -C target-cpu=native`; Go uses its standard optimizer with no Cgo. The NumPy arm covers only K-means++, using single-threaded BLAS assignments. The Alien library arm uses `-O2` and serial assignment. Every K-means arm executes all 20 Lloyd updates and the final assignment, even if the labels stabilize early. The normal `kmeans-fit` API still stops when labels stabilize and reports the number of updates actually executed. Input generation and output serialization are excluded from the monotonic clocks.
 
 Before timing each workload, the runner checks every output lane, including all K-means labels and centers, every neighbor ID and distance, the GBDT loss history and predictions, and every optimized parameter and objective. KD-tree and K-means labels must match exactly. Floating-point tolerances are `1e-10` for GBDT predictions and K-means centers, `1e-6` for K-means inertia, and `1e-9` for cross-arm Rosenbrock result matching. Every Rosenbrock solution must independently have objective below `1e-12` and coordinates within `1e-6` of the known optimum.
 
@@ -23,15 +36,30 @@ The runner records `uptime` before and after, rotates the leading arm in each of
 
 ## Measured comparison
 
-One pinned CPU on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds. Host load averages were `20.73, 24.31, 23.74` before and `18.74, 23.25, 23.40` after on 192 logical CPUs. The selected CPU was 83.5% idle just before the run, so small timing differences should not be interpreted as performance changes.
+One pinned CPU on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds. All Alien arms used the same compiler, built from `db9037444`. The selected CPU was 89.4% idle before the run; host load averages were `26.43, 28.71, 31.30` before and `27.14, 28.47, 31.08` after on 192 CPUs. Small differences between languages are not conclusive.
 
-| Workload | Alien `-O2` | C `-O3` | Rust `-O` | Go | NumPy |
-|---|---:|---:|---:|---:|---:|
-| K-means++ fit | 262.32 | 36.39 | 43.85 | 63.73 | 185.20 |
-| KD-tree build | 41.85 | 14.33 | 13.20 | 12.14 | n/a |
-| KD-tree queries | 600.80 | 168.61 | 171.05 | 237.55 | n/a |
-| GBDT training | 1823.28 | 217.18 | 141.19 | 246.99 | n/a |
-| GBDT inference | 174.02 | 26.64 | 14.43 | 30.78 | n/a |
-| Rosenbrock L-BFGS | 183.85 | 35.24 | 40.42 | 88.35 | n/a |
+| Workload | Alien before | Alien after | Speedup | C `-O3` | Rust `-O` | Go | NumPy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| K-means++ fit | 187.88 | 125.18 | 1.50× | 36.37 | 43.43 | 64.23 | 185.17 |
+| KD-tree build | 35.62 | 24.51 | 1.45× | 14.65 | 13.53 | 12.36 | n/a |
+| KD-tree queries | 475.83 | 109.74 | 4.34× | 174.17 | 175.68 | 256.09 | n/a |
+| GBDT training | 1,512.24 | 520.60 | 2.90× | 219.80 | 143.69 | 250.70 | n/a |
+| GBDT inference | 152.53 | 40.65 | 3.75× | 26.96 | 14.52 | 30.96 | n/a |
+| Rosenbrock L-BFGS | 186.57 | 64.44 | 2.90× | 35.73 | 40.90 | 89.54 | n/a |
 
-All enabled arms passed verification. KD-tree IDs/distances and the GBDT losses/predictions matched bit-for-bit; maximum absolute differences were `2.82e-8` for K-means inertia and `3.82e-13` for L-BFGS. For this GBDT workload, exploiting unit Hessians and native zero-filled workspaces reduced Alien training time from about 2.67 s to 1.82 s across the two measurements. The baseline run used the earlier compiler build, so that comparison does not isolate either optimization. Alien still trails the native baselines.
+The equal-work K-means arm beats NumPy, but still trails C, Rust, and Go. KD queries beat all three native baselines; construction still trails them. GBDT remains behind the native baselines in both regions.
+
+**L-BFGS attribution:** on the old solver, changing only the callback took the 500-start workload from 186.57 to 112.76 ms (1.65×). Holding that new callback fixed, the library changes took it from 112.76 to 64.44 ms (1.75×). The table's 2.90× includes both changes.
+
+All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions also matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; the largest absolute differences were `2.82e-8` for K-means inertia and `3.82e-13` for L-BFGS across languages.
+
+### What the profiles showed
+
+The initial optimization profiles, collected before rebasing to the compiler used in the table, used hardware cycle samples (`perf record` with `-g`), Alien `--profile`, and `-O2 --emit-air-l`. KD and GBDT samples were sliced by timed region using the monotonic timestamps.
+
+- **K-means++:** centroid accumulation and per-center search accounted for 57% of baseline samples, including input generation. The fit now packs rows directly and uses conservative nearest-center separation bounds in seeding and assignment. It retains the original cancellation and near-tie distance fallbacks. Instrumentation confirmed 20 centroid updates and 21 assignments in the timed fixed-budget arm.
+- **KD-tree:** the pivot comparator accounted for 66% of build samples. Query traversal and bounded distance accounted for 95% of query samples. Two-sided partitioning reduces swaps, and packed 12-point buckets, conservative split-plane and leaf-box bounds, and straight-line short distance kernels reduce query work. Original IDs still break ties, and radius checks still use a separate normalized path at tiny radii.
+- **GBDT:** histogram filling accounted for 62% of training samples and remains the largest cost. Feature-major bins, packed quantile sorting, sparse scans, and smaller-child regression histograms reduce work; the larger child's histogram is accepted only when the gain margin exceeds a conservative roundoff bound. Uncertain splits and binary Hessians use the original row-ordered reductions. In inference, integer split links remove float-to-index conversions, and tree-major batches reuse one prediction buffer. GBDT remains behind the native baselines; fit plus inference GC collections fell from 86 to 28, not zero.
+- **L-BFGS:** boxed scalar helpers were visible in the baseline gradient, validation, and convergence scans. The new version uses native trial finiteness checks with an overflow fallback, stops scanning convergence at the first failing lane, and avoids the two-loop history and coefficient workspace copies. The Rosenbrock callback also uses local scalar arithmetic. Remaining samples concentrate in that callback and the native dot/AXPY kernels.
+
+The [tree package suite](../../tests/exp_trees_test.aln) gates tied histogram gains, early versus fixed-budget fits, KD bucket ties and tiny radii, and overflow in L-BFGS finiteness checks. These checks run with `--strict-types --caps none` on x86-64 and AArch64.

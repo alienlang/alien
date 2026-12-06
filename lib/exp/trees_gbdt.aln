@@ -10,7 +10,7 @@
   (export GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw)
 
   ;; A fitted tree needs only frozen node records and its accepted shrinkage factor.
-  (struct Tree (flat f64-vec) (rate f64))
+  (struct Tree (split i32-vec) (value f64-vec) (rate f64))
 
   ;; Keeps the objective and accepted training loss history with the frozen ensemble.
   (struct GBDT (trees (list Tree)) (bias f64) (dimensions i64) (binary bool) (train-loss f64-vec))
@@ -28,7 +28,8 @@
 
   ;; Computes the training loss for a single response on its natural raw-score scale.
   (def- loss ((raw f64) (y f64) (binary bool)) -> f64
-    (if binary (softplus (if (f64= y 1.0) (f64- 0.0 raw) raw)) (n/square (f64- raw y))))
+    (if binary (softplus (if (f64= y 1.0) (f64- 0.0 raw) raw))
+      (let ((d (f64- raw y))) (f64* d d))))
 
   ;; Computes initial mean loss before the first tree is considered.
   (def- baseline-loss ((y f64-vec) (bias f64) (binary bool) (i i64) (size i64) (sum f64)) -> f64
@@ -58,11 +59,28 @@
              (j (fx* 2 i)))
         (gradient y raw binary (fx+ i 1) size (f64-vec-set (f64-vec-set v j g) (fx+ j 1) h)))))
 
+  ;; Packs the feature in 12 bits and the right child in the remaining bits. The left child follows in preorder.
+  ;; Depth <= 16 and dimension <= 4096 keep every split word positive; -1 marks a leaf.
+  (def- pack-tree ((flat f64-vec) (i i64) (size i64) (splits !i32-vec) (values0 !f64-vec) (rate f64)) -> Tree
+    (if (fx= i size) (make-tree splits values0 rate)
+      (let* ((off (fx* i 4)) (feature (f64->int (f64-vec-ref flat off)))
+             (right (f64->int (f64-vec-ref flat (fx+ off 3))))
+             (code (if (fx< feature 0) -1 (fx+ feature (fx* right 4096)))))
+        (pack-tree flat (fx+ i 1) size (i32-vec-set splits i code)
+          (f64-vec-set values0 i (f64-vec-ref flat (fx+ off 1))) rate))))
+
+  ;; Uses a single packed split lookup per node and returns the unscaled leaf value.
+  (def- leaf-score ((splits i32-vec) (vals f64-vec) (x f64-vec) (off i64) (i i64)) -> f64
+    (let ((code (i32-vec-ref splits i)) (v (f64-vec-ref vals i)))
+      (cond ((fx< code 0) v)
+        ((f64> (f64-vec-ref x (fx+ off (fxand code 4095))) v) (leaf-score splits vals x off (fxshr code 12)))
+        (t (leaf-score splits vals x off (fx+ i 1))))))
+
   ;; Computes the new tree's contribution once, so backtracking needs no extra traversals.
-  (def- tree-scores ((t0 f64-vec) (x f64-vec) (i i64) (size i64) (dim i64) (v !f64-vec)) -> f64-vec
+  (def- tree-scores ((splits i32-vec) (vals f64-vec) (x f64-vec) (i i64) (size i64) (dim i64) (v !f64-vec)) -> f64-vec
     (if (fx= i size) v
-      (tree-scores t0 x (fx+ i 1) size dim
-        (f64-vec-set v i (hist/tree-score t0 x (fx* i dim) 0)))))
+      (tree-scores splits vals x (fx+ i 1) size dim
+        (f64-vec-set v i (leaf-score splits vals x (fx* i dim) 0)))))
 
   ;; Reduces mean loss for one candidate shrinkage factor without allocating a score vector.
   (def- trial-loss ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64) (binary bool)
@@ -90,13 +108,14 @@
     (if (fx= left 0) (finish trees bias dim binary losses)
       (let* ((size (f64-vec-len y)) ((v !f64-vec) (n/fresh-f64 (fx* size 2)))
              (gh (gradient y raw binary 0 size v))
-             (flat (hist/build-tree bs gh size dim opts binary))
-             ((w !f64-vec) (f64-vec-scale raw 0.0))
-             (d (tree-scores flat x 0 size dim w)) (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24))
+             (flat (hist/build-tree bs gh size dim opts binary)) (nodes (fx/ (f64-vec-len flat) 4))
+             (packed (pack-tree flat 0 nodes (i32-vec-make nodes 0) (f64-vec-make nodes 0.0) 0.0))
+             (splits (tree-split packed)) (vals (tree-value packed))
+             (d (tree-scores splits vals x 0 size dim (f64-vec-make size 0.0))) (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24))
              (rate (car p)))
         (if (f64= rate 0.0) (finish trees bias dim binary losses)
           (boost x y bs (update-raw raw d rate 0 size) bias dim opts binary (fx- left 1)
-            (cons (make-tree flat rate) trees) (cons (cdr p) losses))))))
+            (cons (make-tree splits vals rate) trees) (cons (cdr p) losses))))))
 
   ;; Publishes the exact same raw-score arithmetic used by the acceptance test.
   (def- raw-loop ((raw f64-vec) (delta f64-vec) (rate f64) (i i64) (size i64) (v !f64-vec)) -> f64-vec
@@ -152,23 +171,31 @@
   (def gbdt-tree-count ((model GBDT)) -> i64
     (fx- (f64-vec-len (gbdt-train-loss model)) 1))
 
-  ;; Scores one row against the frozen flat trees in fit order.
-  (def- ensemble ((trees (list Tree)) (x f64-vec) (off i64) (score f64)) -> f64
-    (if (null trees) score
-      (let ((t0 (car trees)))
-        (ensemble (cdr trees) x off (f64+ score (f64* (tree-rate t0) (hist/tree-score (tree-flat t0) x off 0)))))))
-
-  ;; Scores an entire batch, optionally converting margins to probabilities.
-  (def- score-rows ((model GBDT) (x f64-vec) (i i64) (size i64) (as-prob bool) (v !f64-vec)) -> f64-vec
+  ;; Scores one tree across the batch, keeping its tables hot and preserving addition order per row.
+  (def- add-tree ((splits i32-vec) (vals f64-vec) (rate f64) (x f64-vec) (off i64) (i i64)
+                  (size i64) (dim i64) (v !f64-vec)) -> !f64-vec
     (if (fx= i size) v
-      (let* ((p (ensemble (gbdt-trees model) x (fx* i (gbdt-dimensions model)) (gbdt-bias model)))
-             (y (if as-prob (sigmoid p) p)))
-        (score-rows model x (fx+ i 1) size as-prob (f64-vec-set v i y)))))
+      (let ((p (f64+ (f64-vec-ref v i) (f64* rate (leaf-score splits vals x off 0)))))
+        (add-tree splits vals rate x (fx+ off dim) (fx+ i 1) size dim (f64-vec-set v i p)))))
+
+  ;; Walks the ensemble in fit order and reuses one score vector for the entire batch.
+  (def- score-trees ((trees (list Tree)) (x f64-vec) (size i64) (dim i64) (v !f64-vec)) -> !f64-vec
+    (if (null trees) v
+      (let ((tree (car trees)))
+        (score-trees (cdr trees) x size dim (add-tree (tree-split tree) (tree-value tree) (tree-rate tree) x 0 0 size dim v)))))
+
+  ;; Converts raw log odds in place when the caller wants probabilities.
+  (def- probabilities ((v !f64-vec) (i i64) (size i64)) -> f64-vec
+    (if (fx= i size) v
+      (let ((p (sigmoid (f64-vec-ref v i))))
+        (probabilities (f64-vec-set v i p) (fx+ i 1) size))))
 
   ;; Validates the batch once, rather than checking shape on every tree visit.
   (def- predict ((model GBDT) (x f64-vec) (size i64) (prob bool)) -> (res/Result f64-vec str)
     (if (and (n/matrix-shape? x size (gbdt-dimensions model)) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x))
-      (let* (((v !f64-vec) (n/fresh-f64 size)) (p (score-rows model x 0 size prob v)))
+      (let* (((v !f64-vec) (f64-vec-make size (gbdt-bias model)))
+             ((raw !f64-vec) (score-trees (gbdt-trees model) x size (gbdt-dimensions model) v))
+             (p (if prob (probabilities raw 0 size) raw)))
         (if (n/finite-vector? p) (res/Ok p) (res/Err "gbdt-predict: numerical overflow")))
       (res/Err "gbdt-predict: invalid shape or coordinates")))
 
