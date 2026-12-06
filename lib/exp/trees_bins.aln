@@ -1,0 +1,49 @@
+;;; Quantile histogram bins for dense, finite, row-major training data.
+(module exp.trees_bins
+  (import exp.stats_num :as n)
+  (import exp.stats_sample :as s)
+  (export Bins bins-thresholds bins-ids bin-matrix)
+
+  ;; Keeps 255 ordered cuts per feature and one byte per input cell.
+  (struct Bins (thresholds f64-vec) (ids u8-vec))
+
+  (type Ranked (pair f64 i64))
+
+  ;; Extracts one feature for sorting without rebuilding the full matrix.
+  (def- column ((x f64-vec) (i i64) (stride i64) (acc (list f64))) -> f64-vec
+    (if (fx< i 0) (f64-vec-from-list acc)
+      (column x (fx- i stride) stride (cons (f64-vec-ref x i) acc))))
+
+  ;; Chooses lower boundaries at ceil(j * rows / 256)-1, preserving exact comparisons at ties.
+  (def- cuts ((xs (list Ranked)) (i i64) (rows i64) (j i64) (off i64) (v !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= j 256) v)
+      ((fx< i (fx/ (fx- (fx* j rows) 1) 256))
+       (cuts (cdr xs) (fx+ i 1) rows j off v))
+      (t
+       (cuts xs i rows (fx+ j 1) off (f64-vec-set v (fx+ off (fx- j 1)) (car (car xs)))))))
+
+  ;; Computes ordered quantile cuts independently for each feature.
+  (def- all-cuts ((x f64-vec) (rows i64) (dim i64) (j i64) (v !f64-vec)) -> f64-vec
+    (if (fx= j dim) v
+      (let ((xs (column x (fx+ (fx* (fx- rows 1) dim) j) dim nil)))
+        (all-cuts x rows dim (fx+ j 1) (cuts (s/sorted-sample xs) 0 rows 1 (fx* j 255) v)))))
+
+  ;; Finds the first cut covering x, with 255 reserved for values greater than all cuts.
+  (def- locate ((cs f64-vec) (x f64) (off i64) (a i64) (b i64)) -> i64
+    (if (fx= a b) a
+      (let ((mid (fx+ a (fx/ (fx- b a) 2))))
+        (if (f64> x (f64-vec-ref cs (fx+ off mid))) (locate cs x off (fx+ mid 1) b)
+          (locate cs x off a mid)))))
+
+  ;; Writes a bin ID for each cell; inference compares against these same raw thresholds.
+  (def- encode ((x f64-vec) (cs f64-vec) (dim i64) (i i64) (j i64) (size i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i size) v
+      (let* ((b (locate cs (f64-vec-ref x i) (fx* j 255) 0 255)) (next (fx+ j 1)))
+        (encode x cs dim (fx+ i 1) (if (fx= next dim) 0 next) size (u8-vec-set v i b)))))
+
+  ;; Transforms a validated matrix into at most 256 ordinal bins per feature.
+  (def bin-matrix ((x f64-vec) (rows i64) (dim i64)) -> Bins
+    (let* (((v !f64-vec) (n/fresh-f64 (fx* dim 255))) (cs (all-cuts x rows dim 0 v))
+           (size (f64-vec-len x)) ((b !u8-vec) (u8-vec-make size 0)))
+      (make-bins cs (encode x cs dim 0 0 size b)))))

@@ -135,6 +135,8 @@
 ;;;         pyarrow; Python from ALIEN_PYTHON_BIN or PATH).
 ;;;   fft      exp.fft zero-caps strict compile, pure FFT/IFFT/RFFT/Bluestein/2D-FFT/Convolve/Windows/STFT suite (-O1/-O2/GC64K, AArch64 under qemu), and live NumPy differential oracle ([SKIP] without numpy).
 ;;;   linalg   exp.linalg and exp.linalg_decomp zero-caps strict compiles, and pure GEMM/LU/Cholesky/QR/Sym-Eig/SVD suite (-O1/-O2/GC64K, AArch64 under qemu).
+;;;   stats    exp.stats / exp.optim strict pure suites, AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2148,6 +2150,75 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_linalg" "tests/exp_linalg_test.aln")))
 
+;; Generates a pure cross-check against live numerical libraries without making them test dependencies.
+(def run-stats-oracle (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
+         (python (if (null configured) (sh/which "python3") configured)))
+    (if (or (null python) (not (sh/exec-p python)))
+      (progn (print "[SKIP] stats reference: python3 not found") tally)
+      (let* ((r (sh/exec-in-dir repo-dir (list (cons "OPENBLAS_NUM_THREADS" "1"))
+                   (list python "tests/data/stats_reference.py") ""))
+             (file (sh/path-join tmp-dir "stats_reference.aln")))
+        (print-skips (skip-lines (at r 2)))
+        (cond ((not (fx= (at r 0) 0))
+               (print (cat "[FAIL] generating stats reference: " (at r 2)))
+               (cons (car tally) (fx+ (cdr tally) 1)))
+          (t (write-file file (at r 1))
+             (run-marker-check repo-dir "exp.stats Python numerical reference"
+               (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" file "--run" "main")
+               nil "STATS_REFERENCE_OK" tally)))))))
+
+;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
+(def- catalog-count (lines apps scripts)
+  (if (null lines) (cons apps scripts)
+    (let ((line (car lines)))
+      (cond ((s/starts-with line "### `exp.") (catalog-count (cdr lines) (fx+ apps 1) scripts))
+        ((s/starts-with line "## Classical Statistics, Optimization, and Tree ML")
+         (catalog-count (cdr lines) (fx+ apps (fx- (len (s/split-str line "[`exp.")) 1)) scripts))
+        ((s/starts-with line "| `exp.") (catalog-count (cdr lines) apps (fx+ scripts 1)))
+        (t (catalog-count (cdr lines) apps scripts))))))
+
+;; Keeps the experimental README summary synchronized with its documented package catalog.
+(def- run-catalog-count (repo-dir tally) (!io !fs-ro)
+  (let* ((lines (s/split-lines (read-file (sh/path-join repo-dir "lib/exp/README.md"))))
+         (counts (catalog-count lines 0 0))
+         (expected (cat "(" (str (fx+ (car counts) (cdr counts))) " documented package entries: "
+                        (str (car counts)) " packages below"))
+         (scripts (cat "plus " (str (cdr counts)) " scripting modules"))
+         (intro (nth 2 lines)))
+    (if (and (s/contains intro expected) (s/contains intro scripts))
+      (progn (print "[PASS] experimental README package catalog count") (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] experimental README package catalog count: expected " expected " and " scripts))
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Checks the strict zero-capability stats and optim surfaces plus the independent numerical reference.
+(def run-stats (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-marker-check repo-dir "exp.stats compiles with --caps none --strict-types -O2"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/exp/stats.aln"
+            "--bin" (sh/path-join tmp-dir "stats_core")) nil nil)
+    (run-marker-check repo-dir "exp.optim compiles with --caps none --strict-types -O2"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/exp/optim.aln"
+            "--bin" (sh/path-join tmp-dir "optim_core")) nil nil)
+    (run-modes repo-dir alien "exp_stats/optim --strict-types --caps none" "tests/exp_stats_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_stats" "tests/exp_stats_test.aln")
+    (run-modes repo-dir alien "exp_stats numerical review regressions" "tests/exp_stats_numeric_review_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_stats_numeric_review" "tests/exp_stats_numeric_review_test.aln")
+    (run-stats-oracle repo-dir alien tmp-dir)))
+
+;; Runs the pure tree and clustering checks on x86-64 and AArch64.
+(def run-trees (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.trees compiles with --caps none --strict-types -O2"
+      (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/exp/trees.aln"
+            "--bin" (sh/path-join tmp-dir "trees_core")) nil nil)
+    (run-modes repo-dir alien "exp_trees --strict-types --caps none" "tests/exp_trees_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_trees" "tests/exp_trees_test.aln")))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2206,8 +2277,10 @@
          (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52))
          (t54 (if (or all-p (equal section "arrow")) (run-arrow repo-dir alien tmp-dir t53) t53))
          (t55 (if (or all-p (equal section "pdf")) (run-pdf repo-dir alien tmp-dir t54) t54))
-         (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55)))
-    (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56)))
+         (t56 (if (or all-p (equal section "fft")) (run-fft repo-dir alien tmp-dir t55) t55))
+         (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57)))
+    (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -2215,7 +2288,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
