@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 7 structs | 83 effectful]
+# [Alien pure view (python) | 116 fns, 7 structs | 83 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -997,18 +997,35 @@ def acr_http__normalize_handler_map[V](res: dict[str, V]) -> AcrHttp__HttpHandle
         body = (b0 if stringp(b0) else "")
         return {sym(":status"): status, sym(":headers"): hdrs, sym(":body"): body}
 
-# Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+# True when a legacy handler's map already is a normalized buffered response: exactly the three fields
+# :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+# local
+def acr_http__normalized_resp_p[V](res: dict[str, V]) -> bool:
+    return (
+        (
+            (mapp(res.get(sym(":headers"))) and stringp(res.get(sym(":body"))))
+            if al_truthy(fixnump(res.get(sym(":status"))))
+            else None
+        )
+        if al_num_eq(al_len(res), 3)
+        else None
+    )
+
+# Views a response map that normalized-resp-p accepted as an HttpResp; the parameter check proves the record.
+# local
+def acr_http__as_http_resp(r: AcrHttp__HttpResp) -> AcrHttp__HttpResp:
+    return r
+
+# Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut. The
+# adapter checks the handler's result itself, so its own parameter and result carry no second record check; an
+# already normalized response is returned as is instead of being rebuilt on every request.
 # local
 # !caps: !dyn
 def acr_http__wrap_legacy_handler[H](handler: H) -> Callable[[AcrHttp__HttpReq], AcrHttp__HttpHandlerOut]:
     fn0 = (sym("handler") if al_num_eq(0, 1) else handler)
     return (lambda req: (
         lambda res:
-            (
-                acr_http__acr_http_text(500, "Invalid Handler Response")
-                if (not mapp(res))
-                else acr_http__normalize_handler_map(res)
-            )
+            (acr_http__acr_http_text(500, "Invalid Handler Response") if (not mapp(res)) else (acr_http__as_http_resp(res) if al_truthy(acr_http__normalized_resp_p(res)) else acr_http__normalize_handler_map(res)))
     )(fn0(req)))
 
 # Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
@@ -1062,10 +1079,12 @@ def acr_http__legacy_routes[R](routes: list[R], acc: list[AcrHttp__LegacyRoute])
 def acr_http__acr_http_router[R](routes: list[R]) -> Callable[[AcrHttp__HttpReq], AcrHttp__HttpHandlerOut]:
     return acr_http__acr_http_router_typed(acr_http__legacy_routes(routes, None))
 
-# Invokes the handler on every request, including cache hits, and reports whether to read again.
+# Invokes the handler on every request, including cache hits, and reports whether to read again. The request
+# type q is the handler's own parameter type, so a request the parser just built reaches the handler without a
+# second record check here; the handler checks it as its own declaration demands.
 # local
 # !caps: (!io !actors !e)
-def acr_http__serve_tcp_request[V](fd: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], req: AcrHttp__HttpReq, ka: bool, head_p: bool, wr_tmo: int) -> bool:
+def acr_http__serve_tcp_request[V, Q](fd: int, handler: Callable[[Q], dict[str, V]], req: Q, ka: bool, head_p: bool, wr_tmo: int) -> bool:
     return acr_http__serve_response(fd, handler(req), ka, head_p, wr_tmo)
 
 # Writes one handler response and reports whether to read again.
@@ -1142,22 +1161,22 @@ def acr_http__repeat_content_type[H](headers0: H, cache: AcrHttp__WireCache) -> 
         return None
 
 # Always run the handler. Only reuse response framing when status, body and content-type objects
-# match and both requests agree on HEAD. Returns the next cache, or nil to stop.
+# match and both requests agree on HEAD. Returns the next cache, or nil to stop. Generic in the request
+# type q for the reason given at serve-tcp-request; a missing field reads as nil, so each is looked up once.
 # local
 # !caps: (!io !actors !e)
-def acr_http__serve_keep_alive[V](fd: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], req: AcrHttp__HttpReq, head_p: bool, wr_tmo: int, cache: AcrHttp__WireCache) -> AcrHttp__WireCache | None:
+def acr_http__serve_keep_alive[V, Q](fd: int, handler: Callable[[Q], dict[str, V]], req: Q, head_p: bool, wr_tmo: int, cache: AcrHttp__WireCache) -> AcrHttp__WireCache | None:
     resp = handler(req)
-    if ((not mapp(resp)) or
-        ((sym(":streamed") in resp) and (not (resp.get(sym(":streamed")) is None)))):
+    if ((not mapp(resp)) or (not (resp.get(sym(":streamed")) is None))):
         if al_truthy(acr_http__serve_response(fd, resp, True, head_p, wr_tmo)):
             return cache
         else:
             return None
     else:
-        s0 = (resp.get(sym(":status")) if (sym(":status") in resp) else 200)
-        status = (al_int(s0) if (numberp(s0) and (not f64p(s0))) else 200)
-        hdrs0 = (resp.get(sym(":headers")) if (sym(":headers") in resp) else None)
-        b0 = (resp.get(sym(":body")) if (sym(":body") in resp) else "")
+        s0 = resp.get(sym(":status"))
+        status = (s0 if al_truthy(fixnump(s0)) else (al_int(s0) if (numberp(s0) and (not f64p(s0))) else 200))
+        hdrs0 = resp.get(sym(":headers"))
+        b0 = resp.get(sym(":body"))
         body0 = (b0 if stringp(b0) else "")
         ct = acr_http__repeat_content_type(hdrs0, cache)
         if ((not (ct is None)) and
@@ -1194,33 +1213,46 @@ def acr_http__serve_keep_alive[V](fd: int, handler: Callable[[AcrHttp__HttpReq],
             else:
                 return None
 
-# Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
-# the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
+# Only byte-identical, standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the
+# parser built and which rides in the result tuple, so repeating it checks no record again. A miss passes the
+# complete read to the strict parser, including partial heads and pipeline suffixes. The response cache is
+# independent.
 # local
 # !caps: (!io !actors !e)
-def acr_http__conn_serve_repeated[V](fd: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, wire: str, req: AcrHttp__HttpReq, head_p: bool, want: int, rd_tmo: int, wr_tmo: int, cache: AcrHttp__WireCache) -> str:
+def acr_http__conn_serve_repeated[V](fd: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, wire: str, rr: Tcpreq, head_p: bool, want: int, rd_tmo: int, wr_tmo: int, cache: AcrHttp__WireCache) -> str:
     chunk = net.acr_tcp_read_opt(fd, want, rd_tmo)
+    req = al_at(rr, 2)
     if (chunk is None):
         return sym("timeout")
     elif al_num_eq(al_len(chunk), 0):
         return sym("eof")
-    elif ((rem_reqs > 1) and al_equal(chunk, wire)):
+    elif ((rem_reqs > 1) and (not (req is None)) and al_equal(chunk, wire)):
         next = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
         if (next is None):
             return sym("done")
         else:
-            return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, req, head_p, want, rd_tmo, wr_tmo, next)
+            return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, rr, head_p, want, rd_tmo, wr_tmo, next)
     else:
-        return acr_http__conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache)
+        return acr_http__conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, rr)
 
-# Serves sequential requests, retaining an unread pipeline suffix via its cursor.
+# Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
+# on the connection, the template of the next request record (no-prev-req before the first).
 # local
 # !caps: (!io !actors !e)
-def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, cache: AcrHttp__WireCache) -> str:
+def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, cache: AcrHttp__WireCache, prev: Tcpreq) -> str:
     if (rem_reqs <= 0):
         return sym("max-requests")
     else:
-        rr = read_http_request(fd, buf, start, cfg)
+        rr = read_http_request_from(
+            fd,
+            buf,
+            start,
+            cfg.get(sym(":read-timeout-ms")),
+            cfg.get(sym(":max-header-bytes")),
+            cfg.get(sym(":max-body-bytes")),
+            cfg.get(sym(":write-timeout-ms")),
+            prev
+        )
         req0 = al_at(rr, 2)
         if ((not al_eq(al_at(rr, 0), sym("ok"))) or (req0 is None)):
             tag = al_at(rr, 0)
@@ -1251,9 +1283,9 @@ def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callabl
                     return sym("done")
                 elif al_truthy(al_at(rr, 5)):
                     lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4))
-                    return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (lim if (lim < 4096) else 4096), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
+                    return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, rr, head_p, (lim if (lim < 4096) else 4096), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
                 else:
-                    return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next)
+                    return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next, rr)
 
 # RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
 # response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
@@ -1287,7 +1319,7 @@ def acr_http__linger_drain_loop(fd: int, deadline_ns: int) -> bool:
 # local
 # !caps: (!io !actors !e)
 def acr_http__conn_actor[V](fd: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, reaper: Pid[AcrHttp__HttpReaperMsg]) -> str:
-    tag = acr_http__conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")), acr_http__empty_wire_cache())
+    tag = acr_http__conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")), acr_http__empty_wire_cache(), no_prev_req())
     if (al_eq(tag, sym("eof")) or al_eq(tag, sym("eof-partial"))):
         None
     else:

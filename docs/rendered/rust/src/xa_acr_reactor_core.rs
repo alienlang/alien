@@ -649,9 +649,38 @@ fn xa_acr_reactor_core_heap_routines() -> Val {
                         sym("let*"),
                         vec![
                             vec![
+                                sym("nws"),
+                                sym("i64"),
+                                vec![
+                                    sym("load-acq"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_nwshards"]],
+                                    0
+                                ]
+                            ],
+                            vec![
                                 sym("want"),
                                 sym("i64"),
-                                vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw")], 72], 1]
+                                vec![
+                                    sym("if"),
+                                    vec![sym(">"), sym("nws"), 1],
+                                    vec![
+                                        sym("+"),
+                                        vec![
+                                            sym("urem"),
+                                            vec![
+                                                sym("xadd"),
+                                                sym("i64"),
+                                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_home_rr"]],
+                                                0,
+                                                1
+                                            ],
+                                            sym("nws")
+                                        ],
+                                        1
+                                    ],
+                                    vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cw")], 72], 1]
+                                ]
                             ],
                             vec![
                                 sym("shs"),
@@ -666,20 +695,7 @@ fn xa_acr_reactor_core_heap_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
-                            vec![
-                                sym("and"),
-                                vec![sym("!="), sym("shs"), 0],
-                                vec![
-                                    sym("<="),
-                                    sym("want"),
-                                    vec![
-                                        sym("load-acq"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_nwshards"]],
-                                        0
-                                    ]
-                                ]
-                            ],
+                            vec![sym("and"), vec![sym("!="), sym("shs"), 0], vec![sym("<="), sym("want"), sym("nws")]],
                             vec![
                                 sym("let"),
                                 vec![

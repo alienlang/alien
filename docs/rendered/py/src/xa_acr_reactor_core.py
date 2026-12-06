@@ -556,9 +556,27 @@ def xa_acr_reactor_core_heap_routines():
                         sym("let*"),
                         [
                             [
+                                sym("nws"),
+                                sym("i64"),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0]
+                            ],
+                            [
                                 sym("want"),
                                 sym("i64"),
-                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72], 1]
+                                [
+                                    sym("if"),
+                                    [sym(">"), sym("nws"), 1],
+                                    [
+                                        sym("+"),
+                                        [
+                                            sym("urem"),
+                                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_home_rr"]], 0, 1],
+                                            sym("nws")
+                                        ],
+                                        1
+                                    ],
+                                    [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72], 1]
+                                ]
                             ],
                             [
                                 sym("shs"),
@@ -568,15 +586,7 @@ def xa_acr_reactor_core_heap_routines():
                         ],
                         [
                             sym("if"),
-                            [
-                                sym("and"),
-                                [sym("!="), sym("shs"), 0],
-                                [
-                                    sym("<="),
-                                    sym("want"),
-                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0]
-                                ]
-                            ],
+                            [sym("and"), [sym("!="), sym("shs"), 0], [sym("<="), sym("want"), sym("nws")]],
                             [
                                 sym("let"),
                                 [[sym("sp"), sym("i64"), [sym("+"), sym("shs"), [sym("shl"), [sym("-"), sym("want"), 1], 7]]]],
