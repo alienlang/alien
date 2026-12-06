@@ -469,8 +469,9 @@ def xa_air_h2l_guard(cmp, args, fail, src, st):
     __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(test), head(next), None, fail, None, src), __th_1)
     return xa_air_h2l_open_blk(head(next), None, None, __th_2)
 
-# Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
-# Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+# Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
+# current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
+# Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
 # local
 def xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st):
     sb_op = nth(1, args)
@@ -488,15 +489,7 @@ def xa_air_h2l_emit_strbuf_push_byte(args, kf, dst, st):
     s0 = xa_air_h2l_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
     s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0)
     s2 = (s1 if al_truthy(kf) else xa_air_h2l_emit_fix_guard(b_op, fail, src, s1))
-    vw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [sb_op], s2)
-    obj = xa_air_h2l_emit_fresh("i64", "l.sub", [[sym("var"), head(vw)], [sym("imm-i"), 5]], tail(vw))
-    owner = xa_air_h2l_emit_fresh(
-        "i64",
-        "call.rt",
-        [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]],
-        tail(obj)
-    )
-    s3 = xa_air_h2l_guard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0]], fail, src, tail(owner))
+    s3 = xa_air_h2l_word_owner_guard(sb_op, fail, src, s2)
     nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
     capr = xa_air_h2l_emit_fresh(
         "i64",
@@ -2828,6 +2821,21 @@ def xa_air_h2l_lower_rt_access(ins, dsts, orig_args, args, facts, src, attrs, va
         al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
         al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")):
         return xa_air_h2l_lower_rt_push_byte(args, valtbl, blocks, st0, kmap, dst, ak2)
+    elif al_truthy(xa_air_h2l_word_f64_p(cname, args, valtbl)):
+        return xa_air_h2l_word_emit_f64(
+            cname,
+            args,
+            orig_args,
+            ak1,
+            ak2,
+            kmap,
+            valtbl,
+            blocks,
+            dst,
+            facts,
+            attrs,
+            st0
+        )
     elif al_truthy(xa_air_h2l_word_p(cname, args, orig_args, ak1, kmap, valtbl, dst)):
         return xa_air_h2l_word_emit(cname, args, orig_args, ak1, ak2, kmap, valtbl, blocks, dst, st0)
     elif (al_equal(cname, "rt_b_bytes_skip_ws") and

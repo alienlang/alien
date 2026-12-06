@@ -23,6 +23,18 @@ xaeDefB(xaeBStrbufPushU56, "strbuf-push-u56!", strbufPushU56Bang, any, any);
 
 xaeDefB(xaeBStrbufPushU64, "strbuf-push-u64!", strbufPushU64Bang, any, any);
 
+xaeDefBBytesAt(xaeBBytesF64At, "bytes-f64-at", 8n, bytesF64At);
+
+xaeDefBBytesAt(xaeBBytesF32At, "bytes-f32-at", 4n, bytesF32At);
+
+xaeDefBBytesAt(xaeBBytesF64beAt, "bytes-f64be-at", 8n, bytesF64beAt);
+
+xaeDefB(xaeBF64VecMake, "f64-vec-make", f64VecMake, any, any);
+
+xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str);
+
+xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str);
+
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
   return xaeRegBuiltins(
@@ -36,7 +48,13 @@ export function xaeWordRegBuiltins(m: XaeSymMap): XaeSymMap {
       sym("strbuf-push-u16!"),
       sym("strbuf-push-u32!"),
       sym("strbuf-push-u56!"),
-      sym("strbuf-push-u64!")
+      sym("strbuf-push-u64!"),
+      sym("bytes-f64-at"),
+      sym("bytes-f32-at"),
+      sym("bytes-f64be-at"),
+      sym("f64-vec-make"),
+      sym("bytes-ascii-upcase"),
+      sym("bytes-ascii-downcase")
     ]
   );
 }
@@ -79,6 +97,30 @@ export function xaeDispatchWord(bname: unknown, argVals: unknown, genv: unknown)
     case sym("strbuf-push-u64!"):
     {
       return xaeBStrbufPushU64(argVals, genv);
+    }
+    case sym("bytes-f64-at"):
+    {
+      return xaeBBytesF64At(argVals, genv);
+    }
+    case sym("bytes-f32-at"):
+    {
+      return xaeBBytesF32At(argVals, genv);
+    }
+    case sym("bytes-f64be-at"):
+    {
+      return xaeBBytesF64beAt(argVals, genv);
+    }
+    case sym("f64-vec-make"):
+    {
+      return xaeBF64VecMake(argVals, genv);
+    }
+    case sym("bytes-ascii-upcase"):
+    {
+      return xaeBBytesAsciiUpcase(argVals, genv);
+    }
+    case sym("bytes-ascii-downcase"):
+    {
+      return xaeBBytesAsciiDowncase(argVals, genv);
     }
     default:
     {

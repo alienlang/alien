@@ -730,6 +730,7 @@ pub fn xa_o2_fresh_vec_p(expr: Val, shad: Val, mod_: Val) -> Val {
                 xa_str_in(
                     hn,
                     "i64-vec-make",
+                    "f64-vec-make",
                     "f64-vec-add",
                     "f64-vec-mul",
                     "f64-vec-scale",

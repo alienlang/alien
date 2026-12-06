@@ -965,7 +965,7 @@ func xalBuiltinArityProblem(hd any, args any) any {
 }
 
 // Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-// bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+// bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
 	return (alEq(op, alSym("bytes-find-non-ascii")) ||
@@ -974,7 +974,7 @@ func xalUnmodeledBytesP(op AlSym) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"):
+			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"):
 				return true
 			default:
 				return nil
@@ -1989,6 +1989,8 @@ func xalCheckExprPureLoop(stk any, ctx any, allowed any, effects any, vmap any, 
 				return alCons(nil, alCat("Lean verify error: effectful op/function cannot be used as value: ", alStr(expr)))
 			} else if alTruthy(xalPureSpecialP(expr)) {
 				return alCons(nil, alCat("Lean verify error: special form cannot be used as value: ", alStr(expr)))
+			} else if alTruthy(xalUnmodeledBytesP(expr)) {
+				return alCons(nil, alCat("No Lean model for native primitive ", alStr(expr), " in ", ctx))
 			} else if ((((!(allowed == nil)) && alHas(allowed, expr)) || alTruthy(xalPureBuiltinP(expr))) &&
 				(!((!(vmap == nil)) && alHas(vmap, expr) && (alAt(alGet(vmap, expr), 2) == nil)))) {
 				return alCons(nil, alCat("Lean verify error: first-class function value is unsupported: ", alStr(expr)))

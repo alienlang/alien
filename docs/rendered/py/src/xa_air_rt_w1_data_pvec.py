@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 29 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9807,6 +9807,143 @@ def xa_air_rt_w1d_pvec_hash_sum():
         ]
     ]
 
+# f64-vec-make, the f64 twin of f32-vec-make: a fast bump-allocated fill and an exact slow path.
+# local
+def xa_air_rt_w1d_pvec_f64_make():
+    return [
+        [
+            sym("routine"),
+            "rt_w1d_f64_vec_make_slow",
+            [[sym("n"), sym("i64")], [sym("init"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6], 1]]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("bits"), sym("i64"), [sym("f64->bits"), [sym("call"), "rt_w1d_val_to_f64", sym("init")]]],
+                    [sym("totb"), sym("i64"), [sym("+"), 16, [sym("shl"), sym("n"), 3]]],
+                    [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
+                    [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("p"), 16]]],
+                    [sym("k"), sym("i64"), sym("n")]
+                ],
+                [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 56]],
+                [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                [
+                    sym("if"),
+                    [sym("=="), sym("bits"), 0],
+                    [sym("memset"), sym("dp"), [sym("trunc"), sym("i8"), 0], [sym("shl"), sym("n"), 3]],
+                    [
+                        sym("while"),
+                        [sym(">"), sym("k"), 0],
+                        [sym("store"), sym("i64"), sym("dp"), 0, sym("bits")],
+                        [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8]],
+                        [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                    ]
+                ],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_b_f64_vec_make",
+            [[sym("n_v"), sym("val")], [sym("init"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("wn"), sym("i64"), [sym("val->i64"), sym("n_v")]]],
+                [sym("if"), [sym("!="), [sym("and"), sym("wn"), 7], 0], [sym("tailcall"), "rt_w1d_err_not_num_val"]],
+                [
+                    sym("let"),
+                    [[sym("n"), sym("i64"), [sym("sar"), sym("wn"), 3]]],
+                    [sym("if"), [sym("u>"), sym("n"), 33554432], [sym("tailcall"), "rt_w1d_err_vsz_val", 33554432]],
+                    [
+                        sym("if"),
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                        [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), sym("init")]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]],
+                            [sym("tg"), sym("i64"), [sym("and"), sym("wi"), 7]],
+                            [sym("bits"), sym("i64"), 0]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("tg"), 5],
+                                [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wi")], -5], 248], 216]
+                            ],
+                            [sym("set!"), sym("bits"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wi")], 3]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("tg"), 0],
+                                [sym("set!"), sym("bits"), [sym("f64->bits"), [sym("i64->f64"), [sym("sar"), sym("wi"), 3]]]],
+                                [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), [sym("i64->val"), sym("wi")]]
+                            ]
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("totb"), sym("i64"), [sym("+"), 16, [sym("shl"), sym("n"), 3]]],
+                                [sym("cur"), sym("i64"), [sym("hp-get")]],
+                                [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("or"), [sym("u<"), sym("nxt"), sym("cur")], [sym("u>"), sym("nxt"), [sym("hl-get")]]],
+                                [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), [sym("i64->val"), sym("wi")]]
+                            ],
+                            [sym("hp-set"), sym("nxt")],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]],
+                                    [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16]]],
+                                    [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3]]
+                                ],
+                                [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 56]],
+                                [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                                [
+                                    sym("while"),
+                                    [sym(">"), sym("k"), 0],
+                                    [sym("store"), sym("i64"), sym("dp"), 0, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 8, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 16, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 24, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 32, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 40, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 48, sym("bits")],
+                                    [sym("store"), sym("i64"), sym("dp"), 56, sym("bits")],
+                                    [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 64]],
+                                    [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                ],
+                                [sym("set!"), sym("k"), [sym("and"), sym("n"), 7]],
+                                [
+                                    sym("while"),
+                                    [sym(">"), sym("k"), 0],
+                                    [sym("store"), sym("i64"), sym("dp"), 0, sym("bits")],
+                                    [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8]],
+                                    [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                ],
+                                [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
 # Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
 # FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
 def xa_air_rt_w1d_pvec_routines():
@@ -9823,6 +9960,7 @@ def xa_air_rt_w1d_pvec_routines():
                 xa_air_rt_w1d_pvec_part_07(),
                 xa_air_rt_w1d_pvec_part_08(),
                 xa_air_rt_w1d_pvec_part_09(),
+                xa_air_rt_w1d_pvec_f64_make(),
                 xa_air_rt_w1d_pvec_part_10(),
                 xa_air_rt_w1d_pvec_part_11(),
                 xa_air_rt_w1d_pvec_part_12(),

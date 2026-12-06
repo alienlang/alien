@@ -2868,6 +2868,9 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_f32_vec_make" => {
             cons(2, f32_vec_make)
         }
+        "rt_b_f64_vec_make" => {
+            cons(2, f64_vec_make)
+        }
         "rt_b_f32_vecp" => {
             cons(1, f32_vecp)
         }
@@ -3237,6 +3240,15 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-u32be-at" | "rt_b_bytes_u32be_at" => {
             vec!["rt_b_bytes_u32be_at", 2, sym("u32be-at"), 4]
         }
+        "bytes-f64-at" | "rt_b_bytes_f64_at" => {
+            vec!["rt_b_bytes_f64_at", 2, sym("f64-at"), 8]
+        }
+        "bytes-f32-at" | "rt_b_bytes_f32_at" => {
+            vec!["rt_b_bytes_f32_at", 2, sym("f32-at"), 4]
+        }
+        "bytes-f64be-at" | "rt_b_bytes_f64be_at" => {
+            vec!["rt_b_bytes_f64be_at", 2, sym("f64be-at"), 8]
+        }
         "bytes-u64-at" | "rt_b_bytes_u64_at" => {
             vec!["rt_b_bytes_u64_at", 2, sym("u64-at"), 8]
         }
@@ -3368,6 +3380,12 @@ pub fn xaire_byte_indexed(op: Symbol, width: Val, text: String, args: XaaeAnyLis
                 bytes_u16be_at(text, i)
             } else if __xar_case_k == sym("u32be-at") {
                 bytes_u32be_at(text, i)
+            } else if __xar_case_k == sym("f64-at") {
+                bytes_f64_at(text, i)
+            } else if __xar_case_k == sym("f32-at") {
+                bytes_f32_at(text, i)
+            } else if __xar_case_k == sym("f64be-at") {
+                bytes_f64be_at(text, i)
             } else {
                 bytes_i64_at(text, i)
             }

@@ -230,6 +230,7 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
       }
       case "rt_w1d_in_nursery":
       case "rt_w1d_strbuf_writable":
+      case "rt_w1d_vec_writable":
       {
         return xaireReqArity(1n, rname, vals, [true, [xaireMkI64(0n)]]);
       }
@@ -569,6 +570,19 @@ function xaireCallRtNumStr(rname: string, vals: XaaeAnyList, st: XaaeState): unk
                 ? [true, [xaireWrapArena(stringDowncase(dv), astk)]]
                 : xaireTrap("type", "rt_b_string_downcase expects string")
             )
+          )
+        );
+      }
+      case "rt_b_bytes_ascii_upcase":
+      case "rt_b_bytes_ascii_downcase":
+      {
+        return xaireReqArity(
+          1n,
+          rname,
+          vals,
+          xaireOkStar(
+            (dv(xaireDerefMem(nth(0n, vals), dgen, mem)))(),
+            ((!stringp(dv)) ? xaireTrap("type", "Expected string") : (al_equal(rname, "rt_b_bytes_ascii_upcase") ? [true, [xaireWrapArena(bytesAsciiUpcase(dv), astk)]] : [true, [xaireWrapArena(bytesAsciiDowncase(dv), astk)]]))
           )
         );
       }
@@ -1391,6 +1405,11 @@ export function xaireHostLoadShortcut(op: string, mty: unknown, base: unknown, o
       } else {
         return [true, xaireMkIntTyped(word, mty)];
       }
+    } else if ((stringp(dv) &&
+      (al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+      (off >= 14n) &&
+      (((off - 14n) + (al_equal(mty, "f64") ? 8n : 4n)) <= al_len(dv)))) {
+      return [true, xaireMkF64((al_equal(mty, "f64") ? bytesF64At(dv, (off - 14n)) : bytesF32At(dv, (off - 14n))))];
     } else if ((mapp(dv) && (off === 3n))) {
       return [true, xaireMkI64(xaireMapCount(dv))];
     } else if ((mapp(dv) && (off === 11n))) {
@@ -1463,7 +1482,7 @@ function xaireHostStrLoad(s: string, o: bigint, w: bigint, k: bigint, acc: unkno
 
 /**
  * Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
- * words anywhere in the string object).
+ * words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
  */
 export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unknown, disp: unknown, mty: unknown, dgen: XaaeGenSet): unknown {
   const [okd, dv] = xaireDeref(base, dgen);
@@ -1503,6 +1522,13 @@ export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unkno
       return [sym("err"), [sym("trap"), "bounds", ("l.loadx " + al_str(mty) + " outside the string object")]];
     } else {
       return [true, xaireMkIntTyped(word, mty)];
+    }
+  } else if ((stringp(dv) && (al_equal(mty, "f64") || al_equal(mty, "f32")))) {
+    const p = (((idx * scale) + disp) - 14n);
+    if (((p < 0n) || ((p + (al_equal(mty, "f64") ? 8n : 4n)) > al_len(dv)))) {
+      return [sym("err"), [sym("trap"), "bounds", ("l.loadx " + al_str(mty) + " outside the string payload")]];
+    } else {
+      return [true, xaireMkF64((al_equal(mty, "f64") ? bytesF64At(dv, p) : bytesF32At(dv, p)))];
     }
   } else {
     return [null, null];

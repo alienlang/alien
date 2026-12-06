@@ -1059,6 +1059,7 @@
          ((and (equal argc 3) (equal hn "f64-vec-set"))
           (cond ((equal idx 0) "f64-vec") ((equal idx 1) 1) (t 0)))
          ((and (equal argc 2) (equal hn "f64-vec-ref")) (if (equal idx 0) "f64-vec" 1))
+         ((and (equal argc 2) (equal hn "f64-vec-make")) (if (equal idx 0) 1 0))
          ((and (equal argc 1) (equal hn "force")) "future")
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
       (105
@@ -1091,7 +1092,7 @@
          ((and (equal argc 1) (equal hn "number-to-string")) "int")
          ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
          ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
-         (t 0)))
+         (t (xa-word-arg-type hn argc idx))))
       ((100 103 109)
        (cond
          ((and (equal argc 1) (equal hn "monitor")) "pid")

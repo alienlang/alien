@@ -2067,7 +2067,10 @@ export function xaO2F64abiAllF64Loop(stk: unknown, kenv: unknown, tenv: unknown,
             (nth(1n, args) <= xaO2F64abiStRawF64Nf(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), stypes))) ||
           (al_equal(argc, 2n) &&
             (al_equal(hn, "f64-vec-ref") || al_equal(hn, "at")) &&
-            al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec")))) {
+            al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec")) ||
+          (al_equal(argc, 2n) &&
+            al_truthy(xaWordF64loadP(hn)) &&
+            al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "str")))) {
           return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset);
         } else {
           return null;
@@ -2380,6 +2383,17 @@ export function xaO2F64abiStepCallF64(hn: unknown, args: unknown, argc: unknown,
       (al_equal(hn, "at") &&
         al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec"))) &&
     al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "f64-vec") &&
+    al_truthy(xaO2F64abiFixexprP(nth(1n, args), kenv, tenv, ftypes, stypes, funs, fn)))) {
+    return cons(
+      sym("ok"),
+      cons(
+        [head(args), sym("gpr"), null, kenv, tenv],
+        cons([nth(1n, args), sym("gpr"), null, kenv, tenv], rem)
+      )
+    );
+  } else if ((al_equal(argc, 2n) &&
+    al_truthy(xaWordF64loadP(hn)) &&
+    al_equal(xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn), "str") &&
     al_truthy(xaO2F64abiFixexprP(nth(1n, args), kenv, tenv, ftypes, stypes, funs, fn)))) {
     return cons(
       sym("ok"),

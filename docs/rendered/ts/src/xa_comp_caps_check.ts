@@ -885,7 +885,7 @@ export function xaUqFreshProdType(hn: unknown, argc: unknown): unknown {
     return "i64-vec";
   } else if (((al_equal(argc, 1n) && al_equal(hn, "f64-vec-from-list")) ||
     (al_equal(argc, 2n) &&
-      al_truthy(xaStrIn(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec"))))) {
+      al_truthy(xaStrIn(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec"))))) {
     return "f64-vec";
   } else if (((al_equal(argc, 1n) && al_equal(hn, "f32-vec-from-list")) ||
     (al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))))) {

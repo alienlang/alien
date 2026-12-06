@@ -747,7 +747,7 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
       al_equal(rtn, "rt_b_strbuf_len"))) {
       return "fix";
     } else {
-      return null;
+      return xaWordRtKind(rtn);
     }
   } else {
     return null;

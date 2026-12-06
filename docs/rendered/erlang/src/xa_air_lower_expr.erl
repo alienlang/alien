@@ -872,7 +872,8 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
                     true -> "i64-vec";
                     false -> case (((Argc =:= 1) andalso (Bn =:= "f64-vec-from-list")) orelse
                         ((Argc =:= 2) andalso
-                            ((Bn =:= "f64-vec-add") orelse
+                            ((Bn =:= "f64-vec-make") orelse
+                                (Bn =:= "f64-vec-add") orelse
                                 (Bn =:= "f64-vec-mul") orelse
                                 (Bn =:= "f64-vec-scale") orelse
                                 (Bn =:= "ffi-read-f64-vec")))) of

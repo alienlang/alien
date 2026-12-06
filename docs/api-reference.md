@@ -20,7 +20,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
-  - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`23`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-23)
+  - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
@@ -222,7 +222,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L154) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1061)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L154) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1063)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L162) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2282) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -345,7 +345,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`i64-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L181) | `(i64-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!i64-vec`). |
 | [`i64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L271) | `(i64-vec-sum v)` | `pure` | Sum of all elements in `v`. |
 
-### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`23`)
+### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)
 
 **Scalar `f64` (`12`)**:
 
@@ -365,10 +365,11 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`f64=`](../src/xa_air_lower.aln#L1801) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
 
 
-**4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`11`)**:
+**4-Wide 256-Bit AVX2+FMA3 `f64-vec` (`12`)**:
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
+| [`f64-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L2919) | `(f64-vec-make n fill)` | `pure` | Allocate an `n`-lane `f64` vector with every lane `fill` (an `f64` keeps its exact bits, `-0.0` and NaN payloads included; an integer, BigInts included, converts like `f64-vec-set`). `0 <= n <= 33554432`; a zero fill is one `memset`. Raises `Expected integer` for a non-integer count, `Vector size out of range` past the cap, and `expected an f64 value` for a non-number fill. |
 | [`f64-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L305) | `(f64-vec-from-list xs)` | `pure` | Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`). |
 | [`f64-vecp`](../src/xa_air_rt_w1_data_pvec.aln#L290) | `(f64-vecp x)` | `pure` | `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string). |
 | [`f64-vec-len`](../src/xa_air_rt_w1_data_pvec.aln#L296) | `(f64-vec-len v)` | `pure` | Number of `f64` lanes in `v`. |
@@ -441,7 +442,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 ## 5. Byte Scanners & Immutable Binary Operations (`17`)
 
-Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii`, `u8-vec-copy-str` and the word builtins added with the 16-bit, 56-bit and big-endian loads (`bytes-u16-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends and `fxmulhi`) are not currently modeled by the proof tools; verified code cannot rely on them.
+Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii`, `u8-vec-copy-str` and the word builtins added with the 16-bit, 56-bit and big-endian loads (`bytes-u16-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends and `fxmulhi`), the float loads and the ASCII case maps (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `bytes-ascii-upcase`, `bytes-ascii-downcase`) are not currently modeled by the proof tools; verified code cannot rely on them.
 
 The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`) are unaligned reads that always return a non-negative fixnum. Each requires a string and a fixnum offset with the whole word inside the string: a non-string raises `Expected string`, and a non-fixnum, negative or too-large offset raises `Index out of bounds`. On a string proven by its type (a `str` parameter, for example) `-O1` and `-O2` lower them inline to two bounds compares and one load: x86-64 `movzx`/`mov` (plus `bswap` for big-endian) and AArch64 `ldrh`/`ldr` (plus `rev`).
 
@@ -464,6 +465,25 @@ The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u1
 | [`bytes-concat`](../src/xa_air_rt_w1_data_bytes.aln#L89) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
 | [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1550) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+
+### Float Loads (`3`)
+
+Unaligned IEEE-754 reads that return an `f64` with the exact stored bits (signed zeros, subnormals, infinities and NaN payloads; a single is widened exactly). Each requires a string and a fixnum offset with the whole value inside the string, raising `Expected string` or `Index out of bounds` like the integer loads, and never reads past the last string byte. On a string proven by its type, `-O1` and `-O2` lower them inline to two bounds compares and one load whose result stays unboxed in `f64` arithmetic and `f64-vec` stores: x86-64 `movsd`, `movss` plus `cvtss2sd`, or `mov` plus `bswap` and `movq`; AArch64 `ldr d`, `ldr s` plus `fcvt`, or `ldr x` plus `rev` and `fmov`.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2262) | `(bytes-f64-at s idx)` | `pure` | Read the little-endian double at `idx` (`0 <= idx <= len - 8`). |
+| [`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2274) | `(bytes-f32-at s idx)` | `pure` | Read the little-endian single at `idx` (`0 <= idx <= len - 4`), widened to `f64`. |
+| [`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2286) | `(bytes-f64be-at s idx)` | `pure` | Read the big-endian double at `idx` (network order, as SQLite and many wire formats store it). |
+
+### ASCII Case Maps (`2`)
+
+Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII letters change; every other byte, including NUL and the bytes of non-ASCII UTF-8 sequences, is copied unchanged. When no byte changes (an empty string included) the argument itself is returned without allocating. A non-string raises `Expected string`.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2342) | `(bytes-ascii-upcase s)` | `pure` | `s` with `a`..`z` mapped to `A`..`Z`. |
+| [`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2348) | `(bytes-ascii-downcase s)` | `pure` | `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`). |
 
 ### String Builder Integer Appends (`4`)
 

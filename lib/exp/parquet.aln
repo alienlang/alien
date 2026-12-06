@@ -43,7 +43,7 @@
   (def default-limits () -> Limits (make-limits 16777216 4000000 1073741824 1048576 268435456))
 
   ;; Caps for one open or read. bytes bounds everything a read materializes: decompressed pages plus 8 bytes per
-  ;; decoded level, value, index and offset slot, transient zero lists for float vectors and copied byte arrays.
+  ;; decoded level, value, index and offset slot, and copied byte arrays.
 
   ;; Opens and validates the PAR1 footer under the given limits without reading any data page.
   (def open-limited ((s str) (lim Limits)) -> (r/Result m/File str)
@@ -147,43 +147,37 @@
   (def- dict-seg ((dv (? v/Vals))) -> (? by/Seg)
     (match dv ((v/Bytes gs) (if (fx> (len gs) 0) (at gs 0) nil)) (_ nil)))
 
-  ;; Values of a chunk with the bytes its byte arrays materialized and the (possibly extended) template cache.
-  (struct Built (vals v/Vals) (used i64) (cache (map i64 f64-vec)))
-
-  ;; Adds a zeroed template of n lanes to the cache when the size recurs in the selection and is not cached yet.
-  (def- cache-for ((n i64) (cache (map i64 f64-vec)) (shared (map i64 bool))) -> (map i64 f64-vec)
-    (if (or (has cache n) (not (has shared n))) cache (put cache n (v/f64-zeros n (map)))))
+  ;; Values of a chunk with the bytes its byte arrays materialized.
+  (struct Built (vals v/Vals) (used i64))
 
   ;; Builds the typed values of a chunk from validated pages; byte arrays may materialize at most room bytes.
   (def- chunk-values ((sc p/Scan) (pr (list v/Prep)) (leaf m/Leaf) (dv (? v/Vals)) (defs i64-vec) (tab f64-vec)
-                      (cache (map i64 f64-vec)) (shared (map i64 bool)) (room i64)) -> (r/Result Built str)
+                      (room i64)) -> (r/Result Built str)
     (let ((ty (m/leaf-type leaf)) (mx (m/leaf-def leaf)) (n (p/scan-entries sc)) (wd (m/leaf-width leaf)))
       (cond
         ((or (fx= ty 0) (fx= ty 1) (fx= ty 2))
          (r/Ok (make-built (v/Ints (v/fill-ints pr ty (match dv ((v/Ints a) a) (_ (i64-vec-make 0 0))) defs mx (i64-vec-make n 0)))
-                           0 cache)))
+                           0)))
         ((or (fx= ty 4) (fx= ty 5))
-         (let* ((c2 (cache-for n cache shared))
-                (fv (v/fill-floats pr ty (match dv ((v/Floats a _x) a) (_ (v/f64-zeros 0 (map)))) tab defs mx (v/f64-zeros n c2))))
-           (r/Ok (make-built (v/Floats fv (v/nan-map (v/float-nans pr ty (v/dict-nan-map dv) defs mx nil) (map))) 0 c2))))
+         (let ((fv (v/fill-floats pr ty (match dv ((v/Floats a _x) a) (_ (f64-vec-make 0 0.0))) tab defs mx (f64-vec-make n 0.0))))
+           (r/Ok (make-built (v/Floats fv (v/nan-map (v/float-nans pr ty (v/dict-nan-map dv) defs mx nil) (map))) 0))))
         ((and (not (null dv)) (not (null (p/scan-pages sc))) (dict-pages? (p/scan-pages sc)))
-         (r/Ok (make-built (v/Dict (v/fill-index pr defs mx (i64-vec-make n 0)) dv) 0 cache)))
+         (r/Ok (make-built (v/Dict (v/fill-index pr defs mx (i64-vec-make n 0)) dv) 0)))
         (t (ok-let ((gs (v/byte-segs pr ty wd (dict-seg dv) defs mx room 0 nil)))
-             (r/Ok (make-built (v/Bytes (car gs)) (cdr gs) cache)))))))
+             (r/Ok (make-built (v/Bytes (car gs)) (cdr gs))))))))
 
   ;; True when some page holds dictionary indices or RLE booleans, which validation decodes into side vectors.
   (def- indexed-pages? ((ps (list p/Page))) -> bool
     (and (not (null ps)) (or (member (p/page-enc (car ps)) (list 2 3 8)) (indexed-pages? (cdr ps)))))
 
   ;; Bytes a chunk will materialize before its byte arrays, charged before anything is allocated: 8 per level slot,
-  ;; dictionary entry, value or index slot, side-vector slot and offset slot, plus a 24-byte cons per lane for a float
-  ;; vector or template built from a zero list.
-  (def- chunk-cost ((sc p/Scan) (leaf m/Leaf) (cache (map i64 f64-vec)) (shared (map i64 bool))) -> i64
+  ;; dictionary entry, value or index slot, side-vector slot and offset slot.
+  (def- chunk-cost ((sc p/Scan) (leaf m/Leaf)) -> i64
     (let* ((n (p/scan-entries sc)) (ps (p/scan-pages sc)) (ty (m/leaf-type leaf)) (dp (p/scan-dict sc))
-           (k (if (null dp) 0 (p/dictpage-count dp))) (fl (or (fx= ty 4) (fx= ty 5))) (by (member ty (list 3 6 7)))
+           (k (if (null dp) 0 (p/dictpage-count dp))) (by (member ty (list 3 6 7)))
            (levels (fx+ (if (or (fx= (m/leaf-def leaf) 0) (all-valid? ps)) 0 n) (if (fx= (m/leaf-rep leaf) 0) 0 n)))
-           (dict (cond ((fx= k 0) 0) (fl (fx* 4 k)) (by (fx+ k 1)) (t k)))
-           (vals (cond (fl (fx* n (cond ((has cache n) 1) ((has shared n) 5) (t 4)))) (by (fx+ n (len ps))) (t n))))
+           (dict (cond ((fx= k 0) 0) (by (fx+ k 1)) (t k)))
+           (vals (cond (by (fx+ n (len ps))) (t n))))
       (fx* 8 (fx+ (fx+ levels dict) (fx+ vals (if (indexed-pages? ps) n 0))))))
 
   ;; Decodes the chunk's dictionary page, when it has one.
@@ -194,47 +188,29 @@
           ((r/Err e) (r/Err e))
           ((r/Ok x) (r/Ok x))))))
 
-  ;; One decoded chunk with the remaining budget and the template cache to use for the next chunk.
-  (struct Step (column Column) (budget p/Budget) (cache (map i64 f64-vec)))
+  ;; One decoded chunk with the remaining budget.
+  (struct Step (column Column) (budget p/Budget))
 
   ;; Decodes one local column chunk: pages are framed and checked first, then the chunk's materialized storage is
   ;; charged against the budget before any vector is allocated, and copied byte arrays are charged as they are built.
-  (def- decode-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec) (cache (map i64 f64-vec))
-                     (shared (map i64 bool))) -> (r/Result Step str)
+  (def- decode-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (r/Result Step str)
     (let ((leaf (m/chunk-leaf c)))
       (ok-let ((sc (p/scan-chunk s c bg))
-               (bg1 (p/charge (p/scan-budget sc) (chunk-cost sc leaf cache shared)))
+               (bg1 (p/charge (p/scan-budget sc) (chunk-cost sc leaf)))
                (defs (chunk-defs sc (m/leaf-def leaf)))
                (reps (chunk-reps sc (m/leaf-rep leaf) rows))
                (dv (chunk-dict sc leaf tab))
                (pr (prep-all (p/scan-pages sc) (m/leaf-type leaf) (m/leaf-width leaf) defs (m/leaf-def leaf)
                              (if (null dv) 0 (v/vals-count dv)) nil))
-               (bt (chunk-values sc pr leaf dv defs tab cache shared (p/budget-raw bg1)))
+               (bt (chunk-values sc pr leaf dv defs tab (p/budget-raw bg1)))
                (bg2 (p/charge bg1 (built-used bt))))
-        (r/Ok (make-step (make-column leaf g (p/scan-entries sc) defs reps (built-vals bt) (m/chunk-stats c) rows tab) bg2
-                         (built-cache bt))))))
+        (r/Ok (make-step (make-column leaf g (p/scan-entries sc) defs reps (built-vals bt) (m/chunk-stats c) rows tab) bg2)))))
 
-  ;; Decodes one local column chunk under the read budget, returning the column and the remaining budget; tmpl may
-  ;; hold zeroed f64 templates by lane count.
-  (def decode-chunk ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec) (tmpl (map i64 f64-vec)))
+  ;; Decodes one local column chunk under the read budget, returning the column and the remaining budget.
+  (def decode-chunk ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec))
     -> (r/Result (pair Column p/Budget) str)
-    (ok-let ((st (decode-step s c g rows bg tab tmpl (map))))
+    (ok-let ((st (decode-step s c g rows bg tab)))
       (r/Ok (cons (step-column st) (step-budget st)))))
-
-  ;; Float lane counts that occur more than once among the selected chunks, whose zeroed templates are worth caching.
-  (def- shared-sizes ((f m/File) (gs (list i64)) (want (vec bool)) (seen (map i64 bool)) (acc (map i64 bool)))
-    -> (map i64 bool)
-    (if (null gs) acc
-      (let ((r (group-sizes (m/group-chunks (at (m/file-groups f) (car gs))) want 0 seen acc)))
-        (shared-sizes f (cdr gs) want (car r) (cdr r)))))
-
-  ;; Records the float lane counts of one row group, marking repeats.
-  (def- group-sizes ((cs (vec m/Chunk)) (want (vec bool)) (i i64) (seen (map i64 bool)) (acc (map i64 bool)))
-    -> (pair (map i64 bool) (map i64 bool))
-    (if (fx= i (len cs)) (cons seen acc)
-      (let* ((c (at cs i)) (ty (m/leaf-type (m/chunk-leaf c))) (n (m/chunk-count c))
-             (fl (and (at want i) (or (fx= ty 4) (fx= ty 5)) (fx<= n (p/max-entries)))))
-        (group-sizes cs want (fx+ i 1) (if fl (put seen n t) seen) (if (and fl (has seen n)) (put acc n t) acc)))))
 
   ;; Exact path component match over the leaf vector; returns the leaf index or -1.
   (def- find-leaf ((ls (vec m/Leaf)) (path (list str)) (i i64)) -> i64
@@ -260,24 +236,24 @@
     (or (null xs)
         (let ((i (car xs))) (and (fx>= i 0) (fx< i n) (not (has seen i)) (valid-groups? (cdr xs) n (put seen i t))))))
 
-  ;; The columns of one row group with the budget and template cache left after decoding them.
-  (struct Grouped (columns (list Column)) (budget p/Budget) (cache (map i64 f64-vec)))
+  ;; The columns of one row group with the budget left after decoding them.
+  (struct Grouped (columns (list Column)) (budget p/Budget))
 
   ;; Decodes the selected chunks of one row group in order under one aggregate budget.
-  (def- group-columns ((f m/File) (g i64) (want (vec bool)) (i i64) (bg p/Budget) (cache (map i64 f64-vec))
-                       (shared (map i64 bool)) (out (list Column))) -> (r/Result Grouped str)
+  (def- group-columns ((f m/File) (g i64) (want (vec bool)) (i i64) (bg p/Budget) (out (list Column)))
+    -> (r/Result Grouped str)
     (let* ((grp (at (m/file-groups f) g)) (cs (m/group-chunks grp)))
-      (cond ((fx= i (len cs)) (r/Ok (make-grouped (reverse out) bg cache)))
-            ((not (at want i)) (group-columns f g want (fx+ i 1) bg cache shared out))
-            (t (ok-let ((x (decode-step (m/file-bytes f) (at cs i) g (m/group-count grp) bg (m/file-pow2 f) cache shared)))
-                 (group-columns f g want (fx+ i 1) (step-budget x) (step-cache x) shared (cons (step-column x) out)))))))
+      (cond ((fx= i (len cs)) (r/Ok (make-grouped (reverse out) bg)))
+            ((not (at want i)) (group-columns f g want (fx+ i 1) bg out))
+            (t (ok-let ((x (decode-step (m/file-bytes f) (at cs i) g (m/group-count grp) bg (m/file-pow2 f))))
+                 (group-columns f g want (fx+ i 1) (step-budget x) (cons (step-column x) out)))))))
 
-  ;; Carries one budget and template cache across every selected row group, honoring the caller's group order.
-  (def- batches ((f m/File) (gs (list i64)) (want (vec bool)) (bg p/Budget) (cache (map i64 f64-vec))
-                 (shared (map i64 bool)) (out (list Batch))) -> (r/Result (list Batch) str)
+  ;; Carries one budget across every selected row group, honoring the caller's group order.
+  (def- batches ((f m/File) (gs (list i64)) (want (vec bool)) (bg p/Budget) (out (list Batch)))
+    -> (r/Result (list Batch) str)
     (if (null gs) (r/Ok (reverse out))
-      (ok-let ((x (group-columns f (car gs) want 0 bg cache shared nil)))
-        (batches f (cdr gs) want (grouped-budget x) (grouped-cache x) shared
+      (ok-let ((x (group-columns f (car gs) want 0 bg nil)))
+        (batches f (cdr gs) want (grouped-budget x)
                  (cons (make-batch (car gs) (group-rows f (car gs)) (apply vec (grouped-columns x))) out)))))
 
   ;; Checks limits, projection and group selection; returns the selector and group list.
@@ -295,8 +271,7 @@
   ;; empty projection and group lists select everything.
   (def read-limited ((f m/File) (paths (list (list str))) (groups (list i64)) (lim Limits)) -> (r/Result (list Batch) str)
     (ok-let ((sel (selection f paths groups lim)))
-      (batches f (cdr sel) (car sel) (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim)) (map)
-               (shared-sizes f (cdr sel) (car sel) (map) (map)) nil)))
+      (batches f (cdr sel) (car sel) (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim)) nil)))
 
   ;; Reads selected leaves and row groups under the default limits.
   (def read-selected ((f m/File) (paths (list (list str))) (groups (list i64))) -> (r/Result (list Batch) str)
@@ -310,7 +285,7 @@
     (let ((c (chunk-of f g leaf)) (lim (default-limits)))
       (if (null c) (r/Err "parquet: row group or leaf out of range")
         (ok-let ((x (decode-chunk (m/file-bytes f) c g (group-rows f g)
-                                  (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim)) (m/file-pow2 f) (map))))
+                                  (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim)) (m/file-pow2 f))))
           (r/Ok (car x))))))
 
   ;; One unit of parallel work: a chunk, its row group and its slice of the budget.
@@ -326,8 +301,8 @@
                           (cons (make-task (at (m/group-chunks (at (m/file-groups f) g)) i) g (group-rows f g) (p/make-budget 0 0 0))
                                 out))))))
 
-  ;; A task's weight for the byte share: its declared uncompressed size plus 48 bytes per entry (levels, values and
-  ;; transient zero lists) plus one, so every share is positive.
+  ;; A task's weight for the byte share: its declared uncompressed size plus 48 bytes per entry (levels, values,
+  ;; side vectors and offsets, with headroom) plus one, so every share is positive.
   (def- weight ((c m/Chunk)) -> int (+ (+ 1 (max0 (m/chunk-raw-size c))) (* 48 (m/chunk-count c))))
 
   ;; Sums the task weights exactly.
@@ -384,7 +359,7 @@
                            (if (fx>= k n) (r/Err "")
                              (let ((t1 (at tasks k)))
                                (if (borrows-file? (task-chunk t1)) (r/Err "")
-                                 (decode-chunk s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab (map))))))
+                                 (decode-chunk s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab)))))
                          (apply vec (index-list (fx- (if (fx< n 4) 4 n) 1) nil)))))
       (regroup f (local-results s tasks rs tab (fx- n 1) nil) -1 nil nil)))
 
@@ -405,7 +380,7 @@
       (let ((t1 (at ts i)))
         (local-results s ts rs tab (fx- i 1)
                        (cons (if (borrows-file? (task-chunk t1))
-                               (decode-chunk s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab (map))
+                               (decode-chunk s (task-chunk t1) (task-group t1) (task-rows t1) (task-budget t1) tab)
                                (at rs i))
                              out)))))
 

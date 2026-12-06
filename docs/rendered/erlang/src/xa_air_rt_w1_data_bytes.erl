@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_bytes_routines/0]).
 
@@ -4901,6 +4901,200 @@ xa_air_rt_w1d_pvec_mask_dot() ->
         ]
     ].
 
+%% Float loads and ASCII case mapping: little-endian f64 and f32 (widened) and big-endian f64 string loads boxed
+%% by the runtime, and SWAR ASCII upper/lower casing that returns the input itself when no byte changes.
+% local
+xa_air_rt_w1d_bytes_word2() ->
+    [
+        [
+            routine,
+            "rt_b_bytes_f64_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 8]]], [tailcall, "rt_prim_oob_val"]],
+                    [tailcall, "rt_f64_box", [load, f64, ['i64->ptr', ['+', ws, o]], 14]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_f32_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 4]]], [tailcall, "rt_prim_oob_val"]],
+                    [tailcall, "rt_f64_box", ['f32->f64', [load, f32, ['i64->ptr', ['+', ws, o]], 14]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_f64be_at",
+            [[s, val], [off, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [wo, i64, ['val->i64', off]]],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                ['if', ['!=', ['and', wo, 7], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[o, i64, [sar, wo, 3]], [slen, i64, [load, i64, ['i64->ptr', ws], 6]]],
+                    ['if', ['or', ['<', o, 0], ['>', o, ['-', slen, 8]]], [tailcall, "rt_prim_oob_val"]],
+                    [tailcall, "rt_f64_box", ['bits->f64', [bswap64, [load, i64, ['i64->ptr', ['+', ws, o]], 14]]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ascii_case",
+            [[s, val], [first, i64], [ca, i64], [cz, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[slen, i64, [load, i64, ['i64->ptr', ['val->i64', s]], 6]]],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_sb_charge", ['+', 1, [shr, slen, 6]]]],
+                [
+                    'let',
+                    [
+                        [sp, ptr, ['i64->ptr', ['+', ['val->i64', s], 14]]],
+                        [m7, i64, 9187201950435737471],
+                        [m80, i64, -9187201950435737472],
+                        [i, i64, 0],
+                        [hit, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<=', ['+', i, 8], slen],
+                        [
+                            'let*',
+                            [[w, i64, [load, i64, sp, i]], [lo, i64, ['and', w, m7]]],
+                            [
+                                'if',
+                                ['!=', ['and', ['and', ['xor', ['+', lo, ca], ['+', lo, cz]], ['xor', w, -1]], m80], 0],
+                                [progn, ['set!', hit, 1], [break]]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 8]]
+                    ],
+                    [
+                        'if',
+                        ['==', hit, 0],
+                        [
+                            'let',
+                            [[j, i64, i]],
+                            [
+                                while,
+                                ['<', j, slen],
+                                ['if', ['u<', ['-', [zext, i64, [load, i8, sp, j]], first], 26], [progn, ['set!', hit, 1], [break]]],
+                                ['set!', j, ['+', j, 1]]
+                            ]
+                        ]
+                    ],
+                    ['if', ['==', hit, 0], [ret, s]],
+                    [
+                        'let*',
+                        [
+                            [out, val, [call, "rt_str_alloc_any", slen]],
+                            [op, ptr, ['i64->ptr', ['+', ['val->i64', out], 14]]],
+                            [sp2, ptr, ['i64->ptr', ['+', ['val->i64', s], 14]]],
+                            [j, i64, i]
+                        ],
+                        ['if', ['>', i, 0], [memcpy, op, sp2, i]],
+                        [
+                            while,
+                            ['<=', ['+', j, 8], slen],
+                            [
+                                'let*',
+                                [[w, i64, [load, i64, sp2, j]], [lo, i64, ['and', w, m7]]],
+                                [
+                                    store,
+                                    i64,
+                                    op,
+                                    j,
+                                    ['xor', w, [shr, ['and', ['and', ['xor', ['+', lo, ca], ['+', lo, cz]], ['xor', w, -1]], m80], 2]]
+                                ]
+                            ],
+                            ['set!', j, ['+', j, 8]]
+                        ],
+                        [
+                            'if',
+                            ['<', j, slen],
+                            [
+                                'if',
+                                ['>=', slen, 8],
+                                [
+                                    'let*',
+                                    [[k, i64, ['-', slen, 8]], [w, i64, [load, i64, sp2, k]], [lo, i64, ['and', w, m7]]],
+                                    [
+                                        store,
+                                        i64,
+                                        op,
+                                        k,
+                                        ['xor', w, [shr, ['and', ['and', ['xor', ['+', lo, ca], ['+', lo, cz]], ['xor', w, -1]], m80], 2]]
+                                    ]
+                                ],
+                                [
+                                    while,
+                                    ['<', j, slen],
+                                    [
+                                        'let',
+                                        [[c, i64, [zext, i64, [load, i8, sp2, j]]]],
+                                        [store, i8, op, j, [trunc, i8, ['if', ['u<', ['-', c, first], 26], ['xor', c, 32], c]]]
+                                    ],
+                                    ['set!', j, ['+', j, 1]]
+                                ]
+                            ]
+                        ],
+                        [ret, out]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_ascii_upcase",
+            [[s, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['!=', ['and', ['val->i64', s], 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+            [tailcall, "rt_w1d_ascii_case", s, 97, 2242545357980376863, 361700864190383365]
+        ],
+        [
+            routine,
+            "rt_b_bytes_ascii_downcase",
+            [[s, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['!=', ['and', ['val->i64', s], 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+            [tailcall, "rt_w1d_ascii_case", s, 65, 4557430888798830399, 2676586395008836901]
+        ]
+    ].
+
 %% Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
 %% word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 xa_air_rt_w1d_bytes_routines() ->
@@ -4909,6 +5103,7 @@ xa_air_rt_w1d_bytes_routines() ->
             xa_air_rt_w1d_bytes_part_01(),
             xa_air_rt_w1d_bytes_part_02(),
             xa_air_rt_w1d_bytes_word(),
+            xa_air_rt_w1d_bytes_word2(),
             xa_air_rt_w1d_bytes_part_03(),
             xa_air_rt_w1d_bytes_part_04(),
             xa_air_rt_w1d_bytes_part_05(),

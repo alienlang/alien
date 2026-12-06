@@ -956,7 +956,7 @@ def xa_builtin_info_f64(name):
     elif al_equal(name, "f64-vec-mask-dot"):
         return [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
 def xa_builtin_info_f32(name):
@@ -3217,5 +3217,5 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "spawn", "make-pid")))):
                 return "pid"
             else:
-                return 0
+                return xa_word_ret_type(hname, argc)
 

@@ -44,6 +44,30 @@ func init() {
 	xaeDefB(xaeBStrbufPushU64, "strbuf-push-u64!", strbufPushU64Bang, any, any)
 }
 
+func init() {
+	xaeDefBBytesAt(xaeBBytesF64At, "bytes-f64-at", 8, bytesF64At)
+}
+
+func init() {
+	xaeDefBBytesAt(xaeBBytesF32At, "bytes-f32-at", 4, bytesF32At)
+}
+
+func init() {
+	xaeDefBBytesAt(xaeBBytesF64beAt, "bytes-f64be-at", 8, bytesF64beAt)
+}
+
+func init() {
+	xaeDefB(xaeBF64VecMake, "f64-vec-make", f64VecMake, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str)
+}
+
+func init() {
+	xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str)
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -58,6 +82,12 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("strbuf-push-u32!"),
 			alSym("strbuf-push-u56!"),
 			alSym("strbuf-push-u64!"),
+			alSym("bytes-f64-at"),
+			alSym("bytes-f32-at"),
+			alSym("bytes-f64be-at"),
+			alSym("f64-vec-make"),
+			alSym("bytes-ascii-upcase"),
+			alSym("bytes-ascii-downcase"),
 		},
 	)
 }
@@ -84,6 +114,18 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBStrbufPushU56(argVals, genv)
 	case alSym("strbuf-push-u64!"):
 		return xaeBStrbufPushU64(argVals, genv)
+	case alSym("bytes-f64-at"):
+		return xaeBBytesF64At(argVals, genv)
+	case alSym("bytes-f32-at"):
+		return xaeBBytesF32At(argVals, genv)
+	case alSym("bytes-f64be-at"):
+		return xaeBBytesF64beAt(argVals, genv)
+	case alSym("f64-vec-make"):
+		return xaeBF64VecMake(argVals, genv)
+	case alSym("bytes-ascii-upcase"):
+		return xaeBBytesAsciiUpcase(argVals, genv)
+	case alSym("bytes-ascii-downcase"):
+		return xaeBBytesAsciiDowncase(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

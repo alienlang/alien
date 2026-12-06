@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 29 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9943,6 +9943,148 @@ function xaAirRtW1dPvecHashSum() {
   ];
 }
 
+/** f64-vec-make, the f64 twin of f32-vec-make: a fast bump-allocated fill and an exact slow path. */
+// local
+function xaAirRtW1dPvecF64Make() {
+  return [
+    [
+      sym("routine"),
+      "rt_w1d_f64_vec_make_slow",
+      [[sym("n"), sym("i64")], [sym("init"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6n], 1n]]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("bits"), sym("i64"), [sym("f64->bits"), [sym("call"), "rt_w1d_val_to_f64", sym("init")]]],
+          [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("shl"), sym("n"), 3n]]],
+          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+          [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
+          [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("p"), 16n]]],
+          [sym("k"), sym("i64"), sym("n")]
+        ],
+        [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 56n]],
+        [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+        [
+          sym("if"),
+          [sym("=="), sym("bits"), 0n],
+          [sym("memset"), sym("dp"), [sym("trunc"), sym("i8"), 0n], [sym("shl"), sym("n"), 3n]],
+          [
+            sym("while"),
+            [sym(">"), sym("k"), 0n],
+            [sym("store"), sym("i64"), sym("dp"), 0n, sym("bits")],
+            [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8n]],
+            [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+          ]
+        ],
+        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_b_f64_vec_make",
+      [[sym("n_v"), sym("val")], [sym("init"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("wn"), sym("i64"), [sym("val->i64"), sym("n_v")]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), sym("wn"), 7n], 0n],
+          [sym("tailcall"), "rt_w1d_err_not_num_val"]
+        ],
+        [
+          sym("let"),
+          [[sym("n"), sym("i64"), [sym("sar"), sym("wn"), 3n]]],
+          [sym("if"), [sym("u>"), sym("n"), 33554432n], [sym("tailcall"), "rt_w1d_err_vsz_val", 33554432n]],
+          [
+            sym("if"),
+            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+            [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), sym("init")]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]],
+              [sym("tg"), sym("i64"), [sym("and"), sym("wi"), 7n]],
+              [sym("bits"), sym("i64"), 0n]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), sym("tg"), 5n],
+                [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wi")], -5n], 248n], 216n]
+              ],
+              [sym("set!"), sym("bits"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wi")], 3n]],
+              [
+                sym("if"),
+                [sym("=="), sym("tg"), 0n],
+                [sym("set!"), sym("bits"), [sym("f64->bits"), [sym("i64->f64"), [sym("sar"), sym("wi"), 3n]]]],
+                [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), [sym("i64->val"), sym("wi")]]
+              ]
+            ],
+            [
+              sym("let*"),
+              [
+                [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("shl"), sym("n"), 3n]]],
+                [sym("cur"), sym("i64"), [sym("hp-get")]],
+                [sym("nxt"), sym("i64"), [sym("+"), sym("cur"), sym("totb")]]
+              ],
+              [
+                sym("if"),
+                [sym("or"), [sym("u<"), sym("nxt"), sym("cur")], [sym("u>"), sym("nxt"), [sym("hl-get")]]],
+                [sym("tailcall"), "rt_w1d_f64_vec_make_slow", sym("n"), [sym("i64->val"), sym("wi")]]
+              ],
+              [sym("hp-set"), sym("nxt")],
+              [
+                sym("let"),
+                [
+                  [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]],
+                  [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16n]]],
+                  [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3n]]
+                ],
+                [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 56n]],
+                [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
+                [
+                  sym("while"),
+                  [sym(">"), sym("k"), 0n],
+                  [sym("store"), sym("i64"), sym("dp"), 0n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 8n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 16n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 24n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 32n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 40n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 48n, sym("bits")],
+                  [sym("store"), sym("i64"), sym("dp"), 56n, sym("bits")],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 64n]],
+                  [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+                ],
+                [sym("set!"), sym("k"), [sym("and"), sym("n"), 7n]],
+                [
+                  sym("while"),
+                  [sym(">"), sym("k"), 0n],
+                  [sym("store"), sym("i64"), sym("dp"), 0n, sym("bits")],
+                  [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8n]],
+                  [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+                ],
+                [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5n]]]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
 /**
  * Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
  * FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
@@ -9961,6 +10103,7 @@ function xaAirRtW1dPvecRoutines() {
         xaAirRtW1dPvecPart07(),
         xaAirRtW1dPvecPart08(),
         xaAirRtW1dPvecPart09(),
+        xaAirRtW1dPvecF64Make(),
         xaAirRtW1dPvecPart10(),
         xaAirRtW1dPvecPart11(),
         xaAirRtW1dPvecPart12(),

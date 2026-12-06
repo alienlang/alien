@@ -664,7 +664,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_strbuf_len")) {
             "fix"
         } else {
-            None
+            xa_word_rt_kind(rtn)
         }
     } else {
         None

@@ -580,12 +580,13 @@
           (xal-arity-error-text (str hd) rng n))))))
 
 ;; Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-;; bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
+;; bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
   (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
       (case op
         ((bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
-          strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!) t)
+          strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
+          bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase) t)
         (else nil))))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -1130,6 +1131,8 @@
             (cons nil (cat "Lean verify error: effectful op/function cannot be used as value: " (str expr))))
            ((xal-pure-special-p expr)
             (cons nil (cat "Lean verify error: special form cannot be used as value: " (str expr))))
+           ((xal-unmodeled-bytes-p expr)
+            (cons nil (cat "No Lean model for native primitive " (str expr) " in " ctx)))
            ((and (or (and (not (null allowed)) (has allowed expr)) (xal-pure-builtin-p expr))
                  (not (and (not (null vmap)) (has vmap expr) (null (at (get vmap expr) 2)))))
             (cons nil (cat "Lean verify error: first-class function value is unsupported: " (str expr))))

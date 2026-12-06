@@ -3010,6 +3010,7 @@ xaire_packed_rt_spec(Rname) ->
         AlCase_3 when AlCase_3 =:= "rt_b_f64_vec_axpy"; AlCase_3 =:= "rt_fbip_f64_vec_axpy" -> al_cons(3, 'f64-vec-axpy');
         "rt_b_f32_vec_from_list" -> al_cons(1, 'f32-vec-from-list');
         "rt_b_f32_vec_make" -> al_cons(2, 'f32-vec-make');
+        "rt_b_f64_vec_make" -> al_cons(2, 'f64-vec-make');
         "rt_b_f32_vecp" -> al_cons(1, 'f32-vecp');
         "rt_b_f32_vec_len" -> al_cons(1, 'f32-vec-len');
         "rt_b_f32_vec_ref" -> al_cons(2, 'f32-vec-ref');
@@ -3242,17 +3243,20 @@ xaire_byte_op(Key) ->
         AlCase_7 when AlCase_7 =:= "bytes-u56-at"; AlCase_7 =:= "rt_b_bytes_u56_at" -> ["rt_b_bytes_u56_at", 2, 'u56-at', 7];
         AlCase_8 when AlCase_8 =:= "bytes-u16be-at"; AlCase_8 =:= "rt_b_bytes_u16be_at" -> ["rt_b_bytes_u16be_at", 2, 'u16be-at', 2];
         AlCase_9 when AlCase_9 =:= "bytes-u32be-at"; AlCase_9 =:= "rt_b_bytes_u32be_at" -> ["rt_b_bytes_u32be_at", 2, 'u32be-at', 4];
-        AlCase_10 when AlCase_10 =:= "bytes-u64-at"; AlCase_10 =:= "rt_b_bytes_u64_at" -> ["rt_b_bytes_u64_at", 2, 'u64-at', 8];
-        AlCase_11 when AlCase_11 =:= "bytes-i64-at"; AlCase_11 =:= "rt_b_bytes_i64_at" -> ["rt_b_bytes_i64_at", 2, 'i64-at', 8];
-        AlCase_12 when AlCase_12 =:= "bytes-patch-u32"; AlCase_12 =:= "rt_b_bytes_patch_u32" -> ["rt_b_bytes_patch_u32", 3, patch, 4];
-        AlCase_13 when AlCase_13 =:= "bytes-skip-ws"; AlCase_13 =:= "rt_b_bytes_skip_ws" -> ["rt_b_bytes_skip_ws", 2, ws];
-        AlCase_14 when AlCase_14 =:= "bytes-scan-atom"; AlCase_14 =:= "rt_b_bytes_scan_atom" -> ["rt_b_bytes_scan_atom", 2, atom];
-        AlCase_15 when AlCase_15 =:= "bytes-find-byte"; AlCase_15 =:= "rt_b_bytes_find_byte" -> ["rt_b_bytes_find_byte", 3, find];
-        AlCase_16 when AlCase_16 =:= "bytes-find-non-ascii"; AlCase_16 =:= "rt_b_bytes_find_non_ascii" -> ["rt_b_bytes_find_non_ascii", 2, 'non-ascii'];
-        AlCase_17 when AlCase_17 =:= "bytes-find-byte-in"; AlCase_17 =:= "rt_b_bytes_find_byte_in" -> ["rt_b_bytes_find_byte_in", 4, 'find-in'];
-        AlCase_18 when AlCase_18 =:= "bytes-find-json-special"; AlCase_18 =:= "rt_b_bytes_find_json_special" -> ["rt_b_bytes_find_json_special", 3, special];
-        AlCase_19 when AlCase_19 =:= "bytes-skip-json-ws"; AlCase_19 =:= "rt_b_bytes_skip_json_ws" -> ["rt_b_bytes_skip_json_ws", 3, 'json-ws'];
-        AlCase_20 when AlCase_20 =:= "bytes-write-file"; AlCase_20 =:= "rt_b_bytes_write_file" -> ["rt_b_bytes_write_file", 3, write];
+        AlCase_10 when AlCase_10 =:= "bytes-f64-at"; AlCase_10 =:= "rt_b_bytes_f64_at" -> ["rt_b_bytes_f64_at", 2, 'f64-at', 8];
+        AlCase_11 when AlCase_11 =:= "bytes-f32-at"; AlCase_11 =:= "rt_b_bytes_f32_at" -> ["rt_b_bytes_f32_at", 2, 'f32-at', 4];
+        AlCase_12 when AlCase_12 =:= "bytes-f64be-at"; AlCase_12 =:= "rt_b_bytes_f64be_at" -> ["rt_b_bytes_f64be_at", 2, 'f64be-at', 8];
+        AlCase_13 when AlCase_13 =:= "bytes-u64-at"; AlCase_13 =:= "rt_b_bytes_u64_at" -> ["rt_b_bytes_u64_at", 2, 'u64-at', 8];
+        AlCase_14 when AlCase_14 =:= "bytes-i64-at"; AlCase_14 =:= "rt_b_bytes_i64_at" -> ["rt_b_bytes_i64_at", 2, 'i64-at', 8];
+        AlCase_15 when AlCase_15 =:= "bytes-patch-u32"; AlCase_15 =:= "rt_b_bytes_patch_u32" -> ["rt_b_bytes_patch_u32", 3, patch, 4];
+        AlCase_16 when AlCase_16 =:= "bytes-skip-ws"; AlCase_16 =:= "rt_b_bytes_skip_ws" -> ["rt_b_bytes_skip_ws", 2, ws];
+        AlCase_17 when AlCase_17 =:= "bytes-scan-atom"; AlCase_17 =:= "rt_b_bytes_scan_atom" -> ["rt_b_bytes_scan_atom", 2, atom];
+        AlCase_18 when AlCase_18 =:= "bytes-find-byte"; AlCase_18 =:= "rt_b_bytes_find_byte" -> ["rt_b_bytes_find_byte", 3, find];
+        AlCase_19 when AlCase_19 =:= "bytes-find-non-ascii"; AlCase_19 =:= "rt_b_bytes_find_non_ascii" -> ["rt_b_bytes_find_non_ascii", 2, 'non-ascii'];
+        AlCase_20 when AlCase_20 =:= "bytes-find-byte-in"; AlCase_20 =:= "rt_b_bytes_find_byte_in" -> ["rt_b_bytes_find_byte_in", 4, 'find-in'];
+        AlCase_21 when AlCase_21 =:= "bytes-find-json-special"; AlCase_21 =:= "rt_b_bytes_find_json_special" -> ["rt_b_bytes_find_json_special", 3, special];
+        AlCase_22 when AlCase_22 =:= "bytes-skip-json-ws"; AlCase_22 =:= "rt_b_bytes_skip_json_ws" -> ["rt_b_bytes_skip_json_ws", 3, 'json-ws'];
+        AlCase_23 when AlCase_23 =:= "bytes-write-file"; AlCase_23 =:= "rt_b_bytes_write_file" -> ["rt_b_bytes_write_file", 3, write];
         _ -> nil
     end.
 
@@ -3345,6 +3349,9 @@ xaire_byte_indexed(Op, Width, Text, Args, Dgen, Astk, Mem) ->
                                         'u56-at' -> bytes_u56_at(Text, I);
                                         'u16be-at' -> bytes_u16be_at(Text, I);
                                         'u32be-at' -> bytes_u32be_at(Text, I);
+                                        'f64-at' -> bytes_f64_at(Text, I);
+                                        'f32-at' -> bytes_f32_at(Text, I);
+                                        'f64be-at' -> bytes_f64be_at(Text, I);
                                         _ -> bytes_i64_at(Text, I)
                                     end,
                                     {values, true, [

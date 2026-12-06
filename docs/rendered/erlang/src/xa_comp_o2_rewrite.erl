@@ -2660,7 +2660,10 @@ xa_o2_f64abi_all_f64_loop(Stk, Kenv, Tenv, Ftypes, Stypes, Funs, Fn, Curset) ->
                                                 ))) orelse
                                             ((Argc =:= 2) andalso
                                                 ((Hn =:= "f64-vec-ref") orelse (Hn =:= "at")) andalso
-                                                (xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn) =:= "f64-vec"))) of
+                                                (xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn) =:= "f64-vec")) orelse
+                                            ((Argc =:= 2) andalso
+                                                al_truthy(xa_word_f64load_p(Hn)) andalso
+                                                (xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn) =:= "str"))) of
                                             true -> xa_o2_f64abi_all_f64_loop(Rem, Kenv, Tenv, Ftypes, Stypes, Funs, Fn, Curset);
                                             false -> nil
                                         end
@@ -3052,7 +3055,13 @@ xa_o2_f64abi_step_call_f64(Hn, Args, Argc, Rem, Kenv, Tenv, Ftypes, Stypes, Funs
                             (xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn) =:= "f64-vec") andalso
                             al_truthy(xa_o2_f64abi_fixexpr_p(al_nth(1, Args), Kenv, Tenv, Ftypes, Stypes, Funs, Fn))) of
                             true -> [ok | [[al_car(Args), gpr, nil, Kenv, Tenv] | al_cons([al_nth(1, Args), gpr, nil, Kenv, Tenv], Rem)]];
-                            false -> nil
+                            false -> case ((Argc =:= 2) andalso
+                                al_truthy(xa_word_f64load_p(Hn)) andalso
+                                (xa_o2_f64abi_expr_typ(al_car(Args), Tenv, Ftypes, Stypes, Funs, Fn) =:= "str") andalso
+                                al_truthy(xa_o2_f64abi_fixexpr_p(al_nth(1, Args), Kenv, Tenv, Ftypes, Stypes, Funs, Fn))) of
+                                true -> [ok | [[al_car(Args), gpr, nil, Kenv, Tenv] | al_cons([al_nth(1, Args), gpr, nil, Kenv, Tenv], Rem)]];
+                                false -> nil
+                            end
                         end
                     end
                 end

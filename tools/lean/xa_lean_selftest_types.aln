@@ -2351,9 +2351,10 @@
              (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir (xal-st-prep-dep-if-req lean-bin tmp-dir use-pre) nil use-pre))
              (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir (xal-st-prep-scanner-live-bypasses lean-bin tmp-dir use-pre) nil use-pre))
              (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir (xal-st-prep-t11-intnum lean-bin tmp-dir use-pre) nil use-pre))
-             (k27 (xal-st-finish-t12 lean-bin tmp-dir (xal-st-prep-t12 lean-bin tmp-dir use-pre) nil use-pre)))
+             (k27 (xal-st-finish-t12 lean-bin tmp-dir (xal-st-prep-t12 lean-bin tmp-dir use-pre) nil use-pre))
+             (k28 (xal-st-native-prim-reject)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27)))))
+             k26 k27 k28)))))
 
 ;; Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
 (def- xal-st-prioritize-jobs ((jobs (list (list str))) (heavy (list (list str))) (rest (list (list str)))) -> (list (list str))
@@ -2422,6 +2423,7 @@
              (k24 (xal-st-finish-dep-if-req lean-bin tmp-dir p24 res-map t))
              (k25 (xal-st-finish-scanner-live-bypasses lean-bin tmp-dir p25 res-map t))
              (k26 (xal-st-finish-t11-intnum lean-bin tmp-dir p26 res-map t))
-             (k27 (xal-st-finish-t12 lean-bin tmp-dir p27 res-map t)))
+             (k27 (xal-st-finish-t12 lean-bin tmp-dir p27 res-map t))
+             (k28 (xal-st-native-prim-reject)))
         (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
-             k26 k27)))))
+             k26 k27 k28)))))
