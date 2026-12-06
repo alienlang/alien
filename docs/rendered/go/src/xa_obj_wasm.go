@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -694,16 +694,29 @@ func xaObjWasmEncCode(fs any, acc any) any {
 	}
 }
 
-// Encode the function-name subsection entries (index, name).
+// Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 func xaObjWasmEncFnames(ns any, i any, acc any) any {
 	if (ns == nil) {
 		return acc
+	} else if (alHead(ns) == nil) {
+		return xaObjWasmEncFnames(alTail(ns), alWrap((i + 1)), acc)
 	} else {
 		return xaObjWasmEncFnames(
 			alTail(ns),
 			alWrap((i + 1)),
 			xaObjWasmName(alHead(ns), xaObjWasmUleb(i, acc)),
 		)
+	}
+}
+
+// Number of non-nil names in ns.
+func xaObjWasmNamedCount(ns any, n any) any {
+	if (ns == nil) {
+		return n
+	} else if (alHead(ns) == nil) {
+		return xaObjWasmNamedCount(alTail(ns), n)
+	} else {
+		return xaObjWasmNamedCount(alTail(ns), alWrap((n + 1)))
 	}
 }
 
@@ -809,7 +822,7 @@ func xaObjWasmEmit(spec any) any {
 		if (names == nil) {
 			return a11
 		} else {
-			sub := xaObjWasmEncFnames(names, 0, xaObjWasmUleb(xaObjWasmLen(names), nil))
+			sub := xaObjWasmEncFnames(names, 0, xaObjWasmUleb(xaObjWasmNamedCount(names, 0), nil))
 			sub1 := xaObjWasmBs(reverse(sub), xaObjWasmUleb(xaObjWasmLen(sub), []any{1}))
 			content := xaObjWasmName("name", nil)
 			return xaObjWasmSection(0, xaObjWasmBs(reverse(sub1), content), true, a11)

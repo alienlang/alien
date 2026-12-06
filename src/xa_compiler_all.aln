@@ -8214,11 +8214,16 @@
 (def xa-obj-wasm-enc-code (fs acc)
   (if (null fs) acc (xa-obj-wasm-enc-code (cdr fs) (xa-obj-wasm-enc-body (car fs) acc))))
 
-;; Encode the function-name subsection entries (index, name).
+;; Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
 (def xa-obj-wasm-enc-fnames (ns i acc)
-  (if (null ns)
-    acc
-    (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) (xa-obj-wasm-name (car ns) (xa-obj-wasm-uleb i acc)))))
+  (cond
+    ((null ns) acc)
+    ((null (car ns)) (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) acc))
+    (t (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) (xa-obj-wasm-name (car ns) (xa-obj-wasm-uleb i acc))))))
+
+;; Number of non-nil names in ns.
+(def xa-obj-wasm-named-count (ns n)
+  (cond ((null ns) n) ((null (car ns)) (xa-obj-wasm-named-count (cdr ns) n)) (t (xa-obj-wasm-named-count (cdr ns) (fx+ n 1)))))
 
 ;; Append a section `(id size content)` given its REVERSED content accumulator; skipped when `emit-p` is nil.
 (def xa-obj-wasm-section (id content-rev emit-p acc)
@@ -8271,7 +8276,7 @@
     (->>
       (if (null names)
         a11
-        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-len names) nil)))
+        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-named-count names 0) nil)))
                (sub1 (xa-obj-wasm-bs (reverse sub) (xa-obj-wasm-uleb (xa-obj-wasm-len sub) (list 1))))
                (content (xa-obj-wasm-name "name" nil)))
           (xa-obj-wasm-section 0 (xa-obj-wasm-bs (reverse sub1) content) t a11)))
@@ -189591,8 +189596,9 @@ oF U2 ^ !oF0 xA8w
 ;;;   shadow-stack record, and an `$act` flag still set at the next host entry recovers what an uncatchable trap left.
 ;;; - GC roots live in a linear-memory SHADOW STACK laid out exactly like a native counted frame
 ;;;   ([F] = caller frame, [F-8] = N, N slots below), so the portable runtime's copying GC (`rt_gc_run`) scans it
-;;;   unchanged through `l.fp.get` (global $fp). Every val live across a safepoint is spilled to its slot before
-;;;   and reloaded after it (design 4.3); frames pop on return and before tail calls.
+;;;   unchanged through `l.fp.get` (global $fp). Every val live across a safepoint is reloaded from its slot after
+;;;   it and spilled before it unless the slot already holds its value (design 4.3, 4.5); a slot keeps its value
+;;;   after a reload, and constants that are never heap pointers get no slot. Frames pop on return and tail calls.
 ;;; - Control flow: single-block functions emit straight-line code; general CFGs use one `loop` + nested
 ;;;   `block` + `br_table` dispatcher over a $pc local (handles irreducible graphs, block-parameter edge copies
 ;;;   and self-TCO in O(1) wasm stack); fallthrough to the next block needs no branch.
@@ -190028,6 +190034,17 @@ oF U2 ^ !oF0 xA8w
       (attrs noguard)
       (ret 0))
 
+    ;; Wasm denies !jit and has no xa-try or worker threads, so the TC sandbox mode, catch top and JIT memo stay 0:
+    ;; the portable sandbox unwind, lock release and catch dispatch are dead here and only the report remains.
+    (routine "rt_fatal_str" ((msg val)) -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
+      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+      (call-void "rt_write_cstr" 2 msg)
+      (call-void "rt_fatal_nl" msg)
+      (sys-void exit_group 1)
+      (ret))
+
     (routine "rt_pal_init_fsgsbase" () -> ()
       (attrs noguard no-tc)
       (ret))
@@ -190360,6 +190377,196 @@ oF U2 ^ !oF0 xA8w
     ((null names) (cons m k))
     ((not (null (get m (car names)))) (xa-be-wasm-assign-names (cdr names) m k))
     (t (xa-be-wasm-assign-names (cdr names) (put m (car names) k) (fx+ k 1)))))
+
+;;; Constant rematerialization (as on native, docs/AIR.md): an h.const of nil or of a fixnum is never a heap pointer,
+;;; so each use can re-emit its tagged word as an i64.const instead of reading a local. Such a value then needs no
+;;; local, GC slot, spill or reload. Only words whose i64.const is one LEB byte, or that have at most one use, are
+;;; rematerialized, so the code never grows.
+
+;; Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
+(def xa-be-wasm-kconst-word (op)
+  (let ((tag (xa-air-v-op-tag op))
+        (a1 (xa-air-v-op-arg1 op)))
+    (cond
+      ((eq tag 'imm-nil) 7)
+      ((and (eq tag 'imm-i) (numberp a1) (not (f64p a1)) (xa-be-a64-fixnum-fits a1)) (* a1 8))
+      (t nil))))
+
+;; Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
+(def xa-be-wasm-kconst-uses (blks bi nb m)
+  (if (fx>= bi nb)
+    m
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (tm (xa-air-blk-term b))
+           (m1 (xa-be-wasm-kconst-count (if (null tm) nil (xa-be-wasm-ops-vars (xa-air-term-args tm) nil)) m)))
+      (xa-be-wasm-kconst-uses blks (fx+ bi 1) nb
+        (xa-be-wasm-kconst-uses-insts (xa-air-blk-insts b) 0 (xa-air-v-ninsts (xa-air-blk-insts b)) m1)))))
+
+;; Count the variable operands of instructions i..n-1 onto m.
+(def xa-be-wasm-kconst-uses-insts (insts i n m)
+  (if (fx>= i n)
+    m
+    (xa-be-wasm-kconst-uses-insts insts (fx+ i 1) n
+      (xa-be-wasm-kconst-count (xa-be-wasm-ops-vars (xa-air-inst-args (xa-air-v-inst-at insts i)) nil) m))))
+
+;; Add one use for each name of the list.
+(def xa-be-wasm-kconst-count (names m)
+  (if (null names)
+    m
+    (xa-be-wasm-kconst-count (cdr names) (put m (car names) (fx+ 1 (let ((c (get m (car names)))) (if (null c) 0 c)))))))
+
+;; True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+;; boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+(def xa-be-wasm-static-const-p (op dm)
+  (let ((tag (xa-air-v-op-tag op))
+        (a1 (xa-air-v-op-arg1 op)))
+    (cond
+      ((eq tag 'imm-str) (and (stringp a1) (fx> (len a1) 0)))
+      ((eq tag 'imm-f) t)
+      ((eq tag 'imm-data)
+       (let ((e (if (null dm) nil (get dm a1))))
+         (and (not (null e)) (equal (nth 0 e) "string") (stringp (nth 1 e)) (fx> (len (nth 1 e)) 0))))
+      (t nil))))
+
+;; Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+;; nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+(def xa-be-wasm-kconst-map (blks nb lvt dm)
+  (if (fx= nb 0)
+    (cons (map) (map))
+    (xa-be-wasm-kconst-blks blks 0 nb lvt dm (xa-be-wasm-kconst-uses blks 0 nb (map)) (cons (map) (map)))))
+
+;; Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
+(def xa-be-wasm-kconst-blks (blks bi nb lvt dm uses m)
+  (if (fx>= bi nb)
+    m
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
+      (xa-be-wasm-kconst-blks blks (fx+ bi 1) nb lvt dm uses
+        (xa-be-wasm-kconst-insts insts 0 (xa-air-v-ninsts insts) lvt dm uses m)))))
+
+;; Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
+(def xa-be-wasm-kconst-insts (insts i n lvt dm uses m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (hc (and (equal (str (xa-air-inst-op ins)) "h.const") (pairp ds) (null (cdr ds))))
+           (op (if hc (car (xa-air-inst-args ins)) nil))
+           (w (if hc (xa-be-wasm-kconst-word op) nil))
+           (nm (if hc (xa-air-v-dst-name (car ds)) nil))
+           (k (if (null nm) 0 (let ((c (get uses nm))) (if (null c) 0 c))))
+           (rm (if (and (not (null w)) (eq (get lvt nm) 126) (or (fx<= k 1) (and (>= w -64) (< w 64))))
+                 (put (car m) nm w)
+                 (car m)))
+           (np (if (and hc (or (not (null w)) (xa-be-wasm-static-const-p op dm))) (put (cdr m) nm t) (cdr m))))
+      (xa-be-wasm-kconst-insts insts (fx+ i 1) n lvt dm uses (cons rm np)))))
+
+;; Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
+(def xa-be-wasm-kconst-valtbl (names valtbl)
+  (if (null names)
+    valtbl
+    (xa-be-wasm-kconst-valtbl (cdr names) (put (if (null valtbl) (map) valtbl) (car names) (list (car names) "i64" nil)))))
+
+;;; Shadow-slot sync analysis. A spill or a reload leaves a val's slot equal to its local, and every collection
+;;; forwards the slot while the frame is live, so a later safepoint needs no spill store for a val whose slot still
+;;; matches on every path. Redefinitions (destinations, block parameters) and the arena-exit scrub break the match.
+
+;; True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch.
+(def xa-be-wasm-alloc-imm-p (op-n)
+  (and (eq (xa-air-v-op-tag op-n) 'imm-i) (> (xa-air-v-op-arg1 op-n) 0) (<= (xa-air-v-op-arg1 op-n) 536870912)))
+
+;; Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+;; alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+;; instruction's destinations are redefined.
+(def xa-be-wasm-ssync-step (ins k s across)
+  (let* ((op (str (xa-air-inst-op ins)))
+         (xs (get across k))
+         (s1 (cond
+               ((equal op "h.arena.exit") (xa-be-wasm-set-add-list xs (map)))
+               ((and (equal op "l.alloc") (xa-be-wasm-alloc-imm-p (car (xa-air-inst-args ins))))
+                s)
+               (t (xa-be-wasm-set-add-list xs s)))))
+    (xa-be-wasm-set-del-list (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) s1)))
+
+;; Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+;; each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+(def xa-be-wasm-ssync-insts (insts i n bi s across skip)
+  (if (fx>= i n)
+    (cons s skip)
+    (let* ((k (fx+ (fx* bi 100000) i))
+           (xs (get across k))
+           (skip1 (if (or (null skip) (null xs)) skip (put skip k (xa-be-wasm-ssync-inter xs s (map))))))
+      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step (xa-air-v-inst-at insts i) k s across)
+        across skip1))))
+
+;; Set of the names in list ks that set map b holds.
+(def xa-be-wasm-ssync-inter (ks b acc)
+  (cond
+    ((null ks) acc)
+    ((null (get b (car ks))) (xa-be-wasm-ssync-inter (cdr ks) b acc))
+    (t (xa-be-wasm-ssync-inter (cdr ks) b (put acc (car ks) t)))))
+
+;; Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection).
+(def xa-be-wasm-ssync-meet (ps outs found acc)
+  (cond
+    ((null ps) (cons found acc))
+    ((null (get outs (car ps))) (xa-be-wasm-ssync-meet (cdr ps) outs found acc))
+    ((not found) (xa-be-wasm-ssync-meet (cdr ps) outs t (car (get outs (car ps)))))
+    (t (xa-be-wasm-ssync-meet (cdr ps) outs t
+         (xa-be-wasm-ssync-inter (map-keys acc) (car (get outs (car ps))) (map))))))
+
+;; Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+;; entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+(def xa-be-wasm-ssync-in (bi preds outs bparams)
+  (let ((ps (xa-be-wasm-mg-list preds bi)))
+    (if (or (fx= bi 0) (null ps))
+      (map)
+      (let ((r (xa-be-wasm-ssync-meet ps outs nil nil)))
+        (if (car r) (xa-be-wasm-set-del-list (get bparams bi) (cdr r)) nil)))))
+
+;; Predecessor lists (block index -> list) from the per-block successor indices in infos.
+(def xa-be-wasm-ssync-preds (infos i n m)
+  (if (fx>= i n)
+    m
+    (xa-be-wasm-ssync-preds infos (fx+ i 1) n (xa-be-wasm-gc-add-callers (nth 0 (get infos i)) i m))))
+
+;; One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+;; Sets only shrink once known, so an unchanged size means an unchanged set.
+(def xa-be-wasm-ssync-sweep (blks i n preds bparams across outs changed)
+  (if (fx>= i n)
+    (cons changed outs)
+    (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
+      (if (null s)
+        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across outs changed)
+        (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i)))
+               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across nil)))
+               (old (get outs i))
+               (same (and (not (null old)) (fx= (map-len (car old)) (map-len out)))))
+          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across (if same outs (put outs i (list out)))
+            (or changed (not same))))))))
+
+;; Iterate sweeps to the greatest fixed point.
+(def xa-be-wasm-ssync-fix (blks n preds bparams across outs)
+  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across outs nil)))
+    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across (cdr r)) (cdr r))))
+
+;; Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
+(def xa-be-wasm-ssync-record (blks i n preds bparams across outs skip)
+  (if (fx>= i n)
+    skip
+    (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
+      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across outs
+        (if (null s)
+          skip
+          (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+            (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across skip))))))))
+
+;; Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
+(def xa-be-wasm-ssync-skip (blks infos n across bparams)
+  (if (fx= (map-len across) 0)
+    (map)
+    (let* ((preds (xa-be-wasm-ssync-preds infos 0 n (map)))
+           (outs (xa-be-wasm-ssync-fix blks n preds bparams across (map))))
+      (xa-be-wasm-ssync-record blks 0 n preds bparams across outs (map)))))
 
 ;;; ============================================================================
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
@@ -191451,7 +191658,12 @@ oF U2 ^ !oF0 xA8w
   (cond
     ((null names) (reverse acc))
     ((null (get remap i)) (xa-be-wasm-keep-names (cdr names) (fx+ i 1) remap acc))
-    (t (xa-be-wasm-keep-names (cdr names) (fx+ i 1) remap (cons (car names) acc)))))
+    (t (xa-be-wasm-keep-names (cdr names) (fx+ i 1) remap (cons (xa-be-wasm-debug-name (car names)) acc)))))
+
+;; Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+;; closure-callable function) stay unnamed, since the next stack frame already names their callee.
+(def xa-be-wasm-debug-name (nm)
+  (if (and (stringp nm) (fx> (len nm) 8) (equal (sub nm 0 8) "__thunk_")) nil nm))
 
 ;; Renumber function export entries (name kind index) through remap.
 (def xa-be-wasm-remap-exports (es remap acc)
@@ -191816,6 +192028,10 @@ oF U2 ^ !oF0 xA8w
   (let ((i (get (get fx "loc") name)))
     (if (null i) (error (cat "xa-be-wasm: unknown SSA value " (str name) " in " (str (get fx "name")))) i)))
 
+;; Tagged word of SSA value name when it is a rematerialized constant (xa-be-wasm-kconst-map), else nil.
+(def xa-be-wasm-kconst-of (name fx)
+  (let ((km (get fx "kconst"))) (if (null km) nil (get km name))))
+
 ;; Wasm valtype of an SSA value's local.
 (def xa-be-wasm-lvt (name fx)
   (let ((v (get (get fx "lvt") name))) (if (null v) 126 v)))
@@ -191983,7 +192199,10 @@ oF U2 ^ !oF0 xA8w
         (a1 (xa-air-v-op-arg1 op)))
     (cond
       ((eq tag 'var)
-       (cons (xa-be-wasm-conv (xa-be-wasm-lvt a1 fx) want (xa-obj-wasm-local-get (xa-be-wasm-loc a1 fx) acc)) mc))
+       (let ((kw (xa-be-wasm-kconst-of a1 fx)))
+         (if (null kw)
+           (cons (xa-be-wasm-conv (xa-be-wasm-lvt a1 fx) want (xa-obj-wasm-local-get (xa-be-wasm-loc a1 fx) acc)) mc)
+           (cons (xa-be-wasm-conv 126 want (xa-obj-wasm-i64-const kw acc)) mc))))
       ((eq tag 'imm-i)
        (cond
          (boxed (let ((r (xa-be-wasm-int-val a1 mc acc))) (cons (xa-be-wasm-conv 126 want (car r)) (cdr r))))
@@ -192234,7 +192453,8 @@ oF U2 ^ !oF0 xA8w
           (xa-obj-wasm-local-get (xa-be-wasm-loc (car names) fx))
           (xa-obj-wasm-mem 55 3 (fx* 8 k)))))))
 
-;; Reload the given val names from their shadow slots (the GC may have moved them).
+;; Reload the given val names from their shadow slots (the GC may have moved them). The slot keeps the value: a
+;; collection forwards every slot of a live frame, and the arena-exit scrub clears the dead ones before a rewind.
 (def xa-be-wasm-reload (names fx acc)
   (if (null names)
     acc
@@ -192243,13 +192463,23 @@ oF U2 ^ !oF0 xA8w
         (->> acc
           (xa-obj-wasm-local-get (get fx "tsb"))
           (xa-obj-wasm-mem 41 3 (fx* 8 k))
-          (xa-obj-wasm-local-set (xa-be-wasm-loc (car names) fx))
-          (xa-obj-wasm-local-get (get fx "tsb"))
-          (xa-obj-wasm-i64-const 0)
-          (xa-obj-wasm-mem 55 3 (fx* 8 k)))))))
+          (xa-obj-wasm-local-set (xa-be-wasm-loc (car names) fx)))))))
 
 ;; Val names live across the safepoint at (bi, ii).
 (def xa-be-wasm-across (bi ii fx) (get (get fx "across") (fx+ (fx* bi 100000) ii)))
+
+;; The names of xs to spill at safepoint (bi, ii): those whose slot does not already hold their current local value
+;; on every path there (xa-be-wasm-ssync-skip), in order.
+(def xa-be-wasm-unsynced (bi ii xs fx)
+  (let ((sk (get (get fx "ssync") (fx+ (fx* bi 100000) ii))))
+    (if (null sk) xs (xa-be-wasm-ssync-drop xs sk nil))))
+
+;; Names of xs that set map sk does not hold, in order.
+(def xa-be-wasm-ssync-drop (xs sk acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (get sk (car xs))) (xa-be-wasm-ssync-drop (cdr xs) sk (cons (car xs) acc)))
+    (t (xa-be-wasm-ssync-drop (cdr xs) sk acc))))
 
 ;; Store each operand (as an i64 word) into consecutive stage slots starting at frame slot K.
 (def xa-be-wasm-stage (args j fx mc acc)
@@ -192348,7 +192578,7 @@ oF U2 ^ !oF0 xA8w
          (nm (xa-air-v-callee-name args))
          (sp (xa-be-wasm-safepoint-p ins (get mc "nogc")))
          (xs (if sp (xa-be-wasm-across bi ii fx) nil))
-         (a0 (xa-be-wasm-spill xs fx acc))
+         (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
          (cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc a0))
          (a1 (xa-be-wasm-recv (xa-air-inst-dsts ins) (nth 2 cr) (xa-be-wasm-info-nres (nth 3 cr)) fx (nth 0 cr))))
     (cons (xa-be-wasm-reload xs fx a1) (nth 1 cr))))
@@ -192375,7 +192605,7 @@ oF U2 ^ !oF0 xA8w
   (let* ((args (xa-air-inst-args ins))
          (cargs (cdr args))
          (xs (xa-be-wasm-across bi ii fx))
-         (a0 (xa-be-wasm-spill xs fx acc))
+         (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
          (r1 (xa-be-wasm-stage cargs 0 fx mc a0))
          (r2 (xa-be-wasm-clo-callee (car args) (xa-list-len cargs) nil fx (cdr r1) (car r1)))
          (a3 (xa-obj-wasm-call-indirect (xa-be-wasm-clo-type) (car r2)))
@@ -192391,8 +192621,7 @@ oF U2 ^ !oF0 xA8w
          (xs (xa-be-wasm-across bi ii fx))
          (ta (get fx "ta"))
          (tb (get fx "tb"))
-         (imm-p (and (eq (xa-air-v-op-tag op-n) 'imm-i) (> (xa-air-v-op-arg1 op-n) 0)
-                     (<= (xa-air-v-op-arg1 op-n) 536870912)))
+         (imm-p (xa-be-wasm-alloc-imm-p op-n))
          (slow-idx (nth 0 (xa-be-wasm-fn-info "rt_alloc_slow" mc)))
          (r0 (if imm-p
                (let ((sz (xa-be-wasm-align (xa-air-v-op-arg1 op-n) 8)))
@@ -192401,9 +192630,9 @@ oF U2 ^ !oF0 xA8w
                          (gget (xa-be-wasm-g-hl)) (op 88)
                          (gget (xa-be-wasm-g-gc-stress)) (op 69) (op 113)
                          (if 126) (gget (xa-be-wasm-g-hp)) (lget ta) (gset (xa-be-wasm-g-hp))
-                         (else) (xa-be-wasm-spill xs fx) (i64 sz) (call slow-idx) (xa-be-wasm-reload xs fx) (end))
+                         (else) (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx) (i64 sz) (call slow-idx) (xa-be-wasm-reload xs fx) (end))
                        mc))
-               (let* ((a1 (xa-be-wasm-spill xs fx acc))
+               (let* ((a1 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
                       (r (xa-be-wasm-op op-n 126 nil fx mc a1)))
                  (cons (xa-be-wasm-reload xs fx (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_alloc" mc)) (car r)))
                        (cdr r)))))
@@ -192420,9 +192649,10 @@ oF U2 ^ !oF0 xA8w
          (op-v (nth 2 args))
          (xs (xa-be-wasm-across bi ii fx))
          (tb (get fx "tb"))
-         (vfill (and (eq (xa-air-v-op-tag op-v) 'var) (xa-be-wasm-val-p (xa-air-v-op-arg1 op-v) (get fx "valtbl"))))
+         ;; The GC liveness table: a rematerialized or static pointer-free constant fill needs no barrier.
+         (vfill (and (eq (xa-air-v-op-tag op-v) 'var) (xa-be-wasm-val-p (xa-air-v-op-arg1 op-v) (get fx "lvtbl"))))
          (wbs (if (and (eq (xa-air-v-op-tag op-h) 'imm-i) (= (mod (xa-air-v-op-arg1 op-h) 256) 104)) 16 8))
-         (a1 (xa-be-wasm-spill xs fx acc))
+         (a1 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
          (r1 (xa-be-wasm-op op-n 126 nil fx mc a1))
          (a2 (->> (car r1)
                (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_alloc" mc)))
@@ -192461,7 +192691,7 @@ oF U2 ^ !oF0 xA8w
              (xs (xa-be-wasm-across bi ii fx))
              (tb (get fx "tb"))
              (a1 (->> acc
-                   (xa-be-wasm-spill xs fx)
+                   (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx)
                    (xa-obj-wasm-i64-const (car sr))
                    (xa-obj-wasm-i64-const arity)
                    (xa-obj-wasm-i64-const nenv)
@@ -192919,7 +193149,7 @@ oF U2 ^ !oF0 xA8w
   (let* ((args (xa-air-inst-args ins))
          (dsts (xa-air-inst-dsts ins))
          (xs (xa-be-wasm-across bi ii fx))
-         (a0 (xa-be-wasm-spill xs fx acc)))
+         (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc)))
     (if (fx<= (xa-list-len dsts) 1)
       (let* ((r (if (pairp args) (xa-be-wasm-op (car args) 126 nil fx mc a0) (cons (xa-obj-wasm-i64-const 7 a0) mc)))
              (a1 (->> (car r)
@@ -193107,8 +193337,10 @@ oF U2 ^ !oF0 xA8w
          (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil)))
     (xa-be-wasm-str-case op
       ("h.const"
-       (let ((r (xa-be-wasm-op (car args) (xa-be-wasm-lvt d0 fx) t fx mc acc)))
-         (cons (xa-be-wasm-set d0 (xa-be-wasm-lvt d0 fx) fx (car r)) (cdr r))))
+       (if (not (null (xa-be-wasm-kconst-of d0 fx)))
+         (cons acc mc)
+         (let ((r (xa-be-wasm-op (car args) (xa-be-wasm-lvt d0 fx) t fx mc acc)))
+           (cons (xa-be-wasm-set d0 (xa-be-wasm-lvt d0 fx) fx (car r)) (cdr r)))))
       (("l.add" "l.ptr.add") (xa-be-wasm-alu ins 124 106 fx mc acc))
       ("l.sub" (xa-be-wasm-alu ins 125 107 fx mc acc))
       ("l.mul" (xa-be-wasm-alu ins 126 108 fx mc acc))
@@ -193217,7 +193449,7 @@ oF U2 ^ !oF0 xA8w
       ("h.arena.enter"
        (let ((xs (xa-be-wasm-across bi ii fx)))
          (cons (xa-be-wasm-asm acc
-                 (xa-be-wasm-spill xs fx)
+                 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx)
                  (call (nth 0 (xa-be-wasm-fn-info "rt_arena_enter" mc)))
                  (xa-be-wasm-reload xs fx))
                mc)))
@@ -193252,7 +193484,7 @@ oF U2 ^ !oF0 xA8w
       (let* ((cargs (cdr (cdr args)))
              (pvts (nth 1 imp))
              (xs (xa-be-wasm-across bi ii fx))
-             (a0 (xa-be-wasm-spill xs fx acc))
+             (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
              (r (xa-be-wasm-ext-args cargs pvts fx mc a0))
              (a1 (->> (car r)
                    (xa-be-wasm-host-enter fx mc)
@@ -193855,7 +194087,10 @@ oF U2 ^ !oF0 xA8w
          (sp (xa-be-wasm-seed-params fps eps 0 (map) (map)))
          (al (xa-be-wasm-assign-locals blks 0 nb (car sp) (cdr sp) np nil))
          (next (nth 2 al))
-         (cfg (xa-be-wasm-cfg-info blks valtbl))
+         (kcs (xa-be-wasm-kconst-map blks nb (nth 1 al) dm))
+         (kc (car kcs))
+         (lvtbl (if (fx= (map-len (cdr kcs)) 0) valtbl (xa-be-wasm-kconst-valtbl (map-keys (cdr kcs)) valtbl)))
+         (cfg (xa-be-wasm-cfg-info blks lvtbl))
          (infos (nth 2 cfg))
          (layout (xa-be-wasm-label-marks blks infos 0 nb (cons (map) (map))))
          (levels (xa-be-wasm-label-levels (car layout) 0 nb 0 (map)))
@@ -193863,8 +194098,9 @@ oF U2 ^ !oF0 xA8w
          (entry-only (eq (map-len back) (if (null (get back 0)) 0 1)))
          (dispatch (if entry-only nil (xa-be-wasm-dispatch-plan back levels 0 nb 0 (map) nil)))
          (livein (xa-be-wasm-live-fix infos (map) nb))
-         (across (xa-be-wasm-across-all blks infos livein 0 nb valtbl (get mc "nogc") (map)))
+         (across (xa-be-wasm-across-all blks infos livein 0 nb lvtbl (get mc "nogc") (map)))
          (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
+         (bparams (xa-be-wasm-bparams blks 0 nb (map)))
          (k (cdr sl))
          (scan (xa-be-wasm-scan-fn blks 0 nb mc 0 0 (map) nil nil))
          (s (nth 0 scan))
@@ -193876,6 +194112,8 @@ oF U2 ^ !oF0 xA8w
     (->> (map)
       (xa-be-wasm-mput "name" (xa-air-fn-name fn))
       (xa-be-wasm-mput "valtbl" valtbl)
+      (xa-be-wasm-mput "kconst" kc)
+      (xa-be-wasm-mput "lvtbl" lvtbl)
       (xa-be-wasm-mput "loc" (nth 0 al))
       (xa-be-wasm-mput "lvt" (nth 1 al))
       (xa-be-wasm-mput "ltypes" (xa-be-wasm-revcat temps (nth 3 al)))
@@ -193888,8 +194126,9 @@ oF U2 ^ !oF0 xA8w
       (xa-be-wasm-mput "framed" framed)
       (xa-be-wasm-mput "noguard" (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
       (xa-be-wasm-mput "across" across)
+      (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams))
       (xa-be-wasm-mput "bidx" (nth 1 cfg))
-      (xa-be-wasm-mput "bparams" (xa-be-wasm-bparams blks 0 nb (map)))
+      (xa-be-wasm-mput "bparams" bparams)
       (xa-be-wasm-mput "nb" nb)
       (xa-be-wasm-mput "back" (fx> (map-len back) 0))
       (xa-be-wasm-mput "dispatch" (car dispatch))

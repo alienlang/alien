@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1083,6 +1083,20 @@ func xaBeWasmRtOverrideRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_fatal_str",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")},
+			[]any{alSym("call-void"), "rt_fatal_nl", alSym("msg")},
+			[]any{alSym("sys-void"), alSym("exit_group"), 1},
+			[]any{alSym("ret")},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_pal_init_fsgsbase",
 			nil,
 			alSym("->"),
@@ -1652,6 +1666,346 @@ func xaBeWasmAssignNames(names any, m any, k any) any {
 		return xaBeWasmAssignNames(alTail(names), m, k)
 	} else {
 		return xaBeWasmAssignNames(alTail(names), alPut(m, alHead(names), k), alWrap((k + 1)))
+	}
+}
+
+// Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
+func xaBeWasmKconstWord(op any) any {
+	tag := xaAirVOpTag(op)
+	a1 := xaAirVOpArg1(op)
+	if alEq(tag, alSym("imm-nil")) {
+		return 7
+	} else if (alEq(tag, alSym("imm-i")) && numberp(a1) && (!f64p(a1)) && alTruthy(xaBeA64FixnumFits(a1))) {
+		return (a1 * 8)
+	} else {
+		return nil
+	}
+}
+
+// Count every variable operand of instructions i..n-1 (and the block terminators) of blocks bi..nb-1.
+func xaBeWasmKconstUses(blks any, bi any, nb any, m any) any {
+	if (bi >= nb) {
+		return m
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		tm := xaAirBlkTerm(b)
+		m1 := xaBeWasmKconstCount(
+			func() any { if (tm == nil) { return nil }; return xaBeWasmOpsVars(xaAirTermArgs(tm), nil) }(),
+			m,
+		)
+		return xaBeWasmKconstUses(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			xaBeWasmKconstUsesInsts(xaAirBlkInsts(b), 0, xaAirVNinsts(xaAirBlkInsts(b)), m1),
+		)
+	}
+}
+
+// Count the variable operands of instructions i..n-1 onto m.
+func xaBeWasmKconstUsesInsts(insts any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaBeWasmKconstUsesInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaBeWasmKconstCount(xaBeWasmOpsVars(xaAirInstArgs(xaAirVInstAt(insts, i)), nil), m),
+		)
+	}
+}
+
+// Add one use for each name of the list.
+func xaBeWasmKconstCount(names any, m any) any {
+	if (names == nil) {
+		return m
+	} else {
+		return xaBeWasmKconstCount(
+			alTail(names),
+			alPut(m, alHead(names), alWrap((1 + func() any {
+				c := alGet(m, alHead(names))
+				if (c == nil) {
+					return 0
+				} else {
+					return c
+				}
+			}()))),
+		)
+	}
+}
+
+// True for an h.const operand lowered to the address of a static, pointer-free object (a non-empty string literal or a
+// boxed f64): static data lies below the collected heap, so such a value never moves and needs no GC root.
+func xaBeWasmStaticConstP(op any, dm any) any {
+	tag := xaAirVOpTag(op)
+	a1 := xaAirVOpArg1(op)
+	if alEq(tag, alSym("imm-str")) {
+		return (stringp(a1) && (alLen(a1) > 0))
+	} else if alEq(tag, alSym("imm-f")) {
+		return true
+	} else if alEq(tag, alSym("imm-data")) {
+		e := func() any { if (dm == nil) { return nil }; return alGet(dm, a1) }()
+		return ((!(e == nil)) && alEqual(nth(0, e), "string") && stringp(nth(1, e)) && (alLen(nth(1, e)) > 0))
+	} else {
+		return nil
+	}
+}
+
+// Scan of the h.const destinations: (remat . nonptr), remat mapping each rematerialized name to its tagged word and
+// nonptr holding every h.const destination that is never a heap pointer (fixnums, nil, static pointer-free objects).
+func xaBeWasmKconstMap(blks any, nb any, lvt any, dm any) any {
+	if (nb == 0) {
+		return alCons(map[any]any{}, map[any]any{})
+	} else {
+		return xaBeWasmKconstBlks(
+			blks,
+			0,
+			nb,
+			lvt,
+			dm,
+			xaBeWasmKconstUses(blks, 0, nb, map[any]any{}),
+			alCons(map[any]any{}, map[any]any{}),
+		)
+	}
+}
+
+// Scan blocks bi..nb-1 for xa-be-wasm-kconst-map.
+func xaBeWasmKconstBlks(blks any, bi any, nb any, lvt any, dm any, uses any, m any) any {
+	if (bi >= nb) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		return xaBeWasmKconstBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			lvt,
+			dm,
+			uses,
+			xaBeWasmKconstInsts(insts, 0, xaAirVNinsts(insts), lvt, dm, uses, m),
+		)
+	}
+}
+
+// Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
+func xaBeWasmKconstInsts(insts any, i any, n any, lvt any, dm any, uses any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		hc := (alEqual(alStr(xaAirInstOp(ins)), "h.const") && pairp(ds) && (alTail(ds) == nil))
+		op := func() any { if alTruthy(hc) { return alHead(xaAirInstArgs(ins)) }; return nil }()
+		w := func() any { if alTruthy(hc) { return xaBeWasmKconstWord(op) }; return nil }()
+		nm := func() any { if alTruthy(hc) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		k := func() any {
+			if (nm == nil) {
+				return 0
+			} else {
+				c := alGet(uses, nm)
+				if (c == nil) {
+					return 0
+				} else {
+					return c
+				}
+			}
+		}()
+		rm := func() any { if ((!(w == nil)) && alEq(alGet(lvt, nm), 126) && ((k <= 1) || ((w >= -64) && (w < 64)))) { return alPut(alHead(m), nm, w) }; return alHead(m) }()
+		np := func() any { if (alTruthy(hc) && ((!(w == nil)) || alTruthy(xaBeWasmStaticConstP(op, dm)))) { return alPut(alTail(m), nm, true) }; return alTail(m) }()
+		return xaBeWasmKconstInsts(insts, alWrap((i + 1)), n, lvt, dm, uses, alCons(rm, np))
+	}
+}
+
+// Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
+func xaBeWasmKconstValtbl(names any, valtbl any) any {
+	if (names == nil) {
+		return valtbl
+	} else {
+		return xaBeWasmKconstValtbl(
+			alTail(names),
+			alPut(func() any { if (valtbl == nil) { return map[any]any{} }; return valtbl }(), alHead(names), []any{alHead(names), "i64", nil}),
+		)
+	}
+}
+
+// True when an l.alloc with size operand op-n takes the inline bump path, which spills only on its slow branch.
+func xaBeWasmAllocImmP(opN any) any {
+	return (alEq(xaAirVOpTag(opN), alSym("imm-i")) &&
+		(xaAirVOpArg1(opN) > 0) &&
+		(xaAirVOpArg1(opN) <= 536870912))
+}
+
+// Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
+// alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
+// instruction's destinations are redefined.
+func xaBeWasmSsyncStep(ins any, k any, s any, across any) any {
+	op := alStr(xaAirInstOp(ins))
+	xs := alGet(across, k)
+	s1 := func() any {
+		if alEqual(op, "h.arena.exit") {
+			return xaBeWasmSetAddList(xs, map[any]any{})
+		} else if (alEqual(op, "l.alloc") && alTruthy(xaBeWasmAllocImmP(alHead(xaAirInstArgs(ins))))) {
+			return s
+		} else {
+			return xaBeWasmSetAddList(xs, s)
+		}
+	}()
+	return xaBeWasmSetDelList(xaBeWasmDstNames(xaAirInstDsts(ins), nil), s1)
+}
+
+// Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
+// each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
+func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, skip any) any {
+	if (i >= n) {
+		return alCons(s, skip)
+	} else {
+		k := alWrap((alWrap((bi * 100000)) + i))
+		xs := alGet(across, k)
+		skip1 := func() any { if ((skip == nil) || (xs == nil)) { return skip }; return alPut(skip, k, xaBeWasmSsyncInter(xs, s, map[any]any{})) }()
+		return xaBeWasmSsyncInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			bi,
+			xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across),
+			across,
+			skip1,
+		)
+	}
+}
+
+// Set of the names in list ks that set map b holds.
+func xaBeWasmSsyncInter(ks any, b any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if (alGet(b, alHead(ks)) == nil) {
+		return xaBeWasmSsyncInter(alTail(ks), b, acc)
+	} else {
+		return xaBeWasmSsyncInter(alTail(ks), b, alPut(acc, alHead(ks), true))
+	}
+}
+
+// Meet of the computed exit sets (outs entries are (set)) of predecessors ps: (found-p . intersection).
+func xaBeWasmSsyncMeet(ps any, outs any, found any, acc any) any {
+	if (ps == nil) {
+		return alCons(found, acc)
+	} else if (alGet(outs, alHead(ps)) == nil) {
+		return xaBeWasmSsyncMeet(alTail(ps), outs, found, acc)
+	} else if (!alTruthy(found)) {
+		return xaBeWasmSsyncMeet(alTail(ps), outs, true, alHead(alGet(outs, alHead(ps))))
+	} else {
+		return xaBeWasmSsyncMeet(
+			alTail(ps),
+			outs,
+			true,
+			xaBeWasmSsyncInter(mapKeys(acc), alHead(alGet(outs, alHead(ps))), map[any]any{}),
+		)
+	}
+}
+
+// Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
+// entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
+func xaBeWasmSsyncIn(bi any, preds any, outs any, bparams any) any {
+	ps := xaBeWasmMgList(preds, bi)
+	if ((bi == 0) || (ps == nil)) {
+		return map[any]any{}
+	} else {
+		r := xaBeWasmSsyncMeet(ps, outs, nil, nil)
+		if alTruthy(alHead(r)) {
+			return xaBeWasmSetDelList(alGet(bparams, bi), alTail(r))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Predecessor lists (block index -> list) from the per-block successor indices in infos.
+func xaBeWasmSsyncPreds(infos any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaBeWasmSsyncPreds(
+			infos,
+			alWrap((i + 1)),
+			n,
+			xaBeWasmGcAddCallers(nth(0, alGet(infos, i)), i, m),
+		)
+	}
+}
+
+// One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
+// Sets only shrink once known, so an unchanged size means an unchanged set.
+func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across any, outs any, changed any) any {
+	if (i >= n) {
+		return alCons(changed, outs)
+	} else {
+		s := xaBeWasmSsyncIn(i, preds, outs, bparams)
+		if (s == nil) {
+			return xaBeWasmSsyncSweep(blks, alWrap((i + 1)), n, preds, bparams, across, outs, changed)
+		} else {
+			insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+			out := alHead(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, nil))
+			old := alGet(outs, i)
+			same := ((!(old == nil)) && (alLen(alHead(old)) == alLen(out)))
+			return xaBeWasmSsyncSweep(
+				blks,
+				alWrap((i + 1)),
+				n,
+				preds,
+				bparams,
+				across,
+				func() any { if alTruthy(same) { return outs }; return alPut(outs, i, []any{out}) }(),
+				alOr(changed, func() any { return (!alTruthy(same)) }),
+			)
+		}
+	}
+}
+
+// Iterate sweeps to the greatest fixed point.
+func xaBeWasmSsyncFix(blks any, n any, preds any, bparams any, across any, outs any) any {
+	r := xaBeWasmSsyncSweep(blks, 0, n, preds, bparams, across, outs, nil)
+	if alTruthy(alHead(r)) {
+		return xaBeWasmSsyncFix(blks, n, preds, bparams, across, alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
+func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across any, outs any, skip any) any {
+	if (i >= n) {
+		return skip
+	} else {
+		s := xaBeWasmSsyncIn(i, preds, outs, bparams)
+		return xaBeWasmSsyncRecord(
+			blks,
+			alWrap((i + 1)),
+			n,
+			preds,
+			bparams,
+			across,
+			outs,
+			func() any {
+				if (s == nil) {
+					return skip
+				} else {
+					insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
+					return alTail(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, skip))
+				}
+			}(),
+		)
+	}
+}
+
+// Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
+func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any) any {
+	if (alLen(across) == 0) {
+		return map[any]any{}
+	} else {
+		preds := xaBeWasmSsyncPreds(infos, 0, n, map[any]any{})
+		outs := xaBeWasmSsyncFix(blks, n, preds, bparams, across, map[any]any{})
+		return xaBeWasmSsyncRecord(blks, 0, n, preds, bparams, across, outs, map[any]any{})
 	}
 }
 
@@ -4097,7 +4451,22 @@ func xaBeWasmKeepNames(names any, i any, remap any, acc any) any {
 	} else if (alGet(remap, i) == nil) {
 		return xaBeWasmKeepNames(alTail(names), alWrap((i + 1)), remap, acc)
 	} else {
-		return xaBeWasmKeepNames(alTail(names), alWrap((i + 1)), remap, alCons(alHead(names), acc))
+		return xaBeWasmKeepNames(
+			alTail(names),
+			alWrap((i + 1)),
+			remap,
+			alCons(xaBeWasmDebugName(alHead(names)), acc),
+		)
+	}
+}
+
+// Name-section name of a function: closure-entry thunks (`__thunk_<f>`, one argument-unpacking trampoline per
+// closure-callable function) stay unnamed, since the next stack frame already names their callee.
+func xaBeWasmDebugName(nm any) any {
+	if (stringp(nm) && (alLen(nm) > 8) && alEqual(alSub(nm, 0, 8), "__thunk_")) {
+		return nil
+	} else {
+		return nm
 	}
 }
 
