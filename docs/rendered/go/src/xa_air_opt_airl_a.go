@@ -388,7 +388,7 @@ func xaAirOptLB1FoldInst(dsts any, src any, attrs any, truthP any) any {
 	return xaAirMkInst(dsts, "l.eq", rhs, nil, src, attrs)
 }
 
-// Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation.
+// Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits.
 func xaAirOptLValHasFixP(opnd any, valtbl any, blocks any) any {
 	if (!(alEq(xaAirVOpTag(opnd), alSym("var")))) {
 		return nil
@@ -402,11 +402,17 @@ func xaAirOptLValHasFixP(opnd any, valtbl any, blocks any) any {
 		} else {
 			op0 := nth(5, ent)
 			op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-			if (alEqual(op, "h.refine") || alEqual(op, "h.check")) {
-				return xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, map[any]any{}, 0)
-			} else {
-				return nil
-			}
+			return alOr(
+				alEqual(op, "l.fix.word"),
+				func() any {
+					return alAnd(
+						(alEqual(op, "h.refine") || alEqual(op, "h.check")),
+						func() any {
+							return xaAirVChainHasFactLoop(vn, "fix", valtbl, blocks, map[any]any{}, 0)
+						},
+					)
+				},
+			)
 		}
 	}
 }
@@ -1908,11 +1914,11 @@ func xaAirOptLSrValBits(insts []any, i int64, n int64, valtbl any, blocks any, t
 				n,
 				valtbl,
 				blocks,
-				tag0M,
+				alPut(tag0M, d0, true),
 				ci64M,
 				cb1M,
 				notB1M,
-				defM,
+				alPut(defM, d0, []any{alSym("val-bits"), a0}),
 				subst,
 				ext1,
 				tmpId,
@@ -2430,16 +2436,15 @@ func xaAirOptLSrBinopFacts(insts []any, i int64, n int64, valtbl any, blocks any
 					return xaAirOptLOpTag0P(a0, tag0M)
 				},
 			)
-		} else if alEqual(opstr, "l.mul") {
-			return alOr(xaAirOptLOpTag0P(a0, tag0M), func() any { return xaAirOptLOpTag0P(a1, tag0M) })
-		} else if alEqual(opstr, "l.and") {
+		} else if (alEqual(opstr, "l.mul") || alEqual(opstr, "l.and")) {
 			return alOr(
-				((!(ca == nil)) && (alMod(alTail(ca), 8) == 0)),
+				xaAirOptLOpTag0P(a0, tag0M),
 				func() any {
 					return alOr(
-						((!(cb == nil)) && (alMod(alTail(cb), 8) == 0)),
+						xaAirOptLOpTag0P(a1, tag0M),
 						func() any {
-							return alAnd(xaAirOptLOpTag0P(a0, tag0M), func() any { return xaAirOptLOpTag0P(a1, tag0M) })
+							return (((!(ca == nil)) && (alMod(alTail(ca), 8) == 0)) ||
+								((!(cb == nil)) && (alMod(alTail(cb), 8) == 0)))
 						},
 					)
 				},

@@ -32,8 +32,10 @@
 ;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
 ;;;   wasm  exp.wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
-;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers) and the
-;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2)
+;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers), the
+;;;         table and nesting scale guard (tests/exp_wasm_scale_test.aln, --caps io, -O1/-O2), the round-50 local-run
+;;;         regressions (tests/exp_wasm_r50_regress_test.aln, --caps io, -O1/-O2) and the pathological-module heap bound
+;;;         (tests/exp_wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
 ;;;   archive exp.archive pure tar/tar.gz/zip codec suite (--strict-types --caps none), zero-caps module compile check,
 ;;;         AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 100 MiB bomb timing check (tests/exp_archive_bomb_time.aln, < 5 ms).
 ;;;   sat   exp.sat compile and certificate suite (--strict-types --caps none), also aarch64-linux -O2 under qemu-aarch64
@@ -64,7 +66,11 @@
 ;;;            rejection heap bound (tests/exp_uri_mem_test.aln, each case under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
-;;;            text format (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and depth/length/size bomb timings.
+;;;            text format (--strict-types --caps none) and its google.protobuf/protoc conformance pins
+;;;            (tests/exp_protobuf_conformance_test.aln), both also AArch64 -O2 under qemu-aarch64, depth/length/size bomb
+;;;            timings, the length-delimited encode DoS guard (tests/exp_protobuf_dos_time.aln: 100k strings, string keys,
+;;;            unknown and raw records each encoded < 1 s, -O1/-O2) and the 1-16 MB heap bound
+;;;            (tests/exp_protobuf_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), the round-73
 ;;;            regressions (tests/exp_dns_r73_regress_test.aln: hop-bounded compression, wrong-arity forged RDATA, runt TCP frames), AArch64 -O2 under
 ;;;            qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
@@ -270,6 +276,11 @@
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
+    (run-modes repo-dir alien "exp_xlang compact JSON, crypto, DEFLATE and CSV parity" "tests/exp_xlang_lib_regression_test.aln"
+      (list "--caps" "none") "EXP_XLANG_LIB_REGRESSION_OK" (all-modes))
+    (run-modes repo-dir alien "exp_xlang 64 MiB output limits and error parity" "tests/exp_xlang_limits_test.aln"
+      (list "--caps" "try") "EXP_XLANG_LIMITS_OK" (all-modes))
+    (run-xlang-base64-alloc repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r24_typed_surface" "tests/exp_r24_typed_surface_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
@@ -690,8 +701,15 @@
             "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Case functions of tests/exp_wasm_mem_test.aln: a 4M-step constant expression, 12M passive element items and
+;; 4.5 to 7.5 MB function bodies of locals, blocks and branches.
+(def wasm-mem-cases ()
+  (list "case-cexpr" "case-elems" "case-body" "case-blocks" "case-brs"))
+
 ;; Section wasm: exp.wasm compiles with zero caps, its pure suite in every mode and on AArch64, the live wasm32
-;; end-to-end test (real wasm32 binaries interpreted and compared with native runs) and the wall-clock scale guard.
+;; end-to-end test (real wasm32 binaries interpreted and compared with native runs), the wall-clock scale guard, the
+;; round-50 local-run regressions (10,000 x 50,000 declared locals compile in < 1 s) and the pathological-module heap
+;; bound (tests/exp_wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 (def run-wasm (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.wasm compiles with --caps none --strict-types -O2"
@@ -703,7 +721,11 @@
     (run-wasm-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "exp_wasm_e2e live wasm32" "tests/exp_wasm_e2e_test.aln" nil "ALL_TESTS_PASSED" (list 'o1 'o2))
     (run-modes repo-dir alien "exp_wasm_scale table and nesting limits" "tests/exp_wasm_scale_test.aln"
-      (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_wasm_r50 local runs and 10,000 x 50,000 locals in < 1 s" "tests/exp_wasm_r50_regress_test.aln"
+      (list "--strict-types" "--caps" "io") "R50_LOCALS_OK" (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_wasm_mem" "tests/exp_wasm_mem_test.aln"
+      (list "--strict-types" "--caps" "none") (wasm-mem-cases) "WASM_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Builds the exp.archive suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
 (def run-archive-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -807,6 +829,29 @@
 (def peak-live-bytes (out)
   (let ((at-i (s/index-of out "PEAK_LIVE=")))
     (if (fx< at-i 0) -1 (peak-digits out (fx+ at-i 10) 0 nil))))
+
+;; Read ALLOC_BYTES for a successful, marked Base64 allocation trial; a missing counter fails closed.
+(def xlang-alloc-bytes (repo-dir bin name) !exec
+  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" name) ""))
+         (out (cat (at result 1) (at result 2)))
+         (start (s/index-of out "ALLOC_BYTES=")))
+    (if (and (fx= (at result 0) 0) (s/contains out "BASE64_ALLOC_OK") (fx>= start 0))
+      (peak-digits out (fx+ start 12) 0 nil)
+      -1)))
+
+;; Compare isolated processes building the same large input, with or without decoding its first invalid quantum.
+(def run-xlang-base64-alloc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "xlang_base64_alloc"))
+         (built (run-marker-check repo-dir "exp_xlang allocation guard build"
+                  (list alien "-O2" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_xlang_limits_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((control (xlang-alloc-bytes repo-dir bin "base64-alloc-control"))
+             (actual (xlang-alloc-bytes repo-dir bin "base64-alloc-reject"))
+             (ok (and (fx> control 0) (fx> actual 0) (fx<= (fx- actual control) 65536)))
+             (note (cat "exp_xlang invalid 64 MiB Base64 allocation: control=" (str control) ", reject=" (str actual))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") note))
+        (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
 
 ;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
 ;; most max-live bytes (a missing or malformed figure fails).
@@ -1191,8 +1236,15 @@
     (run-peak-live-cases repo-dir alien tmp-dir "exp_uri_mem" "tests/exp_uri_mem_test.aln" (list "--strict-types" "--caps" "none")
       (uri-mem-cases) "URI_MEM_OK" 100663296 (list 'o1 'o2))))
 
-;; Section protobuf: zero-caps compile check of exp.protobuf, its pure suite in every mode and on AArch64, and the
-;; depth, length-prefix, packed-element and exact 64 MiB cap bomb timings.
+;; Case functions of tests/exp_protobuf_mem_test.aln: 1-16 MB decodes, encodes and text of empty submessages,
+;; message-valued maps, packed varints, strings and a bytes field, and 16 MB schemas (statements, lines, string literals).
+(def protobuf-mem-cases ()
+  (list "pb-dec-kids" "pb-enc-kids" "pb-txt-kids" "pb-map-msgs" "pb-packed" "pb-strings" "pb-blob" "pb-schema-semis"
+        "pb-schema-lines" "pb-schema-strs"))
+
+;; Section protobuf: zero-caps compile check of exp.protobuf, its pure and conformance suites in every mode and on
+;; AArch64, the depth, length-prefix, packed-element and exact 64 MiB cap bomb timings, the length-delimited encode DoS
+;; timings and the per-case peak live heap bound.
 (def run-protobuf (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.protobuf compiles with --caps none --strict-types -O2"
@@ -1203,7 +1255,14 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_protobuf" "tests/exp_protobuf_test.aln")
     (run-modes repo-dir alien "exp_protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/exp_protobuf_bomb_time.aln"
-      (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))))
+      (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))
+    (run-modes repo-dir alien "exp_protobuf_conformance --strict-types --caps none" "tests/exp_protobuf_conformance_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_protobuf_conformance" "tests/exp_protobuf_conformance_test.aln")
+    (run-modes repo-dir alien "exp_protobuf_dos 100k length-delimited values encode < 1 s --strict-types --caps io"
+      "tests/exp_protobuf_dos_time.aln" (list "--strict-types" "--caps" "io") "PB_DOS_OK" (list 'o1 'o2))
+    (run-peak-live-cases repo-dir alien tmp-dir "exp_protobuf_mem" "tests/exp_protobuf_mem_test.aln"
+      (list "--strict-types" "--caps" "none") (protobuf-mem-cases) "PB_MEM_OK" 100663296 (list 'o1 'o2))))
 
 ;; Section dns: zero-caps compile check of exp.dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 73 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1126,7 +1126,14 @@ function xaAirOptStHInlineChecks(fnInlc: unknown, fnInlrj: unknown, fnFxshr: unk
         )
       )
     ), "h-inline-leaf-multiblk"),
-    xaAirOptStCheck((al_bool((!(fnInlrj === null))) && al_bool((xaAirOptStCountOp(fnInlrj, "call") === 2n))), "h-inline-reject-loop-mv"),
+    xaAirOptStCheck((
+      al_truthy(fnInlrj)
+        ? (
+          al_bool((xaAirOptStCountOp(fnInlrj, "call") === 1n)) &&
+          al_equal(xaAirVOpArg1(head(xaAirInstArgs(xaAirOptStFindInst(fnInlrj, "call")))), "h_inl_loop")
+        )
+        : null
+    ), "h-inline-reject-loop-accept-mv"),
     xaAirOptStCheck((al_bool((!(fnFxshr === null))) && al_bool((xaAirOptStCountOp(fnFxshr, "h.check") === 1n))), "h-fxshr-add-fix"),
     xaAirOptStCheck((al_bool((!(fnInls === null))) && al_bool((xaAirOptStCountOp(fnInls, "call") === 1n))), "h-inline-no-self"),
     xaAirOptStCheck((al_bool((!(fnInlio === null))) && al_bool((xaAirOptStCountOp(fnInlio, "call") === 0n))), "h-inline-caps-ok"),
@@ -1286,6 +1293,155 @@ function xaAirOptStE2eChecks(e2eHv: unknown, e2eLv: unknown, effResults: unknown
   ];
 }
 
+/** Check that known runtime returns lose their guards without misclassifying byte strings or wide integers. */
+// local
+function xaAirOptStFfiFactsP(): unknown {
+  const p = xaAirParseStr(("(air-module ffi_facts (func f ((p val) (q val) (n val)) -> (val val val val) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((p val) (q val) (n val)) " + "(= (a val) (call.rt (sym rt_b_bytes_find_json_special) p q n)) (= (aa val) (h.check (kind fix) a)) " + "(= (b val) (call.rt (sym rt_ffi_read_u8) p q)) (= (bb val) (h.check (kind fix) b)) " + "(= (c val) (call.rt (sym rt_ffi_memcpy) p q n)) (= (cc val) (h.check (kind fix) c)) " + "(= (d val) (call.rt (sym rt_b_bytes_byte) n)) (= (dd val) (h.check (kind string) d)) " + "(ret aa bb cc dd))))"));
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptHMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? (
+        al_bool((xaAirOptStCountOp(fn, "h.check") === 0n)) &&
+        (
+          al_equal(xaAirOptHRtProvenFact("rt_b_bytes_byte"), ["kind", "string"]) &&
+          (
+            al_bool((xaAirOptHRtProvenFact("rt_ffi_read_i64") === null)) &&
+            (
+              al_bool((xaAirOptHRtProvenFact("rt_ffi_ptr_add") === null)) &&
+              (
+                al_bool((xaAirOptHRtProvenFact("rt_ffi_read_cstr") === null)) &&
+                (
+                  al_bool((xaAirOptHRtProvenFact("rt_b_bytes_i64_at") === null)) &&
+                  al_bool((xaAirOptHRtProvenFact("rt_b_bytes_u64_at") === null))
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Test tag-mask and comparison elimination through bitwise operations and dynamic left shifts. */
+// local
+function xaAirOptStFfiTag0P(): unknown {
+  const p = xaAirParseStr(("(air-module tag0_bits (func f ((x i64) (y i64)) -> (i64) (block entry ((x i64) (y i64)) " + "(= (a i64) (l.shl x (i 3))) (= (b i64) (l.shl y (i 4))) " + "(= (c i64) (l.or a b)) (= (d i64) (l.xor c b)) " + "(= (e i64) (l.and d y)) (= (f0 i64) (l.mul e x)) (= (g i64) (l.shl f0 y)) " + "(= (mask i64) (l.and g (i 7))) (= (ok b1) (l.eq mask (i 0))) " + "(br ok good bad)) (block good () (ret g)) (block bad () (ret y))))"));
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? (
+        al_bool((xaAirOptStCountOp(fn, "l.and") === 1n)) &&
+        al_bool((xaAirOptStCountOp(fn, "l.eq") === 0n))
+      )
+      : null
+  );
+}
+
+/** Run the same guard diamond with or without an intervening effect on one arm. */
+// local
+function xaAirOptStFfiSandboxP(cmp: unknown, arm: unknown, loads: unknown): unknown {
+  const p = xaAirParseStr(("(air-module sb_guard " + (al_truthy(stringEqAt(arm, 0n, "(l.tc.store")) ? "(attrs privileged) " : "") + "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (p b1) (" + cmp + " x (i 0))) (br p split cold)) " + "(block split () (br flag dirty clean)) (block dirty () " + arm + " (jump join)) " + "(block clean () (jump join)) (block join () " + "(= (p2 b1) (" + cmp + " x (i 0))) (br p2 check cold)) " + "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " + "(block cold () (ret (i 0))) (block done () (ret (i 1)))))"));
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? (
+        (xaAirOptStCountOp(fn, "l.tc.load") === loads)
+          ? (
+            (xaAirOptStCountOp(fn, "l.eq") === loads)
+              ? (
+                ((loads === 2n) || (xaAirOptStCountOp(fn, cmp) === 1n))
+                  ? head(xaAirVerifyModOpts(tail(r), true))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** A catch handler and a loop header reached after a call both need a fresh sandbox read. */
+// local
+function xaAirOptStFfiSandboxAbnormalP(): unknown {
+  const p = xaAirParseStr(("(air-module sb_paths " + "(func catches () -> (i64) (attrs (effects read write alloc move hp trap div sync)) " + "(block entry () (= (s i64) (l.tc.load (type i64) (sym sandbox))) " + "(h.catch.enter (blk handler0)) (call.rt (sym rt_sandbox_tick)) (h.catch.exit) (ret s)) " + "(block handler0 ((err val)) (attrs handler) " + "(= (s2 i64) (l.tc.load (type i64) (sym sandbox))) (ret s2))) " + "(func loops ((again b1)) -> (i64) (attrs (effects read write alloc move hp trap div sync)) " + "(block entry ((again b1)) (= (s i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (c b1) (l.eq s (i 2))) (br c cold loop)) " + "(block loop () (= (s2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (d b1) (l.eq s2 (i 2))) (br d cold go)) " + "(block go () (br again back done)) (block back () (call.rt (sym rt_sandbox_tick)) (jump loop)) " + "(block cold () (ret (i 2))) (block done () (ret (i 0)))))"));
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const h = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "catches"));
+  const l = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "loops"));
+  return (
+    al_truthy(h)
+      ? (
+        al_truthy(l)
+          ? (
+            al_bool((xaAirOptStCountOp(h, "l.tc.load") === 2n)) &&
+            al_bool((xaAirOptStCountOp(l, "l.tc.load") === 2n))
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type. */
+// local
+function xaAirOptStFfiSandboxKeyP(): unknown {
+  return (
+    al_truthy(xaAirOptGvnSandboxKey([[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], null))
+      ? (
+        al_bool((xaAirOptGvnSandboxKey(
+          [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"], [sym("var"), "p"]],
+          null
+        ) === null)) &&
+        (
+          al_bool((xaAirOptGvnSandboxKey([[sym("imm-type"), "i32"], [sym("imm-sym"), "sandbox"]], null) === null)) &&
+          al_bool((xaAirOptGvnSandboxKey([[sym("imm-type"), "i64"], [sym("imm-sym"), "fuel"]], null) === null))
+        )
+      )
+      : null
+  );
+}
+
+/** Check full result binding for valid calls and defensive rejection of malformed guard/arity shapes. */
+// local
+function xaAirOptStMvInlineP(rets: unknown, dests: unknown, guard: unknown, calls: unknown): unknown {
+  const p = xaAirParseStr(("(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (" + rets + ") " + "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) " + "(block lhs () (ret a b" + (al_equal(rets, "val val") ? "" : " v") + ")) " + "(block rhs () (ret b a" + (al_equal(rets, "val val") ? "" : " a") + "))) " + "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) " + "(= (" + dests + ") (call (sym callee) c a b v) " + guard + ") (ret r s))))"));
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptHMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "caller"));
+  return (
+    al_truthy(fn)
+      ? (
+        (xaAirOptStCountOp(fn, "call") === calls)
+          ? ((calls === 1n) ? true : head(xaAirVerifyMod(tail(r))))
+          : null
+      )
+      : null
+  );
+}
+
+/** Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls. */
+// local
+function xaAirOptStFfiMvChecks(): unknown {
+  return [
+    xaAirOptStCheck(xaAirOptStFfiFactsP(), "ffi-rt-facts"),
+    xaAirOptStCheck(xaAirOptStFfiTag0P(), "ffi-bitwise-tag0"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "", 1n), "ffi-guards-clean-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.ge", "", 1n), "ffi-guards-nonnegative"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_sandbox_tick))", 2n), "ffi-guard-call-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2n), "ffi-guard-store-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2n), "ffi-guard-tc-store-diamond"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxAbnormalP(), "ffi-guard-handler-loop"),
+    xaAirOptStCheck(xaAirOptStFfiSandboxKeyP(), "ffi-guard-canonical-key"),
+    xaAirOptStCheck(xaAirOptStMvInlineP("val val", "(r val) (s val)", "", 0n), "inline-two-results"),
+    xaAirOptStCheck(xaAirOptStMvInlineP("val val val", "(r val) (s val) (t0 val)", "", 0n), "inline-three-results"),
+    xaAirOptStCheck(xaAirOptStMvInlineP("val val", "(r val) (s val)", "(attr ret-guard fix)", 1n), "inline-ret-guard-kept"),
+    xaAirOptStCheck(xaAirOptStMvInlineP("val val val", "(r val) (s val)", "", 1n), "inline-arity-mismatch")
+  ];
+}
+
 /** Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels. */
 export function xaAirOptSelftest(): unknown {
   const hSrc = xaAirOptStHSrc();
@@ -1385,7 +1541,13 @@ export function xaAirOptSelftest(): unknown {
     hChecks,
     append(
       lChecks,
-      append(inlineChecks, append(numericChecks, append(edgeChecks, append(cfgChecks, e2eChecks))))
+      append(
+        inlineChecks,
+        append(
+          numericChecks,
+          append(edgeChecks, append(cfgChecks, append(e2eChecks, xaAirOptStFfiMvChecks())))
+        )
+      )
     )
   );
   const fails = xaAirOptStCollectFails(checks, null);

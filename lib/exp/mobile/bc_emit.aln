@@ -221,17 +221,20 @@
       (+ (* tid 65536) ctor-id)))
 
   ;; Emit code loading I_MOB integer v into register dst (LOAD_IMM or LOAD_CONST).
+  ;; Reject synthetic MIR integers outside I_MOB at emit time for parity with AOT.
   (def- emit-int ((st FnEmit) (dst i64) (v i64)) -> EmitRes
-    (let ((st1 (touch-reg st dst)))
-      (if (and (>= v -32768) (<= v 32767))
-        (EmOk (push-word st1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v)))
-        (let* ((pr (intern-const (fnemit-pools st1) (p/AM-CONST-I59) v))
-               (p1 (car pr))
-               (cidx (cdr pr)))
-          (if (>= cidx 65536)
-            (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
-            (EmOk (push-word (make-fnemit p1 (fnemit-words-rev st1) (fnemit-pc st1) (fnemit-max-reg st1))
-                             (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx))))))))
+    (if (not (p/am-i-mob-in-range v))
+      (EmErr (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (str v)))
+      (let ((st1 (touch-reg st dst)))
+        (if (and (>= v -32768) (<= v 32767))
+          (EmOk (push-word st1 (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v)))
+          (let* ((pr (intern-const (fnemit-pools st1) (p/AM-CONST-I59) v))
+                 (p1 (car pr))
+                 (cidx (cdr pr)))
+            (if (>= cidx 65536)
+              (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
+              (EmOk (push-word (make-fnemit p1 (fnemit-words-rev st1) (fnemit-pc st1) (fnemit-max-reg st1))
+                               (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)))))))))
 
   ;; Emit code loading UTF-8 string s into register dst via string table + const pool.
   (def- emit-str ((st FnEmit) (dst i64) (s str)) -> EmitRes

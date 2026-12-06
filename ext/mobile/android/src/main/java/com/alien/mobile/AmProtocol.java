@@ -450,6 +450,9 @@ public final class AmProtocol {
 
     /** Strictly decode UTF-8 bytes, throwing IllegalArgumentException on malformed UTF-8. */
     public static String decodeUtf8Strict(byte[] b, int off, int len) {
+        if (b == null || off < 0 || len < 0 || off > b.length - len) {
+            throw new IllegalArgumentException("Invalid UTF-8 slice");
+        }
         if (len == 0) {
             return "";
         }
