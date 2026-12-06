@@ -10,6 +10,13 @@
 ;;; PROTOCOL_ERROR); and a pushed request with an unsafe method or content was accepted on both sides (Section 8.4:
 ;;; the client MUST reset the promised stream with PROTOCOL_ERROR). "control:" checks keep the neighbouring protocol
 ;;; errors and valid traffic unchanged.
+;;;
+;;; Groups 6-9 hold the round-70 reproducers, which failed on the round-68 fix (commit b2bf17e85): a pushed HEAD lost
+;;; its HEAD flag (a valid response announcing content-length was reset, DATA octets in it were delivered); with
+;;; auto-window off, octets the state machine dropped (DATA above our GOAWAY, on reset or pruned streams, DATA reset
+;;; as a stream error, padding) were never returned, so the connection window drained to zero; a client that sent
+;;; GOAWAY still reserved pushes above its last-stream id and failed on their response HEADERS; and a zero-increment
+;;; WINDOW_UPDATE on a reserved (remote) stream was a stream error instead of a connection PROTOCOL_ERROR.
 
 (import result :as res)
 (import exp.hpack :as hp)
@@ -79,6 +86,45 @@
     ((match (car evs) ((h2/EvWindowUpdate s _) (fx= s sid)) (_ nil)) t)
     (t (has-wu-ev (cdr evs) sid))))
 
+;; True when evs hold an EvPushPromise.
+(def- has-push ((evs (list h2/H2Event))) -> bool
+  (cond
+    ((null evs) nil)
+    ((match (car evs) ((h2/EvPushPromise _ _ _) t) (_ nil)) t)
+    (t (has-push (cdr evs)))))
+
+;; Value of field nm in the first EvHeaders on sid, or "<none>".
+(def- field-on ((evs (list h2/H2Event)) (sid i64) (nm str)) -> str
+  (if (null evs)
+    "<none>"
+    (match (car evs)
+      ((h2/EvHeaders s fs _) (if (fx= s sid) (field-value fs nm) (field-on (cdr evs) sid nm)))
+      (_ (field-on (cdr evs) sid nm)))))
+
+;; Total data octets of the EvData events on sid.
+(def- data-len ((evs (list h2/H2Event)) (sid i64) (acc i64)) -> i64
+  (if (null evs)
+    acc
+    (data-len (cdr evs) sid (match (car evs) ((h2/EvData s d _) (if (fx= s sid) (fx+ acc (len d)) acc)) (_ acc)))))
+
+;; Sum of the WINDOW_UPDATE increments for sid in out.
+(def- wu-sum ((out str) (sid i64)) -> i64
+  (wu-in (frames-of out 0 nil) sid 0))
+
+;; Sum of the WINDOW_UPDATE increments for sid among frames.
+(def- wu-in ((fs (list fr/H2Frame)) (sid i64) (acc i64)) -> i64
+  (if (null fs)
+    acc
+    (wu-in (cdr fs) sid (match (car fs) ((fr/FWindowUpdate s inc) (if (fx= s sid) (fx+ acc inc) acc)) (_ acc)))))
+
+;; Repeats s k times.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
 ;; ---------------------------------------------------------------------------
 ;; HTTP/2 helpers
 ;; ---------------------------------------------------------------------------
@@ -111,12 +157,16 @@
 (def- feed ((c h2/H2Conn) (b str)) -> (values h2/H2Conn (list h2/H2Event) str)
   (h2/h2-conn-feed c b))
 
-;; A server whose handshake (client preface, empty SETTINGS, ACK) is complete.
-(def- srv-with ((st h2/H2Settings)) -> h2/H2Conn
-  (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t st (h2/h2-limits-default))
+;; A server with settings st and limits lim whose handshake (client preface, empty SETTINGS, ACK) is complete.
+(def- srv-lim ((st h2/H2Settings) (lim h2/H2Limits)) -> h2/H2Conn
+  (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t st lim)
     (bind ((s2 h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
           (feed s (cat (fr/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
       s2)))
+
+;; A server with settings st and default limits whose handshake is complete.
+(def- srv-with ((st h2/H2Settings)) -> h2/H2Conn
+  (srv-lim st (h2/h2-limits-default)))
 
 ;; A ready server with default settings.
 (def- srv0 () -> h2/H2Conn
@@ -164,10 +214,14 @@
 ;; 1. Requests racing our GOAWAY (RFC 9113 Section 6.8)
 ;; ---------------------------------------------------------------------------
 
-;; A server that opened streams 1 (POST) and then sent GOAWAY announcing last-stream 1.
-(def- srv-goaway () -> h2/H2Conn
-  (bind ((s1 h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (feed (srv0) (hdrs 1 (post-req) nil))
+;; A server with limits lim that opened stream 1 (POST) and then sent GOAWAY announcing last-stream 1.
+(def- srv-goaway-lim ((lim h2/H2Limits)) -> h2/H2Conn
+  (bind ((s1 h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (feed (srv-lim (h2/h2-settings-default) lim) (hdrs 1 (post-req) nil))
     (car (h2/h2-send-goaway s1 0 ""))))
+
+;; A server that opened stream 1 (POST) and then sent GOAWAY announcing last-stream 1.
+(def- srv-goaway () -> h2/H2Conn
+  (srv-goaway-lim (h2/h2-limits-default)))
 
 ;; Frames on peer streams above our GOAWAY's last-stream id are discarded, never a connection error.
 (def- t-goaway-race ((tl Tally)) -> Tally
@@ -367,6 +421,183 @@
                   (ck "control: a server still pushes a GET" (match get ((res/Ok _) t) ((res/Err _) nil))))))))))))
 
 ;; ---------------------------------------------------------------------------
+;; 6. Round 70: responses to pushed HEAD requests (RFC 9110 Section 9.3.2)
+;; ---------------------------------------------------------------------------
+
+;; A client fed a PUSH_PROMISE for a request with method m on its open stream 1 promising stream 2, then b.
+(def- pushed-reply ((m str) (b str)) -> (values h2/H2Conn (list h2/H2Event) str)
+  (bind ((c1 h2/H2Conn) (_e (list h2/H2Event)) (_o str)) (push-of (req-m m nil))
+    (feed c1 b)))
+
+;; A pushed HEAD keeps its HEAD flag: its response may announce a content-length it does not carry, and DATA octets
+;; in it are a stream PROTOCOL_ERROR; responses to a pushed GET keep their content-length checks.
+(def- t-push-head ((tl Tally)) -> Tally
+  (let ((cl100 (list (cons ":status" "200") (cons "content-length" "100")))
+        (ok200 (list (cons ":status" "200"))))
+    (bind ((c1 h2/H2Conn) (e1 (list h2/H2Event)) (o1 str)) (pushed-reply "HEAD" (hdrs 2 cl100 t))
+      (bind ((c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str))
+            (pushed-reply "HEAD" (cat (hdrs 2 ok200 nil) (fr/h2-encode-data 2 "illegal-body" t)))
+        (bind ((c3 h2/H2Conn) (_e3 (list h2/H2Event)) (o3 str)) (pushed-reply "HEAD" (cat (hdrs 2 cl100 nil) (fr/h2-encode-data 2 "" t)))
+          (bind ((_c4 h2/H2Conn) (_e4 (list h2/H2Event)) (o4 str)) (pushed-reply "GET" (hdrs 2 cl100 t))
+            (bind ((_c5 h2/H2Conn) (e5 (list h2/H2Event)) (o5 str))
+                  (pushed-reply "GET" (cat (hdrs 2 ok200 nil) (fr/h2-encode-data 2 "body" t)))
+              (->> tl
+                (ck "repro: a pushed HEAD response with content-length and END_STREAM is accepted"
+                    (and (not (h2/h2-conn-closed c1)) (equal (status-on e1 2) "200") (fx= (rst-code o1 2) -1)
+                         (fx= (h2/h2-stream-state c1 2) 6)))
+                (ck "repro: DATA octets in a pushed HEAD response are a stream PROTOCOL_ERROR"
+                    (and (not (h2/h2-conn-closed c2)) (fx= (rst-code o2 2) 1) (equal (data-on e2 2) "<none>")))
+                (ck "repro: a pushed HEAD response announcing content-length may end with an empty DATA frame"
+                    (and (not (h2/h2-conn-closed c3)) (fx= (rst-code o3 2) -1) (fx= (h2/h2-stream-state c3 2) 6)))
+                (ck "control: a pushed GET response that ends before its content-length is still reset" (fx= (rst-code o4 2) 1))
+                (ck "control: a pushed GET response still delivers its DATA"
+                    (and (fx= (rst-code o5 2) -1) (equal (data-on e5 2) "body")))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Round 70: with auto-window off, octets the application never receives are still returned
+;; ---------------------------------------------------------------------------
+
+;; Limits with auto-window off (the application returns the data it consumes with h2-conn-consume).
+(def- manual () -> h2/H2Limits
+  (h2/h2limits-with-auto-window (h2/h2-limits-default) nil))
+
+;; A ready server with default settings and auto-window off.
+(def- srv-manual () -> h2/H2Conn
+  (srv-lim (h2/h2-settings-default) (manual)))
+
+;; DATA frames on sid carrying n octets in pieces of at most 16,384 (no END_STREAM).
+(def- data-run ((sid i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (let ((k (if (fx> n 16384) 16384 n)))
+      (data-run sid (fx- n k) (cons (fr/h2-encode-data sid (rep "z" k) nil) acc)))))
+
+;; k DATA frames on sid each carrying data d and 255 octets of padding (258 flow-controlled octets per frame).
+(def- padded-run ((sid i64) (d str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0) (bytes-concat (reverse acc)) (padded-run sid d (fx- k 1) (cons (fr/h2-encode-data-padded sid d nil 255) acc))))
+
+;; DATA dropped above our GOAWAY, on a stream we reset or on a pruned tombstone is returned to the connection window
+;; (batched at half the window, like auto-window), so the streams we still serve keep receiving.
+(def- t-manual-discard ((tl Tally)) -> Tally
+  (bind ((s1 h2/H2Conn) (_e1 (list h2/H2Event)) (o1 str)) (feed (srv-goaway-lim (manual)) (cat (hdrs 3 (post-req) nil) (data-run 3 65535 nil)))
+    (bind ((s2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str)) (feed s1 (fr/h2-encode-data 1 (rep "z" 16384) nil))
+      (bind ((r0 h2/H2Conn) (_e3 (list h2/H2Event)) (_o3 str)) (feed (srv-manual) (hdrs 1 (post-req) nil))
+        (bind ((r1 h2/H2Conn) (_e4 (list h2/H2Event)) (o4 str)) (feed (car (h2/h2-send-rst-stream r0 1 8)) (data-run 1 32768 nil))
+          (bind ((p0 h2/H2Conn) (_e5 (list h2/H2Event)) (_o5 str))
+                (feed (srv-lim (h2/h2settings-with-max-concurrent-streams (h2/h2-settings-default) 1000) (manual)) (opens 1 257 nil))
+            (bind ((p1 h2/H2Conn) (_e6 (list h2/H2Event)) (o6 str)) (feed (srv-resets p0 1 257) (data-run 513 32768 nil))
+              (bind ((m1 h2/H2Conn) (e7 (list h2/H2Event)) (o7 str)) (feed (srv-manual) (cat (hdrs 1 (post-req) nil) (data-run 1 32768 nil)))
+                (->> tl
+                  (ck "repro: with auto-window off, DATA discarded above our GOAWAY is returned to the connection window"
+                      (and (not (h2/h2-conn-closed s1)) (fx= (wu-sum o1 0) 65535) (fx= (h2/h2-conn-recv-window s1) 65535)))
+                  (ck "repro: stream 1 still receives DATA after 65,535 discarded octets (no FLOW_CONTROL_ERROR)"
+                      (and (not (h2/h2-conn-closed s2)) (fx= (goaway-code o2) -1) (fx= (data-len e2 1 0) 16384)
+                           (fx= (wu-sum o2 0) 0)))
+                  (ck "control: delivered DATA is still left to h2-conn-consume (no WINDOW_UPDATE)"
+                      (and (fx= (data-len e7 1 0) 32768) (equal o7 "") (fx= (h2/h2-conn-recv-window m1) (fx- 65535 32768))
+                           (fx= (h2/h2-recv-window m1 1) (fx- 65535 32768))))
+                  (ck "repro: with auto-window off, DATA on a stream we reset is returned to the connection window"
+                      (and (not (h2/h2-conn-closed r1)) (fx= (wu-sum o4 0) 32768) (fx= (h2/h2-conn-recv-window r1) 65535)))
+                  (ck "repro: with auto-window off, DATA on a pruned reset stream is returned to the connection window"
+                      (and (not (h2/h2-conn-closed p1)) (fx= (wu-sum o6 0) 32768) (fx= (h2/h2-conn-recv-window p1) 65535))))))))))))
+
+;; DATA reset as a stream error never reaches the application, so its octets are returned with the next batch (here
+;; completed by the application consuming stream 3); padding is returned to the connection and stream windows.
+(def- t-manual-dropped ((tl Tally)) -> Tally
+  (let ((cl5 (append (post-req) (list (cons "content-length" "5")))))
+    (bind ((d1 h2/H2Conn) (_e1 (list h2/H2Event)) (o1 str))
+          (feed (srv-manual) (cat (hdrs 1 (get-req) t) (hdrs 3 (post-req) nil) (data-run 1 16384 nil) (data-run 3 16384 nil)))
+      (bind ((x1 h2/H2Conn) (_e2 (list h2/H2Event)) (o2 str))
+            (feed (srv-manual) (cat (hdrs 1 cl5 nil) (hdrs 3 (post-req) nil) (data-run 1 16384 nil) (data-run 3 16384 nil)))
+        (bind ((pd h2/H2Conn) (ep (list h2/H2Event)) (op str)) (feed (srv-manual) (cat (hdrs 1 (post-req) nil) (padded-run 1 "ab" 130 nil)))
+          (let ((rd (h2/h2-conn-consume d1 3 16384))
+                (rx (h2/h2-conn-consume x1 3 16384)))
+            (->> tl
+              (ck "repro: DATA reset on a half-closed (remote) stream is returned to the connection window"
+                  (and (fx= (rst-code o1 1) 5) (fx= (wu-sum (cdr rd) 0) 32768) (fx= (h2/h2-conn-recv-window (car rd)) 65535)))
+              (ck "repro: DATA reset for exceeding content-length is returned to the connection window"
+                  (and (fx= (rst-code o2 1) 1) (fx= (wu-sum (cdr rx) 0) 32768) (fx= (h2/h2-conn-recv-window (car rx)) 65535)))
+              (ck "repro: padding of delivered DATA is returned to the connection and stream windows"
+                  (and (not (h2/h2-conn-closed pd)) (fx= (wu-sum op 0) 32768) (fx= (wu-sum op 1) 32768)
+                       (fx= (h2/h2-conn-recv-window pd) 64763) (fx= (h2/h2-recv-window pd 1) 64763)))
+              (ck "control: the data octets of padded frames are delivered for the application to consume"
+                  (fx= (data-len ep 1 0) 260)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Round 70: PUSH_PROMISE racing our GOAWAY (RFC 9113 Section 6.8)
+;; ---------------------------------------------------------------------------
+
+;; A push-enabled client with a GET on stream 1 that then sent GOAWAY (last-stream 0: no push processed yet).
+(def- cli-goaway () -> h2/H2Conn
+  (car (h2/h2-send-goaway (get-on (cli-push) 1) 0 "")))
+
+;; A client that sent GOAWAY ignores pushes above its last-stream id and their response frames without reserving
+;; them; pushes at or below that id and protocol errors are unchanged.
+(def- t-push-goaway ((tl Tally)) -> Tally
+  (let ((ok200 (list (cons ":status" "200"))))
+    (bind ((c1 h2/H2Conn) (e1 (list h2/H2Event)) (o1 str)) (feed (cli-goaway) (push-frame 1 2 "/late.css"))
+      (bind ((c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str)) (feed c1 (cat (hdrs 2 ok200 nil) (fr/h2-encode-data 2 "late" t)))
+        (bind ((c3 h2/H2Conn) (_e3 (list h2/H2Event)) (_o3 str)) (feed (get-on (cli-push) 1) (push-frame 1 2 "/early.css"))
+          (bind ((c5 h2/H2Conn) (e5 (list h2/H2Event)) (_o5 str))
+                (feed (car (h2/h2-send-goaway c3 0 "")) (cat (hdrs 2 ok200 nil) (fr/h2-encode-data 2 "early" t)))
+            (bind ((_c6 h2/H2Conn) (e6 (list h2/H2Event)) (o6 str)) (feed (cli-goaway) (push-frame 1 3 "/odd"))
+              (bind ((_c7 h2/H2Conn) (e7 (list h2/H2Event)) (o7 str)) (feed (get-on (cli-push) 1) (hdrs 2 ok200 t))
+                (->> tl
+                  (ck "repro: a PUSH_PROMISE above our GOAWAY's last-stream id is ignored, not reserved"
+                      (and (not (h2/h2-conn-closed c1)) (not (has-push e1)) (fx= (h2/h2-stream-state c1 2) 0)
+                           (fx= (h2/h2-conn-last-peer-stream c1) 0) (equal o1 "")))
+                  (ck "repro: the ignored push's response HEADERS and DATA are discarded, not a connection error"
+                      (and (not (h2/h2-conn-closed c2)) (fx= (conn-err e2) -1) (fx= (goaway-code o2) -1)
+                           (equal (data-on e2 2) "<none>")))
+                  (ck "control: a push reserved before our GOAWAY (last-stream 2) is still answered"
+                      (and (not (h2/h2-conn-closed c5)) (equal (data-on e5 2) "early")))
+                  (ck "control: an odd promised id after our GOAWAY is still a PROTOCOL_ERROR"
+                      (and (fx= (conn-err e6) 1) (fx= (goaway-code o6) 1)))
+                  (ck "control: HEADERS on an idle pushed stream without our GOAWAY is still a PROTOCOL_ERROR"
+                      (and (fx= (conn-err e7) 1) (fx= (goaway-code o7) 1))))))))))))
+
+;; The ignored push block is still decoded: a response indexing the table entries it inserted decodes.
+(def- t-push-goaway-hpack ((tl Tally)) -> Tally
+  (bind ((enc1 hp/HpackEncoder) (pb str))
+        (hp/hpack-encode (hp/hpack-encoder-new)
+                         (hp/hpack-pairs-to-fields (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/b")
+                                                         (cons ":authority" "example.com") (cons "x-push-tag" "v2"))))
+    (bind ((_enc2 hp/HpackEncoder) (rb str))
+          (hp/hpack-encode enc1 (hp/hpack-pairs-to-fields (list (cons ":status" "200") (cons "x-push-tag" "v2"))))
+      (bind ((c1 h2/H2Conn) (e1 (list h2/H2Event)) (_o1 str))
+            (feed (cli-goaway) (cat (fr/h2-encode-push-promise 1 2 pb t) (fr/h2-encode-headers 1 rb t t -1 16 nil)))
+        (->> tl
+          (ck "control: a response indexing the ignored push block's table entries still decodes"
+              (and (not (h2/h2-conn-closed c1)) (equal (status-on e1 1) "200") (equal (field-on e1 1 "x-push-tag") "v2"))))))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Round 70: zero-increment WINDOW_UPDATE on a reserved (remote) stream (RFC 9113 Section 5.1)
+;; ---------------------------------------------------------------------------
+
+;; A WINDOW_UPDATE on sid with a zero increment (the codec reports it as a stream error).
+(def- wu-zero ((sid i64)) -> str
+  (cat (fr/h2-frame-header 4 8 0 sid) (bytes-u32 0)))
+
+;; Any WINDOW_UPDATE on a reserved (remote) stream is a connection PROTOCOL_ERROR, a zero increment included; a zero
+;; increment on a reserved (local) or open stream stays a stream error.
+(def- t-reserved-wu-zero ((tl Tally)) -> Tally
+  (bind ((c1 h2/H2Conn) (_e1 (list h2/H2Event)) (_o1 str)) (feed (get-on (cli-push) 1) (push-frame 1 2 "/r0.css"))
+    (bind ((c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str)) (feed c1 (wu-zero 2))
+      (bind ((s0 h2/H2Conn) (_e0 (list h2/H2Event)) (_o0 str))
+            (feed (srv0) (cat (fr/h2-encode-settings (list (cons 2 1))) (hdrs 1 (get-req) t)))
+        (let ((s1 (sent (h2/h2-send-push-promise s0 1 2 (hp/hpack-pairs-to-fields (push-req "/s0.js"))))))
+          (bind ((s2 h2/H2Conn) (_e3 (list h2/H2Event)) (o3 str)) (feed s1 (wu-zero 2))
+            (bind ((s4 h2/H2Conn) (_e4 (list h2/H2Event)) (o4 str)) (feed (srv0) (cat (hdrs 1 (post-req) nil) (wu-zero 1)))
+              (->> tl
+                (ck "control: the pushed stream is reserved (remote) before the WINDOW_UPDATE" (fx= (h2/h2-stream-state c1 2) 2))
+                (ck "repro: a zero-increment WINDOW_UPDATE on a reserved (remote) stream is a connection PROTOCOL_ERROR"
+                    (and (h2/h2-conn-closed c2) (fx= (conn-err e2) 1) (fx= (goaway-code o2) 1)))
+                (ck "control: a zero-increment WINDOW_UPDATE on a reserved (local) stream is a stream error"
+                    (and (not (h2/h2-conn-closed s2)) (fx= (rst-code o3 2) 1)))
+                (ck "control: a zero-increment WINDOW_UPDATE on an open stream is a stream error"
+                    (and (not (h2/h2-conn-closed s4)) (fx= (rst-code o4 1) 1)))))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -388,7 +619,13 @@
               (t-pruned-headers)
               (t-pruned-controls)
               (t-reserved-window)
-              (t-push-safe))))
+              (t-push-safe)
+              (t-push-head)
+              (t-manual-discard)
+              (t-manual-dropped)
+              (t-push-goaway)
+              (t-push-goaway-hpack)
+              (t-reserved-wu-zero))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "exp_h2_ws_r68_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
