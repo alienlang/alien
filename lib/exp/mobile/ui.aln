@@ -589,10 +589,12 @@
   (def vnode-get-str ((n VNode) (pid i64)) -> str
     (find-prop-str (VNode-props-str n) pid))
 
-  ;; Return PROP_FIELD_ID for TEXT_FIELD nodes, or 0 for all other kinds.
+  ;; Return PROP_FIELD_ID for TEXT_FIELD nodes as its u32 field identity (a raw -2^31..-1 is the same u32 bits,
+  ;; as am_rt_mk_vnode reads it), or 0 for all other kinds.
   (def vnode-get-field-id ((n VNode)) -> i64
     (if (= (VNode-kind n) (p/AM-VIEW-TEXT-FIELD))
-      (vnode-get-i32 n (p/AM-PROP-FIELD-ID))
+      (let ((v (vnode-get-i32 n (p/AM-PROP-FIELD-ID))))
+        (if (and (< v 0) (>= v -2147483648)) (+ v 4294967296) v))
       0))
 
   ;; Return list-id for LAZY_LIST nodes, or 0 for all other kinds.
