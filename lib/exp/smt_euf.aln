@@ -1,0 +1,262 @@
+;;; Persistent ground congruence closure. Snapshots share the hash-consed term DAG,
+;;; union-find and proof forest. Proof replay shrinks a conflict to a subset-minimal core.
+(module exp.smt_euf
+  (import result :as r)
+  (export Euf EufAnswer EufModel EufConflict euf-new euf-const euf-app euf-last euf-count
+    euf-assert-eq euf-assert-neq euf-post-eq euf-post-neq euf-push euf-pop euf-check)
+
+  ;; Terms are topologically ordered, with exact (case-sensitive) function names.
+  (struct Term (name str) (args (list i64)))
+
+  ;; Union by size keeps proof paths short. Every link has an explanation of its own.
+  (struct Root (parent i64) (size i64) (proof i64))
+
+  ;; A ground equality or disequality retains its signed SAT premise (or caller's proof label).
+  (struct Premise (a i64) (b i64) (reason i64))
+
+  ;; An explanation DAG stores asserted edges and shares the premises of congruence edges.
+  (data Proof (Assumed (edge Premise)) (Joined (a i64) (b i64)))
+
+  ;; Roots and explanations are immutable together so saved checkpoints remain valid.
+  (struct Forest (roots (pvec Root)) (proofs (pvec Proof)))
+
+  ;; All fields are sealed so indexing is performed only on validated term IDs.
+  (struct Euf (capacity i64) (terms (pvec Term)) (keys (map str i64))
+    (identity (pvec Root)) (forest Forest) (neqs (list Premise)) (premises i64) (recent i64) (weight i64))
+
+  ;; Representatives are indexed by term ID; cores consist of signed assertion labels.
+  (data EufAnswer (EufModel (classes (vec int))) (EufConflict (premises (list int))))
+
+  ;; Rejects wide or oversized capacities before constructing any indexed storage.
+  (def euf-new ((capacity int)) -> (r/Result Euf str)
+    (if (and (fixnump capacity) (>= capacity 0) (<= capacity 16384))
+      (r/Ok (make-euf (fx+ capacity 0) (pvec-empty) (map) (pvec-empty)
+        (make-forest (pvec-empty) (pvec-empty)) nil 0 -1 0))
+      (r/Err "EUF: invalid capacity")))
+
+  ;; Reports the result of the previous successful interning request, or -1 initially.
+  (def euf-last ((e Euf)) -> int (euf-recent e))
+
+  ;; Reports unique terms, not the number of interning requests.
+  (def euf-count ((e Euf)) -> int (pvec-len (euf-terms e)))
+
+  ;; The immutable state value itself is a backtracking checkpoint.
+  (def euf-push ((e Euf)) -> Euf e)
+
+  ;; Restores declarations and premises, without mutating prospective sibling branches.
+  (def euf-pop ((checkpoint Euf)) -> Euf checkpoint)
+
+  ;; Narrows an exact integer only after checking the runtime representation.
+  (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Checks validity before reading a term-indexed collection.
+  (def- id? ((e Euf) (id int)) -> bool
+    (and (fixnump id) (>= id 0) (< id (pvec-len (euf-terms e)))))
+
+  ;; Validates source argument lists and bounds individual signature construction.
+  (def- arguments ((e Euf) (xs (list int)) (left i64) (out (list i64))) -> (r/Result (list i64) str)
+    (cond ((null xs) (r/Ok (reverse out)))
+      ((or (not (pairp xs)) (fx= left 0)) (r/Err "EUF: invalid argument list"))
+      (t (let ((x (car xs)))
+           (if (and (fixnump x) (id? e x)) (arguments e (cdr xs) (fx- left 1) (cons x out))
+             (r/Err "EUF: invalid argument ID"))))))
+
+  ;; Length prefix and separators give an injective key even for arbitrary names.
+  (def- key-head ((name str)) -> str (cat (str (len name)) ":" name))
+
+  ;; Interning uses original IDs; closure uses the current root IDs instead.
+  (def- key-args ((xs (list i64)) (s str)) -> str
+    (if (null xs) s (key-args (cdr xs) (cat s ":" (str (car xs))))))
+
+  ;; Interprets an empty argument list as a constant and shares duplicate terms.
+  (def euf-app ((e Euf) (name str) (xs (list int))) -> (r/Result Euf str)
+    (if (or (fx= (len name) 0) (fx> (len name) 256)) (r/Err "EUF: invalid symbol length")
+      (match (arguments e xs 64 nil)
+        ((r/Err why) (r/Err why))
+        ((r/Ok args)
+         (let* ((key (key-args args (key-head name))) (old (get-or (euf-keys e) key -1))
+                (n (pvec-len (euf-terms e))) (w (fx+ (euf-weight e) (fx+ 1 (len args)))))
+           (cond
+             ((fx>= old 0) (r/Ok (make-euf (euf-capacity e) (euf-terms e) (euf-keys e)
+                (euf-identity e) (euf-forest e) (euf-neqs e) (euf-premises e) old (euf-weight e))))
+             ((or (fx>= n (euf-capacity e)) (fx> w 131072)) (r/Err "EUF: term limit"))
+             (t (let* ((root (make-root n 1 -1)) (f (euf-forest e))
+                       (forest (make-forest (pvec-push (forest-roots f) root) (forest-proofs f))))
+                  (r/Ok (make-euf (euf-capacity e) (pvec-push (euf-terms e) (make-term name args))
+                    (put (euf-keys e) key n) (pvec-push (euf-identity e) root) forest
+                    (euf-neqs e) (euf-premises e) n w))))))))))
+
+  ;; Interns the nullary case without leaving a separate symbol namespace.
+  (def euf-const ((e Euf) (name str)) -> (r/Result Euf str) (euf-app e name nil))
+
+  ;; Finds a representative without changing a saved snapshot.
+  (def- root-of ((p (pvec Root)) (i i64)) -> i64
+    (let ((j (root-parent (pvec-ref p i)))) (if (fx= i j) i (root-of p j))))
+
+  ;; Links the smaller tree to the larger; the same proof works in either orientation.
+  (def- link-roots ((p (pvec Root)) (a i64) (b i64) (why i64)) -> (pvec Root)
+    (let ((sa (root-size (pvec-ref p a))) (sb (root-size (pvec-ref p b))))
+      (if (fx< sa sb) (link-roots p b a why)
+        (pvec-set (pvec-set p b (make-root a sb why)) a (make-root a (fx+ sa sb) -1)))))
+
+  ;; Explanation index -1 denotes reflexivity (no premises).
+  (def- join-proof ((ps (pvec Proof)) (a i64) (b i64)) -> (pair (pvec Proof) i64)
+    (cond ((fx< a 0) (cons ps b)) ((or (fx< b 0) (fx= a b)) (cons ps a))
+      (t (cons (pvec-push ps (Joined a b)) (pvec-len ps)))))
+
+  ;; Collects the proofs for a path, stopping at a shared suffix instead of re-proving it.
+  (def- path-proof ((p (pvec Root)) (a i64) (b i64) (why (pair (pvec Proof) i64))) -> (pair (pvec Proof) i64)
+    (if (fx= a b) why
+      (let* ((x (pvec-ref p a)) (y (pvec-ref p b)) (na (root-parent x)) (nb (root-parent y)))
+        (cond
+          ((and (fx= a na) (fx= b nb)) why)
+          ((or (fx= b nb) (and (fx< (root-size x) (root-size y)) (not (fx= a na))))
+           (path-proof p na b (join-proof (car why) (cdr why) (root-proof x))))
+          (t (path-proof p a nb (join-proof (car why) (cdr why) (root-proof y))))))))
+
+  ;; An asserted edge proves the endpoints; their existing paths lift it to a root equality.
+  (def- assert-union ((f Forest) (x Premise)) -> Forest
+    (let* ((p (forest-roots f)) (a (root-of p (premise-a x))) (b (root-of p (premise-b x))))
+      (if (fx= a b) f
+        (let* ((ps (forest-proofs f)) (first (cons (pvec-push ps (Assumed x)) (pvec-len ps)))
+               (why (path-proof p (premise-a x) (premise-b x) first)))
+          (make-forest (link-roots p a b (cdr why)) (car why))))))
+
+  ;; Validates signed reasons and preflights cumulative premise/proof storage.
+  (def- assert-relation ((e Euf) (a int) (b int) (reason int) (eq? bool)) -> (r/Result Euf str)
+    (let ((f (euf-forest e)))
+      (cond
+        ((not (and (id? e a) (id? e b) (fixnump reason) (not (= reason 0)))) (r/Err "EUF: invalid premise"))
+        ((or (fx>= (euf-premises e) 16384) (fx> (fx+ 32 (pvec-len (forest-proofs f))) 262144)) (r/Err "EUF: premise limit"))
+        (t (let ((pr (make-premise (ix a) (ix b) (ix reason))))
+             (r/Ok (make-euf (euf-capacity e) (euf-terms e) (euf-keys e) (euf-identity e)
+               (if eq? (assert-union f pr) f) (if eq? (euf-neqs e) (cons pr (euf-neqs e)))
+               (fx+ (euf-premises e) 1) (euf-recent e) (euf-weight e))))))))
+
+  ;; Adds an equality immediately; induced congruences are materialized by euf-check.
+  (def euf-post-eq ((e Euf) (a int) (b int) (reason int)) -> (r/Result Euf str)
+    (assert-relation e a b reason t))
+
+  ;; Batches a disequality for conflict detection when the closure reaches a fixed point.
+  (def euf-post-neq ((e Euf) (a int) (b int) (reason int)) -> (r/Result Euf str)
+    (assert-relation e a b reason nil))
+
+  ;; Canonicalizes each child against the current partition.
+  (def- signature ((p (pvec Root)) (xs (list i64)) (s str)) -> str
+    (if (null xs) s (signature p (cdr xs) (cat s ":" (str (root-of p (car xs)))))))
+
+  ;; A matching signature is explained by the equality of every corresponding child pair.
+  (def- congruence ((p (pvec Root)) (xs (list i64)) (ys (list i64))
+                    (why (pair (pvec Proof) i64))) -> (pair (pvec Proof) i64)
+    (if (null xs) why (congruence p (cdr xs) (cdr ys) (path-proof p (car xs) (car ys) why))))
+
+  ;; Stores a reason for a newly induced equality, unless merely replaying a candidate core.
+  (def- congruent-union ((ts (pvec Term)) (f Forest) (i i64) (j i64) (a i64) (b i64) (proof? bool)) -> Forest
+    (let* ((p (forest-roots f)) (first (cons (forest-proofs f) -1))
+           (pr (if proof? (congruence p (term-args (pvec-ref ts i)) (term-args (pvec-ref ts j)) first) first))
+           (why (if proof? (path-proof p i j pr) pr)))
+      (make-forest (link-roots p a b (cdr why)) (car why))))
+
+  ;; Stale signature entries are safe: roots only merge. A fresh pass finds any missed matches.
+  (def- sweep ((ts (pvec Term)) (f Forest) (seen (map str i64)) (i i64) (changed bool) (proof? bool))
+             -> (r/Result (pair Forest bool) str)
+    (if (fx= i (pvec-len ts)) (r/Ok (cons f changed))
+      (let* ((node (pvec-ref ts i)) (args (term-args node)) (p (forest-roots f)))
+        (if (null args) (sweep ts f seen (fx+ i 1) changed proof?)
+          (let* ((key (signature p args (key-head (term-name node)))) (j (get-or seen key -1)))
+            (if (fx< j 0) (sweep ts f (put seen key i) (fx+ i 1) changed proof?)
+              (let ((a (root-of p i)) (b (root-of p j)))
+                (cond
+                  ((fx= a b) (sweep ts f seen (fx+ i 1) changed proof?))
+                  ((and proof? (fx> (fx+ (pvec-len (forest-proofs f)) (fx* 32 (fx+ (len args) 1))) 262144))
+                   (r/Err "EUF: proof storage limit"))
+                  (t (sweep ts (congruent-union ts f i j a b proof?) seen (fx+ i 1) t proof?))))))))))
+
+  ;; Charges the full signature footprint before each closure pass, including explanation replays.
+  (def- close ((e Euf) (f Forest) (fuel i64) (proof? bool)) -> (r/Result (pair Forest i64) str)
+    (if (fx< fuel (euf-weight e)) (r/Err "EUF: closure work limit")
+      (match (sweep (euf-terms e) f (map) 0 nil proof?)
+        ((r/Err why) (r/Err why))
+        ((r/Ok next) (let ((left (fx- fuel (euf-weight e))))
+          (if (cdr next) (close e (car next) left proof?) (r/Ok (cons (car next) left))))))))
+
+  ;; Returns the first failed disequality without scanning the full list after a hit.
+  (def- contradicted ((p (pvec Root)) (xs (list Premise))) -> (list Premise)
+    (cond ((null xs) nil)
+      ((fx= (root-of p (premise-a (car xs))) (root-of p (premise-b (car xs)))) xs)
+      (t (contradicted p (cdr xs)))))
+
+  ;; Traverses each reachable explanation once, yielding just the asserted equality premises.
+  (def- antecedents ((ps (pvec Proof)) (todo (list i64)) (seen (map i64 bool)) (out (list Premise))) -> (list Premise)
+    (if (null todo) out
+      (let ((i (car todo)))
+        (if (or (fx< i 0) (has seen i)) (antecedents ps (cdr todo) seen out)
+          (let ((next (put seen i t)))
+            (match (pvec-ref ps i)
+              ((Assumed premise) (antecedents ps (cdr todo) next (cons premise out)))
+              ((Joined a b) (antecedents ps (cons a (cons b (cdr todo))) next out))))))))
+
+  ;; Rebuilds a forest with just the candidate antecedents, excluding the one being tested.
+  (def- replay ((p (pvec Root)) (xs (list Premise))) -> (pvec Root)
+    (if (null xs) p
+      (let* ((x (car xs)) (a (root-of p (premise-a x))) (b (root-of p (premise-b x))))
+        (replay (if (fx= a b) p (link-roots p a b -1)) (cdr xs)))))
+
+  ;; Deletion is monotone; a premise found essential once stays essential in later subsets.
+  (def- minimize ((e Euf) (p (pvec Root)) (bad Premise) (keep (list Premise)) (todo (list Premise))
+                   (fuel i64) (out (list int))) -> (r/Result EufAnswer str)
+    (if (null todo)
+      (match (close e (make-forest (replay p keep) (pvec-empty)) fuel nil)
+        ((r/Err why) (r/Err why))
+        ((r/Ok got) (let ((roots (forest-roots (car got))))
+          (if (fx= (root-of roots (premise-a bad)) (root-of roots (premise-b bad)))
+            (r/Ok (EufConflict out)) (r/Err "EUF: proof replay failed")))))
+      (let ((cost (fx+ (len keep) (len todo))))
+        (if (fx< fuel cost) (r/Err "EUF: explanation work limit")
+          (match (close e (make-forest (replay (replay p keep) (cdr todo)) (pvec-empty)) (fx- fuel cost) nil)
+            ((r/Err why) (r/Err why))
+            ((r/Ok got)
+             (let ((roots (forest-roots (car got))))
+               (if (fx= (root-of roots (premise-a bad)) (root-of roots (premise-b bad)))
+                 (minimize e p bad keep (cdr todo) (cdr got) out)
+                 (minimize e p bad (cons (car todo) keep) (cdr todo) (cdr got) (cons (premise-reason (car todo)) out))))))))))
+
+  ;; Enumerates the final domain values in term-ID order.
+  (def- classes ((p (pvec Root)) (i i64) (out (!vec int))) -> (!vec int)
+    (if (fx= i (len out)) out (classes p (fx+ i 1) (put out i (root-of p i)))))
+
+  ;; Checks a closed forest and replays the necessary premises on conflict.
+  (def- answer ((e Euf) (f Forest) (fuel i64)) -> (r/Result EufAnswer str)
+    (let* ((p (forest-roots f)) (bad (contradicted p (euf-neqs e))))
+      (if (null bad) (r/Ok (EufModel (classes p 0 (vec-make (pvec-len p) 0))))
+        (let* ((x (car bad)) (why (path-proof p (premise-a x) (premise-b x) (cons (forest-proofs f) -1)))
+               (needed (antecedents (car why) (list (cdr why)) (map) nil)))
+          (minimize e (euf-identity e) x nil needed fuel (list (premise-reason x)))))))
+
+  ;; Decides all posted premises without materializing a separate public snapshot.
+  (def euf-check ((e Euf)) -> (r/Result EufAnswer str)
+    (match (close e (euf-forest e) 12000000 t)
+      ((r/Err why) (r/Err why)) ((r/Ok got) (answer e (car got) (cdr got)))))
+
+  ;; Closes an assertion and saves its saturating merges for subsequent incremental assertions.
+  (def- checked-state ((posted (r/Result Euf str))) -> (r/Result (pair Euf EufAnswer) str)
+    (match posted
+      ((r/Err why) (r/Err why))
+      ((r/Ok e)
+       (match (close e (euf-forest e) 12000000 t)
+         ((r/Err why) (r/Err why))
+         ((r/Ok got)
+          (match (answer e (car got) (cdr got))
+            ((r/Err why) (r/Err why))
+            ((r/Ok out)
+             (r/Ok (cons (make-euf (euf-capacity e) (euf-terms e) (euf-keys e) (euf-identity e)
+               (car got) (euf-neqs e) (euf-premises e) (euf-recent e) (euf-weight e)) out)))))))))
+
+  ;; Asserts equality incrementally, immediately detecting any resulting disequality conflict.
+  (def euf-assert-eq ((e Euf) (a int) (b int) (reason int)) -> (r/Result (pair Euf EufAnswer) str)
+    (checked-state (euf-post-eq e a b reason)))
+
+  ;; Asserts disequality incrementally, immediately explaining any already implied equality.
+  (def euf-assert-neq ((e Euf) (a int) (b int) (reason int)) -> (r/Result (pair Euf EufAnswer) str)
+    (checked-state (euf-post-neq e a b reason)))
+)
