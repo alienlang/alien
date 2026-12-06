@@ -89,7 +89,8 @@
 
   ;; SQLSTATE for an error message.
   (def- sqlstate ((e str)) -> str
-    (cond ((fx>= (string-find e "aborted:" 0) 0) "40001") ((fx>= (string-find e "in doubt" 0) 0) "40003")
+    (cond ((or (string-eq-at e 0 "40001:") (fx>= (string-find e "aborted:" 0) 0)) "40001")
+          ((fx>= (string-find e "in doubt" 0) 0) "40003")
           ((fx>= (string-find e "current transaction is aborted" 0) 0) "25P02")
           ((fx>= (string-find e "does not exist" 0) 0) "42P01") ((fx>= (string-find e "unsupported" 0) 0) "0A000")
           ((fx= (string-find e "LIMIT must not be negative" 0) 0) "2201W")
@@ -176,13 +177,16 @@
   ;; True when a statement returns rows.
   (def- rowish-p ((sql str)) -> bool (let ((w (ds/dist-sql-lead-word sql))) (or (equal w "select") (equal w "show"))))
 
-  ;; Describe a statement: ParameterDescription, then a RowDescription computed with NULL parameters.
+  ;; Describe ranking statically before Bind; the legacy fallback uses NULL placeholders.
   (def- describe-stmt ((c PgC) (name str)) -> (pair PgC bool) (!actors !io)
     (let* ((p (get-or (pgc-stmts c) name nil)) (sql (if (null p) "" (pstmt-sql p))) (n (se/sql-w7-param-count sql))
-           (c1 (emit c (msg "t" (cat (be16 n) (bytes-concat (desc-oids (if (null p) nil (pstmt-oids p)) n nil)))))))
+           (c1 (emit c (msg "t" (cat (be16 n) (bytes-concat (desc-oids (if (null p) nil (pstmt-oids p)) n nil))))))
+           (rank (ds/dist-sql-rank-description (pgc-s c) sql)))
       (cond ((null p) (cons (emit c (err-msg "prepared statement does not exist")) nil))
             ((not (equal (ds/dist-sql-admin-col sql) "")) (cons (emit c1 (row-desc (list (ds/dist-sql-admin-col sql)) (list 20) nil)) t))
             ((not (rowish-p sql)) (cons (emit c1 (msg "n" "")) t))
+            ((not (null rank)) (cons (emit (pgc-with-stmts c1 (put (pgc-stmts c1) name (pstmt-with-desc p (ds/distresult-oids rank))))
+                 (row-desc (ds/distresult-cols rank) (ds/distresult-oids rank) nil)) t))
             (t (match (se/sql-w7-inline-params sql (nulls n nil))
                  ((res/Err e) (cons (emit c1 (err-msg e)) nil))
                  ((res/Ok q) (match (cdr (ds/dist-sql-exec (pgc-s c) q))
@@ -243,14 +247,19 @@
       (let ((chunk (net/acr-tcp-read-opt fd 65536 600000)))
         (if (or (null chunk) (fx= (len chunk) 0)) nil (fill fd (cat buf chunk) n)))))
 
+  ;; Release an open transaction's global SIREAD predicates when a connection disappears.
+  (def- close-session ((c PgC)) -> bool (!actors !io)
+    (or (equal (ds/dist-sql-txn-status (pgc-s c)) "I")
+        (ok-p (cdr (ds/dist-sql-exec (pgc-s c) "ROLLBACK")))))
+
   ;; Message loop over tagged frames; a malformed frame that raises closes only this connection.
   (def- conn-loop ((c PgC)) -> bool (!actors !io !try)
     (let* ((b5 (fill (pgc-fd c) (pgc-buf c) 5)) (n (if (null b5) 0 (fx+ 1 (bytes-u32be-at b5 1))))
            (b (if (or (null b5) (fx< n 5) (fx> n 16777216)) nil (fill (pgc-fd c) b5 n))))
-      (if (null b) t
+      (if (null b) (close-session c)
         (match (res/from-try (xa-try (lambda () -> (? PgC) (on-msg (pgc-with-buf c (sub b n (len b))) (byte b 0) (sub b 5 n)))))
-          ((res/Ok next) (if (null next) t (conn-loop next)))
-          (_ nil)))))
+          ((res/Ok next) (if (null next) (close-session c) (conn-loop next)))
+          (_ (let ((_ (close-session c))) nil))))))
 
   ;; Startup: refuse SSL/GSS politely, then trust-authenticate the v3.0 startup packet.
   (def- startup ((fd i64) (buf str)) -> (? str) !io

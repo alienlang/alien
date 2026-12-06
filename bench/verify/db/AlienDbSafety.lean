@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves thirteen core database invariants (107 sealed public theorems in this file, plus 10
-  `--verify` contract proofs = 117 total, 22 private helper lemmas, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-19 (128 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 138 total, 37 private helper lemmas, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -51,6 +51,19 @@
    13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (`acr_cdc_durable.aln` / PG wire):
        silent rollback, FIFO delivery of committed notifications on subscribed channels,
        `UNLISTEN` delivery stop, channel isolation, and zero premature visibility before commit.
+   16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_w9.aln`): merged per-shard
+       top-k equals the global top-k of the union, deterministic (score, pk) tie-break and
+       re-sharding invariance, empty-shard identity, exact `min k N` cardinality.
+   17. Multi-Shard Co-Located & Broadcast Join Equivalence: lossless shard partitioning,
+       co-located per-shard joins equal the global INNER join, broadcast INNER and LEFT joins
+       equal the global joins, and exact LEFT JOIN NULL padding.
+   18. Distributed Cross-Shard SSI Safety (`DistSsiCoord`): local rw-edges lift to the global
+       graph, cross-shard dangerous structures abort the pivot, cross-shard write skew is
+       impossible, disjoint footprints give zero false aborts, and a witness that per-shard
+       checks alone miss a cross-shard dangerous structure.
+   19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-sql-merge-at`): merge conserves
+       every key across dual-write drain, cutover read equivalence, epoch strict monotonicity
+       with stale-epoch rejection, split-then-merge round trip, and auto-rebalance bounds/cooldown.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -2436,6 +2449,682 @@ theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : L
     exact hne.symm
   rw [list_filter_all_false _ _ hnone, List.append_nil]
 
+/-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (`acr_dist_w9.aln`) -/
+
+/-- A ranked candidate `(score, pk)`: lower score ranks first (L2/cosine distance, or a negated
+    BM25/RRF/inner-product score), ties broken deterministically by ascending primary key. -/
+abbrev TopkItem := Nat × Nat
+
+/-- Total deterministic ranking order: score ascending, then pk ascending. -/
+def topkLe (a b : TopkItem) : Bool :=
+  decide (a.1 < b.1) || (decide (a.1 = b.1) && decide (a.2 ≤ b.2))
+
+/-- Exact ranked order of a candidate list (stable merge sort under `topkLe`). -/
+def topkSort (l : List TopkItem) : List TopkItem := l.mergeSort topkLe
+
+/-- Per-shard local top-k: each shard ranks only its own rows and returns the first `k`. -/
+def localTopK (k : Nat) (l : List TopkItem) : List TopkItem := (topkSort l).take k
+
+/-- Coordinator gather: merge the ranked per-shard top-k runs into one ranked stream. -/
+def gatherTopK (k : Nat) (shards : List (List TopkItem)) : List TopkItem :=
+  shards.foldr (fun s acc => List.merge (localTopK k s) acc topkLe) []
+
+/-- Distributed answer: the first `k` of the merged per-shard top-k runs. -/
+def distTopK (k : Nat) (shards : List (List TopkItem)) : List TopkItem :=
+  (gatherTopK k shards).take k
+
+/-- Single-node ground truth: exact top-k of the global union of all shard rows. -/
+def globalTopK (k : Nat) (shards : List (List TopkItem)) : List TopkItem :=
+  localTopK k shards.flatten
+
+private theorem topkLe_trans (a b c : TopkItem) :
+    topkLe a b = true → topkLe b c = true → topkLe a c = true := by
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+private theorem topkLe_total (a b : TopkItem) : (topkLe a b || topkLe b a) = true := by
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+private theorem topkLe_antisymm (a b : TopkItem) :
+    topkLe a b = true → topkLe b a = true → a = b := by
+  obtain ⟨a1, a2⟩ := a
+  obtain ⟨b1, b2⟩ := b
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Prod.mk.injEq]
+  omega
+
+private theorem topkSort_sorted (l : List TopkItem) : (topkSort l).Pairwise (fun a b => topkLe a b = true) :=
+  List.pairwise_mergeSort topkLe_trans topkLe_total l
+
+/-- Any two ranked permutations of the same rows are identical (total antisymmetric order). -/
+private theorem topk_sorted_perm_eq {l₁ l₂ : List TopkItem}
+    (h₁ : l₁.Pairwise (fun a b => topkLe a b = true)) (h₂ : l₂.Pairwise (fun a b => topkLe a b = true))
+    (hp : l₁.Perm l₂) : l₁ = l₂ :=
+  List.Perm.eq_of_pairwise (fun a b _ _ hab hba => topkLe_antisymm a b hab hba) h₁ h₂ hp
+
+/-- Ranking a union equals merging the two ranked halves. -/
+private theorem topkSort_append (a b : List TopkItem) :
+    topkSort (a ++ b) = List.merge (topkSort a) (topkSort b) topkLe := by
+  apply topk_sorted_perm_eq (topkSort_sorted _)
+    (List.pairwise_merge topkLe_trans topkLe_total _ _ (topkSort_sorted a) (topkSort_sorted b))
+  exact (List.mergeSort_perm _ _).trans
+    ((List.Perm.append (List.mergeSort_perm a topkLe).symm (List.mergeSort_perm b topkLe).symm).trans
+      (List.merge_perm_append topkLe).symm)
+
+/-- Truncating either merge input to at least `k` items never changes the first `k` merged items. -/
+private theorem take_merge_truncate (le : TopkItem → TopkItem → Bool) :
+    ∀ (k : Nat) (xs ys : List TopkItem) (m n : Nat), k ≤ m → k ≤ n →
+      (List.merge xs ys le).take k = (List.merge (xs.take m) (ys.take n) le).take k := by
+  intro k
+  induction k with
+  | zero => intros; simp
+  | succ k ih =>
+    intro xs ys m n hm hn
+    obtain ⟨m', rfl⟩ : ∃ m', m = m' + 1 := ⟨m - 1, by omega⟩
+    obtain ⟨n', rfl⟩ : ∃ n', n = n' + 1 := ⟨n - 1, by omega⟩
+    cases xs with
+    | nil =>
+      simp only [List.take_nil, List.nil_merge, List.take_take]
+      congr 1; omega
+    | cons x xs =>
+      cases ys with
+      | nil =>
+        simp only [List.take_nil, List.merge_right, List.take_take]
+        congr 1; omega
+      | cons y ys =>
+        simp only [List.take_succ_cons]
+        by_cases hxy : le x y = true
+        · rw [List.cons_merge_cons_pos _ _ _ hxy, List.cons_merge_cons_pos _ _ _ hxy, List.take_succ_cons,
+            List.take_succ_cons]
+          have := ih xs (y :: ys) m' (n' + 1) (by omega) (by omega)
+          rw [this, List.take_succ_cons]
+        · rw [List.cons_merge_cons_neg _ _ _ hxy, List.cons_merge_cons_neg _ _ _ hxy, List.take_succ_cons,
+            List.take_succ_cons]
+          have := ih (x :: xs) ys (m' + 1) n' (by omega) (by omega)
+          rw [this, List.take_succ_cons]
+
+/-- 16.1 Scatter-gather exactness: merging every shard's local top-k and keeping the first `k`
+    equals the single-node top-k of the global union of all shard rows. -/
+theorem dist_topk_eq_global (k : Nat) (shards : List (List TopkItem)) :
+    distTopK k shards = globalTopK k shards := by
+  unfold distTopK globalTopK
+  induction shards with
+  | nil => simp [gatherTopK, localTopK, topkSort]
+  | cons s rest ih =>
+    have hg : gatherTopK k (s :: rest) = List.merge (localTopK k s) (gatherTopK k rest) topkLe := rfl
+    have T := take_merge_truncate topkLe k
+    calc (gatherTopK k (s :: rest)).take k
+        = (List.merge ((topkSort s).take k) (gatherTopK k rest) topkLe).take k := by rw [hg]; rfl
+      _ = (List.merge (((topkSort s).take k).take k) ((gatherTopK k rest).take k) topkLe).take k :=
+          T _ _ k k (Nat.le_refl _) (Nat.le_refl _)
+      _ = (List.merge ((topkSort s).take k) ((topkSort rest.flatten).take k) topkLe).take k := by
+          rw [List.take_take, Nat.min_self, ih]; rfl
+      _ = (List.merge (topkSort s) (topkSort rest.flatten) topkLe).take k :=
+          (T _ _ k k (Nat.le_refl _) (Nat.le_refl _)).symm
+      _ = localTopK k (s :: rest).flatten := by rw [List.flatten_cons, localTopK, topkSort_append]
+
+/-- 16.2 Empty-shard identity: an empty shard response anywhere in the gather is a no-op. -/
+theorem dist_topk_empty_shard_identity (k : Nat) (pre post : List (List TopkItem)) :
+    distTopK k (pre ++ [] :: post) = distTopK k (pre ++ post) := by
+  simp [dist_topk_eq_global, globalTopK, List.flatten_append]
+
+/-- 16.3 Deterministic tie-break: the distributed top-k depends only on the multiset of rows, so
+    any shard response order, row order or re-sharding yields the identical answer. -/
+theorem dist_topk_reshard_invariant (k : Nat) (shards shards' : List (List TopkItem))
+    (hp : shards.flatten.Perm shards'.flatten) : distTopK k shards = distTopK k shards' := by
+  rw [dist_topk_eq_global, dist_topk_eq_global, globalTopK, globalTopK, localTopK, localTopK]
+  congr 1
+  exact topk_sorted_perm_eq (topkSort_sorted _) (topkSort_sorted _)
+    (((List.mergeSort_perm _ _).trans hp).trans (List.mergeSort_perm _ _).symm)
+
+/-- 16.4 Ranked output: the distributed top-k is ordered by (score, pk) with deterministic ties. -/
+theorem dist_topk_sorted (k : Nat) (shards : List (List TopkItem)) :
+    (distTopK k shards).Pairwise (fun a b => topkLe a b = true) := by
+  rw [dist_topk_eq_global, globalTopK, localTopK]
+  exact (topkSort_sorted _).sublist (List.take_sublist _ _)
+
+/-- 16.5 Exact cardinality and content: the answer has `min k N` rows over `N` total rows, and every
+    returned row is a real row of some shard (no fabricated or lost candidates). -/
+theorem dist_topk_length_and_sound (k : Nat) (shards : List (List TopkItem)) :
+    (distTopK k shards).length = min k shards.flatten.length ∧
+      ∀ x ∈ distTopK k shards, ∃ s ∈ shards, x ∈ s := by
+  rw [dist_topk_eq_global, globalTopK, localTopK, topkSort]
+  refine ⟨by simp, fun x hx => ?_⟩
+  have hm : x ∈ shards.flatten := List.mem_mergeSort.mp (List.mem_of_mem_take hx)
+  exact List.mem_flatten.mp hm
+
+/-! ## 17. Multi-Shard Co-Located & Broadcast Join Equivalence (`acr_dist_w9.aln`) -/
+
+/-- A join-side row `(joinKey, payload)`. -/
+abbrev JoinRow := Nat × Nat
+
+/-- Right rows whose join key equals the left row's key. -/
+def joinMatches (l : JoinRow) (R : List JoinRow) : List JoinRow :=
+  R.filter (fun r => r.1 == l.1)
+
+/-- Single-node nested-loop INNER equijoin on the join key. -/
+def innerJoin (L R : List JoinRow) : List (JoinRow × JoinRow) :=
+  L.flatMap (fun l => (joinMatches l R).map (fun r => (l, r)))
+
+/-- Single-node LEFT equijoin: unmatched left rows are emitted once, NULL-padded (`none`). -/
+def leftJoin (L R : List JoinRow) : List (JoinRow × Option JoinRow) :=
+  L.flatMap (fun l =>
+    match joinMatches l R with
+    | [] => [(l, none)]
+    | ms => ms.map (fun r => (l, some r)))
+
+/-- Rows of `rows` owned by shard `i` under the shard function `f` on the join (= shard) key. -/
+def shardPart (f : Nat → Nat) (i : Nat) (rows : List JoinRow) : List JoinRow :=
+  rows.filter (fun x => f x.1 == i)
+
+/-- Co-located hash join: every shard joins only its own left and right partitions, zero shuffle. -/
+def colocJoin (f : Nat → Nat) (ids : List Nat) (L R : List JoinRow) : List (JoinRow × JoinRow) :=
+  ids.flatMap (fun i => innerJoin (shardPart f i L) (shardPart f i R))
+
+/-- Broadcast INNER join: the small right side is shipped whole to every shard's local probe. -/
+def bcastInnerJoin (Ls : List (List JoinRow)) (R : List JoinRow) : List (JoinRow × JoinRow) :=
+  Ls.flatMap (fun Li => innerJoin Li R)
+
+/-- Broadcast LEFT join: each shard NULL-pads its own unmatched left rows against the full right side. -/
+def bcastLeftJoin (Ls : List (List JoinRow)) (R : List JoinRow) : List (JoinRow × Option JoinRow) :=
+  Ls.flatMap (fun Li => leftJoin Li R)
+
+/-- Membership-dependent congruence for `flatMap`. -/
+private theorem flatMap_congr_mem {α β : Type} :
+    ∀ (l : List α) (f g : α → List β), (∀ a ∈ l, f a = g a) → l.flatMap f = l.flatMap g
+  | [], _, _, _ => rfl
+  | a :: l, f, g, h => by
+    rw [List.flatMap_cons, List.flatMap_cons, h a (by simp),
+      flatMap_congr_mem l f g (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+
+/-- Probing each shard's left partition is probing the concatenated left side. -/
+private theorem flatMap_flatten_eq {α β : Type} (f : α → List β) :
+    ∀ (Ls : List (List α)), Ls.flatMap (fun Li => Li.flatMap f) = Ls.flatten.flatMap f
+  | [] => rfl
+  | Li :: Ls => by
+    rw [List.flatMap_cons, List.flatten_cons, List.flatMap_append, flatMap_flatten_eq f Ls]
+
+/-- 17.1 Shard partition is lossless: concatenating every shard's partition (over a duplicate-free
+    shard-id list covering all keys) is a permutation of the original rows. -/
+theorem shard_partition_perm (f : Nat → Nat) :
+    ∀ (ids : List Nat) (rows : List JoinRow), ids.Nodup → (∀ x ∈ rows, f x.1 ∈ ids) →
+      (ids.flatMap (fun i => shardPart f i rows)).Perm rows := by
+  intro ids
+  induction ids with
+  | nil =>
+    intro rows _ hcov
+    cases rows with
+    | nil => simp
+    | cons x _ => exact absurd (hcov x (by simp)) (by simp)
+  | cons i rest ih =>
+    intro rows hnd hcov
+    have hnd' := List.nodup_cons.mp hnd
+    let rows' := rows.filter (fun x => !(f x.1 == i))
+    have hcov' : ∀ x ∈ rows', f x.1 ∈ rest := by
+      intro x hx
+      have ⟨hxm, hxi⟩ := List.mem_filter.mp hx
+      have hne : f x.1 ≠ i := by simpa using hxi
+      rcases List.mem_cons.mp (hcov x hxm) with h | h
+      · exact absurd h hne
+      · exact h
+    have hcongr : rest.flatMap (fun j => shardPart f j rows) = rest.flatMap (fun j => shardPart f j rows') := by
+      apply flatMap_congr_mem
+      intro j hj
+      have hji : j ≠ i := fun h => hnd'.1 (h ▸ hj)
+      unfold shardPart
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro x _
+      by_cases hx : f x.1 = j
+      · simp [hx, hji]
+      · simp [hx]
+    rw [List.flatMap_cons, hcongr]
+    exact ((List.Perm.append_left _ (ih rows' hnd'.2 hcov'))).trans (List.filter_append_perm _ rows)
+
+/-- Restricting the right side to the probing shard's partition never drops a key-equal match. -/
+private theorem joinMatches_part_right (f : Nat → Nat) (i : Nat) (l : JoinRow) (R : List JoinRow)
+    (hli : f l.1 = i) : joinMatches l (shardPart f i R) = joinMatches l R := by
+  unfold joinMatches shardPart
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro r _
+  by_cases hr : r.1 = l.1
+  · simp [hr, hli]
+  · simp [hr]
+
+/-- Keeping only local build rows preserves every INNER match. -/
+private theorem innerJoin_part_right (f : Nat → Nat) (i : Nat) (L R : List JoinRow) :
+    innerJoin (shardPart f i L) (shardPart f i R) = innerJoin (shardPart f i L) R := by
+  unfold innerJoin
+  apply flatMap_congr_mem
+  intro l hl
+  rw [joinMatches_part_right f i l R (by simpa [shardPart] using (List.mem_filter.mp hl).2)]
+
+/-- 17.2 Co-located join equivalence: when the join key is the shard key, the union of per-shard
+    local joins is exactly (as a multiset) the global INNER join. -/
+theorem coloc_join_eq_global (f : Nat → Nat) (ids : List Nat) (L R : List JoinRow)
+    (hnd : ids.Nodup) (hcov : ∀ x ∈ L, f x.1 ∈ ids) :
+    (colocJoin f ids L R).Perm (innerJoin L R) := by
+  unfold colocJoin
+  have h : ids.flatMap (fun i => innerJoin (shardPart f i L) (shardPart f i R)) =
+      (ids.flatMap (fun i => shardPart f i L)).flatMap (fun l => (joinMatches l R).map (fun r => (l, r))) := by
+    rw [List.flatMap_assoc]
+    apply flatMap_congr_mem
+    intro i _
+    rw [innerJoin_part_right]
+    rfl
+  rw [h]
+  exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
+
+/-- Co-located LEFT JOIN is also exact: the same complete match list determines NULL padding. -/
+theorem coloc_left_join_eq_global (f : Nat → Nat) (ids : List Nat) (L R : List JoinRow)
+    (hnd : ids.Nodup) (hcov : ∀ x ∈ L, f x.1 ∈ ids) :
+    (ids.flatMap (fun i => leftJoin (shardPart f i L) (shardPart f i R))).Perm (leftJoin L R) := by
+  have hl : ids.flatMap (fun i => leftJoin (shardPart f i L) (shardPart f i R)) =
+      leftJoin (ids.flatMap (fun i => shardPart f i L)) R := by
+    unfold leftJoin
+    rw [List.flatMap_assoc]
+    apply flatMap_congr_mem
+    intro i _
+    apply flatMap_congr_mem
+    intro l hl
+    rw [joinMatches_part_right f i l R (by simpa [shardPart] using (List.mem_filter.mp hl).2)]
+  rw [hl, leftJoin, leftJoin]
+  exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
+
+/-- 17.3 Broadcast INNER join equivalence: for any left partition (any multiset split across
+    shards), probing the broadcast right side on every shard returns the global INNER join. -/
+theorem broadcast_inner_join_eq_global (Ls : List (List JoinRow)) (L R : List JoinRow)
+    (hp : Ls.flatten.Perm L) : (bcastInnerJoin Ls R).Perm (innerJoin L R) := by
+  have h : bcastInnerJoin Ls R = innerJoin Ls.flatten R := by
+    unfold bcastInnerJoin innerJoin
+    exact flatMap_flatten_eq _ Ls
+  rw [h]
+  exact List.Perm.flatMap_right _ hp
+
+/-- 17.4 Broadcast LEFT join equivalence: shard-local NULL padding against the full broadcast right
+    side reproduces the global LEFT join exactly (every match kept, every orphan padded once). -/
+theorem broadcast_left_join_eq_global (Ls : List (List JoinRow)) (L R : List JoinRow)
+    (hp : Ls.flatten.Perm L) : (bcastLeftJoin Ls R).Perm (leftJoin L R) := by
+  have h : bcastLeftJoin Ls R = leftJoin Ls.flatten R := by
+    unfold bcastLeftJoin leftJoin
+    exact flatMap_flatten_eq _ Ls
+  rw [h]
+  exact List.Perm.flatMap_right _ hp
+
+/-- 17.5 LEFT join padding exactness: a NULL-padded row appears iff the left row has no match, and
+    every matched pair of the LEFT join is exactly an INNER join pair. -/
+theorem left_join_null_padding_exact (L R : List JoinRow) (l r : JoinRow) :
+    ((l, none) ∈ leftJoin L R ↔ l ∈ L ∧ ∀ x ∈ R, x.1 ≠ l.1) ∧
+      ((l, some r) ∈ leftJoin L R ↔ (l, r) ∈ innerJoin L R) := by
+  constructor
+  · simp only [leftJoin, List.mem_flatMap]
+    constructor
+    · rintro ⟨a, ha, hm⟩
+      split at hm
+      · rename_i heq
+        simp only [List.mem_singleton, Prod.mk.injEq] at hm
+        obtain ⟨rfl, -⟩ := hm
+        refine ⟨ha, fun x hx hxa => ?_⟩
+        have : x ∈ joinMatches l R := List.mem_filter.mpr ⟨hx, by simp [hxa]⟩
+        rw [heq] at this
+        simp at this
+      · simp at hm
+    · rintro ⟨hl, hno⟩
+      refine ⟨l, hl, ?_⟩
+      have : joinMatches l R = [] := by
+        apply List.filter_eq_nil_iff.mpr
+        intro x hx
+        simpa using hno x hx
+      rw [this]
+      simp
+  · simp only [leftJoin, innerJoin, List.mem_flatMap]
+    constructor
+    · rintro ⟨a, ha, hm⟩
+      refine ⟨a, ha, ?_⟩
+      split at hm
+      · simp at hm
+      · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
+        exact hm
+    · rintro ⟨a, ha, hm⟩
+      refine ⟨a, ha, ?_⟩
+      split
+      · rename_i heq
+        rw [heq] at hm
+        simp at hm
+      · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
+        exact hm
+
+/-! ## 18. Distributed Cross-Shard SSI Safety (`DistSsiCoord`, `acr_dist_w9.aln`) -/
+
+/-- A distributed SERIALIZABLE transaction: global versions plus a per-shard footprint of SIREAD
+    predicate locks and written `(tableId, pk)` keys reported to the coordinator. -/
+structure DistSsiTxn where
+  id : Nat
+  snapVer : Nat
+  commitVer : Nat
+  committed : Bool
+  reads : Nat → List SsiPred
+  writes : Nat → Nat → Nat → Bool
+
+/-- Coordinator view of a transaction over shards `shards`: the union of every per-shard footprint. -/
+def distGlobalRec (shards : List Nat) (t : DistSsiTxn) : SsiTxnRec where
+  id := t.id
+  snapVer := t.snapVer
+  commitVer := t.commitVer
+  committed := t.committed
+  readPreds := shards.flatMap t.reads
+  writeKeys := fun tid pk => shards.any (fun s => t.writes s tid pk)
+  hasInConflict := false
+  hasOutConflict := false
+
+/-- Shard-local rw-antidependency observed on shard `s` alone. -/
+def distLocalRw (s : Nat) (t1 t2 : DistSsiTxn) : Prop :=
+  ssiConcurrent (distGlobalRec [] t1) (distGlobalRec [] t2) ∧
+  ∃ tid pk, predsMatchKey (t1.reads s) tid pk = true ∧ t2.writes s tid pk = true
+
+/-- Global footprint disjointness: no SIREAD lock of `t1` on any shard matches any write of `t2`. -/
+def distFootprintDisjoint (shards : List Nat) (t1 t2 : DistSsiTxn) : Prop :=
+  ∀ s ∈ shards, ∀ s' ∈ shards, ∀ tid pk,
+    predsMatchKey (t1.reads s) tid pk = true → t2.writes s' tid pk = false
+
+/-- Coordinator pivot abort rule: `p` has both an incoming and an outgoing global rw-edge. -/
+def distCoordAbortsPivot (G : List SsiTxnRec) (p : SsiTxnRec) : Prop :=
+  (∃ u ∈ G, ssiRwEdge u p) ∧ (∃ v ∈ G, ssiRwEdge p v)
+
+/-- 18.1 Local-to-global lifting: an rw-antidependency observed on any participating shard is an
+    rw-edge in the coordinator's merged global SIREAD graph (no cross-shard edge is lost). -/
+theorem dist_ssi_local_rw_lifts (shards : List Nat) (s : Nat) (hs : s ∈ shards)
+    (t1 t2 : DistSsiTxn) (h : distLocalRw s t1 t2) :
+    ssiRwEdge (distGlobalRec shards t1) (distGlobalRec shards t2) := by
+  obtain ⟨hc, tid, pk, hr, hw⟩ := h
+  refine ⟨hc, tid, pk, ?_, ?_⟩
+  · simp only [predsMatchKey, distGlobalRec, List.any_flatMap, List.any_eq_true] at hr ⊢
+    exact ⟨s, hs, hr⟩
+  · simp only [distGlobalRec, List.any_eq_true]
+    exact ⟨s, hs, hw⟩
+
+/-- 18.2 Cross-shard dangerous structure aborts the pivot: `T1 -rw-> T2` on shard A and
+    `T2 -rw-> T3` on shard B cannot all commit in any coordinator-validated global history. -/
+theorem dist_ssi_cross_shard_pivot_aborted (shards : List Nat) (H : List DistSsiTxn)
+    (hval : SsiValidHistory (H.map (distGlobalRec shards)))
+    (a b : Nat) (ha : a ∈ shards) (hb : b ∈ shards) (t1 t2 t3 : DistSsiTxn)
+    (h1 : t1 ∈ H) (h2 : t2 ∈ H) (h3 : t3 ∈ H)
+    (hc1 : t1.committed = true) (hc2 : t2.committed = true) (hc3 : t3.committed = true)
+    (hin : distLocalRw a t1 t2) (hout : distLocalRw b t2 t3) : False :=
+  ssi_dangerous_structure_aborts_pivot _ hval _ _ _
+    (List.mem_map_of_mem h1) (List.mem_map_of_mem h2) (List.mem_map_of_mem h3) hc1 hc2 hc3
+    (dist_ssi_local_rw_lifts shards a ha t1 t2 hin) (dist_ssi_local_rw_lifts shards b hb t2 t3 hout)
+
+/-- 18.3 Cross-shard write skew is impossible: `T1` reads `x` on shard A and writes `y` on shard B
+    while concurrent `T2` reads `y` on B and writes `x` on A; at most one of them commits. -/
+theorem dist_ssi_cross_shard_write_skew_impossible (shards : List Nat) (H : List DistSsiTxn)
+    (hval : SsiValidHistory (H.map (distGlobalRec shards)))
+    (a b tid x y : Nat) (ha : a ∈ shards) (hb : b ∈ shards) (t1 t2 : DistSsiTxn)
+    (h1 : t1 ∈ H) (h2 : t2 ∈ H)
+    (hconc : ssiConcurrent (distGlobalRec [] t1) (distGlobalRec [] t2))
+    (hr1 : SsiPred.key tid x ∈ t1.reads a) (hw1 : t1.writes b tid y = true)
+    (hr2 : SsiPred.key tid y ∈ t2.reads b) (hw2 : t2.writes a tid x = true) :
+    ¬ (t1.committed = true ∧ t2.committed = true) := by
+  rintro ⟨hc1, hc2⟩
+  have hm : ∀ (ps : List SsiPred) (k : Nat), SsiPred.key tid k ∈ ps → predsMatchKey ps tid k = true :=
+    fun ps k hk => List.any_eq_true.mpr ⟨_, hk, by simp [predMatches]⟩
+  have e12 : distLocalRw a t1 t2 := ⟨hconc, tid, x, hm _ _ hr1, hw2⟩
+  have e21 : distLocalRw b t2 t1 := ⟨ssi_concurrent_symm _ _ hconc, tid, y, hm _ _ hr2, hw1⟩
+  exact ssi_write_skew_2txn_impossible _ hval _ _ (List.mem_map_of_mem h1) (List.mem_map_of_mem h2)
+    hc1 hc2 (dist_ssi_local_rw_lifts shards a ha t1 t2 e12) (dist_ssi_local_rw_lifts shards b hb t2 t1 e21)
+
+/-- 18.4 Zero false aborts: when all multi-shard transactions have pairwise disjoint global
+    footprints, the coordinator never aborts any of them as a pivot. -/
+theorem dist_ssi_disjoint_zero_false_abort (shards : List Nat) (H : List DistSsiTxn)
+    (hdisj : ∀ u ∈ H, ∀ v ∈ H, distFootprintDisjoint shards u v) :
+    ∀ p ∈ H, ¬ distCoordAbortsPivot (H.map (distGlobalRec shards)) (distGlobalRec shards p) := by
+  intro p hp ⟨⟨u', hu', hrw⟩, _⟩
+  obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hu'
+  obtain ⟨_, tid, pk, hr, hw⟩ := hrw
+  simp only [predsMatchKey, distGlobalRec, List.any_flatMap, List.any_eq_true] at hr hw
+  obtain ⟨s, hs, hr⟩ := hr
+  obtain ⟨s', hs', hw⟩ := hw
+  have := hdisj u hu p hp s hs s' hs' tid pk (List.any_eq_true.mpr hr)
+  rw [hw] at this
+  exact Bool.noConfusion this
+
+/-- A projection in which no transaction both reads and writes has no dangerous structure. -/
+private theorem dist_no_rw_pivot (G : List SsiTxnRec)
+    (h : ∀ t ∈ G, t.readPreds = [] ∨ ∀ tid pk, t.writeKeys tid pk = false) :
+    ¬ ssiHasDangerousStructure G := by
+  rintro ⟨_, t2, _, _, h2, _, _, _, _, ⟨_, tid, pk, _, hw⟩, ⟨_, tid', pk', hr, _⟩⟩
+  rcases h t2 h2 with he | he
+  · rw [he] at hr; simp [predsMatchKey] at hr
+  · rw [he] at hw; exact Bool.noConfusion hw
+
+/-- Witness history: `T1` reads `(0,1)` on shard 0, pivot `T2` writes `(0,1)` on shard 0 and reads
+    `(0,2)` on shard 1, and `T3` writes `(0,2)` on shard 1; all three are concurrent. -/
+def distSsiWitness : List DistSsiTxn :=
+  [ { id := 1, snapVer := 0, commitVer := 3, committed := true,
+      reads := fun s => if s = 0 then [SsiPred.key 0 1] else [], writes := fun _ _ _ => false },
+    { id := 2, snapVer := 0, commitVer := 2, committed := true,
+      reads := fun s => if s = 1 then [SsiPred.key 0 2] else [],
+      writes := fun s tid pk => decide (s = 0 ∧ tid = 0 ∧ pk = 1) },
+    { id := 3, snapVer := 0, commitVer := 1, committed := true,
+      reads := fun _ => [], writes := fun s tid pk => decide (s = 1 ∧ tid = 0 ∧ pk = 2) } ]
+
+/-- 18.5 Coordinator necessity (non-vacuity): each shard's local SIREAD graph is free of dangerous
+    structures, yet the merged cross-shard graph has one, so only the global coordinator detects it. -/
+theorem dist_ssi_local_check_insufficient :
+    (∀ s ∈ [0, 1], ¬ ssiHasDangerousStructure (distSsiWitness.map (distGlobalRec [s]))) ∧
+      ssiHasDangerousStructure (distSsiWitness.map (distGlobalRec [0, 1])) := by
+  constructor
+  · intro s hs
+    apply dist_no_rw_pivot
+    intro t ht
+    simp only [distSsiWitness, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil,
+      or_false] at ht
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl <;> rcases ht with rfl | rfl | rfl <;>
+      simp [distGlobalRec]
+  · refine ⟨distGlobalRec [0, 1] distSsiWitness[0], distGlobalRec [0, 1] distSsiWitness[1],
+      distGlobalRec [0, 1] distSsiWitness[2], by simp [distSsiWitness], by simp [distSsiWitness],
+      by simp [distSsiWitness], rfl, rfl, rfl, ⟨?_, 0, 1, ?_, ?_⟩, ⟨?_, 0, 2, ?_, ?_⟩⟩ <;>
+      simp [distSsiWitness, distGlobalRec, ssiConcurrent, predsMatchKey, predMatches]
+
+/-! ## 19. Elastic Shard Merge & Auto-Rebalance Linearizability (`dist-sql-merge-at`, `acr_dist_w9.aln`) -/
+
+/-- Online merge of two adjacent shards `[lo, mid)` and `[mid, hi)` into one destination shard. -/
+structure MergeRouter where
+  epoch : Nat
+  mid : Nat
+  merged : Bool
+  left : ShardMap
+  right : ShardMap
+  dest : ShardMap
+
+/-- Pre-cutover owner read: keys below `mid` belong to the left source, the rest to the right. -/
+def mergeOwnerRead (r : MergeRouter) (k : Nat) : Option Nat :=
+  if k < r.mid then r.left k else r.right k
+
+/-- Bulk copy: install the union of both immutable source snapshots in the destination. -/
+def mergeBulkCopy (r : MergeRouter) : MergeRouter :=
+  { r with dest := fun k => mergeOwnerRead r k }
+
+/-- Dual-write drain: a write goes to its current owner and is mirrored to the destination. -/
+def mergeDualWrite (r : MergeRouter) (k : Nat) (v : Option Nat) : MergeRouter :=
+  if k < r.mid then { r with left := shardPut r.left k v, dest := shardPut r.dest k v }
+  else { r with right := shardPut r.right k v, dest := shardPut r.dest k v }
+
+/-- Apply an arbitrary write sequence during the drain. -/
+def mergeDualWriteSeq (r : MergeRouter) (ops : List (Nat × Option Nat)) : MergeRouter :=
+  ops.foldl (fun acc kv => mergeDualWrite acc kv.1 kv.2) r
+
+/-- Atomic cutover: bump the routing epoch and serve every key from the destination. -/
+def mergeCutover (r : MergeRouter) : MergeRouter :=
+  { r with epoch := r.epoch + 1, merged := true }
+
+/-- Router read: destination after cutover, owner shard before it. -/
+def mergeRead (r : MergeRouter) (k : Nat) : Option Nat :=
+  if r.merged then r.dest k else mergeOwnerRead r k
+
+/-- Epoch fence: requests stamped with an epoch older than the router's are rejected. -/
+def mergeAcceptEpoch (r : MergeRouter) (reqEpoch : Nat) : Bool :=
+  decide (r.epoch ≤ reqEpoch)
+
+/-- One full online merge round: bulk copy, dual-write drain of `ops`, then cutover. -/
+def mergeRound (r : MergeRouter) (ops : List (Nat × Option Nat)) : MergeRouter :=
+  mergeCutover (mergeDualWriteSeq (mergeBulkCopy r) ops)
+
+private theorem merge_dual_write_mirror (r : MergeRouter) (wk : Nat) (wv : Option Nat)
+    (h : ∀ k, r.dest k = mergeOwnerRead r k) :
+    ∀ k, (mergeDualWrite r wk wv).dest k = mergeOwnerRead (mergeDualWrite r wk wv) k := by
+  intro k
+  unfold mergeDualWrite
+  by_cases hw : wk < r.mid
+  · simp only [hw, ↓reduceIte, mergeOwnerRead, shardPut]
+    by_cases hk : k = wk
+    · subst hk; simp [hw]
+    · have := h k; simp only [mergeOwnerRead] at this; simp [beq_iff_eq, hk, this]
+  · simp only [hw, ↓reduceIte, mergeOwnerRead, shardPut]
+    by_cases hk : k = wk
+    · subst hk; simp [hw]
+    · have := h k; simp only [mergeOwnerRead] at this; simp [beq_iff_eq, hk, this]
+
+private theorem merge_dual_write_seq_mirror :
+    ∀ (ops : List (Nat × Option Nat)) (r : MergeRouter), (∀ k, r.dest k = mergeOwnerRead r k) →
+      ∀ k, (mergeDualWriteSeq r ops).dest k = mergeOwnerRead (mergeDualWriteSeq r ops) k
+  | [], _, h => h
+  | (wk, wv) :: ops, r, h =>
+    merge_dual_write_seq_mirror ops (mergeDualWrite r wk wv) (merge_dual_write_mirror r wk wv h)
+
+private theorem merge_dual_write_seq_shape :
+    ∀ (ops : List (Nat × Option Nat)) (r : MergeRouter),
+      (mergeDualWriteSeq r ops).epoch = r.epoch ∧ (mergeDualWriteSeq r ops).merged = r.merged ∧
+        (mergeDualWriteSeq r ops).mid = r.mid
+  | [], _ => ⟨rfl, rfl, rfl⟩
+  | (wk, wv) :: ops, r => by
+    have ih := merge_dual_write_seq_shape ops (mergeDualWrite r wk wv)
+    have hs : (mergeDualWrite r wk wv).epoch = r.epoch ∧ (mergeDualWrite r wk wv).merged = r.merged ∧
+        (mergeDualWrite r wk wv).mid = r.mid := by
+      unfold mergeDualWrite; split <;> exact ⟨rfl, rfl, rfl⟩
+    exact ⟨ih.1.trans hs.1, ih.2.1.trans hs.2.1, ih.2.2.trans hs.2.2⟩
+
+/-- 19.1 Merge conserves every key: after the bulk copy and any dual-write drain, the destination
+    holds exactly the current value of every key of both sources (no key lost, resurrected or stale). -/
+theorem merge_conserves_all_keys (r : MergeRouter) (ops : List (Nat × Option Nat)) (k : Nat) :
+    (mergeDualWriteSeq (mergeBulkCopy r) ops).dest k =
+      mergeOwnerRead (mergeDualWriteSeq (mergeBulkCopy r) ops) k :=
+  merge_dual_write_seq_mirror ops (mergeBulkCopy r) (fun _ => rfl) k
+
+/-- 19.2 Cutover read equivalence: every key reads the same value immediately before and after the
+    atomic merge cutover, so the merge is invisible to clients. -/
+theorem merge_cutover_read_equivalence (r : MergeRouter) (hm : r.merged = false)
+    (ops : List (Nat × Option Nat)) (k : Nat) :
+    mergeRead (mergeRound r ops) k = mergeRead (mergeDualWriteSeq (mergeBulkCopy r) ops) k := by
+  have hs := merge_dual_write_seq_shape ops (mergeBulkCopy r)
+  have hmf : (mergeDualWriteSeq (mergeBulkCopy r) ops).merged = false := hs.2.1.trans hm
+  simp only [mergeRound, mergeRead, mergeCutover, ↓reduceIte, hmf, Bool.false_eq_true]
+  exact merge_conserves_all_keys r ops k
+
+/-- 19.3 Epoch strict monotonicity & stale-epoch fencing: `n` consecutive merge rounds advance the
+    epoch by exactly `n`, and after any round every request stamped with an older epoch is rejected. -/
+theorem merge_epoch_monotone_stale_rejected :
+    ∀ (rounds : List (List (Nat × Option Nat))) (r : MergeRouter),
+      (rounds.foldl mergeRound r).epoch = r.epoch + rounds.length ∧
+        ∀ e, e < (rounds.foldl mergeRound r).epoch → mergeAcceptEpoch (rounds.foldl mergeRound r) e = false
+  | [], r => ⟨by simp, fun e he => by
+      simp only [mergeAcceptEpoch, decide_eq_false_iff_not, Nat.not_le]; exact he⟩
+  | ops :: rest, r => by
+    have hstep : (mergeRound r ops).epoch = r.epoch + 1 := by
+      simp only [mergeRound, mergeCutover]
+      rw [(merge_dual_write_seq_shape ops (mergeBulkCopy r)).1]; rfl
+    have ih := merge_epoch_monotone_stale_rejected rest (mergeRound r ops)
+    refine ⟨?_, fun e he => by
+      simp only [mergeAcceptEpoch, decide_eq_false_iff_not, Nat.not_le]; exact he⟩
+    simp only [List.foldl_cons, List.length_cons]
+    rw [ih.1, hstep]; omega
+
+/-- Lower half of a split: keys below `mid`. -/
+def splitLo (s : ShardMap) (mid : Nat) : ShardMap := fun k => if k < mid then s k else none
+
+/-- Upper half of a split: keys at or above `mid`. -/
+def splitHi (s : ShardMap) (mid : Nat) : ShardMap := fun k => if k < mid then none else s k
+
+/-- 19.4 Split-then-merge round trip: splitting a shard at `mid` and merging the halves back
+    (bulk copy, then cutover) restores the identical key/value map; and the inverse direction
+    re-splitting the merged destination recovers both original halves. -/
+theorem split_then_merge_roundtrip (s : ShardMap) (e mid : Nat) (d : ShardMap) :
+    (mergeRound (MergeRouter.mk e mid false (splitLo s mid) (splitHi s mid) d) []).dest = s ∧
+      ∀ (a b : ShardMap), (∀ k, mid ≤ k → a k = none) → (∀ k, k < mid → b k = none) →
+        splitLo (mergeBulkCopy (MergeRouter.mk e mid false a b d)).dest mid = a ∧
+          splitHi (mergeBulkCopy (MergeRouter.mk e mid false a b d)).dest mid = b := by
+  refine ⟨?_, fun a b ha hb => ⟨?_, ?_⟩⟩ <;> funext k
+  · simp only [mergeRound, mergeCutover, mergeDualWriteSeq, List.foldl_nil, mergeBulkCopy,
+      mergeOwnerRead, splitLo, splitHi]
+    by_cases hk : k < mid <;> simp [hk]
+  · simp only [splitLo, mergeBulkCopy, mergeOwnerRead]
+    by_cases hk : k < mid
+    · simp [hk]
+    · simp [hk, ha k (by omega)]
+  · simp only [splitHi, mergeBulkCopy, mergeOwnerRead]
+    by_cases hk : k < mid
+    · simp [hk, hb k hk]
+    · simp [hk]
+
+/-- Auto-hotspot policy knobs: shard-count bounds, split/merge row thresholds and cooldown ticks. -/
+structure RebalPolicy where
+  minShards : Nat
+  maxShards : Nat
+  splitRows : Nat
+  mergeRows : Nat
+  cooldown : Nat
+
+/-- Rebalance decision for one policy evaluation. -/
+inductive RebalAction where
+  | keep
+  | split
+  | merge
+  deriving DecidableEq, Repr
+
+/-- `dist-auto-rebalance-step`: split the hottest shard above `splitRows`, merge the coldest
+    adjacent pair below `mergeRows`, never inside the cooldown or outside the shard bounds. -/
+def autoRebalanceStep (p : RebalPolicy) (n hotRows coldRows sinceLast : Nat) : RebalAction :=
+  if sinceLast < p.cooldown then .keep
+  else if p.splitRows < hotRows ∧ n < p.maxShards then .split
+  else if coldRows < p.mergeRows ∧ p.minShards < n then .merge
+  else .keep
+
+/-- Shard count after applying a rebalance action. -/
+def applyRebal (n : Nat) : RebalAction → Nat
+  | .keep => n
+  | .split => n + 1
+  | .merge => n - 1
+
+/-- Run the policy over a trace of `(hotRows, coldRows, sinceLast)` observations. -/
+def autoRebalanceRun (p : RebalPolicy) (n : Nat) (obs : List (Nat × Nat × Nat)) : Nat :=
+  obs.foldl (fun m o => applyRebal m (autoRebalanceStep p m o.1 o.2.1 o.2.2)) n
+
+/-- 19.5 Auto-rebalance safety: over any observation trace the shard count stays within
+    `[minShards, maxShards]`, and no split or merge ever fires inside the cooldown window. -/
+theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
+    (∀ n h c t, t < p.cooldown → autoRebalanceStep p n h c t = .keep) ∧
+      ∀ (obs : List (Nat × Nat × Nat)) (n : Nat), p.minShards ≤ n → n ≤ p.maxShards →
+        p.minShards ≤ autoRebalanceRun p n obs ∧ autoRebalanceRun p n obs ≤ p.maxShards := by
+  refine ⟨fun n h c t ht => by simp [autoRebalanceStep, ht], ?_⟩
+  intro obs
+  induction obs with
+  | nil => intro n h1 h2; exact ⟨h1, h2⟩
+  | cons o rest ih =>
+    intro n h1 h2
+    have hstep : p.minShards ≤ applyRebal n (autoRebalanceStep p n o.1 o.2.1 o.2.2) ∧
+        applyRebal n (autoRebalanceStep p n o.1 o.2.1 o.2.2) ≤ p.maxShards := by
+      unfold autoRebalanceStep
+      split
+      · exact ⟨h1, h2⟩
+      · split
+        · rename_i hs; simp only [applyRebal]; omega
+        · split
+          · rename_i hm; simp only [applyRebal]; omega
+          · exact ⟨h1, h2⟩
+    exact ih _ hstep.1 hstep.2
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -2543,5 +3232,26 @@ theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : L
 #print axioms notify_unlisten_stops_delivery
 #print axioms notify_channel_isolation
 #print axioms notify_no_premature_delivery
+#print axioms dist_topk_eq_global
+#print axioms dist_topk_empty_shard_identity
+#print axioms dist_topk_reshard_invariant
+#print axioms dist_topk_sorted
+#print axioms dist_topk_length_and_sound
+#print axioms shard_partition_perm
+#print axioms coloc_join_eq_global
+#print axioms coloc_left_join_eq_global
+#print axioms broadcast_inner_join_eq_global
+#print axioms broadcast_left_join_eq_global
+#print axioms left_join_null_padding_exact
+#print axioms dist_ssi_local_rw_lifts
+#print axioms dist_ssi_cross_shard_pivot_aborted
+#print axioms dist_ssi_cross_shard_write_skew_impossible
+#print axioms dist_ssi_disjoint_zero_false_abort
+#print axioms dist_ssi_local_check_insufficient
+#print axioms merge_conserves_all_keys
+#print axioms merge_cutover_read_equivalence
+#print axioms merge_epoch_monotone_stale_rejected
+#print axioms split_then_merge_roundtrip
+#print axioms auto_rebalance_respects_bounds
 
 end AlienDbSafety
