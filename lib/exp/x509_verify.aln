@@ -2,7 +2,7 @@
 ;;;
 ;;; Compiles with `--caps none --strict-types` and zero external dependencies.
 ;;; Verifies Ed25519, ECDSA (P-256/P-384/P-521), RSA PKCS#1 v1.5 (Bleichenbacher-safe),
-;;; and RSA-PSS signatures across leaf -> intermediate -> trusted root chains with
+;;; RSA-PSS, and ML-DSA-44/65/87 (FIPS 204) signatures across leaf -> intermediate -> trusted root chains with
 ;;; validity window, BasicConstraints/pathLenConstraint, KeyUsage, EKU, RFC 6125
 ;;; hostname/IP, NameConstraints, cycle detection, and bounded-work DFS path building.
 
@@ -11,6 +11,7 @@
   (import exp.crypto :as crypto)
   (import exp.x509_crypto :as xcrypto)
   (import exp.x509_ext :as xext)
+  (import exp.x509_pqc :as pqc)
   (export VerifyOpts make-verifyopts
           verifyopts-now-unix verifyopts-hostname verifyopts-required-eku
           verifyopts-strict-san-only verifyopts-max-chain-depth verifyopts-min-rsa-bits
@@ -123,6 +124,10 @@
                  (xcrypto/rsa-verify-pss-min n e (xext/pssparams-hash-alg pp)
                    (xext/pssparams-mgf-hash pp) (xext/pssparams-salt-len pp) tbs-der sig-bytes min-rsa-bits)))))
            (t (r/Err "x509: RSA key does not match signature algorithm"))))
+        ((xext/PkMldsa lvl pk)
+         (if (fx= (pqc/mldsa-kind->level kind) lvl)
+           (pqc/mldsa-verify-tbs lvl pk tbs-der sig-bytes)
+           (r/Err "x509: ML-DSA key does not match signature algorithm")))
         ((xext/PkUnknown oid _raw)
          (r/Err (cat "x509: unsupported issuer public key algorithm: " oid))))))
 
@@ -168,11 +173,22 @@
        (r/Err (cat "x509: " role " certificate has expired")))
       (t (r/Ok t))))
 
-  ;; Fail closed if a certificate carries any unhandled critical extension.
+  ;; Enforce the LAMPS ML-DSA KeyUsage profile (no encipherment or key agreement bits) on ML-DSA keys.
+  (def- check-mldsa-ku ((cert xext/X509Cert) (role str)) -> (r/Result bool str)
+    (let ((exts (xext/x509cert-extensions cert)))
+      (match (xext/x509cert-spki cert)
+        ((xext/PkMldsa _l _k)
+         (if (or (not (xext/x509extensions-has-key-usage? exts))
+                 (pqc/mldsa-ku-allowed? (xext/x509extensions-key-usage-bits exts)))
+           (r/Ok t)
+           (r/Err (cat "x509: " role " ML-DSA KeyUsage asserts encipherment or key agreement"))))
+        (_ (r/Ok t)))))
+
+  ;; Fail closed if a certificate carries any unhandled critical extension or violates its key-type KeyUsage profile.
   (def- check-no-unknown-crit ((cert xext/X509Cert) (role str)) -> (r/Result bool str)
     (let ((unk (xext/x509extensions-unknown-critical-oids (xext/x509cert-extensions cert))))
       (if (null unk)
-        (r/Ok t)
+        (check-mldsa-ku cert role)
         (r/Err (cat "x509: " role " has unsupported critical extension: " (car unk))))))
 
   ;; Check leaf KeyUsage compatibility when verifying serverAuth or clientAuth.
@@ -249,11 +265,13 @@
   (def- chain-work-budget () -> i64 32768)
 
   ;; Work units charged for one signature check under pub, calibrated to measured verify cost: RSA scales with
-  ;; modulus size and exponent length, BigInt P-384/P-521 ECDSA is about 10x/20x the fixed-limb P-256 path.
+  ;; modulus size and exponent length, BigInt P-384/P-521 ECDSA is about 10x/20x the fixed-limb P-256 path,
+  ;; and ML-DSA-44/65/87 verification costs roughly 1 to 2 ms.
   (def- sig-work-cost ((pub xext/X509PublicKey)) -> i64
     (match pub
       ((xext/PkRsa _n e bits) (xcrypto/rsa-verify-work-units bits e))
       ((xext/PkEcdsa _o curve _p) (cond ((eq curve 'p256) 80) ((eq curve 'p384) 768) (t 1536)))
+      ((xext/PkMldsa lvl _k) (fx* lvl 5))
       (_ 64)))
 
   ;; Error returned once the chain builder can no longer afford a signature check.
