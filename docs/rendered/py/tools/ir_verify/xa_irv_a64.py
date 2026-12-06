@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -764,7 +764,9 @@ def xav_a64_target_policy_err(tgt, fn_entries: XaiStrSet, strict_p: bool, fn_nam
     else:
         return ""
 
-# Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies.
+# Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
+# (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+# address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 # local
 def xav_a64_adr_policy_err(lbl, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int) -> str:
     if (not stringp(lbl)):
@@ -777,6 +779,11 @@ def xav_a64_adr_policy_err(lbl, fn_entries: XaiStrSet, local_lbls: XaiStrSet, st
             return ""
         else:
             return (fn_name + "@" + str(idx) + ": adr-lbl references undefined local label: " + lbl)
+    elif (al_truthy(xav_str_starts_with_p(lbl, "rt_")) and
+        (not al_truthy(xav_str_starts_with_p(lbl, "rt_clo_"))) and
+        (not al_truthy(xav_str_starts_with_p(lbl, "rt_acr_clo_"))) and
+        (not al_truthy(xav_amir_rt_callable_p(lbl)))):
+        return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl)
     elif (al_truthy(strict_p) and (not al_truthy(xav_amir_clo_strict_unpriv_p(lbl)))):
         return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " + lbl)
     elif (al_truthy(strict_p) and
@@ -786,6 +793,44 @@ def xav_a64_adr_policy_err(lbl, fn_entries: XaiStrSet, local_lbls: XaiStrSet, st
         return (fn_name + "@" + str(idx) + ": forbidden cross-unit code address under --strict-unpriv: " + lbl)
     else:
         return ""
+
+# Check the `adr-ldr-x` (PC-relative load) label: only static value cells (module data, `rt_val_*`) may be read, never
+# a local or function code label, a jump table, or another runtime cell (e.g. the thread-context pointer
+# `rt_sa_main_tc`, which would escape TC provenance tracking).
+# local
+def xav_a64_adr_ldr_policy_err(lbl, fn_entries: XaiStrSet, fn_name: str, idx: int) -> str:
+    if (not stringp(lbl)):
+        return (fn_name + "@" + str(idx) + ": forbidden adr-ldr-x of local code label: " + str(lbl))
+    elif (al_truthy(xav_a64_local_lbl_p(lbl)) or
+        (lbl in fn_entries) or
+        al_truthy(xav_str_starts_with_p(lbl, "xfn_")) or
+        al_truthy(xav_str_starts_with_p(lbl, "std_xfn:")) or
+        al_truthy(xav_str_starts_with_p(lbl, "xjtbl_"))):
+        return (fn_name + "@" + str(idx) + ": forbidden adr-ldr-x of code or jump-table label: " + lbl)
+    elif (al_truthy(xav_str_starts_with_p(lbl, "rt_")) and
+        (not al_truthy(xav_str_starts_with_p(lbl, "rt_val_")))):
+        return (fn_name + "@" + str(idx) + ": forbidden adr-ldr-x of runtime cell: " + lbl)
+    else:
+        return ""
+
+# True when `adr-ldr-x` label `lbl` names a cell holding a tagged Alien value (module global `xglb_*`, interned symbol
+# `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_*`), not raw constant-pool bits.
+# local
+def xav_a64_value_cell_lbl_p(lbl) -> bool:
+    return (
+        al_or(
+            xav_str_starts_with_p(lbl, "xglb_"),
+            lambda: al_or(
+                xav_str_starts_with_p(lbl, "xsym_"),
+                lambda: al_or(
+                    xav_str_starts_with_p(lbl, "xq_"),
+                    lambda: al_or(xav_str_starts_with_p(lbl, "xbig_"), lambda: xav_str_starts_with_p(lbl, "rt_val_"))
+                )
+            )
+        )
+        if stringp(lbl)
+        else None
+    )
 
 # Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
 # writeback and `bl`/`blr` caller-saved `x0..x17` + `x30`).
@@ -891,13 +936,20 @@ def xav_a64_gpr_val_read_mask(ins: list[Any]) -> int:
     else:
         return 0
 
-# Construct a 22-slot AArch64 abstract state vector:
-#   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty 5:cs-saves
-#   6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
+# Construct a 29-slot AArch64 abstract state vector:
+#   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
+#   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 #   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
 #   20:flags 21:x9-save-sp (0 when unsaved, else exact negative sp-off of saved x9)
+#   22:elig-m (closure-eligible GPRs) 23:eslots (stack words: bit 1 eligible, bit 2 static-address tainted)
+#   24:tcf (TC words written here: bit 1 forged / not eligible, bit 2 static-address tainted)
+#   25:sa-m (GPRs holding or derived from a static label address)
+#   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
+#   27:ftop-m (GPRs holding the current catch top, loaded from [x28 + 208] since the last catch-top store or call)
+#   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
+#   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 # local
-def xav_a64_mk_st(sp_off: int, framed, fp_saved, fp_off: int, cs_dirty: int, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: int, hp_pre: XaiIntIntMap, hp_cand: int, hp_rem: int, clo_m: int, clofn_m: int, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: int, ctop_m: int, ccand_m: int, crec_m: int, flags: int, x9_save_sp: int) -> list[Any]:
+def xav_a64_mk_st(sp_off: int, framed, fp_saved, fp_off: int, cs_dirty: int, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: int, hp_pre: XaiIntIntMap, hp_cand: int, hp_rem: int, clo_m: int, clofn_m: int, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: int, ctop_m: int, ccand_m: int, crec_m: int, flags: int, x9_save_sp: int, elig_m: int, eslots: XaiIntIntMap, tcf: XaiIntIntMap, sa_m: int, hstk, ftop_m: int, fsa_m: int) -> list[Any]:
     return [
         sp_off,
         framed,
@@ -920,13 +972,38 @@ def xav_a64_mk_st(sp_off: int, framed, fp_saved, fp_off: int, cs_dirty: int, cs_
         ccand_m,
         crec_m,
         flags,
-        x9_save_sp
+        x9_save_sp,
+        elig_m,
+        eslots,
+        tcf,
+        sa_m,
+        hstk,
+        ftop_m,
+        fsa_m
     ]
 
-# Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0).
+# Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0, only the
+# parameter registers x0..x7 closure-eligible).
 # local
 def xav_a64_entry_st() -> list[Any]:
-    return xav_a64_mk_st(0, None, None, 0, 0, {}, {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, 0, 0, 0, 0, 0, 0)
+    return xav_a64_mk_st(0, None, None, 0, 0, {}, {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, 0, 0, 0, 0, 0, 0, 255, {}, {}, 0, None, 0, 0)
+
+# True when catch-handler stack `h` may hold a record this function installed (or is unknown), so the frame must not
+# be left and a potential throw reaches one of its handlers.
+# local
+def xav_a64_hstk_live_p(h) -> bool:
+    return (al_eq(h, sym("unk")) or (pairp(h) and pairp(tail(h))))
+
+# Merge two catch-handler stacks at a CFG join: equal stacks stay, two empty ones become installed-before `(h)`, and
+# any other pair is a mismatch (`unk`, which the caller rejects).
+# local
+def xav_a64_hstk_merge(a, b):
+    if al_equal(a, b):
+        return a
+    elif ((not al_truthy(xav_a64_hstk_live_p(a))) and (not al_truthy(xav_a64_hstk_live_p(b)))):
+        return [sym("h")]
+    else:
+        return sym("unk")
 
 # Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
 # local
@@ -1034,20 +1111,48 @@ def xav_a64_st_eq_p(a: list[Any], b: list[Any]) -> bool:
                                                                             (
                                                                                 (
                                                                                     (
-                                                                                        xav_a64_imap_eq_p(al_at(a, 15), al_at(b, 15))
-                                                                                        if al_truthy(xav_a64_imap_eq_p(al_at(a, 14), al_at(b, 14)))
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    xav_a64_imap_eq_p(al_at(a, 15), al_at(b, 15))
+                                                                                                                    if al_truthy(xav_a64_imap_eq_p(al_at(a, 14), al_at(b, 14)))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xav_a64_imap_eq_p(al_at(a, 13), al_at(b, 13)))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(xav_a64_imap_eq_p(al_at(a, 8), al_at(b, 8)))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_truthy(xav_a64_imap_eq_p(al_at(a, 6), al_at(b, 6)))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(xav_a64_imap_eq_p(al_at(a, 5), al_at(b, 5)))
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(xav_a64_imap_eq_p(al_at(a, 24), al_at(b, 24)))
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(xav_a64_imap_eq_p(al_at(a, 23), al_at(b, 23)))
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_num_eq(al_at(a, 28), al_at(b, 28))
                                                                                         else None
                                                                                     )
-                                                                                    if al_truthy(xav_a64_imap_eq_p(al_at(a, 13), al_at(b, 13)))
+                                                                                    if al_num_eq(al_at(a, 27), al_at(b, 27))
                                                                                     else None
                                                                                 )
-                                                                                if al_truthy(xav_a64_imap_eq_p(al_at(a, 8), al_at(b, 8)))
+                                                                                if al_equal(al_at(a, 26), al_at(b, 26))
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(xav_a64_imap_eq_p(al_at(a, 6), al_at(b, 6)))
+                                                                            if al_num_eq(al_at(a, 25), al_at(b, 25))
                                                                             else None
                                                                         )
-                                                                        if al_truthy(xav_a64_imap_eq_p(al_at(a, 5), al_at(b, 5)))
+                                                                        if al_num_eq(al_at(a, 22), al_at(b, 22))
                                                                         else None
                                                                     )
                                                                     if al_num_eq(al_at(a, 21), al_at(b, 21))
@@ -1123,6 +1228,29 @@ def xav_a64_ptr_merge_a(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, crec_k
         else:
             return xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, (unk | xav_bit(k)))
 
+# Fold keys `ks` of word maps `a`/`b` into `acc` at a CFG join: a bit in `and-m` holds only when it holds on both edges
+# (a missing key reads 0), every other bit when it holds on either edge; zero values are dropped.
+# local
+def xav_a64_word_merge_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, and_m: int, acc: XaiIntIntMap) -> XaiIntIntMap:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        va = al_map_get_or(a, k, 0)
+        vb = al_map_get_or(b, k, 0)
+        v = (((va & vb) & and_m) | ((va | vb) & (and_m ^ 3)))
+        return xav_a64_word_merge_loop(tail(ks), a, b, and_m, (map_del(acc, k) if al_num_eq(v, 0) else map_put(acc, k, v)))
+
+# Merge closure provenance at a CFG join: eligible registers and eligible stack words must hold on both edges, while a
+# forged or static-address-tainted word on either edge stays so.
+# local
+def xav_a64_elig_merge(a: list[Any], b: list[Any]) -> tuple[int, XaiIntIntMap, XaiIntIntMap]:
+    ea = al_at(a, 23)
+    eb = al_at(b, 23)
+    ta = al_at(a, 24)
+    tb = al_at(b, 24)
+    return ((al_at(a, 22) & al_at(b, 22)), xav_a64_word_merge_loop(map_keys(eb), ea, eb, 1, xav_a64_word_merge_loop(map_keys(ea), ea, eb, 1, ea)), (ta if al_num_eq(al_len(tb), 0) else xav_a64_word_merge_loop(map_keys(tb), ta, tb, 0, ta)))
+
 # Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 # local
 def xav_a64_tc_crec_mask(ks: XaiIntList, tc: XaiIntIntMap, acc: int) -> int:
@@ -1142,14 +1270,24 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
         return (None, a, (fn_name + "@B" + str(blk) + ": stack/frame mismatch at CFG merge (sp=" + str(al_at(a, 0)) + " vs " + str(al_at(b, 0)) + ", framed=" + str(al_at(a, 1)) + " vs " + str(al_at(b, 1)) + ")"))
     elif al_truthy(xav_a64_st_eq_p(a, b)):
         return (True, a, "")
+    elif al_eq(xav_a64_hstk_merge(al_at(a, 26), al_at(b, 26)), sym("unk")):
+        return (None, a, (fn_name + "@B" + str(blk) + ": catch handler stack mismatch at CFG merge"))
     else:
         nu, num = (
     ({}, 0)
     if al_num_eq((al_at(a, 7) & al_at(b, 7)), 0)
     else xav_a64_ubnd_merge_loop(map_keys(al_at(a, 6)), al_at(a, 6), al_at(b, 6), {}, 0)
 )
-        crec_a = (al_at(a, 19) | xav_a64_tc_crec_mask(map_keys(al_at(a, 14)), al_at(a, 14), 0))
-        crec_b = (al_at(b, 19) | xav_a64_tc_crec_mask(map_keys(al_at(b, 14)), al_at(b, 14), 0))
+        crec_a = (al_at(a, 19) | (
+            0
+            if al_num_eq((al_at(a, 20) & 8), 0)
+            else xav_a64_tc_crec_mask(map_keys(al_at(a, 14)), al_at(a, 14), 0)
+        ))
+        crec_b = (al_at(b, 19) | (
+            0
+            if al_num_eq((al_at(b, 20) & 8), 0)
+            else xav_a64_tc_crec_mask(map_keys(al_at(b, 14)), al_at(b, 14), 0)
+        ))
         ncrec = (crec_a & crec_b)
         not_crec = (ncrec ^ 2147483647)
         diff_bm = (((al_at(a, 17) ^ al_at(b, 17)) | ((al_at(a, 18) ^ al_at(b, 18)) | (crec_a ^ crec_b))) & not_crec)
@@ -1177,7 +1315,8 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
         same_x9s = (al_bool((al_at(a, 21) < 0)) and al_bool(al_num_eq(al_at(a, 21), al_at(b, 21))))
         nx9s = (al_at(a, 21) if al_truthy(same_x9s) else 0)
         nflags = (lambda fm: (fm if al_truthy(same_x9s) else (fm & (4 ^ 63))))((al_at(a, 20) & al_at(b, 20)))
-        return (True, xav_a64_mk_st(al_at(a, 0), al_at(a, 1), al_at(a, 2), al_at(a, 3), (al_at(a, 4) | al_at(b, 4)), cs_saves, nu, num, hp_pre, (al_at(a, 9) & al_at(b, 9)), hp_rem, (al_at(a, 11) & al_at(b, 11)), (al_at(a, 12) & al_at(b, 12)), consts, ntc, nstk, unk3, (al_at(a, 17) & al_at(b, 17)), (al_at(a, 18) & al_at(b, 18)), ncrec, nflags, nx9s), "")
+        nelig, neslots, ntcf = xav_a64_elig_merge(a, b)
+        return (True, xav_a64_mk_st(al_at(a, 0), al_at(a, 1), al_at(a, 2), al_at(a, 3), (al_at(a, 4) | al_at(b, 4)), cs_saves, nu, num, hp_pre, (al_at(a, 9) & al_at(b, 9)), hp_rem, (al_at(a, 11) & al_at(b, 11)), (al_at(a, 12) & al_at(b, 12)), consts, ntc, nstk, unk3, (al_at(a, 17) & al_at(b, 17)), (al_at(a, 18) & al_at(b, 18)), ncrec, nflags, nx9s, nelig, neslots, ntcf, (al_at(a, 25) | al_at(b, 25)), xav_a64_hstk_merge(al_at(a, 26), al_at(b, 26)), (al_at(a, 27) & al_at(b, 27)), (al_at(a, 28) | al_at(b, 28))), "")
 
 # Return true when byte span `[elo, ehi)` is completely contained within audited public writable Thread-Context
 # (`x28`) slots (Appendix B of docs/AIR.md: 200=extra-argc, 208=catch-top, 216=mv-count, 224=mv-marker,
@@ -1286,6 +1425,37 @@ def xav_a64_store_span(ins: list[Any]) -> tuple[bool, int, int, int]:
         return (True, nth(3, ins), o, al_wrap((o + 16)))
     else:
         return (None, -1, 0, 0)
+
+# Return the index register `Rm` of a register-offset load or store (`ldr-r*`, `ldrs*-r*`, `str-r*`), or -1. The
+# address is `Rn + (Rm << s)`, so with `s = 0` the index is as much an address operand as the base.
+# local
+def xav_a64_dyn_index(ins: list[Any]) -> int:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("str-rx")) or al_equal(__xar_case_k, sym("str-rw")) or al_equal(__xar_case_k, sym("str-rh")) or al_equal(__xar_case_k, sym("str-rb")) or al_equal(__xar_case_k, sym("str-rd")) or al_equal(__xar_case_k, sym("str-rs")) or al_equal(__xar_case_k, sym("str-rq")) or al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")) or al_equal(__xar_case_k, sym("ldr-rd")) or al_equal(__xar_case_k, sym("ldr-rs")) or al_equal(__xar_case_k, sym("ldr-rq")):
+        return nth(3, ins)
+    else:
+        return -1
+
+# True when GPR `r` (0..30) holds a frame, stack, TC, catch or unknown-offset pointer (x28, x29, `tc-ptrs`, `stk-ptrs`,
+# `unk-m`, `ctop-m`, `ccand-m`, `crec-m`), which no indexed or atomic store may use as an address operand.
+# local
+def xav_a64_frame_ptr_reg_p(r: int, st: list[Any]) -> bool:
+    return (
+        al_bool(al_num_eq(r, 28)) or
+        (
+            al_bool(al_num_eq(r, 29)) or
+            (
+                al_bool((r in al_at(st, 14))) or
+                (
+                    al_bool((r in al_at(st, 15))) or
+                    (
+                        al_bool((r < 31)) and
+                        al_bool((not al_num_eq(((al_at(st, 16) | (al_at(st, 17) | (al_at(st, 18) | al_at(st, 19)))) & xav_bit(r)), 0)))
+                    )
+                )
+            )
+        )
+    )
 
 # Return base register for an indexed or atomic store (`str-r*`, `stlr-*`, `stlxr-*`, LSE atomics), or -1.
 # local
@@ -1433,24 +1603,33 @@ def xav_a64_catch_top_src_ok_p(ins: list[Any], st: list[Any]) -> bool:
         )
     )
 
+# True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
+# frame), as opposed to restoring a previous catch top.
+# local
+def xav_a64_crec_install_src_p(rt: int, st: list[Any]) -> bool:
+    return (
+        al_bool((rt < 31)) and
+        (
+            al_bool((not al_num_eq((al_at(st, 19) & xav_bit(rt)), 0))) or
+            (al_bool((rt in al_at(st, 14))) and al_bool(al_num_eq((al_at(st, 14)).get(rt), 8704)))
+        )
+    )
+
 # Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 # for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
 # local
-def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: str, idx: int) -> str:
+def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: str, idx: int, in_pat: bool) -> str:
     op = head(ins)
     tc_ptrs = al_at(st, 14)
     stk_ptrs = al_at(st, 15)
     unk_m = al_at(st, 16)
     crec_m = al_at(st, 19)
     dbase = xav_a64_dyn_store_base(ins)
-    if (dbase >= 0):
-        if (al_num_eq(dbase, 28) or
-            al_num_eq(dbase, 29) or
-            al_num_eq(dbase, 31) or
-            (dbase in tc_ptrs) or
-            (dbase in stk_ptrs) or
-            ((dbase < 31) and
-                (not al_num_eq(((unk_m | (al_at(st, 17) | (al_at(st, 18) | crec_m))) & xav_bit(dbase)), 0)))):
+    didx = (xav_a64_dyn_index(ins) if (dbase >= 0) else -1)
+    if ((didx >= 0) and (didx < 31) and al_truthy(xav_a64_frame_ptr_reg_p(didx, st))):
+        return (fn_name + "@" + str(idx) + ": forbidden indexed store with frame/stack/TC index x" + str(didx))
+    elif (dbase >= 0):
+        if (al_num_eq(dbase, 31) or al_truthy(xav_a64_frame_ptr_reg_p(dbase, st))):
             return (fn_name + "@" + str(idx) + ": forbidden indexed/atomic store through frame/stack/TC base x" + str(dbase))
         else:
             return xav_a64_check_ptr_escape(ins, st, dbase, 0, fn_name, idx)
@@ -1497,19 +1676,27 @@ def xav_a64_check_store(ins: list[Any], st: list[Any], strict_p: bool, fn_name: 
                     (ehi > 8704) and
                     (not al_truthy(xav_a64_crec_store_ok_p(ins, al_wrap((elo - 8704)), st)))):
                     return (fn_name + "@" + str(idx) + ": unverified catch record field store at [x28 + " + str(elo) + "]")
+                elif ((elo < 8736) and (ehi > 8704) and (not al_truthy(in_pat))):
+                    return (fn_name + "@" + str(idx) + ": catch record field store outside the verified catch-enter sequence")
                 elif ((elo < 216) and
                     (ehi > 208) and
                     ((not al_num_eq(elo, 208)) or
                         (not al_num_eq(ehi, 216)) or
                         (not al_truthy(xav_a64_catch_top_src_ok_p(ins, st))))):
                     return (fn_name + "@" + str(idx) + ": catch top [x28 + 208] set to an unverified catch record")
+                elif (al_num_eq(elo, 208) and
+                    (not al_truthy(in_pat)) and
+                    al_truthy(xav_a64_crec_install_src_p(nth(1, ins), st))):
+                    return (fn_name + "@" + str(idx) + ": catch record installed outside the verified catch-enter sequence")
                 else:
                     return ""
             elif ((base < 31) and (not al_num_eq((crec_m & xav_bit(base)), 0))):
-                if al_truthy(xav_a64_crec_store_ok_p(ins, lo, st)):
-                    return ""
-                else:
+                if (not al_truthy(xav_a64_crec_store_ok_p(ins, lo, st))):
                     return (fn_name + "@" + str(idx) + ": unverified catch record field store at offset " + str(lo))
+                elif (not al_truthy(in_pat)):
+                    return (fn_name + "@" + str(idx) + ": catch record field store outside the verified catch-enter sequence")
+                else:
+                    return ""
             elif ((base < 31) and
                 (not al_num_eq(((unk_m | (al_at(st, 17) | al_at(st, 18))) & xav_bit(base)), 0))):
                 return (fn_name + "@" + str(idx) + ": store through unknown-offset frame/TC pointer x" + str(base))
@@ -1579,7 +1766,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
             b = xav_bit(al_wrap((rt - 19)))
             off = al_wrap((boff + nth(3, ins)))
             if ((rt in saves) and al_num_eq(saves.get(rt), off)):
-                return ((dirty & (b ^ 127)), saves)
+                return ((dirty & (b ^ 32767)), saves)
             else:
                 return ((dirty | b), saves)
         else:
@@ -1595,7 +1782,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
             d1 = (
                 (
                     lambda b:
-                        ((dirty & (b ^ 127)) if ((r1 in saves) and al_num_eq(saves.get(r1), off)) else (dirty | b))
+                        ((dirty & (b ^ 32767)) if ((r1 in saves) and al_num_eq(saves.get(r1), off)) else (dirty | b))
                 )(xav_bit(al_wrap((r1 - 19))))
                 if ((r1 >= 19) and (r1 <= 25))
                 else dirty
@@ -1604,7 +1791,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
                 (
                     lambda b:
                         (
-                            (d1 & (b ^ 127))
+                            (d1 & (b ^ 32767))
                             if ((r2 in saves) and al_num_eq(saves.get(r2), al_wrap((off + 8))))
                             else (d1 | b)
                         )
@@ -1623,6 +1810,155 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
         )
         cs_w = ((wmask >> 19) & 127)
         return ((dirty | cs_w), s1)
+
+# Return the `cs-dirty` bit (7..14) of callee-saved FP/SIMD register `r` in 8..15 (AAPCS64 preserves the low 64 bits
+# d8..d15 of v8..v15), or 0 for any other register.
+# local
+def xav_a64_fp_cs_bit(r) -> int:
+    if (al_truthy(fixnump(r)) and (r >= 8) and (r <= 15)):
+        return xav_bit(al_wrap((r - 1)))
+    else:
+        return 0
+
+# Return the bit of FP/SIMD register `r` (0..31), or 0.
+# local
+def xav_a64_vbit(r) -> int:
+    if (al_truthy(fixnump(r)) and (r >= 0) and (r <= 31)):
+        return xav_bit(r)
+    else:
+        return 0
+
+# Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
+# vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
+# local
+def xav_a64_fp_dest_mask(ins: list[Any]) -> int:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("fmov-dx")) or al_equal(__xar_case_k, sym("scvtf-dx")) or al_equal(__xar_case_k, sym("fsqrt-s")) or al_equal(__xar_case_k, sym("fmov-ss")) or al_equal(__xar_case_k, sym("fmov-sx")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")) or al_equal(__xar_case_k, sym("cnt-8b")) or al_equal(__xar_case_k, sym("addv-8b")) or al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")) or al_equal(__xar_case_k, sym("v-sha256h")) or al_equal(__xar_case_k, sym("v-sha256h2")) or al_equal(__xar_case_k, sym("v-sha256su1")) or al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmadd-s")) or al_equal(__xar_case_k, sym("fmsub-d")) or al_equal(__xar_case_k, sym("fmsub-s")) or al_equal(__xar_case_k, sym("fcsel-d")) or al_equal(__xar_case_k, sym("ldr-d")) or al_equal(__xar_case_k, sym("ldr-s")) or al_equal(__xar_case_k, sym("ldr-q")) or al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldur-s")) or al_equal(__xar_case_k, sym("ldur-q")) or al_equal(__xar_case_k, sym("ldr-rd")) or al_equal(__xar_case_k, sym("ldr-rs")) or al_equal(__xar_case_k, sym("ldr-rq")) or al_equal(__xar_case_k, sym("v-mov")) or al_equal(__xar_case_k, sym("v-fcvtl")) or al_equal(__xar_case_k, sym("v-fcvtl2")) or al_equal(__xar_case_k, sym("v-sxtl")) or al_equal(__xar_case_k, sym("v-addp-d")) or al_equal(__xar_case_k, sym("v-faddp-d")) or al_equal(__xar_case_k, sym("v-rev32")) or al_equal(__xar_case_k, sym("v-sha256su0")) or al_equal(__xar_case_k, sym("v-dup-s")) or al_equal(__xar_case_k, sym("v-dup-d")) or al_equal(__xar_case_k, sym("v-movi0")) or al_equal(__xar_case_k, sym("fmov-di")):
+        return xav_a64_vbit(nth(1, ins))
+    elif al_equal(__xar_case_k, sym("ldp-d-off")) or al_equal(__xar_case_k, sym("ldp-q-off")):
+        return (xav_a64_vbit(nth(1, ins)) | xav_a64_vbit(nth(2, ins)))
+    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-addv")) or al_equal(__xar_case_k, sym("v-sminv")) or al_equal(__xar_case_k, sym("v-smaxv")) or al_equal(__xar_case_k, sym("v-dup-gpr")) or al_equal(__xar_case_k, sym("v-ushr")) or al_equal(__xar_case_k, sym("v-usra")) or al_equal(__xar_case_k, sym("v-dup-elt")):
+        return xav_a64_vbit(nth(2, ins))
+    else:
+        return 0
+
+# Return the d8..d15 `cs-dirty` bits (7..14) for the FP/SIMD destinations of `ins` (xav-a64-fp-dest-mask).
+# local
+def xav_a64_fp_cs_wmask(ins: list[Any]) -> int:
+    return ((xav_a64_fp_dest_mask(ins) >> 1) & 32640)
+
+# Return the bitmask of FP/SIMD source registers of an FP/SIMD compute op or FP-to-GPR move `ins` (accumulating NEON
+# and SHA ops also read their destination); 0 for loads, stores, GPR-to-FP moves and immediates.
+# local
+def xav_a64_fp_src_mask(ins: list[Any]) -> int:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("fsqrt-s")) or al_equal(__xar_case_k, sym("fmov-ss")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")) or al_equal(__xar_case_k, sym("cnt-8b")) or al_equal(__xar_case_k, sym("addv-8b")) or al_equal(__xar_case_k, sym("v-mov")) or al_equal(__xar_case_k, sym("v-fcvtl")) or al_equal(__xar_case_k, sym("v-fcvtl2")) or al_equal(__xar_case_k, sym("v-sxtl")) or al_equal(__xar_case_k, sym("v-addp-d")) or al_equal(__xar_case_k, sym("v-faddp-d")) or al_equal(__xar_case_k, sym("v-rev32")) or al_equal(__xar_case_k, sym("v-dup-s")) or al_equal(__xar_case_k, sym("v-dup-d")) or al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-xs")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("v-umov-b")) or al_equal(__xar_case_k, sym("v-umov-h")) or al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("v-umov-d")) or al_equal(__xar_case_k, sym("v-smov-b")) or al_equal(__xar_case_k, sym("v-smov-h")) or al_equal(__xar_case_k, sym("v-smov-s")):
+        return xav_a64_vbit(nth(2, ins))
+    elif al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")) or al_equal(__xar_case_k, sym("fcsel-d")):
+        return (xav_a64_vbit(nth(2, ins)) | xav_a64_vbit(nth(3, ins)))
+    elif al_equal(__xar_case_k, sym("v-sha256h")) or al_equal(__xar_case_k, sym("v-sha256h2")) or al_equal(__xar_case_k, sym("v-sha256su1")):
+        return (xav_a64_vbit(nth(1, ins)) | (xav_a64_vbit(nth(2, ins)) | xav_a64_vbit(nth(3, ins))))
+    elif al_equal(__xar_case_k, sym("v-sha256su0")):
+        return (xav_a64_vbit(nth(1, ins)) | xav_a64_vbit(nth(2, ins)))
+    elif al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmadd-s")) or al_equal(__xar_case_k, sym("fmsub-d")) or al_equal(__xar_case_k, sym("fmsub-s")):
+        return (xav_a64_vbit(nth(2, ins)) | (xav_a64_vbit(nth(3, ins)) | xav_a64_vbit(nth(4, ins))))
+    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-orr")):
+        return (xav_a64_vbit(nth(3, ins)) | xav_a64_vbit(nth(4, ins)))
+    elif al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-fmla")):
+        return (xav_a64_vbit(nth(2, ins)) | (xav_a64_vbit(nth(3, ins)) | xav_a64_vbit(nth(4, ins))))
+    elif al_equal(__xar_case_k, sym("v-addv")) or al_equal(__xar_case_k, sym("v-sminv")) or al_equal(__xar_case_k, sym("v-smaxv")) or al_equal(__xar_case_k, sym("v-ushr")) or al_equal(__xar_case_k, sym("v-dup-elt")):
+        return xav_a64_vbit(nth(3, ins))
+    elif al_equal(__xar_case_k, sym("v-usra")):
+        return (xav_a64_vbit(nth(2, ins)) | xav_a64_vbit(nth(3, ins)))
+    else:
+        return 0
+
+# Advance `fsa-m` (FP/SIMD registers holding bits of a static label address): a GPR-to-FP move or conversion of a
+# `sa-m` register, an FP load through a tainted address or of a tainted own stack/TC word, and any FP compute op with a
+# tainted source taint their destination; other writes clean it, and calls keep only the preserved v8..v15.
+# local
+def xav_a64_step_fsa(ins: list[Any], st: list[Any]) -> int:
+    op = head(ins)
+    f = al_at(st, 28)
+    dm = xav_a64_fp_dest_mask(ins)
+    if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+        return (f & 65280)
+    elif al_num_eq(dm, 0):
+        return f
+    else:
+        f0 = (f & (dm ^ 4294967295))
+        taint = (lambda __xar_k: (al_bool((not al_num_eq((al_at(st, 25) & xav_a64_reg_bit(nth(2, ins), None)), 0))) if al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("scvtf-dx")) else (al_bool((not al_num_eq((al_at(st, 25) & xav_a64_reg_bit(nth(3, ins), None)), 0))) if al_equal(__xar_k, sym("v-dup-gpr")) else (al_or(
+            xav_a64_load_reads_sa_p(ins, st),
+            lambda: al_bool((not al_num_eq((al_at(st, 25) & (xav_a64_reg_bit(nth((3 if (al_eq(op, sym("ldp-d-off")) or al_eq(op, sym("ldp-q-off"))) else 2), ins), None) | (xav_a64_reg_bit(nth(3, ins), None) if (xav_a64_dyn_index(ins) >= 0) else 0))), 0)))
+        ) if al_equal(__xar_k, sym("ldr-d")) or al_equal(__xar_k, sym("ldur-d")) or al_equal(__xar_k, sym("ldr-s")) or al_equal(__xar_k, sym("ldur-s")) or al_equal(__xar_k, sym("ldr-q")) or al_equal(__xar_k, sym("ldur-q")) or al_equal(__xar_k, sym("ldr-rd")) or al_equal(__xar_k, sym("ldr-rs")) or al_equal(__xar_k, sym("ldr-rq")) or al_equal(__xar_k, sym("ldp-d-off")) or al_equal(__xar_k, sym("ldp-q-off")) else al_bool((not al_num_eq((f & xav_a64_fp_src_mask(ins)), 0)))))))(op)
+        if al_truthy(taint):
+            return (f0 | dm)
+        else:
+            return f0
+
+# True when FP register `r` is a clean (unclobbered) callee-saved d8..d15 register, so storing it records a save.
+# local
+def xav_a64_fp_cs_clean_p(r, dirty: int) -> bool:
+    b = xav_a64_fp_cs_bit(r)
+    return (al_bool((b > 0)) and al_bool(al_num_eq((dirty & b), 0)))
+
+# Reload transfer for callee-saved FP register `r` from entry-SP-relative slot `off`: restoring from the exact slot its
+# clean value was saved to clears its dirty bit, any other write of d8..d15 sets it.
+# local
+def xav_a64_fp_cs_reload(r, stk: bool, off: int, dirty: int, saves: XaiIntIntMap) -> int:
+    b = xav_a64_fp_cs_bit(r)
+    if al_num_eq(b, 0):
+        return dirty
+    elif (al_truthy(stk) and
+        (al_wrap((100 + r)) in saves) and
+        al_num_eq(saves.get(al_wrap((100 + r))), off)):
+        return (dirty & (b ^ 32767))
+    else:
+        return (dirty | b)
+
+# Update the d8..d15 part of `(cs-dirty, cs-saves)` (keys 108..115) after the GPR step `xav-a64-step-cs` (which already
+# invalidated every save slot a store overlaps): stack saves by `str-d`/`stur-d`/`str-q`/`stur-q`/`stp-d-off`/
+# `stp-q-off` of a clean register, exact-slot reloads by `ldr-d`/`ldur-d`/`ldr-q`/`ldur-q`/`ldp-d-off`/`ldp-q-off`.
+# local
+def xav_a64_step_cs_fp(ins: list[Any], st: list[Any], dirty: int, saves: XaiIntIntMap) -> tuple[int, XaiIntIntMap]:
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("str-d")) or al_equal(__xar_case_k, sym("stur-d")) or al_equal(__xar_case_k, sym("str-q")) or al_equal(__xar_case_k, sym("stur-q")):
+        is_stk, boff = xav_a64_stk_base_off(nth(2, ins), st)
+        if (al_truthy(is_stk) and al_truthy(xav_a64_fp_cs_clean_p(nth(1, ins), dirty))):
+            return (dirty, map_put(saves, al_wrap((100 + nth(1, ins))), al_wrap((boff + nth(3, ins)))))
+        else:
+            return (dirty, saves)
+    elif al_equal(__xar_case_k, sym("stp-d-off")) or al_equal(__xar_case_k, sym("stp-q-off")):
+        is_stk, boff = xav_a64_stk_base_off(nth(3, ins), st)
+        if (not al_truthy(is_stk)):
+            return (dirty, saves)
+        else:
+            sc = (8 if al_eq(op, sym("stp-d-off")) else 16)
+            off = al_wrap((boff + al_wrap((sc * nth(4, ins)))))
+            r1 = nth(1, ins)
+            r2 = nth(2, ins)
+            s1 = (
+                map_put(saves, al_wrap((100 + r1)), off)
+                if al_truthy(xav_a64_fp_cs_clean_p(r1, dirty))
+                else saves
+            )
+            return (dirty, (
+                map_put(s1, al_wrap((100 + r2)), al_wrap((off + sc)))
+                if al_truthy(xav_a64_fp_cs_clean_p(r2, dirty))
+                else s1
+            ))
+    elif al_equal(__xar_case_k, sym("ldr-d")) or al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-q")) or al_equal(__xar_case_k, sym("ldur-q")):
+        is_stk, boff = xav_a64_stk_base_off(nth(2, ins), st)
+        return (xav_a64_fp_cs_reload(nth(1, ins), is_stk, al_wrap((boff + nth(3, ins))), dirty, saves), saves)
+    elif al_equal(__xar_case_k, sym("ldp-d-off")) or al_equal(__xar_case_k, sym("ldp-q-off")):
+        is_stk, boff = xav_a64_stk_base_off(nth(3, ins), st)
+        sc = (8 if al_eq(op, sym("ldp-d-off")) else 16)
+        off = al_wrap((boff + al_wrap((sc * nth(4, ins)))))
+        d1 = xav_a64_fp_cs_reload(nth(1, ins), is_stk, off, dirty, saves)
+        return (xav_a64_fp_cs_reload(nth(2, ins), is_stk, al_wrap((off + sc)), d1, saves), saves)
+    else:
+        return ((dirty | xav_a64_fp_cs_wmask(ins)), saves)
 
 # Resolve a base register to its exact `x28` TC offset if it is `x28` or in `tc-ptrs`, else `(values nil 0)`.
 # local
@@ -1779,14 +2115,19 @@ def xav_a64_step_ubnds(ins: list[Any], ubnds: XaiIntIntMap, um: int, wmask: int)
     else:
         return xav_a64_ubnd_kill(ubnds, um, wmask)
 
-# Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks).
+# Advance tracked small GPR constants `consts` (used for large `sub-ext sp` and `add-r x27` checks), plus the code
+# address markers of `adr-lbl` (local labels, and verified function entries / closure dispatchers for the A7 sinks).
 # local
-def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int) -> XaiIntIntMap:
+def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_entries: XaiStrSet, strict_p: bool) -> XaiIntIntMap:
     op = head(ins)
     if (al_eq(op, sym("adr-lbl")) and
         (nth(1, ins) < 31) and
         al_truthy(xav_a64_local_lbl_p(nth(2, ins)))):
         return map_put(consts, nth(1, ins), xav_a64_code_lbl_mark())
+    elif (al_eq(op, sym("adr-lbl")) and
+        (nth(1, ins) < 31) and
+        (not al_num_eq(xav_a64_code_addr_mark(nth(2, ins), fn_entries, strict_p), 0))):
+        return map_put(consts, nth(1, ins), xav_a64_code_addr_mark(nth(2, ins), fn_entries, strict_p))
     elif (al_eq(op, sym("movz")) and (nth(1, ins) < 31)):
         rd = nth(1, ins)
         imm = nth(2, ins)
@@ -1929,6 +2270,8 @@ def xav_a64_check_exit(st: list[Any], fn_name: str, idx: int, what: str) -> str:
         return (fn_name + "@" + str(idx) + ": " + what + " with unbalanced stack pointer sp (" + str(al_at(st, 0)) + ")")
     elif (not al_num_eq(al_at(st, 4), 0)):
         return (fn_name + "@" + str(idx) + ": " + what + " with unrestored callee-saved register(s) mask=" + str(al_at(st, 4)))
+    elif al_truthy(xav_a64_hstk_live_p(al_at(st, 26))):
+        return (fn_name + "@" + str(idx) + ": " + what + " with own catch record still installed")
     else:
         return ""
 
@@ -2038,7 +2381,7 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
         elif (al_eq(op, sym("add-i")) and
             al_num_eq(delta, 32) and
             (rn < 31) and
-            (not al_num_eq((ctop_in & xav_bit(rn)), 0))):
+            (not al_num_eq((al_at(st, 27) & xav_bit(rn)), 0))):
             return (tc0, stk0, (unk0 | rbit), ctop0, (ccand0 | rbit), crec0)
         elif (al_num_eq(rn, 29) or
             ((rn < 31) and (not al_num_eq(((unk_in | (ctop_in | (ccand_in | crec_in))) & xav_bit(rn)), 0)))):
@@ -2118,19 +2461,573 @@ def xav_a64_step_hp_pre(ins: list[Any], hp_pre: XaiIntIntMap, consts: XaiIntIntM
         else:
             return hp0
 
+# True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
+# a real closure value.
+# local
+def xav_a64_clo_lbl_p(lbl) -> bool:
+    return (
+        al_or(
+            xav_str_starts_with_p(lbl, "rt_clo_"),
+            lambda: al_or(xav_str_starts_with_p(lbl, "rt_acr_clo_"), lambda: xav_str_starts_with_p(lbl, "xclo_"))
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# Return how runtime routine `lbl` receives the closure it calls after only a tag check (so a forged tag-4 word reaches
+# an arbitrary code address, exactly like an inline `blr`): 1 in x0 (`rt_call_clo*`), 2 as `argv[0]` of the variadic
+# `(x0 = argc, x1 = argv)` convention (`rt_b_funcall`, `rt_b_apply`), or 0 for any other label.
+# local
+def xav_a64_clo_disp_kind(lbl) -> int:
+    if (not stringp(lbl)):
+        return 0
+    elif (al_equal(lbl, "rt_call_clo") or
+        al_equal(lbl, "rt_call_clo_vec") or
+        al_equal(lbl, "rt_call_clo_task") or
+        al_equal(lbl, "rt_call_clo_task_vec")):
+        return 1
+    elif (al_equal(lbl, "rt_b_funcall") or al_equal(lbl, "rt_b_apply")):
+        return 2
+    else:
+        return 0
+
+# Marker value in `consts` of a register holding the address of a verified, callable function entry or runtime routine
+# from `adr-lbl` (a legal rt_tail_guard target or rt_alloc_clo code pointer); far negative like xav-a64-code-lbl-mark.
+# local
+def xav_a64_fn_entry_mark() -> int:
+    return -1152921504606846973
+
+# Marker value in `consts` of a register holding the address of a closure dispatcher of kind `k` (xav-a64-clo-disp-kind)
+# from `adr-lbl`: a legal rt_tail_guard target only when xav-a64-clo-disp-ok-p holds, never closure code.
+# local
+def xav_a64_disp_mark(k: int) -> int:
+    return al_wrap((-1152921504606846973 + al_wrap((2 * k))))
+
+# Return the `consts` marker for `adr-lbl` of non-local label `lbl`: the dispatcher or function-entry marker when a
+# direct `bl`/`b` to it would pass xav-a64-target-policy-err, or 0 for trap/unwind labels, the register-target
+# trampolines (`rt_tail_guard*`, `rt_alloc_clo`) and every rejected or data label.
+# local
+def xav_a64_code_addr_mark(lbl, fn_entries: XaiStrSet, strict_p: bool) -> int:
+    if (not stringp(lbl)):
+        return 0
+    elif (al_truthy(xav_a64_trap_lbl_p(lbl)) or
+        al_truthy(xav_str_starts_with_p(lbl, "rt_tail_guard")) or
+        al_equal(lbl, "rt_alloc_clo")):
+        return 0
+    elif (not al_equal(xav_a64_target_policy_err(lbl, fn_entries, strict_p, "", 0), "")):
+        return 0
+    elif (xav_a64_clo_disp_kind(lbl) > 0):
+        return xav_a64_disp_mark(xav_a64_clo_disp_kind(lbl))
+    else:
+        return xav_a64_fn_entry_mark()
+
+# Delete every key of `m` whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)`.
+# local
+def xav_a64_del_overlap_loop(ks: XaiIntList, m: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
+    if (ks is None):
+        return m
+    else:
+        k = head(ks)
+        return xav_a64_del_overlap_loop(tail(ks), (map_del(m, k) if ((k < hi) and (al_wrap((k + 8)) > lo)) else m), lo, hi)
+
+# Delete every key below `lim` (stack words under sp, which a callee or signal frame may overwrite).
+# local
+def xav_a64_del_below_loop(ks: XaiIntList, m: XaiIntIntMap, lim: int) -> XaiIntIntMap:
+    if (ks is None):
+        return m
+    else:
+        return xav_a64_del_below_loop(tail(ks), (map_del(m, head(ks)) if (head(ks) < lim) else m), lim)
+
+# True when GPR `r` (0..30) is closure-eligible in mask `em`.
+# local
+def xav_a64_elig_reg_p(r, em: int) -> bool:
+    return (
+        (al_bool((r >= 0)) and (al_bool((r < 31)) and al_bool((not al_num_eq((em & xav_bit(r)), 0)))))
+        if al_truthy(fixnump(r))
+        else None
+    )
+
+# True when a 64-bit load of `[base + off]` may yield a closure-eligible word: an own stack slot only when it was last
+# written whole by an eligible register, a TC word only in the extra-argument (512..8703) or multi-value root
+# (232..263) areas and not forged in this function, never through x26/x27 or a TC/frame/catch pointer of unknown
+# offset, and otherwise heap or global memory under the AIR-verified typed-value invariant.
+# local
+def xav_a64_load_elig_p(base: int, off: int, st: list[Any]) -> bool:
+    is_stk, boff = xav_a64_stk_base_off(base, st)
+    if al_truthy(is_stk):
+        return al_bool(al_num_eq((al_map_get_or(al_at(st, 23), al_wrap((boff + off)), 0) & 1), 1))
+    else:
+        is_tc, toff = xav_a64_tc_base_off(base, al_at(st, 14))
+        if al_truthy(is_tc):
+            w = al_wrap((toff + off))
+            return (
+                al_bool(al_num_eq((w & 7), 0)) and
+                (
+                    al_bool(al_num_eq((al_map_get_or(al_at(st, 24), w, 0) & 1), 0)) and
+                    ((al_bool((w >= 232)) and al_bool((w < 264))) or (al_bool((w >= 512)) and al_bool((w < 8704))))
+                )
+            )
+        else:
+            return (
+                al_bool((base < 31)) and
+                (
+                    al_bool((not al_num_eq(base, 26))) and
+                    (
+                        al_bool((not al_num_eq(base, 27))) and
+                        al_bool(al_num_eq(((al_at(st, 25) | xav_a64_all_ptr_mask(st)) & xav_bit(base)), 0))
+                    )
+                )
+            )
+
+# True when register-offset index `x` keeps a load in heap memory: XZR, or a register that is neither a frame / stack /
+# TC / catch pointer, x26/x27, nor a static label address (with shift 0 the index is a full address operand).
+# local
+def xav_a64_heap_index_p(x: int, st: list[Any]) -> bool:
+    return (
+        al_bool(al_num_eq(x, 31)) or
+        (
+            al_bool((not al_num_eq(x, 26))) and
+            (
+                al_bool((not al_num_eq(x, 27))) and
+                (
+                    al_bool((not al_truthy(xav_a64_frame_ptr_reg_p(x, st)))) and
+                    al_bool(al_num_eq((al_at(st, 25) & xav_bit(x)), 0))
+                )
+            )
+        )
+    )
+
+# Return the closure-eligibility bits a GPR-writing `ins` generates (A7). A register is eligible when, if its low 3
+# bits are the closure tag 4, it holds a real closure: call results x0..x7, copies and `csel` of eligible registers,
+# 64-bit loads passing xav-a64-load-elig-p (a dynamic `ldr-rx` only from heap memory), an `adr-lbl-add` of a closure
+# label + 4, an `adr-ldr-x` of a value cell, `cset`, and an exact `movz`/`movk` constant (post-step `nconsts`)
+# whose low 3 bits are not 4; 0 for every other op.
+# local
+def xav_a64_elig_gen(ins: list[Any], st: list[Any], rbit: int, nconsts: XaiIntIntMap) -> int:
+    op = head(ins)
+    em = al_at(st, 22)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("blr")):
+        return 255
+    elif al_equal(__xar_case_k, sym("cset")):
+        return rbit
+    elif al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movk")):
+        rd = nth(1, ins)
+        if ((rd in nconsts) and (nconsts.get(rd) >= 0) and (not al_num_eq((nconsts.get(rd) & 7), 4))):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("mov-rr")):
+        if al_truthy(xav_a64_elig_reg_p(nth(2, ins), em)):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("csel")):
+        if (al_truthy(xav_a64_elig_reg_p(nth(2, ins), em)) and
+            al_truthy(xav_a64_elig_reg_p(nth(3, ins), em))):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldur-x")):
+        if al_truthy(xav_a64_load_elig_p(nth(2, ins), nth(3, ins), st)):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldaxr-x")):
+        if al_truthy(xav_a64_load_elig_p(nth(2, ins), 0, st)):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("ldr-rx")):
+        b = nth(2, ins)
+        x = nth(3, ins)
+        if ((not al_num_eq(b, 31)) and
+            (not al_num_eq(b, 29)) and
+            (not al_num_eq(b, 28)) and
+            (not (b in al_at(st, 14))) and
+            (not (b in al_at(st, 15))) and
+            al_truthy(xav_a64_heap_index_p(x, st)) and
+            al_truthy(xav_a64_load_elig_p(b, 0, st))):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-post")):
+        r1 = nth(1, ins)
+        r2 = nth(2, ins)
+        b = nth(3, ins)
+        off = (0 if al_eq(op, sym("ldp-post")) else al_wrap((8 * nth(4, ins))))
+        return ((xav_bit(r1) if ((r1 < 31) and al_truthy(xav_a64_load_elig_p(b, off, st))) else 0) | (
+            xav_bit(r2)
+            if ((r2 < 31) and al_truthy(xav_a64_load_elig_p(b, al_wrap((off + 8)), st)))
+            else 0
+        ))
+    elif al_equal(__xar_case_k, sym("adr-lbl-add")):
+        if (al_truthy(xav_a64_clo_lbl_p(nth(2, ins))) and al_num_eq(nth(3, ins), 4)):
+            return rbit
+        else:
+            return 0
+    elif al_equal(__xar_case_k, sym("adr-ldr-x")):
+        if al_truthy(xav_a64_value_cell_lbl_p(nth(2, ins))):
+            return rbit
+        else:
+            return 0
+    else:
+        return 0
+
+# Return the address-register bitmask (base, plus index for `ldr-r*`) of a GPR load `ins`, or -1 for any other op.
+# local
+def xav_a64_load_addr_mask(ins: list[Any]) -> int:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldrsw-x")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldrsh-x")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldrsb-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldursw-x")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldursh-x")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldursb-x")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldaxr-b")):
+        return xav_a64_reg_bit(nth(2, ins), None)
+    elif al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")):
+        return (xav_a64_reg_bit(nth(2, ins), None) | xav_a64_reg_bit(nth(3, ins), None))
+    elif al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-post")):
+        return xav_a64_reg_bit(nth(3, ins), None)
+    else:
+        return -1
+
+# Advance `ftop-m`: a 64-bit load of the catch top word [x28 + 208] (directly or through an exact TC pointer) and copies
+# of it hold the current top; any catch-top store or call clears the mask (the top may have changed).
+# local
+def xav_a64_step_ftop(ins: list[Any], st: list[Any], wmask: int) -> int:
+    op = head(ins)
+    f0 = (al_at(st, 27) & ((wmask & 2147483647) ^ 2147483647))
+    rd = (nth(1, ins) if (pairp(tail(ins)) and al_truthy(fixnump(nth(1, ins)))) else -1)
+    if (al_eq(op, sym("bl")) or al_eq(op, sym("blr")) or al_truthy(xav_a64_top_store_p(ins, st))):
+        return 0
+    elif ((rd < 0) or (rd >= 31)):
+        return f0
+    elif (al_eq(op, sym("mov-rr")) and
+        (nth(2, ins) < 31) and
+        (not al_num_eq((al_at(st, 27) & xav_bit(nth(2, ins))), 0))):
+        return (f0 | xav_bit(rd))
+    elif (al_eq(op, sym("ldr-x")) or al_eq(op, sym("ldur-x"))):
+        is_tc, toff = xav_a64_tc_base_off(nth(2, ins), al_at(st, 14))
+        if (al_truthy(is_tc) and al_num_eq(al_wrap((toff + nth(3, ins))), 208)):
+            return (f0 | xav_bit(rd))
+        else:
+            return f0
+    else:
+        return f0
+
+# Advance the static-label-address taint `sa-m`: `adr-lbl`/`adr-lbl-add` results (code, jump tables, static closures
+# and literals all live in the writable data or code image), words loaded through a tainted address, and every
+# non-call result computed from a tainted register. Stores through `sa-m` are rejected (xav-a64-sa-store-err) and
+# loads through it never yield closure-eligible words (xav-a64-load-elig-p).
+# local
+def xav_a64_step_sa(ins: list[Any], st: list[Any], wmask: int) -> int:
+    op = head(ins)
+    sa = al_at(st, 25)
+    w31 = (wmask & 2147483647)
+    sa0 = (sa & (w31 ^ 2147483647))
+    lm = xav_a64_load_addr_mask(ins)
+    if al_num_eq(w31, 0):
+        return sa0
+    elif (al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))):
+        return (sa0 | w31)
+    elif (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+        return sa0
+    elif al_truthy(xav_a64_fp_to_gpr_op_p(op)):
+        if al_num_eq((al_at(st, 28) & xav_a64_fp_src_mask(ins)), 0):
+            return sa0
+        else:
+            return (sa0 | w31)
+    elif (lm >= 0):
+        if (al_num_eq((lm & sa), 0) and (not al_truthy(xav_a64_load_reads_sa_p(ins, st)))):
+            return sa0
+        else:
+            return (sa0 | w31)
+    elif (not al_num_eq((xav_a64_gpr_val_read_mask(ins) & sa), 0)):
+        return (sa0 | w31)
+    else:
+        return sa0
+
+# True when `op` moves or converts an FP/SIMD register into a GPR.
+# local
+def xav_a64_fp_to_gpr_op_p(op) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("fmov-xd")) or al_equal(__xar_case_k, sym("fmov-xs")) or al_equal(__xar_case_k, sym("fcvtzs-xd")) or al_equal(__xar_case_k, sym("v-umov-b")) or al_equal(__xar_case_k, sym("v-umov-h")) or al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("v-umov-d")) or al_equal(__xar_case_k, sym("v-smov-b")) or al_equal(__xar_case_k, sym("v-smov-h")) or al_equal(__xar_case_k, sym("v-smov-s")):
+        return True
+    else:
+        return None
+
+# True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)`.
+# local
+def xav_a64_word_bit_overlap_p(ks: XaiIntList, m: XaiIntIntMap, lo: int, hi: int, bit: int) -> bool:
+    if (ks is None):
+        return None
+    elif ((head(ks) < hi) and
+        (al_wrap((head(ks) + 8)) > lo) and
+        (not al_num_eq((m.get(head(ks)) & bit), 0))):
+        return True
+    else:
+        return xav_a64_word_bit_overlap_p(tail(ks), m, lo, hi, bit)
+
+# Return the byte width read by GPR or FP/SIMD load `op` (a pair counts both registers), or 0 for any other op.
+# local
+def xav_a64_load_width(op) -> int:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldr-d")) or al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rd")):
+        return 8
+    elif al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldrsw-x")) or al_equal(__xar_case_k, sym("ldursw-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldr-s")) or al_equal(__xar_case_k, sym("ldur-s")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rs")):
+        return 4
+    elif al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldrsh-x")) or al_equal(__xar_case_k, sym("ldursh-x")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")):
+        return 2
+    elif al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldrsb-x")) or al_equal(__xar_case_k, sym("ldursb-x")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-b")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")):
+        return 1
+    elif al_equal(__xar_case_k, sym("ldr-q")) or al_equal(__xar_case_k, sym("ldur-q")) or al_equal(__xar_case_k, sym("ldr-rq")) or al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-post")) or al_equal(__xar_case_k, sym("ldp-d-off")):
+        return 16
+    elif al_equal(__xar_case_k, sym("ldp-q-off")):
+        return 32
+    else:
+        return 0
+
+# Return the immediate byte offset of a non-register-offset load `ins` (0 for `ldar`/`ldaxr`/`ldp-post`).
+# local
+def xav_a64_load_off(ins: list[Any]) -> int:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-d-off")):
+        return al_wrap((8 * nth(4, ins)))
+    elif al_equal(__xar_case_k, sym("ldp-q-off")):
+        return al_wrap((16 * nth(4, ins)))
+    elif al_equal(__xar_case_k, sym("ldp-post")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldaxr-b")):
+        return 0
+    else:
+        return nth(3, ins)
+
+# True when load `ins` may read a static-address tainted word of the own frame or thread context: an overlapping tainted
+# stack or TC word, a frame read below sp (a callee's stale data), or a register-offset load whose base or index is a
+# frame/stack/TC pointer (its slot is unknown). Spilling a label address and reloading it therefore keeps the taint.
+# local
+def xav_a64_load_reads_sa_p(ins: list[Any], st: list[Any]) -> bool:
+    op = head(ins)
+    w = xav_a64_load_width(op)
+    di = xav_a64_dyn_index(ins)
+    if al_num_eq(w, 0):
+        return None
+    elif (di >= 0):
+        b = nth(2, ins)
+        return (
+            True
+            if al_num_eq(b, 31)
+            else al_or(
+                xav_a64_frame_ptr_reg_p(b, st),
+                lambda: (xav_a64_frame_ptr_reg_p(di, st) if (di < 31) else None)
+            )
+        )
+    else:
+        b = (
+            nth(3, ins)
+            if (al_eq(op, sym("ldp-off")) or
+                al_eq(op, sym("ldp-post")) or
+                al_eq(op, sym("ldp-d-off")) or
+                al_eq(op, sym("ldp-q-off")))
+            else nth(2, ins)
+        )
+        off = xav_a64_load_off(ins)
+        is_stk, boff = xav_a64_stk_base_off(b, st)
+        if al_truthy(is_stk):
+            lo = al_wrap((boff + off))
+            return (
+                True
+                if (lo < al_at(st, 0))
+                else xav_a64_word_bit_overlap_p(map_keys(al_at(st, 23)), al_at(st, 23), lo, al_wrap((lo + w)), 2)
+            )
+        else:
+            is_tc, toff = xav_a64_tc_base_off(b, al_at(st, 14))
+            return (
+                xav_a64_word_bit_overlap_p(map_keys(al_at(st, 24)), al_at(st, 24), al_wrap((toff + off)), al_wrap((toff + al_wrap((off + w)))), 2)
+                if al_truthy(is_tc)
+                else None
+            )
+
+# Reject any store (plain, pair, indexed, exclusive or atomic) whose base register holds a static label address: the
+# compiler never writes through one, and the writable image holds jump tables and static closures whose words the
+# branch and closure CFI trust.
+# local
+def xav_a64_sa_store_err(ins: list[Any], st: list[Any], fn_name: str, idx: int) -> str:
+    db = xav_a64_dyn_store_base(ins)
+    di = (xav_a64_dyn_index(ins) if (db >= 0) else -1)
+    sa = al_at(st, 25)
+    is_st, sb, _lo, _hi = xav_a64_store_span(ins)
+    b = (db if (db >= 0) else (sb if al_truthy(is_st) else -1))
+    if ((b >= 0) and (b < 31) and (not al_num_eq((sa & xav_bit(b)), 0))):
+        return (fn_name + "@" + str(idx) + ": forbidden store through static code/data label address x" + str(b))
+    elif ((di >= 0) and (di < 31) and (not al_num_eq((sa & xav_bit(di)), 0))):
+        return (fn_name + "@" + str(idx) + ": forbidden store through static code/data label address x" + str(di))
+    else:
+        return ""
+
+# Return the data register stored whole into the 8-byte word at `w` by a GPR store `ins` spanning from `elo`
+# (`str-x`/`stur-x` Rt, `stp-off`/`stp-pre` Rt1 or Rt2), or -1 for any partial, FP/SIMD or other store.
+# local
+def xav_a64_word_src(ins: list[Any], w: int, elo: int) -> int:
+    op = head(ins)
+    if (not al_num_eq((elo & 7), 0)):
+        return -1
+    elif ((al_eq(op, sym("str-x")) or al_eq(op, sym("stur-x"))) and al_num_eq(w, elo)):
+        return nth(1, ins)
+    elif ((al_eq(op, sym("stp-off")) or al_eq(op, sym("stp-pre"))) and al_num_eq(w, elo)):
+        return nth(1, ins)
+    elif ((al_eq(op, sym("stp-off")) or al_eq(op, sym("stp-pre"))) and al_num_eq(w, al_wrap((elo + 8)))):
+        return nth(2, ins)
+    else:
+        return -1
+
+# True when a GPR store `ins` writes a static-address tainted data register (`sa`) into memory (Rt, and Rt2 of a pair).
+# local
+def xav_a64_store_data_sa_p(ins: list[Any], sa: int) -> bool:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("str-h")) or al_equal(__xar_case_k, sym("str-b")) or al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("stur-h")) or al_equal(__xar_case_k, sym("stur-b")):
+        return al_bool((not al_num_eq((sa & xav_a64_reg_bit(nth(1, ins), None)), 0)))
+    elif al_equal(__xar_case_k, sym("stp-off")) or al_equal(__xar_case_k, sym("stp-pre")):
+        return al_bool((not al_num_eq((sa & (xav_a64_reg_bit(nth(1, ins), None) | xav_a64_reg_bit(nth(2, ins), None))), 0)))
+    else:
+        return None
+
+# Re-mark each 8-byte word in `[w, ehi)` overwritten by a store spanning `[elo, ehi)` (`m` has the overlapped keys
+# removed, `old` is the map before the store, `dsa` whether the stored data is tainted): a whole word written by GPR
+# `src` takes its eligibility and taint, a whole FP/SIMD word only `dsa`, and a partial write is never eligible and keeps
+# the old taint plus `dsa`. Word values: `es-p` (stack) bit 1 eligible, otherwise (TC) bit 1 forged; bit 2 tainted.
+# local
+def xav_a64_word_mark_loop(ins: list[Any], m: XaiIntIntMap, old: XaiIntIntMap, w: int, elo: int, ehi: int, em: int, sa: int, dsa: bool, es_p: bool) -> XaiIntIntMap:
+    if (w >= ehi):
+        return m
+    else:
+        whole = (al_bool((elo <= w)) and al_bool((ehi >= al_wrap((w + 8)))))
+        src = (xav_a64_word_src(ins, w, elo) if al_truthy(whole) else -1)
+        fpw = (xav_a64_fp_store_op_p(head(ins)) if al_truthy(whole) else None)
+        e = xav_a64_elig_reg_p(src, em)
+        s = ((al_bool((src < 31)) and al_bool((not al_num_eq((sa & xav_bit(src)), 0)))) if (src >= 0) else (dsa if al_truthy(fpw) else (True if al_num_eq((al_map_get_or(old, w, 0) & 2), 2) else dsa)))
+        v = ((1 if al_eq(e, es_p) else 0) | (2 if al_truthy(s) else 0))
+        return xav_a64_word_mark_loop(ins, (m if al_num_eq(v, 0) else map_put(m, w, v)), old, al_wrap((w + 8)), elo, ehi, em, sa, dsa, es_p)
+
+# True when `op` stores an FP/SIMD register (its words are never eligible; their taint comes from `fsa-m`).
+# local
+def xav_a64_fp_store_op_p(op) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("str-d")) or al_equal(__xar_case_k, sym("stur-d")) or al_equal(__xar_case_k, sym("str-s")) or al_equal(__xar_case_k, sym("stur-s")) or al_equal(__xar_case_k, sym("str-q")) or al_equal(__xar_case_k, sym("stur-q")) or al_equal(__xar_case_k, sym("stp-d-off")) or al_equal(__xar_case_k, sym("stp-q-off")):
+        return True
+    else:
+        return None
+
+# Advance the eligible stack-slot set `eslots` and the forged TC-word set `tcf` across one store, call or sp change:
+# stores re-mark every word they overlap (xav-a64-word-mark-loop), calls drop the stack words below sp (the callee's
+# frame) and raising sp drops the words it releases.
+# local
+def xav_a64_step_words(ins: list[Any], st: list[Any], nsp: int) -> tuple[XaiIntIntMap, XaiIntIntMap]:
+    op = head(ins)
+    em = al_at(st, 22)
+    es = al_at(st, 23)
+    tcf = al_at(st, 24)
+    is_st, base, lo, hi = xav_a64_store_span(ins)
+    is_stk, boff = (xav_a64_stk_base_off(base, st) if al_truthy(is_st) else (None, 0))
+    is_tc, toff = (
+    xav_a64_tc_base_off(base, al_at(st, 14))
+    if (al_truthy(is_st) and (not al_truthy(is_stk)))
+    else (None, 0)
+)
+    sa = al_at(st, 25)
+    dsa = (
+        al_bool((not al_num_eq((al_at(st, 28) & (xav_a64_vbit(nth(1, ins)) | (
+            xav_a64_vbit(nth(2, ins))
+            if (al_eq(op, sym("stp-d-off")) or al_eq(op, sym("stp-q-off")))
+            else 0
+        ))), 0)))
+        if al_truthy(xav_a64_fp_store_op_p(op))
+        else xav_a64_store_data_sa_p(ins, sa)
+    )
+    es1 = (
+        (
+            lambda elo, ehi:
+                xav_a64_word_mark_loop(ins, xav_a64_del_overlap_loop(map_keys(es), es, elo, ehi), es, (elo & -8), elo, ehi, em, sa, dsa, True)
+        )(al_wrap((boff + lo)), al_wrap((boff + hi)))
+        if al_truthy(is_stk)
+        else es
+    )
+    tcf1 = (
+        (
+            lambda elo, ehi:
+                xav_a64_word_mark_loop(ins, xav_a64_del_overlap_loop(map_keys(tcf), tcf, elo, ehi), tcf, (elo & -8), elo, ehi, em, sa, dsa, None)
+        )(al_wrap((toff + lo)), al_wrap((toff + hi)))
+        if al_truthy(is_tc)
+        else tcf
+    )
+    lim = (al_at(st, 0) if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))) else (nsp if (nsp > al_at(st, 0)) else 1))
+    return ((
+        es1
+        if ((lim > 0) or al_num_eq(al_len(es1), 0))
+        else xav_a64_del_below_loop(map_keys(es1), es1, lim)
+    ), tcf1)
+
+# True when a closure dispatcher of kind `k` (xav-a64-clo-disp-kind) receives a verified closure: x0 eligible (kind 1),
+# or for the variadic kind 2 either argc x0 = 0 or `argv[0]` (x1 an exact stack pointer) an eligible stack word.
+# local
+def xav_a64_clo_disp_ok_p(k: int, st: list[Any]) -> bool:
+    if al_num_eq(k, 1):
+        return xav_a64_elig_reg_p(0, al_at(st, 22))
+    else:
+        return (
+            (al_bool((0 in al_at(st, 13))) and al_bool(al_num_eq((al_at(st, 13)).get(0), 0))) or
+            (
+                al_bool((1 in al_at(st, 15))) and
+                al_bool(al_num_eq((al_map_get_or(al_at(st, 23), (al_at(st, 15)).get(1), 0) & 1), 1))
+            )
+        )
+
+# Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
+# (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
+# rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+# local
+def xav_a64_sink_err(tgt, st: list[Any], fn_name: str, idx: int) -> str:
+    consts = al_at(st, 13)
+    if (not stringp(tgt)):
+        return ""
+    elif (xav_a64_clo_disp_kind(tgt) > 0):
+        if al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st)):
+            return ""
+        else:
+            return (fn_name + "@" + str(idx) + ": closure dispatcher " + tgt + " called with an unverified closure value in " + ("x0" if al_num_eq(xav_a64_clo_disp_kind(tgt), 1) else "argv[0]"))
+    elif al_equal(tgt, "rt_alloc_clo"):
+        if ((0 in consts) and al_num_eq(consts.get(0), xav_a64_fn_entry_mark())):
+            return ""
+        else:
+            return (fn_name + "@" + str(idx) + ": rt_alloc_clo code pointer x0 is not a verified function entry")
+    elif al_equal(tgt, "rt_tail_guard"):
+        m10 = al_map_get_or(consts, 10, 0)
+        if (((not al_num_eq((al_at(st, 12) & xav_bit(10)), 0)) and
+                (not al_num_eq((al_at(st, 11) & xav_bit(9)), 0))) or
+            al_num_eq(m10, xav_a64_fn_entry_mark()) or
+            (al_num_eq(m10, xav_a64_disp_mark(1)) and al_truthy(xav_a64_clo_disp_ok_p(1, st))) or
+            (al_num_eq(m10, xav_a64_disp_mark(2)) and al_truthy(xav_a64_clo_disp_ok_p(2, st)))):
+            return ""
+        else:
+            return (fn_name + "@" + str(idx) + ": rt_tail_guard target x10 is not a verified closure code word or function entry")
+    else:
+        return ""
+
 # Check per-instruction policy rules (calls, indirect calls, `adr-lbl`/`adr-str-x`, and FP/SIMD pointer escape).
 # local
 def xav_a64_check_inst_policy(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int) -> str:
     op = head(ins)
     if al_eq(op, sym("bl")):
-        return xav_a64_target_policy_err(nth(1, ins), fn_entries, strict_p, fn_name, idx)
-    elif al_eq(op, sym("blr")):
-        if (not al_num_eq((al_at(st, 12) & xav_bit(nth(1, ins))), 0)):
-            return ""
+        pe = xav_a64_target_policy_err(nth(1, ins), fn_entries, strict_p, fn_name, idx)
+        if al_equal(pe, ""):
+            return xav_a64_sink_err(nth(1, ins), st, fn_name, idx)
         else:
+            return pe
+    elif al_eq(op, sym("blr")):
+        if al_num_eq((al_at(st, 12) & xav_bit(nth(1, ins))), 0):
             return (fn_name + "@" + str(idx) + ": unvalidated indirect call blr x" + str(nth(1, ins)))
+        elif al_num_eq((al_at(st, 11) & xav_bit(9)), 0):
+            return (fn_name + "@" + str(idx) + ": closure call blr x" + str(nth(1, ins)) + " without a guarded closure environment in x9")
+        else:
+            return ""
     elif (al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))):
         return xav_a64_adr_policy_err(nth(2, ins), fn_entries, local_lbls, strict_p, fn_name, idx)
+    elif al_eq(op, sym("adr-ldr-x")):
+        return xav_a64_adr_ldr_policy_err(nth(2, ins), fn_entries, fn_name, idx)
     elif al_eq(op, sym("adr-str-x")):
         glbl = nth(3, ins)
         if (not (stringp(glbl) and
@@ -2197,12 +3094,40 @@ def xav_a64_step_x9_save(ins: list[Any], st: list[Any], wmask: int, nsp: int, f1
         else:
             return (f_w9, x9s)
 
+# Advance the closure masks across one instruction: `clo-m` (guarded closures, kept by copies), `clofn-m` (code words
+# loaded by `ldur-x d s 4` from a guarded, untainted closure) and `elig-m` (xav-a64-elig-gen on written GPRs).
+# local
+def xav_a64_step_clo(ins: list[Any], st: list[Any], wmask: int, nconsts: XaiIntIntMap) -> tuple[int, int, int]:
+    op = head(ins)
+    keep = (wmask ^ 2147483647)
+    rd = (nth(1, ins) if (pairp(tail(ins)) and al_truthy(fixnump(nth(1, ins)))) else -1)
+    rbit = (xav_bit(rd) if ((rd >= 0) and (rd < 31) and (not al_num_eq((wmask & xav_bit(rd)), 0))) else 0)
+    clo0 = (al_at(st, 11) & keep)
+    clofn0 = (al_at(st, 12) & keep)
+    return ((
+        (clo0 | rbit)
+        if (al_eq(op, sym("mov-rr")) and
+            (rbit > 0) and
+            (nth(2, ins) < 31) and
+            (not al_num_eq((al_at(st, 11) & xav_bit(nth(2, ins))), 0)))
+        else clo0
+    ), (
+        (clofn0 | rbit)
+        if (al_eq(op, sym("ldur-x")) and
+            (rbit > 0) and
+            al_num_eq(nth(3, ins), 4) and
+            (not al_num_eq((al_at(st, 11) & xav_bit(nth(2, ins))), 0)) and
+            al_num_eq((xav_a64_all_ptr_mask(st) & xav_bit(nth(2, ins))), 0))
+        else clofn0
+    ), ((al_at(st, 22) & keep) | (xav_a64_elig_gen(ins, st, rbit, nconsts) & wmask)))
+
 # Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 # local
-def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, next_brk: bool) -> tuple[bool, list[Any], str]:
+def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, next_brk: bool, in_pat: bool) -> tuple[bool, list[Any], str]:
     op = head(ins)
     wmask = xav_a64_gpr_write_mask(ins)
-    e_st = xav_a64_check_store(ins, st, strict_p, fn_name, idx)
+    e_sa = xav_a64_sa_store_err(ins, st, fn_name, idx)
+    e_st = (xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat) if al_equal(e_sa, "") else e_sa)
     if (not al_equal(e_st, "")):
         return (None, st, e_st)
     else:
@@ -2219,37 +3144,25 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
             if (not al_truthy(okf)):
                 return (None, st, ef)
             else:
-                ndirty, nsaves0 = xav_a64_step_cs(ins, st, wmask)
-                nsaves = ({} if (al_truthy(al_at(st, 2)) and (not al_truthy(nfps))) else nsaves0)
+                ndirty0, nsaves0 = xav_a64_step_cs(ins, st, wmask)
+                ndirty, nsaves1 = xav_a64_step_cs_fp(ins, st, ndirty0, nsaves0)
+                nsaves = ({} if (al_truthy(al_at(st, 2)) and (not al_truthy(nfps))) else nsaves1)
                 nub, num = xav_a64_step_ubnds(ins, al_at(st, 6), al_at(st, 7), wmask)
                 ntc, nstk, nunk, nctop, nccand, ncrec = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo)
-                nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask)
+                nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask, fn_entries, strict_p)
                 nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask)
                 keep = (wmask ^ 2147483647)
                 hp_cand = (0 if (not al_num_eq((wmask & (xav_bit(27) | xav_bit(26))), 0)) else (al_at(st, 9) & keep))
-                clo0 = (al_at(st, 11) & keep)
-                clo_m = (
-                    (clo0 | xav_bit(nth(1, ins)))
-                    if (al_eq(op, sym("mov-rr")) and
-                        (nth(1, ins) < 31) and
-                        (nth(2, ins) < 31) and
-                        (not al_num_eq((al_at(st, 11) & xav_bit(nth(2, ins))), 0)))
-                    else clo0
-                )
-                clofn0 = (al_at(st, 12) & keep)
-                clofn_m = (
-                    (clofn0 | xav_bit(nth(1, ins)))
-                    if (al_eq(op, sym("ldur-x")) and
-                        (nth(1, ins) < 31) and
-                        al_num_eq(nth(3, ins), 4) and
-                        (not al_num_eq((al_at(st, 11) & xav_bit(nth(2, ins))), 0)) and
-                        al_num_eq((xav_a64_all_ptr_mask(st) & xav_bit(nth(2, ins))), 0))
-                    else clofn0
-                )
-                f0 = (al_at(st, 20) & (1 ^ 63))
+                f0 = (al_at(st, 20) & (
+                    (9 ^ 63)
+                    if (al_eq(op, sym("bl")) or al_eq(op, sym("blr")) or al_truthy(xav_a64_top_store_p(ins, st)))
+                    else (1 ^ 63)
+                ))
                 f1 = ((f0 | 1) if (al_eq(op, sym("bl")) and al_equal(nth(1, ins), "rt_alloc")) else f0)
+                clo_m, clofn_m, nelig = xav_a64_step_clo(ins, st, wmask, nconsts)
+                neslots, ntcf = xav_a64_step_words(ins, st, nsp)
                 f2, nx9s = xav_a64_step_x9_save(ins, st, wmask, nsp, f1)
-                return (True, xav_a64_mk_st(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhp_pre, hp_cand, nhp_rem, clo_m, clofn_m, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s), "")
+                return (True, xav_a64_mk_st(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhp_pre, hp_cand, nhp_rem, clo_m, clofn_m, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s, nelig, neslots, ntcf, xav_a64_step_sa(ins, st, wmask), al_at(st, 26), xav_a64_step_ftop(ins, st, wmask), xav_a64_step_fsa(ins, st)), "")
 
 # Return true when AArch64 opcode `op` terminates a basic block.
 # local
@@ -2297,7 +3210,7 @@ def xav_a64_precheck_loop(imap: list[Any], i: int, n: int, prev_trap_bl: bool, f
             )
             return xav_a64_precheck_loop(imap, al_wrap((i + 1)), n, is_trap_bl, fn_name)
 
-# Clone an AArch64 22-slot abstract state vector for an edge refinement.
+# Clone an AArch64 29-slot abstract state vector for an edge refinement.
 # local
 def xav_a64_st_clone(st: list[Any]) -> list[Any]:
     return [
@@ -2322,7 +3235,14 @@ def xav_a64_st_clone(st: list[Any]) -> list[Any]:
         al_at(st, 18),
         al_at(st, 19),
         al_at(st, 20),
-        al_at(st, 21)
+        al_at(st, 21),
+        al_at(st, 22),
+        al_at(st, 23),
+        al_at(st, 24),
+        al_at(st, 25),
+        al_at(st, 26),
+        al_at(st, 27),
+        al_at(st, 28)
     ]
 
 # Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
@@ -2364,7 +3284,12 @@ def xav_a64_refine_branch(imap: list[Any], s: int, e: int, st: list[Any]) -> tup
     op0 = head(ins0)
     if al_eq(op0, sym("cbz")):
         r = nth(1, ins0)
-        st_t = xav_a64_st_with_ubnd(st, r, 1)
+        st_t0 = xav_a64_st_with_ubnd(st, r, 1)
+        st_t = (
+            map_put(st_t0, 20, (al_at(st_t0, 20) | 8))
+            if ((r < 31) and (not al_num_eq((al_at(st, 27) & xav_bit(r)), 0)))
+            else st_t0
+        )
         is_catch = (al_bool(al_num_eq(r, 9)) and al_bool((not al_num_eq((al_at(st, 17) & xav_bit(9)), 0))))
         st_f = (xav_a64_st_set_bit(st, 20, 2) if al_truthy(is_catch) else st)
         return (st_t, st_f)
@@ -2388,7 +3313,8 @@ def xav_a64_refine_branch(imap: list[Any], s: int, e: int, st: list[Any]) -> tup
                                     (nth(2, ins2) < 31) and
                                     (not al_num_eq(nth(2, ins2), r)) and
                                     al_num_eq(nth(3, ins2), 0) and
-                                    al_num_eq(nth(4, ins2), 2))
+                                    al_num_eq(nth(4, ins2), 2) and
+                                    al_truthy(xav_a64_elig_reg_p(nth(2, ins2), al_at(st, 22))))
                                 else -1
                             )
                     )(al_at(imap, al_wrap((i0 - 2))))
@@ -2460,26 +3386,25 @@ def xav_a64_match_jtbl_br(imap: list[Any], s: int, i0: int, dst: int) -> tuple[b
         else:
             return (None, "", -1)
 
-# Return true when the final 5 instructions `[e-5, e)` of a block form the exact atomic `h.catch-ret`
-# unwind tail: `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`.
+# Return the length of the exact atomic `h.catch-ret` unwind tail ending block `[s, e)`, or 0: the 5-instruction
+# `ldr-x 29 9 8; ldr-x 16 9 16; mov-rr 31 16; ldr-x 16 9 24; br 16`, or the 4-instruction form whose first two
+# loads the AArch64 peephole fused into `ldp-off 29 16 9 1` (the same two words [x9 + 8] and [x9 + 16]), which the
+# multi-value catch-return path emits after publishing its values.
 # local
-def xav_a64_match_catch_unwind_p(imap: list[Any], s: int, e: int) -> bool:
-    return (
-        al_bool((al_wrap((e - s)) >= 5)) and
-        (
-            al_equal(al_at(imap, al_wrap((e - 5))), [sym("ldr-x"), 29, 9, 8]) and
-            (
-                al_equal(al_at(imap, al_wrap((e - 4))), [sym("ldr-x"), 16, 9, 16]) and
-                (
-                    al_equal(al_at(imap, al_wrap((e - 3))), [sym("mov-rr"), 31, 16]) and
-                    (
-                        al_equal(al_at(imap, al_wrap((e - 2))), [sym("ldr-x"), 16, 9, 24]) and
-                        al_equal(al_at(imap, al_wrap((e - 1))), [sym("br"), 16])
-                    )
-                )
-            )
-        )
-    )
+def xav_a64_catch_unwind_len(imap: list[Any], s: int, e: int) -> int:
+    if (not ((al_wrap((e - s)) >= 4) and
+        al_equal(al_at(imap, al_wrap((e - 3))), [sym("mov-rr"), 31, 16]) and
+        al_equal(al_at(imap, al_wrap((e - 2))), [sym("ldr-x"), 16, 9, 24]) and
+        al_equal(al_at(imap, al_wrap((e - 1))), [sym("br"), 16]))):
+        return 0
+    elif ((al_wrap((e - s)) >= 5) and
+        al_equal(al_at(imap, al_wrap((e - 5))), [sym("ldr-x"), 29, 9, 8]) and
+        al_equal(al_at(imap, al_wrap((e - 4))), [sym("ldr-x"), 16, 9, 16])):
+        return 5
+    elif al_equal(al_at(imap, al_wrap((e - 4))), [sym("ldp-off"), 29, 16, 9, 1]):
+        return 4
+    else:
+        return 0
 
 # Resolve every slot target in a jump-table manifest to its local block index, rejecting any non-local/undefined slot.
 # local
@@ -2494,22 +3419,250 @@ def xav_a64_jtbl_targets(slots: list[Any], l2b: XaiStrIntMap, st: list[Any], tlb
         else:
             return xav_a64_jtbl_targets(tail(slots), l2b, st, tlbl, fn_name, idx, cons(cons(l2b.get(tk), st), acc))
 
-# Step all non-terminator instructions in block `[s, end-nonterm)`, returning `(values ok st err)`.
+# True when `[k, k + 6)` inside `[s, lim)` is the exact compiler catch-enter sequence installing record R with handler
+# L: `(stp-off P 29 R 0) (mov-rr T 31) (str-x T R 16) (adr-lbl T L) (str-x T R 24) (str-x R 28 208)`, so the record
+# holds the current x29 and sp and the unwinder lands at a block verified with exactly that frame.
 # local
-def xav_a64_step_blk_body(imap: list[Any], i: int, lim: int, st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str) -> tuple[bool, list[Any], str]:
+def xav_a64_catch_enter_at_p(imap: list[Any], s: int, lim: int, k: int) -> bool:
+    return (
+        (
+            (
+                lambda i0, i1, i3:
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        lambda r, tt:
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                al_equal(al_at(imap, al_wrap((k + 4))), [sym("str-x"), tt, r, 24]) and
+                                                                                al_equal(al_at(imap, al_wrap((k + 5))), [sym("str-x"), r, 28, 208])
+                                                                            )
+                                                                            if al_truthy(xav_a64_local_lbl_p(nth(2, i3)))
+                                                                            else None
+                                                                        )
+                                                                        if al_num_eq(nth(1, i3), tt)
+                                                                        else None
+                                                                    )
+                                                                    if al_eq(head(i3), sym("adr-lbl"))
+                                                                    else None
+                                                                )
+                                                                if al_equal(al_at(imap, al_wrap((k + 2))), [sym("str-x"), tt, r, 16])
+                                                                else None
+                                                            )
+                                                    )(nth(3, i0), nth(1, i1))
+                                                    if (not al_num_eq(nth(1, i1), nth(3, i0)))
+                                                    else None
+                                                )
+                                                if (nth(1, i1) < 31)
+                                                else None
+                                            )
+                                            if al_num_eq(nth(2, i1), 31)
+                                            else None
+                                        )
+                                        if al_eq(head(i1), sym("mov-rr"))
+                                        else None
+                                    )
+                                    if (nth(3, i0) < 31)
+                                    else None
+                                )
+                                if al_num_eq(nth(4, i0), 0)
+                                else None
+                            )
+                            if al_num_eq(nth(2, i0), 29)
+                            else None
+                        )
+                        if al_eq(head(i0), sym("stp-off"))
+                        else None
+                    )
+            )(al_at(imap, k), al_at(imap, al_wrap((k + 1))), al_at(imap, al_wrap((k + 3))))
+            if (al_wrap((k + 5)) < lim)
+            else None
+        )
+        if (k >= s)
+        else None
+    )
+
+# Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+# local
+def xav_a64_catch_enter_k(imap: list[Any], s: int, lim: int, i: int) -> int:
+    op = head(al_at(imap, i))
+    if (not (al_eq(op, sym("str-x")) or al_eq(op, sym("stp-off")))):
+        return -1
+    else:
+        k = (i if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, i)) else (al_wrap((i - 2)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 2)))) else (al_wrap((i - 4)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 4)))) else (al_wrap((i - 5)) if al_truthy(xav_a64_catch_enter_at_p(imap, s, lim, al_wrap((i - 5)))) else -1))))
+        return k
+
+# True when store `i` is the compiler's catch-record pop `(ldr-x R 28 208) (ldr-x R R 0) (str-x R 28 208)`: it
+# reinstalls the link word of the current catch top.
+# local
+def xav_a64_catch_pop_at_p(imap: list[Any], s: int, i: int) -> bool:
+    ins = al_at(imap, i)
+    return (
+        (
+            (
+                (
+                    (
+                        lambda r:
+                            (
+                                al_bool((r < 28)) and
+                                (
+                                    al_equal(al_at(imap, al_wrap((i - 1))), [sym("ldr-x"), r, r, 0]) and
+                                    al_equal(al_at(imap, al_wrap((i - 2))), [sym("ldr-x"), r, 28, 208])
+                                )
+                            )
+                    )(nth(1, ins))
+                    if al_num_eq(nth(3, ins), 208)
+                    else None
+                )
+                if al_num_eq(nth(2, ins), 28)
+                else None
+            )
+            if al_eq(head(ins), sym("str-x"))
+            else None
+        )
+        if (i >= al_wrap((s + 2)))
+        else None
+    )
+
+# Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
+# unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
+# never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+# stack, a dead frame or an sp above the record's.
+# local
+def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int) -> tuple[bool, list[Any], str]:
+    if al_eq(h, sym("unk")):
+        return (None, None, (fn_name + "@" + str(idx) + ": potential throw with an unknown catch handler stack"))
+    elif (not al_truthy(xav_a64_hstk_live_p(h))):
+        return (True, None, "")
+    else:
+        e = head(tail(h))
+        hsp = nth(1, e)
+        hfp = nth(2, e)
+        if (not (al_truthy(al_at(st, 1)) and
+            al_truthy(al_at(st, 2)) and
+            al_num_eq(al_at(st, 3), hfp) and
+            (al_at(st, 0) <= hsp))):
+            return (None, None, (fn_name + "@" + str(idx) + ": potential throw outside the frame of its installed catch record"))
+        else:
+            return (True, [
+                cons(
+                    head(e),
+                    xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, 0, 0, 0, 0, 0, 0, 255, (
+                        al_at(st, 23)
+                        if al_num_eq(al_len(al_at(st, 23)), 0)
+                        else xav_a64_del_below_loop(map_keys(al_at(st, 23)), al_at(st, 23), hsp)
+                    ), al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280))
+                )
+            ], "")
+
+# Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
+# pushes `(handler-block sp fp)`, the compiler pop idiom pops, any other catch-top store makes an installed stack
+# unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler.
+# local
+def xav_a64_catch_step(ins: list[Any], st: list[Any], nst: list[Any], imap: list[Any], s: int, k: int, i: int, l2b: XaiStrIntMap, fn_name: str) -> tuple[bool, list[Any], str, list[Any]]:
+    op = head(ins)
+    h = al_at(st, 26)
+    if (al_eq(op, sym("bl")) or al_eq(op, sym("blr"))):
+        ok, edges, err = xav_a64_unwind_edges(st, h, fn_name, i)
+        return (ok, nst, err, edges)
+    elif (not al_truthy(xav_a64_top_store_p(ins, st))):
+        return (True, nst, "", None)
+    elif ((k >= 0) and al_num_eq(i, al_wrap((k + 5)))):
+        lk = xav_lbl_key(nth(2, al_at(imap, al_wrap((k + 3)))))
+        r = nth(1, ins)
+        if (not (lk in l2b)):
+            return (None, nst, (fn_name + "@" + str(i) + ": catch handler label is not a local block"), None)
+        elif (not al_truthy(al_at(st, 1))):
+            return (None, nst, (fn_name + "@" + str(i) + ": catch record installed outside an active x29 frame"), None)
+        elif (al_num_eq((al_at(st, 19) & xav_bit(r)), 0) and al_num_eq((al_at(st, 20) & 8), 0)):
+            return (None, nst, (fn_name + "@" + str(i) + ": TC initial catch frame installed while the catch top may be non-null"), None)
+        elif al_eq(h, sym("unk")):
+            return (True, xav_a64_top_store_clear(nst), "", None)
+        else:
+            return (True, map_put(xav_a64_top_store_clear(nst), 26, cons(sym("h"), cons([l2b.get(lk), al_at(st, 0), al_at(st, 3)], (tail(h) if pairp(h) else None)))), "", None)
+    elif al_truthy(xav_a64_catch_pop_at_p(imap, s, i)):
+        n2 = xav_a64_top_store_clear(nst)
+        return (True, (
+            map_put(n2, 26, (h if al_eq(h, sym("unk")) else cons(sym("h"), tail(tail(h)))))
+            if al_truthy(xav_a64_hstk_live_p(h))
+            else n2
+        ), "", None)
+    elif (h is None):
+        return (True, xav_a64_top_store_clear(nst), "", None)
+    else:
+        return (True, map_put(xav_a64_top_store_clear(nst), 26, sym("unk")), "", None)
+
+# State after any store to the catch top: every record built so far (`crec-m`) or about to be (`ccand-m`) may now alias
+# a live record and keeps only its unknown-pointer taint, and `ftop-m` plus the proven-null top flag 8 are void, so a
+# new record must be rebuilt from a fresh catch-top load (it then lies strictly above every live record).
+# local
+def xav_a64_top_store_clear(nst: list[Any]) -> list[Any]:
+    n2 = xav_a64_st_clone(nst)
+    return map_put(map_put(map_put(map_put(map_put(n2, 16, (al_at(nst, 16) | (al_at(nst, 18) | al_at(nst, 19)))), 18, 0), 19, 0), 27, 0), 20, (al_at(nst, 20) & (8 ^ 63)))
+
+# True when `ins` stores to the catch top word [x28 + 208] (directly or through an exact TC pointer).
+# local
+def xav_a64_top_store_p(ins: list[Any], st: list[Any]) -> bool:
+    is_st, base, lo, hi = xav_a64_store_span(ins)
+    return (
+        (
+            lambda is_tc, toff:
+                (
+                    (al_bool((al_wrap((toff + lo)) < 216)) and al_bool((al_wrap((toff + hi)) > 208)))
+                    if al_truthy(is_tc)
+                    else None
+                )
+        )(*(xav_a64_tc_base_off(base, al_at(st, 14))))
+        if al_truthy(is_st)
+        else None
+    )
+
+# Return the unwind edges of a block terminator that is a potential throw (a direct or conditional branch to a
+# noreturn trap / unwind label), taken from the pre-terminator state `st`.
+# local
+def xav_a64_term_throw_edges(ins0: list[Any], st: list[Any], fn_name: str, idx: int) -> tuple[bool, list[Any], str]:
+    op0 = head(ins0)
+    tgt = (lambda __xar_k: (nth(1, ins0) if al_equal(__xar_k, sym("b")) else (nth(2, ins0) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) else (nth(3, ins0) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))))(op0)
+    if (stringp(tgt) and al_truthy(xav_a64_trap_lbl_p(tgt))):
+        return xav_a64_unwind_edges(st, al_at(st, 26), fn_name, idx)
+    else:
+        return (True, None, "")
+
+# Step all non-terminator instructions in block `[s, lim)`, returning `(values ok st err extra-edges dead)` where the
+# extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
+# by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
+# local
+def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, l2b: XaiStrIntMap, strict_p: bool, fn_name: str, acc: list[Any]) -> tuple[bool, list[Any], str, list[Any], bool]:
     if (i >= lim):
-        return (True, st, "")
+        return (True, st, "", acc, None)
     else:
         ins = al_at(imap, i)
         next_brk = (
             al_bool((al_wrap((i + 1)) < al_len(imap))) and
             al_equal(al_at(imap, al_wrap((i + 1))), [sym("brk"), 0])
         )
-        ok, nst, err = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk)
+        k = xav_a64_catch_enter_k(imap, s, lim, i)
+        ok, nst, err = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, al_bool((k >= 0)))
         if (not al_truthy(ok)):
-            return (None, st, err)
+            return (None, st, err, acc, None)
         else:
-            return xav_a64_step_blk_body(imap, al_wrap((i + 1)), lim, nst, fn_entries, local_lbls, strict_p, fn_name)
+            okc, nst2, errc, edges = xav_a64_catch_step(ins, st, nst, imap, s, k, i, l2b, fn_name)
+            acc1 = (acc if (edges is None) else append(edges, acc))
+            if (not al_truthy(okc)):
+                return (None, st, errc, acc, None)
+            elif (al_eq(head(ins), sym("bl")) and al_truthy(xav_a64_trap_lbl_p(nth(1, ins)))):
+                return (True, nst2, "", acc1, True)
+            else:
+                return xav_a64_step_blk_body(imap, s, al_wrap((i + 1)), lim, nst2, fn_entries, local_lbls, l2b, strict_p, fn_name, acc1)
 
 # Validate a block terminator and return its outgoing `(dst-blk . dst-st)` edge list.
 # local
@@ -2535,8 +3688,11 @@ def xav_a64_step_term(imap: list[Any], b: int, nb: int, s: int, e: int, st: list
             return (None, None, (fn_name + "@" + str(i0) + ": branch to undefined local label: " + str(tgt)))
         else:
             pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0)
+            se = xav_a64_sink_err(tgt, st, fn_name, i0)
             if (not al_equal(pe, "")):
                 return (None, None, pe)
+            elif (not al_equal(se, "")):
+                return (None, None, se)
             elif al_truthy(xav_a64_trap_lbl_p(tgt)):
                 return (True, None, "")
             else:
@@ -2558,8 +3714,11 @@ def xav_a64_step_term(imap: list[Any], b: int, nb: int, s: int, e: int, st: list
                 return (None, None, (fn_name + "@" + str(i0) + ": conditional branch to undefined local label: " + str(tgt)))
             else:
                 pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0)
+                se = xav_a64_sink_err(tgt, st_t, fn_name, i0)
                 if (not al_equal(pe, "")):
                     return (None, None, pe)
+                elif (not al_equal(se, "")):
+                    return (None, None, se)
                 elif al_truthy(xav_a64_trap_lbl_p(tgt)):
                     return (True, [cons(al_wrap((b + 1)), st_f)], "")
                 else:
@@ -2585,6 +3744,9 @@ def xav_a64_step_term(imap: list[Any], b: int, nb: int, s: int, e: int, st: list
                     return (None, None, (fn_name + "@" + str(i0) + ": jump-table " + str(tlbl) + " index x" + str(ireg) + " bound " + str(ubnds.get(ireg)) + " exceeds table span " + str(span)))
                 else:
                     return xav_a64_jtbl_targets(slots, l2b, st, tlbl, fn_name, i0, None)
+        elif ((not al_num_eq((al_at(st, 12) & xav_bit(r)), 0)) and
+            al_num_eq((al_at(st, 11) & xav_bit(9)), 0)):
+            return (None, None, (fn_name + "@" + str(i0) + ": closure tail br x" + str(r) + " without a guarded closure environment in x9"))
         elif (not al_num_eq((al_at(st, 12) & xav_bit(r)), 0)):
             ee = xav_a64_check_exit(st, fn_name, i0, "closure tail br")
             if al_equal(ee, ""):
@@ -2634,23 +3796,43 @@ def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any]
         s = head(rng)
         e = tail(rng)
         st0 = in_map.get(b)
-        is_catch_tail = xav_a64_match_catch_unwind_p(imap, s, e)
+        tail_n = xav_a64_catch_unwind_len(imap, s, e)
+        is_catch_tail = al_bool((tail_n > 0))
         last_op = head(al_at(imap, al_wrap((e - 1))))
-        body_end = (al_wrap((e - 5)) if al_truthy(is_catch_tail) else (al_wrap((e - 1)) if al_truthy(xav_a64_term_op_p(last_op)) else e))
-        okb, st1, eb = xav_a64_step_blk_body(imap, s, body_end, st0, fn_entries, llbls, strict_p, fn_name)
+        body_end = (al_wrap((e - tail_n)) if al_truthy(is_catch_tail) else (al_wrap((e - 1)) if al_truthy(xav_a64_term_op_p(last_op)) else e))
+        okb, st1, eb, xedges, dead = xav_a64_step_blk_body(imap, s, s, body_end, st0, fn_entries, llbls, l2b, strict_p, fn_name, None)
         if (not al_truthy(okb)):
             return (None, eb)
-        elif al_truthy(is_catch_tail):
-            if ((not al_num_eq((al_at(st1, 20) & 2), 0)) and (not al_num_eq((al_at(st1, 17) & xav_bit(9)), 0))):
-                return xav_a64_wl_loop(tail(wl), in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+        elif al_truthy(dead):
+            okp, nim, nwl, ep = xav_a64_push_edges(xedges, in_map, tail(wl), fn_name)
+            if (not al_truthy(okp)):
+                return (None, ep)
             else:
-                return (None, (fn_name + "@" + str(al_wrap((e - 5))) + ": catch unwind tail without verified non-null catch-top in x9"))
+                return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+        elif al_truthy(is_catch_tail):
+            if (not ((not al_num_eq((al_at(st1, 20) & 2), 0)) and (not al_num_eq((al_at(st1, 17) & xav_bit(9)), 0)))):
+                return (None, (fn_name + "@" + str(al_wrap((e - tail_n))) + ": catch unwind tail without verified non-null catch-top in x9"))
+            elif al_truthy(xav_a64_hstk_live_p(al_at(st1, 26))):
+                return (None, (fn_name + "@" + str(al_wrap((e - tail_n))) + ": catch unwind tail with own catch record still installed"))
+            else:
+                okp, nim, nwl, ep = xav_a64_push_edges(xedges, in_map, tail(wl), fn_name)
+                if (not al_truthy(okp)):
+                    return (None, ep)
+                else:
+                    return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
         else:
             okt, edges, et = xav_a64_step_term(imap, b, nb, s, e, st1, l2b, jtbl_m, fn_entries, strict_p, fn_name)
+            okw, wedges, ew = (
+    xav_a64_term_throw_edges(al_at(imap, al_wrap((e - 1))), st1, fn_name, al_wrap((e - 1)))
+    if al_truthy(okt)
+    else (True, None, "")
+)
             if (not al_truthy(okt)):
                 return (None, et)
+            elif (not al_truthy(okw)):
+                return (None, ew)
             else:
-                okp, nim, nwl, ep = xav_a64_push_edges(edges, in_map, tail(wl), fn_name)
+                okp, nim, nwl, ep = xav_a64_push_edges(append(wedges, append(xedges, edges)), in_map, tail(wl), fn_name)
                 if (not al_truthy(okp)):
                     return (None, ep)
                 else:

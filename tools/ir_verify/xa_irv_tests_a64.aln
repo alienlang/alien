@@ -2,9 +2,10 @@
 ;;; Section 10c: AArch64 MIR Verifier Positive, Negative & Real-Dump Self-Tests
 ;;; ============================================================================
 ;;; Exercises the AArch64 MIR verifier (`xa_irv_a64.aln`) across synthetic
-;;; positive cases, 136 negative fault-injection cases (privileged ops, stack
+;;; positive cases, 244 negative fault-injection cases (privileged ops, stack
 ;;; alignment/balance, x29/x30 corruption, below-SP writes, callee-saved leaks,
-;;; x26/x27/x28 heap/TC invariants, Tier A & Tier B --strict-unpriv policies,
+;;; d8..d15 FP callee-saves, x26/x27/x28 heap/TC invariants, Tier A & Tier B
+;;; --strict-unpriv policies, closure provenance and static-label stores,
 ;;; indirect br/blr, and jump-table/branch bounds), plus live compiled AArch64
 ;;; dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln`
 ;;; (--strict-unpriv), and `tests/alien_s_os_selftest.aln` (--strict-unpriv).
@@ -12,6 +13,11 @@
 ;; Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
 (def- xav-a64-dump ((fname str) (insts list)) -> list
   (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fname 0 32 t insts))))
+
+;; Build a two-function AArch64 MIR dump fixture (a verified sibling entry `xfn_w6sib` for tail-guard / closure targets).
+(def- xav-a64-dump2 ((fname str) (insts list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil
+    (list (list fname 0 32 t insts) (list "xfn_w6sib" 0 32 t '((lbl "xfn_w6sib") (ret))))))
 
 ;; Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata.
 (def- xav-a64-jtbl-dump ((fname str) (insts list) (jtbls list)) -> list
@@ -480,14 +486,15 @@
     (list "a64-neg-b4-catch-top-stur-204" t
       (xav-a64-dump "xfn_b4r8" '((lbl "xfn_b4r8") (movz 0 52 0) (stur-x 0 28 204) (ret)))
       "forbidden write to private TC slot [x28 + 204]")
-    ;; B4-5: a verified new record whose handler field holds an integer instead of a local code label
+    ;; B4-5: a verified new record whose handler field holds an integer instead of a local code label (since W6 its field
+    ;; stores are rejected as soon as they leave the exact catch-enter sequence)
     (list "a64-neg-b4-crec-handler-integer" t
       (xav-a64-dump "xfn_b4r4"
         '((lbl "xfn_b4r4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
           (ldr-x 9 28 208) (add-i 10 9 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 10 11) (bcond "cs" ".Lb4r4")
           (movz 0 4660 0) (str-x 9 10 0) (str-x 29 10 8) (mov-rr 12 31) (str-x 12 10 16) (str-x 0 10 24)
           (str-x 10 28 208) (lbl ".Lb4r4") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-      "unverified catch record field store at offset 24")
+      "catch record field store outside the verified catch-enter sequence")
     ;; B4-6 (fixed, review R3): the {top, x29} head pair written at the initial frame's sp/handler words (8720)
     (list "a64-neg-b4-stp-head-wrong-field" t
       (xav-a64-dump "xfn_b4r5"
@@ -572,7 +579,7 @@
       "unrestored callee-saved register")
     ;; validated closure call in a frameless function clobbers x30
     (list "a64-neg-b4-blr-frameless" nil
-      (xav-a64-dump "xfn_b4n23" '((lbl "xfn_b4n23") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 16 0 4) (blr 16) (lbl ".Lx") (ret)))
+      (xav-a64-dump "xfn_b4n23" '((lbl "xfn_b4n23") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16) (lbl ".Lx") (ret)))
       "call clobbers unsaved link register x30")
     ;; platform register x18 loaded by a pair
     (list "a64-neg-b4-x18-ldp-off" nil
@@ -738,6 +745,615 @@
           (ldr-x 9 28 208) (cbz 9 "rt_unwind_return") (stp-pre 9 30 31 -2) (bl "rt_b_cons") (ldp-post 9 30 31 2)
           (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
+;; Build a framed function that runs `pre`, tag-4 guards x0, copies it into x9 and calls its code word with `blr`
+;; (the W6 closure-provenance fixtures vary only how x0 is produced).
+(def- xav-a64-w6-clo-call ((fname str) (pre list)) -> list
+  (xav-a64-dump fname
+    (append (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32))
+      (append pre
+        '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
+          (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+
+;; Build a frameless function that runs `pre`, then tail-calls rt_tail_guard (guard code 1 in x11).
+(def- xav-a64-w6-tail-guard ((fname str) (pre list)) -> list
+  (xav-a64-dump2 fname (append (list (list 'lbl fname)) (append pre '((movz 11 1 0) (b "rt_tail_guard"))))))
+
+;; Negative W6 fixtures (A7 closure provenance, part 1): forged values reaching the tag-4 guard through constants,
+;; label addresses, ALU results, merges, FP moves, own stack slots, thread-context words and static data loads.
+(def- xav-a64-neg-w6-a7-cases-a () -> list
+  (list
+    ;; A7 (B4 reproducer): static string label + 4 passes the tag test, its bytes at +8 pick the blr target
+    (list "a64-neg-w6-a7-data-label-blr" t
+      (xav-a64-dump "xfn_t"
+        '((lbl "xfn_t") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 4)
+          (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 16 0 4) (blr 16)
+          (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unvalidated indirect call blr x16")
+    ;; A7: integer constant with tag 4 forged by movz/movk
+    (list "a64-neg-w6-a7-movz-movk-blr" t
+      (xav-a64-w6-clo-call "xfn_w6a2" '((movz 0 4 0) (movk 0 4096 1)))
+      "unvalidated indirect call blr x16")
+    ;; A7: tail br variant of the static string forgery
+    (list "a64-neg-w6-a7-data-label-br" t
+      (xav-a64-dump "xfn_w6a3"
+        '((lbl "xfn_w6a3") (adr-lbl-add 0 "xstr_7" 4) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (ldur-x 16 0 4) (br 16) (lbl ".Lx") (ret)))
+      "unvalidated indirect branch br x16")
+    ;; A7: tail br variant of the integer forgery
+    (list "a64-neg-w6-a7-movz-movk-br" t
+      (xav-a64-dump "xfn_w6a4"
+        '((lbl "xfn_w6a4") (movz 0 4 0) (movk 0 4096 1) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (ldur-x 16 0 4) (br 16) (lbl ".Lx") (ret)))
+      "unvalidated indirect branch br x16")
+    ;; A7: an ALU result of a parameter is no longer closure-eligible
+    (list "a64-neg-w6-a7-alu-param" t (xav-a64-w6-clo-call "xfn_w6a5" '((add-i 0 0 4)))
+      "unvalidated indirect call blr x16")
+    ;; A7: local code label + 4 (instruction words as a fake closure)
+    (list "a64-neg-w6-a7-local-label" nil (xav-a64-w6-clo-call "xfn_w6a6" '((adr-lbl-add 0 ".Lx" 4)))
+      "unvalidated indirect call blr x16")
+    ;; A7: function entry + 4
+    (list "a64-neg-w6-a7-fn-entry" t (xav-a64-w6-clo-call "xfn_w6a7" '((adr-lbl-add 0 "xfn_w6a7" 4)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a forged word spilled to an own stack slot and reloaded stays forged
+    (list "a64-neg-w6-a7-stack-launder" t
+      (xav-a64-w6-clo-call "xfn_w6a8" '((movz 0 4 0) (movk 0 4096 1) (stur-x 0 29 -16) (ldur-x 0 29 -16)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a never-written stack slot holds stale bytes
+    (list "a64-neg-w6-a7-stack-uninit" t (xav-a64-w6-clo-call "xfn_w6a9" '((ldur-x 0 29 -16)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a partial store over an eligible spill slot makes it forged
+    (list "a64-neg-w6-a7-stack-partial" t
+      (xav-a64-w6-clo-call "xfn_w6a10" '((stur-x 0 29 -16) (stur-w 1 29 -12) (ldur-x 0 29 -16)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a slot released by raising sp (here read below sp) is no longer tracked as eligible
+    (list "a64-neg-w6-a7-stack-released" t
+      (xav-a64-w6-clo-call "xfn_w6a11" '((stp-pre 0 1 31 -2) (ldp-post 2 3 31 2) (ldur-x 0 31 -16)))
+      "unvalidated indirect call blr x16")
+    ;; A7: forged word laundered through a TC extra-argument word
+    (list "a64-neg-w6-a7-tc-extra-arg" t
+      (xav-a64-w6-clo-call "xfn_w6a12" '((movz 1 4 0) (movk 1 4096 1) (str-x 1 28 512) (ldr-x 0 28 512)))
+      "unvalidated indirect call blr x16")
+    ;; A7: forged word laundered through a TC multi-value root
+    (list "a64-neg-w6-a7-tc-mv-root" t
+      (xav-a64-w6-clo-call "xfn_w6a13" '((movz 1 4 0) (movk 1 4096 1) (str-x 1 28 240) (ldr-x 0 28 240)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a partial TC store forges the whole word
+    (list "a64-neg-w6-a7-tc-partial" t (xav-a64-w6-clo-call "xfn_w6a14" '((str-w 1 28 512) (ldr-x 0 28 512)))
+      "unvalidated indirect call blr x16")
+    ;; A7: eligibility must hold on both CFG edges
+    (list "a64-neg-w6-a7-merge" t
+      (xav-a64-w6-clo-call "xfn_w6a15" '((cbz 1 ".La") (movz 0 4 0) (movk 0 4096 1) (lbl ".La")))
+      "unvalidated indirect call blr x16")
+    ;; A7: csel of an eligible and a forged register
+    (list "a64-neg-w6-a7-csel" t
+      (xav-a64-w6-clo-call "xfn_w6a16" '((movz 2 4 0) (movk 2 4096 1) (csel 0 0 2 "eq")))
+      "unvalidated indirect call blr x16")
+    ;; A7: round trip through an FP register
+    (list "a64-neg-w6-a7-fmov-launder" t
+      (xav-a64-w6-clo-call "xfn_w6a17" '((movz 1 4 0) (movk 1 4096 1) (fmov-dx 0 1) (fmov-xd 0 0)))
+      "unvalidated indirect call blr x16")
+    ;; A7: 8 bytes of a static string literal loaded as a closure
+    (list "a64-neg-w6-a7-static-str-load" t
+      (xav-a64-w6-clo-call "xfn_w6a18" '((adr-lbl-add 1 "xstr_7" 2) (ldur-x 0 1 6)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a constant-pool word loaded through its untagged label address
+    (list "a64-neg-w6-a7-static-pool-load" t
+      (xav-a64-w6-clo-call "xfn_w6a19" '((adr-lbl 1 "xba_dfk_1") (add-i 1 1 0) (ldr-x 0 1 0)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a 32-bit partial load is raw data
+    (list "a64-neg-w6-a7-partial-load" t (xav-a64-w6-clo-call "xfn_w6a20" '((ldr-w 0 1 0)))
+      "unvalidated indirect call blr x16")
+    ;; A7: nursery bytes written and read back through x27
+    (list "a64-neg-w6-a7-x27-launder" t
+      (xav-a64-w6-clo-call "xfn_w6a21" '((movz 1 4 0) (movk 1 4096 1) (str-x 1 27 0) (ldr-x 0 27 0)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a load through an unknown-offset TC pointer
+    (list "a64-neg-w6-a7-unk-ptr-load" t (xav-a64-w6-clo-call "xfn_w6a22" '((orr-r 2 31 28) (ldr-x 0 2 512)))
+      "unvalidated indirect call blr x16")
+    ;; A7: a constant with tag 4 forged by a lone movz is never eligible
+    (list "a64-neg-w6-a7-movz-tag4" t (xav-a64-w6-clo-call "xfn_w6a23" '((movz 0 4100 0)))
+      "unvalidated indirect call blr x16")))
+
+;; Negative W6 fixtures (A7 closure provenance, part 2): the closure environment x9 and the runtime sinks that call a
+;; register-supplied closure or code address (rt_call_clo*, rt_b_funcall / rt_b_apply argv[0], rt_tail_guard x10,
+;; rt_alloc_clo code pointer).
+(def- xav-a64-neg-w6-a7-cases-b () -> list
+  (list
+    ;; x9 (closure environment) built from a static string while the code word comes from a guarded parameter
+    (list "a64-neg-w6-a7-x9-env-blr" t
+      (xav-a64-dump "xfn_w6b1"
+        '((lbl "xfn_w6b1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (adr-lbl-add 9 "xstr_7" 4) (ldur-x 16 0 4) (blr 16) (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "closure call blr x16 without a guarded closure environment in x9")
+    ;; tail br with an unguarded environment
+    (list "a64-neg-w6-a7-x9-env-br" t
+      (xav-a64-dump "xfn_w6b2"
+        '((lbl "xfn_w6b2") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (movz 9 4 0)
+          (ldur-x 16 0 4) (br 16) (lbl ".Lx") (ret)))
+      "closure tail br x16 without a guarded closure environment in x9")
+    ;; the guarded environment copy is clobbered before the call
+    (list "a64-neg-w6-a7-x9-env-clobbered" t
+      (xav-a64-dump "xfn_w6b3"
+        '((lbl "xfn_w6b3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (add-i 9 9 0) (ldur-x 16 0 4) (blr 16) (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "closure call blr x16 without a guarded closure environment in x9")
+    ;; rt_call_clo with a forged closure in x0
+    (list "a64-neg-w6-a7-call-clo-forged" t
+      (xav-a64-dump "xfn_w6b4"
+        '((lbl "xfn_w6b4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 4 0) (movk 0 4096 1) (movz 1 0 0)
+          (bl "rt_call_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "closure dispatcher rt_call_clo called with an unverified closure value in x0")
+    ;; rt_call_clo with a static string + 4 in x0 (Tier A)
+    (list "a64-neg-w6-a7-call-clo-data-label" nil
+      (xav-a64-dump "xfn_w6b5"
+        '((lbl "xfn_w6b5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 4)
+          (bl "rt_call_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "closure dispatcher rt_call_clo called with an unverified closure value in x0")
+    ;; variadic rt_b_funcall whose staged argv[0] is forged
+    (list "a64-neg-w6-a7-funcall-argv-forged" t
+      (xav-a64-dump "xfn_w6b6"
+        '((lbl "xfn_w6b6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 2 4 0) (movk 2 4096 1)
+          (stur-x 2 29 -16) (movz 0 1 0) (sub-i 1 29 16) (bl "rt_b_funcall") (mov-rr 31 29) (ldp-post 29 30 31 2)
+          (ret)))
+      "closure dispatcher rt_b_funcall called with an unverified closure value in argv[0]")
+    ;; variadic rt_b_apply whose argv is not a tracked stack buffer
+    (list "a64-neg-w6-a7-apply-argv-unknown" t
+      (xav-a64-dump "xfn_w6b7"
+        '((lbl "xfn_w6b7") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (bl "rt_b_apply") (mov-rr 31 29)
+          (ldp-post 29 30 31 2) (ret)))
+      "closure dispatcher rt_b_apply called with an unverified closure value in argv[0]")
+    ;; rt_tail_guard jumps to the integer in x10
+    (list "a64-neg-w6-a7-tail-guard-int" t (xav-a64-w6-tail-guard "xfn_w6b8" '((movz 10 4096 0)))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; conditional tail to rt_tail_guard with a forged x10
+    (list "a64-neg-w6-a7-tail-guard-cond" t
+      (xav-a64-dump "xfn_w6b9" '((lbl "xfn_w6b9") (movz 10 4096 0) (movz 11 1 0) (cbz 0 "rt_tail_guard") (ret)))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; rt_tail_guard into rt_call_clo with a forged closure in x0
+    (list "a64-neg-w6-a7-tail-guard-disp" t
+      (xav-a64-w6-tail-guard "xfn_w6b10" '((adr-lbl 10 "rt_call_clo") (movz 0 4 0) (movk 0 4096 1)))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; rt_tail_guard into the unwinder
+    (list "a64-neg-w6-a7-tail-guard-trap" nil (xav-a64-w6-tail-guard "xfn_w6b11" '((adr-lbl 10 "rt_unwind_return")))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; rt_tail_guard into itself
+    (list "a64-neg-w6-a7-tail-guard-self" nil (xav-a64-w6-tail-guard "xfn_w6b12" '((adr-lbl 10 "rt_tail_guard")))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; a guarded code word in x10 but no guarded environment in x9
+    (list "a64-neg-w6-a7-tail-guard-no-env" t
+      (xav-a64-w6-tail-guard "xfn_w6b13"
+        '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_notfn") (ldur-x 10 0 4)))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    ;; rt_alloc_clo builds a closure whose code pointer is an integer
+    (list "a64-neg-w6-a7-alloc-clo-int" t
+      (xav-a64-dump "xfn_w6b14"
+        '((lbl "xfn_w6b14") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 4096 0) (movz 1 1 0) (movz 2 1 0)
+          (movz 3 7 0) (bl "rt_alloc_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "rt_alloc_clo code pointer x0 is not a verified function entry")
+    ;; rt_alloc_clo with a closure dispatcher as code (it would treat the first argument as a closure)
+    (list "a64-neg-w6-a7-alloc-clo-disp" t
+      (xav-a64-dump "xfn_w6b15"
+        '((lbl "xfn_w6b15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "rt_b_funcall") (bl "rt_alloc_clo")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "rt_alloc_clo code pointer x0 is not a verified function entry")
+    ;; rt_alloc_clo with a data label as code
+    (list "a64-neg-w6-a7-alloc-clo-data" t
+      (xav-a64-dump "xfn_w6b16"
+        '((lbl "xfn_w6b16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "xstr_7") (bl "rt_alloc_clo")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "rt_alloc_clo code pointer x0 is not a verified function entry")
+    ;; a verified entry address loses its marker once arithmetic touches it
+    (list "a64-neg-w6-a7-alloc-clo-entry-plus" t
+      (xav-a64-dump2 "xfn_w6b17"
+        '((lbl "xfn_w6b17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "xfn_w6sib") (add-i 0 0 4)
+          (bl "rt_alloc_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "rt_alloc_clo code pointer x0 is not a verified function entry")))
+
+;; Negative W6 fixtures (A6): unsaved writes of the callee-saved FP/SIMD registers d8..d15 (scalar, load, NEON lane and
+;; vector destinations), wrong-slot / partial / overwritten restores, and tail exits with a dirty register.
+(def- xav-a64-neg-w6-a6-cases () -> list
+  (list
+    (list "a64-neg-w6-a6-fmov-dx-d8" t (xav-a64-dump "xfn_t" '((lbl "xfn_t") (fmov-dx 8 0) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    (list "a64-neg-w6-a6-fadd-d8" t (xav-a64-dump "xfn_t" '((lbl "xfn_t") (fadd-d 8 0 1) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    (list "a64-neg-w6-a6-ldr-q8" t (xav-a64-dump "xfn_t" '((lbl "xfn_t") (ldr-q 8 0 0) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    (list "a64-neg-w6-a6-movi0-d8" t (xav-a64-dump "xfn_t" '((lbl "xfn_t") (v-movi0 8) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; NEON lane broadcast into v15 (arrangement-first operand order)
+    (list "a64-neg-w6-a6-dup-elt-d15" t (xav-a64-dump "xfn_w6c5" '((lbl "xfn_w6c5") (v-dup-elt s4 15 0 1) (ret)))
+      "unrestored callee-saved register(s) mask=16384")
+    (list "a64-neg-w6-a6-v-add-d9" t (xav-a64-dump "xfn_w6c6" '((lbl "xfn_w6c6") (v-add s4 9 0 1) (ret)))
+      "unrestored callee-saved register(s) mask=256")
+    (list "a64-neg-w6-a6-scvtf-d12" t (xav-a64-dump "xfn_w6c7" '((lbl "xfn_w6c7") (scvtf-dx 12 0) (ret)))
+      "unrestored callee-saved register(s) mask=2048")
+    (list "a64-neg-w6-a6-fmadd-d13" t (xav-a64-dump "xfn_w6c8" '((lbl "xfn_w6c8") (fmadd-d 13 0 1 2) (ret)))
+      "unrestored callee-saved register(s) mask=4096")
+    ;; a pair load into d10/d11 from slots that never saved them
+    (list "a64-neg-w6-a6-ldp-d-unsaved" t
+      (xav-a64-dump "xfn_w6c9"
+        '((lbl "xfn_w6c9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldp-d-off 10 11 29 -2)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=1536")
+    ;; d8 restored from a different slot than it was saved to
+    (list "a64-neg-w6-a6-wrong-slot" t
+      (xav-a64-dump "xfn_w6c10"
+        '((lbl "xfn_w6c10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (fmov-dx 8 0)
+          (ldur-d 8 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; a 32-bit ldr-s restore zeroes the upper half of d8
+    (list "a64-neg-w6-a6-partial-restore" t
+      (xav-a64-dump "xfn_w6c11"
+        '((lbl "xfn_w6c11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (fmov-dx 8 0)
+          (ldur-s 8 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; the save slot is overwritten before the restore
+    (list "a64-neg-w6-a6-save-overwritten" t
+      (xav-a64-dump "xfn_w6c12"
+        '((lbl "xfn_w6c12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (fmov-dx 8 0)
+          (stur-x 0 29 -16) (ldur-d 8 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; storing an already clobbered d8 is not a save
+    (list "a64-neg-w6-a6-dirty-save" t
+      (xav-a64-dump "xfn_w6c13"
+        '((lbl "xfn_w6c13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (fmov-dx 8 0) (stur-d 8 29 -16)
+          (ldur-d 8 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; restoring x19 must not clear the d8 dirty bit
+    (list "a64-neg-w6-a6-gpr-restore-keeps-fp" t
+      (xav-a64-dump "xfn_w6c14"
+        '((lbl "xfn_w6c14") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (movz 19 1 0)
+          (fmov-dx 8 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; a q8 save whose low 8 bytes are overwritten before the restore
+    (list "a64-neg-w6-a6-q-save-clobbered" t
+      (xav-a64-dump "xfn_w6c15"
+        '((lbl "xfn_w6c15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-q 8 29 -32) (v-add s4 8 0 1)
+          (stur-x 0 29 -32) (ldur-q 8 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register(s) mask=128")
+    ;; tail branch with d8 still clobbered
+    (list "a64-neg-w6-a6-tail-dirty" nil (xav-a64-dump "xfn_w6c16" '((lbl "xfn_w6c16") (fmov-dd 8 0) (b "xfn_other")))
+      "tail branch to xfn_other with unrestored callee-saved register(s) mask=128")
+    ;; conditional tail branch with d14 clobbered
+    (list "a64-neg-w6-a6-cond-tail-dirty" nil
+      (xav-a64-dump "xfn_w6c17" '((lbl "xfn_w6c17") (fsqrt-d 14 0) (cbz 0 "xfn_other") (fmov-dd 14 0) (ret)))
+      "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192")))
+
+;; Negative W6 fixtures (A8 fused unwind tail, bonus red team): the fused `ldp-off 29 16 9 1` tail needs a verified
+;; catch top, runtime cells and code labels are not loadable by `adr-ldr-x`, and nothing may be stored through a static
+;; label address (jump tables, static closures, code and literals live in the writable image).
+(def- xav-a64-neg-w6-b-cases () -> list
+  (list
+    ;; A8: fused unwind tail without a verified non-null catch top in x9
+    (list "a64-neg-w6-a8-fused-tail-unverified" t
+      (xav-a64-dump "xfn_w6d1" '((lbl "xfn_w6d1") (ldp-off 29 16 9 1) (mov-rr 31 16) (ldr-x 16 9 24) (br 16)))
+      "catch unwind tail without verified non-null catch-top in x9")
+    ;; A8: ldp-off 29 16 9 1 outside the exact tail is an ordinary x29 write
+    (list "a64-neg-w6-a8-fused-not-tail" t
+      (xav-a64-dump "xfn_w6d2"
+        '((lbl "xfn_w6d2") (ldr-x 9 28 208) (cbz 9 "rt_unwind_return") (ldp-off 29 16 9 1) (mov-rr 31 16) (ret)))
+      "corrupted frame pointer x29")
+    ;; the main-thread TC pointer cell (an untracked TC alias)
+    (list "a64-neg-w6-adr-ldr-main-tc" t
+      (xav-a64-dump "xfn_w6d3" '((lbl "xfn_w6d3") (adr-ldr-x 0 "rt_sa_main_tc") (str-x 1 0 504) (ret)))
+      "forbidden adr-ldr-x of runtime cell: rt_sa_main_tc")
+    (list "a64-neg-w6-adr-lbl-main-tc" nil
+      (xav-a64-dump "xfn_w6d4" '((lbl "xfn_w6d4") (adr-lbl 0 "rt_sa_main_tc") (ldr-x 0 0 0) (str-x 1 0 504) (ret)))
+      "forbidden adr-lbl of runtime data or internal label: rt_sa_main_tc")
+    (list "a64-neg-w6-adr-lbl-rt-internal" nil
+      (xav-a64-dump "xfn_w6d5" '((lbl "xfn_w6d5") (adr-lbl 0 "rt_gc_run") (ret)))
+      "forbidden adr-lbl of runtime data or internal label: rt_gc_run")
+    (list "a64-neg-w6-adr-ldr-jtbl" nil
+      (xav-a64-dump "xfn_w6d6" '((lbl "xfn_w6d6") (adr-ldr-x 0 "xjtbl_w6") (ret)))
+      "forbidden adr-ldr-x of code or jump-table label: xjtbl_w6")
+    (list "a64-neg-w6-adr-ldr-fn-entry" nil
+      (xav-a64-dump "xfn_w6d7" '((lbl "xfn_w6d7") (adr-ldr-x 0 "xfn_w6d7") (ret)))
+      "forbidden adr-ldr-x of code or jump-table label: xfn_w6d7")
+    (list "a64-neg-w6-adr-ldr-local" nil
+      (xav-a64-dump "xfn_w6d8" '((lbl "xfn_w6d8") (adr-ldr-x 0 ".Lx") (lbl ".Lx") (ret)))
+      "forbidden adr-ldr-x of code or jump-table label: .Lx")
+    ;; a jump-table slot overwritten through its label before the bounded dispatch
+    (list "a64-neg-w6-jtbl-overwrite" t
+      (xav-a64-jtbl-dump "xfn_w6d9"
+        '((lbl "xfn_w6d9") (adr-lbl 1 "xjtbl_w6d9") (movz 2 4096 0) (str-x 2 1 0) (movz 0 0 0)
+          (adr-lbl 16 "xjtbl_w6d9") (ldr-rx 16 16 0 1) (br 16) (lbl "xjta_w6d9") (ret))
+        '(("xjtbl_w6d9" "xjta_w6d9")))
+      "forbidden store through static code/data label address x1")
+    ;; a static closure's code word overwritten before it is called
+    (list "a64-neg-w6-static-clo-overwrite" t
+      (xav-a64-w6-clo-call "xfn_w6d10" '((adr-lbl 1 "xclo_w6") (movz 2 4096 0) (str-x 2 1 8) (adr-lbl-add 0 "xclo_w6" 4)))
+      "forbidden store through static code/data label address x1")
+    ;; code bytes written through a function entry address
+    (list "a64-neg-w6-code-overwrite" t
+      (xav-a64-dump "xfn_w6d11" '((lbl "xfn_w6d11") (adr-lbl 0 "xfn_w6d11") (str-x 1 0 0) (ret)))
+      "forbidden store through static code/data label address x0")
+    ;; the taint follows address arithmetic
+    (list "a64-neg-w6-static-derived-store" t
+      (xav-a64-dump "xfn_w6d12" '((lbl "xfn_w6d12") (adr-lbl-add 1 "xclo_w6" 4) (add-i 2 1 4) (stp-off 3 4 2 0) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; a byte store into a string literal
+    (list "a64-neg-w6-literal-store" t
+      (xav-a64-dump "xfn_w6d13" '((lbl "xfn_w6d13") (adr-lbl-add 1 "xstr_7" 2) (str-b 0 1 14) (ret)))
+      "forbidden store through static code/data label address x1")
+    ;; an atomic read-modify-write on a jump table
+    (list "a64-neg-w6-static-atomic" t
+      (xav-a64-dump "xfn_w6d14" '((lbl "xfn_w6d14") (adr-lbl 2 "xjtbl_w6") (ldaddal-x 0 1 2) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; a word loaded through a static address (a code address from a table) used as a store base
+    (list "a64-neg-w6-static-loaded-base" t
+      (xav-a64-dump "xfn_w6d15" '((lbl "xfn_w6d15") (adr-lbl 1 "xjtbl_w6") (ldr-x 2 1 0) (str-x 0 2 0) (ret)))
+      "forbidden store through static code/data label address x2")))
+
+;; Build a real-shaped catch function: a 144-byte frame saving x19..x25 and d8..d15, the compiler catch-enter sequence
+;; installing handler `.Lh`, the protected code `mid`, the record pop, and a handler running `hnd` before restoring every
+;; callee-saved register and joining the epilogue.
+(def- xav-a64-w6-catch-fn ((fname str) (mid list) (hnd list)) -> list
+  (xav-a64-dump fname
+    (append (list (list 'lbl fname))
+      (append
+        '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 144)
+          (stp-off 20 19 29 -3) (stp-off 22 21 29 -5) (stp-off 24 23 29 -7) (stur-x 25 29 -72)
+          (stp-d-off 9 8 29 -11) (stp-d-off 11 10 29 -13) (stp-d-off 13 12 29 -15) (stp-d-off 15 14 29 -17)
+          (ldr-x 1 28 208) (cbz 1 ".Li") (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952) (cmp-r 2 0)
+          (bcond "cs" ".Lf") (b ".Lg") (lbl ".Li") (add-i12 2 28 2) (add-i 2 2 512)
+          (lbl ".Lg") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24)
+          (str-x 2 28 208))
+        (append mid
+          (append '((ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208) (b ".Lj") (lbl ".Lh"))
+            (append hnd
+              '((ldp-off 20 19 29 -3) (ldp-off 22 21 29 -5) (ldp-off 24 23 29 -7) (ldur-x 25 29 -72)
+                (ldp-d-off 9 8 29 -11) (ldp-d-off 11 10 29 -13) (ldp-d-off 13 12 29 -15) (ldp-d-off 15 14 29 -17)
+                (lbl ".Lj") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                (lbl ".Lf") (bl "rt_err_catch_depth") (brk 0)))))))))
+
+;; Build a small framed function that installs a catch record with handler `.Lh` and then runs `tail-insts`.
+(def- xav-a64-w6-install-then ((fname str) (tail-insts list)) -> list
+  (xav-a64-dump fname
+    (append (list (list 'lbl fname))
+      (append
+        '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 1 28 208) (add-i 2 1 32) (add-i12 0 28 15)
+          (add-i 0 0 1952) (cmp-r 2 0) (bcond "cs" ".Lh")
+          (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24) (str-x 2 28 208))
+        (append tail-insts '((lbl ".Lh") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))))
+
+;; Negative W6 fixtures (catch handlers, bonus red team): a handler block entered only by the unwinder is verified with
+;; the unwind-entry state, record fields change only through the exact catch-enter sequence, an installed record pins
+;; the frame (no ret, tail exit or inline unwind tail), and every potential throw needs a known handler stack.
+(def- xav-a64-neg-w6-catch-cases () -> list
+  (list
+    ;; the handler reached only through the unwinder writes x18 (passed unverified before W6)
+    (list "a64-neg-w6-handler-x18" t (xav-a64-w6-catch-fn "xfn_w6e1" '((bl "rt_b_car")) '((movz 18 0 0)))
+      "forbidden write to platform register x18")
+    (list "a64-neg-w6-handler-private-tc" t (xav-a64-w6-catch-fn "xfn_w6e2" '((bl "rt_b_car")) '((str-x 0 28 504)))
+      "forbidden write to private TC slot [x28 + 504]")
+    ;; the handler runs with the record's sp, so a store below it is caught
+    (list "a64-neg-w6-handler-below-sp" t (xav-a64-w6-catch-fn "xfn_w6e3" '((bl "rt_b_car")) '((stur-x 0 31 -16)))
+      "write below stack pointer sp")
+    ;; a callee-saved save slot overwritten inside the try region cannot restore x19 in the handler
+    (list "a64-neg-w6-handler-save-overwritten" t
+      (xav-a64-w6-catch-fn "xfn_w6e4" '((stur-x 0 29 -16) (bl "rt_b_car")) nil)
+      "ret with unrestored callee-saved register(s) mask=1")
+    ;; the installed record's handler or sp word rewritten after the catch-enter sequence
+    (list "a64-neg-w6-handler-rewritten" t
+      (xav-a64-w6-catch-fn "xfn_w6e5"
+        '((add-i12 3 28 2) (add-i 3 3 512) (adr-lbl 0 ".Lj") (str-x 0 3 24) (bl "rt_b_car")) nil)
+      "catch record field store outside the verified catch-enter sequence")
+    (list "a64-neg-w6-record-sp-rewritten" t
+      (xav-a64-w6-catch-fn "xfn_w6e6" '((sub-i 0 31 16) (str-x 0 2 16) (bl "rt_b_car")) nil)
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; a throw from a point whose sp is above the record's saved sp
+    (list "a64-neg-w6-throw-above-record-sp" t
+      (xav-a64-w6-catch-fn "xfn_w6e7" '((add-i 31 31 16) (bl "rt_b_car") (sub-i 31 31 16)) nil)
+      "potential throw outside the frame of its installed catch record")
+    ;; re-storing the current top (not the compiler pop idiom) leaves the handler stack unknown at the next call
+    (list "a64-neg-w6-handler-stack-unknown" t
+      (xav-a64-w6-catch-fn "xfn_w6e8" '((ldr-x 5 28 208) (str-x 5 28 208) (bl "rt_b_car")) nil)
+      "potential throw with an unknown catch handler stack")
+    ;; returning or tail-calling while the own record is still the catch top leaves a dangling handler
+    (list "a64-neg-w6-ret-record-installed" t
+      (xav-a64-w6-install-then "xfn_w6e9" '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "ret with own catch record still installed")
+    (list "a64-neg-w6-tail-record-installed" nil
+      (xav-a64-w6-install-then "xfn_w6e10" '((mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_other")))
+      "tail branch to xfn_other with own catch record still installed")
+    ;; inline unwind tail while the own record is installed
+    (list "a64-neg-w6-unwind-tail-record-installed" t
+      (xav-a64-w6-install-then "xfn_w6e11"
+        '((ldr-x 9 28 208) (cbz 9 "rt_unwind_return") (ldr-x 29 9 8) (ldr-x 16 9 16) (mov-rr 31 16) (ldr-x 16 9 24)
+          (br 16)))
+      "catch unwind tail with own catch record still installed")
+    ;; only one CFG edge installed the record
+    (list "a64-neg-w6-handler-stack-merge" t
+      (xav-a64-w6-install-then "xfn_w6e12" '((cbz 3 ".Lm") (ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208)
+                                             (lbl ".Lm") (nop)))
+      "catch handler stack mismatch at CFG merge")
+    ;; the record fields written out of the exact order
+    (list "a64-neg-w6-catch-enter-reordered" t
+      (xav-a64-dump "xfn_w6e13"
+        '((lbl "xfn_w6e13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 1 28 208) (add-i 2 1 32) (add-i12 0 28 15)
+          (add-i 0 0 1952) (cmp-r 2 0) (bcond "cs" ".Lh") (stp-off 1 29 2 0) (mov-rr 0 31) (adr-lbl 3 ".Lh")
+          (str-x 0 2 16) (str-x 3 2 24) (str-x 2 28 208) (lbl ".Lh") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "catch record field store outside the verified catch-enter sequence")
+    ;; a record installed by a frameless function (its x29 is the caller's frame pointer)
+    (list "a64-neg-w6-catch-enter-frameless" t
+      (xav-a64-dump "xfn_w6e14"
+        '((lbl "xfn_w6e14") (ldr-x 1 28 208) (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952) (cmp-r 2 0)
+          (bcond "cs" ".Lh") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24)
+          (str-x 2 28 208) (ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208) (lbl ".Lh") (ret)))
+      "catch record installed outside an active x29 frame")))
+
+;; Build a framed function (32-byte locals) running `body`; used by the review fixtures.
+(def- xav-a64-w6-framed ((fname str) (body list)) -> list
+  (xav-a64-dump fname
+    (append (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32))
+      (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+
+;; Negative W6 fixtures (independent review of the W6 hardening): register-offset index operands, static-address taint
+;; laundered through stack/TC words or FP registers, and catch records re-installed while live or built from a stale top.
+(def- xav-a64-neg-w6-review-cases () -> list
+  (list
+    ;; ldr-rx with the frame pointer as index reads a forged own-frame word: not eligible
+    (list "a64-neg-w6-rv-ldr-rx-frame-index" t
+      (xav-a64-w6-clo-call "xfn_w6f1"
+        '((movz 2 4 0) (movk 2 4096 1) (stur-x 2 29 -16) (movz 1 65520 0) (movk 1 65535 1) (movk 1 65535 2)
+          (movk 1 65535 3) (ldr-rx 0 1 29 0)))
+      "unvalidated indirect call blr x16")
+    (list "a64-neg-w6-rv-ldr-rx-tc-index" t
+      (xav-a64-w6-clo-call "xfn_w6f2" '((movz 2 4 0) (movk 2 4096 1) (str-x 2 28 512) (movz 1 512 0) (ldr-rx 0 1 28 0)))
+      "unvalidated indirect call blr x16")
+    (list "a64-neg-w6-rv-ldr-rx-static-index" t
+      (xav-a64-w6-clo-call "xfn_w6f3" '((adr-lbl-add 1 "xstr_7" 2) (movz 2 6 0) (ldr-rx 0 2 1 0)))
+      "unvalidated indirect call blr x16")
+    ;; str-rx with a frame / TC / stack pointer as index writes the saved x30, a private TC slot or the frame
+    (list "a64-neg-w6-rv-str-rx-frame-index" t
+      (xav-a64-w6-framed "xfn_w6f4" '((movz 1 40 0) (str-rx 0 1 29 0)))
+      "forbidden indexed store with frame/stack/TC index x29")
+    (list "a64-neg-w6-rv-str-rx-tc-index" t
+      (xav-a64-dump "xfn_w6f5" '((lbl "xfn_w6f5") (movz 1 504 0) (str-rx 0 1 28 0) (ret)))
+      "forbidden indexed store with frame/stack/TC index x28")
+    (list "a64-neg-w6-rv-str-rx-stack-index" t
+      (xav-a64-w6-framed "xfn_w6f6" '((mov-rr 2 31) (movz 1 48 0) (str-rw 0 1 2 0)))
+      "forbidden indexed store with frame/stack/TC index x2")
+    ;; str-rx with a static label address as index
+    (list "a64-neg-w6-rv-str-rx-static-index" t
+      (xav-a64-dump "xfn_w6f7" '((lbl "xfn_w6f7") (adr-lbl 1 "xjtbl_w6") (movz 2 0 0) (str-rx 0 2 1 0) (ret)))
+      "forbidden store through static code/data label address x1")
+    ;; a label address spilled and reloaded through the own frame or the TC keeps its taint
+    (list "a64-neg-w6-rv-sa-stack-spill" t
+      (xav-a64-w6-framed "xfn_w6f8" '((adr-lbl 1 "xjtbl_w6") (stur-x 1 29 -16) (ldur-x 2 29 -16) (str-x 0 2 0)))
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-w6-rv-sa-tc-spill" t
+      (xav-a64-dump "xfn_w6f9" '((lbl "xfn_w6f9") (adr-lbl 1 "xjtbl_w6") (str-x 1 28 512) (ldr-x 2 28 512) (str-x 0 2 0) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; a partial clean overwrite leaves the rest of the address in the word
+    (list "a64-neg-w6-rv-sa-partial-spill" t
+      (xav-a64-w6-framed "xfn_w6f10"
+        '((adr-lbl 1 "xjtbl_w6") (stur-x 1 29 -16) (stur-w 3 29 -16) (ldur-x 2 29 -16) (str-x 0 2 0)))
+      "forbidden store through static code/data label address x2")
+    ;; a word read below sp is stale data
+    (list "a64-neg-w6-rv-sa-below-sp" t
+      (xav-a64-w6-framed "xfn_w6f11" '((stp-pre 3 4 31 -2) (ldp-post 3 4 31 2) (ldur-x 2 31 -16) (str-x 0 2 0)))
+      "forbidden store through static code/data label address x2")
+    ;; FP/SIMD round trips of a label address keep the taint (fsa-m)
+    (list "a64-neg-w6-rv-sa-fmov" t
+      (xav-a64-dump "xfn_w6f12" '((lbl "xfn_w6f12") (adr-lbl 1 "xjtbl_w6") (fmov-dx 0 1) (fmov-xd 2 0) (str-x 0 2 0) (ret)))
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-w6-rv-sa-scvtf" t
+      (xav-a64-dump "xfn_w6f13"
+        '((lbl "xfn_w6f13") (adr-lbl 1 "xclo_w6") (scvtf-dx 0 1) (fadd-d 3 0 4) (fcvtzs-xd 2 3) (str-x 0 2 0) (ret)))
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-w6-rv-sa-fp-reload" t
+      (xav-a64-w6-framed "xfn_w6f14" '((adr-lbl 1 "xjtbl_w6") (stur-x 1 29 -16) (ldur-d 0 29 -16) (fmov-xd 2 0) (str-x 0 2 0)))
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-w6-rv-sa-fp-spill" t
+      (xav-a64-w6-framed "xfn_w6f21"
+        '((adr-lbl 1 "xjtbl_w6") (fmov-dx 0 1) (stur-d 0 29 -16) (ldur-x 2 29 -16) (str-x 0 2 0)))
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-w6-rv-sa-neon-lane" t
+      (xav-a64-dump "xfn_w6f22"
+        '((lbl "xfn_w6f22") (adr-lbl 1 "xjtbl_w6") (v-dup-gpr d2 0 1) (v-umov-d 2 0 1) (str-x 0 2 0) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; static string bytes reached through a spilled literal pointer are still not a closure
+    (list "a64-neg-w6-rv-sa-spill-static-load" t
+      (xav-a64-w6-clo-call "xfn_w6f15" '((adr-lbl-add 1 "xstr_7" 2) (stur-x 1 29 -16) (ldur-x 2 29 -16) (ldur-x 0 2 6)))
+      "unvalidated indirect call blr x16")
+    ;; the live TC initial frame re-installed (self-linked) so that two pops leave it dangling
+    (list "a64-neg-w6-rv-reinstall-initial-frame" t
+      (xav-a64-w6-framed "xfn_w6f16"
+        '((ldr-x 1 28 208) (cbz 1 ".Li") (b ".Lo") (lbl ".Li") (add-i12 2 28 2) (add-i 2 2 512)
+          (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lo") (str-x 0 2 24) (str-x 2 28 208)
+          (ldr-x 5 28 208) (add-i12 3 28 2) (add-i 3 3 512)
+          (stp-off 5 29 3 0) (mov-rr 0 31) (str-x 0 3 16) (adr-lbl 0 ".Lo") (str-x 0 3 24) (str-x 3 28 208)
+          (lbl ".Lo")))
+      "TC initial catch frame installed while the catch top may be non-null")
+    ;; a record register reused for a second install after the first
+    (list "a64-neg-w6-rv-reinstall-record" t
+      (xav-a64-w6-install-then "xfn_w6f17"
+        '((ldr-x 5 28 208) (stp-off 5 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24)
+          (str-x 2 28 208)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; a record built from a catch top loaded before an install (stale: it is the live record's own slot)
+    (list "a64-neg-w6-rv-record-stale-top" t
+      (xav-a64-w6-install-then "xfn_w6f18"
+        '((add-i 3 1 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 3 11) (bcond "cs" "rt_err_catch_depth")
+          (stp-off 1 29 3 0) (mov-rr 0 31) (str-x 0 3 16) (adr-lbl 0 ".Lh") (str-x 0 3 24) (str-x 3 28 208)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; a record built from the link word of the top (the top's own slot) instead of the top
+    (list "a64-neg-w6-rv-record-from-link" t
+      (xav-a64-w6-framed "xfn_w6f19"
+        '((ldr-x 1 28 208) (ldr-x 4 1 0) (add-i 2 4 32) (movz 12 63392 0) (add-r 11 28 12) (cmp-r 2 11)
+          (bcond "cs" ".Lo") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lo") (str-x 0 2 24)
+          (str-x 2 28 208) (lbl ".Lo")))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; the null-top proof does not survive a call
+    (list "a64-neg-w6-rv-initial-frame-after-call" t
+      (xav-a64-w6-framed "xfn_w6f20"
+        '((ldr-x 1 28 208) (cbz 1 ".Li") (b ".Lo") (lbl ".Li") (bl "rt_b_car") (ldr-x 1 28 208) (add-i12 2 28 2)
+          (add-i 2 2 512) (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lo") (str-x 0 2 24)
+          (str-x 2 28 208) (lbl ".Lo")))
+      "TC initial catch frame installed while the catch top may be non-null")
+    ;; callee-saved GPR/FP static-label taint survives into the catch handler on unwind
+    (list "a64-neg-w6-rv-unwind-sa-gpr" t
+      (xav-a64-w6-catch-fn "xfn_w6f21" '((adr-lbl 19 "xjtbl_w6") (movz 0 0 0) (mov-rr 1 31) (bl "rt_b_error"))
+        '((str-x 0 19 0)))
+      "forbidden store through static code/data label address x19")
+    (list "a64-neg-w6-rv-unwind-sa-fp" t
+      (xav-a64-w6-catch-fn "xfn_w6f22" '((adr-lbl 0 "xjtbl_w6") (fmov-dx 8 0) (movz 0 0 0) (mov-rr 1 31) (bl "rt_b_error"))
+        '((fmov-xd 1 8) (str-x 0 1 0)))
+      "forbidden store through static code/data label address x1")))
+
+;; Positive W6 fixtures: real closure provenance shapes (spill/reload across a call, static closure, csel with nil,
+;; TC extra argument, verified rt_tail_guard / rt_alloc_clo / rt_b_funcall uses), d8..d15 save/restore, and the
+;; fused multi-value catch-return unwind tail (A8).
+(def- xav-a64-w6-pos-cases () -> list
+  (list
+    (list "a64-pos-w6-a7-spill-reload" t
+      (xav-a64-w6-clo-call "xfn_w6p1" '((stur-x 0 29 -16) (bl "rt_b_cons") (ldur-x 0 29 -16))))
+    (list "a64-pos-w6-a7-static-clo" t (xav-a64-w6-clo-call "xfn_w6p2" '((adr-lbl-add 0 "xclo_w6" 4))))
+    (list "a64-pos-w6-a7-csel-nil" t (xav-a64-w6-clo-call "xfn_w6p3" '((movz 16 7 0) (csel 0 0 16 "gt"))))
+    (list "a64-pos-w6-a7-tc-extra-arg" t (xav-a64-w6-clo-call "xfn_w6p4" '((ldr-x 0 28 512))))
+    (list "a64-pos-w6-a7-call-result" t (xav-a64-w6-clo-call "xfn_w6p5" '((bl "rt_b_car"))))
+    (list "a64-pos-w6-a7-tail-guard-entry" t (xav-a64-w6-tail-guard "xfn_w6p6" '((adr-lbl 10 "xfn_w6sib"))))
+    (list "a64-pos-w6-a7-tail-guard-clo" t
+      (xav-a64-w6-tail-guard "xfn_w6p7"
+        '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_notfn") (mov-rr 9 0) (ldur-x 10 9 4))))
+    (list "a64-pos-w6-a7-alloc-clo" t
+      (xav-a64-dump2 "xfn_w6p8"
+        '((lbl "xfn_w6p8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "xfn_w6sib") (movz 1 1 0) (movz 2 1 0)
+          (movz 3 7 0) (bl "rt_alloc_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-w6-a7-funcall-argv" t
+      (xav-a64-dump "xfn_w6p9"
+        '((lbl "xfn_w6p9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 0 29 -16) (movz 0 1 0)
+          (sub-i 1 29 16) (bl "rt_b_funcall") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-w6-a6-pair-save-restore" t
+      (xav-a64-dump "xfn_w6p10"
+        '((lbl "xfn_w6p10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stp-d-off 9 8 29 -2)
+          (fmov-dx 8 0) (fadd-d 9 8 8) (bl "rt_b_cons") (ldp-d-off 9 8 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2)
+          (ret))))
+    (list "a64-pos-w6-a6-q-save-restore" t
+      (xav-a64-dump "xfn_w6p11"
+        '((lbl "xfn_w6p11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-q 8 31 0) (v-add s4 8 0 1)
+          (v-dup-elt s4 8 8 0) (ldr-q 8 31 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-w6-rv-literal-spill-across-call" t
+      (xav-a64-w6-framed "xfn_w6p15"
+        '((adr-lbl-add 0 "xstr_7" 2) (stur-x 0 29 -16) (bl "rt_b_car") (ldur-x 0 29 -16) (bl "rt_b_cons"))))
+    (list "a64-pos-w6-rv-ldr-rx-heap" t (xav-a64-w6-clo-call "xfn_w6p16" '((ldr-rx 0 1 2 1))))
+    ;; compiler shape: a static boxed f64 constant on a (dead) fixnum fast path is converted into an FP register
+    (list "a64-pos-w6-rv-static-f64-scvtf" t
+      (xav-a64-w6-framed "xfn_w6p18"
+        '((adr-lbl-add 0 "xba_df64_1" 5) (tst-bm 0 0 2) (bcond "ne" ".Lz") (sbfm 0 0 3 63) (scvtf-dx 0 0)
+          (fmov-dd 1 0) (lbl ".Lz"))))
+    (list "a64-pos-w6-rv-str-rx-heap" t (xav-a64-dump "xfn_w6p17" '((lbl "xfn_w6p17") (str-rx 3 1 2 1) (ret))))
+    (list "a64-pos-w6-catch-fn-call" t (xav-a64-w6-catch-fn "xfn_w6p13" '((bl "rt_b_car")) nil))
+    (list "a64-pos-w6-catch-fn-throw" t
+      (xav-a64-w6-catch-fn "xfn_w6p14" '((movz 0 0 0) (mov-rr 1 31) (bl "rt_b_error")) nil))
+    (list "a64-pos-w6-a8-fused-mv-catch-ret" t
+      (xav-a64-dump "xfn_w6p12"
+        '((lbl "xfn_w6p12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 9 28 208) (cbz 9 "rt_unwind_return")
+          (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 9 8) (str-x 16 28 224) (ldr-x 16 9 0) (str-x 16 28 208)
+          (ldp-off 29 16 9 1) (mov-rr 31 16) (ldr-x 16 9 24) (br 16))))))
+
 ;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 (def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
   (if (null cases)
@@ -829,7 +1445,7 @@
                                            nil)))
                                (values t tot-f tot-i logs nil)))))))))))))))))
 
-;; Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
+;; Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
   (let ((rt-b (xav-make-rt-tables-opts t))
@@ -838,8 +1454,15 @@
                   (append (xav-a64-neg-policy-cases)
                     (append (xav-a64-neg-hardening-cases)
                       (append (xav-a64-neg-round2-cases)
-                        (append (xav-a64-neg-b4-cases-a) (xav-a64-neg-b4-cases-b)))))))))
-    (bind (okp np errp) (xav-a64-run-pos-loop (append (xav-a64-pos-cases) (xav-a64-b4-pos-cases)) rt-a rt-b 0)
+                        (append (xav-a64-neg-b4-cases-a)
+                          (append (xav-a64-neg-b4-cases-b)
+                            (append (xav-a64-neg-w6-a7-cases-a)
+                              (append (xav-a64-neg-w6-a7-cases-b)
+                                (append (xav-a64-neg-w6-a6-cases)
+                                  (append (xav-a64-neg-w6-b-cases)
+                                    (append (xav-a64-neg-w6-catch-cases) (xav-a64-neg-w6-review-cases))))))))))))))
+        (poss (append (xav-a64-pos-cases) (append (xav-a64-b4-pos-cases) (xav-a64-w6-pos-cases)))))
+    (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)
         (bind (okn nn errn) (xav-a64-run-neg-loop negs rt-a rt-b 0)
