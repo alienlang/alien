@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 97 fns, 22 structs | 72 effectful]
+% [Alien pure view (erlang) | 99 fns, 23 structs | 73 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -28,8 +28,11 @@
 %% In-progress fragmented message state preserved across ws:// receive timeouts.
 -record(wsfragstate, {op, total_len, parts, count}).
 
-%% Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, and terminal flag.
--record(wsreadstep, {msg, next_buf, frag, terminal}).
+%% One-slot auto-Pong credit window for ws:// reader (mirrors WssRd pong-out/pong-pend, RFC 6455 5.5.3).
+-record(wspongwin, {out, pend}).
+
+%% Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, pong window, and terminal flag.
+-record(wsreadstep, {msg, next_buf, frag, pong, terminal}).
 
 %% WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
 %% count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
@@ -162,7 +165,14 @@ wsfragstate_with_parts(Rec, Val) -> Rec#wsfragstate{parts = Val}.
 wsfragstate_count(#wsfragstate{count = Val}) -> Val.
 wsfragstate_with_count(Rec, Val) -> Rec#wsfragstate{count = Val}.
 
-make_wsreadstep(Msg, NextBuf, Frag, Terminal) -> #wsreadstep{msg = Msg, next_buf = NextBuf, frag = Frag, terminal = Terminal}.
+make_wspongwin(Out, Pend) -> #wspongwin{out = Out, pend = Pend}.
+wspongwin_p(X) -> is_record(X, wspongwin).
+wspongwin_out(#wspongwin{out = Val}) -> Val.
+wspongwin_with_out(Rec, Val) -> Rec#wspongwin{out = Val}.
+wspongwin_pend(#wspongwin{pend = Val}) -> Val.
+wspongwin_with_pend(Rec, Val) -> Rec#wspongwin{pend = Val}.
+
+make_wsreadstep(Msg, NextBuf, Frag, Pong, Terminal) -> #wsreadstep{msg = Msg, next_buf = NextBuf, frag = Frag, pong = Pong, terminal = Terminal}.
 wsreadstep_p(X) -> is_record(X, wsreadstep).
 wsreadstep_msg(#wsreadstep{msg = Val}) -> Val.
 wsreadstep_with_msg(Rec, Val) -> Rec#wsreadstep{msg = Val}.
@@ -170,6 +180,8 @@ wsreadstep_next_buf(#wsreadstep{next_buf = Val}) -> Val.
 wsreadstep_with_next_buf(Rec, Val) -> Rec#wsreadstep{next_buf = Val}.
 wsreadstep_frag(#wsreadstep{frag = Val}) -> Val.
 wsreadstep_with_frag(Rec, Val) -> Rec#wsreadstep{frag = Val}.
+wsreadstep_pong(#wsreadstep{pong = Val}) -> Val.
+wsreadstep_with_pong(Rec, Val) -> Rec#wsreadstep{pong = Val}.
 wsreadstep_terminal(#wsreadstep{terminal = Val}) -> Val.
 wsreadstep_with_terminal(Rec, Val) -> Rec#wsreadstep{terminal = Val}.
 
@@ -279,6 +291,51 @@ end}
 ws_empty_frag() ->
     make_wsfragstate(0, 0, nil, 0).
 
+%% Return an idle ws:// auto-Pong credit window with no Pong in flight.
+% local
+% -spec ws_empty_pong() -> wspongwin().
+ws_empty_pong() ->
+    make_wspongwin(nil, nil).
+
+%% Retire one in-flight ws:// Pong on writer ack: dispatch the latest queued Ping payload if any, unless closed.
+% local
+% !caps: !actors
+% -spec ws_pong_acked(wspongwin(), pid(), boolean()) -> wspongwin().
+ws_pong_acked(Pw, Writer, Closed) ->
+    Pending = wspongwin_pend(Pw),
+    case al_truthy(Closed) of
+        true -> ws_empty_pong();
+        false -> case (Pending =:= nil orelse Pending =:= []) of
+            true -> make_wspongwin(nil, nil);
+            false -> wss_post_frame(Writer, 10, Pending),
+            make_wspongwin(true, nil)
+        end
+    end.
+
+%% Non-blockingly drain ready writer acknowledgements in the ws:// reader mailbox to free Pong credit.
+% local
+% !caps: !actors
+% -spec ws_pong_drain_acks(wspongwin(), pid()) -> wspongwin().
+ws_pong_drain_acks(Pw, Writer) ->
+    receive
+        {wswriteack, _, _, _} -> ws_pong_drain_acks(ws_pong_acked(Pw, Writer, nil), Writer)
+    after 0 ->
+        Pw
+    end.
+
+%% Answer a ws:// Ping with at most one in-flight Pong (RFC 6455 5.5.3), never blocking on writer backpressure.
+% local
+% !caps: !actors
+% -spec ws_queue_pong(wspongwin(), pid(), string()) -> wspongwin().
+ws_queue_pong(Pw, Writer, Payload) ->
+    Pw1 = ws_pong_drain_acks(Pw, Writer),
+    case al_truthy(wspongwin_out(Pw1)) of
+        true -> make_wspongwin(true, Payload);
+        false ->
+            wss_post_frame(Writer, 10, Payload),
+            make_wspongwin(true, nil)
+    end.
+
 %% Join a reversed chunk list into one contiguous byte string.
 % local
 % -spec ws_join_chunks(list(string())) -> string().
@@ -304,12 +361,12 @@ ws_read_deadline(TimeoutMs) ->
         end
     end.
 
-%% True when a positive monotonic deadline-ns has elapsed.
+%% True when a non-blocking poll (-2) has completed one step or a monotonic deadline-ns has elapsed.
 % local
 % !caps: !io
 % -spec ws_deadline_expired_p(integer()) -> boolean().
 ws_deadline_expired_p(DeadlineNs) ->
-    ((DeadlineNs >= 0) andalso (wss_ms_left(DeadlineNs) =:= 0)).
+    ((DeadlineNs =:= -2) orelse ((DeadlineNs >= 0) andalso (wss_ms_left(DeadlineNs) =:= 0))).
 
 %% Read from fd into reversed chunk list until at least want bytes are gathered, preserving all
 %% already-read bytes on timeout. deadline-ns is -1 (infinite), -2 (non-blocking MSG_DONTWAIT), or >= 0.
@@ -414,30 +471,6 @@ writer_send_frame(Writer, Opcode, Fin, Payload) ->
         nil
     end.
 
-%% Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
-% local
-% !caps: !actors
-% -spec writer_send_close_ack(pid(), integer(), string(), boolean()) -> wswriterreply().
-writer_send_close_ack(Writer, Code, Reason, ShutdownFd) ->
-    ws_flush_write_acks(),
-    Me = self(),
-    (Writer ! {wswriteclose, Me, Code, Reason, ShutdownFd}),
-    receive
-        {wswriteack, From, Ok, Already} when (From =:= Writer) -> {wswriteack, From, Ok, Already}
-    after 15000 ->
-        {wswriteack, Writer, nil, true}
-    end.
-
-%% Synchronously request writer actor to send a Close frame (at most once), returning t on success.
-% local
-% !caps: !actors
-% -spec writer_send_close(pid(), integer(), string(), boolean()) -> boolean().
-writer_send_close(Writer, Code, Reason, ShutdownFd) ->
-    case writer_send_close_ack(Writer, Code, Reason, ShutdownFd) of
-        {wswriteack, _, Ok, _} -> Ok;
-        _ -> nil
-    end.
-
 %% Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 % local
 % !caps: (!io !fs-ro !actors)
@@ -492,49 +525,50 @@ ws_writer_loop(Fd, IsClient, WriteTmo, CloseSent, FdClosed, Owner) ->
         _ -> ws_writer_loop(Fd, IsClient, WriteTmo, CloseSent, FdClosed, Owner)
     end.
 
-%% Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply)
-%% under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns) so Ping
-%% floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial bytes
-%% and fragment state across timeouts.
+%% Read one complete WebSocket message (handling fragmentation, credit-bounded auto-Pong on Ping, and
+%% Close reply) under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns)
+%% so Ping floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial
+%% bytes, fragment state, and in-flight Pong state across timeouts.
 % local
 % !caps: (!io !actors)
-% -spec ws_read_message_loop(integer(), string(), boolean(), integer(), integer(), pid(), wsfragstate()) -> wsreadstep().
-ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag) ->
+% -spec ws_read_message_loop(integer(), string(), boolean(), integer(), integer(), pid(), wsfragstate(), wspongwin()) -> wsreadstep().
+ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag, Pong) ->
     FragOp = wsfragstate_op(Frag),
     FragLen = wsfragstate_total_len(Frag),
     FragParts = wsfragstate_parts(Frag),
     FragCount = wsfragstate_count(Frag),
     case read_one_frame(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs) of
-        {wsframetimeout, PartialBuf} -> make_wsreadstep(nil, PartialBuf, Frag, nil);
-        {wsframeeof} -> make_wsreadstep(nil, "", ws_empty_frag(), true);
-        {wsframeprotoerr, Code, Detail, Buf1} -> writer_send_close(Writer, Code, Detail, nil),
-        make_wsreadstep(make_wsmessage(error, Detail, Code), Buf1, ws_empty_frag(), true);
+        {wsframetimeout, PartialBuf} -> make_wsreadstep(nil, PartialBuf, Frag, Pong, nil);
+        {wsframeeof} -> make_wsreadstep(nil, "", ws_empty_frag(), ws_empty_pong(), true);
+        {wsframeprotoerr, Code, Detail, Buf1} -> wss_post_close(Writer, Code, Detail, nil),
+        make_wsreadstep(make_wsmessage(error, Detail, Code), Buf1, ws_empty_frag(), ws_empty_pong(), true);
         {wsframeok, Fin, _Rsv, Opcode, _Masked, Payload, Buf1_1} -> case (Opcode =:= 9) of
-            true -> writer_send_frame(Writer, 10, true, Payload),
+            true -> Pong1 = ws_queue_pong(Pong, Writer, Payload),
             case al_truthy(ws_deadline_expired_p(DeadlineNs)) of
-                true -> make_wsreadstep(nil, Buf1_1, Frag, nil);
-                false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
+                true -> make_wsreadstep(nil, Buf1_1, Frag, Pong1, nil);
+                false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag, Pong1)
             end;
             false -> case (Opcode =:= 10) of
                 true -> case (FragOp > 0) of
                     true ->
                         case al_truthy(ws_deadline_expired_p(DeadlineNs)) of
-                            true -> make_wsreadstep(nil, Buf1_1, Frag, nil);
-                            false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
+                            true -> make_wsreadstep(nil, Buf1_1, Frag, Pong, nil);
+                            false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag, Pong)
                         end;
-                    false -> make_wsreadstep(make_wsmessage(pong, Payload, 0), Buf1_1, ws_empty_frag(), nil)
+                    false -> make_wsreadstep(make_wsmessage(pong, Payload, 0), Buf1_1, ws_empty_frag(), Pong, nil)
                 end;
                 false -> case (Opcode =:= 8) of
                     true -> Plen = al_len(Payload),
                     case (Plen =:= 0) of
-                        true -> writer_send_close(Writer, 0, "", nil),
-                        make_wsreadstep(make_wsmessage(close, "", 1005), Buf1_1, ws_empty_frag(), true);
+                        true -> wss_post_close(Writer, 0, "", nil),
+                        make_wsreadstep(make_wsmessage(close, "", 1005), Buf1_1, ws_empty_frag(), ws_empty_pong(), true);
                         false -> case (Plen =:= 1) of
-                            true -> writer_send_close(Writer, 1002, "invalid close payload length", nil),
+                            true -> wss_post_close(Writer, 1002, "invalid close payload length", nil),
                             make_wsreadstep(
                                 make_wsmessage(error, "invalid close payload length", 1002),
                                 Buf1_1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             );
                             false -> Code_1 = acr_ws_wire:u16_be_at(Payload, 0),
@@ -543,50 +577,61 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
                                 false -> ""
                             end,
                             case (not al_truthy(acr_ws_wire:ws_valid_close_code_p(Code_1))) of
-                                true -> writer_send_close(Writer, 1002, "invalid close status code", nil),
+                                true -> wss_post_close(Writer, 1002, "invalid close status code", nil),
                                 make_wsreadstep(
                                     make_wsmessage(error, "invalid close status code", 1002),
                                     Buf1_1,
                                     ws_empty_frag(),
+                                    ws_empty_pong(),
                                     true
                                 );
                                 false -> case (not al_truthy(acr_ws_wire:ws_valid_utf8_p(Reason))) of
-                                    true -> writer_send_close(Writer, 1007, "invalid UTF-8 in close reason", nil),
+                                    true -> wss_post_close(Writer, 1007, "invalid UTF-8 in close reason", nil),
                                     make_wsreadstep(
                                         make_wsmessage(error, "invalid UTF-8 in close reason", 1007),
                                         Buf1_1,
                                         ws_empty_frag(),
+                                        ws_empty_pong(),
                                         true
                                     );
-                                    false -> writer_send_close(Writer, Code_1, Reason, nil),
-                                    make_wsreadstep(make_wsmessage(close, Reason, Code_1), Buf1_1, ws_empty_frag(), true)
+                                    false -> wss_post_close(Writer, Code_1, Reason, nil),
+                                    make_wsreadstep(
+                                        make_wsmessage(close, Reason, Code_1),
+                                        Buf1_1,
+                                        ws_empty_frag(),
+                                        ws_empty_pong(),
+                                        true
+                                    )
                                 end
                             end
                         end
                     end;
                     false -> case (Opcode =:= 0) of
                         true -> case (FragOp =:= 0) of
-                            true -> writer_send_close(Writer, 1002, "unexpected continuation frame", nil),
+                            true -> wss_post_close(Writer, 1002, "unexpected continuation frame", nil),
                             make_wsreadstep(
                                 make_wsmessage(error, "unexpected continuation frame", 1002),
                                 Buf1_1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             );
                             false -> case (al_len(Payload) > al_wrap((MaxFrameBytes - FragLen))) of
-                                true -> writer_send_close(Writer, 1009, "fragmented message exceeds max-frame-bytes", nil),
+                                true -> wss_post_close(Writer, 1009, "fragmented message exceeds max-frame-bytes", nil),
                                 make_wsreadstep(
                                     make_wsmessage(error, "fragmented message exceeds max-frame-bytes", 1009),
                                     Buf1_1,
                                     ws_empty_frag(),
+                                    ws_empty_pong(),
                                     true
                                 );
                                 false -> case (FragCount >= wss_max_fragments()) of
-                                    true -> writer_send_close(Writer, 1009, "fragmented message has too many frames", nil),
+                                    true -> wss_post_close(Writer, 1009, "fragmented message has too many frames", nil),
                                     make_wsreadstep(
                                         make_wsmessage(error, "fragmented message has too many frames", 1009),
                                         Buf1_1,
                                         ws_empty_frag(),
+                                        ws_empty_pong(),
                                         true
                                     );
                                     false -> Parts1 = case (al_len(Payload) =:= 0) of
@@ -598,11 +643,12 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
                                         true -> Full = bytes_concat(lists:reverse(Parts1)),
                                         case ((FragOp =:= 1) andalso (not al_truthy(acr_ws_wire:ws_valid_utf8_p(Full)))) of
                                             true ->
-                                                writer_send_close(Writer, 1007, "invalid UTF-8 in text message", nil),
+                                                wss_post_close(Writer, 1007, "invalid UTF-8 in text message", nil),
                                                 make_wsreadstep(
                                                     make_wsmessage(error, "invalid UTF-8 in text message", 1007),
                                                     Buf1_1,
                                                     ws_empty_frag(),
+                                                    ws_empty_pong(),
                                                     true
                                                 );
                                             false ->
@@ -610,32 +656,34 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
                                                     true -> text;
                                                     false -> binary
                                                 end,
-                                                make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, ws_empty_frag(), nil)
+                                                make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, ws_empty_frag(), Pong, nil)
                                         end;
                                         false -> case al_truthy(ws_deadline_expired_p(DeadlineNs)) of
-                                            true -> make_wsreadstep(nil, Buf1_1, Frag1, nil);
-                                            false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag1)
+                                            true -> make_wsreadstep(nil, Buf1_1, Frag1, Pong, nil);
+                                            false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag1, Pong)
                                         end
                                     end
                                 end
                             end
                         end;
                         false -> case (FragOp > 0) of
-                            true -> writer_send_close(Writer, 1002, "data frame interleaved in fragmented message", nil),
+                            true -> wss_post_close(Writer, 1002, "data frame interleaved in fragmented message", nil),
                             make_wsreadstep(
                                 make_wsmessage(error, "data frame interleaved in fragmented message", 1002),
                                 Buf1_1,
                                 ws_empty_frag(),
+                                ws_empty_pong(),
                                 true
                             );
                             false -> case al_truthy(Fin) of
                                 true -> case ((Opcode =:= 1) andalso (not al_truthy(acr_ws_wire:ws_valid_utf8_p(Payload)))) of
                                     true ->
-                                        writer_send_close(Writer, 1007, "invalid UTF-8 in text frame", nil),
+                                        wss_post_close(Writer, 1007, "invalid UTF-8 in text frame", nil),
                                         make_wsreadstep(
                                             make_wsmessage(error, "invalid UTF-8 in text frame", 1007),
                                             Buf1_1,
                                             ws_empty_frag(),
+                                            ws_empty_pong(),
                                             true
                                         );
                                     false ->
@@ -643,7 +691,7 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
                                             true -> text;
                                             false -> binary
                                         end,
-                                        make_wsreadstep(make_wsmessage(Kind_1, Payload, 0), Buf1_1, ws_empty_frag(), nil)
+                                        make_wsreadstep(make_wsmessage(Kind_1, Payload, 0), Buf1_1, ws_empty_frag(), Pong, nil)
                                 end;
                                 false -> Frag1_1 = make_wsfragstate(
                                     Opcode,
@@ -655,8 +703,8 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
                                     1
                                 ),
                                 case al_truthy(ws_deadline_expired_p(DeadlineNs)) of
-                                    true -> make_wsreadstep(nil, Buf1_1, Frag1_1, nil);
-                                    false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag1_1)
+                                    true -> make_wsreadstep(nil, Buf1_1, Frag1_1, Pong, nil);
+                                    false -> ws_read_message_loop(Fd, Buf1_1, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag1_1, Pong)
                                 end
                             end
                         end
@@ -671,12 +719,12 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag)
 %% peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
 % local
 % !caps: (!io !actors)
-% -spec ws_drain_close_loop(integer(), string(), boolean(), integer(), pid(), wsfragstate(), integer()) -> wsmessage() | nil.
-ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, DeadlineNs) ->
+% -spec ws_drain_close_loop(integer(), string(), boolean(), integer(), pid(), wsfragstate(), wspongwin(), integer()) -> wsmessage() | nil.
+ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Pong, DeadlineNs) ->
     case (ws_hdr_ms_left(DeadlineNs) =:= 0) of
         true -> nil;
         false ->
-            Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag),
+            Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, DeadlineNs, Writer, Frag, Pong),
             Msg = wsreadstep_msg(Step),
             case ((Msg =:= nil orelse Msg =:= []) orelse al_truthy(wsreadstep_terminal(Step))) of
                 true -> Msg;
@@ -689,30 +737,62 @@ ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, DeadlineNs) 
                         MaxFrameBytes,
                         Writer,
                         wsreadstep_frag(Step),
+                        wsreadstep_pong(Step),
                         DeadlineNs
                     )
                 end
             end
     end.
 
-%% Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
-%% Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
+%% Dedicated per-connection reader actor owning the leftover byte buffer, reassembly state, and Pong window.
+%% Retires in-flight auto-Pong acknowledgements between reads so Pong bursts never backpressure the reader.
 % local
 % !caps: (!io !actors)
-% -spec ws_reader_loop(integer(), string(), boolean(), integer(), pid(), wsfragstate(), boolean(), pid() | nil) -> atom().
-ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Closed, Owner) ->
+% -spec ws_reader_loop(integer(), string(), boolean(), integer(), pid(), wsfragstate(), wspongwin(), boolean(), pid() | nil) -> atom().
+ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Pong, Closed, Owner) ->
     Rself = self(),
     receive
         [down, P, _] when ((not (Owner =:= nil orelse Owner =:= [])) andalso (P =:= Owner)) -> 'owner-down';
+        {wswriteack, _, _, _} -> ws_reader_loop(
+            Fd,
+            Buf,
+            IsClient,
+            MaxFrameBytes,
+            Writer,
+            Frag,
+            ws_pong_acked(Pong, Writer, Closed),
+            Closed,
+            Owner
+        );
         {wsreadmsg, ReplyTo, TimeoutMs} -> case al_truthy(Closed) of
             true ->
                 (ReplyTo ! {wsreadans, Rself, nil}),
-                ws_reader_loop(Fd, "", IsClient, MaxFrameBytes, Writer, ws_empty_frag(), true, Owner);
+                ws_reader_loop(
+                    Fd,
+                    "",
+                    IsClient,
+                    MaxFrameBytes,
+                    Writer,
+                    ws_empty_frag(),
+                    ws_empty_pong(),
+                    true,
+                    Owner
+                );
             false ->
-                Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, ws_read_deadline(TimeoutMs), Writer, Frag),
+                Step = ws_read_message_loop(
+                    Fd,
+                    Buf,
+                    IsClient,
+                    MaxFrameBytes,
+                    ws_read_deadline(TimeoutMs),
+                    Writer,
+                    Frag,
+                    Pong
+                ),
                 Msg = wsreadstep_msg(Step),
                 Buf1 = wsreadstep_next_buf(Step),
                 Frag1 = wsreadstep_frag(Step),
+                Pong1 = wsreadstep_pong(Step),
                 IsTerm = wsreadstep_terminal(Step),
                 (ReplyTo ! {wsreadans, Rself, Msg}),
                 ws_reader_loop(
@@ -728,6 +808,10 @@ ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Closed, Owner) ->
                         true -> ws_empty_frag();
                         false -> Frag1
                     end,
+                    case al_truthy(IsTerm) of
+                        true -> ws_empty_pong();
+                        false -> Pong1
+                    end,
                     IsTerm,
                     Owner
                 )
@@ -737,13 +821,13 @@ ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Closed, Owner) ->
                 (ReplyTo_1 ! {wsreadans, Rself, nil}),
                 stopped;
             false ->
-                Msg_1 = ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, wss_deadline(TimeoutMs_1)),
+                Msg_1 = ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Pong, wss_deadline(TimeoutMs_1)),
                 (ReplyTo_1 ! {wsreadans, Rself, Msg_1}),
                 stopped
         end;
         {wsreaderstop, ReplyTo_2} -> (ReplyTo_2 ! {wsreadans, Rself, nil}),
         stopped;
-        _ -> ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Closed, Owner)
+        _ -> ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Frag, Pong, Closed, Owner)
     end.
 
 %% Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
@@ -763,7 +847,7 @@ ws_make_conn(Fd, IsClient, Opts, Leftover, Path, Headers, Owner) ->
         true -> erlang:monitor(process, Owner);
         false -> nil
     end,
-    ws_reader_loop(Fd, Leftover, IsClient, MaxFb, Writer, ws_empty_frag(), nil, Owner) end, nil) end),
+    ws_reader_loop(Fd, Leftover, IsClient, MaxFb, Writer, ws_empty_frag(), ws_empty_pong(), nil, Owner) end, nil) end),
     make_wsconn(Fd, IsClient, MaxFb, RdTmo, Writer, Reader, Path, Headers).
 
 %% Return default WebSocket options (4 MiB max frame/message size, 30s read, 15s write, 200ms accept poll).
@@ -1031,8 +1115,8 @@ ws_abandon_reader(Reader) ->
     ws_flush_read_answers().
 
 %% Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-%% Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
-%% answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
+%% Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
+%% timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
 % !caps: !actors
 % -spec acr_ws_recv_timeout(wsconn(), integer()) -> wsmessage() | nil.
 acr_ws_recv_timeout(Conn, TimeoutMs) ->

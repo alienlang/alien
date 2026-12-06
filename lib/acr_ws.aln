@@ -163,11 +163,17 @@
     (parts (list str))
     (count i64))
 
-  ;; Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, and terminal flag.
+  ;; One-slot auto-Pong credit window for ws:// reader (mirrors WssRd pong-out/pong-pend, RFC 6455 5.5.3).
+  (struct WsPongWin
+    (out bool)
+    (pend (? str)))
+
+  ;; Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, fragment state, pong window, and terminal flag.
   (struct WsReadStep
     (msg (? WsMessage))
     (next-buf str)
     (frag WsFragState)
+    (pong WsPongWin)
     (terminal bool))
 
   ;; ---------------------------------------------------------------------------
@@ -242,6 +248,36 @@
   (def- ws-empty-frag () -> WsFragState
     (make-wsfragstate 0 0 nil 0))
 
+  ;; Return an idle ws:// auto-Pong credit window with no Pong in flight.
+  (def- ws-empty-pong () -> WsPongWin
+    (make-wspongwin nil nil))
+
+  ;; Retire one in-flight ws:// Pong on writer ack: dispatch the latest queued Ping payload if any, unless closed.
+  (def- ws-pong-acked ((pw WsPongWin) (writer (pid WsWriterCmd)) (closed bool)) -> WsPongWin !actors
+    (let ((pending (wspongwin-pend pw)))
+      (cond
+        (closed (ws-empty-pong))
+        ((null pending) (make-wspongwin nil nil))
+        (t
+         (wss-post-frame writer 10 pending)
+         (make-wspongwin t nil)))))
+
+  ;; Non-blockingly drain ready writer acknowledgements in the ws:// reader mailbox to free Pong credit.
+  (def- ws-pong-drain-acks ((pw WsPongWin) (writer (pid WsWriterCmd))) -> WsPongWin !actors
+    (recv-match
+      ((WsWriteAck _ _ _)
+       (ws-pong-drain-acks (ws-pong-acked pw writer nil) writer))
+      ((:after 0) pw)))
+
+  ;; Answer a ws:// Ping with at most one in-flight Pong (RFC 6455 5.5.3), never blocking on writer backpressure.
+  (def- ws-queue-pong ((pw WsPongWin) (writer (pid WsWriterCmd)) (payload str)) -> WsPongWin !actors
+    (let ((pw1 (ws-pong-drain-acks pw writer)))
+      (if (wspongwin-out pw1)
+        (make-wspongwin t payload)
+        (progn
+          (wss-post-frame writer 10 payload)
+          (make-wspongwin t nil)))))
+
   ;; Join a reversed chunk list into one contiguous byte string.
   (def- ws-join-chunks ((chunks (list str))) -> str
     (cond
@@ -256,9 +292,10 @@
       ((fx= timeout-ms 0) -2)
       (t (wss-deadline timeout-ms))))
 
-  ;; True when a positive monotonic deadline-ns has elapsed.
+  ;; True when a non-blocking poll (-2) has completed one step or a monotonic deadline-ns has elapsed.
   (def- ws-deadline-expired-p ((deadline-ns i64)) -> bool !io
-    (and (fx>= deadline-ns 0) (fx= (wss-ms-left deadline-ns) 0)))
+    (or (fx= deadline-ns -2)
+        (and (fx>= deadline-ns 0) (fx= (wss-ms-left deadline-ns) 0))))
 
   ;; Read from fd into reversed chunk list until at least want bytes are gathered, preserving all
   ;; already-read bytes on timeout. deadline-ns is -1 (infinite), -2 (non-blocking MSG_DONTWAIT), or >= 0.
@@ -326,20 +363,6 @@
         ((WsWriteAck from ok _) :when (equal from writer) ok)
         ((:after 30000) nil))))
 
-  ;; Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
-  (def- writer-send-close-ack ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown-fd bool)) -> WsWriterReply !actors
-    (ws-flush-write-acks)
-    (let ((me (self)))
-      (send writer (WsWriteClose me code reason shutdown-fd))
-      (recv-match
-        ((WsWriteAck from ok already) :when (equal from writer) (WsWriteAck from ok already))
-        ((:after 15000) (WsWriteAck writer nil t)))))
-
-  ;; Synchronously request writer actor to send a Close frame (at most once), returning t on success.
-  (def- writer-send-close ((writer (pid WsWriterCmd)) (code i64) (reason str) (shutdown-fd bool)) -> bool !actors
-    (match (writer-send-close-ack writer code reason shutdown-fd)
-      ((WsWriteAck _ ok _) ok)))
-
   ;; Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
   (def- ws-writer-loop ((fd i64) (is-client bool) (write-tmo i64)
                         (close-sent bool) (fd-closed bool) (owner (? (pid WsConnReply)))) -> sym (!io !fs-ro !actors)
@@ -383,80 +406,80 @@
         (_
          (ws-writer-loop fd is-client write-tmo close-sent fd-closed owner)))))
 
-  ;; Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply)
-  ;; under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns) so Ping
-  ;; floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial bytes
-  ;; and fragment state across timeouts.
+  ;; Read one complete WebSocket message (handling fragmentation, credit-bounded auto-Pong on Ping, and
+  ;; Close reply) under one shared monotonic deadline-ns (-1 = infinite, -2 = non-blocking poll, >= 0 = ns)
+  ;; so Ping floods or Slowloris frames cannot stretch a receive past its timeout while preserving partial
+  ;; bytes, fragment state, and in-flight Pong state across timeouts.
   (def- ws-read-message-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
                               (deadline-ns i64) (writer (pid WsWriterCmd))
-                              (frag WsFragState)) -> WsReadStep (!io !actors)
+                              (frag WsFragState) (pong WsPongWin)) -> WsReadStep (!io !actors)
     (let ((frag-op (wsfragstate-op frag))
           (frag-len (wsfragstate-total-len frag))
           (frag-parts (wsfragstate-parts frag))
           (frag-count (wsfragstate-count frag)))
       (match (read-one-frame fd buf is-client max-frame-bytes deadline-ns)
         ((WsFrameTimeout partial-buf)
-         (make-wsreadstep nil partial-buf frag nil))
+         (make-wsreadstep nil partial-buf frag pong nil))
         ((WsFrameEof)
-         (make-wsreadstep nil "" (ws-empty-frag) t))
+         (make-wsreadstep nil "" (ws-empty-frag) (ws-empty-pong) t))
         ((WsFrameProtoErr code detail buf1)
-         (writer-send-close writer code detail nil)
-         (make-wsreadstep (make-wsmessage 'error detail code) buf1 (ws-empty-frag) t))
+         (wss-post-close writer code detail nil)
+         (make-wsreadstep (make-wsmessage 'error detail code) buf1 (ws-empty-frag) (ws-empty-pong) t))
         ((WsFrameOk fin _rsv opcode _masked payload buf1)
          (cond
-           ;; Ping (0x9): auto-reply Pong (0xA) with identical payload and continue reading until deadline-ns.
+           ;; Ping (0x9): queue credit-bounded Pong (0xA) without blocking and continue until deadline-ns.
            ((fx= opcode 9)
-            (writer-send-frame writer 10 t payload)
-            (if (ws-deadline-expired-p deadline-ns)
-              (make-wsreadstep nil buf1 frag nil)
-              (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag)))
+            (let ((pong1 (ws-queue-pong pong writer payload)))
+              (if (ws-deadline-expired-p deadline-ns)
+                (make-wsreadstep nil buf1 frag pong1 nil)
+                (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag pong1))))
            ;; Pong (0xA): ignore inside fragmented message; deliver directly outside fragmentation.
            ((fx= opcode 10)
             (if (fx> frag-op 0)
               (if (ws-deadline-expired-p deadline-ns)
-                (make-wsreadstep nil buf1 frag nil)
-                (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag))
-              (make-wsreadstep (make-wsmessage 'pong payload 0) buf1 (ws-empty-frag) nil)))
+                (make-wsreadstep nil buf1 frag pong nil)
+                (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag pong))
+              (make-wsreadstep (make-wsmessage 'pong payload 0) buf1 (ws-empty-frag) pong nil)))
            ;; Close (0x8): validate status code & UTF-8 reason, echo Close reply, and return 'close message.
            ((fx= opcode 8)
             (let ((plen (len payload)))
               (cond
                 ((fx= plen 0)
-                 (writer-send-close writer 0 "" nil)
-                 (make-wsreadstep (make-wsmessage 'close "" 1005) buf1 (ws-empty-frag) t))
+                 (wss-post-close writer 0 "" nil)
+                 (make-wsreadstep (make-wsmessage 'close "" 1005) buf1 (ws-empty-frag) (ws-empty-pong) t))
                 ((fx= plen 1)
-                 (writer-send-close writer 1002 "invalid close payload length" nil)
-                 (make-wsreadstep (make-wsmessage 'error "invalid close payload length" 1002) buf1 (ws-empty-frag) t))
+                 (wss-post-close writer 1002 "invalid close payload length" nil)
+                 (make-wsreadstep (make-wsmessage 'error "invalid close payload length" 1002) buf1 (ws-empty-frag) (ws-empty-pong) t))
                 (t
                  (let ((code (wire/u16-be-at payload 0))
                        (reason (if (fx> plen 2) (sub payload 2 plen) "")))
                    (cond
                      ((not (wire/ws-valid-close-code-p code))
-                      (writer-send-close writer 1002 "invalid close status code" nil)
-                      (make-wsreadstep (make-wsmessage 'error "invalid close status code" 1002) buf1 (ws-empty-frag) t))
+                      (wss-post-close writer 1002 "invalid close status code" nil)
+                      (make-wsreadstep (make-wsmessage 'error "invalid close status code" 1002) buf1 (ws-empty-frag) (ws-empty-pong) t))
                      ((not (wire/ws-valid-utf8-p reason))
-                      (writer-send-close writer 1007 "invalid UTF-8 in close reason" nil)
-                      (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in close reason" 1007) buf1 (ws-empty-frag) t))
+                      (wss-post-close writer 1007 "invalid UTF-8 in close reason" nil)
+                      (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in close reason" 1007) buf1 (ws-empty-frag) (ws-empty-pong) t))
                      (t
-                      (writer-send-close writer code reason nil)
-                      (make-wsreadstep (make-wsmessage 'close reason code) buf1 (ws-empty-frag) t))))))))
+                      (wss-post-close writer code reason nil)
+                      (make-wsreadstep (make-wsmessage 'close reason code) buf1 (ws-empty-frag) (ws-empty-pong) t))))))))
            ;; Continuation (0x0): only valid when a fragmented message is in progress.
            ((fx= opcode 0)
             (cond
               ((fx= frag-op 0)
                (progn
-                 (writer-send-close writer 1002 "unexpected continuation frame" nil)
-                 (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 (ws-empty-frag) t)))
+                 (wss-post-close writer 1002 "unexpected continuation frame" nil)
+                 (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 (ws-empty-frag) (ws-empty-pong) t)))
               ((fx> (len payload) (fx- max-frame-bytes frag-len))
                (progn
-                 (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
+                 (wss-post-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
                  (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1
-                   (ws-empty-frag) t)))
+                   (ws-empty-frag) (ws-empty-pong) t)))
               ((fx>= frag-count (wss-max-fragments))
                (progn
-                 (writer-send-close writer 1009 "fragmented message has too many frames" nil)
+                 (wss-post-close writer 1009 "fragmented message has too many frames" nil)
                  (make-wsreadstep (make-wsmessage 'error "fragmented message has too many frames" 1009) buf1
-                   (ws-empty-frag) t)))
+                   (ws-empty-frag) (ws-empty-pong) t)))
               (t
                (let* ((parts1 (if (fx= (len payload) 0) frag-parts (cons payload frag-parts)))
                       (frag1 (make-wsfragstate frag-op (fx+ frag-len (len payload)) parts1 (fx+ frag-count 1))))
@@ -465,80 +488,84 @@
                     (let ((full (bytes-concat (reverse parts1))))
                       (if (and (fx= frag-op 1) (not (wire/ws-valid-utf8-p full)))
                         (progn
-                          (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
+                          (wss-post-close writer 1007 "invalid UTF-8 in text message" nil)
                           (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1
-                            (ws-empty-frag) t))
+                            (ws-empty-frag) (ws-empty-pong) t))
                         (let ((kind (if (fx= frag-op 1) 'text 'binary)))
-                          (make-wsreadstep (make-wsmessage kind full 0) buf1 (ws-empty-frag) nil)))))
+                          (make-wsreadstep (make-wsmessage kind full 0) buf1 (ws-empty-frag) pong nil)))))
                    ((ws-deadline-expired-p deadline-ns)
-                    (make-wsreadstep nil buf1 frag1 nil))
+                    (make-wsreadstep nil buf1 frag1 pong nil))
                    (t
-                    (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag1)))))))
+                    (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag1 pong)))))))
            ;; Data frame (0x1 text or 0x2 binary): forbidden while a fragmented message is open.
            (t
             (cond
               ((fx> frag-op 0)
                (progn
-                 (writer-send-close writer 1002 "data frame interleaved in fragmented message" nil)
+                 (wss-post-close writer 1002 "data frame interleaved in fragmented message" nil)
                  (make-wsreadstep (make-wsmessage 'error "data frame interleaved in fragmented message" 1002) buf1
-                   (ws-empty-frag) t)))
+                   (ws-empty-frag) (ws-empty-pong) t)))
               (fin
                (if (and (fx= opcode 1) (not (wire/ws-valid-utf8-p payload)))
                  (progn
-                   (writer-send-close writer 1007 "invalid UTF-8 in text frame" nil)
-                   (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text frame" 1007) buf1 (ws-empty-frag) t))
+                   (wss-post-close writer 1007 "invalid UTF-8 in text frame" nil)
+                   (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text frame" 1007) buf1 (ws-empty-frag) (ws-empty-pong) t))
                  (let ((kind (if (fx= opcode 1) 'text 'binary)))
-                   (make-wsreadstep (make-wsmessage kind payload 0) buf1 (ws-empty-frag) nil))))
+                   (make-wsreadstep (make-wsmessage kind payload 0) buf1 (ws-empty-frag) pong nil))))
               (t
                (let ((frag1 (make-wsfragstate opcode (len payload)
                               (if (fx= (len payload) 0) nil (list payload)) 1)))
                  (if (ws-deadline-expired-p deadline-ns)
-                   (make-wsreadstep nil buf1 frag1 nil)
-                   (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag1)))))))))))
+                   (make-wsreadstep nil buf1 frag1 pong nil)
+                   (ws-read-message-loop fd buf1 is-client max-frame-bytes deadline-ns writer frag1 pong)))))))))))
 
   ;; After this side sent Close, keep reading (discarding in-flight data and Pong messages) until the
   ;; peer's Close, a protocol error, EOF, or the shared deadline; returns the terminating message or nil.
   (def- ws-drain-close-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
-                             (writer (pid WsWriterCmd)) (frag WsFragState) (deadline-ns i64)) -> (? WsMessage) (!io !actors)
+                             (writer (pid WsWriterCmd)) (frag WsFragState) (pong WsPongWin)
+                             (deadline-ns i64)) -> (? WsMessage) (!io !actors)
     (if (fx= (ws-hdr-ms-left deadline-ns) 0)
       nil
-      (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes deadline-ns writer frag))
+      (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes deadline-ns writer frag pong))
              (msg (wsreadstep-msg step)))
         (cond
           ((or (null msg) (wsreadstep-terminal step)) msg)
           ((or (eq (wsmessage-kind msg) 'close) (eq (wsmessage-kind msg) 'error)) msg)
           (t (ws-drain-close-loop fd (wsreadstep-next-buf step) is-client max-frame-bytes writer
-               (wsreadstep-frag step) deadline-ns))))))
+               (wsreadstep-frag step) (wsreadstep-pong step) deadline-ns))))))
 
-  ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
-  ;; Also collects the writer acknowledgements for the auto-Pong and Close frames it drives.
+  ;; Dedicated per-connection reader actor owning the leftover byte buffer, reassembly state, and Pong window.
+  ;; Retires in-flight auto-Pong acknowledgements between reads so Pong bursts never backpressure the reader.
   (def- ws-reader-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
-                        (writer (pid WsWriterCmd)) (frag WsFragState) (closed bool)
+                        (writer (pid WsWriterCmd)) (frag WsFragState) (pong WsPongWin) (closed bool)
                         (owner (? (pid WsConnReply)))) -> sym (!io !actors)
     (let ((rself (self)))
       (recv-match
         ((list 'down p _) :when (and (not (null owner)) (equal p owner))
          'owner-down)
+        ((WsWriteAck _ _ _)
+         (ws-reader-loop fd buf is-client max-frame-bytes writer frag (ws-pong-acked pong writer closed) closed owner))
         ((WsReadMsg reply-to timeout-ms)
          (if closed
            (progn
              (send reply-to (WsReadAns rself nil))
-             (ws-reader-loop fd "" is-client max-frame-bytes writer (ws-empty-frag) t owner))
+             (ws-reader-loop fd "" is-client max-frame-bytes writer (ws-empty-frag) (ws-empty-pong) t owner))
            (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes (ws-read-deadline timeout-ms)
-                          writer frag))
+                          writer frag pong))
                   (msg (wsreadstep-msg step))
                   (buf1 (wsreadstep-next-buf step))
                   (frag1 (wsreadstep-frag step))
+                  (pong1 (wsreadstep-pong step))
                   (is-term (wsreadstep-terminal step)))
              (send reply-to (WsReadAns rself msg))
              (ws-reader-loop fd (if is-term "" buf1) is-client max-frame-bytes writer
-               (if is-term (ws-empty-frag) frag1) is-term owner))))
+               (if is-term (ws-empty-frag) frag1) (if is-term (ws-empty-pong) pong1) is-term owner))))
         ((WsReaderDrainClose reply-to timeout-ms)
          (if closed
            (progn
              (send reply-to (WsReadAns rself nil))
              'stopped)
-           (let ((msg (ws-drain-close-loop fd buf is-client max-frame-bytes writer frag
+           (let ((msg (ws-drain-close-loop fd buf is-client max-frame-bytes writer frag pong
                         (wss-deadline timeout-ms))))
              (send reply-to (WsReadAns rself msg))
              'stopped)))
@@ -546,7 +573,7 @@
          (send reply-to (WsReadAns rself nil))
          'stopped)
         (_
-         (ws-reader-loop fd buf is-client max-frame-bytes writer frag closed owner)))))
+         (ws-reader-loop fd buf is-client max-frame-bytes writer frag pong closed owner)))))
 
   ;; Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
   (def- ws-make-conn ((fd i64) (is-client bool) (opts WsOpts) (leftover str)
@@ -560,7 +587,7 @@
                      nil))
            (reader (spawn (lambda ()
                      (if (not (null owner)) (monitor owner) nil)
-                     (ws-reader-loop fd leftover is-client max-fb writer (ws-empty-frag) nil owner))
+                     (ws-reader-loop fd leftover is-client max-fb writer (ws-empty-frag) (ws-empty-pong) nil owner))
                      nil)))
       (make-wsconn fd is-client max-fb rd-tmo writer reader path headers)))
 
@@ -783,8 +810,8 @@
     (ws-flush-read-answers))
 
   ;; Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-  ;; Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout. A reader that does not
-  ;; answer within timeout-ms + 5 s is killed, so the connection then reads as closed.
+  ;; Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
+  ;; timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
   (def acr-ws-recv-timeout ((conn WsConn) (timeout-ms i64)) -> (? WsMessage) !actors
     (let ((me (self))
           (reader (wsconn-reader conn)))
