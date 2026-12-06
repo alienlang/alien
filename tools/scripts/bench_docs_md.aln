@@ -4,7 +4,7 @@
   (export build-highlights-speed build-highlights-tokens build-highlights-conc build-headline-table
           build-steady-summary build-steady-table build-verif-table build-token-table
           build-code-table build-concurrency-table build-concurrency-summary build-ml-table
-          build-ml-summary build-ml-headline)
+          build-ml-summary build-ml-infer-summary build-ml-headline)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -1824,7 +1824,7 @@
         ((not (null d1)) (cat "With " (string-join d1 ", ") ", "))
         (t ""))))
 
-  ;; Builds the concise factual ML_BENCH_SUMMARY paragraph shared by README.md, docs/benchmarks.md, and docs/ML-GUIDE.md.
+  ;; Builds the concise factual ML_BENCH_SUMMARY paragraph (Alien-ML vs PyTorch only) for README.md, docs/benchmarks.md, and docs/ML-GUIDE.md.
   (def build-ml-summary (ml)
     (let-ml-train ml
       ((al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
@@ -1885,46 +1885,60 @@
                        " faster**" gemm-gf-tag))
                  (gemm-par (cat "matches " pt-lbl " on `256x256` single GEMM" gemm-gf-tag))
                  (t nil)))
-             (b-fp32 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "fp32") "linear_bytes")))
-             (b-q4 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "q4_g32") "linear_bytes")))
-             (tps-fp32 (valid-pos-float (jget-raw (get-ml-inf-mode ml "fp32") "decode_tok_per_sec")))
-             (tps-q4 (valid-pos-float (jget-raw (get-ml-inf-mode ml "q4_g32") "decode_tok_per_sec")))
-             (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
-             (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
-             (fk-ind (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
-             (fk-frk (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
-             (inf-parts
-               (keep-some
-                 (list
-                   (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4))
-                     (cat "shrinks linear weights by **"
-                          (fmt1 (f64/ (int->finite-f64 b-fp32) (int->finite-f64 b-q4)))
-                          "x** with `Q4_G32` (`" (ml-fmt-kib b-q4) "` vs `" (ml-fmt-kib b-fp32) "`)")
-                     nil)
-                   (if (conc-beats-p rc-cold rc-warm)
-                     (cat "accelerates warm TTFT by **" (ml-fmt-x2 (f64/ rc-cold rc-warm))
-                          "** with radix prefix caching (`" (fmt2 rc-warm) "` vs `" (fmt2 rc-cold) " ms`)")
-                     nil)
-                   (if (conc-beats-p fk-ind fk-frk)
-                     (cat "speeds up CoW fork rollouts by **" (ml-fmt-x2 (f64/ fk-ind fk-frk))
-                          "** (`" (fmt2 fk-frk) "` vs `" (fmt2 fk-ind) " ms`)")
-                     nil))))
              (train-clauses (keep-some (list cl-comp cl-ops)))
              (has-any (or (pos-f64-p al-c1) (pos-f64-p al-cm) (pos-f64-p al-fc)
                           (pos-f64-p al-fe) (pos-f64-p al-ff) (pos-f64-p al-g-ms)
-                          (pos-f64-p al-gb-ms) (pos-f64-p al-kv) (pos-f64-p al-step)
-                          (pos-int-p b-fp32) (pos-int-p b-q4) (pos-f64-p tps-fp32) (pos-f64-p tps-q4)
-                          (pos-f64-p rc-cold) (pos-f64-p fk-ind)))
+                          (pos-f64-p al-gb-ms) (pos-f64-p al-kv) (pos-f64-p al-step)))
              (prefix (build-ml-summary-prefix cpu threads iters zero-leaks)))
         (cond
           ((not has-any)
            "ML benchmark summary is unavailable (run `bench/ml` to populate).")
-          ((and (null train-clauses) (null inf-parts))
-           (cat prefix "Alien-ML benchmarks ran with no speedups over the recorded baselines; see the tables above for full per-workload numbers."))
-          ((null train-clauses) (cat prefix "Alien-ML " (ml-join-clauses inf-parts) "."))
-          ((null inf-parts) (cat prefix "Alien-ML " (ml-join-clauses train-clauses) "."))
-          (t (cat prefix "Alien-ML " (ml-join-clauses train-clauses)
-                  "; in quantized inference, it " (ml-join-clauses inf-parts) "."))))))
+          ((null train-clauses)
+           (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart and table for full per-workload numbers."))
+          (t (cat prefix "Alien-ML " (ml-join-clauses train-clauses) "."))))))
+
+  ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
+  (def build-ml-infer-summary (ml)
+    (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
+           (threads (get-ml-meta-int-opt ml "threads"))
+           (iters (get-ml-meta-int-opt ml "iters"))
+           (zero-leaks (ml-zero-leaks-p ml))
+           (b-fp32 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "fp32") "linear_bytes")))
+           (b-q4 (valid-nonneg-int (jget-raw (get-ml-inf-mode ml "q4_g32") "linear_bytes")))
+           (tps-fp32 (valid-pos-float (jget-raw (get-ml-inf-mode ml "fp32") "decode_tok_per_sec")))
+           (tps-q4 (valid-pos-float (jget-raw (get-ml-inf-mode ml "q4_g32") "decode_tok_per_sec")))
+           (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
+           (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
+           (fk-ind (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
+           (fk-frk (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
+           (inf-parts
+             (keep-some
+               (list
+                 (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4))
+                   (cat "shrinks linear weights by **"
+                        (fmt1 (f64/ (int->finite-f64 b-fp32) (int->finite-f64 b-q4)))
+                        "x** with `Q4_G32` (`" (ml-fmt-kib b-q4) "` vs `" (ml-fmt-kib b-fp32) "`)")
+                   nil)
+                 (if (conc-beats-p rc-cold rc-warm)
+                   (cat "accelerates warm TTFT by **" (ml-fmt-x2 (f64/ rc-cold rc-warm))
+                        "** with radix prefix caching (`" (fmt2 rc-warm) "` vs `" (fmt2 rc-cold) " ms`)")
+                   nil)
+                 (if (conc-beats-p fk-ind fk-frk)
+                   (cat "speeds up CoW fork rollouts by **" (ml-fmt-x2 (f64/ fk-ind fk-frk))
+                        "** (`" (fmt2 fk-frk) "` vs `" (fmt2 fk-ind) " ms`)")
+                   nil))))
+           (has-any (or (pos-int-p b-fp32) (pos-int-p b-q4) (pos-f64-p tps-fp32)
+                        (pos-f64-p tps-q4) (pos-f64-p rc-cold) (pos-f64-p fk-ind)))
+           (prefix (build-ml-summary-prefix cpu threads iters zero-leaks)))
+      (cond
+        ((not has-any)
+         "ML quantized inference summary is unavailable (run `bench/ml` with `--with-infer` to populate).")
+        ((null inf-parts)
+         (cat prefix "Alien-ML quantized inference settings ran with no speedups over the FP32 and uncached baselines; see the table above for full numbers."))
+        (t (cat prefix
+                (if (fx> (len prefix) 0) "in " "In ")
+                "quantized inference (Alien-only settings), Alien-ML "
+                (ml-join-clauses inf-parts) ".")))))
 
   ;; Uppercases ASCII a-z bytes in a short backend tag (e.g. "cpu" -> "CPU").
   (def- ml-ascii-upper-loop (txt i n acc)
@@ -1991,7 +2005,7 @@
                    (ml-headline-item al-st pt-st "MiniGPT train step")
                    (ml-headline-item al-c1 pt-c1 "cold graph-plan compile")))))
         (if (null items)
-          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#alien-ml-vs-pytorch--quantized-inference)).")
-          (cat lead " " (string-join items ", ") " ([details](#alien-ml-vs-pytorch--quantized-inference)).")))))
+          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#alien-ml-vs-pytorch)).")
+          (cat lead " " (string-join items ", ") " ([details](#alien-ml-vs-pytorch)).")))))
 
 )
