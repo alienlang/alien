@@ -1674,6 +1674,10 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 3, 3, 0, 0]
     } else if (op == "l.fcmp") {
         vec!["l", "op", 2, 3, 0, 0]
+    } else if (op == "l.fmin") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "l.fmax") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "l.fence") {
         vec!["l", "op", 0, 1, 128, 24]
     } else if (op == "l.fp.get") {

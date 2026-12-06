@@ -586,7 +586,8 @@
 ;; Floating-point SIMD opcodes (variable latency on subnormals/division).
 (def xcb-simd-float-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                  (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176)))
+                  (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
+                        184 185)))
 
 ;; Fused multiply-add forms, which also read their destination.
 (def xcb-fma-p ((op i64)) -> bool

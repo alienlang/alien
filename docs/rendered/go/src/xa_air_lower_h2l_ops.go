@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2860,13 +2860,30 @@ func xaAirH2lEmitF64FromFix(xOp any, aConst any, dst any, facts any, attrs any, 
 	return alTail(xaAirH2lBoxF64To(alHead(fr), dst, facts, attrs, alTail(fr)))
 }
 
-// Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
-// NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
-func xaAirH2lEmitF64ToInt(xOp any, dst any, st any) any {
+// Selects the `f64->int` (`rt_b_f64_to_int`) and `int` (`rt_b_int`) sites the H-to-L lowering may take inline (one
+// tagged operand and a destination). The box-elision scan applies the same test, so such a site reads its operand
+// from `f64-unbox-map` when the producer's box was elided (`int` inlines only a proven or unboxed f64 operand).
+func xaAirH2lF2iP(cname any, args any, valtbl any, dst any) any {
+	return ((alEqual(cname, "rt_b_f64_to_int") || alEqual(cname, "rt_b_int")) &&
+		(xaListLen(args) == 2) &&
+		(!(dst == nil)) &&
+		alEqual(xaAirVOpType(nth(1, args), valtbl), "val"))
+}
+
+// Lowers `(f64->int x)` (or `(int x)` on an f64) inline with no allocation: the unboxed f64 (an elided box's value,
+// a proven f64's payload or a checked box) truncated by `l.cvt.i64.f64` and tagged in place when it round-trips the
+// 3-bit tag shift (|x| < 2^60; NaN, infinities and |x| >= 2^63 truncate to INT64_MIN, which never does). Anything
+// else joins from a cold `rtn` call on the original operand or a re-box of an elided one, so a BigInt from 2^60 up,
+// the range error and a non-f64 operand stay exactly the runtime's.
+func xaAirH2lEmitF64ToInt(rtn any, xOp any, kf any, dst any, st any) any {
+	uv := xaAirH2lLookupUnboxedF64(xOp, st)
 	src := xaAirH2lStSrc(st)
-	fr := xaAirH2lUnboxF64Chk(xOp, true, nil, src, st)
-	fv := alHead(fr)
-	ir := xaAirH2lEmitFresh("i64", "l.cvt.i64.f64", []any{[]any{alSym("var"), fv}}, alTail(fr))
+	brs := xaAirH2lFreshBlk(st)
+	sblk := alHead(brs)
+	brj := xaAirH2lFreshBlk(alTail(brs))
+	jblk := alHead(brj)
+	fr := xaAirH2lUnboxF64Chk(xOp, kf, sblk, src, alTail(brj))
+	ir := xaAirH2lEmitFresh("i64", "l.cvt.i64.f64", []any{[]any{alSym("var"), alHead(fr)}}, alTail(fr))
 	shr := xaAirH2lEmitFresh(
 		"i64",
 		"l.shl",
@@ -2879,32 +2896,33 @@ func xaAirH2lEmitF64ToInt(xOp any, dst any, st any) any {
 		[]any{[]any{alSym("var"), alHead(shr)}, []any{alSym("imm-i"), 3}},
 		alTail(shr),
 	)
-	okr := xaAirH2lEmitFresh(
-		"b1",
+	st1 := xaAirH2lWordGuard(
 		"l.eq",
 		[]any{[]any{alSym("var"), alHead(bkr)}, []any{alSym("var"), alHead(ir)}},
+		sblk,
+		src,
 		alTail(bkr),
 	)
-	brf := xaAirH2lFreshBlk(alTail(okr))
-	fblk := alHead(brf)
-	brs := xaAirH2lFreshBlk(alTail(brf))
-	sblk := alHead(brs)
-	brj := xaAirH2lFreshBlk(alTail(brs))
-	jblk := alHead(brj)
-	st1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(okr), fblk, nil, sblk, nil, src), alTail(brj))
-	st2 := xaAirH2lOpenBlk(fblk, nil, nil, st1)
-	wr := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(shr)}}, st2)
-	st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(wr)}, src), alTail(wr))
-	st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
-	bx := xaAirH2lBoxF64To(fv, nil, nil, nil, st4)
-	cr := xaAirH2lEmitFresh(
+	wr := xaAirH2lEmitFreshAttrs(
 		"val",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_b_f64_to_int"}, []any{alSym("var"), alHead(bx)}},
-		alTail(bx),
+		"l.fix.word",
+		[]any{[]any{alSym("var"), alHead(shr)}},
+		[]any{[]any{"tag0", true}},
+		st1,
 	)
-	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
-	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st5)
+	st2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(wr)}, src), alTail(wr))
+	st3 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st2)
+	ar := func() any {
+		if (uv == nil) {
+			return alCons(xOp, st3)
+		} else {
+			bx := xaAirH2lBoxF64To(uv, nil, nil, nil, st3)
+			return alCons([]any{alSym("var"), alHead(bx)}, alTail(bx))
+		}
+	}()
+	cr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtn}, alHead(ar)}, alTail(ar))
+	st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
+	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st4)
 }
 
 // Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
@@ -4037,13 +4055,17 @@ func xaAirH2lLowerRtSkipWs(origArgs any, args any, valtbl any, blocks any, st0 a
 // Otherwise preserve the original call with its rewritten operands.
 // local
 func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any, src any, attrs any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, cname any, blop any, cpred any) any {
-	if (alEqual(cname, "rt_b_f64_to_int") &&
-		(xaListLen(args) == 2) &&
-		(!(dst == nil)) &&
-		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-		((!(xaAirH2lLookupUnboxedF64(nth(1, args), st0) == nil)) ||
+	if (alTruthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
+		(alEqual(cname, "rt_b_f64_to_int") ||
+			(!(xaAirH2lLookupUnboxedF64(nth(1, args), st0) == nil)) ||
 			alTruthy(xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")))) {
-		return xaAirH2lEmitF64ToInt(nth(1, args), dst, st0)
+		return xaAirH2lEmitF64ToInt(
+			cname,
+			nth(1, args),
+			xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64"),
+			dst,
+			st0,
+		)
 	} else if (alEqual(cname, "rt_b_f64") &&
 		(xaListLen(args) == 2) &&
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {

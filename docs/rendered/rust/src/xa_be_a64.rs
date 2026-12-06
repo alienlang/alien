@@ -1276,6 +1276,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc3_word(524288000, a1, a2, a3, a4)
     } else if __xar_case_k == sym("fcmp-d") {
         xa_be_a64_dproc2_word(509616128, 0, a1, a2)
+    } else if __xar_case_k == sym("fcsel-d") {
+        xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, a1, a2, a3) | al_wrap((xa_be_a64_cc_code(a4) << 12))))
     } else if __xar_case_k == sym("fmov-dd") {
         xa_be_a64_dproc2_word(509624320, a1, a2, 0)
     } else if __xar_case_k == sym("fmov-dx") {

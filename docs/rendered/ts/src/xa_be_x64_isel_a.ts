@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3923,5 +3923,28 @@ export function xaBeX64EmitCallExt(dsts: unknown, args: unknown, locMap: unknown
       return xaBeX64EmitRecvCRet(dsts, locMap, vmap, fr, st4);
     }
   }
+}
+
+/**
+ * `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+ * xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+ * returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+ * commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+ */
+export function xaBeX64EmitFminmax(opstr: unknown, d0Xloc: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  return xaBeX64EmitXmmBinopEx(
+    (al_equal(opstr, "l.fmin") ? 184n : 185n),
+    d0Xloc,
+    nth(0n, args),
+    nth(1n, args),
+    locMap,
+    vmap,
+    fr,
+    dataMap,
+    st,
+    "f64",
+    null,
+    null
+  );
 }
 

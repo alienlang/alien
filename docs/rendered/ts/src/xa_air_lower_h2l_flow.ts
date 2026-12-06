@@ -524,9 +524,9 @@ export function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown,
 }
 
 /**
- * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt` or
- * `f64->bits`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that can read
- * `f64-unbox-map` directly.
+ * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
+ * `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append) or `'bin`) that
+ * can read `f64-unbox-map` directly.
  */
 export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unknown, attrs: unknown, valtbl: unknown): unknown {
   if ((al_equal(op, "h.f64.unbox") &&
@@ -566,6 +566,8 @@ export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unkno
     } else if (al_truthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0n, head(dsts))))) {
       return sym("f64-push");
     } else if (al_truthy(xaAirH2lWordF2bP(cname, args, valtbl, nth(0n, head(dsts))))) {
+      return sym("sqrt");
+    } else if (al_truthy(xaAirH2lF2iP(cname, args, valtbl, nth(0n, head(dsts))))) {
       return sym("sqrt");
     } else if ((((!(xaAirH2lF64BinLop(cname) === null)) || (!(xaAirH2lF64CmpPred(cname) === null))) &&
       (xaListLen(args) === 3n) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3954,5 +3954,26 @@ pub fn xa_be_x64_emit_call_ext(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr
             xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st4)
         }
     }
+}
+
+/// `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+/// xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+/// returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+/// commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+pub fn xa_be_x64_emit_fminmax(opstr: Val, d0_xloc: Val, args: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_xmm_binop_ex(
+        (if (opstr == "l.fmin") { 184 } else { 185 }),
+        d0_xloc,
+        nth(0, args),
+        nth(1, args),
+        loc_map,
+        vmap,
+        fr,
+        data_map,
+        st,
+        "f64",
+        None,
+        None
+    )
 }
 
