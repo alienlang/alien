@@ -349,13 +349,30 @@ jobs:
             host.c libalien_iossim.a -o iossim_host
           file iossim_host | grep -q 'arm64'
 
-      - name: Native macOS host build (bootstrap, Mach-O fixed point, all tools)
+      - name: Full native Darwin gate (bootstrap, Mach-O fixed point, render, native tests)
         run: |
           set -eu
-          make bootstrap BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o NO_RENDER=1
-          make -j4 all NO_RENDER=1
+          # Bootstrap just once, using the cross-built Stage-1 object instead of the C VM.
+          make -j4 test-darwin-full BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o
           file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
           ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
+
+      - name: Build and smoke-test the SDK-free Vulkan adapter alongside native Metal
+        run: |
+          set -euo pipefail
+          make -j2 ml-runtime CC=clang
+          file ext/ml/build/alien-ml-rt | grep -q 'Mach-O 64-bit executable arm64'
+          file ext/ml/build/libalien_ml_rt.so | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'
+          status=0
+          output=$(ext/ml/build/alien-ml-rt --device vulkan:99 2>&1) || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 1
+          printf '%s\n' "$output" | grep -q 'only vulkan:0'
+          if printf '%s\n' "$output" | grep -q '^READY'; then exit 1; fi
+          clang -std=c11 -Wall -Wextra -Werror -I. tests/ml/fixtures/p8_vulkan_ffi_driver.c \
+            -o ext/ml/build/p8-vulkan-ffi-smoke
+          ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
+            "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
 
       - name: Native macOS compiler cache hit
         run: |

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 62 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 11 effectful]
 -module(alien_mod).
--export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
+-export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
 %% Compare AArch64 labels in place, as on x86-64.
 % local
@@ -1065,13 +1065,17 @@ xa_acr_a64_compile_user_chunks(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target,
 %% static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 %% the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
 %% verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+%% caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-a64-link` capture.
 % !caps: (!jit !io !try)
-xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
-    Fr = xa_acr_front(
+xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP, CapsStr, Contracts, Dbg) ->
+    Fr = xa_acr_front_opts(
         Forms,
         O2P,
         PreemptP,
-        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+        CapsStr,
+        Contracts,
+        Dbg
     ),
     TopFn = al_nth(0, Fr),
     FnLblMap0 = al_nth(1, Fr),
@@ -1188,7 +1192,7 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
                     DataSplit = xa_acr_uring_split_data(DataNorm),
                     AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(al_car(DataSplit), Mf, nil), nil)),
                     Udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(Modf), al_cdr(DataSplit)), nil),
-                    xa_be_a64_link_acr_packed(CodeChunks, RtData, xa_append_fast(AcrData, Udata))
+                    xa_dwarf_a64_link(Modf, CodeChunks, RtData, xa_append_fast(AcrData, Udata), nil)
             end
         end
     end.
@@ -1196,17 +1200,43 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
 %% Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_elf_packed(Forms) ->
-    xa_acr_compile_user_forms_a64(Forms, nil, true).
+    xa_acr_compile_user_forms_a64(Forms, nil, true, "all", nil, nil).
 
 %% Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_elf_o2_packed(Forms) ->
-    xa_acr_compile_user_forms_a64(Forms, true, true).
+    xa_acr_compile_user_forms_a64(Forms, true, true, "all", nil, nil).
 
 %% Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_elf_coop_packed(Forms) ->
-    xa_acr_compile_user_forms_a64(Forms, nil, nil).
+    xa_acr_compile_user_forms_a64(Forms, nil, nil, "all", nil, nil).
+
+%% Options entry of the AArch64 ACR ELF build, with the arguments of `xa-acr-compile-elf-opts`; `-g` flags the module
+%% `:dbg` as the stock AArch64 `-g` build does and returns the ELF bytes with DWARF 4, AArch64 CFI and `.symtab`.
+% !caps: (!jit !io !fs-ro !try)
+xa_acr_compile_a64_elf_opts(Forms, O2P, PreemptP, RtQosP, CapsStr, Contracts, Dbg) ->
+    R = xa_acr_compile_user_forms_a64(
+        case al_truthy(RtQosP) of
+            true -> xa_acr_rt_qos_stamp_forms(Forms);
+            false -> Forms
+        end,
+        O2P,
+        PreemptP,
+        case is_list(CapsStr) of
+            true -> CapsStr;
+            false -> "all"
+        end,
+        Contracts,
+        (not (Dbg =:= nil orelse Dbg =:= []))
+    ),
+    case (Dbg =:= nil orelse Dbg =:= []) of
+        true -> R;
+        false -> case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= 'xa-dwarf-capture')) of
+            true -> xa_dwarf_elf_from_capture(R, Dbg, true);
+            false -> error("-g: internal error: the ACR AArch64 pipeline dropped the debug-info request")
+        end
+    end.
 
 %% Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed.
 % local
@@ -1501,7 +1531,10 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         nil
                     ),
                     RtSplit = xa_rt_bss_split(
-                        xa_append_fast(xa_be_a64_rt_data_for_opts(BcloRefsF, nil), xa_be_a64_rt_data_pal(AppleP)),
+                        xa_append_fast(
+                            xa_be_a64_rt_data_for_opts_tgt(BcloRefsF, nil, Td1, nil),
+                            xa_be_a64_rt_data_pal(AppleP)
+                        ),
                         lbl,
                         zeros
                     ),

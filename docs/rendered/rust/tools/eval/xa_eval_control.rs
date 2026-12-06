@@ -219,8 +219,9 @@ pub fn xae_eval_let_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64, body_env: Xa
             } else {
                 let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
                 let rest = tail(bnds);
-                let ng = xae_genv_mark_hot_if(vsym, ng0);
+                let ng1 = xae_genv_mark_hot_if(vsym, ng0);
                 let next_env = cons(cons(vsym, v), body_env);
+                let (_ok, ng) = xae_t12_check_typed_binder(head(b), cons(cons(vsym, v), lenv), ng1, who);
                 if rest.is_none() {
                     (next_env, ng)
                 } else {
@@ -247,7 +248,10 @@ pub fn xae_eval_letstar_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
             let vsym = (if symbolp(lhs) { lhs } else { xae_extract_bind_lhs(lhs) });
             if (!vsym.is_none()) {
                 let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
-                xae_eval_letstar_bnds_d(tail(bnds), cons(cons(vsym, v), lenv), xae_genv_mark_hot_if(vsym, ng0), d)
+                let nlenv = cons(cons(vsym, v), lenv);
+                let ng1 = xae_genv_mark_hot_if(vsym, ng0);
+                let (_ok, ng2) = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*");
+                xae_eval_letstar_bnds_d(tail(bnds), nlenv, ng2, d)
             } else {
                 xae_raise(concat("Invalid let* binding: ", xae_format_sexp(b)))
             }
@@ -773,8 +777,7 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
 } else {
     xae_eval_seq_d(body, call_lenv, ng2, d)
 };
-                    let sres = xae_single(res);
-                    let ens_lenv = cons(cons(sym("result"), sres), call_lenv);
+                    let ens_lenv = xae_t12_bind_ens_results(res, call_lenv);
                     let (_en, ng4) = xae_check_contract_list(ens, ens_lenv, ng3, "ensures", cname);
                     (res, (if al_truthy(&(same_env)) { xae_unsync_depth(use_genv, g_sync, ng4) } else { genv }))
                 }

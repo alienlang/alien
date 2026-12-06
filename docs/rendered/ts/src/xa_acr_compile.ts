@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 55 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,20 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -248,8 +262,29 @@ function xaAcrCCompileOne(afn: unknown, fnLblMap: unknown, dataMap: unknown, cmo
         ? xaAcrExtractJtbls(xaCmodXcmdata(newCmod), oldData, null, new Map())
         : null
     );
-    xaAcrCVerifyUserIr(xaAirFnName(afn), opt, jtblMap, preemptP);
+    xaAcrCVerifyUserIr(xaAirFnName(afn), ((xaCmodXcmdbg(newCmod) === null) ? opt : xaAcrCDropDbgLbls(opt, null)), jtblMap, preemptP);
     return cons(opt, xaParResetCode(newCmod));
+  }
+}
+
+/**
+ * `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
+ * post-RA CFG verifier checks exactly the machine code of the ordinary build instead of treating each one as an entry.
+ */
+// local
+function xaAcrCDropDbgLbls(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    return xaAcrCDropDbgLbls(tail(xs), (
+      (pairp(ins) &&
+        al_equal(head(ins), 0n) &&
+        stringp(nth(1n, ins)) &&
+        (stringFind(nth(1n, ins), "xdbg_", 0n) === 0n))
+        ? acc
+        : cons(ins, acc)
+    ));
   }
 }
 
@@ -574,20 +609,99 @@ function xaAcrCFullManifestR15(r15P: unknown): unknown {
 }
 
 /**
+ * ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
+ * `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
+ * prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
+ */
+/** @caps (!jit !io !try) */
+export function xaAcrFrontOpts(forms: unknown, o2P: unknown, preemptP: unknown, jitMsg: unknown, capsStr: unknown, contracts: unknown, dbg: unknown): unknown {
+  if ((al_equal(capsStr, "all") && (contracts === null) && (dbg === null))) {
+    return xaAcrFront(forms, o2P, preemptP, jitMsg);
+  } else {
+    const cmod00 = xaAirPrepCmodOpts(forms, capsStr, true, null, true, o2P, contracts, null, true);
+    const cmod0 = ((dbg === null) ? cmod00 : xaCmodUpd(cmod00, _dbg, dbg));
+    const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+    const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
+    const parP = (
+      al_bool((xaCmodSandboxP(cmod0) === null)) &&
+      (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n)))
+    );
+    const lw = xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP);
+    const cmod0b = nth(1n, lw);
+    const lmod = nth(3n, lw);
+    if (al_truthy(xaAirRtModUsesJitP(lmod))) {
+      throw new Error(jitMsg);
+    } else {
+      const pr = xaAcrAuditAndRewriteMod(lmod, cmod0b, xaAirRtCollectBcloRefs(lmod, cmod0b), preemptP);
+      return [topFn, nth(0n, lw), cmod0b, nth(2n, lw), nth(0n, pr), nth(1n, pr), nth(2n, pr)];
+    }
+  }
+}
+
+/**
+ * Lowering step of the canonical ACR front half (`xa-acr-front`'s replay path): the 8-chunk parallel lowering for
+ * parallel-size programs (par-p) or whole-module lowering plus AIR optimization; returns (fn-lbl-map cmod0b data-map
+ * lmod).
+ */
+// local
+function xaAcrCFrontLower(cmod0: unknown, topFn: unknown, fnLblMap0: unknown, parP: unknown): unknown {
+  if (al_truthy(parP)) {
+    const sr = xaAirLScanCmod(cmod0, topFn, null);
+    if (al_truthy(xaAirErrP(sr))) {
+      throw new Error(tail(sr));
+    } else {
+      const defs = nth(1n, tail(sr));
+      const nDefs = xaListLen(defs);
+      const tasks = xaAirSplitChunksLoop(
+        defs,
+        0n,
+        8n,
+        al_div(nDefs, 8n),
+        al_mod(nDefs, 8n),
+        0n,
+        1000000n,
+        nth(0n, tail(sr)),
+        topFn,
+        xaAirLCmodPureCloP(cmod0, true),
+        null,
+        null,
+        null
+      );
+      const mpr = xaAirMergeLowerChunks(pmapVec(xaAirM4bParVhlChunk, tasks), 0n, null, null);
+      const lfuncs = head(mpr);
+      const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+      return [
+        fnLblMap,
+        xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0),
+        xaAirBuildDataMapLoop(tail(mpr), new Map()),
+        xaAirMkMod("module", tail(mpr), lfuncs, ["target-independent"])
+      ];
+    }
+  } else {
+    const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+    const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+    const hfuncs0 = xaAirModFuncs(hmod);
+    const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+    return [
+      fnLblMap,
+      xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0),
+      xaAirBuildDataMapLoop(xaAirModData(hmod), new Map()),
+      xaAirOptCompileHmod(null, hmod)
+    ];
+  }
+}
+
+/**
  * Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
  * Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
  * live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
  * merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+ * caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-finish-elf` capture.
  */
 // local
 /** @caps (!jit !io !try) */
-function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown): unknown {
-  const fr = xaAcrFront(
-    forms,
-    o2P,
-    preemptP,
-    "acr-compile: JIT-host compilation is not supported by the ACR runtime"
-  );
+function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown, capsStr: unknown, contracts: unknown, dbg: unknown): unknown {
+  const fr = xaAcrFrontOpts(forms, o2P, preemptP, "acr-compile: JIT-host compilation is not supported by the ACR runtime", capsStr, contracts, dbg);
   const topFn = nth(0n, fr);
   const fnLblMap0 = nth(1n, fr);
   const cmod0b = nth(2n, fr);
@@ -654,7 +768,7 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown):
       const dataSplit = xaAcrUringSplitData(dataNorm);
       const rtdata = xaAppendFast(rtdata0, cons([xaOpId("align8")], xaAcrCPatchMaxFrame(head(dataSplit), mf, null)));
       const udata = xaAppendFast(xaBuildUserData(modf), tail(dataSplit));
-      return xaStreamFinishElfOpts(sstf, rtdata, udata, 0n, null);
+      return xaDwarfFinishElf(modf, sstf, rtdata, udata, null);
     }
   }
 }
@@ -2340,19 +2454,36 @@ export function xaAcrObjWriteOutputs(opts: unknown, outObj: unknown, res: unknow
 /** Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileElfPacked(forms: unknown): unknown {
-  return xaAcrCompileUserForms(forms, null, true);
+  return xaAcrCompileUserForms(forms, null, true, "all", null, null);
 }
 
 /** Compile user Alien forms with the preemptive ACR green-actor runtime at -O2 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileElfO2Packed(forms: unknown): unknown {
-  return xaAcrCompileUserForms(forms, true, true);
+  return xaAcrCompileUserForms(forms, true, true, "all", null, null);
 }
 
 /** Compile user Alien forms with the cooperative (no-preempt ablation) ACR runtime at -O1 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileElfCoopPacked(forms: unknown): unknown {
-  return xaAcrCompileUserForms(forms, null, null);
+  return xaAcrCompileUserForms(forms, null, null, "all", null, null);
+}
+
+/**
+ * Options entry of the x86-64 ACR ELF build (the CLI uses it for `--caps`, `--check-contracts` and `-g`): `-O2`
+ * (o2-p), preemption (nil for `--acr-coop`), `--acr-rt-qos` stamping, the capability spec (nil means "all"),
+ * contract checks, and the `-g` source description of `xa-dwarf-elf-from-capture` (nil: packed image, else ELF bytes).
+ */
+/** @caps (!jit !io !fs-ro !try) */
+export function xaAcrCompileElfOpts(forms: unknown, o2P: unknown, preemptP: unknown, rtQosP: unknown, capsStr: unknown, contracts: unknown, dbg: unknown): unknown {
+  const r = xaAcrCompileUserForms((al_truthy(rtQosP) ? xaAcrRtQosStampForms(forms) : forms), o2P, preemptP, (stringp(capsStr) ? capsStr : "all"), contracts, ((dbg === null) ? null : xaDwsCtx(nth(1n, dbg))));
+  if ((dbg === null)) {
+    return r;
+  } else if ((vecp(r) && al_eq(al_at(r, 0n), sym("xa-dwarf-capture")))) {
+    return xaDwarfElfFromCapture(r, dbg, null);
+  } else {
+    throw new Error("-g: internal error: the ACR x86-64 pipeline dropped the debug-info request");
+  }
 }
 
 /** Print one self-test result line cleanly regardless of whether the check returned a string or value. */

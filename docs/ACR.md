@@ -22,7 +22,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln); [`bench/acr/conc_bench/`](../bench/acr/conc_bench/README.md) compares Alien ACR against Go, Erlang, C, and Rust with zero external dependencies.
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L1274) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L1292) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
@@ -94,7 +94,9 @@ The `acr-http-request` client returns the final response after informational res
 | `--no-actor-fastpath` | Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds. |
 | `--target <x86-64-linux\|aarch64-linux>` | Select x86-64 (default) or AArch64 ACR codegen and ELF64 output. |
 
-`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
+`--acr` ELF builds (x86-64 and AArch64 Linux) honor `--caps <mask>`, `--check-contracts` and `-g` (with `--debug-prefix-map`), alone or combined with `-O2`, `--acr-coop` and `--acr-rt-qos`; the CLI then calls `xa-acr-compile-elf-opts` / `xa-acr-compile-a64-elf-opts`, while builds without those flags keep their packed entries and stay byte-identical. `--caps` is checked statically before codegen: `--caps actors` admits `spawn`/`send`/`recv` and rejects `!io`, `!fs`, `!net` and `!exec` at compile time, `--caps none` also rejects `!actors`, and `--caps actors,io` adds `!io` only. Under `--check-contracts` a `requires`, `ensures` or refinement violation inside a green actor is catchable with `xa-try`; uncaught, it crashes only that actor (its monitors receive `(down pid error)`). `-g` appends DWARF 4 lines, parameters, CFI and `.symtab` to the unchanged image; `gdb` backtraces from a green actor end at `rt_acr_ctx_trampoline` (see [DEBUG-INFO.md](DEBUG-INFO.md#10-scope-limits--next-steps)). [`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln) covers all three on x86-64 `-O1`/`-O2` (with a live `gdb` session) and AArch64 under `qemu-aarch64`.
+
+`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: `--trace` and `--profile`/`--profile-json`, plus `--caps` (other than `all`), `--check-contracts` and `-g` for `--acr --lib` / Apple / Android objects. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
 
 If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
 
@@ -200,47 +202,4 @@ In a library every scheduler worker, reactor, dirty-I/O and control thread is a 
 
 Executables and non-library objects never reference this machinery: its runtime routines are tree-shaken out and the stop checks sit in `(impl (acr-lib ...))` arms that only library builds select, so their code and data bytes are unchanged. [`tests/multi_target/acr_lib_mobile_test.aln`](../tests/multi_target/acr_lib_mobile_test.aln) runs 3 `dlopen` / workload / shutdown / `dlclose` cycles on x86-64 Linux (thread and fd counts restored, 0 leaked bytes under `strace`), static Bionic runs for both Android ISAs, and Mach-O audits for the three Apple targets.
 
-`--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
-
-If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
-
-```bash
-build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command -v qemu-aarch64)"
-```
-
-### `ALIEN_ACR_*` runtime environment variables
-
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1468). The dirty pool reads its own setting when the pool starts.
-
-| Environment variable | Range | Default | Purpose |
-|---|---|---|---|
-| `ALIEN_ACR_WORKERS` | `1..64` | `max(1, min(online CPUs, 4))` | Scheduler OS worker threads |
-| `ALIEN_ACR_BUDGET` | `1..100000000` | `2000` | Reductions per preemptive time slice |
-| `ALIEN_ACR_STACK_KB` | `64..2048` | `256` | Usable demand-paged stack (KiB) per green actor above the overflow trap (the guard margin is mapped below it) |
-| `ALIEN_ACR_MAX_LIVE` | `1..1000000` | `100000` | Maximum simultaneous live green actors |
-| `ALIEN_ACR_MAX_MBOX` | `1..100000000` | `1000000` | Maximum queued messages per actor mailbox |
-| `ALIEN_ACR_FSGSBASE` | `0..1` | `1` (auto) | Enable `wrgsbase` when kernel `HWCAP2_FSGSBASE` is present |
-| `ALIEN_ACR_POOL_CAP` | `0..256` | `256` | Legacy per-worker recycled `(stack, TC, nursery, remset)` freelist capacity (`ALIEN_ACR_SLAB=0` / `ALIEN_ACR_GUARD_PAGES=1`) |
-| `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
-| `ALIEN_ACR_GUARD_PAGES` | `0..1` | `0` | Force per-actor mappings with a `PROT_NONE` guard page below every actor stack |
-| `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
-| `ALIEN_ACR_TC_CACHE` | `0..1000000` | `1024` | Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor) |
-| `ALIEN_ACR_MSG_POOL_CAP` | `0..65536` | `4096` (x64) / `1024` (AArch64) | Max pooled non-immediate ACR message nodes (16 MiB default; trimmed at idle to a 1 MiB warm floor, bounded to 256 nodes per native-main wait, and drained on `--lib` shutdown) |
-| `ALIEN_ACR_SIM_SEED` | `0..2^60` | `0` (off) | Deterministic single-worker seeded scheduling for repeatable actor-batch simulation |
-| `ALIEN_ACR_SIM_TC_OOM` | `0..1` | `0` | Test-only (active when `ALIEN_ACR_SIM_SEED!=0`): inject TC re-attach OOM to verify force-kill teardown |
-| `ALIEN_ACR_WORK_STEAL` | `0..1` | `1` | Enable non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeup |
-| `ALIEN_ACR_DIRTY_WORKERS` | `1..16` | `2` | Bounded dirty I/O worker pool size |
-| `ALIEN_ACR_REACTOR_SPIN` | `0..4096` | `0` | Opt-in non-blocking `epoll_pwait(0)` busy-poll rounds before reactor sleep |
-| `ALIEN_ACR_IO_URING` | `0..1` | `0` | Opt in to the native Linux `io_uring` readiness reactor; fall back to epoll if ring initialization fails |
-| `ALIEN_ACR_TEST_URING_GEN` | `0..2150483646` | `0` | Test-only: seed the `io_uring` token generation counter near its 31-bit wrap boundary |
-| `ALIEN_ACR_TEST_URING_FAIL_AFTER` | `0..N` | `0` | Test-only: force mid-flight `io_uring` -> `epoll` waiter migration after `N` polls |
-| `ALIEN_ACR_RT_QOS` | `0..1` | `0` | Opt-in runtime enable for soft-real-time QoS (`lib/acr_qos.aln`, alternative to `--acr-rt-qos`) |
-| `ALIEN_ACR_PIN_WORKERS` | `0..1` | `0` | Pin QoS scheduler worker threads to distinct allowed CPUs (requires rt-qos) |
-| `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
-| `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
-
-Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse.
-
-On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry multishot ring per worker. Owned TCP and UDP sockets reuse their existing descriptor borrow and keep a read watch across waits; the runtime adds write interest only while a writer is blocked. Workers drain ready completions directly from the mapped ring, even with no parked actors, and batch submissions with timed waits. There are no SQPOLL kernel threads. Raw descriptor readiness and scheduler nudges still go through epoll, which the ring watches.
-
-If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates live waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.
+See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI flags, fail-closed combinations, and `ALIEN_ACR_*` runtime environment variables.

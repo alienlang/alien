@@ -249,7 +249,7 @@ xa_gtyp_erase_uvset_eval(T0, Uvset, Kstk) ->
                             true -> xa_gtyp_erase_uvset_eval(al_nth(1, T0), Uvset, al_cons([6], Kstk));
                             false -> case al_truthy(xa_gtyp_or_p(T0)) of
                                 true -> Ms = al_nth(1, T0),
-                                xa_gtyp_erase_uvset_eval(al_car(Ms), Uvset, al_cons([9, nil, al_cdr(Ms)], Kstk));
+                                xa_gtyp_erase_uvset_eval(al_car(Ms), Uvset, al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, T0)], Kstk));
                                 false -> case (al_car(T0) =:= "u") of
                                     true -> xa_gtyp_erase_uvset_eval(al_nth(1, T0), Uvset, al_cons([3, al_nth(2, T0)], Kstk));
                                     false -> case (al_car(T0) =:= "vn") of
@@ -331,9 +331,10 @@ xa_gtyp_erase_uvset_cont(Val, Uvset, Kstk) ->
                                     false -> case (Kind =:= 9) of
                                         true -> Ndone_3 = al_cons(Val, al_nth(1, Fr)),
                                         Rest_3 = al_nth(2, Fr),
+                                        Inf = al_nth(3, Fr),
                                         case (Rest_3 =:= nil orelse Rest_3 =:= []) of
-                                            true -> xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or(lists:reverse(Ndone_3)), Uvset, Rem);
-                                            false -> xa_gtyp_erase_uvset_eval(al_car(Rest_3), Uvset, al_cons([9, Ndone_3, al_cdr(Rest_3)], Rem))
+                                            true -> xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_3), Inf), Uvset, Rem);
+                                            false -> xa_gtyp_erase_uvset_eval(al_car(Rest_3), Uvset, al_cons([9, Ndone_3, al_cdr(Rest_3), Inf], Rem))
                                         end;
                                         false -> case (Kind =:= 10) of
                                             true -> xa_gtyp_erase_uvset_cont(
@@ -1472,20 +1473,17 @@ xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc) ->
                                             Dyn
                                         ),
                                         xa_gtyp_eval_vecset(Hn_1, ArgsOrig, ArgVals, State, Dyn);
-                                        false -> case ((Hn_1 =:= "vec-make") andalso
-                                            (Argc =:= 2) andalso
-                                            al_truthy(xa_vecn_len_ok_p(al_car(ArgsOrig)))) of
+                                        false -> case ((Hn_1 =:= "vec-make") andalso (Argc =:= 2)) of
                                             true -> _Sl_5 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                                            Dyn1_1 = xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn),
-                                            al_cons(xa_gtyp_mk_vn_k("vec", nil, al_car(ArgsOrig), inf), Dyn1_1);
+                                            xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn);
                                             false -> case al_truthy(xa_gtyp_packed_bi_p(Hn_1, Argc)) of
                                                 true -> _Sl_6 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
                                                 Pres = xa_gtyp_eval_packed_vecn(Hn_1, Argc, ArgsOrig, ArgVals, Env, State, Dyn),
                                                 case (not (Pres =:= nil orelse Pres =:= [])) of
                                                     true -> Pres;
                                                     false ->
-                                                        Dyn1_2 = xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn),
-                                                        al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn_1, Argc)), Dyn1_2)
+                                                        Dyn1_1 = xa_gtyp_chk_bi_args(Hn_1, Argc, ArgVals, 0, State, Dyn),
+                                                        al_cons(xa_gtyp_norm_base(xa_typ_builtin_ret(Hn_1, Argc)), Dyn1_1)
                                                 end;
                                                 false -> xa_gtyp_apcv_bi_slow(Hn_1, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
                                             end

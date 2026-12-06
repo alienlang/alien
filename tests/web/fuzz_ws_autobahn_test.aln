@@ -412,10 +412,62 @@
                            (equal (ws/ws-encode-close-payload 1013 "busy") (cp 1013 "busy"))
                            (fx= (len (ws/ws-encode-close-payload 1000 (rep "r" 300))) 125))))))))
 
+;; True iff code may appear in a close frame (RFC 6455 7.4 and the IANA registry).
+(def- legal-close-p ((code i64)) -> bool
+  (or (and (fx>= code 1000) (fx<= code 1003)) (and (fx>= code 1007) (fx<= code 1014))
+      (and (fx>= code 3000) (fx<= code 4999))))
+
+;; Sweep close codes code..hi: the encoder emits a status iff it is legal and the decoder accepts exactly the legal ones.
+(def- close-sweep ((code i64) (hi i64)) -> bool
+  (if (fx> code hi)
+    t
+    (let* ((legal (legal-close-p code))
+           (enc (ws/ws-encode-close-payload code "r"))
+           (dec (outcome (ws/ws-decode-frame (mf 136 (cp code "r")) t 4096))))
+      (if (and (eq legal (fx= (len enc) 3)) (fx= dec (if legal 0 1002)))
+        (close-sweep (fx+ code 1) hi)
+        (chk (cat "W4 close sweep code " (str code)) nil)))))
+
+;; Every over-long server close frame built by ws-encode-frame from a 2-byte status plus an n-byte (n > 123) reason
+;; prefix of s is clamped to at most 125 bytes ending on a UTF-8 boundary, so it decodes.
+(def- close-encode-sweep ((s str) (n i64) (hi i64)) -> bool
+  (if (fx> n hi)
+    t
+    (let ((f (ws/ws-encode-frame t 8 (cat (u16 1000) (sub s 0 n)))))
+      (match (ws/ws-decode-server-frame f 4096)
+        ((ws/WsFrame d _) (if (fx<= (len (ws/wsframedata-payload d)) 125) (close-encode-sweep s (fx+ n 1) hi) nil))
+        (_ (chk (cat "W4 close encode sweep n=" (str n)) nil))))))
+
+;; Wave-4 section: exhaustive close-code sweep and encoder-side control payload clamping.
+(def- sec-w4 () -> i64
+  (let ((euro (rep (bs (list 226 130 172)) 70))
+        (eacute (rep (bs (list 195 169)) 100)))
+    (len (list (chk1 "W4.1 close code sweep 0..65535" (close-sweep 0 65535))
+               (chk1 "W4.2 encoded 1-byte close decodes as empty close"
+                 (match (ws/ws-decode-server-frame (ws/ws-encode-frame t 8 "x") 4096)
+                   ((ws/WsFrame d _) (equal (ws/wsframedata-payload d) "")) (_ nil)))
+               (chk1 "W4.3 encoded long close keeps status and cuts at UTF-8 boundary (3-byte)"
+                 (close-encode-sweep euro 124 (len euro)))
+               (chk1 "W4.4 encoded long close cuts at UTF-8 boundary (2-byte)"
+                 (close-encode-sweep eacute 124 (len eacute)))
+               (chk1 "W4.5 encoded long close payload status preserved"
+                 (match (ws/ws-decode-server-frame (ws/ws-encode-frame t 8 (cat (u16 4001) euro)) 4096)
+                   ((ws/WsFrame d _) (let ((p (ws/wsframedata-payload d))) (and (fx= (len p) 125) (equal (sub p 0 2) (u16 4001)))))
+                   (_ nil)))
+               (chk1 "W4.6 encoded long ping clamped to 125"
+                 (match (ws/ws-decode-server-frame (ws/ws-encode-frame t 9 (rep "p" 300)) 4096)
+                   ((ws/WsFrame d _) (fx= (len (ws/wsframedata-payload d)) 125)) (_ nil)))
+               (chk1 "W4.7 close reason max U+10FFFF accepted"
+                 (fx= (outcome (ws/ws-decode-frame (mf 136 (cp 1000 (bs (list 244 143 191 191)))) t 4096)) 0))
+               (cs "W4.8 euro split across three fragments" (list (mf 1 (bs (list 226))) (mf 0 (bs (list 130))) (mf 128 (bs (list 172)))) 0)
+               (cs "W4.9 overlong split across fragments" (list (mf 1 (bs (list 224))) (mf 128 (bs (list 128 175)))) 1007)
+               (cs "W4.10 RSV1 on continuation" (list (mf 1 "a") (mf 192 "b")) 1002)
+               (cs "W4.11 ping between fragments" (list (mf 1 "a") (mf 137 "") (mf 128 "b")) 0)))))
+
 ;; Run every section, require at least 80 Autobahn-style cases, and return the case count.
 (def main () -> i64
   (let* ((counts (list (sec1) (sec2) (sec3) (sec4) (sec5-ok) (sec5-bad) (sec6-ok) (sec6-bad)
-                       (sec7-ok) (sec7-bad) (sec9) (sec-upgrade)))
+                       (sec7-ok) (sec7-bad) (sec9) (sec-upgrade) (sec-w4)))
          (total (sum counts 0)))
     (chk (cat "case count " (str total)) (fx>= total 80))
     total))

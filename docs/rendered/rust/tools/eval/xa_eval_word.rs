@@ -41,6 +41,7 @@ pub fn xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap {
             sym("bytes-f32-at"),
             sym("bytes-f64be-at"),
             sym("f64-vec-make"),
+            sym("vec-make"),
             sym("bytes-ascii-upcase"),
             sym("bytes-ascii-downcase"),
             sym("bytes-xxh32"),
@@ -81,6 +82,8 @@ pub fn xae_dispatch_word(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_bytes_f64be_at(arg_vals, genv)
     } else if __xar_case_k == sym("f64-vec-make") {
         xae_b_f64_vec_make(arg_vals, genv)
+    } else if __xar_case_k == sym("vec-make") {
+        xae_b_vec_make(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-ascii-upcase") {
         xae_b_bytes_ascii_upcase(arg_vals, genv)
     } else if __xar_case_k == sym("bytes-ascii-downcase") {
@@ -116,6 +119,7 @@ pub fn al_toplevel() {
     xae_def_b_bytes_at(xae_b_bytes_f32_at, "bytes-f32-at", 4, bytes_f32_at);
     xae_def_b_bytes_at(xae_b_bytes_f64be_at, "bytes-f64be-at", 8, bytes_f64be_at);
     xae_def_b(xae_b_f64_vec_make, "f64-vec-make", f64_vec_make, any, any);
+    xae_def_b(xae_b_vec_make, "vec-make", vec_make, any, any);
     xae_def_b(xae_b_bytes_ascii_upcase, "bytes-ascii-upcase", bytes_ascii_upcase, str);
     xae_def_b(xae_b_bytes_ascii_downcase, "bytes-ascii-downcase", bytes_ascii_downcase, str);
 }

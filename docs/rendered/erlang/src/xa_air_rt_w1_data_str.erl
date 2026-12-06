@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0]).
+-export([xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_vec_make_routines/0]).
 
 %% Part 1 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 %% `rt_slice_chk` .. `rt_b_slice_ref` (6 routines), verbatim in template order.
@@ -2555,6 +2555,130 @@ xa_air_rt_w1d_crypto_routines() ->
         xa_air_rt_w1d_crypto_part_03()
     ]
 )).
+
+%% Boxed `vec-make` routines: an inline nursery bump fill and a checked slow path that keeps the old-to-young write
+%% barrier for a heap fill stored into a vector the allocator placed outside the nursery (or inside an arena).
+xa_air_rt_w1d_vec_make_routines() ->
+    [
+        [
+            routine,
+            "rt_w1d_vec_make_slow",
+            [[n, i64], [init, val]],
+            '->',
+            [val],
+            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+            [
+                'let*',
+                [
+                    [totb, i64, ['+', 16, [shl, n, 3]]],
+                    [p, i64, [call, "rt_alloc", totb]],
+                    [pp, ptr, ['i64->ptr', p]],
+                    [wi, i64, ['val->i64', init]],
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    [dp, ptr, ['i64->ptr', ['+', p, 16]]],
+                    [k, i64, n]
+                ],
+                [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
+                [store, i64, pp, 8, n],
+                [
+                    while,
+                    ['>', k, 0],
+                    [store, i64, dp, 0, wi],
+                    ['set!', dp, ['ptr+', dp, 8]],
+                    ['set!', k, ['-', k, 1]]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
+                        ['>', n, 0],
+                        ['u<', ['-', ['and', wi, 7], 1], 6],
+                        ['or', ['!=', ['tc-load', 'arena-depth'], 0], ['u>=', ['-', p, ns], ['-', ne, ns]]]
+                    ],
+                    ['call-void', "rt_rem_slot", ['+', p, 16], wi]
+                ],
+                [ret, ['i64->val', ['or', p, 5]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_vec_make",
+            [[n_v, val], [init, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wn, i64, ['val->i64', n_v]]],
+                ['if', ['!=', ['and', wn, 7], 0], [tailcall, "rt_w1d_err_not_num_val"]],
+                [
+                    'let',
+                    [[n, i64, [sar, wn, 3]]],
+                    ['if', ['u>', n, 33554432], [tailcall, "rt_w1d_err_vsz_val", 33554432]],
+                    [
+                        'if',
+                        ['or', ['==', ['tc-load', sandbox], 2], ['!=', ['tc-load', 'arena-depth'], 0]],
+                        [tailcall, "rt_w1d_vec_make_slow", n, init]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [totb, i64, ['+', 16, [shl, n, 3]]],
+                            [cur, i64, ['hp-get']],
+                            [nxt, i64, ['+', cur, totb]],
+                            [ns, i64, ['tc-load', 'nursery-start']]
+                        ],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['u<', nxt, cur],
+                                ['u>', nxt, ['hl-get']],
+                                ['u>=', ['-', cur, ns], ['-', ['tc-load', 'nursery-end'], ns]]
+                            ],
+                            [tailcall, "rt_w1d_vec_make_slow", n, init]
+                        ],
+                        ['hp-set', nxt],
+                        [
+                            'let',
+                            [
+                                [pp, ptr, ['i64->ptr', cur]],
+                                [dp, ptr, ['i64->ptr', ['+', cur, 16]]],
+                                [wi, i64, ['val->i64', init]],
+                                [k, i64, [shr, n, 3]]
+                            ],
+                            [store, i64, pp, 0, ['or', [shl, totb, 8], 104]],
+                            [store, i64, pp, 8, n],
+                            [
+                                while,
+                                ['>', k, 0],
+                                [store, i64, dp, 0, wi],
+                                [store, i64, dp, 8, wi],
+                                [store, i64, dp, 16, wi],
+                                [store, i64, dp, 24, wi],
+                                [store, i64, dp, 32, wi],
+                                [store, i64, dp, 40, wi],
+                                [store, i64, dp, 48, wi],
+                                [store, i64, dp, 56, wi],
+                                ['set!', dp, ['ptr+', dp, 64]],
+                                ['set!', k, ['-', k, 1]]
+                            ],
+                            ['set!', k, ['and', n, 7]],
+                            [
+                                while,
+                                ['>', k, 0],
+                                [store, i64, dp, 0, wi],
+                                ['set!', dp, ['ptr+', dp, 8]],
+                                ['set!', k, ['-', k, 1]]
+                            ],
+                            [ret, ['i64->val', ['or', cur, 5]]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
 
 %% Alien semantics helpers
 

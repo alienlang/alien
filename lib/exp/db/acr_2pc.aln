@@ -471,7 +471,8 @@
                            (_cl (net/acr-tcp-close fd)))
                       (if (null rest) nil (dec-part-reply (cat hdr rest)))))))))))))
 
-  ;; Await a participant reply within timeout, retrying on failure.
+  ;; Await a participant reply within timeout, retrying on failure. The 50 ms back-off is a receive that matches
+  ;; nothing, so it never consumes a message queued for the calling actor (recv-timeout would take any one).
   (def part-await-reply ((host str) (port i64) (cmd TwoPcPartCmd) (tmo-ms i64) (retries i64))
       -> (? TwoPcPartReply) (!io !actors)
     (if (fx<= retries 0)
@@ -479,7 +480,7 @@
       (let ((r (part-send-rpc host port cmd tmo-ms)))
         (if (not (null r))
           r
-          (let ((_w (recv-timeout 50)))
+          (let ((_w (recv-match ((:after 50) nil))))
             (part-await-reply host port cmd tmo-ms (fx- retries 1)))))))
 
   ;; Check whether any key in mutations is already locked by another tx.

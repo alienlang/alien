@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 61 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 61 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -297,8 +297,6 @@ def xac_debug_info_err(opts: XacOpts) -> Any:
         return None
     elif (al_truthy(xac_non_x64_target_p(opts)) and (not al_truthy(xac_a64_target_p(opts)))):
         return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
-    elif al_truthy(opts.get("acr")):
-        return "-g is not supported with --acr yet"
     elif (al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))):
         return "-g is not supported with --xao-cache or --auto-xao yet"
     else:
@@ -385,19 +383,23 @@ def xac_str_lt_p(a: str, b: str, i: int) -> bool:
 
 # Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
 # shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
-# and `xa_stdlib_embed.aln` (the embedded standard library functions).
-def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
+# and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
+# sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
+def xac_debug_rt_names(names: Any, acr_p: bool, acc: XacStrlist) -> XacStrlist:
     if (names is None):
         return acc
     else:
         n = head(names)
-        return xac_debug_rt_names(tail(names), (
+        return xac_debug_rt_names(tail(names), acr_p, (
             xac_str_insert(n, acc)
             if (stringp(n) and
                 al_truthy(xac_str_ends_with_p(n, ".aln")) and
                 (al_equal(n, "xa_comp_mod.aln") or
                     al_truthy(xac_starts_with_p(n, "xa_comp_mod_")) or
                     al_equal(n, "xa_stdlib_embed.aln") or
+                    (al_truthy(acr_p) and
+                        al_truthy(xac_starts_with_p(n, "xa_acr_")) and
+                        (not al_equal(n, "xa_acr_pass.aln"))) or
                     (al_truthy(xac_starts_with_p(n, "xa_air_rt")) and (string_find(n, "_tmpl", 0) < 0))))
             else acc
         ))
@@ -405,12 +407,12 @@ def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
 # Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
 # `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
 # !caps: (!fs-ro !try)
-def xac_debug_rt_sources(cwd: str, compiler: str) -> Any:
+def xac_debug_rt_sources(cwd: str, compiler: str, acr_p: bool) -> Any:
     root = xac_dirname(xac_dirname(xac_caller_path(cwd, compiler)))
     src = xac_path_join(root, "src")
     r = xa_try((lambda : sys_readdir(src)))
     if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        return cons(root, xac_abs_paths(src, xac_debug_rt_names(al_at(r, 1), None), None))
+        return cons(root, xac_abs_paths(src, xac_debug_rt_names(al_at(r, 1), acr_p, None), None))
     else:
         return [None]
 
@@ -434,7 +436,7 @@ def xac_debug_parts(opts: XacOpts, compiler: str) -> list[Any]:
         if al_truthy(man)
         else cons(entry, xac_debug_import_paths(opts, cwd, entry))
     )
-    rt = xac_debug_rt_sources(cwd, compiler)
+    rt = xac_debug_rt_sources(cwd, compiler, al_bool((not (opts.get("acr") is None))))
     return [cwd, prog, tail(rt), xac_debug_maps(opts.get("debug-prefix-map-rev"), None), head(rt)]
 
 # Alien list literal of `(old . new)` string pairs.
@@ -480,6 +482,24 @@ def xac_debug_push_each(flag: str, paths: XacStrlist, acc: XacStrlist) -> XacStr
     else:
         return xac_debug_push_each(flag, tail(paths), cons(head(paths), cons(flag, acc)))
 
+# True when an `--acr` ELF build needs the ACR options entry (`xa-acr-compile-elf-opts` / `-a64-elf-opts`): a `--caps`
+# other than `all`, `--check-contracts`, or `-g`; any other build keeps its byte-identical packed ACR entry.
+def xac_acr_opts_entry_p(opts: XacOpts) -> bool:
+    caps = opts.get("caps")
+    return (
+        (al_bool((not (caps is None))) and al_bool((not al_equal(caps, "all")))) or
+        (
+            al_bool((not (opts.get("check-contracts") is None))) or
+            al_bool((not (opts.get("debug-spec") is None)))
+        )
+    )
+
+# Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
+# `xac-debug-spec` source description or nil.
+def xac_acr_opts_args(opts: XacOpts) -> str:
+    spec = opts.get("debug-spec")
+    return ("(" + ("t " if al_truthy(opts.get("o2")) else "nil ") + ("nil " if al_truthy(opts.get("acr-coop")) else "t ") + ("t " if al_truthy(opts.get("acr-rt-qos")) else "nil ") + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + ("nil" if (spec is None) else spec) + ")")
+
 # Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 # the `*-full-prof` entry with the flag argument list.
 # !caps: !exec
@@ -519,7 +539,20 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                             lambda base:
                                 (
                                     lambda entry:
-                                        append([compiler, "--call", entry], in_flags, tail_2)
+                                        (
+                                            append(
+                                                [
+                                                    compiler,
+                                                    "--call",
+                                                    ("xa-acr-compile-a64-elf-opts" if al_truthy(is_a64) else "xa-acr-compile-elf-opts")
+                                                ],
+                                                in_flags,
+                                                ["--args", xac_acr_opts_args(opts)],
+                                                tail_2
+                                            )
+                                            if al_truthy(xac_acr_opts_entry_p(opts))
+                                            else append([compiler, "--call", entry], in_flags, tail_2)
+                                        )
                                 )((xac_acr_rt_qos_entry(base) if al_truthy(opts.get("acr-rt-qos")) else base))
                         )(("xa-acr-compile-a64-elf-coop-packed" if (al_truthy(is_a64) and al_truthy(coop)) else ("xa-acr-compile-a64-elf-o2-packed" if (al_truthy(is_a64) and al_truthy(o2)) else ("xa-acr-compile-a64-elf-packed" if al_truthy(is_a64) else ("xa-acr-compile-elf-coop-packed" if al_truthy(coop) else ("xa-acr-compile-elf-o2-packed" if al_truthy(o2) else "xa-acr-compile-elf-packed"))))))
                 )(opts.get("o2"))

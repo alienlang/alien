@@ -3331,7 +3331,7 @@ xar_erl_render_collection_call(Hn, Args, N, Env, Stbl, Lvl, Kw, U) ->
         ("al_at")(2, "at", "vec-ref", "pvec-ref", "char-code-at", "byte", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref"),
         ("al_sub")(3, "sub", "slice", "substring"),
         ("al_vec")(1, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list"),
-        (("al_vec(lists:duplicate(")("))"))(2, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"),
+        (("al_vec(lists:duplicate(")("))"))(2, "vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"),
         ("al_vec_sum")(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
         (xar_adt_ctor_head_p(Hn, Env, Stbl))(begin
             {values, _Ak, _Bk, Vmem, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),

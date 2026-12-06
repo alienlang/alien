@@ -341,7 +341,11 @@ func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{6}, kstk))
 	} else if alTruthy(xaGtypOrP(t0)) {
 		ms := nth(1, t0)
-		return xaGtypEraseUvsetEval(alHead(ms), uvset, alCons([]any{9, nil, alTail(ms)}, kstk))
+		return xaGtypEraseUvsetEval(
+			alHead(ms),
+			uvset,
+			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, t0)}, kstk),
+		)
 	} else if alEqual(alHead(t0), "u") {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{3, nth(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "vn") {
@@ -409,10 +413,11 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			rest := nth(2, fr)
+			inf := nth(3, fr)
 			if (rest == nil) {
-				return xaGtypEraseUvsetCont(xaGtypMkOr(reverse(ndone)), uvset, rem)
+				return xaGtypEraseUvsetCont(xaGtypMkOrK(reverse(ndone), inf), uvset, rem)
 			} else {
-				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest)}, rem))
+				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest), inf}, rem))
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypEraseUvsetCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
@@ -1427,10 +1432,9 @@ func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn a
 			dyn,
 		)
 		return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn)
-	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2) && alTruthy(xaVecnLenOkP(alHead(args_orig)))) {
+	} else if (alEqual(hn_2, "vec-make") && alEqual(argc, 2)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
-		dyn1 := xaGtypChkBiArgs(hn_2, argc, arg_vals, 0, state, dyn)
-		return alCons(xaGtypMkVnK("vec", nil, alHead(args_orig), alSym("inf")), dyn1)
+		return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn)
 	} else if alTruthy(xaGtypPackedBiP(hn_2, argc)) {
 		_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
 		pres := xaGtypEvalPackedVecn(hn_2, argc, args_orig, arg_vals, env, state, dyn)

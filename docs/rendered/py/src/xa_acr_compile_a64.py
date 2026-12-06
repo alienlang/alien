@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 11 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -846,13 +846,17 @@ def xa_acr_a64_compile_user_chunks(funcs, fn_lbl_map, data_map, cmod, preempt_p,
 # static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 # the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
 # verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+# caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-a64-link` capture.
 # !caps: (!jit !io !try)
-def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
-    fr = xa_acr_front(
+def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p, caps_str, contracts, dbg):
+    fr = xa_acr_front_opts(
         forms,
         o2_p,
         preempt_p,
-        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+        "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+        caps_str,
+        contracts,
+        dbg
     )
     top_fn = nth(0, fr)
     fn_lbl_map0 = nth(1, fr)
@@ -955,22 +959,34 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
                 xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(head(data_split), mf, None), None)
             )
             udata = xa_be_a64_x86data_to_a64_loop(xa_append_fast(xa_build_user_data(modf), tail(data_split)), None)
-            return xa_be_a64_link_acr_packed(code_chunks, rt_data, xa_append_fast(acr_data, udata))
+            return xa_dwarf_a64_link(modf, code_chunks, rt_data, xa_append_fast(acr_data, udata), None)
 
 # Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_elf_packed(forms):
-    return xa_acr_compile_user_forms_a64(forms, None, True)
+    return xa_acr_compile_user_forms_a64(forms, None, True, "all", None, None)
 
 # Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_elf_o2_packed(forms):
-    return xa_acr_compile_user_forms_a64(forms, True, True)
+    return xa_acr_compile_user_forms_a64(forms, True, True, "all", None, None)
 
 # Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1.
 # !caps: (!jit !io !try)
 def xa_acr_compile_a64_elf_coop_packed(forms):
-    return xa_acr_compile_user_forms_a64(forms, None, None)
+    return xa_acr_compile_user_forms_a64(forms, None, None, "all", None, None)
+
+# Options entry of the AArch64 ACR ELF build, with the arguments of `xa-acr-compile-elf-opts`; `-g` flags the module
+# `:dbg` as the stock AArch64 `-g` build does and returns the ELF bytes with DWARF 4, AArch64 CFI and `.symtab`.
+# !caps: (!jit !io !fs-ro !try)
+def xa_acr_compile_a64_elf_opts(forms, o2_p, preempt_p, rt_qos_p, caps_str, contracts, dbg):
+    r = xa_acr_compile_user_forms_a64((xa_acr_rt_qos_stamp_forms(forms) if al_truthy(rt_qos_p) else forms), o2_p, preempt_p, (caps_str if stringp(caps_str) else "all"), contracts, al_bool((not (dbg is None))))
+    if (dbg is None):
+        return r
+    elif (vecp(r) and al_eq(al_at(r, 0), sym("xa-dwarf-capture"))):
+        return xa_dwarf_elf_from_capture(r, dbg, True)
+    else:
+        raise RuntimeError("-g: internal error: the ACR AArch64 pipeline dropped the debug-info request")
 
 # Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed.
 # local
@@ -1214,7 +1230,10 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
                 None
             )
             rt_split = xa_rt_bss_split(
-                xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, None), xa_be_a64_rt_data_pal(apple_p)),
+                xa_append_fast(
+                    xa_be_a64_rt_data_for_opts_tgt(bclo_refs_f, None, td1, None),
+                    xa_be_a64_rt_data_pal(apple_p)
+                ),
                 sym("lbl"),
                 sym("zeros")
             )

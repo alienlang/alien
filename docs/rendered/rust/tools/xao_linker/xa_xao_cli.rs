@@ -2853,15 +2853,15 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
                 } else {
                     print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                 };
-                let r16err = xal_st_r16_xao_checks(c, qemu);
+                let r16err = al_or(xal_st_r16_xao_checks(c, qemu), || xal_st_xif_t14_cross_unit(c, qemu));
                 if al_truthy(&(r16err)) {
                     r16err
                 } else if (qemu == "") {
-                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)");
-                    print("[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found");
+                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)");
+                    print("[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found");
                     None
                 } else {
-                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)");
+                    print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)");
                     None
                 }
             }

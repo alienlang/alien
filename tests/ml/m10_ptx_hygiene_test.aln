@@ -227,6 +227,13 @@
           (error (cat "PTXAS SPILL FAIL (" sym " " arch "): " bad))
           t)))))
 
+;; Select the minimum supported SM target arch for a dumped PTX module (sm_80, sm_89, or sm_90).
+(def- ptx-min-arch ((txt str)) -> str
+  (cond
+    ((s/contains txt ".target sm_90") "sm_90")
+    ((s/contains txt ".target sm_89") "sm_89")
+    (t "sm_80")))
+
 ;; Verify all dumped built-in PTX modules, returning total kernel count.
 (def- verify-dumped-modules ((td str) (syms (list str)) (ptxas (? str)) (tot-k i64)) -> i64 (!fs-ro !exec)
   (if (null syms)
@@ -237,8 +244,10 @@
            (nk (count-ptx-entries (s/split-lines txt) 0)))
       (assert-true (cat sym " has >= 1 kernel") (fx>= nk 1))
       (if (not (null ptxas))
-        (progn
-          (verify-ptx-arch ptxas td sym "sm_80")
+        (let ((min-arch (ptx-min-arch txt)))
+          (if (not (equal min-arch "sm_90"))
+            (verify-ptx-arch ptxas td sym min-arch)
+            nil)
           (verify-ptx-arch ptxas td sym "sm_90"))
         nil)
       (verify-dumped-modules td (cdr syms) ptxas (fx+ tot-k nk)))))

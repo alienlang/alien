@@ -468,6 +468,9 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "f64-vec-make" => {
             "rt_b_f64_vec_make"
         }
+        "vec-make" => {
+            "rt_b_vec_make"
+        }
         "bytes-ascii-upcase" => {
             "rt_b_bytes_ascii_upcase"
         }

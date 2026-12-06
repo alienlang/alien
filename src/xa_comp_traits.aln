@@ -1868,3 +1868,630 @@
                    (xa-avl-put (cat "ty:" low) low ctx)))))
             (t (xa-tr-seed-loop (cdr forms) ctx))))
         (xa-tr-seed-loop (cdr forms) ctx)))))
+
+;;; ---- Wave-T14: cross-unit constrained generic templates -------------------
+;;; A constrained generic is monomorphized by its caller (`xa-tr-rw-generic`), so a caller compiled as a separate
+;;; `.xao` unit needs the template itself, not a symbol. Interface derivation (`xa-tgx-iface-records`) publishes one
+;;; XIF1 `M` record per template that some public constrained generic of the unit reaches, private templates of its
+;;; closure included:
+;;;   (__xa_tgen_meta "<name>" <pub> <def-form> (("<fn>" <arity> <umask> <cmask> <pub> <stub>) ...) ("<free>" ...))
+;;; `<def-form>` is the template after module flattening, alias and macro expansion and Pass A, exactly as Pass B of
+;;; the defining unit reads it, so a caller needs none of the defining unit's private macros or aliases. The link list
+;;; names every ordinary (non-template) function of the defining unit the body names, with the arity, unique-parameter
+;;; mask and declared capability mask of its compiled export and a body-less signature stub for the caller's Pass B;
+;;; the free list names every other free reference of the body (stdlib, builtins, sibling units). The defining unit compiles each private one as a
+;;; linkable non-local symbol kept out of the name-addressable export table (`xa-tgx-globalize`), the linker hands a
+;;; caller exactly those externs, and link-time CAP_EXPORT / UNIQ_EXPORT equality re-checks every mask against the
+;;; defining object. A caller adds the imported templates to Pass B's signature table (`xa-tgx-inject`,
+;;; `xa-tr-pass-b-x`), so each call instantiates them at the caller's own impls, unit-local types included, and the
+;;; caller's compile type- and capability-checks every instance like any of its own definitions. The instance keeps
+;;; the template's module-qualified name, so two callers of one specialization emit one symbol the linker folds
+;;; (`xal-comdat-sym-p`). Module privacy holds: a caller's own code may not name a private template or a private
+;;; linked function, a caller may not redefine any name an imported template calls, and a template whose closure
+;;; calls a private top-level (unqualified) helper is not published at all, since only a module-qualified name is a
+;;; spelling no other unit can define.
+
+;; Unwraps a definition module flattening left inside a `__xa_mod_top` wrapper.
+(def xa-tgx-unwrap (f)
+  (if (and (pairp f) (equal (car f) '__xa_mod_top) (pairp (cdr f)) (pairp (cdr (cdr f)))) (nth 2 f) f))
+
+;; Lowercase name of a well-formed `def`/`def-`/`defun`/`defun-local` form, or nil for any other form.
+(def xa-tgx-def-name (f)
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (pairp (cdr (cdr f)))
+           (xa-str-in (string-downcase (str (car f))) "def" "def-" "defun" "defun-local"))
+    (xa-tr-def-name f)
+    nil))
+
+;; Maps every definition name of an expanded unit to its form (a later definition wins, as it does when compiled);
+;; generated `__xat_` names (impl helpers, blanket templates) never cross a unit boundary this way.
+(def xa-tgx-def-table (forms acc)
+  (if (null (pairp forms))
+    acc
+    (let* ((f (xa-tgx-unwrap (car forms)))
+           (nm (xa-tgx-def-name f)))
+      (xa-tgx-def-table (cdr forms)
+        (if (or (null nm) (xa-tr-reserved-name-p nm)) acc (xa-avl-put nm f acc))))))
+
+;; Tests whether a definition is public: a `def`/`defun` head the module privacy map does not mark private.
+(def xa-tgx-pub-p (f nm privmap)
+  (and (xa-str-in (string-downcase (str (car f))) "def" "defun")
+       (or (null privmap) (null (xa-mod-priv-hit nm privmap)))))
+
+;; Tests whether a definition is a trait-constrained generic template.
+(def xa-tgx-tmpl-p (f)
+  (xa-tr-cparam-hdr-p (nth 1 f)))
+
+;; Pushes every element of a (possibly dotted) list onto a walk stack, a non-nil dotted tail included.
+(def xa-tgx-push-elems (xs stk)
+  (cond
+    ((pairp xs) (xa-tgx-push-elems (cdr xs) (cons (car xs) stk)))
+    ((null xs) stk)
+    (t (cons xs stk))))
+
+;; Explicit-stack walk collecting the lowercase names of every symbol a form mentions outside quoted data.
+(def xa-tgx-syms (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x))) (xa-tgx-syms rem (xa-avl-put (string-downcase (str x)) t acc)))
+        ((null (pairp x)) (xa-tgx-syms rem acc))
+        ((and (symbolp (car x)) (not (null (car x))) (equal (string-downcase (str (car x))) "quote"))
+         (xa-tgx-syms rem acc))
+        (t (xa-tgx-syms (xa-tgx-push-elems x rem) acc))))))
+
+;; Sorted lowercase names one definition's parameters, signature and body mention.
+(def xa-tgx-def-syms (f)
+  (xa-avl-keys-stk (list (xa-tgx-syms (list (cdr (cdr f))) nil)) nil))
+
+;; Sorts the names one template body mentions into templates still to visit and ordinary unit functions.
+(def xa-tgx-classify (ks self dtab work fs)
+  (if (null ks)
+    (cons work fs)
+    (let* ((k (car ks))
+           (hit (if (equal k self) nil (xa-avl-get k dtab))))
+      (cond
+        ((null hit) (xa-tgx-classify (cdr ks) self dtab work fs))
+        ((xa-tgx-tmpl-p (cdr hit)) (xa-tgx-classify (cdr ks) self dtab (cons k work) fs))
+        (t (xa-tgx-classify (cdr ks) self dtab work (xa-avl-put k t fs)))))))
+
+;; Template closure of a worklist: `(templates . functions)`, the templates reachable through template bodies and
+;; the ordinary unit functions those bodies name, both as AVL name sets.
+(def xa-tgx-closure (work dtab ts fs)
+  (if (null work)
+    (cons ts fs)
+    (let ((nm (car work)))
+      (if (xa-sb-has-p nm ts)
+        (xa-tgx-closure (cdr work) dtab ts fs)
+        (let ((r (xa-tgx-classify (xa-tgx-def-syms (cdr (xa-avl-get nm dtab))) nm dtab (cdr work) fs)))
+          (xa-tgx-closure (car r) dtab (xa-avl-put nm t ts) (cdr r)))))))
+
+;; Tests whether an ordinary function a template calls can be linked from a sibling unit: a private one only when
+;; module-qualified, and never a variadic or effect-polymorphic definition whose calling convention an untyped
+;; extern call cannot reproduce (its `&rest` packing and effect instantiation live in the defining unit).
+(def xa-tgx-linkable-p (nm f privmap)
+  (let ((hdr (nth 1 f))
+        (ps (nth 2 f)))
+    (and (xa-proper-list-p ps)
+         (< (xa-rest-marker-idx ps 0) 0)
+         (or (null (pairp hdr)) (null (xa-xif-hdr-has-effvar-p (cdr hdr))))
+         (or (xa-tgx-pub-p f nm privmap) (> (string-find nm "/" 0) 0)))))
+
+;; Tests every function of a closure with `xa-tgx-linkable-p`.
+(def xa-tgx-all-linkable-p (ks dtab privmap)
+  (cond
+    ((null ks) t)
+    ((xa-tgx-linkable-p (car ks) (cdr (xa-avl-get (car ks) dtab)) privmap) (xa-tgx-all-linkable-p (cdr ks) dtab privmap))
+    (t nil)))
+
+;; Adds every name of a list to an AVL set.
+(def xa-tgx-union (ks set)
+  (if (null ks) set (xa-tgx-union (cdr ks) (xa-avl-put (car ks) t set))))
+
+;; Names of the public constrained generics of a unit, the roots of everything it publishes.
+(def xa-tgx-pub-roots (ks dtab privmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((f (cdr (xa-avl-get (car ks) dtab))))
+      (xa-tgx-pub-roots (cdr ks) dtab privmap
+        (if (and (xa-tgx-tmpl-p f) (xa-tgx-pub-p f (car ks) privmap)) (cons (car ks) acc) acc)))))
+
+;; Unions the closures of the roots whose closure is entirely linkable: `(templates functions refused)`, where
+;; `refused` pairs every other root with the first function of its closure a sibling unit cannot link.
+(def xa-tgx-plan-roots (roots dtab privmap ts fs bad)
+  (if (null roots)
+    (list ts fs (reverse bad))
+    (let* ((c (xa-tgx-closure (list (car roots)) dtab nil nil))
+           (fks (xa-avl-keys-stk (list (cdr c)) nil))
+           (nk (xa-tgx-first-unlinkable fks dtab privmap)))
+      (xa-tgx-plan-roots (cdr roots) dtab privmap
+        (if (null nk) (xa-tgx-union (xa-avl-keys-stk (list (car c)) nil) ts) ts)
+        (if (null nk) (xa-tgx-union fks fs) fs)
+        (if (null nk) bad (cons (cons (car roots) nk) bad))))))
+
+;; First function of a closure that fails `xa-tgx-linkable-p`, or nil when all of them link.
+(def xa-tgx-first-unlinkable (ks dtab privmap)
+  (cond
+    ((null ks) nil)
+    ((xa-tgx-linkable-p (car ks) (cdr (xa-avl-get (car ks) dtab)) privmap) (xa-tgx-first-unlinkable (cdr ks) dtab privmap))
+    (t (car ks))))
+
+;; `(__xa_tgen_none "<name>" "<reason>")` records for the public constrained generics a unit cannot publish, so a
+;; sibling that calls one gets this diagnostic at compile time instead of an unresolved symbol at link time.
+(def xa-tgx-none-records (bad acc)
+  (if (null bad)
+    (reverse acc)
+    (xa-tgx-none-records (cdr bad)
+      (cons (list '__xa_tgen_none (car (car bad))
+              (cat "it calls " (cat (cdr (car bad))
+                ", which no sibling unit can link (a private top-level helper, or a variadic or effect-polymorphic one)")))
+        acc))))
+
+;; Link-list entry `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` of one ordinary function a published template
+;; calls: the arity, unique-parameter mask and declared capability mask its compiled export carries, and its
+;; body-less signature stub (parameters, return type and capability spec), from which a caller's Pass B infers the
+;; types the call returns and its compile records the unique, typed and effectful signature, exactly as a sibling's
+;; `S` line would (`xa-tgx-ext-items`).
+(def xa-tgx-link-entry (nm f privmap)
+  (let* ((ps (nth 2 f))
+         (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (caps (if (nth 2 sig) (car (car (xa-parse-fn-cap-spec-in (nth 3 sig) nil))) nil))
+         (sp (xa-xif-strip-params ps nil))
+         (ctail (if (nth 2 sig) (list (nth 3 sig) nil) (list nil)))
+         (stub (cons 'defun (cons (nth 1 f) (cons sp (if (nth 0 sig) (cons '-> (cons (nth 1 sig) ctail)) ctail))))))
+    (list nm (xa-xif-param-count ps 0) (xa-xao-pu-mask (car (xa-parse-param-uniques ps nil nil)) 0 0)
+      (xa-caps-to-mask caps) (if (xa-tgx-pub-p f nm privmap) t nil) stub)))
+
+;; Link list of one template: an entry for every ordinary unit function its body names.
+(def xa-tgx-links (ks self dtab privmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((hit (if (equal (car ks) self) nil (xa-avl-get (car ks) dtab))))
+      (xa-tgx-links (cdr ks) self dtab privmap
+        (if (or (null hit) (xa-tgx-tmpl-p (cdr hit))) acc (cons (xa-tgx-link-entry (car ks) (cdr hit) privmap) acc))))))
+
+;; Builds the `__xa_tgen_meta` records of a set of template names.
+(def xa-tgx-records (ks dtab privmap acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((f (cdr (xa-avl-get (car ks) dtab))))
+      (xa-tgx-records (cdr ks) dtab privmap
+        (cons (list '__xa_tgen_meta (car ks) (if (xa-tgx-pub-p f (car ks) privmap) t nil) f
+                (xa-tgx-links (xa-tgx-def-syms f) (car ks) dtab privmap nil)
+                (xa-tgx-frees f dtab))
+          acc)))))
+
+;; Free references of a template outside its own unit's definitions, sorted and lowercased: the stdlib, builtin
+;; and sibling-unit names its instances call in the caller's scope. The linker turns exactly these (with the link
+;; list) into the caller's candidate references, and the caller refuses to define any of them, so every instance of
+;; one specialization resolves them to the same symbols whichever unit emits it.
+(def xa-tgx-frees (f dtab)
+  (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (bnd (xa-sym-set-add-list (xa-pure-param-names (nth 2 f) nil) nil))
+         (fv (xa-free-vars-loop (xa-push-exprs-with bnd nil (nth 4 sig)) nil nil nil)))
+    (xa-tgx-frees-keep (xa-avl-keys-stk (list (xa-tgx-lower-set (cdr fv) nil)) nil) dtab nil)))
+
+;; Lowercases a list of names into an AVL set.
+(def xa-tgx-lower-set (xs acc)
+  (if (null xs) acc (xa-tgx-lower-set (cdr xs) (xa-avl-put (string-downcase (str (car xs))) t acc))))
+
+;; Keeps the free names that are not definitions of the template's own unit (templates and linked functions
+;; travel by their own records), nor the reserved `__xat_` names Pass B generates.
+(def xa-tgx-frees-keep (ks dtab acc)
+  (cond
+    ((null ks) (reverse acc))
+    ((or (not (null (xa-avl-get (car ks) dtab))) (xa-tr-reserved-name-p (car ks)) (equal (car ks) ""))
+     (xa-tgx-frees-keep (cdr ks) dtab acc))
+    (t (xa-tgx-frees-keep (cdr ks) dtab (cons (car ks) acc)))))
+
+;; The private functions of a set, which the defining unit must compile as linkable symbols.
+(def xa-tgx-private-fns (ks dtab privmap acc)
+  (if (null ks)
+    (reverse acc)
+    (xa-tgx-private-fns (cdr ks) dtab privmap
+      (if (xa-tgx-pub-p (cdr (xa-avl-get (car ks) dtab)) (car ks) privmap) acc (cons (car ks) acc)))))
+
+;; Plans a unit's cross-unit templates from its forms before Pass B: `(records linked private)`, the published
+;; records, every unit function they call and the private ones among those. Interface derivation and the unit's
+;; own compile both call it on the same expansion, so the interface promises exactly the symbols the object defines.
+(def xa-tgx-plan (forms privmap)
+  (let* ((dtab (xa-tgx-def-table forms nil))
+         (roots (xa-tgx-pub-roots (xa-avl-keys-stk (list dtab) nil) dtab privmap nil)))
+    (if (null roots)
+      (list nil nil nil)
+      (let* ((pr (xa-tgx-plan-roots roots dtab privmap nil nil nil))
+             (fks (xa-avl-keys-stk (list (nth 1 pr)) nil)))
+        (list (xa-append-fast (xa-tgx-records (xa-avl-keys-stk (list (nth 0 pr)) nil) dtab privmap nil)
+                (xa-tgx-none-records (nth 2 pr) nil))
+          fks (xa-tgx-private-fns fks dtab privmap nil))))))
+
+;; Cheap gate: does a unit's source (a `module` body included) define any public constrained generic?
+(def xa-tgx-maybe-p (forms)
+  (cond
+    ((null (pairp forms)) nil)
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (pairp (cdr (car forms))))
+     (let ((hn (string-downcase (str (car (car forms))))))
+       (cond
+         ((and (xa-str-in hn "def" "defun") (xa-tr-cparam-hdr-p (nth 1 (car forms)))) t)
+         ((and (equal hn "module") (xa-proper-list-p (car forms)))
+          (xa-tgx-maybe-p (xa-append-fast (cdr (cdr (car forms))) (cdr forms))))
+         (t (xa-tgx-maybe-p (cdr forms))))))
+    (t (xa-tgx-maybe-p (cdr forms)))))
+
+;; Whole-program (sibling-free) expansion entry of a unit compile: `(forms . linked)` as
+;; `xa-expand-macros-seeded-x` returns it.
+(def xa-tgx-expand-plain (forms privmap plan-p)
+  (cond
+    ((and (null (xa-mac-top-needs-p forms)) (null (xa-tr-needs-p forms))) (cons forms nil))
+    ((or (null plan-p) (null (xa-tgx-maybe-p forms))) (cons (xa-expand-macros-body forms 0) nil))
+    (t
+     (let ((pre (xa-expand-macros-pre-b forms 0)))
+       (cons (xa-expand-macros-post-b pre 0) (if (null (nth 1 pre)) nil (cdr (xa-tgx-plan (nth 0 pre) privmap))))))))
+
+;; Expanded forms of a unit before Pass B for interface derivation, through the same front end its compile runs
+;; (`xa-expand-program-if`, module flattening, seeded or whole-program expansion), or nil when it uses no traits.
+(def xa-tgx-iface-pre-b (forms0 ifm pins) !jit
+  (let* ((mf0 (xa-expand-program-if forms0 ifm))
+         (mf (if (xa-mod-has-forms-p mf0) (xa-expand-modules-if mf0 ifm) mf0))
+         (ifa (xa-append-fast ifm pins)))
+    (cond
+      ((and (null (xa-mac-top-needs-p mf)) (null (xa-tr-needs-p mf))) nil)
+      ((null ifa) (let ((pre (xa-expand-macros-pre-b mf 0))) (if (null (nth 1 pre)) nil (nth 0 pre))))
+      (t (let ((pre (xa-expand-seeded-pre-b mf ifa nil))) (if (null (cdr pre)) nil (car pre)))))))
+
+;; The `__xa_tgen_meta` records a unit publishes. Without sibling metas (interface phase 1, `partial`) a unit whose
+;; templates need sibling declarations cannot expand yet: the attempt is trapped, and the unit publishes the
+;; `(__xa_tgen_retry)` marker instead, which makes the linker re-derive its interface with sibling metas (phase 2),
+;; where any failure is the real diagnostic its own compile would report.
+(def xa-tgx-iface-records (forms0 ifm pins privmap partial) (!jit !try)
+  (cond
+    ((null (xa-tgx-maybe-p forms0)) nil)
+    (partial
+     (let ((r (xa-try (lambda () (xa-tgx-iface-records-core forms0 ifm pins privmap)))))
+       (if (equal (at r 0) 'ok) (at r 1) (list (list '__xa_tgen_retry)))))
+    (t (xa-tgx-iface-records-core forms0 ifm pins privmap))))
+
+;; Untrapped body of `xa-tgx-iface-records`.
+(def xa-tgx-iface-records-core (forms0 ifm pins privmap) !jit
+  (let ((pre (xa-tgx-iface-pre-b forms0 ifm pins)))
+    (if (null pre) nil (car (xa-tgx-plan pre privmap)))))
+
+;; Lowercase names of the published templates of a record list, the extra `T` triggers of their unit.
+(def xa-tgx-trigger-names (recs acc)
+  (cond
+    ((null recs) acc)
+    ((and (xa-str-in (string-downcase (str (car (car recs)))) "__xa_tgen_meta" "__xa_tgen_none") (stringp (nth 1 (car recs))))
+     (xa-tgx-trigger-names (cdr recs) (cons (nth 1 (car recs)) acc)))
+    (t (xa-tgx-trigger-names (cdr recs) acc))))
+
+;; The `__xa_tgen_meta` records of a list of interface items, the template imports of a unit compile.
+(def xa-tgx-pick-items (items acc)
+  (if (null items)
+    (reverse acc)
+    (let* ((it (car items))
+           (m (if (and (xa-xif-item-kind-p it "xif-meta") (pairp (cdr it))) (nth 1 it) nil)))
+      (xa-tgx-pick-items (cdr items) (if (xa-tgx-meta-p m) (cons m acc) acc)))))
+
+;; Tests whether a metadata form is a Wave-T14 record (`__xa_tgen_meta`, `__xa_tgen_none` or the
+;; `__xa_tgen_retry` marker), case-insensitively.
+(def xa-tgx-meta-p (m)
+  (and (pairp m) (symbolp (car m)) (not (null (car m)))
+       (xa-str-in (string-downcase (str (car m))) "__xa_tgen_meta" "__xa_tgen_none" "__xa_tgen_retry")))
+
+;; Tests whether a Wave-T14 record is a refusal (`__xa_tgen_none`).
+(def xa-tgx-none-p (m)
+  (equal (string-downcase (str (car m))) "__xa_tgen_none"))
+
+;; Splits Wave-T14 records into `(templates . refusals)`.
+(def xa-tgx-split-none (recs ts ns)
+  (cond
+    ((null recs) (cons (reverse ts) (reverse ns)))
+    ((xa-tgx-none-p (car recs)) (xa-tgx-split-none (cdr recs) ts (cons (car recs) ns)))
+    (t (xa-tgx-split-none (cdr recs) (cons (car recs) ts) ns))))
+
+;; Rejects this unit's call of a constrained generic its defining unit could not publish, with that unit's reason.
+(def xa-tgx-chk-none (ns used)
+  (cond
+    ((null ns) t)
+    ((xa-sb-has-p (nth 1 (car ns)) used)
+     (error (cat "Trait error: constrained generic " (cat (nth 1 (car ns))
+       (cat " of a separately compiled unit cannot be instantiated across units: " (nth 2 (car ns)))))))
+    (t (xa-tgx-chk-none (cdr ns) used))))
+
+;; Validates a `(__xa_tgen_none "<name>" "<reason>")` record.
+(def xa-tgx-valid-none-p (m)
+  (and (pairp m) (xa-proper-list-p m) (equal (xa-list-len m) 3) (symbolp (car m)) (xa-tgx-none-p m)
+       (xa-tgx-valid-name-p (nth 1 m)) (stringp (nth 2 m)) (> (len (nth 2 m)) 0)))
+
+;; Tests whether an imported template or linked function is private to its unit: its record says so, or it is
+;; module-qualified and its module's `__xa_mod_meta` (when this unit sees it) does not export it, which wins over a
+;; record claiming otherwise.
+(def xa-tgx-priv-p (nm pub mods)
+  (or (null pub)
+      (let ((m (xa-tr-name-mod nm)))
+        (if (null m)
+          nil
+          (let ((hit (xa-avl-get m mods)))
+            (and (not (null hit)) (null (xa-sb-has-p (cdr (xa-split-mod-prefix nm)) (nth 0 (cdr hit))))))))))
+
+;; Rejects an imported template or linked function name this unit defines itself: the unit's definition would stand
+;; in for the one the template calls, capturing every instance (a public twin is a duplicate definition anyway).
+(def xa-tgx-chk-capture (nm own)
+  (if (xa-sb-has-p nm own)
+    (error (cat "Trait error: this unit defines " (cat nm
+      ", which a constrained generic of a separately compiled unit calls; rename the local definition")))
+    t))
+
+;; Rejects every free reference of an imported template that this unit defines privately (`def-`, `defun-local`, a
+;; private module member, a private stdlib override): the instance would call this unit's local definition instead
+;; of the one every other instance of the same specialization calls. A public definition is the one global symbol of
+;; that name in the manifest, so it is exactly what the reference means in every unit.
+(def xa-tgx-chk-capture-all (names own)
+  (if (null (pairp names))
+    t
+    (let* ((hit (xa-avl-get (car names) own))
+           (_c (if (and hit (null (xa-tgx-pub-p (cdr hit) (car names) nil))) (xa-tgx-chk-capture (car names) own) t)))
+      (xa-tgx-chk-capture-all (cdr names) own))))
+
+;; Folds one template's link list into the private-name set, rejecting any linked name this unit redefines.
+(def xa-tgx-link-privs (ls own mods priv)
+  (if (null (pairp ls))
+    priv
+    (let* ((e (car ls))
+           (_cap (xa-tgx-chk-capture (nth 0 e) own)))
+      (xa-tgx-link-privs (cdr ls) own mods (if (xa-tgx-priv-p (nth 0 e) (nth 4 e) mods) (xa-avl-put (nth 0 e) t priv) priv)))))
+
+;; Prepends the signature stubs of one template's link list onto `acc`.
+(def xa-tgx-link-stubs (ls acc)
+  (if (null (pairp ls)) acc (xa-tgx-link-stubs (cdr ls) (cons (nth 5 (car ls)) acc))))
+
+;; Collects the imported template definitions with the signature stubs of the functions they link, and the private
+;; names among them: `(defs . private-set)`.
+(def xa-tgx-imports (recs own mods defs priv)
+  (if (null recs)
+    (cons (reverse defs) priv)
+    (let* ((r (car recs))
+           (nm (nth 1 r))
+           (_cap (xa-tgx-chk-capture nm own))
+           (_fcap (xa-tgx-chk-capture-all (nth 5 r) own))
+           (priv1 (if (xa-tgx-priv-p nm (nth 2 r) mods) (xa-avl-put nm t priv) priv)))
+      (xa-tgx-imports (cdr recs) own mods (xa-tgx-link-stubs (nth 4 r) (cons (nth 3 r) defs))
+        (xa-tgx-link-privs (nth 4 r) own mods priv1)))))
+
+;; First name of a sorted list that a private set holds, or nil.
+(def xa-tgx-first-priv (ks priv)
+  (cond
+    ((null ks) nil)
+    ((xa-sb-has-p (car ks) priv) (car ks))
+    (t (xa-tgx-first-priv (cdr ks) priv))))
+
+;; Templates imported from sibling units for Pass B (`xa-tr-pass-b-x`). This unit's own code (`forms`, before the
+;; templates join it) may name neither a private template nor a private linked function, exactly as module privacy
+;; forbids in a whole-program build, while the instances Pass B builds from a template keep its module-qualified
+;; name and so belong to the template's own module.
+(def xa-tgx-inject (forms ifm tgen)
+  (if (null tgen)
+    nil
+    (let* ((own (xa-tgx-def-table forms nil))
+           (sp (xa-tgx-split-none tgen nil nil))
+           (used (xa-tgx-syms (list forms) nil))
+           (_none (xa-tgx-chk-none (cdr sp) used))
+           (r (xa-tgx-imports (car sp) own (xa-mod-ifm-mods ifm nil) nil nil))
+           (hit (if (null (cdr r)) nil (xa-tgx-first-priv (xa-avl-keys-stk (list used) nil) (cdr r)))))
+      (if (null hit)
+        (car r)
+        (error (cat "Module error: " (cat hit " is private to the separately compiled unit that defines it")))))))
+
+;; Rewrites the definitions of a unit's linked private functions to the public `defun` head, after privacy checks
+;; and module-private localization ran, so the object defines them as linkable symbols with the ordinary calling
+;; convention and guards (no closed-world assumption about their callers).
+(def xa-tgx-globalize (forms names acc)
+  (cond
+    ((null names) forms)
+    ((null forms) (reverse acc))
+    (t
+     (let* ((f (car forms))
+            (nm (xa-tgx-def-name f)))
+       (xa-tgx-globalize (cdr forms) names
+         (cons (if (and nm (xa-sb-has-p nm names)) (cons 'defun (cdr f)) f) acc))))))
+
+;; Records a unit's linked functions `(linked private)` in its globals: every one under `" ?tgx-keep"`, the roots tree
+;; shaking keeps (`xa-shake-mod-opts`), and the private ones under `" ?tgx"`, which the name-addressable export table
+;; leaves out (`xa-export-names-for`).
+(def xa-tgx-mark-mod (lk mod)
+  (if (null (car lk))
+    mod
+    (xa-cmod-upd mod :globs (xa-sb-put " ?tgx-keep" (car lk) (xa-sb-put " ?tgx" (nth 1 lk) (xa-cmod-xcmglobs mod))))))
+
+;; The linked private functions recorded by `xa-tgx-mark-mod` (left out of the export table), or nil.
+(def xa-tgx-marked (mod)
+  (let ((globs (xa-cmod-xcmglobs mod)))
+    (if (null globs) nil (xa-sb-get-val " ?tgx" globs))))
+
+;; Every linked function recorded by `xa-tgx-mark-mod`, public ones included (tree-shaking roots), or nil.
+(def xa-tgx-keep (mod)
+  (let ((globs (xa-cmod-xcmglobs mod)))
+    (if (null globs) nil (xa-sb-get-val " ?tgx-keep" globs))))
+
+;; Tests whether a value is an integer in `[lo, hi)` (fixnum bounds, so the value is a fixnum).
+(def xa-tgx-fx-in-p (x lo hi)
+  (and (numberp x) (null (f64p x)) (>= x lo) (< x hi)))
+
+;; Validates one generic header entry of a published template: a bare type or effect parameter, or a constrained
+;; `(a Trait ...)` list of symbols.
+(def xa-tgx-valid-tp-p (x)
+  (or (and (symbolp x) (not (null x)))
+      (and (pairp x) (xa-proper-list-p x) (pairp (cdr x)) (xa-tgx-all-syms-p x))))
+
+;; Tests whether a proper list holds only non-nil symbols.
+(def xa-tgx-all-syms-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (symbolp (car xs)) (not (null (car xs)))) (xa-tgx-all-syms-p (cdr xs)))
+    (t nil)))
+
+;; Tests every entry of a generic header tail with `xa-tgx-valid-tp-p`.
+(def xa-tgx-valid-tps-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (xa-tgx-valid-tp-p (car xs))) (xa-tgx-valid-tps-p (cdr xs)))
+    (t nil)))
+
+;; Validates a published name: a non-empty lowercase string outside the reserved `__xat_` namespace.
+(def xa-tgx-valid-name-p (nm)
+  (and (stringp nm) (> (len nm) 0) (equal nm (string-downcase nm)) (null (xa-tr-reserved-name-p nm))))
+
+;; Validates the template definition of a `__xa_tgen_meta` record: a proper `def`/`def-`/`defun`/`defun-local`
+;; form defining exactly `nm` under a constrained generic header, with a proper parameter list and a body.
+(def xa-tgx-valid-def-p (f nm)
+  (and (pairp f) (xa-proper-list-p f) (>= (xa-list-len f) 4) (symbolp (car f)) (not (null (car f)))
+       (xa-str-in (string-downcase (str (car f))) "def" "def-" "defun" "defun-local")
+       (pairp (nth 1 f)) (xa-proper-list-p (nth 1 f)) (symbolp (car (nth 1 f))) (not (null (car (nth 1 f))))
+       (equal (string-downcase (str (car (nth 1 f)))) nm)
+       (xa-tgx-valid-tps-p (cdr (nth 1 f))) (xa-tr-cparam-hdr-p (nth 1 f))
+       (xa-proper-list-p (nth 2 f))
+       (xa-tgx-has-body-p (cdr (cdr (cdr f))))))
+
+;; Tests whether a body follows a definition's parameters, an optional `-> <ret>` and an optional capability spec,
+;; mirroring the linker's `xal-tgen-has-body-p`.
+(def xa-tgx-has-body-p (xs)
+  (let* ((r1 (if (and (pairp xs) (equal (car xs) '->) (pairp (cdr xs))) (cdr (cdr xs)) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xa-tgx-cap-spec-p (car r1))) (cdr r1) r1)))
+    (pairp r2)))
+
+;; Validates a template's link list: `("<fn>" <arity> <umask> <cmask> <pub> <stub>)` entries naming functions of the
+;; template's own module (a top-level template may link only public top-level functions), with an in-range arity,
+;; a unique mask of at most 60 parameter bits, a capability mask of defined bits (0..9) and a body-less `defun` stub
+;; of exactly that name and arity.
+(def xa-tgx-valid-links-p (ls mod)
+  (cond
+    ((null ls) t)
+    ((null (pairp ls)) nil)
+    (t
+     (let ((e (car ls)))
+       (and (pairp e) (xa-proper-list-p e) (equal (xa-list-len e) 6)
+            (xa-tgx-valid-name-p (nth 0 e))
+            (equal (xa-tr-name-mod (nth 0 e)) mod)
+            (xa-tgx-fx-in-p (nth 1 e) 0 4096)
+            (numberp (nth 2 e)) (null (f64p (nth 2 e))) (xa-fixnum-fits (nth 2 e)) (>= (nth 2 e) 0)
+            (xa-tgx-fx-in-p (nth 3 e) 0 1024)
+            (or (null (nth 4 e)) (equal (nth 4 e) t))
+            (or (not (null mod)) (equal (nth 4 e) t))
+            (xa-tgx-valid-stub-p (nth 5 e) (nth 0 e) (nth 1 e))
+            (xa-tgx-valid-links-p (cdr ls) mod))))))
+
+;; Validates a link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` (a
+;; plain or generic header without trait constraints) with `ar` parameters and no `&rest` tail.
+;; Validates the tail of a signature stub after its parameter list: an optional `-> <ret>`, an optional capability
+;; spec (a `!cap` symbol or a proper list of them), then the `nil` body and nothing else.
+(def xa-tgx-valid-stub-tail-p (xs)
+  (let* ((r1 (if (and (pairp xs) (equal (car xs) '->) (pairp (cdr xs))) (cdr (cdr xs)) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xa-tgx-cap-spec-p (car r1))) (cdr r1) r1)))
+    (and (pairp r2) (null (car r2)) (null (cdr r2)))))
+
+;; A capability spec: a `!cap` symbol or a non-empty proper list of them.
+(def xa-tgx-cap-spec-p (x)
+  (or (xa-sym-bang-p x)
+      (and (pairp x) (xa-proper-list-p x) (xa-tgx-all-bang-p x))))
+
+;; Tests whether a proper list holds only `!`-prefixed symbols.
+(def xa-tgx-all-bang-p (xs)
+  (cond
+    ((null xs) t)
+    ((xa-sym-bang-p (car xs)) (xa-tgx-all-bang-p (cdr xs)))
+    (t nil)))
+
+(def xa-tgx-valid-stub-p (st nm ar)
+  (and (pairp st) (xa-proper-list-p st) (symbolp (car st)) (equal (car st) 'defun)
+       (>= (xa-list-len st) 4) (xa-tgx-valid-stub-tail-p (cdr (cdr (cdr st))))
+       (let ((hdr (nth 1 st)))
+         (or (and (symbolp hdr) (not (null hdr)) (equal (string-downcase (str hdr)) nm))
+             (and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))
+                  (equal (string-downcase (str (car hdr))) nm) (xa-tgx-all-syms-p (cdr hdr)))))
+       (xa-proper-list-p (nth 2 st)) (< (xa-rest-marker-idx (nth 2 st) 0) 0)
+       (equal (xa-xif-param-count (nth 2 st) 0) ar)))
+
+;; Validates a sibling's `__xa_tgen_meta` record before it may join this unit's Pass B, mirroring
+;; `xal-tgen-valid-p` in `tools/xao_linker/xa_xao_build.aln`, so both ends accept the same records.
+(def xa-tgx-valid-meta-p (m)
+  (and (pairp m) (xa-proper-list-p m) (equal (xa-list-len m) 6) (symbolp (car m))
+       (equal (string-downcase (str (car m))) "__xa_tgen_meta")
+       (xa-tgx-valid-name-p (nth 1 m))
+       (or (null (nth 2 m)) (equal (nth 2 m) t))
+       (xa-tgx-valid-def-p (nth 3 m) (nth 1 m))
+       (xa-tgx-valid-links-p (nth 4 m) (xa-tr-name-mod (nth 1 m)))
+       (xa-tgx-valid-frees-p (nth 5 m))))
+
+;; Validates a template's free-reference list: a proper list of non-empty lowercase names outside `__xat_`.
+(def xa-tgx-valid-frees-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (xa-tgx-valid-name-p (car xs))) (xa-tgx-valid-frees-p (cdr xs)))
+    (t nil)))
+
+;; Drops every name an AVL set holds from a list, keeping order.
+(def xa-tgx-drop-names (names set acc)
+  (cond
+    ((null names) (reverse acc))
+    ((xa-sb-has-p (car names) set) (xa-tgx-drop-names (cdr names) set acc))
+    (t (xa-tgx-drop-names (cdr names) set (cons (car names) acc)))))
+
+;; Check-copy stubs for the imported templates this unit's own template check copies call. A check copy rewrites a
+;; call of another template to that template's `<fn>__xat__chk` copy (`xa-tr-rw-generic`), which an imported
+;; template never gets here (its defining unit checked it), so each one named is declared as a never-called
+;; `defun-local` with the template's abstract header, parameters, return type and capability spec, enough for the
+;; caller's check copy to typecheck and capability-check against.
+(def xa-tgx-chk-stubs (out extra ctx)
+  (let ((used (xa-tgx-syms (list out) nil)))
+    (xa-tgx-chk-stubs-loop extra used ctx nil)))
+
+;; Builds one stub per imported template definition whose check-copy name `used` holds.
+(def xa-tgx-chk-stubs-loop (defs used ctx acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((nm (xa-tgx-def-name (car defs)))
+           (hit (if (or (null nm) (null (xa-tgx-tmpl-p (car defs)))) nil (xa-avl-get (cat "g:" nm) ctx))))
+      (xa-tgx-chk-stubs-loop (cdr defs) used ctx
+        (if (and hit (xa-sb-has-p (xa-tr-chk-name nm) used)) (cons (xa-tgx-chk-stub nm (cdr hit)) acc) acc)))))
+
+;; The check-copy stub of one imported template from its Pass B signature record `g`.
+(def xa-tgx-chk-stub (nm g)
+  (let* ((hps (xa-append-fast (xa-tr-syms (nth 10 g) nil) (xa-tr-eff-syms (nth 11 g) nil)))
+         (nhdr (cons (sym (xa-tr-chk-name nm)) hps))
+         (body (list (list 'error "unreachable: cross-unit template check stub")))
+         (tail (if (nth 5 g) (cons (nth 6 g) body) body))
+         (full (if (nth 3 g) (cons '-> (cons (car (xa-tr-split-ret (nth 4 g))) tail)) tail)))
+    (cons 'defun-local (cons nhdr (cons (nth 2 g) full)))))
+
+;; Interface items of a unit compile extended with one `(xif-sig "<fn>" <arity> <stub>)` item per function the link
+;; lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique
+;; return, typed parameters and capability spec reach the unit's signature tables like any sibling function's.
+(def xa-tgx-ext-items (items)
+  (let ((recs (xa-tgx-pick-items items nil)))
+    (if (null recs) items (xa-append-fast items (xa-tgx-link-sig-items recs (xa-tgx-sig-names items nil) nil)))))
+
+;; Names the `xif-sig` items of an item list declare, as an AVL set.
+(def xa-tgx-sig-names (items acc)
+  (cond
+    ((null items) acc)
+    ((and (xa-xif-item-kind-p (car items) "xif-sig") (stringp (nth 1 (car items))))
+     (xa-tgx-sig-names (cdr items) (xa-avl-put (string-downcase (nth 1 (car items))) t acc)))
+    (t (xa-tgx-sig-names (cdr items) acc))))
+
+;; Builds the `xif-sig` items of the link lists of a record list, skipping names `seen` already holds.
+(def xa-tgx-link-sig-items (recs seen acc)
+  (cond
+    ((null recs) (reverse acc))
+    ((xa-tgx-none-p (car recs)) (xa-tgx-link-sig-items (cdr recs) seen acc))
+    (t
+     (let ((r (xa-tgx-link-sig-one (nth 4 (car recs)) seen acc)))
+       (xa-tgx-link-sig-items (cdr recs) (car r) (cdr r))))))
+
+;; Adds one link list's `xif-sig` items: `(seen . acc)`.
+(def xa-tgx-link-sig-one (ls seen acc)
+  (cond
+    ((null (pairp ls)) (cons seen acc))
+    ((xa-sb-has-p (nth 0 (car ls)) seen) (xa-tgx-link-sig-one (cdr ls) seen acc))
+    (t (xa-tgx-link-sig-one (cdr ls) (xa-avl-put (nth 0 (car ls)) t seen)
+         (cons (list 'xif-sig (nth 0 (car ls)) (nth 1 (car ls)) (nth 5 (car ls))) acc)))))

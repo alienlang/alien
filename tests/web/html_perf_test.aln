@@ -139,6 +139,52 @@
        (chk "clean-identity" (equal (wh/html-escape-text "hello world") "hello world"))
        (chk "all-five" (equal (wh/html-escape-text "&<>\"'") "&amp;&lt;&gt;&quot;&#x27;"))))
 
+;; Lowercase filler of n bytes cycling over "abcdefghij".
+(def- filler ((n i64)) -> str
+  (rand-str "abcdefghij" n n (strbuf-new 8)))
+
+;; Strings of every length 0..23 with byte c at every position (and once more at the end), covering each 7-byte
+;; word offset, the overlapped tail re-read and the output-word spill of the word-at-a-time escaper.
+(def- placed-cases ((c str) (n i64) (pos i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx> n 23) acc)
+    ((fx> pos n) (placed-cases c (fx+ n 1) 0 acc))
+    (t
+     (let ((s (cat (filler pos) c (filler (fx- n pos)))))
+       (placed-cases c n (fx+ pos 1) (cons s (cons (cat s c) acc)))))))
+
+;; Clean runs of 0..40 bytes between specials, so bulk-copied word runs (3+ clean words) start and end at every
+;; alignment and after every pending output-word length.
+(def- run-cases ((k i64) (acc (list str))) -> (list str)
+  (if (fx> k 40)
+    acc
+    (run-cases (fx+ k 1)
+      (cons (cat "<" (filler k) "&" (filler (fx+ k 3)) "\"")
+            (cons (cat (filler k) "#" (filler k) "'" (filler (fx* k 2)))
+                  (cons (cat "&quot;" (filler k) "#" (rep-str "#" (fxmod k 9) (strbuf-new 8)) (filler k)) acc))))))
+
+;; Word-at-a-time escaper corner cases: every special and "#" at every position of short strings, clean runs of
+;; every length, and appends after existing builder content.
+(def- test-escaper-words () -> bool
+  (and (escapes-match-p (placed-cases "&" 0 0 nil))
+       (escapes-match-p (placed-cases "<" 0 0 nil))
+       (escapes-match-p (placed-cases ">" 0 0 nil))
+       (escapes-match-p (placed-cases "\"" 0 0 nil))
+       (escapes-match-p (placed-cases "'" 0 0 nil))
+       (escapes-match-p (placed-cases "#" 0 0 nil))
+       (escapes-match-p (placed-cases (bs (list 195 169)) 0 0 nil))
+       (escapes-match-p (run-cases 0 nil))
+       (chk "hash-only" (equal (wh/html-escape-text "########") "########"))
+       (chk "after-prefix"
+            (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 4) "pre:") "a<b"))
+                   "pre:a&lt;b"))))
+
+;; Scheme word compares: near misses of "http://" and "https://" at every length around the 7- and 8-byte words.
+(def- test-url-schemes () -> bool
+  (urls-match-p (list "http" "http:" "http:/" "http://" "https" "https:" "https:/" "https://" "https:/x"
+                      "http:/x" "httpx://y" "httpsx://y" "http//x" "https//x" "hTtp://x" "HTTPS://x"
+                      "http://x" "https://x" "http:///" "https:///" "mailto:" "MAILTO:x")))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. URL gate versus html-safe-url + attribute escaping
 ;; ---------------------------------------------------------------------------
@@ -402,4 +448,7 @@
 
 ;; Entry point: 42 when every check passes (any failure raises a FAIL error).
 (def main () -> i64
-  (if (and (test-escapers) (test-urls) (test-table) (test-builder-attrs) (test-builder-structure) (test-parts)) 42 1))
+  (if (and (test-escapers) (test-escaper-words) (test-urls) (test-url-schemes) (test-table) (test-builder-attrs)
+           (test-builder-structure) (test-parts))
+    42
+    1))

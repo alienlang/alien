@@ -286,16 +286,42 @@
         ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
         ((res/Ok run) (project-indexes (sql/sqlrun-db run) (cdr ddls))))))
 
-  ;; Use one row bound for joins, scans, sort inputs and groups in the shared relational executor.
-  (def- project-db ((snap st/DbSnap)) -> (res/Result sql/SqlDb dbt/DbErr)
-    (let ((tables (st/dbsnap-tables snap)))
-      (if (fx> (len tables) 1024) (res/Err (dbt/DbErrRange "SQL projection exceeds 1024 tables"))
-        (match (project-snap-loop (sql/sql-open-limits 10000 32) snap (map-keys tables) 1000000)
+  ;; Use one row bound for joins, scans, sort inputs and groups in the shared relational executor. Only the tables
+  ;; named in names (lowercase; nil = every table) are projected, so an oversized or unrelated table neither fails
+  ;; nor slows a statement that never mentions it.
+  (def- project-db ((snap st/DbSnap) (names (? (map str bool)))) -> (res/Result sql/SqlDb dbt/DbErr)
+    (let ((tids (select-tids (st/dbsnap-tables snap) (map-keys (st/dbsnap-tables snap)) names nil)))
+      (if (fx> (length tids) 1024) (res/Err (dbt/DbErrRange "SQL projection exceeds 1024 tables"))
+        (match (project-snap-loop (sql/sql-open-limits 10000 32) snap tids 1000000)
           ((res/Err e) (res/Err e))
           ((res/Ok sdb)
-           (match (se/sql-index-ddls snap)
+           (match (se/sql-index-ddls-for snap names)
              ((res/Err e) (res/Err e))
              ((res/Ok ddls) (project-indexes sdb ddls))))))))
+
+  ;; Table ids among tids whose lowercased name is in names (all of them when names is nil).
+  (def- select-tids ((tables (map i64 st/TableData)) (tids (list i64)) (names (? (map str bool))) (acc (list i64)))
+      -> (list i64)
+    (cond
+      ((null tids) (reverse acc))
+      ((or (null names)
+           (has names (string-downcase (dbt/tableschema-name (st/tabledata-schema (get tables (car tids)))))))
+       (select-tids tables (cdr tids) names (cons (car tids) acc)))
+      (t (select-tids tables (cdr tids) names acc))))
+
+  ;; Every identifier and keyword word of sql, lowercased (quoted identifiers included): a superset of the relations
+  ;; the statement can reach, as exp.sql has no persistent views. nil when sql does not lex, so the caller projects
+  ;; every table and exp.sql reports the lexer error itself.
+  (def- referenced-names ((sql str)) -> (? (map str bool))
+    (match (lex-safe sql)
+      ((res/Err _) nil)
+      ((res/Ok ts) (ident-words ts 0 (map)))))
+
+  ;; Collects the lowercased text of identifier (kind 1) and quoted identifier (kind 2) tokens from index i on.
+  (def- ident-words ((ts (vec sl/Tok)) (i i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i (len ts)) acc
+      (let* ((tk (at ts i)) (k (sl/tok-kind tk)))
+        (ident-words ts (fx+ i 1) (if (or (fx= k 1) (fx= k 2)) (put acc (string-downcase (sl/tok-text tk)) t) acc)))))
 
   ;; Convert the final statement's result while retaining its mutation count.
   (def- run-result ((run sql/SqlRun)) -> (res/Result SqlCompatResult dbt/DbErr)
@@ -317,7 +343,7 @@
       (let ((fast (try-fast-sum snap query-sql params)))
         (if (not (null fast))
           fast
-          (match (project-db snap)
+          (match (project-db snap (referenced-names query-sql))
             ((res/Err e) (res/Err e))
             ((res/Ok sdb)
              (match (se/sql-normalize query-sql nil)
@@ -940,7 +966,7 @@
         (match (lookup-sql-table snap name)
           ((res/Err e) (res/Err e))
           ((res/Ok td)
-           (match (project-db snap)
+           (match (project-db snap (referenced-names body))
              ((res/Err e) (res/Err e))
              ((res/Ok sdb)
               (match (sql/sql-exec-params sdb body pvec)
@@ -978,12 +1004,15 @@
     (let ((snap (st/dbtxn-staging-snap tx)))
       (cond
         ((not (fx= (len cols) 1)) (res/Err (dbt/DbErrUnsupported "CREATE INDEX requires one column")))
-        ((and ifne (se/sql-index-known-p snap name)) (res/Ok tx))
+        ;; Durable-catalog uniqueness before projecting: the projection only rebuilds indexes of the target table,
+        ;; so a same-named index on another table would otherwise be recorded twice.
+        ((se/sql-index-known-p snap name)
+         (if ifne (res/Ok tx) (res/Err (dbt/DbErrSql "index already exists"))))
         (t
          (match (se/sql-index-ddl name table (car cols) uniq)
            ((res/Err e) (res/Err e))
            ((res/Ok ddl)
-            (match (project-db snap)
+            (match (project-db snap (put (map) (string-downcase table) t))
               ((res/Err e) (res/Err e))
               ((res/Ok sdb)
                (match (sql/sql-exec sdb ddl)
@@ -1011,35 +1040,50 @@
   ;; Preserve pre-existing script behavior while rechecking durable unique indexes after any script-local DDL.
   (def- legacy-stage ((tx st/DbTxn) (src str) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
-    (let ((snap (st/dbtxn-staging-snap tx))
-          (pvec (apply vec (params-to-sql params nil))))
-      (match (project-db snap)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (pvec (apply vec (params-to-sql params nil)))
+           (names (referenced-names src))
+           (tables (st/dbsnap-tables snap)))
+      (match (project-db snap names)
         ((res/Err e) (res/Err e))
         ((res/Ok sdb)
          (match (sql/sql-exec-params sdb src pvec)
            ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
            ((res/Ok run)
             (match (sync-legacy-tables tx sdb (sql/sqlrun-db run) (run-stmtinfo src pvec run)
-                                       (map-keys (st/dbsnap-tables snap)))
+                                       (select-tids tables (map-keys tables) names nil))
               ((res/Err e) (res/Err e))
               ((res/Ok tx2)
-               (match (project-indexes-after-script tx2)
+               (match (project-indexes-after-script tx2 (len (st/dbtxn-ops tx)))
                  ((res/Err e) (res/Err e))
                  ((res/Ok _)
                   (match (run-result run)
                     ((res/Err e) (res/Err e))
                     ((res/Ok r) (res/Ok (cons tx2 r))))))))))))))
 
-  ;; A legacy script can drop an ephemeral index, but must not bypass its durable constraint.
-  (def- project-indexes-after-script ((tx st/DbTxn)) -> (res/Result bool dbt/DbErr)
-    (let ((snap (st/dbtxn-staging-snap tx)))
-      (match (se/sql-index-ddls snap)
+  ;; A legacy script can drop an ephemeral index, but must not bypass its durable constraint: rebuild the durable
+  ;; indexes of every table the ops staged since pre-ops-len wrote (ops are newest first), and only those tables.
+  (def- project-indexes-after-script ((tx st/DbTxn) (pre-ops-len i64)) -> (res/Result bool dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (ops (st/dbtxn-ops tx))
+           (touched (touched-names (st/dbsnap-tables snap) ops (fx- (len ops) pre-ops-len) (map))))
+      (match (se/sql-index-ddls-for snap touched)
         ((res/Err e) (res/Err e))
         ((res/Ok ddls)
          (if (null ddls) (res/Ok t)
-           (match (project-db snap)
+           (match (project-db snap touched)
              ((res/Err e) (res/Err e))
              ((res/Ok _) (res/Ok t))))))))
+
+  ;; Lowercased names of the tables written by the first n ops.
+  (def- touched-names ((tables (map i64 st/TableData)) (ops (list st/TxnOp)) (n i64) (acc (map str bool)))
+      -> (map str bool)
+    (if (or (null ops) (fx<= n 0)) acc
+      (let ((tid (match (car ops) ((st/TxnPut tid _ _) tid) ((st/TxnDel tid _) tid) (_ -1))))
+        (touched-names tables (cdr ops) (fx- n 1)
+                       (if (has tables tid)
+                         (put acc (string-downcase (dbt/tableschema-name (st/tabledata-schema (get tables tid)))) t)
+                         acc)))))
 
   ;; Enforce column CHECK constraints on the n most recently staged TxnPut rows in tx.
   (def- check-staged-puts ((snap st/DbSnap) (ops (list st/TxnOp)) (n i64)) -> (res/Result bool dbt/DbErr)
@@ -1062,7 +1106,7 @@
            (added (fx- (len ops) pre-ops-len)))
       (match (check-staged-puts (st/dbtxn-staging-snap tx) ops added)
         ((res/Err e) (res/Err e))
-        ((res/Ok _) (project-indexes-after-script tx)))))
+        ((res/Ok _) (project-indexes-after-script tx pre-ops-len)))))
 
   ;; Stage SQL against the transaction snapshot, supporting UPSERT/EXPLAIN and the legacy script fallback.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))

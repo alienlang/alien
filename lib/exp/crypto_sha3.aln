@@ -1,0 +1,263 @@
+;;; lib/exp/crypto_sha3.aln -- Pure zero-dependency NIST FIPS 202 SHA-3 and SHAKE
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero BigInts and branch-free on data. The Keccak-f[1600]
+;;; state is 25 lanes held as 50 split 32-bit halves in one affine `!i64-vec` (slot 2i is the low half of
+;;; lane i = x + 5y, slot 2i + 1 the high half). One round is unrolled at compile time by a private macro.
+;;; Provides SHA3-224/256/384/512, SHAKE128/SHAKE256 and the streaming XOF helpers used by ML-KEM / ML-DSA.
+
+(module exp.crypto_sha3
+  (export sha3-224 sha3-256 sha3-384 sha3-512
+          shake128 shake256 shake256-xof
+          Xof xof-st xof-rate xof-fresh xof-out
+          shake128-absorb shake256-absorb
+          shake128-squeeze-blocks shake256-squeeze-blocks xof-squeeze-blocks
+          keccak-f1600)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Keccak-f[1600] permutation over split 32-bit lane halves
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit a case dispatch returning element i of the literal integer list vals (a compile-time table).
+  (defmacro const-table (i &rest vals)
+    (let ((arms (lambda (self k xs acc)
+                  (if (null xs)
+                    (reverse acc)
+                    (self self (+ k 1) (cdr xs) (cons (list (list k) (car xs)) acc))))))
+      (cons 'case (cons i (append (arms arms 0 vals nil) (list (list 'else 0)))))))
+
+  ;; Low 32-bit half of the Keccak iota round constant RC[i] (FIPS 202 Algorithm 5, 0 <= i < 24).
+  (def- rc-lo ((i i64)) -> i64
+    (const-table i 1 32898 32906 2147516416 32907 2147483649 2147516545 32777 138 136 2147516425 2147483658
+                 2147516555 139 32905 32771 32770 128 32778 2147483658 2147516545 32896 2147483649 2147516424))
+
+  ;; High 32-bit half of the Keccak iota round constant RC[i] (always 0 or 2^31).
+  (def- rc-hi ((i i64)) -> i64
+    (const-table i 0 0 2147483648 2147483648 0 0 2147483648 2147483648 0 0 0 0 0 2147483648 2147483648
+                 2147483648 2147483648 2147483648 0 2147483648 2147483648 2147483648 0 2147483648))
+
+  ;; Unroll one full Keccak round (theta, rho, pi, chi, iota) over the 50 halves of st, xoring (rl, rh) into lane 0.
+  ;; Rotations by n of a (hi, lo) pair are split by n < 32 / n >= 32 at expansion time, so the emitted code is a
+  ;; fixed straight-line sequence of shifts, xors and masks with no data-dependent branch or table lookup.
+  (defmacro keccak-round-body (st rl rh)
+    (let* ((m32 4294967295)
+           (nm (lambda (p i) (sym (cat "kk-" p (str i)))))
+           (rho '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14))
+           (iota (lambda (self i acc) (if (< i 0) acc (self self (fx- i 1) (cons i acc)))))
+           (lanes (iota iota 24 nil))
+           (five (iota iota 4 nil))
+           (lmap (lambda (self f xs) (if (null xs) nil (cons (funcall f (car xs)) (self self f (cdr xs))))))
+           (flat (lambda (f xs) (apply append (lmap lmap f xs))))
+           (xor-all (lambda (self xs) (if (null (cdr xs)) (car xs) (list 'fxxor (car xs) (self self (cdr xs))))))
+           (rotl (lambda (l h n)
+                   (cond
+                     ((= n 0) (list l h))
+                     ((= n 32) (list h l))
+                     ((< n 32)
+                      (list (list 'fxand (list 'fxor (list 'fxshl l n) (list 'fxshr h (- 32 n))) m32)
+                            (list 'fxand (list 'fxor (list 'fxshl h n) (list 'fxshr l (- 32 n))) m32)))
+                     (t
+                      (list (list 'fxand (list 'fxor (list 'fxshl h (- n 32)) (list 'fxshr l (- 64 n))) m32)
+                            (list 'fxand (list 'fxor (list 'fxshl l (- n 32)) (list 'fxshr h (- 64 n))) m32))))))
+           (loads (flat (lambda (i)
+                                (list (list (nm "al" i) (list 'i64-vec-ref st (* 2 i)))
+                                      (list (nm "ah" i) (list 'i64-vec-ref st (+ (* 2 i) 1)))))
+                              lanes))
+           (column (lambda (p x) (lmap lmap (lambda (y) (nm p (+ x (* 5 y)))) five)))
+           (cols (flat (lambda (x)
+                               (list (list (nm "cl" x) (xor-all xor-all (column "al" x)))
+                                     (list (nm "ch" x) (xor-all xor-all (column "ah" x)))))
+                             five))
+           (ds (flat (lambda (x)
+                             (let* ((prev (fxmod (fx+ x 4) 5))
+                                    (next (fxmod (fx+ x 1) 5))
+                                    (r (rotl (nm "cl" next) (nm "ch" next) 1)))
+                               (list (list (nm "dl" x) (list 'fxxor (nm "cl" prev) (car r)))
+                                     (list (nm "dh" x) (list 'fxxor (nm "ch" prev) (nth 1 r))))))
+                           five))
+           (bs (flat (lambda (i)
+                             (let* ((x (fxmod i 5))
+                                    (y (fx/ (fx- i x) 5))
+                                    (dst (fx+ y (fx* 5 (fxmod (fx+ (fx* 2 x) (fx* 3 y)) 5))))
+                                    (r (rotl (list 'fxxor (nm "al" i) (nm "dl" x)) (list 'fxxor (nm "ah" i) (nm "dh" x))
+                                             (nth i rho))))
+                               (list (list (nm "bl" dst) (car r)) (list (nm "bh" dst) (nth 1 r)))))
+                           lanes))
+           (chi (lambda (p i)
+                  (let* ((x (fxmod i 5))
+                         (row (- i x))
+                         (b1 (nm p (+ row (fxmod (fx+ x 1) 5))))
+                         (b2 (nm p (+ row (fxmod (fx+ x 2) 5)))))
+                    (list 'fxxor (nm p i) (list 'fxand (list 'fxxor b1 m32) b2)))))
+           (puts (flat (lambda (i)
+                               (let ((lo (chi "bl" i))
+                                     (hi (chi "bh" i)))
+                                 (list (list (list st '!i64-vec)
+                                             (list 'put st (* 2 i) (if (= i 0) (list 'fxxor lo rl) lo)))
+                                       (list (list st '!i64-vec)
+                                             (list 'put st (+ (* 2 i) 1) (if (= i 0) (list 'fxxor hi rh) hi))))))
+                             lanes)))
+      (list 'let* (append loads cols ds bs puts) st)))
+
+  ;; Apply one Keccak-f[1600] round with iota constant halves (rl, rh) to st in place.
+  (def- keccak-round ((st !i64-vec) (rl i64) (rh i64)) -> !i64-vec
+    (keccak-round-body st rl rh))
+
+  ;; Run rounds i..23 of Keccak-f[1600] over st in place.
+  (def- keccak-rounds ((st !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 24)
+      st
+      (keccak-rounds (keccak-round st (rc-lo i) (rc-hi i)) (fx+ i 1))))
+
+  ;; Apply the full 24-round Keccak-f[1600] permutation to a 50-half state in place.
+  (def- keccak-p ((st !i64-vec)) -> !i64-vec
+    (keccak-rounds st 0))
+
+  ;; Copy halves src[i..50) into the fresh affine dst.
+  (def- copy-state ((src i64-vec) (dst !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 50)
+      dst
+      (copy-state src (put dst i (i64-vec-ref src i)) (fx+ i 1))))
+
+  ;; Permute a copy of a 50-half state (FIPS 202 lane order), leaving the argument unchanged; for KATs and tests.
+  ;; A vector whose length is not 50 is returned as is.
+  (def keccak-f1600 ((st i64-vec)) -> i64-vec
+    (if (not (fx= (len st) 50))
+      st
+      (keccak-p (copy-state st (i64-vec-make 50 0) 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Sponge construction (FIPS 202 Algorithm 8) with SHA-3 and SHAKE padding
+  ;; ---------------------------------------------------------------------------
+
+  ;; XOR lanes i..n of the block at s[off..) (little-endian 64-bit lanes) into st in place.
+  (def- absorb-lanes ((st !i64-vec) (s str) (off i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      st
+      (let* ((p (fx+ off (fxshl i 3)))
+             (j (fxshl i 1))
+             ((st !i64-vec) (put st j (fxxor (i64-vec-ref st j) (bytes-u32-at s p))))
+             ((st !i64-vec) (put st (fx+ j 1) (fxxor (i64-vec-ref st (fx+ j 1)) (bytes-u32-at s (fx+ p 4))))))
+        (absorb-lanes st s off (fx+ i 1) n))))
+
+  ;; Absorb every full rate-byte block of s[off..n) and return the offset of the unabsorbed tail via the state.
+  (def- absorb-full ((st !i64-vec) (s str) (off i64) (n i64) (rate i64)) -> !i64-vec
+    (if (fx> (fx+ off rate) n)
+      st
+      (absorb-full (keccak-p (absorb-lanes st s off 0 (fxshr rate 3))) s (fx+ off rate) n rate)))
+
+  ;; Append n zero bytes to an affine strbuf.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (cond
+      ((fx<= n 0) sb)
+      ((fx>= n 8) (push-zeros (strbuf-push-u64! sb 0) (fx- n 8)))
+      (t (push-zeros (strbuf-push-byte! sb 0) (fx- n 1)))))
+
+  ;; Build the final padded rate-byte block: tail, domain byte ds (pad10*1 start), zeros, and the closing 0x80 bit.
+  (def- pad-block ((tail str) (rate i64) (ds i64)) -> str
+    (let* ((r (len tail))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new rate) tail)))
+      (if (fx= r (fx- rate 1))
+        (strbuf-to-str (strbuf-push-byte! sb (fxor ds 128)))
+        (let* (((sb !strbuf) (strbuf-push-byte! sb ds))
+               ((sb !strbuf) (push-zeros sb (fx- (fx- rate r) 2))))
+          (strbuf-to-str (strbuf-push-byte! sb 128))))))
+
+  ;; Absorb all of msg with domain byte ds into a fresh state and apply the final permutation (ready to squeeze).
+  (def- sponge-absorb ((msg str) (rate i64) (ds i64)) -> !i64-vec
+    (let* ((n (len msg))
+           (full (fx* (fx/ n rate) rate))
+           ((st !i64-vec) (absorb-full (i64-vec-make 50 0) msg 0 n rate))
+           (blk (pad-block (sub msg full n) rate ds)))
+      (keccak-p (absorb-lanes st blk 0 0 (fxshr rate 3)))))
+
+  ;; Squeeze into sb until at least want bytes are present: lanes i.. of the current block are appended as
+  ;; little-endian bytes, and the state is permuted only between blocks (the last block needs no permutation).
+  (def- squeeze-into ((st !i64-vec) (sb !strbuf) (rate i64) (want i64) (have i64) (i i64)) -> !strbuf
+    (cond
+      ((fx< i (fxshr rate 3))
+       (let* (((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st (fxshl i 1))))
+              ((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st (fx+ (fxshl i 1) 1)))))
+         (squeeze-into st sb rate want have (fx+ i 1))))
+      ((fx>= (fx+ have rate) want) sb)
+      (t (squeeze-into (keccak-p st) sb rate want (fx+ have rate) 0))))
+
+  ;; One-shot sponge: absorb msg under (rate, ds) and return exactly outlen output bytes ("" when outlen <= 0).
+  (def- sponge ((msg str) (rate i64) (ds i64) (outlen i64)) -> str
+    (if (fx<= outlen 0)
+      ""
+      (let* ((nblk (fx/ (fx+ outlen (fx- rate 1)) rate))
+             ((sb !strbuf) (squeeze-into (sponge-absorb msg rate ds) (strbuf-new (fx* nblk rate)) rate outlen 0 0))
+             (out (strbuf-to-str sb)))
+        (if (fx= (len out) outlen) out (sub out 0 outlen)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Public fixed-output hashes and extendable-output functions
+  ;; ---------------------------------------------------------------------------
+
+  ;; FIPS 202 SHA3-224: 28-byte digest, rate 144 bytes, domain suffix 0x06.
+  (def sha3-224 ((msg str)) -> str
+    (sponge msg 144 6 28))
+
+  ;; FIPS 202 SHA3-256: 32-byte digest, rate 136 bytes (ML-KEM H).
+  (def sha3-256 ((msg str)) -> str
+    (sponge msg 136 6 32))
+
+  ;; FIPS 202 SHA3-384: 48-byte digest, rate 104 bytes.
+  (def sha3-384 ((msg str)) -> str
+    (sponge msg 104 6 48))
+
+  ;; FIPS 202 SHA3-512: 64-byte digest, rate 72 bytes (ML-KEM G).
+  (def sha3-512 ((msg str)) -> str
+    (sponge msg 72 6 64))
+
+  ;; FIPS 202 SHAKE128 XOF: outlen bytes, rate 168 bytes, domain suffix 0x1F.
+  (def shake128 ((msg str) (outlen i64)) -> str
+    (sponge msg 168 31 outlen))
+
+  ;; FIPS 202 SHAKE256 XOF: outlen bytes, rate 136 bytes, domain suffix 0x1F.
+  (def shake256 ((msg str) (outlen i64)) -> str
+    (sponge msg 136 31 outlen))
+
+  ;; One-shot SHAKE256 XOF alias used by ML-KEM PRF and J and by ML-DSA H.
+  (def shake256-xof ((msg str) (outlen i64)) -> str
+    (shake256 msg outlen))
+
+  ;; Streaming XOF handle: st is the sponge state, fresh is t while its rate bytes are still unread (right after
+  ;; absorbing) and nil once they were emitted, so the next squeeze permutes first; out holds the blocks returned by
+  ;; the latest squeeze ("" right after absorbing). Permuting lazily spares one Keccak-f call per squeeze.
+  (struct Xof (st i64-vec) (rate i64) (fresh bool) (out str))
+
+  ;; Absorb msg into a SHAKE128 XOF, ready for shake128-squeeze-blocks (ML-KEM SampleNTT).
+  (def shake128-absorb ((msg str)) -> Xof
+    (make-xof (sponge-absorb msg 168 31) 168 t ""))
+
+  ;; Absorb msg into a SHAKE256 XOF, ready for shake256-squeeze-blocks (ML-DSA ExpandMask / SampleInBall).
+  (def shake256-absorb ((msg str)) -> Xof
+    (make-xof (sponge-absorb msg 136 31) 136 t ""))
+
+  ;; Emit left blocks of a streaming XOF: lanes i.. of the current block go to sb; a block boundary permutes only
+  ;; when another block is still wanted, so the returned handle's state holds the last emitted block.
+  (def- xof-blocks ((st !i64-vec) (sb !strbuf) (rate i64) (left i64) (i i64)) -> Xof
+    (cond
+      ((fx< i (fxshr rate 3))
+       (let* (((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st (fxshl i 1))))
+              ((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st (fx+ (fxshl i 1) 1)))))
+         (xof-blocks st sb rate left (fx+ i 1))))
+      ((fx<= left 1) (make-xof st rate nil (strbuf-to-str sb)))
+      (t (xof-blocks (keccak-p st) sb rate (fx- left 1) 0))))
+
+  ;; Squeeze n more full rate blocks from x: the result's out holds n * rate bytes, its st continues the stream.
+  (def xof-squeeze-blocks ((x Xof) (n i64)) -> Xof
+    (let ((rate (xof-rate x)))
+      (if (fx<= n 0)
+        (make-xof (xof-st x) rate (xof-fresh x) "")
+        (let (((st !i64-vec) (copy-state (xof-st x) (i64-vec-make 50 0) 0)))
+          (xof-blocks (if (xof-fresh x) st (keccak-p st)) (strbuf-new (fx* n rate)) rate n 0)))))
+
+  ;; Squeeze n SHAKE128 blocks (168 bytes each) from x.
+  (def shake128-squeeze-blocks ((x Xof) (n i64)) -> Xof
+    (xof-squeeze-blocks x n))
+
+  ;; Squeeze n SHAKE256 blocks (136 bytes each) from x.
+  (def shake256-squeeze-blocks ((x Xof) (n i64)) -> Xof
+    (xof-squeeze-blocks x n)))

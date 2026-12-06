@@ -203,7 +203,6 @@
       ((and (xac-non-x64-target-p opts) (not (xac-a64-target-p opts)))
        (cat "-g is not supported for --target " (get opts "target")
             " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)"))
-      ((get opts "acr") "-g is not supported with --acr yet")
       ((or (get opts "xao-cache") (get opts "auto-xao")) "-g is not supported with --xao-cache or --auto-xao yet")
       (t nil))))
 
@@ -269,29 +268,31 @@
 
 ;; Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
 ;; shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
-;; and `xa_stdlib_embed.aln` (the embedded standard library functions).
-(def xac-debug-rt-names ((names any) (acc xac-StrList)) -> xac-StrList
+;; and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
+;; sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
+(def xac-debug-rt-names ((names any) (acr-p bool) (acc xac-StrList)) -> xac-StrList
   (if (null names)
     acc
     (let ((n (car names)))
-      (xac-debug-rt-names (cdr names)
+      (xac-debug-rt-names (cdr names) acr-p
         (if (and (stringp n)
                  (xac-str-ends-with-p n ".aln")
                  (or (equal n "xa_comp_mod.aln")
                      (xac-starts-with-p n "xa_comp_mod_")
                      (equal n "xa_stdlib_embed.aln")
+                     (and acr-p (xac-starts-with-p n "xa_acr_") (not (equal n "xa_acr_pass.aln")))
                      (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0))))
           (xac-str-insert n acc)
           acc)))))
 
 ;; Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
 ;; `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
-(def xac-debug-rt-sources ((cwd str) (compiler str)) -> any (!fs-ro !try)
+(def xac-debug-rt-sources ((cwd str) (compiler str) (acr-p bool)) -> any (!fs-ro !try)
   (let* ((root (xac-dirname (xac-dirname (xac-caller-path cwd compiler))))
          (src (xac-path-join root "src"))
          (r (xa-try (lambda () (sys-readdir src)))))
     (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
-      (cons root (xac-abs-paths src (xac-debug-rt-names (at r 1) nil) nil))
+      (cons root (xac-abs-paths src (xac-debug-rt-names (at r 1) acr-p nil) nil))
       (list nil))))
 
 ;; Alien list literal of strings.
@@ -310,7 +311,7 @@
          (prog (if man
                  (xac-abs-paths cwd (xac-manifest-dup-paths (read-file man) 0 (xac-dirname man) nil) nil)
                  (cons entry (xac-debug-import-paths opts cwd entry))))
-         (rt (xac-debug-rt-sources cwd compiler)))
+         (rt (xac-debug-rt-sources cwd compiler (not (null (get opts "acr"))))))
     (list cwd prog (cdr rt) (xac-debug-maps (get opts "debug-prefix-map-rev") nil) (car rt))))
 
 ;; Alien list literal of `(old . new)` string pairs.
@@ -343,6 +344,22 @@
 ;; Push `flag path` for every path onto the reversed argv `acc`.
 (def xac-debug-push-each ((flag str) (paths xac-StrList) (acc xac-StrList)) -> xac-StrList
   (if (null paths) acc (xac-debug-push-each flag (cdr paths) (cons (car paths) (cons flag acc)))))
+
+;; True when an `--acr` ELF build needs the ACR options entry (`xa-acr-compile-elf-opts` / `-a64-elf-opts`): a `--caps`
+;; other than `all`, `--check-contracts`, or `-g`; any other build keeps its byte-identical packed ACR entry.
+(def xac-acr-opts-entry-p ((opts xac-Opts)) -> bool
+  (let ((caps (get opts "caps")))
+    (or (and (not (null caps)) (not (equal caps "all")))
+        (not (null (get opts "check-contracts")))
+        (not (null (get opts "debug-spec"))))))
+
+;; Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
+;; `xac-debug-spec` source description or nil.
+(def xac-acr-opts-args ((opts xac-Opts)) -> str
+  (let ((spec (get opts "debug-spec")))
+    (cat "(" (if (get opts "o2") "t " "nil ") (if (get opts "acr-coop") "nil " "t ")
+         (if (get opts "acr-rt-qos") "t " "nil ") (xac-lisp-str (map-get-or opts "caps" "all")) " "
+         (if (get opts "check-contracts") "t " "nil ") (if (null spec) "nil" spec) ")")))
 
 ;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 ;; the `*-full-prof` entry with the flag argument list.
@@ -381,9 +398,10 @@
                                    (o2 "xa-acr-compile-elf-o2-packed")
                                    (t "xa-acr-compile-elf-packed")))
                           (entry (if (get opts "acr-rt-qos") (xac-acr-rt-qos-entry base) base)))
-                     (append (list compiler "--call" entry)
-                             in-flags
-                             tail)))
+                     (if (xac-acr-opts-entry-p opts)
+                       (append (list compiler "--call" (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
+                               in-flags (list "--args" (xac-acr-opts-args opts)) tail)
+                       (append (list compiler "--call" entry) in-flags tail))))
                   ((get opts "debug-spec")
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-elf-dbg" "xa-compile-air-m4b-elf-dbg"))
                            in-flags

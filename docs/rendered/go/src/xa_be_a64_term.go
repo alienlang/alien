@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2423,10 +2423,20 @@ func xaBeA64NormTermBjoin(term any, bjoinM any) any {
 	}
 }
 
-// Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
-func xaBeA64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
+// Classify a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext`/`l.sext` as `'zext`
+// (zero-extending load) or `'sext` (sign-extending `ldrsb`/`ldrsh`/`ldrsw` load), else nil.
+func xaBeA64FusibleLoadExtKind(ins0 any, ins1 any, useCntM any) any {
 	op1 := alStr(xaAirInstOp(ins1))
-	if (!(alEqual(op1, "l.zext"))) {
+	ek := func() any {
+		if alEqual(op1, "l.zext") {
+			return alSym("zext")
+		} else if alEqual(op1, "l.sext") {
+			return alSym("sext")
+		} else {
+			return nil
+		}
+	}()
+	if (ek == nil) {
 		return nil
 	} else {
 		op0 := alStr(xaAirInstOp(ins0))
@@ -2453,17 +2463,34 @@ func xaBeA64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
 				hasTy1 := (pairp(args1) && alEq(xaAirVOpTag(alHead(args1)), alSym("imm-type")))
 				src1 := func() any { if alTruthy(hasTy1) { return nth(1, args1) }; return alHead(args1) }()
 				dty1 := alStr(xaAirVDstType(alHead(d1s)))
-				return (alEqual(xaBeA64UseCntGet(useCntM, vname), 1) &&
+				if (alEqual(xaBeA64UseCntGet(useCntM, vname), 1) &&
 					alEq(xaAirVOpTag(src1), alSym("var")) &&
 					alEqual(xaAirVOpArg1(src1), vname) &&
-					((alEqual(mty0, "i8") &&
-							alEqual(dty0, "i8") &&
-							(alEqual(dty1, "i64") || alEqual(dty1, "i32") || alEqual(dty1, "i16"))) ||
-						(alEqual(mty0, "i16") && alEqual(dty0, "i16") && (alEqual(dty1, "i64") || alEqual(dty1, "i32"))) ||
-						(alEqual(mty0, "i32") && alEqual(dty0, "i32") && alEqual(dty1, "i64"))))
+					alTruthy(func() any {
+						if alEq(ek, alSym("zext")) {
+							return ((alEqual(mty0, "i8") &&
+									alEqual(dty0, "i8") &&
+									(alEqual(dty1, "i64") || alEqual(dty1, "i32") || alEqual(dty1, "i16"))) ||
+								(alEqual(mty0, "i16") && alEqual(dty0, "i16") && (alEqual(dty1, "i64") || alEqual(dty1, "i32"))) ||
+								(alEqual(mty0, "i32") && alEqual(dty0, "i32") && alEqual(dty1, "i64")))
+						} else {
+							return (alEqual(mty0, dty0) &&
+								alEqual(dty1, "i64") &&
+								(alEqual(mty0, "i8") || alEqual(mty0, "i16") || alEqual(mty0, "i32")))
+						}
+					}())) {
+					return ek
+				} else {
+					return nil
+				}
 			}
 		}
 	}
+}
+
+// Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
+func xaBeA64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
+	return alEq(xaBeA64FusibleLoadExtKind(ins0, ins1, useCntM), alSym("zext"))
 }
 
 // Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`).
@@ -3060,8 +3087,7 @@ func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx 
 			locMap := alAt(ctx, 2)
 			vmap := alAt(ctx, 3)
 			fr := alAt(ctx, 4)
-			if ((c21 == 122) &&
-				alEqual(op1, "l.zext") &&
+			if ((((c21 == 122) && alEqual(op1, "l.zext")) || ((c21 == 115) && alEqual(op1, "l.sext"))) &&
 				(c20 == 108) &&
 				(alEqual(op0, "l.load") ||
 					alEqual(op0, "l.load.imm") ||
@@ -3069,20 +3095,21 @@ func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx 
 					alEqual(op0, "l.load.acq") ||
 					alEqual(op0, "l.load.sc") ||
 					alEqual(op0, "l.loadx")) &&
-				alTruthy(xaBeA64FusibleLoadZextP(ins, ins1, useCntM))) {
+				(!(xaBeA64FusibleLoadExtKind(ins, ins1, useCntM) == nil))) {
+				zextP := alEqual(op1, "l.zext")
 				zd0 := alHead(xaAirInstDsts(ins1))
 				zd0Xloc := xaBeA64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr)
 				dty0 := xaAirVDstType(alHead(xaAirInstDsts(ins)))
 				st1 := func() any {
 					if alEqual(op0, "l.loadx") {
-						return xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, locMap, vmap, fr, alAt(ctx, 1), st)
+						return xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, zextP, locMap, vmap, fr, alAt(ctx, 1), st)
 					} else {
 						return xaBeA64EmitLoadEx(
 							zd0Xloc,
 							xaAirInstArgs(ins),
 							dty0,
 							(alEqual(op0, "l.load.acq") || alEqual(op0, "l.load.sc")),
-							true,
+							zextP,
 							locMap,
 							vmap,
 							fr,
@@ -3391,6 +3418,7 @@ func xaBeA64PartitionColdOrderEx(ord any, blks any, bjoinM any, hotAcc any, cold
 	} else {
 		bid := alHead(ord)
 		blk := xaAirVBlkAt(blks, bid)
+		top := xaAirInstOp(xaAirBlkTerm(blk))
 		coldP := alAnd(
 			(!(bid == 0)),
 			func() any {
@@ -3402,7 +3430,11 @@ func xaBeA64PartitionColdOrderEx(ord any, blks any, bjoinM any, hotAcc any, cold
 						},
 					),
 					func() any {
-						return ((!(bjoinM == nil)) && alHas(bjoinM, xaAirBlkName(blk)))
+						return (alEq(top, alSym("trap")) ||
+							alEqual(top, "trap") ||
+							alEq(top, alSym("unreachable")) ||
+							alEqual(top, "unreachable") ||
+							((!(bjoinM == nil)) && alHas(bjoinM, xaAirBlkName(blk))))
 					},
 				)
 			},
@@ -3547,7 +3579,7 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid stlxr operand at #", alStr(idx)), errs)
 			}
-		case alSym("add-r"), alSym("adds-r"), alSym("sub-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+		case alSym("add-r"), alSym("adds-r"), alSym("sub-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("crc32cb"), alSym("crc32ch"), alSym("crc32cw"), alSym("crc32cx"), alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(3, ins)))) {
@@ -3826,7 +3858,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid svc/brk imm at #", alStr(idx)), errs)
 		}
-	case alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"):
+	case alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"):
 		if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 			alTruthy(xaBeA64ChkReg31P(nth(3, ins))) &&
@@ -3835,7 +3867,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid NEON 3-reg operand at #", alStr(idx)), errs)
 		}
-	case alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-addp-d"), alSym("v-faddp-d"):
+	case alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-rev32"), alSym("v-sha256su0"):
 		if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins)))) {
 			return errs
 		} else {
@@ -3908,7 +3940,7 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 func xaBeA64ChkVArrP(op any, arr any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"):
+	case alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return (alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")) || alEq(arr, alSym("d2")))
 	case alSym("v-mul"), alSym("v-mla"):
 		return (alEq(arr, alSym("b8")) ||

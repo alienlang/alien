@@ -1,0 +1,403 @@
+;;; lib/exp/search.aln -- Unified Native Hybrid Search Facade combining exp.bm25 (Full-Text) and exp.hnsw (Vector ANN).
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero C dependencies, zero raises on untrusted inputs.
+;;; Supports Reciprocal Rank Fusion (RRF), weighted min-max fusion, weighted z-score fusion,
+;;; metadata filtering predicates, and single-call hybrid-query.
+
+(module exp.search
+  (export SearchLimits make-searchlimits default-search-limits sanitize-limits
+          FusionMode HybridOpts make-hybridopts hybridopts-p
+          hybridopts-fusion hybridopts-rrf-k hybridopts-w-lex hybridopts-w-vec
+          hybridopts-ef-search hybridopts-candidate-k
+          hybridopts-with-fusion hybridopts-with-rrf-k hybridopts-with-w-lex hybridopts-with-w-vec
+          hybridopts-with-ef-search hybridopts-with-candidate-k
+          default-hybrid-opts hybrid-opts-rrf hybrid-opts-minmax hybrid-opts-zscore
+          HybridHit make-hybridhit hybridhit-p
+          hybridhit-id hybridhit-score hybridhit-bm25-score hybridhit-vec-score
+          hybridhit-bm25-rank hybridhit-vec-rank
+          HybridIndex make-hybridindex hybridindex-p
+          hybridindex-bm25 hybridindex-hnsw hybridindex-num-docs
+          hybrid-from-parts hybrid-build hybrid-build-cfg
+          rrf-fuse rrf-fuse-weighted minmax-fuse zscore-fuse
+          hybrid-query hybrid-query-filter hybrid-query-opts)
+  (import result :as res)
+  (import exp.search_limits :as lim)
+  (import exp.bm25 :as bm25)
+  (import exp.hnsw :as hnsw)
+
+  ;; Re-exported SearchLimits alias.
+  (type SearchLimits lim/SearchLimits)
+
+  ;; Closed union of hybrid score-fusion strategies.
+  (type FusionMode (or 'rrf 'minmax 'zscore))
+
+  ;; Configuration for unified hybrid retrieval and score fusion.
+  (struct HybridOpts
+    (fusion FusionMode)
+    (rrf-k i64)
+    (w-lex f64)
+    (w-vec f64)
+    (ef-search i64)
+    (candidate-k i64))
+
+  ;; One fused hybrid search hit recording combined score, per-leg raw scores, and 1-based ranks (-1 if absent).
+  (struct HybridHit
+    (id i64)
+    (score f64)
+    (bm25-score f64)
+    (vec-score f64)
+    (bm25-rank i64)
+    (vec-rank i64))
+
+  ;; Paired full-text BM25 index and HNSW vector index over the same aligned document corpus [0..num-docs-1].
+  (struct HybridIndex
+    (bm25 bm25/Bm25Index)
+    (hnsw hnsw/HnswIndex)
+    (num-docs i64))
+
+  ;; Constructs SearchLimits.
+  (def make-searchlimits ((mb i64) (md i64) (mt i64) (mp i64) (mpos i64) (mqb i64) (mqt i64) (mdim i64) (mm i64) (ml i64) (mef i64)) -> SearchLimits
+    (lim/make-searchlimits mb md mt mp mpos mqb mqt mdim mm ml mef))
+  ;; Default SearchLimits.
+  (def default-search-limits () -> SearchLimits (lim/default-search-limits))
+  ;; Clamps SearchLimits to safe runtime bounds.
+  (def sanitize-limits ((l SearchLimits)) -> SearchLimits (lim/sanitize-limits l))
+
+  ;; Default hybrid options: RRF (k=60), equal weights (1.0, 1.0), ef-search=64, auto candidate-k.
+  (def default-hybrid-opts () -> HybridOpts
+    (make-hybridopts 'rrf 60 1.0 1.0 64 0))
+
+  ;; Hybrid options configured for Reciprocal Rank Fusion.
+  (def hybrid-opts-rrf ((rrf-k i64) (w-lex f64) (w-vec f64) (ef-search i64)) -> HybridOpts
+    (make-hybridopts 'rrf rrf-k w-lex w-vec ef-search 0))
+
+  ;; Hybrid options configured for weighted min-max score normalization fusion.
+  (def hybrid-opts-minmax ((w-lex f64) (w-vec f64) (ef-search i64)) -> HybridOpts
+    (make-hybridopts 'minmax 60 w-lex w-vec ef-search 0))
+
+  ;; Hybrid options configured for weighted z-score normalization fusion.
+  (def hybrid-opts-zscore ((w-lex f64) (w-vec f64) (ef-search i64)) -> HybridOpts
+    (make-hybridopts 'zscore 60 w-lex w-vec ef-search 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hybrid Index Construction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Combines an existing Bm25Index and HnswIndex after validating equal document counts.
+  (def hybrid-from-parts ((b bm25/Bm25Index) (h hnsw/HnswIndex)) -> (res/Result HybridIndex str)
+    (let ((nb (bm25/bm25index-num-docs b))
+          (nh (hnsw/hnswindex-n h)))
+      (if (not (fx= nb nh))
+        (res/Err "search: BM25 and HNSW document counts must match")
+        (res/Ok (make-hybridindex b h nb)))))
+
+  ;; Builds both BM25 and HNSW indexes over aligned docs and vecs with custom configurations.
+  (def hybrid-build-cfg ((docs (vec str)) (vecs (vec f32-vec))
+                         (bcfg bm25/Bm25Config) (hcfg hnsw/HnswConfig)) -> (res/Result HybridIndex str)
+    (if (not (fx= (vec-len docs) (vec-len vecs)))
+      (res/Err "search: docs and vecs must have the same length")
+      (match (bm25/bm25-build-cfg docs bcfg)
+        ((res/Err e) (res/Err e))
+        ((res/Ok bidx)
+         (match (hnsw/hnsw-build-cfg vecs hcfg)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hidx) (res/Ok (make-hybridindex bidx hidx (vec-len docs)))))))))
+
+  ;; Builds a HybridIndex using default BM25 and HNSW configurations.
+  (def hybrid-build ((docs (vec str)) (vecs (vec f32-vec))) -> (res/Result HybridIndex str)
+    (hybrid-build-cfg docs vecs (bm25/default-bm25-config) (hnsw/default-hnsw-config)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Score Fusion Helpers (deterministic ordering: score desc, doc-id asc)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff HybridHit a ranks strictly better than HybridHit b (score desc, id asc).
+  (def- hit-better? ((a HybridHit) (b HybridHit)) -> bool
+    (let ((sa (hybridhit-score a))
+          (sb (hybridhit-score b)))
+      (or (f64> sa sb) (and (f64= sa sb) (fx< (hybridhit-id a) (hybridhit-id b))))))
+
+  ;; Splits a list into alternating halves for O(n log n) merge sort.
+  (def- split-hits ((xs (list HybridHit)) (a (list HybridHit)) (b (list HybridHit)))
+                   -> (pair (list HybridHit) (list HybridHit))
+    (if (null xs)
+      (cons a b)
+      (split-hits (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two sorted HybridHit lists under hit-better?.
+  (def- merge-hits ((a (list HybridHit)) (b (list HybridHit)) (acc (list HybridHit))) -> (list HybridHit)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((hit-better? (car a) (car b)) (merge-hits (cdr a) b (cons (car a) acc)))
+      (t (merge-hits a (cdr b) (cons (car b) acc)))))
+
+  ;; Stable O(n log n) merge sort of HybridHit list (score desc, doc-id asc).
+  (def- sort-hits ((xs (list HybridHit))) -> (list HybridHit)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-hits xs nil nil)))
+        (merge-hits (sort-hits (car halves)) (sort-hits (cdr halves)) nil))))
+
+  ;; Takes at most k items from xs.
+  (def- take-hits ((xs (list HybridHit)) (k i64) (acc (list HybridHit))) -> (list HybridHit)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-hits (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Builds map id -> (rank . raw-score) from lexical Bm25Hit list (1-based rank, first occurrence kept).
+  (def- lex-map-loop ((xs (list bm25/Bm25Hit)) (rk i64) (m (map i64 (pair i64 f64)))) -> (map i64 (pair i64 f64))
+    (if (null xs)
+      m
+      (let* ((h (car xs))
+             (id (bm25/bm25hit-id h)))
+        (if (map-has m id)
+          (lex-map-loop (cdr xs) (fx+ rk 1) m)
+          (lex-map-loop (cdr xs) (fx+ rk 1) (put m id (cons rk (bm25/bm25hit-score h))))))))
+
+  ;; Builds map id -> (rank . raw-score) from vector HnswHit list (1-based rank, first occurrence kept).
+  (def- vec-map-loop ((xs (list hnsw/HnswHit)) (rk i64) (m (map i64 (pair i64 f64)))) -> (map i64 (pair i64 f64))
+    (if (null xs)
+      m
+      (let* ((h (car xs))
+             (id (hnsw/hnswhit-id h)))
+        (if (map-has m id)
+          (vec-map-loop (cdr xs) (fx+ rk 1) m)
+          (vec-map-loop (cdr xs) (fx+ rk 1) (put m id (cons rk (hnsw/hnswhit-score h))))))))
+
+  ;; Collects deduplicated candidate doc-ids from lexical hits and vector hits.
+  (def- collect-ids-lex ((xs (list bm25/Bm25Hit)) (seen (map i64 bool)) (acc (list i64))) -> (pair (map i64 bool) (list i64))
+    (if (null xs)
+      (cons seen acc)
+      (let ((id (bm25/bm25hit-id (car xs))))
+        (if (map-has seen id)
+          (collect-ids-lex (cdr xs) seen acc)
+          (collect-ids-lex (cdr xs) (put seen id t) (cons id acc))))))
+
+  ;; Appends deduplicated vector hit doc-ids onto candidate list.
+  (def- collect-ids-vec ((xs (list hnsw/HnswHit)) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      acc
+      (let ((id (hnsw/hnswhit-id (car xs))))
+        (if (map-has seen id)
+          (collect-ids-vec (cdr xs) seen acc)
+          (collect-ids-vec (cdr xs) (put seen id t) (cons id acc))))))
+
+  ;; Builds union of candidate ids across lexical and vector hit lists.
+  (def- union-ids ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))) -> (list i64)
+    (let ((p (collect-ids-lex lex-hits (map) nil)))
+      (collect-ids-vec vec-hits (car p) (cdr p))))
+
+  ;; Computes weighted RRF HybridHits over union candidate ids.
+  (def- rrf-eval-loop ((ids (list i64)) (lm (map i64 (pair i64 f64))) (vm (map i64 (pair i64 f64)))
+                       (rk-f f64) (wl f64) (wv f64) (acc (list HybridHit))) -> (list HybridHit)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (lp (map-get-or lm id (cons -1 0.0)))
+             (vp (map-get-or vm id (cons -1 0.0)))
+             (lrk (car lp))
+             (lsc (cdr lp))
+             (vrk (car vp))
+             (vsc (cdr vp))
+             (sl (if (fx> lrk 0) (f64/ wl (f64+ rk-f (f64 lrk))) 0.0))
+             (sv (if (fx> vrk 0) (f64/ wv (f64+ rk-f (f64 vrk))) 0.0)))
+        (rrf-eval-loop (cdr ids) lm vm rk-f wl wv
+                       (cons (make-hybridhit id (f64+ sl sv) lsc vsc lrk vrk) acc)))))
+
+  ;; Weighted Reciprocal Rank Fusion combining lexical and vector ranked lists (1-based ranks).
+  (def rrf-fuse-weighted ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))
+                          (rrf-k i64) (w-lex f64) (w-vec f64) (k i64)) -> (list HybridHit)
+    (if (fx<= k 0)
+      nil
+      (let* ((rk-eff (if (fx< rrf-k 1) 1 rrf-k))
+             (lm (lex-map-loop lex-hits 1 (map)))
+             (vm (vec-map-loop vec-hits 1 (map)))
+             (ids (union-ids lex-hits vec-hits))
+             (raw (rrf-eval-loop ids lm vm (f64 rk-eff) w-lex w-vec nil)))
+        (take-hits (sort-hits raw) k nil))))
+
+  ;; Standard unweighted Reciprocal Rank Fusion (w-lex=1.0, w-vec=1.0).
+  (def rrf-fuse ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))
+                 (rrf-k i64) (k i64)) -> (list HybridHit)
+    (rrf-fuse-weighted lex-hits vec-hits rrf-k 1.0 1.0 k))
+
+  ;; Computes (min . max) score across a Bm25Hit list (returns (0.0 . 0.0) if empty).
+  (def- lex-minmax ((xs (list bm25/Bm25Hit)) (mn f64) (mx f64)) -> (pair f64 f64)
+    (if (null xs)
+      (cons mn mx)
+      (let ((s (bm25/bm25hit-score (car xs))))
+        (lex-minmax (cdr xs) (lim/f64-min mn s) (lim/f64-max mx s)))))
+
+  ;; Computes (min . max) score across an HnswHit list.
+  (def- vec-minmax ((xs (list hnsw/HnswHit)) (mn f64) (mx f64)) -> (pair f64 f64)
+    (if (null xs)
+      (cons mn mx)
+      (let ((s (hnsw/hnswhit-score (car xs))))
+        (vec-minmax (cdr xs) (lim/f64-min mn s) (lim/f64-max mx s)))))
+
+  ;; Normalizes raw score s into [0.0, 1.0] given range (mn, span); returns 1.0 when span == 0.
+  (def- norm-minmax ((s f64) (mn f64) (span f64)) -> f64
+    (if (f64> span 0.0) (f64/ (f64- s mn) span) 1.0))
+
+  ;; Evaluates weighted min-max fused HybridHits over union candidate ids.
+  (def- minmax-eval-loop ((ids (list i64)) (lm (map i64 (pair i64 f64))) (vm (map i64 (pair i64 f64)))
+                          (lmn f64) (lspan f64) (vmn f64) (vspan f64)
+                          (wl f64) (wv f64) (acc (list HybridHit))) -> (list HybridHit)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (lp (map-get-or lm id (cons -1 0.0)))
+             (vp (map-get-or vm id (cons -1 0.0)))
+             (lrk (car lp))
+             (lsc (cdr lp))
+             (vrk (car vp))
+             (vsc (cdr vp))
+             (nl (if (fx> lrk 0) (norm-minmax lsc lmn lspan) 0.0))
+             (nv (if (fx> vrk 0) (norm-minmax vsc vmn vspan) 0.0)))
+        (minmax-eval-loop (cdr ids) lm vm lmn lspan vmn vspan wl wv
+                          (cons (make-hybridhit id (f64+ (f64* wl nl) (f64* wv nv)) lsc vsc lrk vrk) acc)))))
+
+  ;; Weighted min-max normalized score fusion over lexical and vector hit lists.
+  (def minmax-fuse ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))
+                    (w-lex f64) (w-vec f64) (k i64)) -> (list HybridHit)
+    (if (fx<= k 0)
+      nil
+      (let* ((lmm (if (null lex-hits) (cons 0.0 0.0)
+                    (let ((s0 (bm25/bm25hit-score (car lex-hits)))) (lex-minmax (cdr lex-hits) s0 s0))))
+             (vmm (if (null vec-hits) (cons 0.0 0.0)
+                    (let ((s0 (hnsw/hnswhit-score (car vec-hits)))) (vec-minmax (cdr vec-hits) s0 s0))))
+             (lm (lex-map-loop lex-hits 1 (map)))
+             (vm (vec-map-loop vec-hits 1 (map)))
+             (ids (union-ids lex-hits vec-hits))
+             (raw (minmax-eval-loop ids lm vm (car lmm) (f64- (cdr lmm) (car lmm))
+                                    (car vmm) (f64- (cdr vmm) (car vmm)) w-lex w-vec nil)))
+        (take-hits (sort-hits raw) k nil))))
+
+  ;; Computes (sum . count) of lexical hit scores.
+  (def- lex-sum ((xs (list bm25/Bm25Hit)) (acc f64) (cnt i64)) -> (pair f64 i64)
+    (if (null xs) (cons acc cnt) (lex-sum (cdr xs) (f64+ acc (bm25/bm25hit-score (car xs))) (fx+ cnt 1))))
+
+  ;; Computes sum of squared deviations around mu for lexical hits.
+  (def- lex-var ((xs (list bm25/Bm25Hit)) (mu f64) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (let ((d (f64- (bm25/bm25hit-score (car xs)) mu)))
+        (lex-var (cdr xs) mu (f64+ acc (f64* d d))))))
+
+  ;; Computes (sum . count) of vector hit scores.
+  (def- vec-sum ((xs (list hnsw/HnswHit)) (acc f64) (cnt i64)) -> (pair f64 i64)
+    (if (null xs) (cons acc cnt) (vec-sum (cdr xs) (f64+ acc (hnsw/hnswhit-score (car xs))) (fx+ cnt 1))))
+
+  ;; Computes sum of squared deviations around mu for vector hits.
+  (def- vec-var ((xs (list hnsw/HnswHit)) (mu f64) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (let ((d (f64- (hnsw/hnswhit-score (car xs)) mu)))
+        (vec-var (cdr xs) mu (f64+ acc (f64* d d))))))
+
+  ;; Computes (mean, stddev, absent-z) statistics for z-score normalization of one leg.
+  (def- zstats-from ((sum f64) (cnt i64) (sq-dev f64) (min-val f64)) -> (tuple f64 f64 f64)
+    (if (fx<= cnt 0)
+      (vec 0.0 0.0 0.0)
+      (let* ((mu (f64/ sum (f64 cnt)))
+             (sd (f64sqrt (f64/ sq-dev (f64 cnt))))
+             (min-z (if (f64> sd 0.0) (f64/ (f64- min-val mu) sd) 0.0)))
+        (vec mu sd (f64- min-z 1.0)))))
+
+  ;; Evaluates weighted z-score fused HybridHits over union candidate ids.
+  (def- zscore-eval-loop ((ids (list i64)) (lm (map i64 (pair i64 f64))) (vm (map i64 (pair i64 f64)))
+                          (lmu f64) (lsd f64) (labs f64) (vmu f64) (vsd f64) (vabs f64)
+                          (wl f64) (wv f64) (acc (list HybridHit))) -> (list HybridHit)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (lp (map-get-or lm id (cons -1 0.0)))
+             (vp (map-get-or vm id (cons -1 0.0)))
+             (lrk (car lp))
+             (lsc (cdr lp))
+             (vrk (car vp))
+             (vsc (cdr vp))
+             (zl (if (fx> lrk 0) (if (f64> lsd 0.0) (f64/ (f64- lsc lmu) lsd) 0.0) labs))
+             (zv (if (fx> vrk 0) (if (f64> vsd 0.0) (f64/ (f64- vsc vmu) vsd) 0.0) vabs)))
+        (zscore-eval-loop (cdr ids) lm vm lmu lsd labs vmu vsd vabs wl wv
+                          (cons (make-hybridhit id (f64+ (f64* wl zl) (f64* wv zv)) lsc vsc lrk vrk) acc)))))
+
+  ;; Weighted z-score normalized fusion over lexical and vector hit lists (missing hits receive min_z - 1.0).
+  (def zscore-fuse ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))
+                    (w-lex f64) (w-vec f64) (k i64)) -> (list HybridHit)
+    (if (fx<= k 0)
+      nil
+      (let* ((ls (lex-sum lex-hits 0.0 0))
+             (lcnt (cdr ls))
+             (lmu (if (fx> lcnt 0) (f64/ (car ls) (f64 lcnt)) 0.0))
+             (lmm (if (null lex-hits) (cons 0.0 0.0)
+                    (let ((s0 (bm25/bm25hit-score (car lex-hits)))) (lex-minmax (cdr lex-hits) s0 s0))))
+             (lst (zstats-from (car ls) lcnt (lex-var lex-hits lmu 0.0) (car lmm)))
+             (vs (vec-sum vec-hits 0.0 0))
+             (vcnt (cdr vs))
+             (vmu (if (fx> vcnt 0) (f64/ (car vs) (f64 vcnt)) 0.0))
+             (vmm (if (null vec-hits) (cons 0.0 0.0)
+                    (let ((s0 (hnsw/hnswhit-score (car vec-hits)))) (vec-minmax (cdr vec-hits) s0 s0))))
+             (vst (zstats-from (car vs) vcnt (vec-var vec-hits vmu 0.0) (car vmm)))
+             (lm (lex-map-loop lex-hits 1 (map)))
+             (vm (vec-map-loop vec-hits 1 (map)))
+             (ids (union-ids lex-hits vec-hits))
+             (raw (zscore-eval-loop ids lm vm (at lst 0) (at lst 1) (at lst 2)
+                                    (at vst 0) (at vst 1) (at vst 2) w-lex w-vec nil)))
+        (take-hits (sort-hits raw) k nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-Call Unified Hybrid Query
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates HybridOpts weights and parameters.
+  (def- validate-hybrid-opts ((opts HybridOpts)) -> (res/Result bool str)
+    (cond
+      ((or (not (lim/f64-finite? (hybridopts-w-lex opts))) (not (lim/f64-finite? (hybridopts-w-vec opts))))
+       (res/Err "search: fusion weights must be finite"))
+      ((fx< (hybridopts-rrf-k opts) 1) (res/Err "search: rrf-k must be >= 1"))
+      ((fx<= (hybridopts-ef-search opts) 0) (res/Err "search: ef-search must be >= 1"))
+      (t (res/Ok t))))
+
+  ;; Executes single-call hybrid retrieval (BM25 + HNSW) with configurable fusion mode and optional metadata filter.
+  (def hybrid-query-opts ((idx HybridIndex) (text-query str) (query-vec f32-vec) (k i64)
+                          (opts HybridOpts) (filt (? (fn (i64) bool)))) -> (res/Result (list HybridHit) str)
+    (match (validate-hybrid-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (if (or (fx<= k 0) (fx<= (hybridindex-num-docs idx) 0))
+         (match (bm25/bm25-search-filter (hybridindex-bm25 idx) text-query 0 filt)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (hnsw/hnsw-search-filter (hybridindex-hnsw idx) query-vec 0 (hybridopts-ef-search opts) filt)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (res/Ok nil)))))
+         (let* ((cand-raw (if (fx> (hybridopts-candidate-k opts) 0)
+                            (hybridopts-candidate-k opts)
+                            (lim/max-i64 (fxshl k 2) 64)))
+                (cand-k (lim/min-i64 cand-raw (hybridindex-num-docs idx)))
+                (max-ef (lim/searchlimits-max-ef (hnsw/hnswconfig-limits (hnsw/hnswindex-cfg (hybridindex-hnsw idx)))))
+                (ef (lim/min-i64 (lim/max-i64 (hybridopts-ef-search opts) cand-k) max-ef)))
+           (match (bm25/bm25-search-filter (hybridindex-bm25 idx) text-query cand-k filt)
+             ((res/Err e) (res/Err e))
+             ((res/Ok lhits)
+              (match (hnsw/hnsw-search-filter (hybridindex-hnsw idx) query-vec cand-k ef filt)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vhits)
+                 (let ((wl (hybridopts-w-lex opts))
+                       (wv (hybridopts-w-vec opts)))
+                   (res/Ok
+                     (case (hybridopts-fusion opts)
+                       ((rrf) (rrf-fuse-weighted lhits vhits (hybridopts-rrf-k opts) wl wv k))
+                       ((minmax) (minmax-fuse lhits vhits wl wv k))
+                       ((zscore) (zscore-fuse lhits vhits wl wv k))))))))))))))
+
+  ;; Single-call hybrid query with default RRF fusion and metadata filter predicate.
+  (def hybrid-query-filter ((idx HybridIndex) (text-query str) (query-vec f32-vec) (k i64)
+                            (filt (fn (i64) bool))) -> (res/Result (list HybridHit) str)
+    (hybrid-query-opts idx text-query query-vec k (default-hybrid-opts) filt))
+
+  ;; Single-call hybrid query with default RRF fusion (k=60, equal weights).
+  (def hybrid-query ((idx HybridIndex) (text-query str) (query-vec f32-vec) (k i64)) -> (res/Result (list HybridHit) str)
+    (hybrid-query-opts idx text-query query-vec k (default-hybrid-opts) nil)))

@@ -3439,7 +3439,7 @@ typedef enum {
     B_CHAR_CODE, B_CHAR_CODE_AT, B_STR_EQ_AT, B_STR_FIND, B_STR_JOIN,
     B_BYTES_BYTE, B_BYTES_U32, B_BYTES_U64, B_BYTES_CONCAT,
     B_STR_TO_SYM, B_SYM_TO_STR, B_STR_TO_NUM, B_NUM_TO_STR,
-    B_VEC, B_VEC_REF, B_VEC_SET, B_VEC_LEN, B_VECP,
+    B_VEC, B_VEC_REF, B_VEC_SET, B_VEC_LEN, B_VECP, B_VEC_MAKE, B_F64V_MAKE,
     B_I64V_MAKE, B_I64V_FROM_LIST, B_I64V_LEN, B_I64V_REF, B_I64V_SET, B_I64V_SUM, B_I64VP,
     B_F64, B_F64P, B_F64_TO_INT, B_F64_TO_STR,
     B_F64_ADD, B_F64_SUB, B_F64_MUL, B_F64_DIV, B_F64_SQRT, B_F64_LT, B_F64_GT, B_F64_EQ,
@@ -7062,6 +7062,22 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_VECP:
         if (argc != 1) vm_errorf(vm, "vecp expects 1 arg");
         return is_obj_kind(a[0], OBJ_VEC) ? T : VAL_NIL;
+    case B_VEC_MAKE:
+    case B_F64V_MAKE: {
+        /* Native limits: a fixnum count 0..33554432; f64-vec-make also needs a numeric fill (stored as an f64). */
+        const char *nm = (bid == B_VEC_MAKE) ? "vec-make" : "f64-vec-make";
+        if (argc != 2) vm_errorf(vm, "%s expects 2 args", nm);
+        if (!is_fixnum_val(a[0])) vm_errorf(vm, "Expected integer");
+        int64_t n = expect_i64(vm, a[0], nm);
+        if (n < 0 || n > 33554432) vm_errorf(vm, "Vector size out of range (valid sizes are 0 to 33554432 elements)");
+        Val fill = a[1];
+        if (bid == B_F64V_MAKE && !is_num_val(a[1])) vm_errorf(vm, "expected an f64 value");
+        if (bid == B_F64V_MAKE) fill = make_f64(vm, expect_double(vm, a[1], nm));
+        Val v = make_vec_raw(vm, (size_t)n);
+        ObjVec *ov = (ObjVec *)as_obj(v);
+        for (size_t i = 0; i < (size_t)n; i++) ov->elems[i] = fill;
+        return v;
+    }
 
     /* i64-vec */
     case B_I64V_MAKE: {
@@ -9414,6 +9430,8 @@ static void vm_init(VM *vm, bool gc_stress) {
     reg_builtin(vm, "vec-set", B_VEC_SET);
     reg_builtin(vm, "vec-len", B_VEC_LEN);
     reg_builtin(vm, "vecp", B_VECP);
+    reg_builtin(vm, "vec-make", B_VEC_MAKE);
+    reg_builtin(vm, "f64-vec-make", B_F64V_MAKE);
     reg_builtin(vm, "i64-vec-make", B_I64V_MAKE);
     reg_builtin(vm, "i64-vec-from-list", B_I64V_FROM_LIST);
     reg_builtin(vm, "i64-vec-len", B_I64V_LEN);
@@ -11161,6 +11179,8 @@ static int run_self_test(bool gc_stress) {
         "  (assert-eq \"map-keys\" (len (map-keys m1)) 500))\n"
         "(assert-eq \"str-ops\" (list (sub \"abcdef\" 1 4) (sub \"abcdef\" -2 10) (string-find \"banana\" \"na\" 3) (string-eq-at \"hello\" 1 \"ell\") (string-join '(\"a\" \"b\" \"c\") \"-\")) '(\"bcd\" \"ef\" 4 t \"a-b-c\"))\n"
         "(assert-eq \"vec-ops\" (let ((v (put #(1 2 3) -1 9))) (list (at v 0) (at v -1) (len v))) '(1 9 3))\n"
+        "(assert-eq \"vec-make\" (list (vec-make 3 (list 1)) (vec-len (vec-make 0 'a)) (f64-vec-len (f64-vec-make 2 7))) (list (vec '(1) '(1) '(1)) 0 2))\n"
+        "(assert-eq \"vec-make-err\" (list (at (xa-try (lambda () (vec-make -1 0))) 0) (at (xa-try (lambda () (vec-make 33554433 0))) 0) (at (xa-try (lambda () (f64-vec-make 2 \"x\"))) 0)) '(err err err))\n"
         ";; 6. Top-level builtin shadowing fallback (clears builtins_pristine)\n"
         "(def call-car-tail (p) (car p))\n"
         "(def call-car-nontail (p) (+ (car p) 1))\n"

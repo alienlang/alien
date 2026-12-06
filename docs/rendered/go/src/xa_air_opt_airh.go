@@ -596,7 +596,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_vec_make")) {
 		return []any{"kind", "f64-vec"}
 	} else {
-		return nil
+		return xaWordRtKindFact(rtn)
 	}
 }
 
