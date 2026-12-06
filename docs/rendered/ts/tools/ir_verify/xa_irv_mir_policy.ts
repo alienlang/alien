@@ -1529,7 +1529,7 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
   switch (c5) {
     case 108n:
     {
-      if ((al_equal(nm, "rt_b_len") || al_equal(nm, "rt_b_length"))) {
+      if ((al_equal(nm, "rt_b_len") || al_equal(nm, "rt_b_length") || al_equal(nm, "rt_b_list_to_vec"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_lt") || al_equal(nm, "rt_b_le"))) {
         return 2n;

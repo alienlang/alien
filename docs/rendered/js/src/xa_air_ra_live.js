@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2989,6 +2989,227 @@ function xaAirRaRngBuild(rord, blks, liveIn, liveOut, blkSpans) {
   return cons(head(r), xaAirRaSortCar(tail(r)));
 }
 
+/** Opens runs in `rh` for every vreg of `vids` at `hi`, initializing `emax` (`rh[nv+v]`) if not yet higher. */
+// local
+/** @param {bigint} hi @param {bigint} nv @param {bigint[]} rh @unique rh: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaRngdOpenVids(vids, hi, nv, rh) {
+  if ((vids === null)) {
+    return rh;
+  } else {
+    const v = head(vids);
+    if ((al_vec_ref(rh, v) >= 0n)) {
+      return xaAirRaRngdOpenVids(tail(vids), hi, nv, rh);
+    } else {
+      const rh1 = i64VecSet(rh, v, hi); // !unique
+      const ek = al_wrap((nv + v));
+      return xaAirRaRngdOpenVids(tail(vids), hi, nv, ((al_vec_ref(rh1, ek) < hi) ? i64VecSet(rh1, ek, hi) : rh1));
+    }
+  }
+}
+
+/** Closes live-in vregs `a` at `bs` (entry boundary, skipping `params` already closed by `xa-air-ra-rngd-params`). */
+// local
+/** @param {bigint} bs @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdCloseIns(a, bs, params, nv, nxt, ctx, rh, rr) {
+  if ((a === null)) {
+    return xaAirRaRngdBlks(nxt, nv, ctx, rh, rr);
+  } else {
+    const v = head(a);
+    if (((!(params === null)) && al_truthy(xaAirRaMemqInt(v, params)))) {
+      return xaAirRaRngdCloseIns(tail(a), bs, params, nv, nxt, ctx, rh, rr);
+    } else {
+      const oh = al_vec_ref(rh, v);
+      if ((oh >= 0n)) {
+        return xaAirRaRngdCloseIns(tail(a), bs, params, nv, nxt, ctx, i64VecSet(rh, v, -1n), vecSet(rr, v, xaAirRaRngAdd(bs, oh, al_vec_ref(rr, v))));
+      } else {
+        const rs = al_vec_ref(rr, v);
+        if ((pairp(rs) && (head(head(rs)) <= bs) && (bs <= tail(head(rs))))) {
+          return xaAirRaRngdCloseIns(tail(a), bs, params, nv, nxt, ctx, rh, rr);
+        } else {
+          const ek = al_wrap((nv + v));
+          return xaAirRaRngdCloseIns(tail(a), bs, params, nv, nxt, ctx, ((al_vec_ref(rh, ek) < bs) ? i64VecSet(rh, ek, bs) : rh), vecSet(rr, v, xaAirRaRngAdd(bs, bs, rs)));
+        }
+      }
+    }
+  }
+}
+
+/** Merges sorted live-in `a` and predecessor live-out `b` at block boundary `bs` (previous block ends at `hi = bs - 1`). */
+// local
+/** @param {bigint} bs @param {bigint} hi @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdBoundary(a, b, bs, hi, params, nv, nxt, ctx, rh, rr) {
+  if ((a === null)) {
+    return xaAirRaRngdBlks(nxt, nv, ctx, xaAirRaRngdOpenVids(b, hi, nv, rh), rr);
+  } else if ((b === null)) {
+    return xaAirRaRngdCloseIns(a, bs, params, nv, nxt, ctx, rh, rr);
+  } else if ((head(a) === head(b))) {
+    const v = head(a);
+    if (((!(params === null)) && al_truthy(xaAirRaMemqInt(v, params)) && (al_vec_ref(rh, v) < 0n))) {
+      const rh1 = i64VecSet(rh, v, hi); // !unique
+      const ek = al_wrap((nv + v));
+      return xaAirRaRngdBoundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, ((al_vec_ref(rh1, ek) < hi) ? i64VecSet(rh1, ek, hi) : rh1), rr);
+    } else {
+      return xaAirRaRngdBoundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, rh, rr);
+    }
+  } else if ((head(a) < head(b))) {
+    const v = head(a);
+    if (((!(params === null)) && al_truthy(xaAirRaMemqInt(v, params)))) {
+      return xaAirRaRngdBoundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr);
+    } else {
+      const oh = al_vec_ref(rh, v);
+      if ((oh >= 0n)) {
+        return xaAirRaRngdBoundary(tail(a), b, bs, hi, params, nv, nxt, ctx, i64VecSet(rh, v, -1n), vecSet(rr, v, xaAirRaRngAdd(bs, oh, al_vec_ref(rr, v))));
+      } else {
+        const rs = al_vec_ref(rr, v);
+        if ((pairp(rs) && (head(head(rs)) <= bs) && (bs <= tail(head(rs))))) {
+          return xaAirRaRngdBoundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr);
+        } else {
+          const ek = al_wrap((nv + v));
+          return xaAirRaRngdBoundary(tail(a), b, bs, hi, params, nv, nxt, ctx, ((al_vec_ref(rh, ek) < bs) ? i64VecSet(rh, ek, bs) : rh), vecSet(rr, v, xaAirRaRngAdd(bs, bs, rs)));
+        }
+      }
+    }
+  } else {
+    const v = head(b);
+    if ((al_vec_ref(rh, v) >= 0n)) {
+      return xaAirRaRngdBoundary(a, tail(b), bs, hi, params, nv, nxt, ctx, rh, rr);
+    } else {
+      const rh1 = i64VecSet(rh, v, hi); // !unique
+      const ek = al_wrap((nv + v));
+      return xaAirRaRngdBoundary(a, tail(b), bs, hi, params, nv, nxt, ctx, ((al_vec_ref(rh1, ek) < hi) ? i64VecSet(rh1, ek, hi) : rh1), rr);
+    }
+  }
+}
+
+/** Dispatches to entry close-ins or inter-block boundary after closing block parameters. */
+// local
+/** @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr) {
+  const bs = al_vec_ref(bctx, 0n);
+  const params = al_vec_ref(bctx, 1n);
+  const nxt = al_vec_ref(bctx, 2n);
+  const ins = al_vec_ref(al_vec_ref(ctx, 1n), al_vec_ref(bctx, 3n));
+  if ((nxt === null)) {
+    return xaAirRaRngdCloseIns(ins, bs, params, nv, nxt, ctx, rh, rr);
+  } else {
+    return xaAirRaRngdBoundary(ins, al_vec_ref(al_vec_ref(ctx, 2n), head(nxt)), bs, al_wrap((bs - 1n)), params, nv, nxt, ctx, rh, rr);
+  }
+}
+
+/** Closes block parameters `ps` at `[bs, bs+1]` in `rh`/`rr` and continues to the block boundary. */
+// local
+/** @param {bigint} bs @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdParams(ps, bs, nv, bctx, ctx, rh, rr) {
+  if ((ps === null)) {
+    return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr);
+  } else {
+    const v = head(ps);
+    const oh = al_vec_ref(rh, v);
+    if ((oh >= 0n)) {
+      return xaAirRaRngdParams(tail(ps), bs, nv, bctx, ctx, i64VecSet(rh, v, -1n), vecSet(rr, v, xaAirRaRngAdd(bs, oh, al_vec_ref(rr, v))));
+    } else {
+      const rs = al_vec_ref(rr, v);
+      const hi0 = al_wrap((bs + 1n));
+      if ((pairp(rs) && (head(head(rs)) <= bs) && (hi0 <= tail(head(rs))))) {
+        return xaAirRaRngdParams(tail(ps), bs, nv, bctx, ctx, rh, rr);
+      } else {
+        const ek = al_wrap((nv + v));
+        return xaAirRaRngdParams(tail(ps), bs, nv, bctx, ctx, ((al_vec_ref(rh, ek) < hi0) ? i64VecSet(rh, ek, hi0) : rh), vecSet(rr, v, xaAirRaRngAdd(bs, hi0, rs)));
+      }
+    }
+  }
+}
+
+/** Walks one block's instructions backward, updating `rh` and `rr` directly in place (zero HAMT or local-map churn). */
+// local
+/** @param {readonly unknown[]} minsts @param {bigint} i @param {bigint} ipos @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdInsts(minsts, i, defs, uses, ipos, nv, bctx, ctx, rh, rr) {
+  if (pairp(defs)) {
+    const d = head(defs);
+    const vid = al_vec_ref(d, 1n);
+    const p = (al_eq(al_vec_ref(d, 2n), sym("early")) ? ipos : al_wrap((ipos + 1n)));
+    const oh = al_vec_ref(rh, vid);
+    if ((oh >= 0n)) {
+      return xaAirRaRngdInsts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, i64VecSet(rh, vid, -1n), vecSet(rr, vid, xaAirRaRngAdd(p, oh, al_vec_ref(rr, vid))));
+    } else {
+      const rs = al_vec_ref(rr, vid);
+      if ((pairp(rs) && (head(head(rs)) <= p) && (p <= tail(head(rs))))) {
+        return xaAirRaRngdInsts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, rh, rr);
+      } else {
+        const ek = al_wrap((nv + vid));
+        return xaAirRaRngdInsts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, ((al_vec_ref(rh, ek) < p) ? i64VecSet(rh, ek, p) : rh), vecSet(rr, vid, xaAirRaRngAdd(p, p, rs)));
+      }
+    }
+  } else if (pairp(uses)) {
+    const vid = al_vec_ref(head(uses), 1n);
+    if ((al_vec_ref(rh, vid) >= 0n)) {
+      return xaAirRaRngdInsts(minsts, i, null, tail(uses), ipos, nv, bctx, ctx, rh, rr);
+    } else {
+      const rh1 = i64VecSet(rh, vid, ipos); // !unique
+      const ek = al_wrap((nv + vid));
+      return xaAirRaRngdInsts(minsts, i, null, tail(uses), ipos, nv, bctx, ctx, ((al_vec_ref(rh1, ek) < ipos) ? i64VecSet(rh1, ek, ipos) : rh1), rr);
+    }
+  } else if ((i <= 0n)) {
+    const params = al_vec_ref(bctx, 1n);
+    if ((params === null)) {
+      return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr);
+    } else {
+      return xaAirRaRngdParams(params, al_vec_ref(bctx, 0n), nv, bctx, ctx, rh, rr);
+    }
+  } else {
+    const j = al_wrap((i - 1n));
+    const mi = al_vec_ref(minsts, j);
+    return xaAirRaRngdInsts(minsts, j, al_vec_ref(mi, 2n), al_vec_ref(mi, 1n), al_wrap((ipos - 2n)), nv, bctx, ctx, rh, rr);
+  }
+}
+
+/** Walks reversed block order `rord` threading in-place `rh` (`!i64-vec`) and `rr` (`!vec`); returns `(vec 'dense nv rh rr)`. */
+// local
+/** @param {bigint} nv @param {bigint[]} rh @param {readonly unknown[]} rr @unique rh: !i64-vec, rr: !vec */
+function xaAirRaRngdBlks(rord, nv, ctx, rh, rr) {
+  if ((rord === null)) {
+    return [sym("dense"), nv, rh, rr];
+  } else {
+    const bid = head(rord);
+    const nxt = tail(rord);
+    const bs = head(((al_vec_ref(ctx, 3n)).get(bid) ?? null));
+    const blk = al_vec_ref(al_vec_ref(ctx, 0n), bid);
+    const minsts = al_vec_ref(blk, 4n);
+    const n = al_len(minsts);
+    const params = al_vec_ref(blk, 3n);
+    const bctx = [bs, params, nxt, bid];
+    if ((n > 0n)) {
+      return xaAirRaRngdInsts(minsts, n, null, null, al_wrap((bs + al_wrap((2n * al_wrap((n + 1n)))))), nv, bctx, ctx, rh, rr);
+    } else if ((params === null)) {
+      return xaAirRaRngdAfterParams(nv, bctx, ctx, rh, rr);
+    } else {
+      return xaAirRaRngdParams(params, bs, nv, bctx, ctx, rh, rr);
+    }
+  }
+}
+
+/** Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`. */
+function xaAirRaRngdBuild(rord, blks, liveIn, liveOut, blkSpans, nv) {
+  const b0 = head(rord);
+  const ctx = [blks, liveIn, liveOut, blkSpans];
+  const rh0 = xaAirRaRngdOpenVids(al_vec_ref(liveOut, b0), al_wrap((tail((blkSpans.get(b0) ?? null)) - 1n)), nv, new Array(al_idx(al_wrap((2n * nv)))).fill(-1n)); // !unique
+  return cons(xaAirRaRngdBlks(rord, nv, ctx, rh0, vec(...(xaAirRaLxNils(nv, null)))), null);
+}
+
+/** Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1). */
+function xaAirRaRngJoinDense(dr, vid) {
+  const nv = al_vec_ref(dr, 1n);
+  const rh = al_vec_ref(dr, 2n);
+  const em = al_vec_ref(rh, al_wrap((nv + vid)));
+  if ((em < 0n)) {
+    return null;
+  } else {
+    const oh = al_vec_ref(rh, vid);
+    const rs = al_vec_ref(al_vec_ref(dr, 3n), vid);
+    return cons(((oh >= 0n) ? xaAirRaRngAdd(0n, oh, rs) : rs), em);
+  }
+}
+
 /** Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges. */
 function xaAirRaRngUnion(a, b, acc) {
   if (((a === null) && (b === null))) {
@@ -3524,10 +3745,9 @@ function xaAirRaIvBuildListLoop(vregs, i, n, spans, arenaM, mustSpillM, xpc, rng
     const vr = al_vec_ref(vregs, i);
     const vid = al_vec_ref(vr, 0n);
     const rep = al_vec_ref(vr, 2n);
-    const rent = ((rng === null) ? null : (rng.get(vid) ?? null));
     const lP = (al_truthy(zipP) ? (pairp(le) && al_bool((head(head(le)) === vid))) : null);
     const locs = (al_truthy(lP) ? xaAirRaLsegTake(le, vid, null) : (al_truthy(zipP) ? null : (le.get(vid) ?? null)));
-    const rj = ((rng === null) ? null : xaAirRaRngJoin(rent, locs));
+    const rj = ((rng === null) ? null : (vecp(rng) ? xaAirRaRngJoinDense(rng, vid) : xaAirRaRngJoin((rng.get(vid) ?? null), locs)));
     const rr = ((rj === null) ? null : head(rj));
     const sph = ((rng === null) ? (spans.get(vid) ?? null) : null);
     const s = (pairp(rr) ? head(head(rr)) : ((sph === null) ? -1n : head(sph)));
@@ -3612,6 +3832,7 @@ function xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, singleBlkP) {
  */
 function xaAirRaBuildIntervalsTgtOpt(mfn, order, liveIn, liveOut, singleBlkP, target, hasArenaP) {
   const vregs = al_vec_ref(mfn, 2n);
+  const nv = al_len(vregs);
   const blks = al_vec_ref(mfn, 3n);
   const acfg = ((!al_truthy(hasArenaP)) ? cons(new Map(), new Map()) : (al_truthy(singleBlkP) ? (() => {
     const minsts0 = al_vec_ref(al_vec_ref(blks, 0n), 4n);
@@ -3634,11 +3855,10 @@ function xaAirRaBuildIntervalsTgtOpt(mfn, order, liveIn, liveOut, singleBlkP, ta
   const aeList = al_vec_ref(wres, 8n);
   const fclobList = al_vec_ref(wres, 9n);
   const blkSpans = al_vec_ref(wres, 10n);
-  const rngs = (
-    al_truthy(singleBlkP)
-      ? null
-      : xaAirRaRngBuild(reverse(order), blks, liveIn, liveOut, blkSpans)
-  );
+  const rngs = (al_truthy(singleBlkP) ? null : (((!(target === null)) &&
+    (nv > 0n) &&
+    (nv <= 4000n) &&
+    al_truthy(xaAirRaLivVregsLimOkP(vregs, 0n, nv, nv))) ? xaAirRaRngdBuild(reverse(order), blks, liveIn, liveOut, blkSpans, nv) : xaAirRaRngBuild(reverse(order), blks, liveIn, liveOut, blkSpans)));
   const rng = (al_truthy(singleBlkP) ? null : head(rngs));
   const segs = (al_truthy(singleBlkP) ? null : tail(rngs));
   const spans1 = (
@@ -3658,8 +3878,7 @@ function xaAirRaBuildIntervalsTgtOpt(mfn, order, liveIn, liveOut, singleBlkP, ta
   const fixedEv = xaAirRaSortCar(reverse(al_vec_ref(wres, 1n)));
   const tiedEv = xaAirRaSortCar(reverse(al_vec_ref(wres, 2n)));
   const tied2Ev = xaAirRaSortCar(reverse(al_vec_ref(wres, 17n)));
-  const croots = xaAirRaCcRoots(al_vec_ref(wres, 11n), al_vec_ref(wres, 15n), al_vec_ref(wres, 14n), al_len(vregs));
-  const nv = al_len(vregs);
+  const croots = xaAirRaCcRoots(al_vec_ref(wres, 11n), al_vec_ref(wres, 15n), al_vec_ref(wres, 14n), nv);
   const hasArena = al_bool((al_len(arenaM) > 0n));
   const hasMs = al_bool((al_len(mustSpillM) > 0n));
   const ivs0 = xaAirRaIvBuildListLoop(vregs, 0n, nv, spans1, arenaM, mustSpillM, xpc, rng, hasArena, hasMs, al_bool((!(target === null))), xq, true, fixedEv, tiedEv, head(ecp), tail(ecp), croots, segs, tied2Ev, null);

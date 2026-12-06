@@ -576,139 +576,152 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                     St
                                 );
                                 false -> case ((Tag =:= 'prim-call-rt') andalso
-                                    (Hn =:= "apply") andalso
-                                    al_truthy(InTail) andalso
-                                    (is_list(Args) andalso Args =/= []) andalso
-                                    al_pairp(al_cdr(Args)) andalso
-                                    al_truthy(xa_air_proper_list_p(Args)) andalso
-                                    (xa_list_len(Args) =< 7) andalso
-                                    (xa_air_l_st_adepth(St) =:= 0) andalso
-                                    al_null(xa_air_l_st_cstack(St)) andalso
-                                    (al_truthy(xa_air_l_pure_clo_ok_p(St)) orelse
-                                        (not al_null(al_nth(1, Data))) orelse
-                                        al_truthy(xa_air_l_direct_callee_sym_p(al_car(Args), Env, FnSigs))) andalso
-                                    al_truthy(begin
-                                        Tg = xa_air_l_tail_retguard_kind(St),
-                                        ((Tg =:= nil orelse Tg =:= []) orelse is_list(Tg))
-                                    end)) of
-                                    true -> xa_air_l_eval(xa_air_l_apply_dispatch(Args, Env, FnSigs), Env, InTail, WantMv, Kstk, St);
+                                    (al_nth(0, Data) =:= "rt_b_apply") andalso
+                                    (Argc =:= 2) andalso
+                                    al_truthy(xa_air_l_apply_vec_p("apply", Args, Env, St))) of
+                                    true -> xa_air_l_eval_args(
+                                        al_cdr(Args),
+                                        Env,
+                                        'prim-call-rt',
+                                        ["rt_b_list_to_vec", nil, InTail, WantMv],
+                                        Kstk,
+                                        St
+                                    );
                                     false -> case ((Tag =:= 'prim-call-rt') andalso
-                                        (al_nth(0, Data) =:= "rt_b_f64") andalso
-                                        (Argc =:= 1) andalso
+                                        (Hn =:= "apply") andalso
+                                        al_truthy(InTail) andalso
+                                        (is_list(Args) andalso Args =/= []) andalso
+                                        al_pairp(al_cdr(Args)) andalso
+                                        al_truthy(xa_air_proper_list_p(Args)) andalso
+                                        (xa_list_len(Args) =< 7) andalso
+                                        (xa_air_l_st_adepth(St) =:= 0) andalso
+                                        al_null(xa_air_l_st_cstack(St)) andalso
+                                        (al_truthy(xa_air_l_pure_clo_ok_p(St)) orelse
+                                            (not al_null(al_nth(1, Data))) orelse
+                                            al_truthy(xa_air_l_direct_callee_sym_p(al_car(Args), Env, FnSigs))) andalso
                                         al_truthy(begin
-                                            A0 = al_car(Args),
-                                            case is_float(A0) of
-                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                _ ->
-                                                    case is_number(A0) of true -> xa_air_l_fixnum_fits(A0); false -> nil end
-                                            end
+                                            Tg = xa_air_l_tail_retguard_kind(St),
+                                            ((Tg =:= nil orelse Tg =:= []) orelse is_list(Tg))
                                         end)) of
-                                        true -> A0_1 = al_car(Args),
-                                        R = xa_air_l_emit_f64(
-                                            case is_float(A0_1) of
-                                                true -> A0_1;
-                                                false -> al_f64(A0_1)
-                                            end,
-                                            St
-                                        ),
-                                        xa_air_l_return([ok, al_car(R)], InTail, WantMv, Kstk, al_cdr(R));
-                                        false -> case ((Tag =:= 'prim-h') andalso
-                                            ((al_nth(0, Data) =:= "h.fx.shl") orelse (al_nth(0, Data) =:= "h.fx.shr")) andalso
-                                            (Argc =:= 2) andalso
-                                            is_number(al_nth(1, Args)) andalso
-                                            (not is_float(al_nth(1, Args))) andalso
-                                            (not (al_nth(1, Args) =:= al_mod(al_nth(1, Args), 64)))) of
-                                            true -> xa_air_l_eval_args([al_car(Args), al_mod(al_nth(1, Args), 64)], Env, Tag, Data, Kstk, St);
-                                            false -> case ((Tag =:= 'prim-call-rt') andalso
-                                                (al_nth(0, Data) =:= "rt_b_reverse") andalso
-                                                (Argc =:= 1) andalso
-                                                al_truthy(xa_air_l_fbip_var_p(0, al_car(Args), Env, St))) of
-                                                true -> xa_air_l_eval_args(Args, Env, 'prim-call-rt', ["rt_fbip_reverse", nil, InTail, WantMv], Kstk, St);
-                                                false -> case ((Tag =:= 'prim-h') andalso
-                                                    (al_nth(0, Data) =:= "h.map.put") andalso
-                                                    (Argc =:= 3) andalso
-                                                    al_truthy(xa_air_l_fbip_var_p(1, al_car(Args), Env, St))) of
-                                                    true -> xa_air_l_eval_args(Args, Env, 'prim-call-rt', ["rt_fbip_map_put", nil, InTail, WantMv], Kstk, St);
-                                                    false -> case ((Argc =:= 1) andalso
-                                                        (((Tag =:= 'prim-h') andalso (al_nth(0, Data) =:= "h.vec.len")) orelse
-                                                            ((Tag =:= 'prim-call-rt') andalso (al_nth(0, Data) =:= "rt_b_len"))) andalso
-                                                        is_number(xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St))) of
-                                                        true -> R_1 = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St), St),
-                                                        xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
-                                                        false -> case ((Argc =:= 2) andalso
-                                                            (((Tag =:= 'prim-h') andalso (al_nth(0, Data) =:= "h.vec.ref")) orelse
-                                                                ((Tag =:= 'prim-call-rt') andalso (al_nth(0, Data) =:= "rt_b_at"))) andalso
-                                                            is_number(al_nth(1, Args)) andalso
-                                                            (not is_float(al_nth(1, Args))) andalso
-                                                            al_truthy(begin
-                                                                Kn = xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St),
-                                                                Idx = al_nth(1, Args),
-                                                                IsAt = (Tag =:= 'prim-call-rt'),
-                                                                case is_number(Kn) of
-                                                                    true ->
-                                                                        case ((Idx >= 0) andalso (Idx < Kn)) of
-                                                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                                            _ ->
-                                                                                case al_truthy(IsAt) of true -> ((Idx < 0) andalso ((Kn + Idx) >= 0)); false -> nil end
-                                                                        end;
-                                                                    false -> nil
-                                                                end
-                                                            end)) of
-                                                            true -> Kn_1 = xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St),
-                                                            Idx_1 = al_nth(1, Args),
-                                                            Slot = case (Idx_1 < 0) of
-                                                                true -> al_wrap((Kn_1 + Idx_1));
-                                                                false -> Idx_1
-                                                            end,
-                                                            Vn = xa_sb_get_val(al_str(al_car(Args)), Env),
-                                                            R_2 = xa_air_l_emit1(
-                                                                "tv",
-                                                                "val",
-                                                                "l.load",
-                                                                [['imm-type', "val"], [var, Vn], ['imm-i', al_wrap((11 + al_wrap((8 * Slot))))]],
-                                                                St
-                                                            ),
-                                                            xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, al_cdr(R_2));
-                                                            false -> case (((Tag =:= 'prim-h') orelse (Tag =:= 'prim-call-rt')) andalso
-                                                                ((Argc =:= 3) orelse
-                                                                    al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-")) orelse
-                                                                    (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0)) andalso
-                                                                (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
-                                                                true -> xa_air_l_eval_args(
-                                                                    Args,
-                                                                    Env,
-                                                                    'prim-call-rt',
-                                                                    [
-                                                                        xa_air_l_fbip_upd_lbl(Hn, Args, Env, St),
-                                                                        case (Tag =:= 'prim-call-rt') of
-                                                                            true -> al_nth(1, Data);
-                                                                            false -> nil
-                                                                        end,
-                                                                        InTail,
-                                                                        WantMv
-                                                                    ],
-                                                                    Kstk,
+                                        true -> xa_air_l_eval(xa_air_l_apply_dispatch(Args, Env, FnSigs), Env, InTail, WantMv, Kstk, St);
+                                        false -> case ((Tag =:= 'prim-call-rt') andalso
+                                            (al_nth(0, Data) =:= "rt_b_f64") andalso
+                                            (Argc =:= 1) andalso
+                                            al_truthy(begin
+                                                A0 = al_car(Args),
+                                                case is_float(A0) of
+                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                    _ ->
+                                                        case is_number(A0) of true -> xa_air_l_fixnum_fits(A0); false -> nil end
+                                                end
+                                            end)) of
+                                            true -> A0_1 = al_car(Args),
+                                            R = xa_air_l_emit_f64(
+                                                case is_float(A0_1) of
+                                                    true -> A0_1;
+                                                    false -> al_f64(A0_1)
+                                                end,
+                                                St
+                                            ),
+                                            xa_air_l_return([ok, al_car(R)], InTail, WantMv, Kstk, al_cdr(R));
+                                            false -> case ((Tag =:= 'prim-h') andalso
+                                                ((al_nth(0, Data) =:= "h.fx.shl") orelse (al_nth(0, Data) =:= "h.fx.shr")) andalso
+                                                (Argc =:= 2) andalso
+                                                is_number(al_nth(1, Args)) andalso
+                                                (not is_float(al_nth(1, Args))) andalso
+                                                (not (al_nth(1, Args) =:= al_mod(al_nth(1, Args), 64)))) of
+                                                true -> xa_air_l_eval_args([al_car(Args), al_mod(al_nth(1, Args), 64)], Env, Tag, Data, Kstk, St);
+                                                false -> case ((Tag =:= 'prim-call-rt') andalso
+                                                    (al_nth(0, Data) =:= "rt_b_reverse") andalso
+                                                    (Argc =:= 1) andalso
+                                                    al_truthy(xa_air_l_fbip_var_p(0, al_car(Args), Env, St))) of
+                                                    true -> xa_air_l_eval_args(Args, Env, 'prim-call-rt', ["rt_fbip_reverse", nil, InTail, WantMv], Kstk, St);
+                                                    false -> case ((Tag =:= 'prim-h') andalso
+                                                        (al_nth(0, Data) =:= "h.map.put") andalso
+                                                        (Argc =:= 3) andalso
+                                                        al_truthy(xa_air_l_fbip_var_p(1, al_car(Args), Env, St))) of
+                                                        true -> xa_air_l_eval_args(Args, Env, 'prim-call-rt', ["rt_fbip_map_put", nil, InTail, WantMv], Kstk, St);
+                                                        false -> case ((Argc =:= 1) andalso
+                                                            (((Tag =:= 'prim-h') andalso (al_nth(0, Data) =:= "h.vec.len")) orelse
+                                                                ((Tag =:= 'prim-call-rt') andalso (al_nth(0, Data) =:= "rt_b_len"))) andalso
+                                                            is_number(xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St))) of
+                                                            true -> R_1 = xa_air_l_emit_int(xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St), St),
+                                                            xa_air_l_return([ok, al_car(R_1)], InTail, WantMv, Kstk, al_cdr(R_1));
+                                                            false -> case ((Argc =:= 2) andalso
+                                                                (((Tag =:= 'prim-h') andalso (al_nth(0, Data) =:= "h.vec.ref")) orelse
+                                                                    ((Tag =:= 'prim-call-rt') andalso (al_nth(0, Data) =:= "rt_b_at"))) andalso
+                                                                is_number(al_nth(1, Args)) andalso
+                                                                (not is_float(al_nth(1, Args))) andalso
+                                                                al_truthy(begin
+                                                                    Kn = xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St),
+                                                                    Idx = al_nth(1, Args),
+                                                                    IsAt = (Tag =:= 'prim-call-rt'),
+                                                                    case is_number(Kn) of
+                                                                        true ->
+                                                                            case ((Idx >= 0) andalso (Idx < Kn)) of
+                                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                                _ ->
+                                                                                    case al_truthy(IsAt) of true -> ((Idx < 0) andalso ((Kn + Idx) >= 0)); false -> nil end
+                                                                            end;
+                                                                        false -> nil
+                                                                    end
+                                                                end)) of
+                                                                true -> Kn_1 = xa_air_l_known_raw_struct_nf(104, al_car(Args), Env, St),
+                                                                Idx_1 = al_nth(1, Args),
+                                                                Slot = case (Idx_1 < 0) of
+                                                                    true -> al_wrap((Kn_1 + Idx_1));
+                                                                    false -> Idx_1
+                                                                end,
+                                                                Vn = xa_sb_get_val(al_str(al_car(Args)), Env),
+                                                                R_2 = xa_air_l_emit1(
+                                                                    "tv",
+                                                                    "val",
+                                                                    "l.load",
+                                                                    [['imm-type', "val"], [var, Vn], ['imm-i', al_wrap((11 + al_wrap((8 * Slot))))]],
                                                                     St
-                                                                );
-                                                                false -> case ((Tag =:= 'prim-call-rt') andalso
-                                                                    (al_nth(0, Data) =:= "rt_b_send") andalso
-                                                                    (Argc =:= 2) andalso
-                                                                    (not al_null(xa_air_l_send_move_kind(al_nth(1, Args), Env, St)))) of
+                                                                ),
+                                                                xa_air_l_return([ok, al_car(R_2)], InTail, WantMv, Kstk, al_cdr(R_2));
+                                                                false -> case (((Tag =:= 'prim-h') orelse (Tag =:= 'prim-call-rt')) andalso
+                                                                    ((Argc =:= 3) orelse
+                                                                        al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-")) orelse
+                                                                        (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0)) andalso
+                                                                    (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
                                                                     true -> xa_air_l_eval_args(
                                                                         Args,
                                                                         Env,
                                                                         'prim-call-rt',
                                                                         [
-                                                                            "rt_b_send",
-                                                                            al_nth(1, Data),
+                                                                            xa_air_l_fbip_upd_lbl(Hn, Args, Env, St),
+                                                                            case (Tag =:= 'prim-call-rt') of
+                                                                                true -> al_nth(1, Data);
+                                                                                false -> nil
+                                                                            end,
                                                                             InTail,
-                                                                            WantMv,
-                                                                            [["send-move", xa_air_l_send_move_kind(al_nth(1, Args), Env, St)]]
+                                                                            WantMv
                                                                         ],
                                                                         Kstk,
                                                                         St
                                                                     );
-                                                                    false -> xa_air_l_eval_args(Args, Env, Tag, Data, Kstk, St)
+                                                                    false -> case ((Tag =:= 'prim-call-rt') andalso
+                                                                        (al_nth(0, Data) =:= "rt_b_send") andalso
+                                                                        (Argc =:= 2) andalso
+                                                                        (not al_null(xa_air_l_send_move_kind(al_nth(1, Args), Env, St)))) of
+                                                                        true -> xa_air_l_eval_args(
+                                                                            Args,
+                                                                            Env,
+                                                                            'prim-call-rt',
+                                                                            [
+                                                                                "rt_b_send",
+                                                                                al_nth(1, Data),
+                                                                                InTail,
+                                                                                WantMv,
+                                                                                [["send-move", xa_air_l_send_move_kind(al_nth(1, Args), Env, St)]]
+                                                                            ],
+                                                                            Kstk,
+                                                                            St
+                                                                        );
+                                                                        false -> xa_air_l_eval_args(Args, Env, Tag, Data, Kstk, St)
+                                                                    end
                                                                 end
                                                             end
                                                         end
