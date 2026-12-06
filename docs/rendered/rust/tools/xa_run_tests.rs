@@ -2735,7 +2735,13 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_sqlite_oracle_test.aln",
         "tests/exp_git_test.aln",
         "tests/exp_git_scale_test.aln",
-        "tests/exp_git_oracle_test.aln"
+        "tests/exp_git_oracle_test.aln",
+        "tests/exp_flatbuffers_test.aln",
+        "tests/exp_arrow_ipc_test.aln",
+        "tests/exp_arrow_ipc_hostile_test.aln",
+        "tests/exp_arrow_ipc_oracle_test.aln",
+        "tests/exp_arrow_ipc_scale_test.aln",
+        "tests/exp_arrow_ipc_regress_test.aln"
     ];
     append(
         src_fs,
@@ -2867,7 +2873,9 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["parquet"]), env_s, wd, None),
         xrt_cmd_job("exp-image-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["png", "jpeg", "image"]), env_s, wd, None),
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sqlite"]), env_s, wd, None),
-        xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["git"]), env_s, wd, None)
+        xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["git"]), env_s, wd, None),
+        xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["flatbuffers"]), env_s, wd, None),
+        xrt_cmd_job("exp-arrow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["arrow"]), env_s, wd, None)
     ]
 }
 
