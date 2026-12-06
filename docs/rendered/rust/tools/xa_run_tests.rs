@@ -2643,7 +2643,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/raft/run.aln",
         "bench/raft/driver.aln",
         "bench/crypto_proto/alien_arm.aln",
-        "bench/crypto_proto/run.aln"
+        "bench/crypto_proto/run.aln",
+        "bench/rope_crdt/workload.aln",
+        "bench/rope_crdt/run.aln"
     ];
     let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
     let test_fs = vec![
@@ -2819,7 +2821,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_gif_webp_hostile_test.aln",
         "tests/exp_gif_oracle_test.aln",
         "tests/exp_raft_test.aln",
-        "tests/exp_raft_hostile_test.aln"
+        "tests/exp_raft_hostile_test.aln",
+        "tests/exp_rope_crdt_test.aln",
+        "tests/exp_rope_crdt_hostile_test.aln",
+        "tests/exp_rope_crdt_oracle_test.aln",
+        "tests/exp_rope_crdt_regress_test.aln"
     ];
     append(
         src_fs,
@@ -2971,7 +2977,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-gif-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["gif"]), env_s, wd, None),
         xrt_cmd_job("exp-automata-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["automata"]), env_s, wd, None),
         xrt_cmd_job("exp-raft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["raft"]), env_s, wd, None),
-        xrt_cmd_job("exp-cryptoproto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cryptoproto"]), env_s, wd, None)
+        xrt_cmd_job("exp-cryptoproto-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cryptoproto"]), env_s, wd, None),
+        xrt_cmd_job("exp-ropecrdt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ropecrdt"]), env_s, wd, None)
     ]
 }
 
