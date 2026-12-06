@@ -1307,7 +1307,7 @@ def xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, acc:
 # !caps: !fs-ro
 def xrt_stage0_map_check(repo_root: str) -> XrtCmdRes:
     vm_path = sh.path_join(repo_root, "tools/bootstrap/stage0_vm.c")
-    st_path = sh.path_join(repo_root, "tools/xa_self_test.aln")
+    st_path = sh.path_join(repo_root, "tools/self_test/xa_st_core.aln")
     if (not al_truthy(sh.file_p(vm_path))):
         return [1, "", ("missing " + vm_path + "\n")]
     elif (not al_truthy(sh.file_p(st_path))):
@@ -1453,6 +1453,16 @@ def xrt_compiler_modules():
         "src/xa_air_ra_alloc.aln",
         "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
+        "src/xa_be_x64_isel_a.aln",
+        "src/xa_be_x64_isel_b.aln",
+        "src/xa_be_x64_term.aln",
+        "src/xa_be_x64_peep.aln",
+        "src/xa_be_x64_opts_a.aln",
+        "src/xa_be_x64_opts_b.aln",
+        "src/xa_be_x64_api.aln",
+        "src/xa_be_x64_selftest_a.aln",
+        "src/xa_be_x64_selftest_b.aln",
+        "src/xa_be_x64_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",

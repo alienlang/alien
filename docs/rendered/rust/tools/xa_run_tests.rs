@@ -1459,7 +1459,7 @@ pub fn xrt_filter_have(names: XrtStrList, have: XrtStrSet, want_present: bool, a
 // !caps: !fs-ro
 pub fn xrt_stage0_map_check(repo_root: String) -> XrtCmdRes {
     let vm_path = sh::path_join(repo_root, "tools/bootstrap/stage0_vm.c");
-    let st_path = sh::path_join(repo_root, "tools/xa_self_test.aln");
+    let st_path = sh::path_join(repo_root, "tools/self_test/xa_st_core.aln");
     if (!al_truthy(&(sh::file_p(vm_path)))) {
         vec![1, "", concat("missing ", vm_path, "\n")]
     } else if (!al_truthy(&(sh::file_p(st_path)))) {
@@ -1615,6 +1615,16 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_ra_alloc.aln",
         "src/xa_air_ra_emit.aln",
         "src/xa_be_x64.aln",
+        "src/xa_be_x64_isel_a.aln",
+        "src/xa_be_x64_isel_b.aln",
+        "src/xa_be_x64_term.aln",
+        "src/xa_be_x64_peep.aln",
+        "src/xa_be_x64_opts_a.aln",
+        "src/xa_be_x64_opts_b.aln",
+        "src/xa_be_x64_api.aln",
+        "src/xa_be_x64_selftest_a.aln",
+        "src/xa_be_x64_selftest_b.aln",
+        "src/xa_be_x64_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",
