@@ -417,20 +417,28 @@
 
   ;; Evaluates the upper tail 1 - I_x(a,b) directly on the side where it is small, so an upper-tail quantile can be
   ;; bisected in x itself (a tiny quantile keeps its relative precision instead of being reflected through 1 - u).
+  ;; Below (a+1)/(a+b+2) (small a only) a complement under sqrt(x)/16 is re-read from the slower direct fraction,
+  ;; which then beats 1 - I_x; it is tried only for x > 2.5e-7, where its ~7/sqrt(x) steps fit the step cap.
   (def- beta-upper ((a f64) (b f64) (x f64)) -> f64
     (cond
       ((f64= x 0.0) 1.0) ((f64= x 1.0) 0.0)
-      ((f64< x (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0))) (probability (f64- 1.0 (beta-lower a b x))))
+      ((f64< x (f64/ (f64+ a 1.0) (f64+ (f64+ a b) 2.0)))
+       (let ((u (probability (f64- 1.0 (beta-lower a b x)))))
+         (if (not (and (f64< u (f64* 0.0625 (f64sqrt x))) (f64> x 2.5e-7))) u
+           (let ((w (beta-lower-with b a (f64- 1.0 x) x (log1m x) (m/log x))))
+             (if (n/finite? w) (probability w) u)))))
       (t (probability (beta-lower-with b a (f64- 1.0 x) x (log1m x) (m/log x))))))
 
   ;; Inverts beta on [0,1], bisecting x when the quantile lies in [0, 0.5] and u = 1 - x otherwise, against the tail
-  ;; (p or 1 - p) that carries the precision, so neither a tiny x nor a tiny 1 - x is rounded away.
+  ;; (p or 1 - p) that carries the precision, so neither a tiny x nor a tiny 1 - x is rounded away. For p > 0.5 the
+  ;; half is chosen from the direct upper tail at 0.5 against the exact q = 1 - p (1 - I would round onto p).
   (def beta-ppf ((p f64) (a f64) (b f64)) -> (res/Result f64 str)
     (cond
       ((not (and (ieee/f64-ge p 0.0) (ieee/f64-le p 1.0) (positive? a) (positive? b)))
        (res/Err "beta-ppf: need p in [0,1], positive a,b"))
       ((or (f64= p 0.0) (f64= p 1.0)) (res/Ok p))
-      (t (let ((upper (f64> p 0.5)) (q (f64- 1.0 p)) (low-half (not (f64< (beta-value a b 0.5) p))))
+      (t (let* ((upper (f64> p 0.5)) (q (f64- 1.0 p))
+                (low-half (if upper (not (f64> (beta-upper a b 0.5) q)) (not (f64< (beta-value a b 0.5) p)))))
            (n/finite-result
              (cond
                ((and low-half upper) (invert (lambda ((x f64)) -> f64 (beta-upper a b x)) q 0.0 0.5 nil 0))
