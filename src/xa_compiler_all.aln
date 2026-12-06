@@ -66898,7 +66898,8 @@
 ;;; f64-beam-reset: slot u's adjacency block in the i32-vec g is [cnt, ids...] at gb + u*gs. A walk without a skip
 ;;; mask that starts with no pending candidate keeps the frontier as one ascending pool in the result entries (an
 ;;; unexpanded entry holds its payload, an expanded one -1 - payload); any other walk repeats f32-beam-step over the
-;;; result and candidate heaps. Both admit and expand exactly the keys of the stepwise heap walk (ties aside).
+;;; result and candidate heaps. Both admit and expand exactly the keys of the stepwise heap walk (ties aside) while
+;;; its candidate heap never overflows: the pool never drops a key that stays among the k best.
 
 ;; Argument checks and the stepwise heap walk of f32-beam-search.
 (def- xa-air-rt-w1d-beam-search-a ()
@@ -66946,20 +66947,22 @@
     ;; gb + u*gs < len(g)), validate u's block [cnt, ids...] at gb + u*gs (0 <= cnt <= 512, every id below xmax) and
     ;; run one beam step over it; a negative lane ends the walk. Walks with an empty skip, no pending candidate and
     ;; ccap >= k >= 1 (k < 2^31) take the pool walk. Returns 1, or 0 after raising on a bad slot or id.
+    ;; Rule P1: the per-hop fuel charge is a safepoint, so the lane bases sa and ga stay i64 across it and each ptr is
+    ;; derived at its use; the raw words stay valid, as the charge returns only when it ran no GC (fuel errors unwind).
     (routine "rt_w1d_beam_search_run" ((ws i64) (b i64) (wq i64) (wf i64) (rs i64) (wg i64) (gb i64) (gs i64) (wk i64)
                                        (sl i64) (xmax i64)) -> (i64)
-      (let* ((sp ptr (i64->ptr (+ ws 11)))
-             (gp ptr (i64->ptr (+ wg 11)))
+      (let* ((sa i64 (+ ws 11))
+             (ga i64 (+ wg 11))
              (ng i64 (load i64 (i64->ptr wg) 3))
              (umax i64 (if (> ng gb) (udiv (- (- ng gb) 1) gs) -1))
-             (k i64 (f64->i64 (loadx f64 sp b 8 0)))
+             (k i64 (f64->i64 (loadx f64 (i64->ptr sa) b 8 0)))
              (sb i64 (tc-load sandbox))
              (go i64 1))
-        (if (and (== (load i64 (i64->ptr wk) 3) 0) (== (f64->i64 (loadx f64 sp b 8 8)) 0) (>= k 1)
-                 (>= (f64->i64 (loadx f64 sp b 8 16)) k) (< k 2147483648))
+        (if (and (== (load i64 (i64->ptr wk) 3) 0) (== (f64->i64 (loadx f64 (i64->ptr sa) b 8 8)) 0) (>= k 1)
+                 (>= (f64->i64 (loadx f64 (i64->ptr sa) b 8 16)) k) (< k 2147483648))
           (tailcall "rt_w1d_beam_pool_run" ws b wq wf rs wg gb gs umax sl xmax))
         (while (!= go 0)
-          (let* ((uf f64 (loadx f64 sp (- b 1) 8 0))
+          (let* ((uf f64 (loadx f64 (i64->ptr sa) (- b 1) 8 0))
                  (u i64 (f64->i64 uf)))
             (if (f< uf (f 0.0))
               (set! go 0)
@@ -66967,12 +66970,12 @@
                 (if (or (!= (f64->bits (i64->f64 u)) (f64->bits uf)) (> u umax))
                   (progn (call-void "rt_prim_oob") (ret 0)))
                 (let* ((base i64 (+ gb (* u gs)))
-                       (cnt i64 (sext i64 (loadx i32 gp base 4 0)))
+                       (cnt i64 (sext i64 (loadx i32 (i64->ptr ga) base 4 0)))
                        (i i64 0))
                   (if (or (< cnt 0) (> cnt 512) (> (+ (+ base 1) cnt) ng))
                     (progn (call-void "rt_prim_oob") (ret 0)))
                   (while (< i cnt)
-                    (let ((x i64 (sext i64 (loadx i32 gp (+ (+ base 1) i) 4 0))))
+                    (let ((x i64 (sext i64 (loadx i32 (i64->ptr ga) (+ (+ base 1) i) 4 0))))
                       (if (or (< x 0) (>= x xmax)) (progn (call-void "rt_prim_oob") (ret 0))))
                     (set! i (+ i 1)))
                   (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (* cnt (+ rs 1)))))
@@ -67038,29 +67041,30 @@
     ;; one ascending pool of rn entries, all expanded; then u (lane b-1, validated per hop as in the heap walk) is
     ;; expanded: its unstamped ids are stamped and scored, and each key enters the pool while it is not full or below
     ;; its last key (dropping the last). The next u is the first unexpanded entry; with none left the walk ends with
-    ;; the pool reversed into a descending (max-heap) result block, no candidates and -1 in lane b-1.
+    ;; the pool reversed into a descending (max-heap) result block, no candidates and -1 in lane b-1. Rule P1 as in
+    ;; the heap walk: the scratch buffers and lane bases stay i64 across the per-hop fuel charge.
     (routine "rt_w1d_beam_pool_run" ((ws i64) (b i64) (wq i64) (wf i64) (rs i64) (wg i64) (gb i64) (gs i64) (umax i64)
                                      (sl i64) (xmax i64)) -> (i64)
-      (let* ((buf ptr (alloca 4096))
-             (ids ptr (alloca 2048))
-             (sp ptr (i64->ptr (+ ws 11)))
-             (gp ptr (i64->ptr (+ wg 11)))
-             (st ptr (i64->ptr (+ (+ ws 11) (shl sl 3))))
-             (g32 i64 (sext i64 (trunc i32 (f64->i64 (loadx f64 sp (- sl 1) 8 0)))))
-             (k i64 (f64->i64 (loadx f64 sp b 8 0)))
-             (rp ptr (i64->ptr (+ (+ ws 11) (shl (+ b 4) 3))))
+      (let* ((buf i64 (ptr->i64 (alloca 4096)))
+             (ids i64 (ptr->i64 (alloca 2048)))
+             (sa i64 (+ ws 11))
+             (ga i64 (+ wg 11))
+             (st i64 (+ sa (shl sl 3)))
+             (g32 i64 (sext i64 (trunc i32 (f64->i64 (loadx f64 (i64->ptr sa) (- sl 1) 8 0)))))
+             (k i64 (f64->i64 (loadx f64 (i64->ptr sa) b 8 0)))
+             (ra i64 (+ sa (shl (+ b 4) 3)))
              (ng i64 (load i64 (i64->ptr wg) 3))
              (sb i64 (tc-load sandbox))
              (rn i64 0)
              (cur i64 0)
              (j i64 0)
-             (uf f64 (loadx f64 sp (- b 1) 8 0))
+             (uf f64 (loadx f64 (i64->ptr sa) (- b 1) 8 0))
              (go i64 1))
         (call-void "rt_w1d_beam_sort_run" ws b k)
-        (set! rn (f64->i64 (loadx f64 sp b 8 24)))
+        (set! rn (f64->i64 (loadx f64 (i64->ptr sa) b 8 24)))
         (if (or (< rn 0) (> rn k)) (set! rn k))
         (while (< j rn)
-          (storex f64 rp j 16 8 (fsub (f -1.0) (loadx f64 rp j 16 8)))
+          (storex f64 (i64->ptr ra) j 16 8 (fsub (f -1.0) (loadx f64 (i64->ptr ra) j 16 8)))
           (set! j (+ j 1)))
         (set! cur rn)
         (if (f< uf (f 0.0)) (set! go 0))
@@ -67068,33 +67072,33 @@
           (let ((u i64 (f64->i64 uf)))
             (if (or (!= (f64->bits (i64->f64 u)) (f64->bits uf)) (> u umax)) (progn (call-void "rt_prim_oob") (ret 0)))
             (let* ((base i64 (+ gb (* u gs)))
-                   (cnt i64 (sext i64 (loadx i32 gp base 4 0)))
+                   (cnt i64 (sext i64 (loadx i32 (i64->ptr ga) base 4 0)))
                    (w i64 0))
               (if (or (< cnt 0) (> cnt 512) (> (+ (+ base 1) cnt) ng)) (progn (call-void "rt_prim_oob") (ret 0)))
               (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (* cnt (+ rs 1)))))
-              (set! w (call "rt_w1d_pool_stamp" (+ (ptr->i64 gp) (shl (+ base 1) 2)) cnt (ptr->i64 st) g32 (ptr->i64 ids) xmax))
+              (set! w (call "rt_w1d_pool_stamp" (+ ga (shl (+ base 1) 2)) cnt st g32 ids xmax))
               (if (< w 0) (progn (call-void "rt_prim_oob") (ret 0)))
               (if (> w 0)
                 (let ((r i64 0))
-                  (call-void "rt_w1d_f32_dots" (+ wq 11) (+ wf 11) rs rs (ptr->i64 ids) 0 w (ptr->i64 buf))
-                  (set! r (call "rt_w1d_pool_merge" (ptr->i64 rp) k rn cur (ptr->i64 buf) (ptr->i64 ids) w))
+                  (call-void "rt_w1d_f32_dots" (+ wq 11) (+ wf 11) rs rs ids 0 w buf)
+                  (set! r (call "rt_w1d_pool_merge" ra k rn cur buf ids w))
                   (set! rn (shr r 32))
                   (set! cur (and r 4294967295))))
-              (while (and (< cur rn) (f< (loadx f64 rp cur 16 8) (f 0.0))) (set! cur (+ cur 1)))
+              (while (and (< cur rn) (f< (loadx f64 (i64->ptr ra) cur 16 8) (f 0.0))) (set! cur (+ cur 1)))
               (if (>= cur rn)
                 (set! go 0)
                 (progn
-                  (set! uf (loadx f64 rp cur 16 8))
-                  (storex f64 rp cur 16 8 (fsub (f -1.0) uf))
+                  (set! uf (loadx f64 (i64->ptr ra) cur 16 8))
+                  (storex f64 (i64->ptr ra) cur 16 8 (fsub (f -1.0) uf))
                   (set! cur (+ cur 1)))))))
         (set! j 0)
         (while (< j rn)
-          (storex f64 rp j 16 8 (fsub (f -1.0) (loadx f64 rp j 16 8)))
+          (storex f64 (i64->ptr ra) j 16 8 (fsub (f -1.0) (loadx f64 (i64->ptr ra) j 16 8)))
           (set! j (+ j 1)))
-        (call-void "rt_w1d_pairs_reverse" (ptr->i64 rp) rn)
-        (storex f64 sp b 8 8 (f 0.0))
-        (storex f64 sp b 8 24 (i64->f64 rn))
-        (storex f64 sp (- b 1) 8 0 (f -1.0))
+        (call-void "rt_w1d_pairs_reverse" ra rn)
+        (storex f64 (i64->ptr sa) b 8 8 (f 0.0))
+        (storex f64 (i64->ptr sa) b 8 24 (i64->f64 rn))
+        (storex f64 (i64->ptr sa) (- b 1) 8 0 (f -1.0))
         (ret 1)))
 
     ;; (f32-beam-search s beam q fl rs g gb gs skip sl) on a fresh copy of s.
@@ -99891,10 +99895,10 @@ qE A16 ^GEUEfE '15:-1.0 !qE0 lx0icUC+BAAANV420ZRSBOMsYAAAPII @cB MlD3PYI @cB VhU
 sE U4 ^qEVEpE !sE0 #TA @cB #hB BdF #iB @pE #7B @VE #8B @qE #uB #hA
 tE U6 ^qEpEWEsE !tE0 #TA @cB #hB BdF #9B @WE #+B @pE #/B @qE #uB #hA #nB @sE
 uE U35 ^BE+DeECEDExC/D !uE0 #TA @cB #hB BdF #5B @/D #AC #BC #CC #DC #EC #FC #GC #HC #IC #JC Ml43oD @eE #6B Il41oD @+D #6B ItYfYiO @BE #6B Ml4/oD @BE #6B #6B oD @DE #6B oD @CE #6B oD @xC zDZMJnum+///
-vE A36 ^wEDE6BqExC '35:0.0 !vE0 #TA @cB VhUilrGAIFI7YDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGTLyRJYIAAAwUidhaZMtIHlAiAAAATJ2Folh0xEUCyAAAAAAAAAgUjHtASJWEmJ1YQLgUiFBZTLm1AMlYXIyUiNC1///PTJiNTL2FwMlD2MlIy/pASHXEg/////veIItYRIyUKYj0goHATL2FuNV42PQ4aDAAAxIdS3PPSJWEgIlYhA9///j0iFhOSBD+AMtYXYmUADLfQPAxAyj0DsAcZMtIHlAUAAAATJ2Je////ItYTwi0iJNASFmcduhUiFC0///PSLWE6IFM4Dw0idhZSBMcSDOMCItYhA9///LfQPAxAyj0DsgMSFmcd+g0g4HAf4g0iFhOSBD+AMtYXYmUADn0gDDBSLWIQ////yH0DQMg8I9ALIjUOBz3DBtLAAAAgMlD2PwYCCAAAIdchw9///HAAAAATL2Jc////NV42PQ41BAAAItYRoj0goHASJWIQ////IFM4Dw0idhZSBMs8B9AEDIPSPwCwyT0DR0LU////MtYH @xE Nt4WDYWTP42+mR0Dugv8E9AE9C1////DHGXAAAg8I9gKIbGSP4Xymh0D+JMS5E9DF6hAAAATL2FgMlD2P8YECAAAMtYX4m0DvOMTL2FwJFwwMlYno9///jUiFC1///PSJ2IQ////MlY2IFc4Cg0iFBJSBgMRLiRTjtNTJ2JY////NV42PgItBAAAJF4+AIAAA8wjnGAAAg0iFi2///PSDCcAMFA2MtYXIyUOY/wjMGAAAEDwrLDkQi0iNi2///PSDGcAIFQwMtYXQm0YMsISFm8DIKVAAAATL2FoMlT2P0YRBAAAINIwBw0idC2///PT5gNfEz0idi3///fSDuvA1xBSLWE0INIwBw0idC2///fSP86wI1IeBgO @6B ItYho9///j0gAHQZIlIBlAgAAAATL2JY////lxUicUCCCAAAMtYXwWGTJyRJQIAAAw0idhaZMlIHlghAAAQZIdMBlgMAAAABAAAAItYfwj0i1hOSLWF4ItYTYz0iFBNTL2EyoD @qE ItYhw9///vuAxAMSJWIc////Jl4wNV42PUYK+/// #XA MtYXAXGTJyRJAIAAAw0idhbZMlIHlggAAAATL2FglxUicUCECAAAMtYXoWGTJyRJYIAAAw0idBaZMlIHlAiAAAQZIdMBlgMAAAQBAAAAItYfwj0i1hOSLWF4ItYTYz0iFBNTL2EyIlI7dlO @wE oD @DE #YA oD @DE #YA oD @DE #YA oD @xC zDZ6v8///D
+vE A36 ^wEDE6BqExC '35:0.0 !vE0 #TA @cB VhUilrGAIFI7YDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGTLyRJYIAAAwUidhaZMtIHlAiAAAATJ2Folh0xEUCyAAAAAAAAAwUjftATJ2FmN1YWLwUidBZTLm1AMlYXIyUiNC1///PTJiNTL2FwMlD2/pASHXEg/////veIItYRIyUKYj0goHATL2FuNV42PQoTDAAAxIdS3PPSJWEgItYRYiUiNC0///PSL2E6IFc4DwUjcgg8B9AEDIPSPwCwlx0icUCQBAAAMlYn49///j0iNBLSLm0AIVYy1BHSL2EmIlYhA9///j0iFhOSBD+AM1IHBk0gDjASLWIQ////yH0DQMg8I9ALIjUhJX3PINI+BwXOItYTYi0iFhOSBD+AM1IHBk0gDDBSLWIQ////yH0DQMg8I9ALIjUOBz3DBtLAAAAgMlD2PwY6BAAAIdchw9///HAAAAATL2Jc////NV42PQ4tBAAAItYRYi0iNhOSDmeAM1IHILfQPAxAyj0DsAs8E9QE9C1///PTL2B @xE Nt4WDYWTP42+mR0Dugv8E9AE9C1////DHuVAAAg8I9gKIbGSP4Xymh0D+JMS5E9DFigAAAATL2FgMlD2P84+BAAAMtYX4m0DvOMTL2FwJFwwMlYno9///j0iFBpTjxBmMlYng9///3Uhb/Ai4GAAAkUg7DgAAAwDPuaAAAASLWIa////INIwBwUAYz0idhIT5g9DPCZAAAQMAvuNm9wHEBAAItYTQi0iVi2///PSDKcAIFgwINGDRiUhJ/AiSFAAAw0idBKT5k9DNWUAAAASDCcAMtYng9///zUOYzHxMtYn49///n0g7LQdcg0iFBNSDCcAMtYng9///n0DvOMSNiXAoD @6B ItYho9///j0gAHQZIlIBlAgAAAATL2JY////lxUicUCCCAAAMtYXwWGTJyRJQIAAAw0idhaZMlIHlghAAAQZIdMBlgMAAAABAAAAItYfwj0i1hOSLWF4ItYTYz0iFBNTL2EyoD @qE ItYhw9///vuAxAMSJWIc////Jl4wNV42PUYS+/// #XA MtYXAXGTJyRJAIAAAw0idhbZMlIHlggAAAATL2FglxUicUCECAAAMtYXoWGTJyRJYIAAAw0idBaZMlIHlAiAAAQZIdMBlgMAAAQBAAAAItYfwj0i1hOSLWF4ItYTYz0iFBNTL2EyIlI7dlO @wE oD @DE #YA oD @DE #YA oD @DE #YA oD @xC zDZ6v8///D
 yE A8 ^ !yE0 VhUilrGAINI7YgUidBPTJWH6MlYfgHDwFFj0rLzDfAgSjxxlIV4241CT5scfow0Y0oZS54cQPUpxF9gt2z0Y5TUi8oZQJyBgMFA8JNowBkUOyzHzrXCSHD8/////lh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgjUis31w #AB
 zE A22 ^ !zE0 VhUiljGUaplWINI7ogUidBPTJWH6MlYfgzUilhdZItIBlAgAAAQZIdMBlgMAAAAAAAAAFFj0pHLAAAwDfQEAA8UjcAt8B9AEDgUOyz3GI1oW/zUjcshTNyx3yH0DQsgZP4CyPY4fAAAAIlj8M1oc/zUizj0DMpdSJ6dSBbOBO1IN3E0vBAAAAseMm9wHEBAAIV42+ti8B9AEOBvZP4Cy3VQRx8/6VIfQPEhDNtoZ43UimhQSDaM8IN46B0Uh/XH0yH0DRYwTjxTkyn0Dqcs8B9QEGhAS5IffEg0gCHAS5sMfDgUiLjUiZn0gCHQS5I8DMu0///PSBLOIIlI0IlAylh0xEUC4AAAAAAAAAg0idBPTLWH6MtYfgz0ilhNSJyeXDD
-wE A49 ^gEDE6ByEGEzEQE '41:-1.0 '42:0.0 '44:0.0 '45:-1.0 '46:-1.0 '47:0.0 '48:-1.0 !wE0 lx0icUC+BAAANV420ZRSBOMIZAAAPII @cB MlD3PYI @cB VhUilrGAIFI7IkBAAgUi1BPSJWF6IlYTgzUiFhdZMtIHlAgAAAATJ2F0lx0icUCCCAAAMlYXIXGTLyRJQIAAAwUidBcZItIBlghAAAQZMtIHlAiAAAATJ2Fulh0xEUCyAAAAAAAAAwUjdCv5//PTJ2FsM1Ynwb///zUidhKSN+0CIlYTgmUjJtASJ2EmI14TLgUjMEMSJ2EkINI6BgUiFCx///PSBD+AMtYXgmUADLfQPAxAyj0DsAMSjBMTjhNTJ2FiIlYhQ8///j0iFBPSBD+AMtYXgmUADLfQPAxAyz0DsgNTJ2FgI14RLg0iNBPSDGMBI1IBIjUiFi3///fTLm1AMlYnw9///XGTLyRJAFAAAwUidi2///PSLWE8INI6BgUiFCx///PSBD+AMtYXgmUAD30ibwUidC2///PSLWH8ItYVAiO @gE IlYhQ8///j0iFBPSBD+AMtYXgmUADn0gDjh8B9AEDIPSPwCwIVIw4lATL2FgMlD2+RASLWEgxkc6/BAAA8wHEBAAIlYhQ8///j0aBDBTL2Je////JFwwJN4wIg0iFCx///v8B9AEDA #KC @KE Nt4WDYWSP42wyH0Dcds8E9AE9Cx///PSJWIE////ItWwQw0idi3///fSBMcSDOMCItYhQ8///LfQPExAINYwBgUOBzXgyT0DR0LI////MtYH @LE Nt4WDYWTP42+yT0DRULE////yT0DQULY////mV0Du4v8E9AE1Cx///v8E9AE9Cy////dHkbAAAAArLQMJjUiFi1///PSJ2IU////MtYng9///zUidi0///PSJWIY////Jl4yNV42PQoqEAAAyT0DR0LI////yT0DQ0LS////yn0Dscs8E9AE9Cy///v8I9gKAbGSP4XwItYlI9///jUOR/QhbRAAAw0idBMT5g9DP6EBAAATL2FyJ9wrDz0idBdSBMMTJ2JQ////IlYhg8///jUiNCx///PTJmNSBHuAItYRYiUAIT0iY00YbzUidiz///fTFu9DIG/AAAQSBuPACAAAP8I5DAAAItYhA9///j0gAHATBgNTL2Jc////MlD2P8oxDAAAMtYno9///n0g7LQdcg0iFhNSDCcAMtYn48///n0DvOMSNiXAoD @6B ItYRYi0iNC0///PSDGcAI1IPIi0iVBJTLWEqItYt48///j0iNhITL2EuoD @yE IlYhA9///jUhA/AiJNAAA83EItYhY9///j0iNC2///f6AEAAAg0i9hOSDe8CItYdgj0gGvATLWEqItYRwy0idC0///fZMlIHlAgAAAQZIlIBlggAAAQZIdMBlgMAAAgAAAAAItYVYjUiRXUMJjO @GE ItYv49///z0iFBLTL2EqMtYnA9///XGTJyRJAIAAAUGSHTQJIDAAAEAAAAASLWHgItYlg9///j0iNi1///P6 @zE IlYwIFc6gE0u/////zUIYvuXP8BgAAAAA8wHEBAAIlYhQ8///j0aADBTL2Je////JFwwJN4wIg0iFCx///v8B9AEDIPRPERvg8///z0idA @0E Nt4WDYWTP42+mR0Dugv8E9AE9Cy///vdJg0gAHAS5gMfpiUOI33aIlYhQ8///j0aADBTL2Je////JFwwJN4wIg0iFCx///v8B9AEDw0idA @1E Nt4WDYWSP42yy/AXIjUiFCx///PSrBMEMtYn49///nUADn0gDjASLWIE////yH0DRsASNCVAItYhQ9///veDIlowy/AEFi0///fMAjUiNC2///PSJWJW////IlYhQ9///L/DRUIS////MtYnQ9///3Uhb/Qha0///n+vBAAAxAc69BAAA8wHAgUiFCx///PSrBMEMtYn49///nUADn0gDjASLWIE////yH0DQMA #KC @2E Nt4WDYWSP42wyH0Dcds8E9AE9Cx///PSJWIE////ItGwQw0idi3///fSBMcSDOMCItYhQ8///LfQPExAINIwBw0idhOT5g9DMm3///PSL2Le////Mlo3oD @QE IlYhg8///jUiNCx///PSL2E8IFc4Dg0iFBKSBgMSDCMCItYjQ8///LPRPERvQ8///z0idA @3E Nt4WDYWTP42+yT0DRgj8E9AE9Cx///PSLWII////MtYXoLfSPoywIlYhQ8///j0iFBPSBD+AMtYXgmUADn0gDjh8B9QEDg0iFBPSDieAIlYhg8///jUiNCx///PSJGMSBH+AItYRgiUAILPRPERvQ8///z0idA @4E Nt4WDYWTP42+yT0DRgj8E9AE9Cx///PuBAAAAUGSHTQJgDAAAAAAAAASJyeXDjO @DE #YA oD @DE #YA oD @DE #YA MtYng9///zUidhu8PARhI9///neK+///
+wE A49 ^gEDE6ByEGEzEQE '41:-1.0 '42:0.0 '44:0.0 '45:-1.0 '46:-1.0 '47:0.0 '48:-1.0 !wE0 lx0icUC+BAAANV420ZRSBOMIZAAAPII @cB MlD3PYI @cB VhUilrGAIFI7IkBAAgUi1BPSJWF6IlYTgzUiFhdZMtIHlAgAAAATJ2F0lx0icUCCCAAAMlYXIXGTLyRJQIAAAwUidBcZItIBlghAAAQZMtIHlAiAAAATJ2Fulh0xEUCyAAAAAAAAAgUjNCv5//PSJ2EsI1Yjwb///jUiNhKSNe1CIlYVg2UjZtATJ2FmIlYwIFc4DkUiTnUALzUidBJSJGNSDieAM1IHBLfQPAxAyj0DsAMSjBMTjhNTJ2FiIlIyIlYjQ8///j0iNBPSBH+AM1IHIIfQPAxAyz0DsgNTJ2FgItYRwj0gATASBD+AMtYXgmUADzUidi3///fTLm1AMlYnw9///XGTLyRJAFAAAwUidi2///PSLWEoItYTwj0gpHATLyByMlYng9///j0i1BPSLWFgoD @gE ItYRgiUiNCx///PSL2E8IFc4DwUjcgQSDOMGyH0DQMg8I9ALAjUhAjXCMtYXAyUOY7HBItYRAGTyrr1DfAIAAAAAItYl49///zUjckgTNyh2yH0DQMEC #KC @KE Nt4WDYWSP42wyH0Dcds8E9AE9Cx///PTNyRCO1IHaLfQPExQIg0gBHAS5EMfoKPRPERvg8///z0idA @LE Nt4WDYWTP42+yT0DRULE////yT0DQULY////mV0Du4v8E9AE1Cx///v8E9AE9Cy////dHkbAAAAArLQMJjUiFi1///PSJ2IU////MtYng9///zUidi0///PSJWIY////Jl4yNV42PQYHEAAAyT0DR0LI////yT0DQ0LS////yn0Dscs8E9AE9Cy///v8I9gKAbGSP4XwItYlI9///jUOR/QhOPAAAw0idBMT5g9DPG8AAAATL2FyJ9wrDz0idBdSBMMTJ2JQ////ItYRY60YcgJTJ2JO////NV42PgofDAAAJF4+AIAAA8wjxNAAAg0iFC0///PSDCcAMFA2MtYnw9///zUOY/wjTNAAAw0idi2///fSDuvA1xBSLWE2INIwBw0idiz///fSP86wI1IeBgO @6B ItYhA9///j0gAHASBDuAItYfYiUAHj0i1iz///PSLWFkItYTIy0iFhKTL2EuoD @yE IlYhA9///jUhA/AiTLAAA83EItYhY9///j0iNC2///f6eDAAAg0i9hOSDe8CItYdgj0gGvQZIlIBlAgAAAATL2FslxUicUCCCAAAlh0xEUCyAAAACAAAAg0iVhNSJGNTLWEqFFTyoD @GE MtYnA9///XGTJyRJAIAAAUGSHTQJIDAAAEAAAAASL2Le////ItYdAi0iVC2///PSL2IW////MtYRwy0iNhK6 @zE IlYwIFc6gE0u/////zUIYv+QQi0iVi3///PTNyBAO1IHaLfQPAxQIIPRPERvg8///z0idA @0E Nt4WDYWTP42+mR0Dugv8E9AE9Cy///vdJg0gAHAS5gMf5iUOI3HRItYl49///zUjcAgTNyh2yH0DQMECMtYH @1E Nt4WDYWSP42yy/AXIzUjcAgTNyh2yH0DRsECI1IUBg0iFC1////6NgUiCL/DQUIS////xAMSJ2IY////IlYlY9///jUiFC1///v8PERhI9///z0idC1///fTFu9DFqX///f6SGAAAEDwrD2DfAIAAAAAm9wHEBAAItYj49///zUjcAgTNyR2yH0DQMEC #KC @2E Nt4WDYWSP42wyH0Dcds8E9AE9Cx///PTNyBAO1IHZLfQPExQIg0gAHATL2F6MlD28RKSL2Le////Mlo3oD @QE ItYRgiUiFCy///PSJ2IE////ItYTwjUwhPASBgMSDCMCItYjQ8///LPRPERvQ8///z0idA @3E Nt4WDYWTP42+yT0DRgj8E9AE9Cx///PSLWEoMtYXoLfSPoywIlYjQ8///j0iNBPSBH+AM1IHIk0gDjh8B9QEDg0iFBKSL2E8INY6BgUiFCy///PSJ2IE////IFc4DgUAILPRPERvQ8///z0idA @4E Nt4WDYWTP42+yT0DRgj8E9AE9Cx///PuBAAAAUGSHTQJgDAAAAAAAAASJyeXDjO @DE #YA oD @DE #YA oD @DE #YA MtYng9///zUidhu8PARhI9///nuV+///
 5E U6 ^vEVEuE !5E0 #TA @cB #hB BdF #iB @uE #LC @VE #MC @vE #mB #hA #hA
 6E U8 ^vEuEWE5E !6E0 #TA @cB #hB BdF #9B @WE #NC @uE IVIwPgY2AAAA #OC @vE #mB #hA #hA #nB @5E
 7E U22 ^eEPECExCDE6B !7E0 #TA @cB VhUilrGAINI7IgUjHtPqH8Qh5DAAAg0iHtPSlgPAAAAS9gPAAAwDFOOAAAQSNC0+oewDF+LAAAQSLC0+IVC+AAAAINI+48QhrCAAAgUiQjUCIjUCwj6BPUI3AAAAIFs/DgUw6PASBn/AIt4RDgUh2/AiuCAAAgUhS/AilCAAAgUhJ/AicCAAAk0i4NAS5k/DP+IAAAASFavfjgUOC/wjBCAAAgUj8oQSJOPSFa/DEuJAAAQMSn09zjUOH/3Zlh0iEUCQBAAAINI+CUHFI9wrxjUwuPASBEPSNmXAoD @6B #XA Ml4xoD @PE #YA oD @eE #YA oD @DE #YA oD @CE #YA oD @xC zDJ
