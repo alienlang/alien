@@ -779,17 +779,17 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     HasFfi = ((not (Exps =:= nil orelse Exps =:= [])) orelse
         (not (Exts =:= nil orelse Exts =:= [])) orelse
         (not (Cbs =:= nil orelse Cbs =:= []))),
-    ExtraRoots = xa_obj_rt_roots_for(Cmod0, LibP, HasFfi, BcloFlbls),
+    Cmod1 = Cmod0,
+    Ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, RaTgt, TgtDesc, nil),
+    Cmod2 = al_car(Ur),
+    UIrs = al_cdr(Ur),
+    ExtraRoots = xa_obj_rt_roots_for(Cmod2, LibP, HasFfi, BcloFlbls),
     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(TgtDesc, Lmod, ExtraRoots, nil),
     RtMod = al_car(RtPr),
     RtLblMap = al_cdr(RtPr),
     BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0)),
     RtModData = xa_air_mod_data(RtMod),
     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
-    Cmod1 = Cmod0,
-    Ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, RaTgt, TgtDesc, nil),
-    Cmod2 = al_car(Ur),
-    UIrs = al_cdr(Ur),
     Pswap = xa_obj_x64_android_pthread_swap(
         case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
             true ->
@@ -969,9 +969,14 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
         (not (Exts =:= nil orelse Exts =:= [])) orelse
         (not (Cbs =:= nil orelse Cbs =:= []))),
     UsesJitP = xa_air_m4b_mod_uses_jit_p(Lmod, BcloRefs0),
+    Cmod1 = Cmod0,
+    RaTgt = xa_air_ra_target_a64(),
+    Ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, RaTgt, nil),
+    Cmod2 = al_car(Ur),
+    UIrs = al_cdr(Ur),
     ExtraRoots = xa_obj_a64_jit_roots(
         UsesJitP,
-        xa_obj_a64_darwin_main_roots(AppleP, LibP, xa_obj_rt_roots_for(Cmod0, LibP, HasFfi, BcloFlbls))
+        xa_obj_a64_darwin_main_roots(AppleP, LibP, xa_obj_rt_roots_for(Cmod2, LibP, HasFfi, BcloFlbls))
     ),
     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(TgtDesc, Lmod, ExtraRoots, nil),
     RtMod = al_car(RtPr),
@@ -979,11 +984,6 @@ xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sd
     BcloRefs1 = xa_be_a64_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0)),
     RtModData = xa_air_mod_data(RtMod),
     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
-    Cmod1 = Cmod0,
-    RaTgt = xa_air_ra_target_a64(),
-    Ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(Lmod), FnLblMap, DataMap, Cmod1, RaTgt, nil),
-    Cmod2 = al_car(Ur),
-    UIrs = al_cdr(Ur),
     Pswap = xa_obj_a64_apple_pthread_swap(
         case AppleP of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

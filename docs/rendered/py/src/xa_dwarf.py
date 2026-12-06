@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -605,17 +605,27 @@ def xa_dw_user_name(lbl, fidn, lamo):
     else:
         return None
 
-# Source owner of a user name for line lookup: a lambda's owner, a trait specialization's (`<fn>__xat_<type>`,
-# `<fn>__xat__chk`) generic function, else the name itself.
-def xa_dw_line_key(name):
-    d = string_find(name, ".lambda", 0)
-    x = string_find(name, "__xat_", 0)
-    if (d > 0):
-        return xa_dw_line_key(al_sub(name, 0, d))
-    elif (x > 0):
-        return al_sub(name, 0, x)
+# `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+# `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+def xa_dw_strip_lam(name, i, best):
+    d = string_find(name, ".lambda", i)
+    if (d < 0):
+        if ((best > 0) and al_truthy(xa_dw_digits(name, al_wrap((best + 7))))):
+            return al_sub(name, 0, best)
+        else:
+            return name
     else:
-        return name
+        return xa_dw_strip_lam(name, al_wrap((d + 1)), d)
+
+# Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+# specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
+def xa_dw_line_key(name):
+    base = xa_dw_strip_lam(name, 0, -1)
+    x = string_find(base, "__xat_", 0)
+    if (x > 0):
+        return al_sub(base, 0, x)
+    else:
+        return base
 
 # CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
 # the trampoline continuation labels entered inside an established rbp frame, else 0.
@@ -680,13 +690,14 @@ def xa_dw_fn_records(starts, hi, ctx, acc):
         prim = xa_dw_primary_label(lbls, None)
         uname = xa_dw_user_name(prim, al_at(ctx, 1), al_at(ctx, 2))
         top_p = al_equal(prim, "xfn___air_top_init")
-        fl = (xa_dw_rt_line(lbls, al_at(ctx, 5), al_at(ctx, 6)) if (uname is None) else ((None if (al_at(ctx, 4) < 0) else cons(1, al_at(ctx, 4))) if al_truthy(top_p) else (al_at(ctx, 3)).get(xa_dw_line_key(uname))))
+        kf = (cons(None, xa_dw_rt_line(lbls, al_at(ctx, 5), al_at(ctx, 6))) if (uname is None) else (cons(True, (None if (al_at(ctx, 4) < 0) else cons(1, al_at(ctx, 4)))) if al_truthy(top_p) else xa_dw_user_fl(uname, ctx)))
+        fl = tail(kf)
         return xa_dw_fn_records(tail(starts), hi, ctx, cons(
             [
                 a,
                 end,
                 (prim if (uname is None) else uname),
-                al_bool((not (uname is None))),
+                head(kf),
                 (0 if (fl is None) else head(fl)),
                 (0 if (fl is None) else tail(fl)),
                 xa_dw_seed_kind(lbls),
@@ -694,6 +705,27 @@ def xa_dw_fn_records(starts, hi, ctx, acc):
             ],
             acc
         ))
+
+# `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+# its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+# `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+# The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+def xa_dw_user_fl(uname, ctx):
+    key = xa_dw_line_key(uname)
+    ufl = xa_dw_get2(al_at(ctx, 3), uname, key)
+    sfl = (xa_dw_get2(al_at(ctx, 5), uname, key) if (ufl is None) else None)
+    if (sfl is None):
+        return cons(True, ufl)
+    else:
+        return cons(sym("rt"), sfl)
+
+# Value of key `a` in map `m`, else of key `b` (nil when neither is present).
+def xa_dw_get2(m, a, b):
+    v = m.get(a)
+    if (v is None):
+        return m.get(b)
+    else:
+        return v
 
 # Function id of a record's `xfn_<fid>` label, or -1.
 def xa_dw_rec_fid(lbls):
@@ -713,7 +745,7 @@ def xa_dw_known_fids(fs, m):
         fid = xa_dw_rec_fid(al_at(f, 7))
         return xa_dw_known_fids(tail(fs), (
             map_put(m, fid, cons(al_at(f, 4), al_at(f, 5)))
-            if (al_truthy(al_at(f, 3)) and (al_at(f, 5) > 0) and (fid >= 0))
+            if (al_eq(al_at(f, 3), True) and (al_at(f, 5) > 0) and (fid >= 0))
             else m
         ))
 
@@ -742,8 +774,8 @@ def xa_dw_form_between(forms, lo, hi):
     else:
         return xa_dw_form_between(tail(forms), lo, hi)
 
-# `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys
-# `ks` and the file -> forms map `fm`.
+# `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+# and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
 def xa_dw_fallback_line(u, km, ks, fm):
     lo = xa_dw_below(ks, u, -1)
     hi = xa_dw_above(ks, u)
@@ -783,7 +815,7 @@ def xa_dw_name_lines(fs, m):
     else:
         return xa_dw_name_lines(tail(fs), (
             map_put(m, al_at(head(fs), 2), cons(al_at(head(fs), 4), al_at(head(fs), 5)))
-            if (al_truthy(al_at(head(fs), 3)) and (al_at(head(fs), 5) > 0))
+            if (al_eq(al_at(head(fs), 3), True) and (al_at(head(fs), 5) > 0))
             else m
         ))
 
@@ -828,17 +860,25 @@ def xa_dw_min_pos(a, b):
 
 # Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
 # v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-# (`(label "NAME"`) and Typed Alien-S definitions (`(def rt_NAME`).
+# (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
+# (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
 def xa_dw_rt_entries(s, i, n, acc):
     r = string_find(s, "routine \"", i)
     l = string_find(s, "(label \"", i)
     d = string_find(s, "(def rt_", i)
-    j = xa_dw_min_pos(xa_dw_min_pos(r, l), d)
+    u = string_find(s, "(defun ", i)
+    k = string_find(s, "(defun-local ", i)
+    j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), d), xa_dw_min_pos(u, k))
     if (j < 0):
         return reverse(acc)
-    elif al_num_eq(j, d):
-        e = xa_std_scan_atom(s, al_wrap((j + 6)), n)
-        return xa_dw_rt_entries(s, e, n, cons(cons(al_sub(s, al_wrap((j + 5)), e), j), acc))
+    elif (al_num_eq(j, d) or al_num_eq(j, u) or al_num_eq(j, k)):
+        b = al_wrap((j + (5 if al_num_eq(j, d) else (7 if al_num_eq(j, u) else 13))))
+        e = (xa_std_scan_atom(s, al_wrap((b + 1)), n) if (b < n) else b)
+        return xa_dw_rt_entries(s, e, n, (
+            acc
+            if ((b >= n) or al_truthy(xa_std_is_delim(al_at(s, b))))
+            else cons(cons(al_sub(s, b, e), j), acc)
+        ))
     else:
         q = al_wrap((string_find(s, "\"", j) + 1))
         e = string_find(s, "\"", q)
@@ -847,7 +887,8 @@ def xa_dw_rt_entries(s, i, n, acc):
         else:
             return xa_dw_rt_entries(s, al_wrap((e + 1)), n, cons(cons(al_sub(s, q, e), j), acc))
 
-# Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (first definition wins).
+# Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
+# replaces an earlier one, as `xa-dw-lines-map` adds them).
 def xa_dw_scan_rt_source(s, file, m):
     ents = xa_dw_rt_entries(s, 0, al_len(s), None)
     offs = xa_dw_ents_offs(ents, None)
@@ -1508,7 +1549,7 @@ def xa_dw_filter_user(fs, want, acc):
     if (fs is None):
         return reverse(acc)
     else:
-        return xa_dw_filter_user(tail(fs), want, (cons(head(fs), acc) if al_eq(al_at(head(fs), 3), want) else acc))
+        return xa_dw_filter_user(tail(fs), want, (cons(head(fs), acc) if al_eq(al_eq(al_at(head(fs), 3), True), want) else acc))
 
 # `(code-offset length seed-kind)` CFI inputs of the records, offsets relative to the code start `lo`.
 def xa_dw_cfi_funcs(fs, lo, acc):
