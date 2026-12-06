@@ -604,8 +604,9 @@
              (string-join (xal-axiom-audit-lines rnames nil) "")
              "\n")))))
 
-;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
-(def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre)
+;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
+;; `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
+(def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre rec-preds)
   (let* ((cg (xal-build-callgraph-loop defuns def-map (map)))
          (cyc (xal-find-cycles defuns cg)))
     (bind (nf mut) (xal-fuel-closures cg cyc)
@@ -644,7 +645,7 @@
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
                          (s-laws (xal-emit-laws-loop laws nf def-map cg tenv nil))
-                         (body (bytes-concat (list s-types s-nonf s-mut s-wrap s-rec-t s-laws)))
+                         (body (bytes-concat (list s-types rec-preds s-nonf s-mut s-wrap s-rec-t s-laws)))
                          (out (bytes-concat (list s-pre body (xal-prelude-axiom-audits s-pre body use-pre)
                                                   "end " mod-name "\n")))
                          (dcnt (xal-proper-list-len defuns))
@@ -653,7 +654,7 @@
 
 ;; Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
 (def xal-translate-emit (mod-name defuns tdecls-ord laws def-map tenv)
-  (xal-translate-emit-opts mod-name defuns tdecls-ord laws def-map tenv nil))
+  (xal-translate-emit-opts mod-name defuns tdecls-ord laws def-map tenv nil ""))
 
 ;; Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
 ;; trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
@@ -760,7 +761,8 @@
        ;; or method name rejected, since only the flattener may introduce a `/`.
        (_pc (xal-t9c-precheck-raw nforms))
        (mforms (xal-expand-modules nforms))
-       (tforms (xal-t9c-desugar mforms))
+       (t15 (xal-t15-desugar mforms))
+       (tforms (xal-t9c-desugar (car t15)))
        (forms1 (xal-expand-thread-forms tforms))
        (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
        (pinfo (xal-verify-purity-and-parse forms)))
@@ -773,7 +775,7 @@
            (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
             (if (null (car t14))
               (values nil (cdr t14) 0 0)
-            (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre)))
+            (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (cdr t15))))
               (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
