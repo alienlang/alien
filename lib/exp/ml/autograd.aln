@@ -480,8 +480,8 @@
 
   ;; Wraps primal in a TagLeaf using a pre-mixed (leaf, trace-tag) hash state.
   (def- make-tag-leaf-with-base ((primal ten/Tensor) (path str) (leaf-base-h Id120) (trace-tag Id120)) -> ten/Tensor
-    (let* ((h2 (num/hash120-mix-str leaf-base-h path))
-           (id (num/hash120-mix-id h2 (ten/tensor-id primal))))
+    (let* ((h2 (ten/h120-mix-str-pair leaf-base-h path))
+           (id (ten/h120-mix-id-pair h2 (ten/tensor-id-lo primal) (ten/tensor-id-hi primal))))
       (ten/make-tensor (car id) (cdr id) (ten/tensor-dtype primal)
                        (ten/tensor-shape primal) (ten/tensor-strides primal)
                        (ten/tensor-offset primal) nil
@@ -489,8 +489,7 @@
 
   ;; Wraps primal in a lazy TagLeaf Tensor with invocation-scoped 120-bit ID.
   (def make-tag-leaf ((primal ten/Tensor) (path str) (trace-tag Id120)) -> ten/Tensor
-    (let* ((h0 (num/hash120-mix-str (num/hash120-init) "leaf"))
-           (h1 (num/hash120-mix-id h0 trace-tag)))
+    (let ((h1 (ten/h120-mix-id-pair '(1042281423985958998 . 563887440075852148) (car trace-tag) (cdr trace-tag))))
       (make-tag-leaf-with-base primal path h1 trace-tag)))
 
   ;; Inserts every stamped leaf tensor's 120-bit ID into an affine id-lo-keyed set.
@@ -792,23 +791,31 @@
            (prev (get grads k)))
       (if (null prev)
         (put grads k din)
-        (put grads k (ten/make-op-tensor 'add (ten/tensor-dtype prev) (ten/tensor-shape prev) (list prev din) '())))))
+        (put grads k (ten/make-op-tensor-raw 'add (ten/tensor-dtype prev) (ten/tensor-shape prev) (list prev din) '())))))
 
   ;; Builds a same-shape unary op Tensor directly without redundant validation checks.
   (def- fast-uop ((op sym) (dt sym) (sh (list i64)) (x ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor op dt sh (list x) '()))
+    (ten/make-op-tensor-raw op dt sh (list x) '()))
 
   ;; Builds a binary op directly; callers must provide matching, already-broadcast operands.
   (def- fast-bop ((op sym) (dt sym) (sh (list i64)) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor op dt sh (list a b) '()))
+    (ten/make-op-tensor-raw op dt sh (list a b) '()))
 
   ;; Builds a same-shape ternary where op Tensor directly.
   (def- fast-where ((dt sym) (sh (list i64)) (c ten/Tensor) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-    (ten/make-op-tensor 'where dt sh (list c a b) '()))
+    (ten/make-op-tensor-raw 'where dt sh (list c a b) '()))
+
+  ;; Builds a zero-stride list matching target shape sh for scalar expansion.
+  (def- zero-strides ((sh (list i64)) (acc (list i64))) -> (list i64)
+    (if (null sh) acc (zero-strides (cdr sh) (cons 0 acc))))
 
   ;; Expands a rank-0 scalar tensor s to target-shape sh, or returns s unchanged when sh is scalar.
   (def- expand-scalar ((s ten/Tensor) (sh (list i64))) -> ten/Tensor
-    (if (null sh) s (ten/t-expand s sh)))
+    (cond
+      ((null sh) s)
+      ((and (null (ten/tensor-shape s)) (null (ten/tensor-strides s)))
+       (ten/make-view-tensor 'expand s sh (zero-strides sh nil) (ten/tensor-offset s) (list sh)))
+      (t (ten/t-expand s sh))))
 
   ;; Returns cached scalar constant from cpool when dt matches dt0, else constructs it fresh.
   (def- get-cached-scalar ((cpool (? vec)) (dt0 sym) (dt sym) (slot i64) (val f64)) -> ten/Tensor
@@ -994,6 +1001,24 @@
           (if (and (fx= (ten/tensor-rank w) 2) (not (fx= n0 n1))) w nil))
         nil)))
 
+  ;; Accumulates the activation cotangent din = dout @ op(rhs) into grads[a], attaching a GEMM_EPI
+  ;; residual hint on f32 accumulation adds so multi-consumer projections (Q/K/V, gate/up) fuse cleanly.
+  (def- accum-matmul-2d-a ((grads (!map any ten/Tensor)) (coll-p bool) (a ten/Tensor)
+                           (dout ten/Tensor) (b ten/Tensor) (w (? ten/Tensor))) -> (!map any ten/Tensor)
+    (let* ((din (ops/t-matmul dout (if (null w) (ten/t-transpose b -2 -1) w)))
+           (k (if coll-p (ten/tensor-id a) (ten/tensor-id-lo a)))
+           (prev (get grads k))
+           (bsh (ten/tensor-shape b))
+           (m (if (fx> (cadr bsh) 0) (fx/ (ten/tensor-numel dout) (cadr bsh)) 0))
+           (dn (ten/tensor-node din)))
+      (if (and (not (null prev)) (eq (ten/tensor-dtype prev) 'f32) (eq (ten/tensor-dtype din) 'f32)
+               (eq (ten/tensor-dtype dout) 'f32) (shape-eq-p (ten/tensor-shape prev) (ten/tensor-shape din))
+               (fx> m 0) (fx> (car bsh) 0) (fx> (cadr bsh) 0) (pairp dn) (eq (car dn) 'op) (eq (cadr dn) 'matmul))
+        (put grads k (ops/with-cpu-fusion (ten/make-op-tensor-raw 'add 'f32 (ten/tensor-shape prev) (list prev din) '())
+                                          'gemm-epi (list dout (if (null w) b w) nil prev)
+                                          (list m (car bsh) (cadr bsh) nil (null w))))
+        (accum-grad-known grads coll-p a din))))
+
   ;; VJP of a (..., M, K) @ (K, N) matmul whose rank-2 right operand broadcasts over the batch.
   ;; The weight cotangent is one flattened (m, K)^T @ (m, N) GEMM instead of a batched matmul plus
   ;; a batch-sum, and for b = transpose(w) it goes straight to w as (m, N)^T @ (m, K), avoiding the
@@ -1003,20 +1028,20 @@
     (let* ((w (rank2-transpose-src b))
            ((g1 (!map any ten/Tensor))
             (if (active-has active coll-p a)
-              (accum-grad-known grads coll-p a
-                                (ops/t-matmul dout (if (null w) (ten/t-transpose b -2 -1) w)))
+              (accum-matmul-2d-a grads coll-p a dout b w)
               grads)))
       (if (active-has active coll-p b)
         (let* ((ash (ten/tensor-shape a))
-               (flat (fx> (length ash) 2))
-               (kdim (car (ten/tensor-shape b)))
-               (ndim (cadr (ten/tensor-shape b)))
-               (m (if (fx> kdim 0) (fx/ (ten/tensor-numel a) kdim) 0))
+               (flat (and (pairp ash) (pairp (cdr ash)) (pairp (cddr ash))))
+               (bsh (ten/tensor-shape b))
+               (kdim (car bsh))
+               (ndim (cadr bsh))
+               (m (if (and flat (fx> kdim 0)) (fx/ (ten/tensor-numel a) kdim) 0))
                (a2 (if (and flat (fx> kdim 0)) (ten/t-reshape (ten/t-contiguous a) (list m kdim)) a))
                (d2 (if (and flat (fx> kdim 0)) (ten/t-reshape (ten/t-contiguous dout) (list m ndim)) dout)))
           (cond
             ((and flat (fx= kdim 0))
-             (accum-grad-known g1 coll-p b (unbroadcast (ops/t-matmul (ten/t-transpose a -2 -1) dout) (ten/tensor-shape b))))
+             (accum-grad-known g1 coll-p b (unbroadcast (ops/t-matmul (ten/t-transpose a -2 -1) dout) bsh)))
             ((null w) (accum-grad-known g1 coll-p b (ops/t-matmul (ten/t-transpose a2 -2 -1) d2)))
             (t (accum-grad-known g1 coll-p w (ops/t-matmul (ten/t-transpose d2 -2 -1) a2)))))
         g1)))
@@ -1638,7 +1663,7 @@
           (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse grads)
           (let ((node (ten/tensor-node cur)))
             (if (eq (car node) 'op)
-              (let ((plan (if fuse (fused-vjp-plan cur dout active coll-p dt0 cpool) nil)))
+              (let ((plan (if (and fuse (pairp (cddr (cddr node)))) (fused-vjp-plan cur dout active coll-p dt0 cpool) nil)))
                 (if (null plan)
                   (let* ((op (car (cdr node)))
                          (inputs (car (cdr (cdr node))))
@@ -1697,8 +1722,8 @@
             (if (not (ten/tensor-p v))
               nil
               (let* ((p (join-str-key-path "" k))
-                     (h1 (num/hash120-mix-str h p))
-                     (h2 (num/hash120-mix-id h1 (ten/tensor-id v))))
+                     (h1 (ten/h120-mix-str-pair h p))
+                     (h2 (ten/h120-mix-id-pair h1 (ten/tensor-id-lo v) (ten/tensor-id-hi v))))
                 (try-flat-map-hash-loop m (cdr ks) h2 (cons (vec k p v) acc)))))))))
 
   ;; Stamps a flat tensor map in one pass, returning #(stamped-map leaf-id-set k-sl-list).
@@ -1728,8 +1753,8 @@
   (def- plan-and-hash-tree ((x any) (path str) (h Id120)) -> (pair Id120 any)
     (cond
       ((ten/tensor-p x)
-       (let* ((h1 (num/hash120-mix-str h path))
-              (h2 (num/hash120-mix-id h1 (ten/tensor-id x))))
+       (let* ((h1 (ten/h120-mix-str-pair h path))
+              (h2 (ten/h120-mix-id-pair h1 (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
          (cons h2 (cons 't (cons path x)))))
       ((null x)
        (cons h nil))
@@ -1893,6 +1918,18 @@
       (t
        (if seed seed (ten/tensor-ones (ten/tensor-shape loss) (ten/tensor-dtype loss))))))
 
+  ;; Stamps the leaves of a hashed PyTree plan pr = (trace-tag . plan), runs loss-fn and the backward pass,
+  ;; and returns (loss . grad-tree) shaped like the params.
+  (def- (reverse-via-plan !e) ((loss-fn (fn (any) ten/Tensor !e)) (pr (pair Id120 any)) (h-leaf-pfx Id120)
+                                (seed (? ten/Tensor))) -> (pair ten/Tensor any) !e
+    (let* ((trace-tag (car pr))
+           (sr (stamp-from-plan (cdr pr) (ten/h120-mix-id-pair h-leaf-pfx (car trace-tag) (cdr trace-tag)) trace-tag nil))
+           ((lid0 (!map i64 any)) (make-map))
+           (leaf-id-set (build-leaf-id-set (at sr 2) lid0))
+           (loss (loss-fn (at sr 0)))
+           (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed))))
+      (cons loss (extract-grads-from-plan (at sr 1) (at bw 0) (at bw 1) (at bw 2)))))
+
   ;; ---------------------------------------------------------------------------
   ;; Public reverse-mode AD API
   ;; ---------------------------------------------------------------------------
@@ -1900,70 +1937,43 @@
   ;; Shares leaf stamping and cotangent collection between scalar gradients and VJPs.
   (def- (value-and-reverse-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)
                                         (tag-str str) (seed (? ten/Tensor))) -> (pair ten/Tensor any) !e
-    (let* ((h-vag (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "vag") tag-str))
-           (h-leaf-pfx (num/hash120-mix-str (num/hash120-init) "leaf")))
+    (let* ((h-vag (if (equal tag-str "default")
+                    '(826822756175986419 . 1117709588171631658)
+                    (ten/h120-mix-str-pair '(819475278795290384 . 240303678491830418) tag-str)))
+           (h-leaf-pfx '(1042281423985958998 . 563887440075852148)))
       (cond
         ;; Fast path 1: single Tensor parameter (no PyTree traversal or map allocation).
         ((ten/tensor-p params)
-         (let* ((trace-tag (num/hash120-mix-id (num/hash120-mix-str h-vag "") (ten/tensor-id params)))
-                (leaf-base-h (num/hash120-mix-id h-leaf-pfx trace-tag))
-                (stamped (make-tag-leaf-with-base params "" leaf-base-h trace-tag))
+         (let* ((trace-tag (ten/h120-mix-id-pair (ten/h120-mix-str-pair h-vag "")
+                                                 (ten/tensor-id-lo params) (ten/tensor-id-hi params)))
+                (stamped (make-tag-leaf-with-base params ""
+                                                  (ten/h120-mix-id-pair h-leaf-pfx (car trace-tag) (cdr trace-tag))
+                                                  trace-tag))
                 ((lid0 (!map i64 any)) (make-map))
                 (leaf-id-set (id-set-put lid0 (ten/tensor-id-lo stamped) (ten/tensor-id-hi stamped)))
                 (loss (loss-fn stamped))
-                (dout (validate-loss-and-seed loss seed))
-                (bw (backward loss trace-tag leaf-id-set dout))
-                (g (lookup-leaf-grad stamped (at bw 0) (at bw 1) (at bw 2))))
-           (cons loss g)))
+                (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed))))
+           (cons loss (lookup-leaf-grad stamped (at bw 0) (at bw 1) (at bw 2)))))
         ;; Fast path 2: flat string-keyed map of Tensors (single map-keys call total).
         ((mapp params)
          (let* ((ks (map-keys params))
                 (hr (try-flat-map-hash-loop params ks h-vag nil)))
            (if (not (null hr))
              (let* ((trace-tag (car hr))
-                    (leaf-base-h (num/hash120-mix-id h-leaf-pfx trace-tag))
                     ((sm0 (!map any any)) (make-map))
                     ((lid0 (!map i64 any)) (make-map))
-                    (sr (flat-map-stamp-loop (cdr hr) leaf-base-h trace-tag sm0 lid0 nil))
-                    (stamped-params (at sr 0))
-                    (leaf-id-set (at sr 1))
-                    (k-sl (at sr 2))
-                    (loss (loss-fn stamped-params))
-                    (dout (validate-loss-and-seed loss seed))
-                    (bw (backward loss trace-tag leaf-id-set dout))
-                    ((gm0 (!map any any)) (make-map))
-                    (grad-tree (flat-map-grads-loop k-sl (at bw 0) (at bw 1) (at bw 2) gm0)))
-               (cons loss grad-tree))
-             (let* ((pr (if (all-strings-p ks)
-                          (plan-str-map-loop params ks "" h-vag nil)
-                          (plan-entries-loop params (keys/pytree-map-entries params) "" h-vag nil)))
-                    (trace-tag (car pr))
-                    (leaf-base-h (num/hash120-mix-id h-leaf-pfx trace-tag))
-                    (sr (stamp-from-plan (cdr pr) leaf-base-h trace-tag nil))
-                    (stamped-params (at sr 0))
-                    (stamped-plan (at sr 1))
-                    ((lid0 (!map i64 any)) (make-map))
-                    (leaf-id-set (build-leaf-id-set (at sr 2) lid0))
-                    (loss (loss-fn stamped-params))
-                    (dout (validate-loss-and-seed loss seed))
-                    (bw (backward loss trace-tag leaf-id-set dout))
-                    (grad-tree (extract-grads-from-plan stamped-plan (at bw 0) (at bw 1) (at bw 2))))
-               (cons loss grad-tree)))))
+                    (sr (flat-map-stamp-loop (cdr hr) (ten/h120-mix-id-pair h-leaf-pfx (car trace-tag) (cdr trace-tag))
+                                             trace-tag sm0 lid0 nil))
+                    (loss (loss-fn (at sr 0)))
+                    (bw (backward loss trace-tag (at sr 1) (validate-loss-and-seed loss seed)))
+                    ((gm0 (!map any any)) (make-map)))
+               (cons loss (flat-map-grads-loop (at sr 2) (at bw 0) (at bw 1) (at bw 2) gm0)))
+             (reverse-via-plan loss-fn (if (all-strings-p ks)
+                                         (plan-str-map-loop params ks "" h-vag nil)
+                                         (plan-entries-loop params (keys/pytree-map-entries params) "" h-vag nil))
+                               h-leaf-pfx seed))))
         ;; General path: arbitrary nested PyTree using single-sort plan.
-        (t
-         (let* ((pr (plan-and-hash-tree params "" h-vag))
-                (trace-tag (car pr))
-                (leaf-base-h (num/hash120-mix-id h-leaf-pfx trace-tag))
-                (sr (stamp-from-plan (cdr pr) leaf-base-h trace-tag nil))
-                (stamped-params (at sr 0))
-                (stamped-plan (at sr 1))
-                ((lid0 (!map i64 any)) (make-map))
-                (leaf-id-set (build-leaf-id-set (at sr 2) lid0))
-                (loss (loss-fn stamped-params))
-                (dout (validate-loss-and-seed loss seed))
-                (bw (backward loss trace-tag leaf-id-set dout))
-                (grad-tree (extract-grads-from-plan stamped-plan (at bw 0) (at bw 1) (at bw 2))))
-           (cons loss grad-tree))))))
+        (t (reverse-via-plan loss-fn (plan-and-hash-tree params "" h-vag) h-leaf-pfx seed)))))
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
   (def (value-and-grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> (pair ten/Tensor any) !e
