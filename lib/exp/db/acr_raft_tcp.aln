@@ -652,31 +652,38 @@
               ((res/Err _) ddb)))))
         (t ddb))))
 
-  ;; Apply all committed entries in (applied-idx .. commit-idx] to DiskDb and notify waiting writers.
+  ;; Apply retained log entries [i..hi] to DiskDb in index order (an index absent from the log is skipped).
+  (def- apply-range-to-diskdb ((ddb stor/DiskDb) (lg (map i64 RaftLogRec)) (i i64) (hi i64)) -> stor/DiskDb (!fs !try)
+    (if (fx> i hi)
+      ddb
+      (apply-range-to-diskdb (if (has lg i) (apply-rec-to-diskdb ddb (get lg i)) ddb) lg (fx+ i 1) hi)))
+
+  ;; Answer each pending client write in [i..hi] once its entry is applied and durable (OK when it was
+  ;; written in the current term, else NOT_LEADER) and return the writes still pending.
+  (def- notify-applied-writes ((ns NodeState) (pw (map i64 PendWrite)) (i i64) (hi i64)) -> (map i64 PendWrite) !actors
+    (cond
+      ((fx> i hi) pw)
+      ((not (has pw i)) (notify-applied-writes ns pw (fx+ i 1) hi))
+      (t
+       (let* ((w (get pw i))
+              (_ (if (fx= (pendwrite-term w) (nodestate-term ns))
+                   (send (pendwrite-reply-to w) (ClientResp (RAFT-ST-OK) (nodestate-id ns) (enc-i61-raw i)))
+                   (send (pendwrite-reply-to w) (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))))
+         (notify-applied-writes ns (del pw i) (fx+ i 1) hi)))))
+
+  ;; Apply committed entries (applied-idx .. commit-idx] to DiskDb, persist raft_meta.bin once per batch (not per
+  ;; entry), then notify writers; replay is idempotent, so a failed meta write keeps applied-idx for a retry.
   (def- apply-committed-loop ((ns NodeState)) -> NodeState (!fs !try !actors)
     (let ((aidx (nodestate-applied-idx ns))
           (cidx (nodestate-commit-idx ns)))
       (if (fx>= aidx cidx)
         ns
-        (let* ((nxt (fx+ aidx 1))
-               (lg (nodestate-log ns))
-               (ddb1 (if (has lg nxt) (apply-rec-to-diskdb (nodestate-ddb ns) (get lg nxt)) (nodestate-ddb ns)))
-               (meta-ok (save-raft-meta (nodestate-dir ns) (nodestate-term ns) (nodestate-voted-for ns)
-                                        (nodestate-snap-idx ns) (nodestate-snap-term ns) nxt)))
-          (if (not meta-ok)
+        (let ((ddb1 (apply-range-to-diskdb (nodestate-ddb ns) (nodestate-log ns) (fx+ aidx 1) cidx)))
+          (if (not (save-raft-meta (nodestate-dir ns) (nodestate-term ns) (nodestate-voted-for ns)
+                                   (nodestate-snap-idx ns) (nodestate-snap-term ns) cidx))
             (nodestate-with-ddb ns ddb1)
-            (let* ((pw (nodestate-pend-w ns))
-                   (pw1 (if (has pw nxt)
-                          (let* ((w (get pw nxt))
-                                 (_ (if (fx= (pendwrite-term w) (nodestate-term ns))
-                                      (send (pendwrite-reply-to w)
-                                            (ClientResp (RAFT-ST-OK) (nodestate-id ns) (enc-i61-raw nxt)))
-                                      (send (pendwrite-reply-to w)
-                                            (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))))
-                            (del pw nxt))
-                          pw))
-                   (ns1 (nodestate-with-ddb (nodestate-with-applied-idx (nodestate-with-pend-w ns pw1) nxt) ddb1)))
-              (apply-committed-loop ns1)))))))
+            (let ((pw1 (notify-applied-writes ns (nodestate-pend-w ns) (fx+ aidx 1) cidx)))
+              (nodestate-with-ddb (nodestate-with-applied-idx (nodestate-with-pend-w ns pw1) cidx) ddb1)))))))
 
   ;; Fail all pending client writes and reads with NOT_LEADER when stepping down.
   (def- fail-pending-clients ((ns NodeState) (hint i64)) -> NodeState !actors
@@ -698,17 +705,22 @@
       (let ((_ (send (pendread-reply-to (car rs)) (ClientResp (RAFT-ST-NOT-LEADER) hint ""))))
         (fail-pend-reads (cdr rs) hint))))
 
-  ;; Transition node to follower at new-term, clearing voted-for and persisting raft_meta.bin.
+  ;; Transition node to follower at new-term, clearing voted-for and persisting raft_meta.bin first.
+  ;; A higher term is adopted only once durable; on a failed write the node stays a follower at its old
+  ;; term, so callers compare (nodestate-term result) with new-term before acting in that term.
   (def- step-down ((ns NodeState) (new-term i64) (leader-hint i64)) -> NodeState (!fs !try !actors)
     (let* ((ns0 (fail-pending-clients ns leader-hint))
-           (vf (if (fx> new-term (nodestate-term ns0)) -1 (nodestate-voted-for ns0)))
-           (_ (save-raft-meta (nodestate-dir ns0) new-term vf
-                              (nodestate-snap-idx ns0) (nodestate-snap-term ns0) (nodestate-applied-idx ns0))))
+           (bump (fx> new-term (nodestate-term ns0)))
+           (durable (or (not bump)
+                        (save-raft-meta (nodestate-dir ns0) new-term -1 (nodestate-snap-idx ns0)
+                                        (nodestate-snap-term ns0) (nodestate-applied-idx ns0)))))
       (nodestate-with-term
         (nodestate-with-voted-for
           (nodestate-with-role
             (nodestate-with-leader-id
-              (nodestate-with-votes ns0 (map)) leader-hint) 'follower) vf) new-term)))
+              (nodestate-with-votes ns0 (map)) (if durable leader-hint -1)) 'follower)
+          (if (and bump durable) -1 (nodestate-voted-for ns0)))
+        (if durable new-term (nodestate-term ns0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Outbound Async Peer RPC Sender & Broadcast Helpers
@@ -818,7 +830,7 @@
   (def- handle-rv-req ((ns NodeState) (tm i64) (cid i64) (lidx i64) (ltm i64))
       -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
     (let ((ns1 (if (fx> tm (nodestate-term ns)) (step-down ns tm -1) ns)))
-      (if (fx< tm (nodestate-term ns1))
+      (if (not (fx= tm (nodestate-term ns1)))
         (cons ns1 (RVResp (nodestate-term ns1) nil (nodestate-id ns1)))
         (let* ((vf (nodestate-voted-for ns1))
                (can-vote (or (fx< vf 0) (fx= vf cid)))
@@ -861,7 +873,22 @@
                              (if (fx>= idx lidx) etm ltm)
                              trunc (cons e added)))))))
 
-  ;; Handle an inbound AppendEntries RPC and return (updated-state . AEResp).
+  ;; Check AppendEntries entries carry consecutive indices starting at want (rejects gapped or reordered batches).
+  (def- ae-contiguous-p ((es (list RaftLogRec)) (want i64)) -> bool
+    (cond
+      ((null es) t)
+      ((not (fx= (raftlogrec-index (car es)) want)) nil)
+      (t (ae-contiguous-p (cdr es) (fx+ want 1)))))
+
+  ;; Raft Figure 2 check: the prev entry must exist locally (snapshot boundary to log end) with term ptm, so
+  ;; term-at's -1 for an absent entry never matches a ptm of -1, and entries must run consecutively from pidx + 1.
+  (def- ae-prev-match-p ((ns NodeState) (pidx i64) (ptm i64) (es (list RaftLogRec))) -> bool
+    (let ((local-ptm (term-at ns pidx)))
+      (and (fx>= pidx (nodestate-snap-idx ns)) (fx>= local-ptm 0) (fx= local-ptm ptm)
+           (ae-contiguous-p es (fx+ pidx 1)))))
+
+  ;; Handle an inbound AppendEntries RPC and return (updated-state . AEResp). Per Raft Figure 2, success
+  ;; reports and commits only through the last entry this RPC verified (prev-idx + entry count), never a stale tail.
   (def- handle-ae-req ((ns NodeState) (tm i64) (lid i64) (pidx i64) (ptm i64)
                        (lc i64) (rnd i64) (es (list RaftLogRec)))
       -> (pair NodeState RaftTcpRpc) (!fs !try !actors)
@@ -870,9 +897,8 @@
       (let* ((ns1 (if (or (fx> tm (nodestate-term ns)) (not (eq (nodestate-role ns) 'follower)))
                     (step-down ns tm lid)
                     (nodestate-with-leader-id ns lid)))
-             (ns2 (nodestate-with-idle-ticks ns1 0))
-             (local-ptm (term-at ns2 pidx)))
-        (if (not (fx= local-ptm ptm))
+             (ns2 (nodestate-with-idle-ticks ns1 0)))
+        (if (not (and (fx= (nodestate-term ns2) tm) (ae-prev-match-p ns2 pidx ptm es)))
           (cons ns2 (AEResp (nodestate-term ns2) nil (min-i64 pidx (nodestate-last-idx ns2))
                             (nodestate-id ns2) rnd))
           (let* ((m (merge-ae-entries ns2 es (nodestate-log ns2) (nodestate-last-idx ns2)
@@ -887,12 +913,14 @@
                        (append-log-file (nodestate-dir ns2) added))))
             (if (not ok)
               (cons ns2 (AEResp (nodestate-term ns2) nil (nodestate-last-idx ns2) (nodestate-id ns2) rnd))
-              (let* ((new-c (if (fx> lc (nodestate-commit-idx ns2)) (min-i64 lc lidx2) (nodestate-commit-idx ns2)))
+              (let* ((last-new (fx+ pidx (length es)))
+                     (cidx (nodestate-commit-idx ns2))
+                     (new-c (if (fx> lc cidx) (max-i64 cidx (min-i64 lc last-new)) cidx))
                      (ns3 (nodestate-with-commit-idx
                             (nodestate-with-last-term
                               (nodestate-with-last-idx (nodestate-with-log ns2 lg2) lidx2) ltm2) new-c))
                      (ns4 (apply-committed-loop ns3)))
-                (cons ns4 (AEResp (nodestate-term ns4) t lidx2 (nodestate-id ns4) rnd)))))))))
+                (cons ns4 (AEResp (nodestate-term ns4) t last-new (nodestate-id ns4) rnd)))))))))
 
   ;; Delete all existing rows in table 1 inside tx before installing snapshot rows.
   (def- del-all-rows-tx ((tx st/DbTxn) (rows (list dbt/DbRow))) -> (res/Result st/DbTxn dbt/DbErr)
@@ -920,7 +948,7 @@
       (cons ns (SnapResp (nodestate-term ns) nil (nodestate-snap-idx ns) (nodestate-id ns) rnd))
       (let* ((ns1 (nodestate-with-idle-ticks (step-down ns tm lid) 0)))
         (cond
-          ((not (fx= crc (raft-tcp-snap-rows-crc rows)))
+          ((or (not (fx= (nodestate-term ns1) tm)) (not (fx= crc (raft-tcp-snap-rows-crc rows))))
            (cons ns1 (SnapResp (nodestate-term ns1) nil (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
           ((fx<= sidx (nodestate-snap-idx ns1))
            (cons ns1 (SnapResp (nodestate-term ns1) t (nodestate-snap-idx ns1) (nodestate-id ns1) rnd)))
@@ -1004,6 +1032,12 @@
             (serve-ready-reads ns (cdr rs) keep))
           (serve-ready-reads ns (cdr rs) (cons pr keep))))))
 
+  ;; ReadIndex for a linearizable read (Raft dissertation 6.4): a fresh leader's commit-idx may lag entries
+  ;; an earlier leader already committed, so until an entry of the current term commits the read waits for last-idx.
+  (def- read-index ((ns NodeState)) -> i64
+    (let ((cidx (nodestate-commit-idx ns)))
+      (if (fx= (term-at ns cidx) (nodestate-term ns)) cidx (nodestate-last-idx ns))))
+
   ;; Execute a local read from DiskDb snap returning a ClientResp.
   (def- local-get-resp ((ns NodeState) (tid i64) (pk i64)) -> RaftTcpRpc
     (match (st/db-snap-get (stor/diskdb-snap (nodestate-ddb ns)) tid pk)
@@ -1073,27 +1107,42 @@
   ;; 9. Client RPC Handlers & Core Actor Loop
   ;; ---------------------------------------------------------------------------
 
+  ;; Validate a client write before it enters the log, so a committed entry never silently fails to apply:
+  ;; a Put must decode to a row with the claimed pk that table tid accepts, and a Del must name a known table.
+  (def- client-write-valid-p ((snap st/DbSnap) (opk i64) (tid i64) (pk i64) (rb str)) -> bool
+    (if (fx= opk (RAFT-OP-PUT))
+      (match (dbt/dec-dbrow rb)
+        ((res/Err _) nil)
+        ((res/Ok pr)
+         (and (fx= (dbt/dbrow-pk (cdr pr)) pk)
+              (match (st/db-snap-put snap tid (cdr pr)) ((res/Ok _) t) ((res/Err _) nil)))))
+      (match (st/db-table-by-id snap tid) ((res/Ok _) t) ((res/Err _) nil))))
+
   ;; Append a client Put/Del to the leader log and broadcast AppendEntries to peers.
   (def- handle-client-write ((ns NodeState) (opk i64) (tid i64) (pk i64) (rb str)
                              (reply-to (pid RaftTcpRpc)) (core-pid (pid CoreMsg)))
       -> NodeState (!io !fs !try !actors)
-    (if (not (eq (nodestate-role ns) 'leader))
-      (let ((_ (send reply-to (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))) ns)
-      (let* ((n (vec-len (nodestate-ports ns)))
-             (nidx (fx+ (nodestate-last-idx ns) 1))
-             (tm (nodestate-term ns))
-             (rec (make-raftlogrec tm nidx opk tid pk rb)))
-        (if (not (append-log-file (nodestate-dir ns) (list rec)))
-          (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns)
-          (let ((ns1 (nodestate-with-log
-                       (nodestate-with-last-idx
-                         (nodestate-with-last-term
-                           (nodestate-with-match-idx
-                             (nodestate-with-pend-w ns (put (nodestate-pend-w ns) nidx (make-pendwrite tm reply-to)))
-                             (put (nodestate-match-idx ns) (nodestate-id ns) nidx))
-                           tm) nidx)
-                       (put (nodestate-log ns) nidx rec))))
-            (broadcast-append ns1 core-pid 0 n))))))
+    (cond
+      ((not (eq (nodestate-role ns) 'leader))
+       (let ((_ (send reply-to (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))) ns))
+      ((not (client-write-valid-p (stor/diskdb-snap (nodestate-ddb ns)) opk tid pk rb))
+       (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns))
+      (t
+       (let* ((n (vec-len (nodestate-ports ns)))
+              (nidx (fx+ (nodestate-last-idx ns) 1))
+              (tm (nodestate-term ns))
+              (rec (make-raftlogrec tm nidx opk tid pk rb)))
+         (if (not (append-log-file (nodestate-dir ns) (list rec)))
+           (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns)
+           (let ((ns1 (nodestate-with-log
+                        (nodestate-with-last-idx
+                          (nodestate-with-last-term
+                            (nodestate-with-match-idx
+                              (nodestate-with-pend-w ns (put (nodestate-pend-w ns) nidx (make-pendwrite tm reply-to)))
+                              (put (nodestate-match-idx ns) (nodestate-id ns) nidx))
+                            tm) nidx)
+                        (put (nodestate-log ns) nidx rec))))
+             (broadcast-append ns1 core-pid 0 n)))))))
 
   ;; Handle one inbound RPC (peer or client) inside the core actor.
   (def- handle-core-rpc ((ns NodeState) (rpc RaftTcpRpc) (reply-to (pid RaftTcpRpc))
@@ -1128,7 +1177,7 @@
           (let ((_ (send reply-to (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))) ns))
          (t
           (let* ((nr (fx+ (nodestate-round ns) 1))
-                 (ridx (nodestate-commit-idx ns))
+                 (ridx (read-index ns))
                  (ns1 (nodestate-with-round
                         (nodestate-with-round-acks
                           (nodestate-with-pend-r ns (cons (make-pendread nr ridx tid pk reply-to) (nodestate-pend-r ns)))
@@ -1146,21 +1195,22 @@
         (let ((ticks (fx+ (nodestate-idle-ticks ns) 1)))
           (if (fx< ticks (election-timeout-ticks ns))
             (nodestate-with-idle-ticks ns ticks)
-            (let* ((ntm (fx+ (nodestate-term ns) 1))
-                   (me (nodestate-id ns))
-                   (_ (save-raft-meta (nodestate-dir ns) ntm me
-                                      (nodestate-snap-idx ns) (nodestate-snap-term ns)
-                                      (nodestate-applied-idx ns)))
-                   (ns1 (nodestate-with-term
-                          (nodestate-with-voted-for
-                            (nodestate-with-role
-                              (nodestate-with-leader-id
-                                (nodestate-with-votes
-                                  (nodestate-with-in-flight
-                                    (nodestate-with-idle-ticks ns 0) (map))
-                                  (put (map) me t))
-                                -1) 'candidate) me) ntm)))
-              (broadcast-votes ns1 core-pid 0 n)))))))
+            (let ((ntm (fx+ (nodestate-term ns) 1))
+                  (me (nodestate-id ns)))
+              ;; The new term and self-vote must be durable before campaigning (no double vote after restart).
+              (if (not (save-raft-meta (nodestate-dir ns) ntm me (nodestate-snap-idx ns) (nodestate-snap-term ns)
+                                       (nodestate-applied-idx ns)))
+                (nodestate-with-idle-ticks ns 0)
+                (let ((ns1 (nodestate-with-term
+                             (nodestate-with-voted-for
+                               (nodestate-with-role
+                                 (nodestate-with-leader-id
+                                   (nodestate-with-votes
+                                     (nodestate-with-in-flight
+                                       (nodestate-with-idle-ticks ns 0) (map))
+                                     (put (map) me t))
+                                   -1) 'candidate) me) ntm)))
+                  (broadcast-votes ns1 core-pid 0 n)))))))))
 
   ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle.
   (def- core-actor-loop ((ns NodeState)) -> bool (!io !fs !try !actors)
