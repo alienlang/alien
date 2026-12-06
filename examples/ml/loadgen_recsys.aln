@@ -212,11 +212,19 @@
     (fx+ (loadstats-err-net a) (loadstats-err-net b))
     (prepend-i64-loop (loadstats-lats b) (loadstats-lats a))))
 
+;; Structural record view of an acr_http client response.
+(type HttpClientResp (record (:status i64) (:body str) &open))
+
+;; Issues one pooled POST request and validates its structural response record (or nil on failure).
+(def- pool-post-req! ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
+                      (hdrs (map str str)) (body str) (timeout-ms i64)) -> (? HttpClientResp) (!io !actors)
+  (http/acr-http-pool-request pool host port "POST" path hdrs body timeout-ms))
+
 ;; Sends one POST request over the persistent HTTP/1.1 connection pool and validates binary replies.
 (def- fire-one-req! ((pool (pid http/HttpPoolCmd)) (host str) (port i64) (path str)
                      (hdrs (map str str)) (body str) (is-bin bool)
                      (timeout-ms i64)) -> (pair i64 bool) (!io !actors)
-  (let ((resp (http/acr-http-pool-request pool host port "POST" path hdrs body timeout-ms)))
+  (let ((resp (pool-post-req! pool host port path hdrs body timeout-ms)))
     (if (null resp)
       (cons 0 nil)
       (let* ((status (get resp ':status))

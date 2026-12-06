@@ -1,8 +1,22 @@
-# [Alien pure view (python) | 26 fns, 1 structs | 2 effectful]
+# [Alien pure view (python) | 35 fns, 1 structs | 2 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
+from typing import TypeVar
+A = TypeVar("A")
+B = TypeVar("B")
+C = TypeVar("C")
+Elem = TypeVar("Elem")
+from typing import Annotated, Any
+def map_put(m, k, v): return {**m, k: v}
+def cons(a, b): return (a, b)
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
@@ -23,6 +37,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 
 # Named record ordered by points first and tag second, showing traits over a user struct type.
 @dataclass(frozen=True)
@@ -255,12 +272,94 @@ def fruits() -> list[str]:
 def roster() -> list[Score]:
     return [make_score("mu", 30), make_score("alpha", 12), make_score("zeta", 30), make_score("beta", 7)]
 
-# One generic sort, one generic clamp, and one effect-polymorphic map, run at i64, str and Score.
+# Structural record with an optional :note key, checked statically on map literals and updates.
+type ScoreRec = Annotated[dict[_AlSym, Any], "record \":note\"?: str, :pts i64, :tag str"]
+
+# Multi-parameter conversion trait resolved at compile time from argument and expected types.
+# Alien trait Convert: statically monomorphized, zero runtime dispatch.
+class Convert(Protocol[A, B]):
+    def convert(self, x: A) -> B: ...
+
+def convert_i64_str_convert(x: int) -> str:
+    return str(x)
+
+# Alien impl (Convert i64 str)
+class Convert_i64_str(Convert[int, str]):
+    convert = staticmethod(convert_i64_str_convert)
+
+def convert_score_str_convert(x: Score) -> str:
+    return (score_tag(x) + "=" + str(score_pts(x)))
+
+# Alien impl (Convert score str)
+class Convert_score_str(Convert[Score, str]):
+    convert = staticmethod(convert_score_str_convert)
+
+# Renders a ScoreRec structural record, including its optional :note when present.
+# local
+def format_rec(x: ScoreRec) -> str:
+    note = al_map_get_or(x, sym(":note"), "")
+    if al_equal(note, ""):
+        return (x.get(sym(":tag")) + ":" + str(x.get(sym(":pts"))))
+    else:
+        return (x.get(sym(":tag")) + ":" + str(x.get(sym(":pts"))) + "[" + note + "]")
+
+# Sequence trait with an associated element type Elem, avoiding extra type parameters on callers.
+# Alien trait Seq: statically monomorphized, zero runtime dispatch.
+class Seq(Protocol[C, Elem]):
+    def seq_head(self, xs: C) -> Elem | None: ...
+    def seq_len(self, xs: C) -> int: ...
+
+def seq_list_seq_head[A](xs: list[A]) -> A | None:
+    if (xs is None):
+        return None
+    else:
+        return head(xs)
+
+def seq_list_seq_len[A](xs: list[A]) -> int:
+    return al_len(xs)
+
+# Alien impl (Seq (list a))
+class Seq_list[A]:
+    seq_head = staticmethod(seq_list_seq_head)
+    seq_len = staticmethod(seq_list_seq_len)
+
+def seq_str_seq_head(xs: str) -> int | None:
+    if al_num_eq(al_len(xs), 0):
+        return None
+    else:
+        return al_at(xs, 0)
+
+def seq_str_seq_len(xs: str) -> int:
+    return al_len(xs)
+
+# Alien impl (Seq str)
+class Seq_str(Seq[str, int]):
+    seq_head = staticmethod(seq_str_seq_head)
+    seq_len = staticmethod(seq_str_seq_len)
+
+# Returns the leading element of any Seq container, falling back to default d when empty.
+def first_or[C, ElemC](__xar_w0: Seq[C, ElemC], xs: C, d: ElemC) -> ElemC:
+    h = __xar_w0.seq_head(xs)
+    if (h is None):
+        return d
+    else:
+        return h
+
+# Row-polymorphic updater that replaces :tag while preserving every other key of the caller's record.
+def with_tag(rec: Annotated[dict[Any, Any], "record :tag str open"], tag: str) -> Annotated[dict[Any, Any], "record :tag str open"]:
+    return map_put(rec, sym(":tag"), tag)
+
+# One generic sort, one generic clamp, an effect-polymorphic map, and the Wave-T15 demos.
 def main() -> list[str]:
     clamped_i64: list[int] = [clamp(42, 0, 10), clamp(-7, 0, 10), clamp(5, 0, 10)]
     clamped_str: list[str] = [clamp("pear", "fig", "kiwi"), clamp("ant", "fig", "kiwi")]
     clamped_score: list[Score] = [clamp(make_score("mu", 30), make_score("beta", 7), make_score("alpha", 12))]
-    step: Callable[[Score], Score] = double_pts
+    rec0: ScoreRec = {sym(":tag"): "omega", sym(":pts"): 42}
+    rec1: ScoreRec = with_tag(map_put(rec0, sym(":note"), "top"), "prime")
+    conv_n: str = Convert_i64_str.convert(42)
+    conv_s: str = Convert_score_str.convert(make_score("omega", 42))
+    lead: Score = first_or(Seq_list, merge_sort(roster()), make_score("none", 0))
+    lead_byte = first_or(Seq_str, "Alien", 0)
     return [
         render(merge_sort(nums())),
         render(merge_sort(fruits())),
@@ -268,6 +367,10 @@ def main() -> list[str]:
         render(clamped_i64),
         render(clamped_str),
         render(clamped_score),
-        render(map_sorted(step, roster()))
+        render(map_sorted(double_pts, roster())),
+        (conv_n + "/" + conv_s),
+        format_rec(rec1),
+        (show(lead) + "/" + str(Seq_list.seq_len(roster()))),
+        ("b0=" + str(lead_byte) + "/len=" + str(Seq_str.seq_len("Alien")))
     ]
 
