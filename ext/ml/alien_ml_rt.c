@@ -42,8 +42,8 @@
 
 #define RT_VULKAN_EXIT_UNAVAILABLE 4
 
-/* An automatic probe does not pick a software ICD (e.g. Lavapipe) over CPU
- * kernels. Explicit Vulkan sessions may use any supported implementation. */
+/* Automatic selection accepts only integrated or discrete GPUs.
+ * Virtual GPUs and software ICDs require explicit Vulkan selection. */
 static RtVulkanStatus rt_open_vulkan(RtState *st, bool automatic, char *err, size_t cap) {
 #ifdef ALIEN_ML_WITH_VULKAN
     RtVulkanCtx *ctx = NULL;
@@ -51,8 +51,7 @@ static RtVulkanStatus rt_open_vulkan(RtState *st, bool automatic, char *err, siz
     if (rc != RT_VULKAN_OK) return rc;
     RtVulkanInfo info;
     (void)rt_vulkan_info(ctx, &info);
-    if (automatic && (info.device_type < 1u || info.device_type > 3u)) {
-        /* Automatic selection accepts integrated, discrete and virtual GPUs, not CPU ICDs. */
+    if (automatic && (info.device_type != 1u && info.device_type != 2u)) {
         rt_vulkan_destroy(ctx);
         return RT_VULKAN_ERR_UNAVAILABLE;
     }
@@ -5151,7 +5150,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-#ifdef ALIEN_ML_WITH_VULKAN
+#if defined(ALIEN_ML_WITH_VULKAN) && !defined(__APPLE__)
     if (!cpu && !metal && !vulkan && !cuda && !device_set && !st->is_cuda && !st->deterministic)
         (void)rt_open_vulkan(st, true, errbuf, sizeof(errbuf));
 #endif
