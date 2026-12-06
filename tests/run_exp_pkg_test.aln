@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam] ...
 ;;;   (default: all)
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
@@ -4070,6 +4070,22 @@
         "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" (all-modes))
       (run-datalog-hostile-a64 repo-dir alien tmp-dir))))
 
+;; Checks strict compiles, exact unrounded oracles, and the bounded hostile corpus.
+(def run-slam ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((file "tests/exp_slam_test.aln") (flags (list "--strict-types" "--caps" "none"))
+         (review "tests/exp_slam_review_test.aln") (review-ok "SLAM_REVIEW_OK H1=PASS M2=PASS M3=PASS RMSE=PASS WHITEN=PASS")
+         (marker "SLAM_ORACLE_OK DIGEST=9483b7e1c98f55e622ed0dfe36105f0e28401167b641b285804e0f24b78bfc79"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir (list "slam_filter" "slam_graph" "slam"))
+      (run-modes repo-dir alien "exp.slam raw IEEE SHA-256 and independent numerical oracles" file flags marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.slam raw IEEE SHA-256" file (list "main") marker)
+      (run-modes repo-dir alien "exp.slam numerical review regressions" review flags review-ok (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.slam numerical review regressions" review (list "main") review-ok)
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.slam 50000 malformed/edge inputs"
+        "tests/exp_slam_edge_test.aln" flags (list "main") "SLAM_EDGE_OK trials=50000 raises=0 nonfinite_ok=0"
+        (vec 2097152 67108864 0 30) (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -4174,8 +4190,9 @@
          (t87 (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86))
          (t88 (if (or all-p (equal section "jsonschema")) (run-jsonschema repo-dir alien tmp-dir t87) t87))
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
-         (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89)))
-    (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf)))
+         (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89))
+         (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf)))
+    (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4491,7 +4508,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "ann" "ddg" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -4563,7 +4580,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
