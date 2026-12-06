@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -93,7 +93,7 @@ function xaGtypEffDefiniteP(ef) {
  * that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
  * effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
  * A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
- * re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+ * re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
  * what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
  * a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
  */
@@ -127,7 +127,8 @@ function xaGtypClaimPushG(name, args, pos, idx, subst, rem) {
 
 /**
  * Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
- * and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+ * parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+ * user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
  */
 function xaGtypEffClaimPolP(stk, subst, n) {
   if ((stk === null)) {
@@ -140,7 +141,7 @@ function xaGtypEffClaimPolP(stk, subst, n) {
     if ((n > (4n * xaGtypSizeLim()))) {
       return true;
     } else if ((pairp(t0) === null)) {
-      if ((al_truthy(pos) && stringp(t0) && al_truthy(xaGtypNomClaimP(t0, subst)))) {
+      if ((stringp(t0) && al_truthy(xaGtypNomPolClaimP(t0, pos, subst)))) {
         return true;
       } else {
         return xaGtypEffClaimPolP(rem, subst, (n + 1n));
@@ -158,14 +159,14 @@ function xaGtypEffClaimPolP(stk, subst, n) {
         return xaGtypEffClaimPolP(cons(cons(nth(2n, t0), pos), xaGtypClaimPushPol(nth(1n, t0), al_bool((!al_truthy(pos))), rem)), subst, (n + 1n));
       }
     } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
-      if ((al_truthy(pos) && al_truthy(xaGtypNomClaimP(t0, subst)))) {
+      if (al_truthy(xaGtypNomPolClaimP(t0, pos, subst))) {
         return true;
       } else {
         const lits = xaNthSafe(3n, t0);
         return xaGtypEffClaimPolP(xaGtypClaimPushG(nth(1n, t0), nth(2n, t0), pos, 0n, subst, (pairp(lits) ? xaGtypClaimPushPol(lits, pos, rem) : rem)), subst, (n + 1n));
       }
     } else if (al_equal(head(t0), "tp")) {
-      if ((al_truthy(pos) && al_truthy(xaGtypTpMarkedP(nth(1n, t0), subst)))) {
+      if (al_truthy((al_truthy(pos) ? xaGtypTpMarkedP(nth(1n, t0), subst) : xaGtypTpNmarkedP(nth(1n, t0), subst)))) {
         return true;
       } else {
         return xaGtypEffClaimPolP(rem, subst, (n + 1n));
@@ -308,14 +309,18 @@ function xaGtypEffEraseArgsBadP(name, mode, args, idx, subst) {
 
 /**
  * Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
- * contravariant definite effect claim.
+ * contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+ * (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
  */
 function xaGtypEffEraseBadP(t1, subst) {
   return (
     pairp(t1)
       ? (
         (al_equal(head(t1), "g") || al_equal(head(t1), "m"))
-          ? xaGtypEffEraseArgsBadP(nth(1n, t1), xaGtypInvMode(nth(1n, t1)), nth(2n, t1), 0n, subst)
+          ? al_or(
+            xaGtypEffEraseArgsBadP(nth(1n, t1), xaGtypInvMode(nth(1n, t1)), nth(2n, t1), 0n, subst),
+            () => xaGtypEraseNegP(t1, subst)
+          )
           : null
       )
       : null
@@ -404,7 +409,30 @@ function xaGtypClaimNomName(t0) {
  * `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
  */
 function xaGtypNomClaimP(t0, subst) {
-  const tbl = ((subst === null) ? null : subst.get(" ?eclaims"));
+  return xaGtypNomTblClaimP(t0, " ?eclaims", subst);
+}
+
+/**
+ * True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+ * an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+ * `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+ */
+function xaGtypNomNegclaimP(t0, subst) {
+  return xaGtypNomTblClaimP(t0, " ?enclaims", subst);
+}
+
+/** The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise. */
+function xaGtypNomPolClaimP(t0, pos, subst) {
+  if (al_truthy(pos)) {
+    return xaGtypNomClaimP(t0, subst);
+  } else {
+    return xaGtypNomNegclaimP(t0, subst);
+  }
+}
+
+/** True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`. */
+function xaGtypNomTblClaimP(t0, key, subst) {
+  const tbl = ((subst === null) ? null : subst.get(key));
   return (
     (!(tbl === null))
       ? (() => {
@@ -421,6 +449,15 @@ function xaGtypNomClaimP(t0, subst) {
  */
 function xaGtypTpMarkedP(nm, subst) {
   const ms = ((subst === null) ? null : subst.get(" ?efftp"));
+  return ((!(ms === null)) ? xaSbHasP(nm, ms) : null);
+}
+
+/**
+ * True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+ * a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+ */
+function xaGtypTpNmarkedP(nm, subst) {
+  const ms = ((subst === null) ? null : subst.get(" ?effntp"));
   return ((!(ms === null)) ? xaSbHasP(nm, ms) : null);
 }
 
@@ -666,31 +703,34 @@ function xaGtypWithTvarNoms(keys, st0) {
 }
 
 /**
- * `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
- * `" ?eclaims"` when one qualifies.
+ * `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+ * `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
  */
 function xaGtypWithClaimNoms(keys, st0) {
-  const tbl = xaGtypClaimNoms(keys, st0);
-  if ((tbl === null)) {
-    return st0;
+  const tbls = xaGtypClaimNoms(keys, st0);
+  const st1 = ((head(tbls) === null) ? st0 : mapPut(st0, " ?eclaims", head(tbls)));
+  if ((tail(tbls) === null)) {
+    return st1;
   } else {
-    return mapPut(st0, " ?eclaims", tbl);
+    return mapPut(st1, " ?enclaims", tail(tbls));
   }
 }
 
 /**
- * Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
- * ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
- * type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
- * or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+ * Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+ * struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+ * (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+ * `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+ * for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+ * to a joint fixpoint over the finite set of declarations.
  */
 function xaGtypClaimNoms(keys, st0) {
   const decls = xaGtypClaimDecls(keys, st0, null);
   const tvtbl = xaSbGetVal(" ?tvar", st0);
   if ((decls === null)) {
-    return null;
+    return cons(null, null);
   } else {
-    return xaGtypClaimFix(decls, null, tvtbl);
+    return xaGtypClaimFix(decls, null, null, tvtbl);
   }
 }
 
@@ -731,48 +771,71 @@ function xaGtypClaimTmap(tps, acc) {
 }
 
 /**
- * Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
- * it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
+ * Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+ * every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+ * that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+ * per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
  */
-function xaGtypClaimFix(decls, tbl, tvtbl) {
-  const r = xaGtypClaimPass(decls, tbl, tvtbl, null, null);
+function xaGtypClaimFix(decls, ptbl, ntbl, tvtbl) {
+  const r = xaGtypClaimPass(decls, ptbl, ntbl, tvtbl, null, null);
   if (al_truthy(nth(0n, r))) {
-    return xaGtypClaimFix(nth(2n, r), nth(1n, r), tvtbl);
+    return xaGtypClaimFix(nth(3n, r), nth(1n, r), nth(2n, r), tvtbl);
   } else {
-    return tbl;
+    return cons(ptbl, ntbl);
   }
 }
 
-/** One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`. */
-function xaGtypClaimPass(decls, tbl, tvtbl, moved, pend) {
+/** One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`. */
+function xaGtypClaimPass(decls, ptbl, ntbl, tvtbl, moved, pend) {
   if ((decls === null)) {
-    return [moved, tbl, pend];
+    return [moved, ptbl, ntbl, pend];
   } else {
     const d = head(decls);
-    const s0 = xaAvlPut(" ?eclaims", tbl, ((tvtbl === null) ? null : xaAvlPut(" ?tvar", tvtbl, null)));
-    if (al_truthy(xaGtypEffClaimP(tail(d), s0, 0n))) {
-      return xaGtypClaimPass(tail(decls), xaAvlPut(head(d), true, tbl), tvtbl, true, pend);
-    } else {
-      return xaGtypClaimPass(tail(decls), tbl, tvtbl, moved, cons(d, pend));
-    }
+    const nm = head(d);
+    const s0 = xaAvlPut(
+      " ?enclaims",
+      ntbl,
+      xaAvlPut(" ?eclaims", ptbl, ((tvtbl === null) ? null : xaAvlPut(" ?tvar", tvtbl, null)))
+    );
+    const p0 = al_bool((!(xaSbGetVal(nm, ptbl) === null)));
+    const n0 = al_bool((!(xaSbGetVal(nm, ntbl) === null)));
+    const p1 = (al_truthy(p0) ? p0 : xaGtypEffClaimP(tail(d), s0, 0n));
+    const n1 = (al_truthy(n0) ? n0 : xaGtypEffClaimPolP(xaGtypClaimPushPol(tail(d), null, null), s0, 0n));
+    const moved1 = (
+      al_truthy(moved)
+        ? moved
+        : al_or(
+          (al_truthy(p1) ? al_bool((!al_truthy(p0))) : null),
+          () => (al_truthy(n1) ? al_bool((!al_truthy(n0))) : null)
+        )
+    );
+    return xaGtypClaimPass(tail(decls), ((al_truthy(p1) && (!al_truthy(p0))) ? xaAvlPut(nm, true, ptbl) : ptbl), ((al_truthy(n1) && (!al_truthy(n0))) ? xaAvlPut(nm, true, ntbl) : ntbl), tvtbl, moved1, ((al_truthy(p1) && al_truthy(n1)) ? pend : cons(d, pend)));
   }
 }
 
 /**
  * Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
- * effect claim.
+ * effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
  */
-function xaGtypEffTpBound(tps, tmap, subst, acc) {
+function xaGtypEffTpBound(tps, tmap, subst, acc, neg) {
   if ((tps === null)) {
     return acc;
   } else {
     const hit = xaAvlGet(head(tps), tmap);
     const hot = (
       (!(hit === null))
-        ? ((!(tail(hit) === null)) ? xaGtypEffClaimP([tail(hit)], subst, 0n) : null)
+        ? (
+          (!(tail(hit) === null))
+            ? (
+              al_truthy(neg)
+                ? xaGtypEffClaimNegP(tail(hit), subst)
+                : xaGtypEffClaimP([tail(hit)], subst, 0n)
+            )
+            : null
+        )
         : null
     );
-    return xaGtypEffTpBound(tail(tps), tmap, subst, (al_truthy(hot) ? cons(head(tps), acc) : acc));
+    return xaGtypEffTpBound(tail(tps), tmap, subst, (al_truthy(hot) ? cons(head(tps), acc) : acc), neg);
   }
 }
 
@@ -947,18 +1010,27 @@ function xaGtypStrListInAvlP(tps, done) {
 /**
  * Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
  * claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
- * one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+ * one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+ * escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
  * (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
- * is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
- * (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
- * `state` has a budget.
+ * is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+ * marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+ * `w`, advanced by the re-check when `state` has a budget.
  */
-function xaGtypEffTpRecheck(fn, frec, ghit, tpavl, state, w) {
+function xaGtypEffTpRecheck(fn, frec, ghit, tpavl, neg, state, w) {
   const st0a = al_vec_ref(state, 3n);
   const funs = al_vec_ref(state, 1n);
   const grtbl = al_vec_ref(state, 5n);
   const wlim = al_vec_ref(state, 8n);
-  const st0 = xaSbPut(" ?efftp", tpavl, xaSbPut((" ?efftp-active:" + fn), tpavl, st0a));
+  const st0 = (
+    al_truthy(neg)
+      ? xaSbPut(
+        " ?efftp",
+        null,
+        xaSbPut(" ?effntp", tpavl, xaSbPut((" ?effntp-active:" + fn), tpavl, st0a))
+      )
+      : xaSbPut(" ?effntp", null, xaSbPut(" ?efftp", tpavl, xaSbPut((" ?efftp-active:" + fn), tpavl, st0a)))
+  );
   const rawps = head(ghit);
   const fntps = xaSbGetVal((" ?gfntp:" + fn), st0);
   const sktmap = xaGtypRetOnlyTmap(fn, rawps, st0, ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null)));
@@ -1000,10 +1072,11 @@ function xaGtypEffTpRecheck(fn, frec, ghit, tpavl, state, w) {
 /**
  * At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
  * (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
- * instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
- * body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
- * so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
- * work clock advanced in a sandbox.
+ * instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+ * negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+ * them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+ * compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+ * are inferred. Returns `dyn`, its work clock advanced in a sandbox.
  */
 function xaGtypEffTpChkCall(hn, tps, tmap, state, dyn) {
   if (((tps === null) || (!(al_vec_ref(state, 6n) === null)))) {
@@ -1015,25 +1088,39 @@ function xaGtypEffTpChkCall(hn, tps, tmap, state, dyn) {
     const bound = (
       (ghit === null)
         ? null
-        : xaGtypEffTpBound(xaGtypTpOutFilter(tps, ghit, grhit, null), tmap, head(dyn), null)
+        : xaGtypEffTpBound(xaGtypTpOutFilter(tps, ghit, grhit, null), tmap, head(dyn), null, null)
     );
+    const nbound = ((ghit === null) ? null : xaGtypEffTpBound(tps, tmap, head(dyn), null, true));
     const funs = al_vec_ref(state, 1n);
     const frec = ((funs === null) ? null : funs.get(hn));
-    if ((bound === null)) {
+    if (((bound === null) && (nbound === null))) {
       return dyn;
     } else if (((frec === null) || (nth(3n, frec) === null))) {
       throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": generic " + (hn + (" is defined in a separately compiled unit, so its body cannot be re-checked for the " + "effect-carrying instantiation of its type parameters; compile the units together"))))));
     } else {
-      const prev = xaSbGetVal((" ?efftp-active:" + hn), st0);
-      if (al_truthy(xaGtypStrListInAvlP(bound, prev))) {
+      return xaGtypEffTpRecheckIf(hn, frec, ghit, nbound, true, state, xaGtypEffTpRecheckIf(hn, frec, ghit, bound, null, state, dyn));
+    }
+  }
+}
+
+/**
+ * Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+ * as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+ * `dyn`, its work clock advanced in a sandbox.
+ */
+function xaGtypEffTpRecheckIf(hn, frec, ghit, bound, neg, state, dyn) {
+  if ((bound === null)) {
+    return dyn;
+  } else {
+    const prev = xaSbGetVal(((al_truthy(neg) ? " ?effntp-active:" : " ?efftp-active:") + hn), al_vec_ref(state, 3n));
+    if (al_truthy(xaGtypStrListInAvlP(bound, prev))) {
+      return dyn;
+    } else {
+      const w = xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), neg, state, tail(dyn));
+      if ((al_vec_ref(state, 8n) === null)) {
         return dyn;
       } else {
-        const w = xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), state, tail(dyn));
-        if ((al_vec_ref(state, 8n) === null)) {
-          return dyn;
-        } else {
-          return cons(head(dyn), w);
-        }
+        return cons(head(dyn), w);
       }
     }
   }
@@ -1594,7 +1681,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     } else if ((pairp(t1) && al_equal(head(t1), "h") && pairp(t2) && al_equal(head(t2), "h"))) {
       return xaGtypUnifyHH(t1, t2, rem, subst, n);
     } else if ((pairp(t1) && al_equal(head(t1), "h") && stringp(t2))) {
-      if (al_truthy(xaGtypHetCompatStrP(t1, t2))) {
+      if ((al_truthy(xaGtypHetCompatStrP(t1, t2)) && (xaGtypEffClaimNegP(t1, subst) === null))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -1606,7 +1693,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     } else if ((pairp(t1) && al_equal(head(t1), "g") && pairp(t2) && al_equal(head(t2), "h"))) {
       return xaGtypUnifyGH(t1, t2, rem, subst, n);
     } else if ((pairp(t1) && (al_equal(head(t1), "g") || al_equal(head(t1), "m")) && stringp(t2))) {
-      if (al_truthy(xaGtypGradualCompatP(t1, t2))) {
+      if ((al_truthy(xaGtypGradualCompatP(t1, t2)) && (xaGtypEraseNegP(t1, subst) === null))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -1727,7 +1814,8 @@ function xaGtypUnifyOrT2(t1, t2, rem, subst, n) {
 
 /**
  * `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
- * vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+ * vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+ * a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
  */
 // local
 function xaGtypUnifyStrs(t1, t2, rem, subst, n) {
@@ -1738,6 +1826,10 @@ function xaGtypUnifyStrs(t1, t2, rem, subst, n) {
   } else if (al_truthy(xaSymWidenOkP(t1, t2))) {
     return xaGtypUnifyLoopN(rem, subst, n);
   } else if ((al_equal(t1, "vec") && al_truthy(xaTypIsStructP(t2)) && al_truthy(xaGtypNomClaimP(t2, subst)))) {
+    return cons(null, subst);
+  } else if ((al_equal(t2, "vec") &&
+    al_truthy(xaTypIsStructP(t1)) &&
+    al_truthy(xaGtypNomNegclaimP(t1, subst)))) {
     return cons(null, subst);
   } else if (((al_truthy(xaTypIsStructP(t1)) && al_equal(t2, "vec")) ||
     (al_truthy(xaTypIsStructP(t2)) && al_equal(t1, "vec")) ||
@@ -2131,8 +2223,9 @@ function xaGtypOpenUvP(d) {
  * Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
  * sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
  * (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
- * effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
- * `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+ * effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+ * (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+ * never meet a binding.
  */
 function xaGtypInitDyn(st0, wlim, w) {
   const gid = ((wlim === null) ? 1n : w);
@@ -2140,14 +2233,18 @@ function xaGtypInitDyn(st0, wlim, w) {
     return cons(null, gid);
   } else {
     const cl = xaSbGetVal(" ?eclaims", st0);
+    const ncl = xaSbGetVal(" ?enclaims", st0);
     const tv = xaSbGetVal(" ?tvar", st0);
     const mk = xaSbGetVal(" ?efftp", st0);
+    const nmk = xaSbGetVal(" ?effntp", st0);
     const ec = xaSbGetVal(" ?effcov", st0);
-    const s1 = xaAvlPut(" ?st0", st0, null);
+    const s0 = xaAvlPut(" ?st0", st0, null);
+    const s1 = ((ncl === null) ? s0 : xaAvlPut(" ?enclaims", ncl, s0));
     const s2 = ((cl === null) ? s1 : xaAvlPut(" ?eclaims", cl, s1));
     const s3 = ((tv === null) ? s2 : xaAvlPut(" ?tvar", tv, s2));
     const s4 = ((ec === null) ? s3 : xaAvlPut(" ?effcov", ec, s3));
-    return cons(((mk === null) ? s4 : xaAvlPut(" ?efftp", mk, s4)), gid);
+    const s5 = ((nmk === null) ? s4 : xaAvlPut(" ?effntp", nmk, s4));
+    return cons(((mk === null) ? s5 : xaAvlPut(" ?efftp", mk, s5)), gid);
   }
 }
 

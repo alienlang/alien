@@ -11808,7 +11808,6 @@ func xaAirRtW1dF32DotScalar() any {
 
 // Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 // canonical order (x86-64 form).
-// local
 func xaAirRtW1dF32RedX64(lo any, hi any, dst any) any {
 	return []any{
 		alSym("let*"),
@@ -12645,6 +12644,7 @@ func xaAirRtW1dF32Dots() any {
 			[]any{
 				alSym("impl"),
 				xaAirRtW1dF32DotsX64(),
+				xaAirRtW1dF32DotsWin(),
 				xaAirRtW1dF32DotsA64(),
 				[]any{
 					alSym("portable"),

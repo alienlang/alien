@@ -60,9 +60,9 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
     elif ((d1 is None) or (d2 is None)):
         return xa_gtyp_join_cont(xa_gtyp_join_any_claim(d1, d2, subst), kstk, dyn, n1, strict_p)
     elif al_equal(d1, "nil"):
-        return xa_gtyp_join_cont(xa_gtyp_join_nil_with(d2, strict_p), kstk, dyn, n1, strict_p)
+        return xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(d2, strict_p), d1, d2, subst), kstk, dyn, n1, strict_p)
     elif al_equal(d2, "nil"):
-        return xa_gtyp_join_cont(xa_gtyp_join_nil_with(d1, strict_p), kstk, dyn, n1, strict_p)
+        return xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_nil_with(d1, strict_p), d1, d2, subst), kstk, dyn, n1, strict_p)
     elif (pairp(d1) and al_equal(head(d1), "?") and pairp(d2) and al_equal(head(d2), "?")):
         return xa_gtyp_join_eval(nth(1, d1), nth(1, d2), cons([4, (xa_nth_safe(2, d2) if al_truthy(xa_nth_safe(2, d1)) else None)], kstk), dyn, n1, strict_p)
     elif (pairp(d1) and al_equal(head(d1), "?")):
@@ -99,7 +99,7 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
     elif (al_truthy(xa_gtyp_vn_p(d1)) or al_truthy(xa_gtyp_vn_p(d2))):
         return xa_gtyp_join_cont(xa_gtyp_join_vn(d1, d2, subst), kstk, dyn, n1, strict_p)
     elif (stringp(d1) and stringp(d2)):
-        return xa_gtyp_join_cont(xa_gtyp_join_strs(d1, d2), kstk, dyn, n1, strict_p)
+        return xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_strs(d1, d2), d1, d2, subst), kstk, dyn, n1, strict_p)
     elif (pairp(d1) and pairp(d2) and al_equal(head(d1), "tp") and al_equal(head(d2), "tp")):
         return xa_gtyp_join_cont(xa_gtyp_join_tp_tp(d1, d2), kstk, dyn, n1, strict_p)
     elif ((al_truthy(xa_gtyp_vec_tp_p(d1)) and al_truthy(xa_gtyp_vec_any_p(d2, subst))) or
@@ -149,7 +149,7 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
         elif al_truthy(xa_gtyp_subst_strict_p(subst)):
             raise RuntimeError(("Strict type error: branches join function types " + (xa_gtyp_fmt_eval(d1, subst, None) + (" and " + (xa_gtyp_fmt_eval(d2, subst, None) + " whose parameter types admit no common argument")))))
         else:
-            return xa_gtyp_join_cont("fn", kstk, dyn, n1, strict_p)
+            return xa_gtyp_join_cont(xa_gtyp_join_keep_neg("fn", d1, d2, subst), kstk, dyn, n1, strict_p)
     elif (stringp(d2) and
         pairp(d1) and
         (al_equal(head(d1), "g") or al_equal(head(d1), "m")) and
@@ -201,7 +201,7 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
         return xa_gtyp_join_eval(head(l1), head(l2), cons([5, None, tail(l1), tail(l2)], kstk), dyn, n1, strict_p)
     else:
         jr = xa_gtyp_join_eval_fallback(d1, d2, dyn)
-        return xa_gtyp_join_cont(head(jr), kstk, tail(jr), n1, strict_p)
+        return xa_gtyp_join_cont(xa_gtyp_join_keep_neg(head(jr), d1, d2, subst), kstk, tail(jr), n1, strict_p)
 
 # Join arm for two bare type names: numeric lattice, pair/list -> list, vec/struct -> vec, else nil.
 # local
@@ -292,13 +292,15 @@ def xa_gtyp_join_cont(val, kstk, dyn, n, strict_p):
         else:
             return xa_gtyp_join_cont(xa_gtyp_mk_opt_k(val, nth(1, fr)), rem, dyn, n, strict_p)
 
-# Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches.
+# Joins two branch types during generic inference: ignores `"__err__"`, unifies UVs, and widens gradual mismatches,
+# except that a side owing a negative effect obligation keeps it (`xa-gtyp-join-top-keep-neg`).
 def xa_gtyp_join2(t1, t2, dyn):
-    return xa_gtyp_join_eval(t1, t2, None, dyn, 0, None)
+    return xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn, 0, None))
 
-# Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`).
+# Joins two branch types with explicit strictness flag `strict-p` (`t` promotes `"nil"` + `T` to `(? T)`), keeping a
+# negative effect obligation as `xa-gtyp-join2` does.
 def xa_gtyp_join2_strict(t1, t2, dyn, strict_p):
-    return xa_gtyp_join_eval(t1, t2, None, dyn, 0, strict_p)
+    return xa_gtyp_join_top_keep_neg(t1, t2, xa_gtyp_join_eval(t1, t2, None, dyn, 0, strict_p))
 
 # Rebinds a local and replaces its variant/alias facts while advancing the binding version.
 def xa_gtyp_env_rebind(vn, tp, alias, env):
@@ -2123,7 +2125,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
     elif (pairp(t0) and al_equal(head(t0), "h")):
         if (al_equal(nth(1, t0), "vec") or (al_equal(hn, "at") and al_equal(nth(1, t0), "list"))):
             dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
-            return cons(None, dyn1)
+            return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, cons(None, dyn1))
         else:
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected vec, got " + xa_gtyp_fmt_eval(t0, head(dyn), None)))))))
     elif (al_equal(hn, "at") and al_equal(t0, "nil")):
@@ -2172,12 +2174,12 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
             if ((not (tm is None)) and (nth(3, tm) is None) and (idx <= xa_list_len(nth(2, tm)))):
                 return cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
             else:
-                return cons(xa_gtyp_norm_base(xa_typ_st_field(t0, idx, st0)), dyn1)
+                return xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1)
         else:
-            return xa_gtyp_eval_vecref_prim(t0, dyn1)
+            return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
     else:
         dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
-        return xa_gtyp_eval_vecref_prim(t0, dyn1)
+        return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
 
 # Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
 # `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also

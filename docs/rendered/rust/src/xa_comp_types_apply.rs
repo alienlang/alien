@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,12 +14,18 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 
+/// Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+/// its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+pub fn xa_gtyp_eval_ho_bi(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
+    xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn_))
+}
+
 /// Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 /// `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 /// `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 /// effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 /// its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-pub fn xa_gtyp_eval_ho_bi(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
+pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if ((hn == "funcall") && pairp(arg_vals)) {
         let _sl0 = if pairp(args_orig) {
             xa_gtyp_chk_strict_lam_args(vec![head(args_orig)], None, state, dyn_)
@@ -1022,14 +1028,14 @@ fn xa_gtyp_apcv_plain(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: V
     } else {
         true
     };
-    let dyn1 = (if (al_truthy(&(hasf)) && (argc == par) && (fnent.is_none() || (al_at(fnent, 4)).is_none())) { {
+    let dyn1 = (if al_truthy(&(xa_gtyp_gen_pred_call_p(hn, argc, state))) { dyn_ } else { (if (al_truthy(&(hasf)) && (argc == par) && (fnent.is_none() || (al_at(fnent, 4)).is_none())) { {
         let la = if (fnent.is_none() || al_truthy(&(al_at(fnent, 3)))) {
             xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn_, None)
         } else {
             cons(arg_vals, dyn_)
         };
         xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
-    } } else { (if (hasf.is_none() || (argc == par)) { xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_) } else { dyn_ }) });
+    } } else { (if (hasf.is_none() || (argc == par)) { xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_) } else { dyn_ }) }) });
     if al_truthy(&(xa_gtyp_widened_p(grhit))) {
         cons(None, dyn1)
     } else if (!grhit.is_none()) {

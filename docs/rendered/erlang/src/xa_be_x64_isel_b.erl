@@ -2651,8 +2651,9 @@ xa_be_x64_v_fast_fma(Args, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
     end.
 
 %% Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
-%% vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
-%% in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+%% vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+%% destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+%% pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
 xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
     Vi = xa_be_x64_vec_info(D0Ty),
     Ety = al_nth(0, Vi),
@@ -2673,40 +2674,38 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
             end;
             false -> case ((Tb =:= 32) andalso ((Ety =:= "f64") orelse (Ety =:= "f32"))) of
                 true -> Sx = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
-                case (Sx < 0) of
-                    true -> nil;
-                    false ->
-                        xa_be_x64_emit(
-                            [
-                                case (Ety =:= "f64") of
-                                    true -> 165;
-                                    false -> 166
-                                end,
-                                Dx,
-                                Sx
-                            ],
-                            St
-                        )
+                Opc = case (Ety =:= "f64") of
+                    true -> 165;
+                    false -> 166
+                end,
+                case (Sx >= 0) of
+                    true -> xa_be_x64_emit([Opc, Dx, Sx], St);
+                    false -> case (Tag =:= var) of
+                        true -> _Th1 = St,
+                        _Th2 = xa_be_x64_load_op_xmm(SrcOp, Dx, LocMap, Vmap, Fr, nil, _Th1),
+                        xa_be_x64_emit([Opc, Dx, Dx], _Th2);
+                        false -> nil
+                    end
                 end;
                 false -> case ((Tb =:= 32) andalso (Ety =:= "i8")) of
                     true -> Sg = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
                     case (Sg < 0) of
                         true -> nil;
                         false ->
-                            _Th1 = St,
-                            _Th2 = xa_be_x64_emit([79, Dx, Sg], _Th1),
-                            xa_be_x64_emit([133, Dx, Dx], _Th2)
+                            _Th1_1 = St,
+                            _Th2_1 = xa_be_x64_emit([79, Dx, Sg], _Th1_1),
+                            xa_be_x64_emit([133, Dx, Dx], _Th2_1)
                     end;
                     false -> case ((Tb =:= 32) andalso (Ety =:= "i32")) of
                         true -> Sg_1 = xa_be_x64_sel_op_gpr(SrcOp, LocMap, Vmap, Fr),
                         case (Sg_1 >= 0) of
-                            true -> _Th1_1 = St,
-                            _Th2_1 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_1),
-                            xa_be_x64_emit([166, Dx, Dx], _Th2_1);
+                            true -> _Th1_2 = St,
+                            _Th2_2 = xa_be_x64_emit([79, Dx, Sg_1], _Th1_2),
+                            xa_be_x64_emit([166, Dx, Dx], _Th2_2);
                             false -> case ((Tag =:= var) orelse (Tag =:= 'imm-i')) of
-                                true -> _Th1_2 = St,
-                                _Th2_2 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_2),
-                                _Th3 = xa_be_x64_emit([79, Dx, 11], _Th2_2),
+                                true -> _Th1_3 = St,
+                                _Th2_3 = xa_be_x64_load_op_gpr(SrcOp, 11, LocMap, Vmap, Fr, nil, nil, _Th1_3),
+                                _Th3 = xa_be_x64_emit([79, Dx, 11], _Th2_3),
                                 xa_be_x64_emit([166, Dx, Dx], _Th3);
                                 false -> nil
                             end
@@ -2716,9 +2715,9 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                             case (Sg_2 < 0) of
                                 true -> nil;
                                 false ->
-                                    _Th1_3 = St,
-                                    _Th2_3 = xa_be_x64_emit([1, 11, Sg_2], _Th1_3),
-                                    _Th3_1 = xa_be_x64_emit([31, 11, 255], _Th2_3),
+                                    _Th1_4 = St,
+                                    _Th2_4 = xa_be_x64_emit([1, 11, Sg_2], _Th1_4),
+                                    _Th3_1 = xa_be_x64_emit([31, 11, 255], _Th2_4),
                                     _Th4 = xa_be_x64_emit([77, 11, 11, 16843009], _Th3_1),
                                     _Th5 = xa_be_x64_emit([79, Dx, 11], _Th4),
                                     xa_be_x64_emit([155, Dx, Dx, 0], _Th5)
@@ -2729,9 +2728,9 @@ xa_be_x64_v_fast_broadcast(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
                                     true -> nil;
                                     false -> case (Sx_1 =:= Dx) of
                                         true -> xa_be_x64_emit([101, Dx, Dx], St);
-                                        false -> _Th1_4 = St,
-                                        _Th2_4 = xa_be_x64_emit([152, Dx, Sx_1], _Th1_4),
-                                        xa_be_x64_emit([101, Dx, Dx], _Th2_4)
+                                        false -> _Th1_5 = St,
+                                        _Th2_5 = xa_be_x64_emit([152, Dx, Sx_1], _Th1_5),
+                                        xa_be_x64_emit([101, Dx, Dx], _Th2_5)
                                     end
                                 end;
                                 false -> case ((Tb =:= 16) andalso (Ety =:= "f32")) of

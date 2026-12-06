@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; bytes-skip-ws and bytes-scan-atom against byte-loop references on pseudo-random strings built from whitespace runs
+;; (9 10 13 32), atom runs (letters, digits and the high bytes the SIMD classifier folds in) and single delimiters
+;; (34 39 40 41 44 59 96), runs long enough to reach the 32-byte kernels and their overlapping tail blocks, from
+;; every start index.
+(def ws-set () (list 32 9 10 13 32 32))
+
+(def atom-set () (list 97 98 122 48 57 128 200 255 58 35 95 65))
+
+(def delim-set () (list 34 39 40 41 44 59 96))
+
+(def lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Prepends n bytes drawn from set (of length k) to acc, as (bytes . next-seed).
+(def gen-run ((n i64) (set (list i64)) (k i64) (x i64) (acc list)) -> pair
+  (if (fx= n 0)
+    (cons acc x)
+    (let ((x2 (lcg x)))
+      (gen-run (fx- n 1) set k x2 (cons (bytes-byte (nth (mod (fxshr x2 7) k) set)) acc)))))
+
+;; Prepends segments until at least n bytes were produced: a whitespace run, an atom run or one delimiter.
+(def gen-segs ((n i64) (x i64) (acc list) (m i64)) -> pair
+  (if (fx>= m n)
+    (cons acc x)
+    (let* ((x1 (lcg x))
+           (kind (mod (fxshr x1 9) 3))
+           (rl (mod (fxshr x1 13) 70))
+           (r (cond
+                ((fx= kind 0) (gen-run rl (ws-set) 6 x1 acc))
+                ((fx= kind 1) (gen-run rl (atom-set) 12 x1 acc))
+                (t (gen-run 1 (delim-set) 7 x1 acc))))
+           (added (if (fx= kind 2) 1 rl)))
+      (gen-segs n (cdr r) (car r) (fx+ m added)))))
+
+(def ws-p ((b i64)) -> bool (or (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 32)))
+
+(def delim-p ((b i64)) -> bool
+  (or (ws-p b) (fx= b 34) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+(def ref-skip ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (ws-p (byte s i))) (ref-skip s (fx+ i 1)) i))
+
+(def ref-atom ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (not (delim-p (byte s i)))) (ref-atom s (fx+ i 1)) i))
+
+;; Mismatch count over every start index of s.
+(def check-all ((s str) (i i64) (bad i64)) -> i64
+  (if (fx> i (len s))
+    bad
+    (check-all s (fx+ i 1)
+      (fx+ bad (fx+ (if (fx= (bytes-skip-ws s i) (ref-skip s i)) 0 1)
+                    (if (fx= (bytes-scan-atom s i) (ref-atom s i)) 0 1))))))
+
+;; Checks k strings of at least (k mod 240) bytes and returns (strings bytes mismatches).
+(def run ((k i64) (n i64) (x i64) (nbytes i64) (bad i64)) -> (list i64)
+  (if (fx= k n)
+    (list k nbytes bad)
+    (let* ((g (gen-segs (mod k 240) x nil 0))
+           (s (bytes-concat (car g))))
+      (run (fx+ k 1) n (cdr g) (fx+ nbytes (len s)) (fx+ bad (check-all s 0 0))))))
+
+(def main () -> (list i64) (run 0 300 20261206 0 0))
