@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -418,14 +418,60 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
     } else if (!so.is_none()) {
         (xct_viol(c1, concat(xcb_where(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
     } else {
-        (xct_rg_write_loop(
+        let ids = xct_base_ids(base);
+        let unk = xav_list_any_p(
+            (|id: String| -> bool {
+                (id == "unk")
+            }),
+            ids
+        );
+        let c2 = xct_rg_write_loop(
             c1,
-            xct_base_ids(base),
+            ids,
             xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
             xct_store_taint(c1, v),
             (if (w == 8) { xct_fx(v) } else { None })
-        ), st)
+        );
+        if al_truthy(&(unk)) {
+            xcb_unk_store(c2, st, v)
+        } else {
+            (c2, st)
+        }
     }
+}
+
+/// A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
+/// any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
+/// "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+pub fn xcb_unk_store(c: XaiCfgMap, st: Val, v: Val) -> Val {
+    let s = xct_store_taint(c, v);
+    let d = xct_mk(
+        s,
+        0,
+        0,
+        None,
+        None,
+        (if ((!xct_rs(v).is_none()) || (!xct_so(v).is_none())) { xct_unk_rs() } else { None }),
+        None
+    );
+    let st2 = xcb_taint_slots(st, d);
+    let c2 = if (al_truthy(&(s)) && (!al_truthy(&(c.get("unkst"))))) {
+        map_put(map_put(c, "unkst", true), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
+    } else {
+        c
+    };
+    (c2, st2)
+}
+
+/// Join d into every tracked stack slot of st.
+pub fn xcb_taint_slots(st: Val, d: Val) -> Val {
+    xav_list_fold(
+        (|acc, a: i64| {
+            xcb_set_slot(acc, a, xct_join(xcb_slot(acc, a), d))
+        }),
+        st,
+        map_keys(al_at(st, 2))
+    )
 }
 
 /// Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
@@ -463,6 +509,16 @@ pub fn xcb_fresh(idx: i64) -> String {
     concat("v", idx.to_string())
 }
 
+/// Exact stack offset of a stack pointer a plus immediate k (any sign or magnitude), which the 16-bit known-bits
+/// domain alone cannot track; r is returned unchanged when a is not a stack pointer.
+pub fn xcb_so_imm(r: Val, a: Val, k: i64) -> Val {
+    if xct_so(a).is_none() {
+        r
+    } else {
+        xct_with_rs(r, xct_rs(a), al_wrap((xct_so(a) + k)))
+    }
+}
+
 /// Register-register / register-immediate ALU op result and flags source: (values av src).
 pub fn xcb_alu(op: i64, a: Val, b: Val) -> Val {
     if ((op == 23) || (op == 11)) {
@@ -496,7 +552,8 @@ pub fn xcb_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     if (al_truthy(&(same)) && ((op == 27) || (op == 24))) {
         (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, vec!["eq"]), 0, None)
     } else {
-        let (r, src) = xcb_alu(op, a, b);
+        let (r0, src) = xcb_alu(op, a, b);
+        let r = (if (op == 11) { xcb_so_imm(r0, a, nth(2, ins)) } else { (if (op == 12) { xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) } else { r0 }) });
         let st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), al_or(xct_s(a), || xct_s(b)), src);
         (c, st2, 0, None)
     }
@@ -620,7 +677,8 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             None
         }, None), 0, None)
     } else if (op == 14) {
-        (c, xcb_set_vn(st, nth(1, ins), xct_addsub(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)), None), xcb_fresh(idx)), 0, None)
+        let a = xcb_reg(st, nth(2, ins));
+        (c, xcb_set_vn(st, nth(1, ins), xcb_so_imm(xct_addsub(a, xct_const(nth(3, ins)), None), a, nth(3, ins)), xcb_fresh(idx)), 0, None)
     } else if (op == 148) {
         let ixv0 = xct_shl_k(xcb_reg(st, nth(3, ins)), nth(4, ins));
         let ixv = (if al_truthy(&(xcb_idx_nn_p(st, nth(3, ins)))) { xct_with_nn(ixv0) } else { ixv0 });
@@ -1065,7 +1123,17 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
     } else {
         let back = xcb_rebase(al_at(ex, 0), entry_off, (if al_truthy(&(tail_p)) { None } else { xcb_sp(st) }));
         let regs = (if al_truthy(&(tail_p)) { back } else { map_put(back, 4, xcb_reg(st, 4)) });
-        (c2, vec![regs, vec![true, None, None], al_at(st, 2), HashMap::new()])
+        (c2, xcb_after_call(c2, vec![regs, vec![true, None, None], al_at(st, 2), HashMap::new()]))
+    }
+}
+
+/// Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
+/// slot may have been overwritten with secret data.
+pub fn xcb_after_call(c: XaiCfgMap, st: Val) -> Val {
+    if al_truthy(&(c.get("unkst"))) {
+        xcb_taint_slots(st, xct_sec())
+    } else {
+        st
     }
 }
 
@@ -1393,9 +1461,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         vec![7, 8, 21, 59, 60]
     ))) {
         xcb_step_jmp(c, st, ins, idx)
-    } else if (op == 75) {
-        (c, st, 3, None)
-    } else if (op == 105) {
+    } else if ((op == 75) || (op == 105)) {
         (c, st, 0, None)
     } else if al_truthy(&(xcb_simd_op_p(op))) {
         xcb_step_simd(c, st, ins, idx)
