@@ -3071,6 +3071,43 @@ static Val map_keys_list(VM *vm, ObjMap *m) {
     return res;
 }
 
+/* (map-merge m1 m2): m1 with every entry of m2 put over it (m2 wins), read straight from m2's HAMT leaves like the
+   native rt_b_map_merge. Builtins run between GC safepoints, so the maps built here need no rooting. */
+static Val map_merge_val(VM *vm, Val acc, ObjMap *m2) {
+    Val sbuf[64];
+    Val *stk = sbuf;
+    size_t top = 0, cap = 64;
+    CompCleanup cc_stk;
+    vm_cleanup_push(vm, &cc_stk, NULL);
+    stk[top++] = m2->root;
+    while (top > 0) {
+        Val node = stk[--top];
+        ObjHdr *o = as_obj(node);
+        if (o->kind == OBJ_HLEAF) {
+            ObjHLeaf *lf = (ObjHLeaf *)o;
+            for (uint32_t i = 0; i < lf->count; i++) {
+                acc = map_put_val(vm, (ObjMap *)as_obj(acc), lf->kv[i * 2u], lf->kv[i * 2u + 1u]);
+            }
+        } else {
+            ObjHBranch *br = (ObjHBranch *)o;
+            int n = __builtin_popcount(br->bitmap);
+            if (top + (size_t)n > cap) {
+                size_t nc = cap * 2u;
+                while (nc < top + (size_t)n) nc *= 2u;
+                Val *ns = xmalloc(nc * sizeof(Val));
+                memcpy(ns, stk, top * sizeof(Val));
+                if (stk != sbuf) free(stk);
+                stk = ns; cap = nc;
+                cc_stk.ptr = stk;
+            }
+            for (int i = n - 1; i >= 0; i--) stk[top++] = br->children[i];
+        }
+    }
+    vm_cleanup_pop(vm, &cc_stk);
+    if (stk != sbuf) free(stk);
+    return acc;
+}
+
 static Val format_program_val(VM *vm, Val forms) {
     StrBuf sb;
     sb_init(&sb);
@@ -3478,7 +3515,7 @@ typedef enum {
     B_FUNCALL, B_APPLY, B_FORCE, B_FUTUREP, B_PMAP, B_PMAP_VEC, B_PFOLD,
     B_READ_FILE, B_MMAP_FILE, B_WRITE_FILE, B_READ_LINE, B_CLI_ARGS,
     B_FORMAT_SEXP, B_FORMAT_PROGRAM, B_PRINT, B_PRINT_ERR, B_XA_TRY, B_XA_JIT_SANDBOX, B_ERROR,
-    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT,
+    B_LEN, B_AT, B_PUT, B_STR, B_SYM, B_INT, B_MAP_MERGE,
     B_COUNT
 } BuiltinId;
 
@@ -7411,6 +7448,14 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     case B_MAP_KEYS:
         if (argc != 1) vm_errorf(vm, "map-keys expects 1 arg");
         return map_keys_list(vm, expect_map(vm, a[0], "map-keys"));
+    case B_MAP_MERGE: {
+        if (argc != 2) vm_errorf(vm, "map-merge expects 2 args");
+        ObjMap *m1 = expect_map(vm, a[0], "map-merge");
+        ObjMap *m2 = expect_map(vm, a[1], "map-merge");
+        if (is_nil(m1->root) || m1->len == 0) return a[1];
+        if (is_nil(m2->root) || m2->len == 0) return a[0];
+        return map_merge_val(vm, a[0], m2);
+    }
     case B_MAPP:
         if (argc != 1) vm_errorf(vm, "mapp expects 1 arg");
         return is_obj_kind(a[0], OBJ_MAP) ? T : VAL_NIL;
@@ -9928,6 +9973,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     reg_builtin(vm, "map-del", B_MAP_DEL);
     reg_builtin(vm, "map-len", B_MAP_LEN);
     reg_builtin(vm, "map-keys", B_MAP_KEYS);
+    reg_builtin(vm, "map-merge", B_MAP_MERGE);
     reg_builtin(vm, "mapp", B_MAPP);
     reg_builtin(vm, "map", B_MAP);
     reg_builtin(vm, "fx+", B_FX_ADD);

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 123 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
+-export([xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_lit_list_len/3, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_wd/2, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_elem_next/8, xa_gtyp_quote_cont_elem/4, xa_gtyp_quote_join_elem/9, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4]).
 
 %% Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 %% preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
@@ -3315,57 +3315,58 @@ xa_gtyp_quote_add_hds(Val, Subst, Hds, Hn) ->
             end
     end.
 
-%% One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
-xa_gtyp_quote_join1(Acc, Hasany, Val, Dyn) ->
+%% Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined.
+xa_gtyp_quote_wd(Val, Subst) ->
+    xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(Val, Subst))).
+
+%% One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+%% `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+xa_gtyp_quote_join1(Acc, Hasany, D2, Dyn) ->
     Subst = al_car(Dyn),
-    D2 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(Val, Subst))),
     case (Acc =:= init) of
         true -> [D2, (D2 =:= nil orelse D2 =:= []), Dyn];
-        false -> case (Acc =:= "__het__") of
-            true -> ["__het__", Hasany, Dyn];
-            false -> case (D2 =:= "__err__") of
-                true -> [Acc, Hasany, Dyn];
-                false -> case (Acc =:= "__err__") of
-                    true -> [D2, Hasany, Dyn];
-                    false -> case (D2 =:= nil orelse D2 =:= []) of
-                        true -> [Acc, true, Dyn];
-                        false -> case (Acc =:= nil orelse Acc =:= []) of
-                            true -> [D2, true, Dyn];
-                            false -> D1 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(Acc, Subst))),
-                            case ((D1 =:= "nil") andalso (D2 =:= "nil")) of
-                                true -> ["nil", Hasany, Dyn];
-                                false -> case (D1 =:= "nil") of
-                                    true -> [xa_gtyp_mk_opt_k(D2, true), Hasany, Dyn];
-                                    false -> case (D2 =:= "nil") of
-                                        true -> [xa_gtyp_mk_opt_k(D1, true), Hasany, Dyn];
-                                        false -> case ((((is_list(D1) andalso D1 =/= []) andalso (al_car(D1) =:= "uv")) orelse
-                                                ((is_list(D2) andalso D2 =/= []) andalso (al_car(D2) =:= "uv"))) andalso
-                                            (not (D1 =:= D2))) of
-                                            true -> [D1, true, Dyn];
-                                            false -> case (D1 =:= D2) of
-                                                true -> [D1, Hasany, Dyn];
-                                                false -> Ur = xa_gtyp_unify_one(D1, D2, Dyn),
-                                                case al_truthy(al_car(Ur)) of
-                                                    true ->
-                                                        Dyn1 = al_cdr(Ur),
-                                                        [xa_gtyp_resolve_eval(D2, al_car(Dyn1), nil), Hasany, Dyn1];
-                                                    false ->
-                                                        Ur2 = xa_gtyp_unify_one(D2, D1, Dyn),
-                                                        case al_truthy(al_car(Ur2)) of
-                                                            true -> Dyn1_1 = al_cdr(Ur2),
-                                                            [xa_gtyp_resolve_eval(D1, al_car(Dyn1_1), nil), Hasany, Dyn1_1];
-                                                            false -> case (al_truthy(xa_gtyp_is_list_like_p(D1)) andalso al_truthy(xa_gtyp_is_list_like_p(D2))) of
-                                                                true -> ["list", Hasany, Dyn];
-                                                                false -> case (al_truthy(xa_gtyp_is_vec_like_p(D1)) andalso al_truthy(xa_gtyp_is_vec_like_p(D2))) of
-                                                                    true -> ["vec", Hasany, Dyn];
-                                                                    false -> case (al_truthy(xa_gtyp_typed_pids_p(D1)) andalso al_truthy(xa_gtyp_typed_pids_p(D2))) of
-                                                                        true -> [xa_gtyp_mk_or([D1, D2]), Hasany, Dyn];
-                                                                        false -> ["__het__", Hasany, Dyn]
-                                                                    end
+        false -> case (D2 =:= "__err__") of
+            true -> [Acc, Hasany, Dyn];
+            false -> case (Acc =:= "__err__") of
+                true -> [D2, Hasany, Dyn];
+                false -> case (D2 =:= nil orelse D2 =:= []) of
+                    true -> [Acc, true, Dyn];
+                    false -> case (Acc =:= nil orelse Acc =:= []) of
+                        true -> [D2, true, Dyn];
+                        false -> D1 = xa_gtyp_quote_wd(Acc, Subst),
+                        case ((D1 =:= "nil") andalso (D2 =:= "nil")) of
+                            true -> ["nil", Hasany, Dyn];
+                            false -> case (D1 =:= "nil") of
+                                true -> [xa_gtyp_mk_opt_k(D2, true), Hasany, Dyn];
+                                false -> case (D2 =:= "nil") of
+                                    true -> [xa_gtyp_mk_opt_k(D1, true), Hasany, Dyn];
+                                    false -> case ((((is_list(D1) andalso D1 =/= []) andalso (al_car(D1) =:= "uv")) orelse
+                                            ((is_list(D2) andalso D2 =/= []) andalso (al_car(D2) =:= "uv"))) andalso
+                                        (not (D1 =:= D2))) of
+                                        true -> [D1, true, Dyn];
+                                        false -> case (D1 =:= D2) of
+                                            true -> [D1, Hasany, Dyn];
+                                            false -> Ur = xa_gtyp_unify_one(D1, D2, Dyn),
+                                            case al_truthy(al_car(Ur)) of
+                                                true ->
+                                                    Dyn1 = al_cdr(Ur),
+                                                    [xa_gtyp_resolve_eval(D2, al_car(Dyn1), nil), Hasany, Dyn1];
+                                                false ->
+                                                    Ur2 = xa_gtyp_unify_one(D2, D1, Dyn),
+                                                    case al_truthy(al_car(Ur2)) of
+                                                        true -> Dyn1_1 = al_cdr(Ur2),
+                                                        [xa_gtyp_resolve_eval(D1, al_car(Dyn1_1), nil), Hasany, Dyn1_1];
+                                                        false -> case (al_truthy(xa_gtyp_is_list_like_p(D1)) andalso al_truthy(xa_gtyp_is_list_like_p(D2))) of
+                                                            true -> ["list", Hasany, Dyn];
+                                                            false -> case (al_truthy(xa_gtyp_is_vec_like_p(D1)) andalso al_truthy(xa_gtyp_is_vec_like_p(D2))) of
+                                                                true -> ["vec", Hasany, Dyn];
+                                                                false -> case (al_truthy(xa_gtyp_typed_pids_p(D1)) andalso al_truthy(xa_gtyp_typed_pids_p(D2))) of
+                                                                    true -> [xa_gtyp_mk_or([D1, D2]), Hasany, Dyn];
+                                                                    false -> ["__het__", Hasany, Dyn]
                                                                 end
                                                             end
                                                         end
-                                                end
+                                                    end
                                             end
                                         end
                                     end
@@ -3406,7 +3407,7 @@ xa_gtyp_quote_eval(Qv, Kstk, Dyn) ->
                                     case (not (Flat =:= fallback)) of
                                         true -> xa_gtyp_quote_cont(Flat, Kstk, Dyn);
                                         false -> case al_truthy(xa_proper_list_p(Qv)) of
-                                            true -> xa_gtyp_quote_eval(al_car(Qv), al_cons([3, init, nil, nil, 0, al_cdr(Qv)], Kstk), Dyn);
+                                            true -> xa_gtyp_quote_eval(al_car(Qv), al_cons([3, init, nil, nil, 0, al_cdr(Qv), nil], Kstk), Dyn);
                                             false -> xa_gtyp_quote_eval(al_car(Qv), al_cons([1, al_cdr(Qv)], Kstk), Dyn)
                                         end
                                     end
@@ -3452,6 +3453,126 @@ xa_gtyp_quote_close_hds(Xs, Subst) ->
         end
     end.
 
+%% Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+%% next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+xa_gtyp_quote_elem_next(Acc, Hasany, Nhds, Nhn, Todo, Rem, Dyn, Nrm) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true ->
+            xa_gtyp_quote_cont(
+                case (Acc =:= "__err__") of
+                    true -> ["g", "list", [["uv", al_cdr(Dyn)]]];
+                    false -> case (al_truthy(Hasany) orelse (Acc =:= nil orelse Acc =:= [])) of
+                        true -> "list";
+                        false -> ["g", "list", [Acc]]
+                    end
+                end,
+                Rem,
+                case (Acc =:= "__err__") of
+                    true -> al_cons(al_car(Dyn), (al_cdr(Dyn) + 1));
+                    false -> Dyn
+                end
+            );
+        false -> xa_gtyp_quote_eval(al_car(Todo), al_cons([3, Acc, Hasany, Nhds, Nhn, al_cdr(Todo), Nrm], Rem), Dyn)
+    end.
+
+%% Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+%% type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+%% substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+xa_gtyp_quote_cont_elem(Fr, Rem, Val, Dyn) ->
+    Acc = al_nth(1, Fr),
+    Hasany = al_nth(2, Fr),
+    Hds = al_nth(3, Fr),
+    Hn = al_nth(4, Fr),
+    Todo = al_nth(5, Fr),
+    Nrm = al_nth(6, Fr),
+    WasHet = (Acc =:= "__het__"),
+    Sval = case ((Acc =:= init) orelse al_truthy(WasHet) orelse (Val =:= nil orelse Val =:= [])) of
+        true -> nil;
+        false -> xa_gtyp_strip_vec_tp(Val)
+    end,
+    case ((not (Sval =:= nil orelse Sval =:= [])) andalso (Sval =:= Acc)) of
+        true ->
+            Hr = case ((Hds =:= bad) orelse al_truthy(xa_gtyp_or_member_p(Val, Hds))) of
+                true -> al_cons(Hds, Hn);
+                false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn), Hds, Hn)
+            end,
+            xa_gtyp_quote_elem_next(Acc, Hasany, al_car(Hr), al_cdr(Hr), Todo, Rem, Dyn, Nrm);
+        false ->
+            Subst = al_car(Dyn),
+            D2 = case al_truthy(WasHet) of
+                true -> nil;
+                false -> xa_gtyp_quote_wd(Val, Subst)
+            end,
+            case ((not al_truthy(WasHet)) andalso
+                (not (Acc =:= init)) andalso
+                (not (Acc =:= nil orelse Acc =:= [])) andalso
+                (not (Acc =:= "__err__")) andalso
+                (D2 =:= Acc) andalso
+                (((is_list(Nrm) andalso Nrm =/= []) andalso (al_car(Nrm) =:= Subst)) orelse
+                    (xa_gtyp_quote_wd(Acc, Subst) =:= Acc))) of
+                true ->
+                    Hr_1 = xa_gtyp_quote_add_hds_raw(Val, Subst, Hds, Hn),
+                    xa_gtyp_quote_elem_next(Acc, Hasany, al_car(Hr_1), al_cdr(Hr_1), Todo, Rem, Dyn, [Subst]);
+                false ->
+                    xa_gtyp_quote_join_elem(
+                        Acc,
+                        Hasany,
+                        Hds,
+                        Hn,
+                        Todo,
+                        Rem,
+                        Val,
+                        Dyn,
+                        case al_truthy(WasHet) of
+                            true -> ["__het__", Hasany, Dyn];
+                            false -> xa_gtyp_quote_join1(Acc, Hasany, D2, Dyn)
+                        end
+                    )
+            end
+    end.
+
+%% Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+%% and finishes the list type or evaluates the next element.
+xa_gtyp_quote_join_elem(Acc, Hasany, Hds, Hn, Todo, Rem, Val, Dyn, Jr) ->
+    WasHet = (Acc =:= "__het__"),
+    Nacc = al_nth(0, Jr),
+    Nhasany = al_nth(1, Jr),
+    Dyn1 = al_nth(2, Jr),
+    Hr = case (Nacc =:= "__het__") of
+        true ->
+            H0 = case (al_truthy(WasHet) orelse
+                (Hds =:= bad) orelse
+                al_truthy(xa_gtyp_quote_close_hds(Hds, al_car(Dyn1)))) of
+                true -> Hds;
+                false -> bad
+            end,
+            xa_gtyp_quote_add_hds(Val, al_car(Dyn1), H0, Hn);
+        false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn1), Hds, Hn)
+    end,
+    Nhds = al_car(Hr),
+    Nhn = al_cdr(Hr),
+    case ((Nacc =:= "__het__") andalso (Nhds =:= bad)) of
+        true -> xa_gtyp_quote_cont(["h", "list"], Rem, Dyn1);
+        false -> case (Todo =:= nil orelse Todo =:= []) of
+            true -> case (Nacc =:= "__het__") of
+                true -> xa_gtyp_quote_cont(["h", "list", lists:reverse(Nhds)], Rem, Dyn1);
+                false -> case (Nacc =:= "__err__") of
+                    true -> Gid = al_cdr(Dyn1),
+                    xa_gtyp_quote_cont(["g", "list", [["uv", Gid]]], Rem, al_cons(al_car(Dyn1), (Gid + 1)));
+                    false -> case (al_truthy(Nhasany) orelse (Nacc =:= nil orelse Nacc =:= [])) of
+                        true -> xa_gtyp_quote_cont("list", Rem, Dyn1);
+                        false -> xa_gtyp_quote_cont(["g", "list", [Nacc]], Rem, Dyn1)
+                    end
+                end
+            end;
+            false -> xa_gtyp_quote_eval(
+                al_car(Todo),
+                al_cons([3, Nacc, Nhasany, Nhds, Nhn, al_cdr(Todo), nil], Rem),
+                Dyn1
+            )
+        end
+    end.
+
 %% Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types.
 xa_gtyp_quote_cont(Val, Kstk, Dyn) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
@@ -3461,110 +3582,35 @@ xa_gtyp_quote_cont(Val, Kstk, Dyn) ->
             Rem = al_cdr(Kstk),
             Kind = al_car(Fr),
             case (Kind =:= 3) of
-                true -> Acc = al_nth(1, Fr),
-                Hasany = al_nth(2, Fr),
-                Hds = al_nth(3, Fr),
-                Hn = al_nth(4, Fr),
-                Todo = al_nth(5, Fr),
-                Sval = case ((Acc =:= init) orelse (Acc =:= "__het__") orelse (Val =:= nil orelse Val =:= [])) of
-                    true -> nil;
-                    false -> xa_gtyp_strip_vec_tp(Val)
-                end,
-                case ((not (Sval =:= nil orelse Sval =:= [])) andalso (Sval =:= Acc)) of
-                    true ->
-                        Hr = case ((Hds =:= bad) orelse al_truthy(xa_gtyp_or_member_p(Val, Hds))) of
-                            true -> al_cons(Hds, Hn);
-                            false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn), Hds, Hn)
-                        end,
-                        Nhds = al_car(Hr),
-                        Nhn = al_cdr(Hr),
-                        case (Todo =:= nil orelse Todo =:= []) of
-                            true ->
-                                xa_gtyp_quote_cont(
-                                    case (Acc =:= "__err__") of
-                                        true -> ["g", "list", [["uv", al_cdr(Dyn)]]];
-                                        false -> case (al_truthy(Hasany) orelse (Acc =:= nil orelse Acc =:= [])) of
-                                            true -> "list";
-                                            false -> ["g", "list", [Acc]]
-                                        end
-                                    end,
-                                    Rem,
-                                    case (Acc =:= "__err__") of
-                                        true -> al_cons(al_car(Dyn), (al_cdr(Dyn) + 1));
-                                        false -> Dyn
-                                    end
-                                );
-                            false -> xa_gtyp_quote_eval(al_car(Todo), al_cons([3, Acc, Hasany, Nhds, Nhn, al_cdr(Todo)], Rem), Dyn)
-                        end;
-                    false ->
-                        WasHet = (Acc =:= "__het__"),
-                        Jr = xa_gtyp_quote_join1(Acc, Hasany, Val, Dyn),
-                        Nacc = al_nth(0, Jr),
-                        Nhasany = al_nth(1, Jr),
-                        Dyn1 = al_nth(2, Jr),
-                        Hr_1 = case (Nacc =:= "__het__") of
-                            true ->
-                                H0 = case (al_truthy(WasHet) orelse
-                                    (Hds =:= bad) orelse
-                                    al_truthy(xa_gtyp_quote_close_hds(Hds, al_car(Dyn1)))) of
-                                    true -> Hds;
-                                    false -> bad
-                                end,
-                                xa_gtyp_quote_add_hds(Val, al_car(Dyn1), H0, Hn);
-                            false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn1), Hds, Hn)
-                        end,
-                        Nhds_1 = al_car(Hr_1),
-                        Nhn_1 = al_cdr(Hr_1),
-                        case ((Nacc =:= "__het__") andalso (Nhds_1 =:= bad)) of
-                            true -> xa_gtyp_quote_cont(["h", "list"], Rem, Dyn1);
-                            false -> case (Todo =:= nil orelse Todo =:= []) of
-                                true -> case (Nacc =:= "__het__") of
-                                    true -> xa_gtyp_quote_cont(["h", "list", lists:reverse(Nhds_1)], Rem, Dyn1);
-                                    false -> case (Nacc =:= "__err__") of
-                                        true -> Gid = al_cdr(Dyn1),
-                                        xa_gtyp_quote_cont(["g", "list", [["uv", Gid]]], Rem, al_cons(al_car(Dyn1), (Gid + 1)));
-                                        false -> case (al_truthy(Nhasany) orelse (Nacc =:= nil orelse Nacc =:= [])) of
-                                            true -> xa_gtyp_quote_cont("list", Rem, Dyn1);
-                                            false -> xa_gtyp_quote_cont(["g", "list", [Nacc]], Rem, Dyn1)
-                                        end
-                                    end
-                                end;
-                                false -> xa_gtyp_quote_eval(
-                                    al_car(Todo),
-                                    al_cons([3, Nacc, Nhasany, Nhds_1, Nhn_1, al_cdr(Todo)], Rem),
-                                    Dyn1
-                                )
-                            end
-                        end
-                end;
+                true -> xa_gtyp_quote_cont_elem(Fr, Rem, Val, Dyn);
                 false -> case (Kind =:= 0) of
                     true -> Ctor = al_nth(1, Fr),
                     Ndone = al_cons(Val, al_nth(2, Fr)),
-                    Todo_1 = al_nth(3, Fr),
-                    case (Todo_1 =:= nil orelse Todo_1 =:= []) of
+                    Todo = al_nth(3, Fr),
+                    case (Todo =:= nil orelse Todo =:= []) of
                         true ->
                             Elems = lists:reverse(Ndone),
-                            Jr_1 = xa_gtyp_join_list(Elems, Dyn),
-                            Jt = al_car(Jr_1),
-                            Dyn1_1 = al_cdr(Jr_1),
+                            Jr = xa_gtyp_join_list(Elems, Dyn),
+                            Jt = al_car(Jr),
+                            Dyn1 = al_cdr(Jr),
                             case (Jt =:= "__het__") of
                                 true -> xa_gtyp_quote_cont(
                                     case (Ctor =:= "vec") of
                                         true -> ["h", Ctor, Elems];
-                                        false -> xa_gtyp_mk_het_list(Elems, al_car(Dyn1_1))
+                                        false -> xa_gtyp_mk_het_list(Elems, al_car(Dyn1))
                                     end,
                                     Rem,
-                                    Dyn1_1
+                                    Dyn1
                                 );
                                 false -> case (Jt =:= "__err__") of
-                                    true -> Gid_1 = al_cdr(Dyn1_1),
+                                    true -> Gid = al_cdr(Dyn1),
                                     xa_gtyp_quote_cont(
                                         case (Ctor =:= "vec") of
-                                            true -> ["g", Ctor, [["uv", Gid_1]], Elems];
-                                            false -> ["g", Ctor, [["uv", Gid_1]]]
+                                            true -> ["g", Ctor, [["uv", Gid]], Elems];
+                                            false -> ["g", Ctor, [["uv", Gid]]]
                                         end,
                                         Rem,
-                                        al_cons(al_car(Dyn1_1), (Gid_1 + 1))
+                                        al_cons(al_car(Dyn1), (Gid + 1))
                                     );
                                     false -> case (Jt =:= nil orelse Jt =:= []) of
                                         true -> xa_gtyp_quote_cont(
@@ -3573,7 +3619,7 @@ xa_gtyp_quote_cont(Val, Kstk, Dyn) ->
                                                 false -> Ctor
                                             end,
                                             Rem,
-                                            Dyn1_1
+                                            Dyn1
                                         );
                                         false -> xa_gtyp_quote_cont(
                                             case (Ctor =:= "vec") of
@@ -3581,12 +3627,12 @@ xa_gtyp_quote_cont(Val, Kstk, Dyn) ->
                                                 false -> ["g", Ctor, [Jt]]
                                             end,
                                             Rem,
-                                            Dyn1_1
+                                            Dyn1
                                         )
                                     end
                                 end
                             end;
-                        false -> xa_gtyp_quote_eval(al_car(Todo_1), al_cons([0, Ctor, Ndone, al_cdr(Todo_1)], Rem), Dyn)
+                        false -> xa_gtyp_quote_eval(al_car(Todo), al_cons([0, Ctor, Ndone, al_cdr(Todo)], Rem), Dyn)
                     end;
                     false -> case (Kind =:= 1) of
                         true -> xa_gtyp_quote_eval(al_nth(1, Fr), al_cons([2, Val], Rem), Dyn);

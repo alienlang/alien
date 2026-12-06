@@ -2302,26 +2302,25 @@
     (let ((k (car ks)))
       (xa-air-opt-l-sbpos-map-inter-loop (cdr ks) other (if (has other k) (put acc k t) acc)))))
 
-;; Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+;; True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+(def xa-air-opt-l-sbpos-sub-p (m1 m2)
+  (or (eq m1 m2) (fx= (map-len (map-merge m2 m1)) (map-len m2))))
+
+;; Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+;; the result as is; otherwise the smaller map's keys are scanned.
 (def xa-air-opt-l-sbpos-map-inter (m1 m2)
   (let ((n1 (map-len m1))
         (n2 (map-len m2)))
     (cond
+      ((eq m1 m2) m1)
       ((or (fx= n1 0) (fx= n2 0)) (map))
-      ((fx<= n1 n2) (xa-air-opt-l-sbpos-map-inter-loop (map-keys m1) m2 (map)))
+      ((fx<= n1 n2) (if (xa-air-opt-l-sbpos-sub-p m1 m2) m1 (xa-air-opt-l-sbpos-map-inter-loop (map-keys m1) m2 (map))))
+      ((xa-air-opt-l-sbpos-sub-p m2 m1) m2)
       (t (xa-air-opt-l-sbpos-map-inter-loop (map-keys m2) m1 (map))))))
-
-;; True when every key in `ks` is present in `other`.
-(def xa-air-opt-l-sbpos-keys-in-p (ks other)
-  (cond
-    ((null ks) t)
-    ((not (has other (car ks))) nil)
-    (t (xa-air-opt-l-sbpos-keys-in-p (cdr ks) other))))
 
 ;; True when two boolean fact maps contain the exact same key set.
 (def xa-air-opt-l-sbpos-map-eq-p (m1 m2)
-  (and (fx= (map-len m1) (map-len m2))
-       (xa-air-opt-l-sbpos-keys-in-p (map-keys m1) m2)))
+  (and (fx= (map-len m1) (map-len m2)) (xa-air-opt-l-sbpos-sub-p m1 m2)))
 
 ;; Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
 (def xa-air-opt-l-sbpos-bot ()
@@ -2330,7 +2329,7 @@
 ;; Lattice meet of two dataflow states (`'top` is the identity element).
 (def xa-air-opt-l-sbpos-meet (s1 s2)
   (cond
-    ((eq s1 'top) s2)
+    ((or (eq s1 'top) (eq s1 s2)) s2)
     ((eq s2 'top) s1)
     (t
      (list (and (nth 0 s1) (nth 0 s2))
@@ -2404,7 +2403,11 @@
            (pt (xa-air-v-param-type p))
            (ok (or (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")
                    (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-fix)))
-           (nf (if ok (put cur-fix pn t) (if (has cur-fix pn) (del cur-fix pn) cur-fix))))
+           (nf
+             (cond
+               (ok (put cur-fix pn t))
+               ((has cur-fix pn) (del cur-fix pn))
+               (t cur-fix))))
       (xa-air-opt-l-sbpos-bind-params-loop (cdr params) (cdr eargs) old-fix nf))))
 
 ;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
@@ -2684,11 +2687,11 @@
 
 ;; True when any instruction in `insts[i..n)` references SSA name `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-insts-use2-p (insts i n v1 v2)
-  (if (fx>= i n)
-    nil
-    (if (xa-air-opt-l-sbpos-ops-use2-p (xa-air-inst-args (vec-ref insts i)) v1 v2)
-      t
-      (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-opt-l-sbpos-ops-use2-p (xa-air-inst-args (vec-ref insts i)) v1 v2)
+     t)
+    (t (xa-air-opt-l-sbpos-insts-use2-p insts (fx+ i 1) n v1 v2))))
 
 ;; True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-entries-hit-p (es pfx pn v1 v2)
@@ -2702,11 +2705,11 @@
 
 ;; True when any instruction in `insts[i..n)` defines a name hitting `pfx`/`v1`/`v2`.
 (def- xa-air-opt-l-sbpos-insts-def-hit-p (insts i n pfx pn v1 v2)
-  (if (fx>= i n)
-    nil
-    (if (xa-air-opt-l-sbpos-entries-hit-p (xa-air-inst-dsts (vec-ref insts i)) pfx pn v1 v2)
-      t
-      (xa-air-opt-l-sbpos-insts-def-hit-p insts (fx+ i 1) n pfx pn v1 v2))))
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-opt-l-sbpos-entries-hit-p (xa-air-inst-dsts (vec-ref insts i)) pfx pn v1 v2)
+     t)
+    (t (xa-air-opt-l-sbpos-insts-def-hit-p insts (fx+ i 1) n pfx pn v1 v2))))
 
 ;; True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
 (def- xa-air-opt-l-sbpos-ssa-clash-p (blocks i nb pfx pn v1 v2)
@@ -2721,17 +2724,18 @@
 
 ;; True when any block other than `skip-b` references `v1` or `v2`.
 (def- xa-air-opt-l-sbpos-used-other-p (blocks i nb skip-b v1 v2)
-  (if (fx>= i nb)
-    nil
-    (if (fx= i skip-b)
-      (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2)
-      (let* ((blk (vec-ref blocks i))
-             (insts (xa-air-blk-insts blk))
-             (term (xa-air-blk-term blk)))
-        (if (or (xa-air-opt-l-sbpos-insts-use2-p insts 0 (vec-len insts) v1 v2)
-                (and (not (null term)) (xa-air-opt-l-sbpos-ops-use2-p (xa-air-term-args term) v1 v2)))
-          t
-          (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))))))
+  (cond
+    ((fx>= i nb) nil)
+    ((fx= i skip-b)
+     (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))
+    (t
+     (let* ((blk (vec-ref blocks i))
+            (insts (xa-air-blk-insts blk))
+            (term (xa-air-blk-term blk)))
+       (if (or (xa-air-opt-l-sbpos-insts-use2-p insts 0 (vec-len insts) v1 v2)
+               (and (not (null term)) (xa-air-opt-l-sbpos-ops-use2-p (xa-air-term-args term) v1 v2)))
+         t
+         (xa-air-opt-l-sbpos-used-other-p blocks (fx+ i 1) nb skip-b v1 v2))))))
 
 ;; Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.
 (def- xa-air-opt-l-sbpos-lead-gated-call-p (insts i n)

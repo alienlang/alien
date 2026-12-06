@@ -114,17 +114,21 @@ def xa_sym_wd_cont_node_p(tp):
             (
                 (
                     (
-                        (pairp(nth(2, tp)) if al_truthy(xa_sym_wd_ctor_p(nth(1, tp))) else None)
-                        if stringp(nth(1, tp))
+                        (
+                            (pairp(nth(2, tp)) if al_truthy(xa_sym_wd_ctor_p(nth(1, tp))) else None)
+                            if stringp(nth(1, tp))
+                            else None
+                        )
+                        if al_truthy(xa_proper_list_p(tp))
                         else None
                     )
-                    if (al_equal(head(tp), "g") or al_equal(head(tp), "m"))
+                    if pairp(tail(tail(tp)))
                     else None
                 )
-                if (xa_list_len(tp) >= 3)
+                if pairp(tail(tp))
                 else None
             )
-            if al_truthy(xa_proper_list_p(tp))
+            if (al_equal(head(tp), "g") or al_equal(head(tp), "m"))
             else None
         )
         if pairp(tp)
@@ -134,11 +138,7 @@ def xa_sym_wd_cont_node_p(tp):
 # Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
 def xa_sym_wd_opt_node_p(tp):
     return (
-        (
-            (al_bool((xa_list_len(tp) >= 2)) and al_equal(head(tp), "?"))
-            if al_truthy(xa_proper_list_p(tp))
-            else None
-        )
+        ((xa_proper_list_p(tp) if pairp(tail(tp)) else None) if al_equal(head(tp), "?") else None)
         if pairp(tp)
         else None
     )
@@ -147,8 +147,8 @@ def xa_sym_wd_opt_node_p(tp):
 def xa_sym_wd_values_node_p(tp):
     return (
         (
-            (al_bool((xa_list_len(tp) >= 2)) and (al_equal(head(tp), "values") and pairp(nth(1, tp))))
-            if al_truthy(xa_proper_list_p(tp))
+            ((pairp(nth(1, tp)) if al_truthy(xa_proper_list_p(tp)) else None) if pairp(tail(tp)) else None)
+            if al_equal(head(tp), "values")
             else None
         )
         if pairp(tp)

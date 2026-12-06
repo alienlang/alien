@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2972,14 +2972,19 @@ export function xaGtypQuoteAddHds(val: unknown, subst: unknown, hds: unknown, hn
   }
 }
 
-/** One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`. */
-export function xaGtypQuoteJoin1(acc: unknown, hasany: unknown, val: unknown, dyn: unknown): unknown {
+/** Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined. */
+export function xaGtypQuoteWd(val: unknown, subst: unknown): unknown {
+  return xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)));
+}
+
+/**
+ * One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+ * `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+ */
+export function xaGtypQuoteJoin1(acc: unknown, hasany: unknown, d2: unknown, dyn: unknown): unknown {
   const subst = head(dyn);
-  const d2 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)));
   if (al_eq(acc, sym("init"))) {
     return [d2, al_bool((d2 === null)), dyn];
-  } else if (al_equal(acc, "__het__")) {
-    return ["__het__", hasany, dyn];
   } else if (al_equal(d2, "__err__")) {
     return [acc, hasany, dyn];
   } else if (al_equal(acc, "__err__")) {
@@ -2989,7 +2994,7 @@ export function xaGtypQuoteJoin1(acc: unknown, hasany: unknown, val: unknown, dy
   } else if ((acc === null)) {
     return [d2, true, dyn];
   } else {
-    const d1 = xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)));
+    const d1 = xaGtypQuoteWd(acc, subst);
     if ((al_equal(d1, "nil") && al_equal(d2, "nil"))) {
       return ["nil", hasany, dyn];
     } else if (al_equal(d1, "nil")) {
@@ -3056,7 +3061,7 @@ export function xaGtypQuoteEval(qv: unknown, kstk: unknown, dyn: unknown): unkno
       if ((!(al_eq(flat, sym("fallback"))))) {
         return xaGtypQuoteCont(flat, kstk, dyn);
       } else if (al_truthy(xaProperListP(qv))) {
-        return xaGtypQuoteEval(head(qv), cons([3n, sym("init"), null, null, 0n, tail(qv)], kstk), dyn);
+        return xaGtypQuoteEval(head(qv), cons([3n, sym("init"), null, null, 0n, tail(qv), null], kstk), dyn);
       } else {
         return xaGtypQuoteEval(head(qv), cons([1n, tail(qv)], kstk), dyn);
       }
@@ -3100,6 +3105,101 @@ export function xaGtypQuoteCloseHds(xs: unknown, subst: unknown): unknown {
   }
 }
 
+/**
+ * Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+ * next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+ */
+export function xaGtypQuoteElemNext(acc: unknown, hasany: unknown, nhds: unknown, nhn: unknown, todo: unknown, rem: unknown, dyn: unknown, nrm: unknown): unknown {
+  if ((todo === null)) {
+    return xaGtypQuoteCont((al_equal(acc, "__err__") ? ["g", "list", [["uv", tail(dyn)]]] : ((al_truthy(hasany) || (acc === null)) ? "list" : ["g", "list", [acc]])), rem, (al_equal(acc, "__err__") ? cons(head(dyn), (tail(dyn) + 1n)) : dyn));
+  } else {
+    return xaGtypQuoteEval(head(todo), cons([3n, acc, hasany, nhds, nhn, tail(todo), nrm], rem), dyn);
+  }
+}
+
+/**
+ * Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+ * type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+ * substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+ */
+export function xaGtypQuoteContElem(fr: unknown, rem: unknown, val: unknown, dyn: unknown): unknown {
+  const acc = nth(1n, fr);
+  const hasany = nth(2n, fr);
+  const hds = nth(3n, fr);
+  const hn = nth(4n, fr);
+  const todo = nth(5n, fr);
+  const nrm = nth(6n, fr);
+  const wasHet = al_equal(acc, "__het__");
+  const sval = (
+    (al_eq(acc, sym("init")) || al_truthy(wasHet) || (val === null))
+      ? null
+      : xaGtypStripVecTp(val)
+  );
+  if (((!(sval === null)) && al_equal(sval, acc))) {
+    const hr = (
+      (al_eq(hds, sym("bad")) || al_truthy(xaGtypOrMemberP(val, hds)))
+        ? cons(hds, hn)
+        : xaGtypQuoteAddHdsRaw(val, head(dyn), hds, hn)
+    );
+    return xaGtypQuoteElemNext(acc, hasany, head(hr), tail(hr), todo, rem, dyn, nrm);
+  } else {
+    const subst = head(dyn);
+    const d2 = (al_truthy(wasHet) ? null : xaGtypQuoteWd(val, subst));
+    if (((!al_truthy(wasHet)) &&
+      (!(al_eq(acc, sym("init")))) &&
+      (!(acc === null)) &&
+      (!(al_equal(acc, "__err__"))) &&
+      al_equal(d2, acc) &&
+      ((pairp(nrm) && al_eq(head(nrm), subst)) || al_equal(xaGtypQuoteWd(acc, subst), acc)))) {
+      const hr = xaGtypQuoteAddHdsRaw(val, subst, hds, hn);
+      return xaGtypQuoteElemNext(acc, hasany, head(hr), tail(hr), todo, rem, dyn, [subst]);
+    } else {
+      return xaGtypQuoteJoinElem(acc, hasany, hds, hn, todo, rem, val, dyn, (al_truthy(wasHet) ? ["__het__", hasany, dyn] : xaGtypQuoteJoin1(acc, hasany, d2, dyn)));
+    }
+  }
+}
+
+/**
+ * Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+ * and finishes the list type or evaluates the next element.
+ */
+export function xaGtypQuoteJoinElem(acc: unknown, hasany: unknown, hds: unknown, hn: unknown, todo: unknown, rem: unknown, val: unknown, dyn: unknown, jr: unknown): unknown {
+  const wasHet = al_equal(acc, "__het__");
+  const nacc = nth(0n, jr);
+  const nhasany = nth(1n, jr);
+  const dyn1 = nth(2n, jr);
+  const hr = (
+    al_equal(nacc, "__het__")
+      ? (() => {
+        const h0 = (
+          (al_truthy(wasHet) || al_eq(hds, sym("bad")) || al_truthy(xaGtypQuoteCloseHds(hds, head(dyn1))))
+            ? hds
+            : sym("bad")
+        );
+        return xaGtypQuoteAddHds(val, head(dyn1), h0, hn);
+      })()
+      : xaGtypQuoteAddHdsRaw(val, head(dyn1), hds, hn)
+  );
+  const nhds = head(hr);
+  const nhn = tail(hr);
+  if ((al_equal(nacc, "__het__") && al_eq(nhds, sym("bad")))) {
+    return xaGtypQuoteCont(["h", "list"], rem, dyn1);
+  } else if ((todo === null)) {
+    if (al_equal(nacc, "__het__")) {
+      return xaGtypQuoteCont(["h", "list", reverse(nhds)], rem, dyn1);
+    } else if (al_equal(nacc, "__err__")) {
+      const gid = tail(dyn1);
+      return xaGtypQuoteCont(["g", "list", [["uv", gid]]], rem, cons(head(dyn1), (gid + 1n)));
+    } else if ((al_truthy(nhasany) || (nacc === null))) {
+      return xaGtypQuoteCont("list", rem, dyn1);
+    } else {
+      return xaGtypQuoteCont(["g", "list", [nacc]], rem, dyn1);
+    }
+  } else {
+    return xaGtypQuoteEval(head(todo), cons([3n, nacc, nhasany, nhds, nhn, tail(todo), null], rem), dyn1);
+  }
+}
+
 /** Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types. */
 export function xaGtypQuoteCont(val: unknown, kstk: unknown, dyn: unknown): unknown {
   if ((kstk === null)) {
@@ -3109,66 +3209,7 @@ export function xaGtypQuoteCont(val: unknown, kstk: unknown, dyn: unknown): unkn
     const rem = tail(kstk);
     const kind = head(fr);
     if (al_equal(kind, 3n)) {
-      const acc = nth(1n, fr);
-      const hasany = nth(2n, fr);
-      const hds = nth(3n, fr);
-      const hn = nth(4n, fr);
-      const todo = nth(5n, fr);
-      const sval = (
-        (al_eq(acc, sym("init")) || al_equal(acc, "__het__") || (val === null))
-          ? null
-          : xaGtypStripVecTp(val)
-      );
-      if (((!(sval === null)) && al_equal(sval, acc))) {
-        const hr = (
-          (al_eq(hds, sym("bad")) || al_truthy(xaGtypOrMemberP(val, hds)))
-            ? cons(hds, hn)
-            : xaGtypQuoteAddHdsRaw(val, head(dyn), hds, hn)
-        );
-        const nhds = head(hr);
-        const nhn = tail(hr);
-        if ((todo === null)) {
-          return xaGtypQuoteCont((al_equal(acc, "__err__") ? ["g", "list", [["uv", tail(dyn)]]] : ((al_truthy(hasany) || (acc === null)) ? "list" : ["g", "list", [acc]])), rem, (al_equal(acc, "__err__") ? cons(head(dyn), (tail(dyn) + 1n)) : dyn));
-        } else {
-          return xaGtypQuoteEval(head(todo), cons([3n, acc, hasany, nhds, nhn, tail(todo)], rem), dyn);
-        }
-      } else {
-        const wasHet = al_equal(acc, "__het__");
-        const jr = xaGtypQuoteJoin1(acc, hasany, val, dyn);
-        const nacc = nth(0n, jr);
-        const nhasany = nth(1n, jr);
-        const dyn1 = nth(2n, jr);
-        const hr = (
-          al_equal(nacc, "__het__")
-            ? (() => {
-              const h0 = (
-                (al_truthy(wasHet) || al_eq(hds, sym("bad")) || al_truthy(xaGtypQuoteCloseHds(hds, head(dyn1))))
-                  ? hds
-                  : sym("bad")
-              );
-              return xaGtypQuoteAddHds(val, head(dyn1), h0, hn);
-            })()
-            : xaGtypQuoteAddHdsRaw(val, head(dyn1), hds, hn)
-        );
-        const nhds = head(hr);
-        const nhn = tail(hr);
-        if ((al_equal(nacc, "__het__") && al_eq(nhds, sym("bad")))) {
-          return xaGtypQuoteCont(["h", "list"], rem, dyn1);
-        } else if ((todo === null)) {
-          if (al_equal(nacc, "__het__")) {
-            return xaGtypQuoteCont(["h", "list", reverse(nhds)], rem, dyn1);
-          } else if (al_equal(nacc, "__err__")) {
-            const gid = tail(dyn1);
-            return xaGtypQuoteCont(["g", "list", [["uv", gid]]], rem, cons(head(dyn1), (gid + 1n)));
-          } else if ((al_truthy(nhasany) || (nacc === null))) {
-            return xaGtypQuoteCont("list", rem, dyn1);
-          } else {
-            return xaGtypQuoteCont(["g", "list", [nacc]], rem, dyn1);
-          }
-        } else {
-          return xaGtypQuoteEval(head(todo), cons([3n, nacc, nhasany, nhds, nhn, tail(todo)], rem), dyn1);
-        }
-      }
+      return xaGtypQuoteContElem(fr, rem, val, dyn);
     } else if (al_equal(kind, 0n)) {
       const ctor = nth(1n, fr);
       const ndone = cons(val, nth(2n, fr));

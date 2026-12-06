@@ -383,10 +383,52 @@
 ;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
 ;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
 (def xa-air-opt-gvn-filter-pure (pm)
-  (let ((m (vec-ref pm 0)))
-    (if (fx= (map-len m) 0)
-      pm
-      (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty)))))
+  (if (fx= (map-len (vec-ref pm 0)) 0) pm (xa-air-opt-gvn-av-of (xa-air-opt-gvn-av-safe pm))))
+
+;; GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+;; (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+(def xa-air-opt-gvn-av-of (spm)
+  (vec (vec-ref spm 0) (vec-ref spm 1) (vec-ref spm 2) spm))
+
+;; The empty GVN availability state.
+(def xa-air-opt-gvn-av-empty ()
+  (xa-air-opt-gvn-av-of (xa-air-opt-pmap-empty)))
+
+;; True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
+(def xa-air-opt-gvn-safe-p (key ent)
+  (and (not (null ent)) (not (xa-air-opt-gvn-key-mem-p key)) (xa-air-opt-gvn-entry-safe-across-call-p ent)))
+
+;; Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
+(def xa-air-opt-gvn-av-safe (av)
+  (let ((m (vec-ref av 0)))
+    (cond
+      ((fx> (vec-len av) 3) (vec-ref av 3))
+      ((fx= (map-len m) 0) av)
+      (t (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty))))))
+
+;; Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+(def xa-air-opt-gvn-av-add (av key ent)
+  (let ((f (xa-air-opt-pmap-add av key ent))
+        (s (xa-air-opt-gvn-av-safe av)))
+    (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
+      (cond
+        ((not (xa-air-opt-gvn-safe-p key ent)) s)
+        ((eq (vec-ref s 0) (vec-ref av 0)) f)
+        (t (xa-air-opt-pmap-add s key ent))))))
+
+;; Inserts an entry into a GVN state only when its key is absent.
+(def xa-air-opt-gvn-av-put (av key ent)
+  (if (has (vec-ref av 0) key) av (xa-air-opt-gvn-av-add av key ent)))
+
+;; Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+;; subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+(def xa-air-opt-gvn-av-inter (a1 a2)
+  (let ((f (xa-air-opt-pmap-inter a1 a2)))
+    (cond
+      ((eq f a1) a1)
+      ((fx= (vec-ref f 2) 0) (xa-air-opt-gvn-av-empty))
+      (t (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
+           (xa-air-opt-pmap-inter (xa-air-opt-gvn-av-safe a1) (xa-air-opt-gvn-av-safe a2)))))))
 
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
@@ -467,7 +509,7 @@
                                (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                                (t nil))))
                ;; Availability entries are always non-nil; don't probe the same key twice.
-               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-pmap-add av key (xa-air-opt-gvn-def dst facts)) av)
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-gvn-av-add av key (xa-air-opt-gvn-def dst facts)) av)
                  subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl)))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
@@ -483,7 +525,7 @@
         (if (null truth)
           av
           (let* ((def (get (vec-ref av 0) key))
-                 (av1 (xa-air-opt-pmap-put av (cat "?" key) (list (car def) (nth 1 def) (nth 2 def) truth)))
+                 (av1 (xa-air-opt-gvn-av-put av (cat "?" key) (list (car def) (nth 1 def) (nth 2 def) truth)))
                  (nkey (xa-air-opt-gvn-neg-key key)))
             (if (null nkey)
               av1
@@ -491,7 +533,7 @@
                      ;; A precomputed complement has its own SSA definition. Otherwise retain the branch's provenance
                      ;; so later recomputation of the complement can still fold.
                      (origin (if (null ndef) def ndef)))
-                (xa-air-opt-pmap-put av1 (cat "?" nkey)
+                (xa-air-opt-gvn-av-put av1 (cat "?" nkey)
                   (list (car origin) (nth 1 origin) (nth 2 origin)
                     (if (eq truth 'true) 'false 'true)))))))))))
 
@@ -502,17 +544,17 @@
     av
     (let ((state (get exit-m (car preds))))
       (if (null state)
-        (xa-air-opt-pmap-empty)
+        (xa-air-opt-gvn-av-empty)
         (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname
-          (xa-air-opt-pmap-inter av (xa-air-opt-gvn-in-edge state bname)))))))
+          (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
 
 ;; Starts handler or loop-entry paths without facts not proven on each incoming edge.
 (def xa-air-opt-gvn-in (preds exit-m bname)
   (if (not (pairp preds))
-    (xa-air-opt-pmap-empty)
+    (xa-air-opt-gvn-av-empty)
     (let ((state (get exit-m (car preds))))
       (if (null state)
-        (xa-air-opt-pmap-empty)
+        (xa-air-opt-gvn-av-empty)
         (let ((av0 (xa-air-opt-gvn-in-edge state bname)))
           (if (null (cdr preds))
             av0
