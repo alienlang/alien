@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4500,6 +4500,118 @@ func xaTrImplAnyMeta(f any, hdr any) any {
 		return xaTrImplMeta(f, stringDowncase(alStr(alHead(hdr))), xaTrTyname(nth(1, hdr)), nil)
 	} else {
 		return nil
+	}
+}
+
+// Pass A fact a 1-argument numeric predicate yields about its argument along one branch: the proved scalar when it
+// holds (`numberp` proves `int` for a `num` local only), else `"!f64"` / `"!int"` for a failed `f64p` / `integerp`
+// or `numberp`, which split a `num` local exactly as they split `(or int f64)`; nil for every other builtin.
+func xaTypScalarPredFact(name any, truth any) any {
+	if alTruthy(truth) {
+		if alEqual(name, "numberp") {
+			return "#int"
+		} else {
+			return xaTypScalarPredTarget(name)
+		}
+	} else if alEqual(name, "f64p") {
+		return "!f64"
+	} else if (alEqual(name, "integerp") || alEqual(name, "numberp")) {
+		return "!int"
+	} else {
+		return nil
+	}
+}
+
+// Refined Pass A descriptor of a local under one predicate fact. The `num` facts of `xa-typ-scalar-pred-fact` only
+// ever narrow a `num` / `(? num)` local and leave any other type unchanged (never dead); the rest are proved scalars.
+func xaTypPredRefineFact(tp any, tgt any) any {
+	if alEqual(tgt, "!f64") {
+		if alEqual(tp, "num") {
+			return "int"
+		} else if alEqual(tp, "opt:num") {
+			return "opt:int"
+		} else {
+			return tp
+		}
+	} else if alEqual(tgt, "!int") {
+		if alEqual(tp, "num") {
+			return "f64"
+		} else if alEqual(tp, "opt:num") {
+			return "opt:f64"
+		} else {
+			return tp
+		}
+	} else if alEqual(tgt, "#int") {
+		if (alEqual(tp, "num") || alEqual(tp, "opt:num")) {
+			return "int"
+		} else {
+			return tp
+		}
+	} else {
+		return xaTypPredRefineOne(tp, tgt)
+	}
+}
+
+// Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
+// denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
+// exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
+// their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
+func xaGtypNarrowPredNum(bn any, cur0 any, truth any) any {
+	cur := xaGtypNarrowCanon(cur0, nil)
+	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
+	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	if ((!(alEqual(inner, "num"))) || (xaGtypNarrowPredBnP(bn) == nil)) {
+		return xaGtypNarrowPredType(bn, cur, truth)
+	} else if (truth == nil) {
+		return xaGtypNarrowOrPred(bn, []any{"int", "f64"}, isopt, nil)
+	} else if alEqual(bn, "numberp") {
+		return alCons(true, "int")
+	} else {
+		return xaGtypNarrowPredType(bn, cur, truth)
+	}
+}
+
+// Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
+// nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
+func xaGtypNarrowCanon(cur any, opt any) any {
+	if (pairp(cur) && alEqual(alHead(cur), "?") && pairp(alTail(cur))) {
+		return xaGtypNarrowCanon(nth(1, cur), true)
+	} else if (alEqual(cur, 0) || alEqual(cur, "any")) {
+		return nil
+	} else if alTruthy(opt) {
+		return xaGtypMkOpt(cur)
+	} else {
+		return cur
+	}
+}
+
+// Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
+// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
+// the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+func xaGtypF64pKind(tp0 any, subst any) any {
+	tp := xaGtypDeref(tp0, subst)
+	isopt := (pairp(tp) && alEqual(alHead(tp), "?"))
+	in := func() any { if alTruthy(isopt) { return xaGtypDeref(nth(1, tp), subst) }; return tp }()
+	if (alTruthy(isopt) && pairp(in) && alEqual(alHead(in), "?")) {
+		return xaGtypF64pKind(in, subst)
+	} else if ((in == nil) ||
+		alEqual(in, 0) ||
+		alTruthy(xaStrIn(in, "f64", "float", "any", "__err__", "num"))) {
+		return alSym("f64")
+	} else if (pairp(in) && alEqual(alHead(in), "uv")) {
+		if alTruthy(isopt) {
+			return alSym("f64")
+		} else {
+			return alSym("keep")
+		}
+	} else if pairp(in) {
+		if alTruthy(xaStrIn(alHead(in), "g", "fn", "h", "values")) {
+			return alSym("dead")
+		} else {
+			return alSym("keep")
+		}
+	} else {
+		return alSym("dead")
 	}
 }
 
