@@ -298,10 +298,14 @@
          (sn-cyc (put-all sn0 4 (list (nrow 1 2) (nrow 2 1))))
          (del-cyc (sw/sql-win-delete sn-cyc cc-node "nodes" 1))
          (ok-cyc (match del-cyc ((res/Ok s2) (fx= (st/db-snap-count s2 4) 0)) ((res/Err _) nil)))
-         ;; 3. HIGH-2: Deep chain (70 nodes > depth cap 64) returns clean DbErrConstraint
-         (sn-deep (build-node-chain sn0 1 70))
+         ;; 3. HIGH-2: Deep chain (1005 nodes > depth cap 1000, SQLite's SQLITE_MAX_TRIGGER_DEPTH) returns a clean
+         ;; DbErrConstraint, while a 100-node chain cascades completely as in SQLite (R70: the cap was 64).
+         (sn-deep (build-node-chain sn0 1 1005))
          (del-deep (sw/sql-win-delete sn-deep cc-node "nodes" 1))
-         (ok-deep (match del-deep ((res/Err (dbt/DbErrConstraint _)) t) (_ nil)))
+         (sn-100 (build-node-chain sn0 1 100))
+         (del-100 (sw/sql-win-delete sn-100 cc-node "nodes" 1))
+         (ok-deep (and (match del-deep ((res/Err (dbt/DbErrConstraint _)) t) (_ nil))
+                       (match del-100 ((res/Ok s2) (fx= (st/db-snap-count s2 4) 0)) ((res/Err _) nil))))
          ;; 4. MEDIUM-2: Correlated EXISTS alias shadowing matches SQLite (returns all 6 rows)
          (r-shad (sw/sql-win-query snap
                    "SELECT e.id FROM emp e WHERE EXISTS (SELECT 1 FROM emp e WHERE e.salary > 110) ORDER BY e.id"))
@@ -345,6 +349,175 @@
     ok))
 
 ;; Run all window, subquery, constraint, and planner tests.
+;; Canonical "v|v;v|v" text of a query result's rows (N for NULL), or "ERR" on failure.
+(def- r70-sig ((r (res/Result sqlc/SqlCompatResult dbt/DbErr))) -> str
+  (match r
+    ((res/Ok qr) (r70-rows-sig (sqlc/sqlcompatresult-rows qr) ""))
+    ((res/Err _) "ERR")))
+
+;; Join rows of DbVals into the r70-sig text.
+(def- r70-rows-sig ((rows (list (list dbt/DbVal))) (acc str)) -> str
+  (if (null rows)
+    acc
+    (r70-rows-sig (cdr rows) (cat acc (if (fx= (len acc) 0) "" ";") (r70-row-sig (car rows) "")))))
+
+;; Join one row's values with "|".
+(def- r70-row-sig ((vs (list dbt/DbVal)) (acc str)) -> str
+  (if (null vs)
+    acc
+    (let ((v (match (car vs)
+               (dbt/DbNull "N")
+               ((dbt/DbInt n) (str n))
+               ((dbt/DbReal x) (f64->str x))
+               ((dbt/DbText s) s)
+               (_ "?"))))
+      (r70-row-sig (cdr vs) (if (fx= (len acc) 0) v (cat acc "|" v))))))
+
+;; Check that a query result renders as want (expected rows from SQLite 3.34.1), printing mismatches.
+(def- r70-expect ((snap st/DbSnap) (q str) (want str)) -> bool !io
+  (let ((got (r70-sig (sw/sql-win-query snap q))))
+    (if (equal got want)
+      t
+      (let ((_ (say (cat "    mismatch: " q " => " got " (want " want ")")))) nil))))
+
+;; Test 6: R70 regressions. Every value is SQLite 3.34.1's; the old engine returned 10, all rows, syntax errors,
+;; a truncated LAG default, ignored LIMIT/ORDER BY terms, or silently dropped/NULLed unsupported window forms.
+(def- test-r70-sql-regressions ((snap st/DbSnap)) -> bool !io
+  (let* ((ok-vals
+           (and (r70-expect snap "SELECT 10-(SELECT -5)" "15")
+                (r70-expect snap "SELECT id FROM emp WHERE salary-(SELECT -10) = 110 ORDER BY id" "1")
+                (r70-expect snap "SELECT id FROM emp WHERE (salary + 1) NOT IN (SELECT salary FROM emp WHERE salary > 1000) ORDER BY id"
+                            "1;2;3;4;5;6")
+                (r70-expect snap "SELECT id FROM emp WHERE (salary + 1) IN (SELECT salary FROM emp WHERE salary > 1000)" "")
+                (r70-expect snap "SELECT id FROM emp ORDER BY (SELECT 2), id DESC" "6;5;4;3;2;1")
+                (r70-expect snap "SELECT id, LAG(salary, 1, 0.5) OVER (ORDER BY id) AS p FROM emp ORDER BY id LIMIT 1" "1|0.5")
+                (r70-expect snap "SELECT id, LAG(salary, 1, salary) OVER (ORDER BY id) AS p FROM emp ORDER BY id LIMIT 1" "1|100")
+                (r70-expect snap "SELECT id, LAG(salary, 1+1) OVER (ORDER BY id) AS p FROM emp ORDER BY id"
+                            "1|N;2|N;3|100;4|120;5|120;6|80")
+                (r70-expect snap "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM emp ORDER BY id LIMIT 1, 2" "2|2;3|3")
+                (r70-expect snap "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM emp ORDER BY 2 DESC LIMIT 1+1" "6|6;5|5")
+                (r70-expect snap "SELECT typeof(v) FROM (SELECT id, CASE WHEN id = 1 THEN 'a' ELSE id END AS v FROM emp) AS s ORDER BY id LIMIT 2"
+                            "text;integer")
+                (r70-expect snap "SELECT typeof(v) FROM (SELECT id, CASE WHEN id = 1 THEN 2.5 ELSE salary END AS v FROM emp) AS s ORDER BY id LIMIT 2"
+                            "real;integer")))
+         (ok-closed
+           (and (equal (r70-sig (sw/sql-win-query snap "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + 100 AS rn FROM emp")) "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT id, -ROW_NUMBER() OVER (ORDER BY id) AS rn FROM emp")) "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT id, NTILE(2) OVER (ORDER BY id) AS n FROM emp")) "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM emp")) "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT DISTINCT dept, COUNT(*) OVER (PARTITION BY dept) AS c FROM emp"))
+                       "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT id, ROW_NUMBER() OVER w AS rn FROM emp WINDOW w AS (ORDER BY id)"))
+                       "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT v FROM (SELECT CASE WHEN id = 1 THEN 3.0 ELSE id END AS v FROM emp) AS s"))
+                       "ERR")
+                (equal (r70-sig (sw/sql-win-query snap "SELECT id, SUM(DISTINCT salary) OVER () AS s FROM emp")) "ERR")))
+         (sn0 (match (st/db-create-table snap (nodes-schema)) ((res/Ok x) x) ((res/Err _) snap)))
+         (cc-node (sw/cc-add-fk (sw/cc-empty) (sw/make-fkdef "nodes" "parent_id" "nodes" "id" (sw/FkCascade))))
+         (ok-self (res/ok-p (sw/sql-win-insert sn0 cc-node "nodes" (nrow 1 1))))
+         (ok-orphan (not (res/ok-p (sw/sql-win-insert sn0 cc-node "nodes" (nrow 2 7)))))
+         (ok-explain (res/ok-p (sp/explain-sql snap "SELECT * FROM emp WHERE id = 99999999999999999999" nil)))
+         (ok (and ok-vals ok-closed ok-self ok-orphan ok-explain)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "R70 regressions (scalar subquery literals, empty IN, LAG defaults/offsets, LIMIT forms, ORDER BY positions, "
+              "derived-table value types, fail-closed window forms, self-referencing FK insert, EXPLAIN wide literal)"))
+    ok))
+
+;; Snapshot with two extra tables: tnull(id, x NULL-able) and toff(id, offset, v), a column named like the keyword.
+(def- r72-snap ((snap st/DbSnap)) -> st/DbSnap
+  (let* ((cols-n (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'i64 t "")))
+         (cols-o (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "offset" 'i64 nil "")
+                       (dbt/make-coldef "v" 'i64 nil "")))
+         (s1 (match (st/db-create-table snap (dbt/make-tableschema 6 "tnull" 1 "id" cols-n nil 'local))
+               ((res/Ok x) x) ((res/Err _) snap)))
+         (s2 (match (st/db-create-table s1 (dbt/make-tableschema 7 "toff" 1 "id" cols-o nil 'local))
+               ((res/Ok x) x) ((res/Err _) s1)))
+         (s3 (put-all s2 6 (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 30)))
+                                 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 20)))
+                                 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 10)))
+                                 (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbNull)))))))
+    (put-all s3 7 (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 5) (dbt/DbInt 10)))
+                        (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbInt 20)))
+                        (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 7) (dbt/DbInt 30)))))))
+
+;; Count the queries in qs that return rows instead of failing closed, printing each one.
+(def- r72-accepted ((snap st/DbSnap) (qs (list str)) (n i64)) -> i64 !io
+  (if (null qs)
+    n
+    (let ((sig (r70-sig (sw/sql-win-query snap (car qs)))))
+      (if (equal sig "ERR")
+        (r72-accepted snap (cdr qs) n)
+        (let ((_ (say (cat "    accepted: " (car qs) " => " sig))))
+          (r72-accepted snap (cdr qs) (fx+ n 1)))))))
+
+;; Test 7: R72 regressions. Every expected value is SQLite 3.34.1's. Before R72 the window engine dropped frames
+;; and any junk after ASC/DESC (silently wrong sums and row numbers), ran OVER (garbage) over the whole table, read
+;; only the first column of multi-column scalar/IN subqueries, let "emp . *" drop columns, read ORDER BY -1 as a
+;; constant and 00000000001 as out of range, emitted "SELECT  FROM" for window-only select lists, and found OFFSET in
+;; a WHERE clause. NULLS FIRST/LAST (W7-C3) now parses strictly and matches SQLite.
+(def- test-r72-sql-regressions ((snap st/DbSnap)) -> bool !io
+  (let* ((s (r72-snap snap))
+         (w "ROW_NUMBER() OVER (ORDER BY id) AS rn")
+         (n-accepted
+           (r72-accepted s (list "SELECT id, SUM(salary) OVER (ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM emp"
+                                "SELECT id, SUM(salary) OVER (ORDER BY id ASC ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS s FROM emp"
+                                "SELECT id, SUM(salary) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS s FROM emp"
+                                "SELECT id, SUM(salary) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY x NULLS LAST garbage) AS rn FROM tnull"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY x DESC garbage NULLS FIRST) AS rn FROM tnull"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY x NULLS LAST ROWS UNBOUNDED PRECEDING) AS rn FROM tnull"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM tnull ORDER BY x ASC NULLS LAST garbage"
+                                "SELECT id, SUM(salary) OVER (garbage) AS s FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (garbage PARTITION BY dept ORDER BY id) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (PARTITION dept ORDER BY id) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER id) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY id,) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (PARTITION BY) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC garbage) AS rn FROM emp"
+                                "SELECT id, ROW_NUMBER() OVER (ORDER BY salary garbage) AS rn FROM emp"
+                                (cat "SELECT id, " w " FROM emp ORDER BY id DESC garbage")
+                                (cat "SELECT id, " w " FROM emp ORDER BY")
+                                (cat "SELECT id, " w " FROM emp ORDER BY id LIMIT 2 garbage")
+                                "SELECT id, LAG(salary, 1 garbage) OVER (ORDER BY id) AS p FROM emp"
+                                "SELECT (SELECT 1, 2)"
+                                "SELECT 1 IN (SELECT 1, 2)"
+                                "SELECT id FROM emp WHERE id IN (SELECT id, salary FROM emp) ORDER BY id"
+                                (cat "SELECT emp . *, " w " FROM emp")
+                                (cat "SELECT emp. *, " w " FROM emp")
+                                (cat "SELECT id, " w " FROM emp ORDER BY -1")
+                                (cat "SELECT id, " w " FROM emp ORDER BY -0")
+                                "SELECT id, ROW_NUMBER() OVER () AS rn FROM emp LIMIT 2 ORDER BY id")
+                         0))
+         (ok-vals
+           (and (r70-expect s "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id) AS rn FROM emp ORDER BY id"
+                            "1|3;2|1;3|2;4|3;5|2;6|1")
+                (r70-expect s "SELECT id, ROW_NUMBER() OVER (ORDER BY (CASE WHEN x IS NULL THEN 1 ELSE 0 END), x) AS rn FROM tnull ORDER BY id"
+                            "1|3;2|2;3|1;4|4")
+                (r70-expect s "SELECT id, ROW_NUMBER() OVER (ORDER BY x ASC NULLS LAST) AS rn FROM tnull ORDER BY id"
+                            "1|3;2|2;3|1;4|4")
+                (r70-expect s "SELECT id, ROW_NUMBER() OVER (ORDER BY x DESC NULLS FIRST) AS rn FROM tnull ORDER BY id"
+                            "1|2;2|3;3|4;4|1")
+                (r70-expect s "SELECT id, ROW_NUMBER() OVER (ORDER BY x DESC) AS rn FROM tnull ORDER BY id" "1|1;2|2;3|3;4|4")
+                (r70-expect s "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM tnull ORDER BY x ASC NULLS LAST, id"
+                            "3|3;2|2;1|1;4|4")
+                (r70-expect s "SELECT id FROM emp WHERE EXISTS (SELECT 1, 2) AND id = 1" "1")
+                (r70-expect s "SELECT (SELECT id FROM emp WHERE id = 1)" "1")
+                (r70-expect s (cat "SELECT 2 * 3 AS six, " w " FROM emp ORDER BY rn LIMIT 1") "6|1")
+                (r70-expect s (cat "SELECT id, " w " FROM emp ORDER BY 00000000001 DESC") "6|6;5|5;4|4;3|3;2|2;1|1")
+                (r70-expect s (cat "SELECT id, " w " FROM emp ORDER BY +2 DESC") "6|6;5|5;4|4;3|3;2|2;1|1")
+                (r70-expect s (cat "SELECT id, " w " FROM emp ORDER BY (2) DESC LIMIT 2") "6|6;5|5")
+                (r70-expect s (cat "SELECT id, " w " FROM emp ORDER BY 2147483648, id DESC LIMIT 2") "6|6;5|5")
+                (r70-expect s "SELECT ROW_NUMBER() OVER () AS rn FROM emp" "1;2;3;4;5;6")
+                (r70-expect s "SELECT COUNT(*) OVER () AS c FROM emp WHERE salary > 100" "3;3;3")
+                (r70-expect s (cat "SELECT id, " w " FROM toff WHERE \"offset\" > 1 ORDER BY id LIMIT 2 OFFSET 1") "3|2")
+                (r70-expect s "SELECT dept, RANK() OVER (ORDER BY SUM(salary) DESC) AS r FROM emp GROUP BY dept ORDER BY r"
+                            "eng|1;sales|2")))
+         (ok (and (fx= n-accepted 0) ok-vals)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ")
+              "R72 regressions (frames/junk fail closed, strict NULLS FIRST/LAST, OVER body shape, 1-column subqueries, "
+              "qualified *, SQLite ORDER BY positions, window-only select lists, OFFSET after LIMIT)"))
+    ok))
+
 (def main () -> str !io
   (let* ((_ (say "=== AlienDB Window / Subquery / FK / Cost-Based Planner Test Suite ==="))
          (snap (build-snap))
@@ -352,7 +525,9 @@
          (ok2 (test-subqueries snap))
          (ok3 (test-constraints snap))
          (ok4 (test-planner snap))
-         (ok5 (test-adversarial-regressions snap)))
-    (if (and ok1 ok2 ok3 ok4 ok5)
+         (ok5 (test-adversarial-regressions snap))
+         (ok6 (test-r70-sql-regressions snap))
+         (ok7 (test-r72-sql-regressions snap)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
       "SQL_WIN_PLAN_ALL_PASS"
       (error "SQL window/planner test suite failed"))))
