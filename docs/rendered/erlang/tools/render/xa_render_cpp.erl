@@ -1043,70 +1043,80 @@ xar_cpp_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
         true -> nil;
         false -> maps:get("__cpp_box_types", Stbl, nil)
     end,
-    case is_atom(Ty) of
-        true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        RawSym = case al_truthy(Isb) of
-            true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
-            false -> al_str(Ty)
-        end,
-        case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
-            true -> Hit = maps:get(Nm, EffTp, nil),
-            case is_list(Hit) of
-                true -> Hit;
-                false -> xar_cpp_pascal_ident(Nm, Kw)
-            end;
-            false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
-                true -> "int64_t";
-                false -> case (Nm =:= "int") of
-                    true -> xar_t11_int_name(Stbl, "cpp");
-                    false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
-                        true -> "AlVal";
-                        false -> case (Nm =:= "i32") of
-                            true -> "int32_t";
-                            false -> case (Nm =:= "u32") of
-                                true -> "uint32_t";
-                                false -> case (Nm =:= "u64") of
-                                    true -> "uint64_t";
-                                    false -> case (Nm =:= "u8") of
-                                        true -> "uint8_t";
-                                        false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                                            true -> "double";
-                                            false -> case (Nm =:= "f32") of
-                                                true -> "float";
-                                                false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                                                    true -> "bool";
-                                                    false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                                                        true -> "std::string";
-                                                        false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                                            true -> "AlSym";
-                                                            false -> case (Nm =:= "f64-vec") of
-                                                                true -> "std::vector<double>";
-                                                                false -> case (Nm =:= "i64-vec") of
-                                                                    true -> "std::vector<int64_t>";
-                                                                    false -> case (Nm =:= "f32-vec") of
-                                                                        true -> "std::vector<float>";
-                                                                        false -> case (Nm =:= "i32-vec") of
-                                                                            true -> "std::vector<int32_t>";
-                                                                            false -> case (Nm =:= "u8-vec") of
-                                                                                true -> "std::vector<uint8_t>";
-                                                                                false -> case (Nm =:= "pid") of
-                                                                                    true -> "AlPid<>";
-                                                                                    false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                                                                        true -> "AlVal";
-                                                                                        false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                                                            true -> "std::vector<AlVal>";
-                                                                                            false -> case (Nm =:= "map") of
-                                                                                                true -> "AlMap";
-                                                                                                false -> case (Nm =:= "pair") of
-                                                                                                    true -> "AlPair";
-                                                                                                    false -> case (Nm =:= "tuple") of
-                                                                                                        true -> "std::vector<AlVal>";
-                                                                                                        false -> case (Nm =:= "future") of
-                                                                                                            true -> "AlVal";
-                                                                                                            false -> Res = xar_cpp_lookup_pascal(RawSym, Env, Stbl, Kw),
-                                                                                                            case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Nm, BoxSet)) of
-                                                                                                                true -> ("AlBox<" ++ Res ++ ">");
-                                                                                                                false -> Res
+    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+        true -> xar_t12_sym_union_alsym([xar_t12_sym_lit_name(Ty)]);
+        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+            true -> xar_t12_refine_decorate(
+                xar_cpp_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset),
+                xar_t12_refine_note(Ty),
+                "cpp"
+            );
+            false -> case is_atom(Ty) of
+                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                RawSym = case al_truthy(Isb) of
+                    true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
+                    false -> al_str(Ty)
+                end,
+                case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
+                    true -> Hit = maps:get(Nm, EffTp, nil),
+                    case is_list(Hit) of
+                        true -> Hit;
+                        false -> xar_cpp_pascal_ident(Nm, Kw)
+                    end;
+                    false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
+                        true -> "int64_t";
+                        false -> case (Nm =:= "int") of
+                            true -> xar_t11_int_name(Stbl, "cpp");
+                            false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                                true -> "AlVal";
+                                false -> case (Nm =:= "i32") of
+                                    true -> "int32_t";
+                                    false -> case (Nm =:= "u32") of
+                                        true -> "uint32_t";
+                                        false -> case (Nm =:= "u64") of
+                                            true -> "uint64_t";
+                                            false -> case (Nm =:= "u8") of
+                                                true -> "uint8_t";
+                                                false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                                                    true -> "double";
+                                                    false -> case (Nm =:= "f32") of
+                                                        true -> "float";
+                                                        false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                                            true -> "bool";
+                                                            false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                                                true -> "std::string";
+                                                                false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                                                    true -> "AlSym";
+                                                                    false -> case (Nm =:= "f64-vec") of
+                                                                        true -> "std::vector<double>";
+                                                                        false -> case (Nm =:= "i64-vec") of
+                                                                            true -> "std::vector<int64_t>";
+                                                                            false -> case (Nm =:= "f32-vec") of
+                                                                                true -> "std::vector<float>";
+                                                                                false -> case (Nm =:= "i32-vec") of
+                                                                                    true -> "std::vector<int32_t>";
+                                                                                    false -> case (Nm =:= "u8-vec") of
+                                                                                        true -> "std::vector<uint8_t>";
+                                                                                        false -> case (Nm =:= "pid") of
+                                                                                            true -> "AlPid<>";
+                                                                                            false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                                                                                true -> "AlVal";
+                                                                                                false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                                                                    true -> "std::vector<AlVal>";
+                                                                                                    false -> case (Nm =:= "map") of
+                                                                                                        true -> "AlMap";
+                                                                                                        false -> case (Nm =:= "pair") of
+                                                                                                            true -> "AlPair";
+                                                                                                            false -> case (Nm =:= "tuple") of
+                                                                                                                true -> "std::vector<AlVal>";
+                                                                                                                false -> case (Nm =:= "future") of
+                                                                                                                    true -> "AlVal";
+                                                                                                                    false -> Res = xar_cpp_lookup_pascal(RawSym, Env, Stbl, Kw),
+                                                                                                                    case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Nm, BoxSet)) of
+                                                                                                                        true -> ("AlBox<" ++ Res ++ ">");
+                                                                                                                        false -> Res
+                                                                                                                    end
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end
@@ -1130,121 +1140,140 @@ xar_cpp_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                             end
                         end
                     end
-                end
-            end
-        end;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
-            StblNobox = case (BoxSet =:= nil orelse BoxSet =:= []) of
-                true -> Stbl;
-                false -> al_put(Stbl, "__cpp_box_types", nil)
-            end,
-            case (Hn =:= "?") of
-                true -> Inner = case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                    false -> "AlVal"
-                end,
-                ("std::optional<" ++ Inner ++ ">");
-                false -> case (Hn =:= "tuple") of
-                    true -> Ts = xar_cpp_render_type_list(Args, Kw, Env, Stbl, Tpset, nil),
-                    case (Ts =:= nil orelse Ts =:= []) of
-                        true -> "std::vector<AlVal>";
-                        false -> ("std::tuple<" ++ string_join(Ts, ", ") ++ ">")
-                    end;
-                    false -> case (Hn =:= "future") of
-                        true -> "AlVal";
-                        false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                            true -> Elem = case (is_list(Args) andalso Args =/= []) of
-                                true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, StblNobox, Tpset);
-                                false -> "AlVal"
-                            end,
-                            Vlen = case (Hn =:= "list") of
-                                true -> -1;
-                                false -> xar_vec_tail_len(Args)
-                            end,
-                            case (Vlen < 0) of
-                                true -> ("std::vector<" ++ Elem ++ ">");
-                                false -> ("std::vector<" ++ Elem ++ ">" ++ xar_len_cmt(Vlen))
+                end;
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                    true -> {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                    Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
+                    StblNobox = case (BoxSet =:= nil orelse BoxSet =:= []) of
+                        true -> Stbl;
+                        false -> al_put(Stbl, "__cpp_box_types", nil)
+                    end,
+                    case (Hn =:= "?") of
+                        true -> Inner = case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
+                            false -> "AlVal"
+                        end,
+                        ("std::optional<" ++ Inner ++ ">");
+                        false -> case (Hn =:= "tuple") of
+                            true -> Ts = xar_cpp_render_type_list(Args, Kw, Env, Stbl, Tpset, nil),
+                            case (Ts =:= nil orelse Ts =:= []) of
+                                true -> "std::vector<AlVal>";
+                                false -> ("std::tuple<" ++ string_join(Ts, ", ") ++ ">")
                             end;
-                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                true -> Vlen_1 = xar_prim_vec_len(Args),
-                                case (Vlen_1 < 0) of
-                                    true -> xar_cpp_render_type_tp(al_car(Ty), Kw, Env, Stbl, Tpset);
-                                    false -> ("std::vector<" ++ xar_cpp_prim_vec_elem(Hn) ++ ">" ++ xar_len_cmt(Vlen_1))
-                                end;
-                                false -> case (Hn =:= "map") of
-                                    true -> Kt = case (is_list(Args) andalso Args =/= []) of
+                            false -> case (Hn =:= "future") of
+                                true -> "AlVal";
+                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
+                                    true -> Elem = case (is_list(Args) andalso Args =/= []) of
                                         true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, StblNobox, Tpset);
                                         false -> "AlVal"
                                     end,
-                                    Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> xar_cpp_render_type_tp(al_car(al_cdr(Args)), Kw, Env, StblNobox, Tpset);
-                                        false -> "AlVal"
+                                    Vlen = case (Hn =:= "list") of
+                                        true -> -1;
+                                        false -> xar_vec_tail_len(Args)
                                     end,
-                                    ("std::unordered_map<" ++ Kt ++ ", " ++ Vt ++ ">");
-                                    false -> case (Hn =:= "pair") of
-                                        true -> At = case (is_list(Args) andalso Args =/= []) of
-                                            true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                            false -> "AlVal"
+                                    Slen = xar_t12_len_ident(
+                                        case (Hn =:= "list") of
+                                            true -> "";
+                                            false -> xar_t12_vec_tail_len_sym(Args, Stbl, EffTp)
                                         end,
-                                        Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                            true -> xar_cpp_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
-                                            false -> "AlVal"
-                                        end,
-                                        ("std::pair<" ++ At ++ ", " ++ Bt ++ ">");
-                                        false -> case (Hn =:= "values") of
-                                            true -> Ts_1 = xar_cpp_render_type_list(Args, Kw, Env, Stbl, Tpset, nil),
-                                            case (Ts_1 =:= nil orelse Ts_1 =:= []) of
-                                                true -> "AlVal";
-                                                false -> case al_null(al_cdr(Ts_1)) of
-                                                    true -> al_car(Ts_1);
-                                                    false -> ("std::tuple<" ++ string_join(Ts_1, ", ") ++ ">")
-                                                end
-                                            end;
-                                            false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                                true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
-                                                    true -> xar_cpp_render_type_list(al_car(Args), Kw, Env, StblNobox, Tpset, nil);
-                                                    false -> nil
-                                                end,
-                                                Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                    true -> xar_cpp_render_ret_type_tp(al_car(al_cdr(Args)), Kw, Env, StblNobox, Tpset);
+                                        Kw
+                                    ),
+                                    case (al_len(Slen) > 0) of
+                                        true -> ("std::vector<" ++ Elem ++ ">" ++ xar_t12_len_cmt_s(Slen));
+                                        false -> case (Vlen < 0) of
+                                            true -> ("std::vector<" ++ Elem ++ ">");
+                                            false -> ("std::vector<" ++ Elem ++ ">" ++ xar_len_cmt(Vlen))
+                                        end
+                                    end;
+                                    false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                        true -> Vlen_1 = xar_prim_vec_len(Args),
+                                        Slen_1 = xar_t12_len_ident(xar_t12_prim_vec_len_sym(Args, Stbl, EffTp), Kw),
+                                        case (al_len(Slen_1) > 0) of
+                                            true -> ("std::vector<" ++ xar_cpp_prim_vec_elem(Hn) ++ ">" ++ xar_t12_len_cmt_s(Slen_1));
+                                            false -> case (Vlen_1 < 0) of
+                                                true -> xar_cpp_render_type_tp(al_car(Ty), Kw, Env, Stbl, Tpset);
+                                                false -> ("std::vector<" ++ xar_cpp_prim_vec_elem(Hn) ++ ">" ++ xar_len_cmt(Vlen_1))
+                                            end
+                                        end;
+                                        false -> case (Hn =:= "map") of
+                                            true -> Kt = case (is_list(Args) andalso Args =/= []) of
+                                                true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, StblNobox, Tpset);
+                                                false -> "AlVal"
+                                            end,
+                                            Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                true -> xar_cpp_render_type_tp(al_car(al_cdr(Args)), Kw, Env, StblNobox, Tpset);
+                                                false -> "AlVal"
+                                            end,
+                                            ("std::unordered_map<" ++ Kt ++ ", " ++ Vt ++ ">");
+                                            false -> case (Hn =:= "pair") of
+                                                true -> At = case (is_list(Args) andalso Args =/= []) of
+                                                    true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
                                                     false -> "AlVal"
                                                 end,
-                                                ("std::function<" ++ Rt ++ "(" ++ string_join(Ps, ", ") ++ ")>");
-                                                false -> case (Hn =:= "struct") of
-                                                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                                        true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                                        false -> "AlVal"
+                                                Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                    true -> xar_cpp_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
+                                                    false -> "AlVal"
+                                                end,
+                                                ("std::pair<" ++ At ++ ", " ++ Bt ++ ">");
+                                                false -> case (Hn =:= "values") of
+                                                    true -> Ts_1 = xar_cpp_render_type_list(Args, Kw, Env, Stbl, Tpset, nil),
+                                                    case (Ts_1 =:= nil orelse Ts_1 =:= []) of
+                                                        true -> "AlVal";
+                                                        false -> case al_null(al_cdr(Ts_1)) of
+                                                            true -> al_car(Ts_1);
+                                                            false -> ("std::tuple<" ++ string_join(Ts_1, ", ") ++ ">")
+                                                        end
                                                     end;
-                                                    false -> case (Hn =:= "or") of
-                                                        true -> Ts_2 = xar_dedup_strs(
-                                                            xar_strip_blk_cmts_list(
-                                                                xar_cpp_render_type_list(xar_flatten_or_args(Args), Kw, Env, Stbl, Tpset, nil),
-                                                                nil
-                                                            )
-                                                        ),
-                                                        case (Ts_2 =:= nil orelse Ts_2 =:= []) of
-                                                            true -> "AlVal";
-                                                            false -> case al_null(al_cdr(Ts_2)) of
-                                                                true -> al_car(Ts_2);
-                                                                false -> ("AlVal /* " ++ string_join(Ts_2, " | ") ++ " */")
-                                                            end
-                                                        end;
-                                                        false -> case (Hn =:= "pid") of
-                                                            true -> case (is_list(Args) andalso Args =/= []) of
-                                                                true -> ("AlPid<" ++ xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset) ++ ">");
-                                                                false -> "AlPid<>"
+                                                    false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                                        true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
+                                                            true -> xar_cpp_render_type_list(al_car(Args), Kw, Env, StblNobox, Tpset, nil);
+                                                            false -> nil
+                                                        end,
+                                                        Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                            true -> xar_cpp_render_ret_type_tp(al_car(al_cdr(Args)), Kw, Env, StblNobox, Tpset);
+                                                            false -> "AlVal"
+                                                        end,
+                                                        ("std::function<" ++ Rt ++ "(" ++ string_join(Ps, ", ") ++ ")>");
+                                                        false -> case (Hn =:= "struct") of
+                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                                                true -> xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
+                                                                false -> "AlVal"
                                                             end;
-                                                            false -> Cname = xar_cpp_lookup_pascal(al_str(al_car(Ty)), Env, Stbl, Kw),
-                                                            Ts_3 = xar_cpp_render_type_list(Args, Kw, Env, StblNobox, EffTp, nil),
-                                                            Res_1 = case (Ts_3 =:= nil orelse Ts_3 =:= []) of
-                                                                true -> Cname;
-                                                                false -> (Cname ++ "<" ++ string_join(Ts_3, ", ") ++ ">")
-                                                            end,
-                                                            case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Hn, BoxSet)) of
-                                                                true -> ("AlBox<" ++ Res_1 ++ ">");
-                                                                false -> Res_1
+                                                            false -> case (Hn =:= "or") of
+                                                                true -> Sn = xar_t12_sym_union_names(xar_flatten_or_args(Args)),
+                                                                case (not (Sn =:= nil orelse Sn =:= [])) of
+                                                                    true -> xar_t12_sym_union_alsym(Sn);
+                                                                    false ->
+                                                                        Ts_2 = xar_dedup_strs(
+                                                                            xar_strip_blk_cmts_list(
+                                                                                xar_cpp_render_type_list(xar_flatten_or_args(Args), Kw, Env, Stbl, Tpset, nil),
+                                                                                nil
+                                                                            )
+                                                                        ),
+                                                                        case (Ts_2 =:= nil orelse Ts_2 =:= []) of
+                                                                            true -> "AlVal";
+                                                                            false -> case al_null(al_cdr(Ts_2)) of
+                                                                                true -> al_car(Ts_2);
+                                                                                false -> ("AlVal /* " ++ string_join(Ts_2, " | ") ++ " */")
+                                                                            end
+                                                                        end
+                                                                end;
+                                                                false -> case (Hn =:= "pid") of
+                                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                                        true -> ("AlPid<" ++ xar_cpp_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset) ++ ">");
+                                                                        false -> "AlPid<>"
+                                                                    end;
+                                                                    false -> Cname = xar_cpp_lookup_pascal(al_str(al_car(Ty)), Env, Stbl, Kw),
+                                                                    Ts_3 = xar_cpp_render_type_list(Args, Kw, Env, StblNobox, EffTp, nil),
+                                                                    Res_1 = case (Ts_3 =:= nil orelse Ts_3 =:= []) of
+                                                                        true -> Cname;
+                                                                        false -> (Cname ++ "<" ++ string_join(Ts_3, ", ") ++ ">")
+                                                                    end,
+                                                                    case ((not (BoxSet =:= nil orelse BoxSet =:= [])) andalso maps:is_key(Hn, BoxSet)) of
+                                                                        true -> ("AlBox<" ++ Res_1 ++ ">");
+                                                                        false -> Res_1
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -1255,10 +1284,10 @@ xar_cpp_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                                 end
                             end
                         end
-                    end
+                    end;
+                    false -> "AlVal"
                 end
-            end;
-            false -> "AlVal"
+            end
         end
     end.
 

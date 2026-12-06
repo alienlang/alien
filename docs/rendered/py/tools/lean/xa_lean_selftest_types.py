@@ -2394,6 +2394,7 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
         )
         k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre)
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre)
+        k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre)
         return (
             (
                 (
@@ -2417,7 +2418,11 @@ def xal_run_self_test_serial(lean_bin, tmp_dir):
                                                                                         (
                                                                                             (
                                                                                                 (
-                                                                                                    (((k26 if al_truthy(k25) else None) if al_truthy(k24) else None) if al_truthy(k23) else None)
+                                                                                                    (
+                                                                                                        (((k27 if al_truthy(k26) else None) if al_truthy(k25) else None) if al_truthy(k24) else None)
+                                                                                                        if al_truthy(k23)
+                                                                                                        else None
+                                                                                                    )
                                                                                                     if al_truthy(k22)
                                                                                                     else None
                                                                                                 )
@@ -2533,8 +2538,32 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, True)
         p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, True)
         p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, True)
+        p27 = xal_st_prep_t12(lean_bin, tmp_dir, True)
         jobs = xal_st_collect_jobs(
-            [p9, p8, p3, p12, p16, p19, p20, p21, p22, p26, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24, p25],
+            [
+                p9,
+                p8,
+                p3,
+                p12,
+                p16,
+                p19,
+                p20,
+                p21,
+                p22,
+                p26,
+                p27,
+                p15,
+                p4,
+                p7,
+                p17,
+                p6,
+                p2,
+                p5,
+                p13,
+                p18,
+                p24,
+                p25
+            ],
             None
         )
         all_jobs = xal_st_prioritize_jobs(jobs, None, None)
@@ -2564,6 +2593,7 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
         k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, p24, res_map, True)
         k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, p25, res_map, True)
         k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, True)
+        k27 = xal_st_finish_t12(lean_bin, tmp_dir, p27, res_map, True)
         return (
             (
                 (
@@ -2587,7 +2617,11 @@ def xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads):
                                                                                         (
                                                                                             (
                                                                                                 (
-                                                                                                    (((k26 if al_truthy(k25) else None) if al_truthy(k24) else None) if al_truthy(k23) else None)
+                                                                                                    (
+                                                                                                        (((k27 if al_truthy(k26) else None) if al_truthy(k25) else None) if al_truthy(k24) else None)
+                                                                                                        if al_truthy(k23)
+                                                                                                        else None
+                                                                                                    )
                                                                                                     if al_truthy(k22)
                                                                                                     else None
                                                                                                 )

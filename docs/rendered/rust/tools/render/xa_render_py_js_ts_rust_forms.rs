@@ -605,9 +605,9 @@ pub fn xar_render_case_if(kvar: Val, clauses: Val, mode: Val, lvl: Val, env: Val
                 bytes_concat(reverse(cons(tail_2, acc)))
             } else {
                 let tail_2 = if al_truthy(&(first)) {
-                    xar_emit_ret_str(xar_lit_nil(lang), mode, lvl, lang)
+                    xar_emit_ret_str(xar_t12_case_fallback(lang), mode, lvl, lang)
                 } else {
-                    concat(pad, "} else {\n", xar_emit_ret_str(xar_lit_nil(lang), mode, al_wrap((lvl + 1)), lang), pad, "}\n")
+                    concat(pad, "} else {\n", xar_emit_ret_str(xar_t12_case_fallback(lang), mode, al_wrap((lvl + 1)), lang), pad, "}\n")
                 };
                 bytes_concat(reverse(cons(tail_2, acc)))
             }
@@ -1592,7 +1592,9 @@ pub fn xar_outer_tpset(otps: Val, onames: Val, kw: Val, tpset: Val) -> Val {
 /// scopes and bounds those enclosing type parameters without declaring them on this definition.
 pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Val, stbl: Val, lang: Val) -> Val {
     let (_fn_sym, fn_raw, tparams0) = xar_split_fn_hdr(head(tail(form)));
-    let (tparams, evars) = xar_partition_tparams(tparams0);
+    let (tparams_all, evars) = xar_partition_tparams(tparams0);
+    let lenvs = xar_t12_len_tparams(form, tparams_all);
+    let tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None);
     let params = head(tail(tail(form)));
     let rest = tail(tail(tail(form)));
     let kw = xar_env_kw(env0);
@@ -1611,7 +1613,7 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
     let outer = (if stbl.is_none() { None } else { stbl.get("__outer_tparams") });
     let otps = xar_tparam_strs(outer, None);
     let onames = (if stbl.is_none() { None } else { stbl.get("__outer_tp_names") });
-    let tpset = xar_outer_tpset(otps, onames, kw, tpset0);
+    let tpset = xar_t12_tpset_with_lens(xar_outer_tpset(otps, onames, kw, tpset0), lenvs);
     let stbl_in = if outer.is_none() {
         stbl
     } else {

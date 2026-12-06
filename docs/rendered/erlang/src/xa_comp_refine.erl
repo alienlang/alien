@@ -1,0 +1,1491 @@
+% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
+-module(alien_mod).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/4, xa_ref_fv_chk_preds/3, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_rw_ret_spec/5, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/5, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/3, xa_ref_rw_lam/3, xa_ref_lam_fix/3, xa_ref_lam_eval/4, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_binders_refined_p/1, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_lam_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/2, xa_ref_rw_member_def/3, xa_ref_rw_members/4, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_parse_uint_str/3]).
+
+%% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
+xa_ref_low(X) ->
+    string:lowercase(al_str(X)).
+
+%% `xa-ref-low` for a candidate binder of any shape: a non-symbol can never match a declaration name.
+xa_ref_low2(X) ->
+    case is_atom(X) of
+        true -> xa_ref_low(X);
+        false -> ""
+    end.
+
+%% True when `s` starts with `pfx`, used for the generated `<struct>-with-<field>` updater exemption.
+xa_ref_prefix_p(S, Pfx) ->
+    case (al_len(S) >= al_len(Pfx)) of true -> string_eq_at(S, 0, Pfx); false -> nil end.
+
+%% True when `x` can bind a refinement predicate: a plain non-reserved symbol, never a keyword, number,
+%% effect token, qualified name or list.
+xa_ref_binder_sym_p(X) ->
+    case is_atom(X) of
+        true ->
+            case (not (X =:= nil orelse X =:= [])) of
+                true ->
+                    case (not (X =:= true)) of
+                        true ->
+                            begin
+                                S = xa_ref_low(X),
+                                ((al_len(S) > 0) andalso
+                                    (not (al_at(S, 0) =:= 33)) andalso
+                                    (not (S =:= "_")) andalso
+                                    (not (S =:= "nil")) andalso
+                                    (string_find(S, "/", 0) < 0))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Binds a refinement predicate's binder to the value it constrains with a `let` instead of renaming the binder
+%% inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
+%% shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
+%% always meant, so no rename can turn a predicate into a tautology.
+xa_ref_bind_pred(Pred, Bsym, To) ->
+    case (Pred =:= nil orelse Pred =:= []) of
+        true -> nil;
+        false -> ['let', [[Bsym, To]], Pred]
+    end.
+
+%% Folds a predicate list into one expression: `nil` for none, the predicate itself for one, an `and` chain
+%% otherwise, so a single-predicate alias keeps the exact shape the user wrote.
+xa_ref_conj_list(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Ps)) of
+            true -> al_car(Ps);
+            false -> al_cons('and', Ps)
+        end
+    end.
+
+%% Conjoins an alias predicate with an inline one, dropping either side when it is absent.
+xa_ref_conj(A, B) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> B;
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> A;
+            false -> ['and', A, B]
+        end
+    end.
+
+%% True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
+%% refinement of `map` and `(> p 0)` always is.
+xa_ref_type_head_p(Hd, Tnames) ->
+    case is_atom(Hd) of
+        true ->
+            begin
+                S = xa_ref_low(Hd),
+                case xa_builtin_type_name_p(S) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case xa_numeric_type_name_p(S) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (not al_null(xa_sb_has_p(S, Tnames)))
+                        end
+                end
+            end;
+        false -> nil
+    end.
+
+%% True when every element of `ps` is a call-shaped predicate form, the locked refinement grammar for the
+%% predicates of a refinement spec (several predicates mean their conjunction).
+xa_ref_preds_shape_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Ps)) andalso
+                al_truthy(xa_proper_list_p(al_car(Ps))) andalso
+                is_atom(al_car(al_car(Ps)))) of
+                true -> xa_ref_preds_shape_p(al_cdr(Ps));
+                false -> nil
+            end
+        end
+    end.
+
+%% Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
+%% `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+xa_ref_param_head_p(S) ->
+    xa_str_in(
+        S,
+        "fn",
+        "function",
+        "values",
+        "struct",
+        "data",
+        "type",
+        "module",
+        "import",
+        "?",
+        "tuple",
+        "or",
+        "opt",
+        "map",
+        "vec",
+        "vector",
+        "pvec",
+        "list",
+        "pair",
+        "future",
+        "pid",
+        "t",
+        "nil",
+        "_",
+        "any"
+    ).
+
+%% True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
+%% or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+xa_ref_base_ok_p(Hd, Tnames) ->
+    case is_atom(Hd) of
+        true ->
+            case (not (Hd =:= nil orelse Hd =:= [])) of
+                true ->
+                    begin
+                        S = xa_ref_low(Hd),
+                        case (al_len(S) > 0) of
+                            true ->
+                                case (not (al_at(S, 0) =:= 33)) of
+                                    true ->
+                                        case al_null(xa_ref_param_head_p(S)) of
+                                            true ->
+                                                begin
+                                                    Ar = xa_sb_get_val(S, Tnames),
+                                                    ((Ar =:= nil orelse Ar =:= []) orelse (Ar =:= 0))
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when the base of a refinement spec provably takes no type arguments: an atomic builtin or numeric
+%% type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
+%% binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
+%% binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+xa_ref_base_atomic_p(Hd, Tnames) ->
+    case is_atom(Hd) of
+        true ->
+            begin
+                S = xa_ref_low(Hd),
+                case xa_builtin_type_name_p(S) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        case xa_numeric_type_name_p(S) of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (xa_sb_get_val(S, Tnames) =:= 0)
+                        end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Classifies a type expression: 2 for a well-formed refinement spec `(Base binder pred ...)`, 1 for an attempt
+%% whose binder is unusable (rejected by the caller), 0 for a plain or parameterized type.
+xa_ref_spec_kind(Texpr, Tnames, Tpset) ->
+    case (al_null((is_list(Texpr) andalso Texpr =/= [])) orelse
+        al_null(xa_proper_list_p(Texpr)) orelse
+        (xa_list_len(Texpr) < 3)) of
+        true -> 0;
+        false ->
+            B = al_nth(1, Texpr),
+            Ps = al_cdr(al_cdr(Texpr)),
+            Atomic = xa_ref_base_atomic_p(al_car(Texpr), Tnames),
+            case al_null(xa_ref_base_ok_p(al_car(Texpr), Tnames)) of
+                true -> 0;
+                false -> case al_null(xa_ref_preds_shape_p(Ps)) of
+                    true -> 0;
+                    false -> case (not al_null(xa_sb_has_p(xa_ref_low2(B), Tpset))) of
+                        true -> 0;
+                        false -> case ((Atomic =:= nil orelse Atomic =:= []) andalso
+                            (not al_null(xa_sb_has_p(xa_ref_low2(B), Tnames)))) of
+                            true -> 0;
+                            false -> case ((Atomic =:= nil orelse Atomic =:= []) andalso
+                                is_atom(B) andalso
+                                al_truthy(xa_ref_type_head_p(B, Tnames))) of
+                                true -> 0;
+                                false -> case al_null(xa_ref_binder_sym_p(B)) of
+                                    true -> 1;
+                                    false -> 2
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
+%% from silently compiling as an unconstrained type.
+xa_ref_chk_spec(Kind, Texpr, Ctx) ->
+    case (Kind =:= 1) of
+        true -> error(("Type error: refinement binder must be a variable symbol in " ++ (Ctx ++ (": " ++ format_sexp(Texpr)))));
+        false -> true
+    end.
+
+%% Collects every declared struct, ADT and type-alias name of the unit with its arity, the vocabulary that keeps
+%% a refinement spec apart from a parameterized type application.
+xa_ref_collect_tnames(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                al_truthy(xa_str_in(xa_ref_low(al_car(F)), "type", "struct", "defstruct", "data"))) of
+                true ->
+                    H = xa_parse_type_hdr(al_nth(1, F), "Type error"),
+                    xa_ref_collect_tnames(al_cdr(Forms), xa_avl_put(al_nth(0, H), al_nth(1, H), Acc));
+                false -> xa_ref_collect_tnames(al_cdr(Forms), Acc)
+            end
+    end.
+
+%% Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
+%% parameter as a refinement binder.
+xa_ref_hdr_tpset(Hdr) ->
+    xa_str_list_to_avl(al_nth(2, xa_parse_type_hdr(Hdr, "Type error")), nil).
+
+%% Node budget of the free-variable scan of an alias predicate; a predicate past the budget is accepted, so
+%% the check never turns a pathological but legal predicate into a compile error.
+xa_ref_fv_lim() ->
+    2048.
+
+%% Binding special forms the free-variable scan models exactly.
+xa_ref_fv_binder_head_p(S) ->
+    xa_str_in(S, "let", "let*", "lambda").
+
+%% Heads the free-variable scan does not model: binding forms whose binders it cannot read, and `quote`,
+%% whose datum is not an expression at all. Only that sub-expression is skipped. Every sibling expression
+%% still has to pass, so meeting one of these can no longer wave a free variable through the rest of the
+%% predicate.
+xa_ref_fv_opaque_head_p(S) ->
+    xa_str_in(
+        S,
+        "bind",
+        "mv-let",
+        "match",
+        "recv-match",
+        "par-let",
+        "with-arena",
+        "case",
+        "quote",
+        "for"
+    ).
+
+%% Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+xa_ref_fv_literal_sym_p(X) ->
+    case (X =:= nil orelse X =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (X =:= true) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    begin
+                        S = xa_ref_low(X),
+                        ((S =:= "t") orelse
+                            (S =:= "nil") orelse
+                            (S =:= "_") orelse
+                            ((al_len(S) > 0) andalso ((al_at(S, 0) =:= 58) orelse (al_at(S, 0) =:= 33))))
+                    end
+            end
+    end.
+
+%% Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+xa_ref_fv_bnd_name(B) ->
+    case is_atom(B) of
+        true -> B;
+        false -> case al_null((is_list(B) andalso B =/= [])) of
+            true -> nil;
+            false -> case is_atom(al_car(B)) of
+                true -> al_car(B);
+                false -> case (al_pairp(al_car(B)) andalso is_atom(al_car(al_car(B)))) of
+                    true -> al_car(al_car(B));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Adds every name a binding or parameter list introduces to the scope set.
+xa_ref_fv_add_names(Bs, Sc) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> Sc;
+        false ->
+            Nm = xa_ref_fv_bnd_name(al_car(Bs)),
+            xa_ref_fv_add_names(
+                al_cdr(Bs),
+                case is_atom(Nm) of
+                    true -> xa_avl_put(xa_ref_low(Nm), true, Sc);
+                    false -> Sc
+                end
+            )
+    end.
+
+%% Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+xa_ref_fv_push_inits(Bs, Sc, Stk) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> Stk;
+        false ->
+            B = al_car(Bs),
+            xa_ref_fv_push_inits(
+                al_cdr(Bs),
+                Sc,
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true -> al_cons(al_cons(al_nth(1, B), Sc), Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% Pushes every initializer of a `let*` binding list under the scope in effect AT that binding: the names
+%% earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
+%% later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
+%% the use site's `y` while the scan called it bound.
+xa_ref_fv_push_inits_seq(Bs, Sc, Stk) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> Stk;
+        false ->
+            B = al_car(Bs),
+            Nm = xa_ref_fv_bnd_name(B),
+            Nstk = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                true -> al_cons(al_cons(al_nth(1, B), Sc), Stk);
+                false -> Stk
+            end,
+            xa_ref_fv_push_inits_seq(
+                al_cdr(Bs),
+                case is_atom(Nm) of
+                    true -> xa_avl_put(xa_ref_low(Nm), true, Sc);
+                    false -> Sc
+                end,
+                Nstk
+            )
+    end.
+
+%% Pushes every form of a body list onto the scan worklist under scope `sc`.
+xa_ref_fv_push_body(Es, Sc, Stk) ->
+    case al_null((is_list(Es) andalso Es =/= [])) of
+        true -> Stk;
+        false -> xa_ref_fv_push_body(al_cdr(Es), Sc, al_cons(al_cons(al_car(Es), Sc), Stk))
+    end.
+
+%% Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
+%% tokens are types rather than expressions.
+xa_ref_fv_lam_body(E) ->
+    Rest = al_cdr(al_cdr(E)),
+    case ((is_list(Rest) andalso Rest =/= []) andalso
+        is_atom(al_car(Rest)) andalso
+        (xa_ref_low(al_car(Rest)) =:= "->")) of
+        true -> al_cdr(al_cdr(Rest));
+        false -> Rest
+    end.
+
+%% Worklist scan of an alias predicate rejecting any free value name: only the alias binder, a name bound
+%% inside the predicate and a call head (a function name) may appear. A refined alias is expanded at every
+%% use site, so a free name would silently capture whatever the use site happens to bind under that name
+%% (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`).
+xa_ref_fv_scan(Stk, Bsym, Ctx, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false -> case (N > xa_ref_fv_lim()) of
+            true -> true;
+            false -> It = al_car(Stk),
+            E = al_car(It),
+            Sc = al_cdr(It),
+            Rem = al_cdr(Stk),
+            case al_truthy(xa_ref_fv_literal_sym_p(E)) of
+                true -> xa_ref_fv_scan(Rem, Bsym, Ctx, (N + 1));
+                false -> case is_atom(E) of
+                    true -> case ((xa_ref_low(E) =:= xa_ref_low(Bsym)) orelse (not al_null(xa_sb_has_p(xa_ref_low(E), Sc)))) of
+                        true -> xa_ref_fv_scan(Rem, Bsym, Ctx, (N + 1));
+                        false -> error(("Type error: refinement predicate in " ++ (Ctx ++ (" references free variable " ++ (al_str(E) ++ ("; only the binder " ++ (al_str(Bsym) ++ " and function names may appear")))))))
+                    end;
+                    false -> case al_null((is_list(E) andalso E =/= [])) of
+                        true -> xa_ref_fv_scan(Rem, Bsym, Ctx, (N + 1));
+                        false -> case al_null(xa_proper_list_p(E)) of
+                            true -> xa_ref_fv_scan(Rem, Bsym, Ctx, (N + 1));
+                            false -> case al_null(is_atom(al_car(E))) of
+                                true -> xa_ref_fv_scan(xa_ref_fv_push_body(E, Sc, Rem), Bsym, Ctx, (N + 1));
+                                false -> case al_truthy(xa_ref_fv_opaque_head_p(xa_ref_low(al_car(E)))) of
+                                    true -> xa_ref_fv_scan(Rem, Bsym, Ctx, (N + 1));
+                                    false -> case al_truthy(xa_ref_fv_binder_head_p(xa_ref_low(al_car(E)))) of
+                                        true -> Hs = xa_ref_low(al_car(E)),
+                                        Bs = al_nth(1, E),
+                                        Nsc = xa_ref_fv_add_names(Bs, Sc),
+                                        case (Hs =:= "lambda") of
+                                            true -> xa_ref_fv_scan(xa_ref_fv_push_body(xa_ref_fv_lam_body(E), Nsc, Rem), Bsym, Ctx, (N + 1));
+                                            false -> case (Hs =:= "let") of
+                                                true -> xa_ref_fv_scan(
+                                                    xa_ref_fv_push_inits(Bs, Sc, xa_ref_fv_push_body(al_cdr(al_cdr(E)), Nsc, Rem)),
+                                                    Bsym,
+                                                    Ctx,
+                                                    (N + 1)
+                                                );
+                                                false -> xa_ref_fv_scan(
+                                                    xa_ref_fv_push_inits_seq(Bs, Sc, xa_ref_fv_push_body(al_cdr(al_cdr(E)), Nsc, Rem)),
+                                                    Bsym,
+                                                    Ctx,
+                                                    (N + 1)
+                                                )
+                                            end
+                                        end;
+                                        false -> xa_ref_fv_scan(xa_ref_fv_push_body(al_cdr(E), Sc, Rem), Bsym, Ctx, (N + 1))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Runs the free-variable check over every predicate of one refined alias.
+xa_ref_fv_chk_preds(Ps, Bsym, Ctx) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            _R = xa_ref_fv_scan([[al_car(Ps)]], Bsym, Ctx, 0),
+            xa_ref_fv_chk_preds(al_cdr(Ps), Bsym, Ctx)
+    end.
+
+%% Collects the unit's refined `(type Name (Base b pred ...))` aliases into `(table plain-table order)`:
+%% each refined alias records `(binder preds base)` and each plain `(type A B)` records its target, so a plain
+%% alias of a refined one inherits the refinement.
+xa_ref_collect_refs(Forms, Tnames, Tab, Plains, Order) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> [Tab, Plains, lists:reverse(Order)];
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (xa_ref_low(al_car(F)) =:= "type") andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                (xa_list_len(F) =:= 3)) of
+                true ->
+                    Hdr = al_nth(1, F),
+                    Nm = al_nth(0, xa_parse_type_hdr(Hdr, "Type error")),
+                    Tgt = al_nth(2, F),
+                    Kind = xa_ref_spec_kind(Tgt, Tnames, xa_ref_hdr_tpset(Hdr)),
+                    _Chk = xa_ref_chk_spec(Kind, Tgt, ("type " ++ Nm)),
+                    case (Kind =:= 2) of
+                        true -> case (not al_null(xa_sb_has_p(Nm, Tab))) of
+                            true -> error(("Type error: duplicate type alias " ++ Nm));
+                            false ->
+                                _Fv = xa_ref_fv_chk_preds(al_cdr(al_cdr(Tgt)), al_nth(1, Tgt), ("type " ++ Nm)),
+                                xa_ref_collect_refs(
+                                    al_cdr(Forms),
+                                    Tnames,
+                                    xa_avl_put(Nm, [al_nth(1, Tgt), al_cdr(al_cdr(Tgt)), al_car(Tgt)], Tab),
+                                    Plains,
+                                    al_cons(Nm, Order)
+                                )
+                        end;
+                        false -> case (is_atom(Tgt) andalso (not (Tgt =:= nil orelse Tgt =:= []))) of
+                            true -> xa_ref_collect_refs(al_cdr(Forms), Tnames, Tab, xa_avl_put(Nm, Tgt, Plains), al_cons(Nm, Order));
+                            false -> xa_ref_collect_refs(al_cdr(Forms), Tnames, Tab, Plains, Order)
+                        end
+                    end;
+                false -> xa_ref_collect_refs(al_cdr(Forms), Tnames, Tab, Plains, Order)
+            end
+    end.
+
+%% Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
+%% outward; a plain alias is followed through, and a repeated name is a cycle and fails closed.
+xa_ref_chain_loop(Nm, Tab, Plains, Seen, Acc) ->
+    case (not al_null(xa_sb_has_p(Nm, Seen))) of
+        true -> error(("Type error: cyclic refined type alias " ++ Nm));
+        false -> Ent = xa_sb_get_val(Nm, Tab),
+        Pl = xa_sb_get_val(Nm, Plains),
+        case (not (Ent =:= nil orelse Ent =:= [])) of
+            true -> xa_ref_chain_loop(
+                xa_ref_low(al_nth(2, Ent)),
+                Tab,
+                Plains,
+                xa_avl_put(Nm, true, Seen),
+                al_cons(al_cons(al_nth(0, Ent), al_nth(1, Ent)), Acc)
+            );
+            false -> case (not (Pl =:= nil orelse Pl =:= [])) of
+                true -> xa_ref_chain_loop(xa_ref_low(Pl), Tab, Plains, xa_avl_put(Nm, true, Seen), Acc);
+                false -> Acc
+            end
+        end
+    end.
+
+%% Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
+%% `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+xa_ref_resolve_one(Nm, Tab, Plains) ->
+    xa_ref_chain_loop(Nm, Tab, Plains, nil, nil).
+
+%% Builds the resolved refinement table keyed by alias name; a plain alias of a refined one resolves to the
+%% same levels, so `(type MyPort Port)` keeps `Port`'s predicate.
+xa_ref_resolve_all(Names, Tab, Plains, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            xa_ref_resolve_all(
+                al_cdr(Names),
+                Tab,
+                Plains,
+                xa_avl_put(al_car(Names), xa_ref_resolve_one(al_car(Names), Tab, Plains), Acc)
+            )
+    end.
+
+%% Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+xa_ref_level_pred(Lv, To) ->
+    xa_ref_bind_pred(xa_ref_conj_list(al_cdr(Lv)), al_car(Lv), To).
+
+%% Folds every chain level of a resolved alias into one predicate over `to`.
+xa_ref_levels_pred(Lvs, To, Acc) ->
+    case (Lvs =:= nil orelse Lvs =:= []) of
+        true -> Acc;
+        false -> xa_ref_levels_pred(al_cdr(Lvs), To, xa_ref_conj(Acc, xa_ref_level_pred(al_car(Lvs), To)))
+    end.
+
+%% Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+xa_ref_alias_pred(Nm, To, Rtab) ->
+    Lvs = xa_sb_get_val(Nm, Rtab),
+    case (Lvs =:= nil orelse Lvs =:= []) of
+        true -> nil;
+        false -> xa_ref_levels_pred(Lvs, To, nil)
+    end.
+
+%% Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
+%% refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
+xa_ref_type_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
+    case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
+        true -> P = xa_ref_alias_pred(xa_ref_low(Rawt), To, Rtab),
+        case (P =:= nil orelse P =:= []) of
+            true -> nil;
+            false -> al_cons(Rawt, P)
+        end;
+        false -> Kind = xa_ref_spec_kind(Rawt, Tnames, Tpset),
+        _Chk = xa_ref_chk_spec(Kind, Rawt, Ctx),
+        case (not (Kind =:= 2)) of
+            true -> nil;
+            false ->
+                Base = al_car(Rawt),
+                Inner = xa_ref_bind_pred(xa_ref_conj_list(al_cdr(al_cdr(Rawt))), al_nth(1, Rawt), To),
+                Outer = case is_atom(Base) of
+                    true -> xa_ref_alias_pred(xa_ref_low(Base), To, Rtab);
+                    false -> nil
+                end,
+                al_cons(Base, xa_ref_conj(Outer, Inner))
+        end
+    end.
+
+%% Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
+%% refinement slot; every other shape is kept verbatim for the existing parameter validation.
+xa_ref_rw_binder(P, Rtab, Tnames, Tpset, Ctx) ->
+    case (al_null((is_list(P) andalso P =/= [])) orelse
+        al_null(xa_proper_list_p(P)) orelse
+        al_null(is_atom(al_car(P))) orelse
+        al_null(al_pairp(al_cdr(P))) orelse
+        (xa_list_len(P) > 3)) of
+        true -> P;
+        false ->
+            Nm = al_car(P),
+            Old = case al_pairp(al_cdr(al_cdr(P))) of
+                true -> al_nth(2, P);
+                false -> nil
+            end,
+            R = xa_ref_type_pred(al_nth(1, P), Nm, Rtab, Tnames, Tpset, Ctx),
+            case (R =:= nil orelse R =:= []) of
+                true -> P;
+                false -> [Nm, al_car(R), xa_ref_conj(al_cdr(R), Old)]
+            end
+    end.
+
+%% Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+xa_ref_rw_binders(Ps, Rtab, Tnames, Tpset, Ctx, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> xa_rev_prepend(Acc, Ps);
+            false -> xa_ref_rw_binders(
+                al_cdr(Ps),
+                Rtab,
+                Tnames,
+                Tpset,
+                Ctx,
+                al_cons(xa_ref_rw_binder(al_car(Ps), Rtab, Tnames, Tpset, Ctx), Acc)
+            )
+        end
+    end.
+
+%% Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
+%% lowering already turns into an `ensures` over `result`.
+xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx) ->
+    case (is_atom(Rawret) andalso (not (Rawret =:= nil orelse Rawret =:= []))) of
+        true -> P = xa_ref_alias_pred(xa_ref_low(Rawret), result, Rtab),
+        case (P =:= nil orelse P =:= []) of
+            true -> Rawret;
+            false -> [Rawret, P]
+        end;
+        false -> case ((is_list(Rawret) andalso Rawret =/= []) andalso
+            al_truthy(xa_proper_list_p(Rawret)) andalso
+            (xa_list_len(Rawret) =:= 2) andalso
+            is_atom(al_car(Rawret))) of
+            true -> P_1 = xa_ref_alias_pred(xa_ref_low(al_car(Rawret)), result, Rtab),
+            case (P_1 =:= nil orelse P_1 =:= []) of
+                true -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx);
+                false -> [al_car(Rawret), xa_ref_conj(P_1, al_nth(1, Rawret))]
+            end;
+            false -> xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx)
+        end
+    end.
+
+%% Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx) ->
+    R = xa_ref_type_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx),
+    case (R =:= nil orelse R =:= []) of
+        true -> Rawret;
+        false -> [al_car(R), al_cdr(R)]
+    end.
+
+%% Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
+%% the capability annotation and body left exactly as written.
+xa_ref_rw_def(F, Rtab, Tnames) ->
+    Hdr = al_nth(1, F),
+    Tps = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> al_nth(2, xa_parse_fn_hdr(Hdr, "Function error"));
+        false -> nil
+    end,
+    Tpset = xa_str_list_to_avl(Tps, nil),
+    Ctx = (xa_ref_low(al_car(F)) ++ (" " ++ al_str(xa_def_hdr_name(Hdr)))),
+    Nps = xa_ref_rw_binders(al_nth(2, F), Rtab, Tnames, Tpset, Ctx, nil),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Hasret = al_nth(0, Sig),
+    Nret = case al_truthy(Hasret) of
+        true -> xa_ref_rw_ret(al_nth(1, Sig), Rtab, Tnames, Tpset, Ctx);
+        false -> nil
+    end,
+    Withcap = case al_truthy(al_nth(2, Sig)) of
+        true -> al_cons(al_nth(3, Sig), al_nth(4, Sig));
+        false -> al_nth(4, Sig)
+    end,
+    Nrest = case al_truthy(Hasret) of
+        true -> ['->' | al_cons(Nret, Withcap)];
+        false -> Withcap
+    end,
+    [al_car(F) | [Hdr | al_cons(Nps, Nrest)]].
+
+%% Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
+%% predicate the generated constructor, updater and accessor read.
+xa_ref_rw_struct(F, Rtab, Tnames) ->
+    Hdr = al_nth(1, F),
+    Tpset = xa_ref_hdr_tpset(Hdr),
+    Ctx = ("struct " ++ al_nth(0, xa_parse_type_hdr(Hdr, "Struct error"))),
+    [al_car(F) | al_cons(Hdr, xa_ref_rw_binders(al_cdr(al_cdr(F)), Rtab, Tnames, Tpset, Ctx, nil))].
+
+%% Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+xa_ref_rw_variant(V, Rtab, Tnames, Tpset, Ctx) ->
+    case al_null((is_list(V) andalso V =/= [])) of
+        true -> V;
+        false -> al_cons(al_car(V), xa_ref_rw_binders(al_cdr(V), Rtab, Tnames, Tpset, Ctx, nil))
+    end.
+
+%% Rewrites every variant of a `data` declaration.
+xa_ref_rw_vars(Vs, Rtab, Tnames, Tpset, Ctx, Acc) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Vs) andalso Vs =/= [])) of
+            true -> xa_rev_prepend(Acc, Vs);
+            false -> xa_ref_rw_vars(
+                al_cdr(Vs),
+                Rtab,
+                Tnames,
+                Tpset,
+                Ctx,
+                al_cons(xa_ref_rw_variant(al_car(Vs), Rtab, Tnames, Tpset, Ctx), Acc)
+            )
+        end
+    end.
+
+%% Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+xa_ref_rw_data(F, Rtab, Tnames) ->
+    Hdr = al_nth(1, F),
+    Tpset = xa_ref_hdr_tpset(Hdr),
+    Ctx = ("data " ++ al_nth(0, xa_parse_type_hdr(Hdr, "Data error"))),
+    [al_car(F) | al_cons(Hdr, xa_ref_rw_vars(al_cdr(al_cdr(F)), Rtab, Tnames, Tpset, Ctx, nil))].
+
+%% Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
+%% existing expander validates and expands; the predicate lives on in the refinement table.
+xa_ref_rw_type_form(F, Tnames) ->
+    case (al_null(xa_proper_list_p(F)) orelse (not (xa_list_len(F) =:= 3))) of
+        true -> F;
+        false ->
+            Hdr = al_nth(1, F),
+            Tgt = al_nth(2, F),
+            Kind = xa_ref_spec_kind(Tgt, Tnames, xa_ref_hdr_tpset(Hdr)),
+            case (Kind =:= 2) of
+                true -> [al_car(F), Hdr, al_car(Tgt)];
+                false -> F
+            end
+    end.
+
+%% Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
+%% declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+xa_ref_lam_guard(Nm, Pred) ->
+    [
+        'if',
+        Pred,
+        nil,
+        ['__xa_b_error', ("Type error: lambda parameter " ++ (al_str(Nm) ++ " failed refinement check"))]
+    ].
+
+%% Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
+%% returning `(params . guards)`.
+xa_ref_lam_params(Ps, Rtab, Tnames, Pacc, Gacc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(lists:reverse(Pacc), lists:reverse(Gacc));
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> al_cons(xa_rev_prepend(Pacc, Ps), lists:reverse(Gacc));
+            false -> P = al_car(Ps),
+            Np = xa_ref_rw_binder(P, Rtab, Tnames, nil, "lambda"),
+            case (al_null((is_list(Np) andalso Np =/= [])) orelse
+                al_null(al_pairp(al_cdr(Np))) orelse
+                al_null(al_pairp(al_cdr(al_cdr(Np))))) of
+                true -> xa_ref_lam_params(al_cdr(Ps), Rtab, Tnames, al_cons(P, Pacc), Gacc);
+                false ->
+                    xa_ref_lam_params(
+                        al_cdr(Ps),
+                        Rtab,
+                        Tnames,
+                        al_cons([al_car(Np), al_nth(1, Np)], Pacc),
+                        al_cons(xa_ref_lam_guard(al_car(Np), al_nth(2, Np)), Gacc)
+                    )
+            end
+        end
+    end.
+
+%% True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
+%% keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+xa_ref_lam_plist_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case (is_atom(al_car(Ps)) andalso (not al_null(al_car(Ps)))) of
+                true -> xa_ref_lam_plist_p(al_cdr(Ps));
+                false -> case (al_pairp(al_car(Ps)) andalso
+                    al_truthy(xa_proper_list_p(al_car(Ps))) andalso
+                    is_atom(al_car(al_car(Ps))) andalso
+                    (not al_null(al_car(al_car(Ps)))) andalso
+                    al_pairp(al_cdr(al_car(Ps))) andalso
+                    (xa_list_len(al_car(Ps)) =< 3)) of
+                    true -> xa_ref_lam_plist_p(al_cdr(Ps));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when `x` is a `lambda` form whose parameter list may carry a refined binder. A null parameter list
+%% counts: `(lambda () -> Port 0)` carries no refined binder but still declares a refined RETURN, and
+%% rejecting the form here left that return unenforced.
+xa_ref_lam_form_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case is_atom(al_car(X)) of
+                true ->
+                    case (xa_ref_low(al_car(X)) =:= "lambda") of
+                        true ->
+                            case al_pairp(al_cdr(X)) of
+                                true ->
+                                    case al_null(al_nth(1, X)) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case al_pairp(al_nth(1, X)) of true -> xa_ref_lam_plist_p(al_nth(1, X)); false -> nil end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
+%% declared return type at run time.
+xa_ref_lam_ret_guard(Body, Pred) ->
+    [
+        'let',
+        [['__xa_lrr', xa_mac_mk_progn(Body)]],
+        ['if', Pred, '__xa_lrr', ['__xa_b_error', "Type error: lambda return failed refinement check"]]
+    ].
+
+%% Base type and predicate of a `lambda` return annotation. Besides the inline spec `xa-ref-type-pred`
+%% reads, it accepts the two-element `(Alias pred)` form a `def` return already accepts, so
+%% `-> (Port (>= result 80))` enforces the alias range and the inline bound together instead of dropping
+%% both. The inline predicate names its value `result`, exactly as on a `def`.
+xa_ref_lam_ret_pred(Rawret, Rtab, Tnames) ->
+    R = xa_ref_type_pred(Rawret, '__xa_lrr', Rtab, Tnames, nil, "lambda"),
+    case (not (R =:= nil orelse R =:= [])) of
+        true -> R;
+        false -> case al_null(case (is_list(Rawret) andalso Rawret =/= []) of
+            true ->
+                case al_truthy(xa_proper_list_p(Rawret)) of
+                    true ->
+                        ((xa_list_len(Rawret) =:= 2) andalso
+                            is_atom(al_car(Rawret)) andalso
+                            (not al_null(al_car(Rawret))));
+                    false -> nil
+                end;
+            false -> nil
+        end) of
+            true -> nil;
+            false -> P = xa_ref_alias_pred(xa_ref_low(al_car(Rawret)), '__xa_lrr', Rtab),
+            case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false -> al_cons(al_car(Rawret), xa_ref_conj(P, xa_ref_bind_pred(al_nth(1, Rawret), result, '__xa_lrr')))
+            end
+        end
+    end.
+
+%% Rewrites one `lambda`: strips refinements off its parameters and its return type and attaches their run-time
+%% checks, leaving the capability annotation in place.
+xa_ref_rw_lam(X, Rtab, Tnames) ->
+    R = xa_ref_lam_params(al_nth(1, X), Rtab, Tnames, nil, nil),
+    Gs = al_cdr(R),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(X))),
+    Rr = case al_truthy(al_nth(0, Sig)) of
+        true -> xa_ref_lam_ret_pred(al_nth(1, Sig), Rtab, Tnames);
+        false -> nil
+    end,
+    case ((Gs =:= nil orelse Gs =:= []) andalso (Rr =:= nil orelse Rr =:= [])) of
+        true -> X;
+        false ->
+            Body0 = case (Rr =:= nil orelse Rr =:= []) of
+                true -> al_nth(4, Sig);
+                false -> [xa_ref_lam_ret_guard(al_nth(4, Sig), al_cdr(Rr))]
+            end,
+            Body = xa_append_fast(Gs, Body0),
+            Withcap = case al_truthy(al_nth(2, Sig)) of
+                true -> al_cons(al_nth(3, Sig), Body);
+                false -> Body
+            end,
+            Rett = case (Rr =:= nil orelse Rr =:= []) of
+                true -> al_nth(1, Sig);
+                false -> al_car(Rr)
+            end,
+            Tail = case al_truthy(al_nth(0, Sig)) of
+                true -> ['->' | al_cons(Rett, Withcap)];
+                false -> Withcap
+            end,
+            [al_car(X) | al_cons(al_car(R), Tail)]
+    end.
+
+%% Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
+%% this pass synthesizes is never walked again.
+xa_ref_lam_fix(Node, Rtab, Tnames) ->
+    case al_truthy(xa_ref_lam_form_p(Node)) of
+        true -> xa_ref_rw_lam(Node, Rtab, Tnames);
+        false -> Node
+    end.
+
+%% Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
+xa_ref_lam_eval(X, Rtab, Tnames, Kstk) ->
+    case al_null((is_list(X) andalso X =/= [])) of
+        true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
+        false -> case (is_atom(al_car(X)) andalso (xa_ref_low(al_car(X)) =:= "quote")) of
+            true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
+            false -> xa_ref_lam_eval(al_car(X), Rtab, Tnames, al_cons([0, al_cdr(X)], Kstk))
+        end
+    end.
+
+%% Continuation machine of `xa-ref-lam-eval` rebuilding each visited cons cell and rewriting completed lambdas.
+xa_ref_lam_cont(Val, Rtab, Tnames, Kstk) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> Val;
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            case (al_car(Fr) =:= 0) of
+                true -> xa_ref_lam_eval(al_nth(1, Fr), Rtab, Tnames, al_cons([1, Val], Rem));
+                false -> xa_ref_lam_cont(xa_ref_lam_fix(al_cons(al_nth(1, Fr), Val), Rtab, Tnames), Rtab, Tnames, Rem)
+            end
+    end.
+
+%% Rewrites refined `lambda` binders across every top-level form of the unit.
+xa_ref_rw_lams(Forms, Rtab, Tnames, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_ref_rw_lams(
+                al_cdr(Forms),
+                Rtab,
+                Tnames,
+                al_cons(xa_ref_lam_eval(al_car(Forms), Rtab, Tnames, nil), Acc)
+            )
+    end.
+
+%% True for the definition heads whose signature carries refinable parameters and return types.
+xa_ref_def_head_p(Hn) ->
+    xa_str_in(Hn, "def", "def-", "defun", "defun-local").
+
+%% True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
+%% without refined aliases still need the pass.
+xa_ref_binders_refined_p(Ps) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ps)) andalso
+            al_pairp(al_cdr(al_car(Ps))) andalso
+            al_pairp(al_nth(1, al_car(Ps))) andalso
+            al_truthy(xa_proper_list_p(al_nth(1, al_car(Ps)))) andalso
+            (xa_list_len(al_nth(1, al_car(Ps))) >= 3)) of
+            true -> true;
+            false -> xa_ref_binders_refined_p(al_cdr(Ps))
+        end
+    end.
+
+%% True when any variant of a `data` form nests an inline refined field spec.
+xa_ref_vars_refined_p(Vs) ->
+    case al_null((is_list(Vs) andalso Vs =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Vs)) andalso al_truthy(xa_ref_binders_refined_p(al_cdr(al_car(Vs))))) of
+            true -> true;
+            false -> xa_ref_vars_refined_p(al_cdr(Vs))
+        end
+    end.
+
+%% True when a definition's `->` return annotation nests an inline refinement spec.
+xa_ref_ret_refined_p(Rest) ->
+    Sig = xa_split_defun_sig(Rest),
+    case al_truthy(al_nth(0, Sig)) of
+        true ->
+            case al_pairp(al_nth(1, Sig)) of
+                true ->
+                    case al_truthy(xa_proper_list_p(al_nth(1, Sig))) of
+                        true ->
+                            (xa_list_len(al_nth(1, Sig)) >= 3);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
+%% a refined parameter or return on a definition.
+xa_ref_needs_top_p(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> nil;
+        false ->
+            F = al_car(Forms),
+            case (al_null((is_list(F) andalso F =/= [])) orelse
+                al_null(is_atom(al_car(F))) orelse
+                al_null(al_pairp(al_cdr(F)))) of
+                true -> xa_ref_needs_top_p(al_cdr(Forms));
+                false ->
+                    Hn = xa_ref_low(al_car(F)),
+                    case ((Hn =:= "type") andalso
+                        al_truthy(xa_proper_list_p(F)) andalso
+                        (xa_list_len(F) =:= 3) andalso
+                        al_pairp(al_nth(2, F)) andalso
+                        al_truthy(xa_proper_list_p(al_nth(2, F))) andalso
+                        (xa_list_len(al_nth(2, F)) >= 3)) of
+                        true -> true;
+                        false -> case (al_truthy(xa_str_in(Hn, "struct", "defstruct")) andalso
+                            al_truthy(xa_ref_binders_refined_p(al_cdr(al_cdr(F))))) of
+                            true -> true;
+                            false -> case ((Hn =:= "data") andalso al_truthy(xa_ref_vars_refined_p(al_cdr(al_cdr(F))))) of
+                                true -> true;
+                                false -> case (al_truthy(xa_ref_def_head_p(Hn)) andalso
+                                    al_pairp(al_cdr(al_cdr(F))) andalso
+                                    (al_truthy(xa_ref_binders_refined_p(al_nth(2, F))) orelse
+                                        al_truthy(xa_ref_ret_refined_p(al_cdr(al_cdr(al_cdr(F))))))) of
+                                    true -> true;
+                                    false -> xa_ref_needs_top_p(al_cdr(Forms))
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
+%% return. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
+%% inside a `lambda`, and only this deeper worklist scan sees it; without it the lambda pass never ran and
+%% the refinement was silently dropped. Quoted data is skipped: it is not code.
+xa_ref_lam_refined_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_null(al_pairp(al_car(Stk))) of
+            true -> xa_ref_lam_refined_p(al_cdr(Stk));
+            false -> X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            Hs = xa_ref_low2(al_car(X)),
+            case (Hs =:= "quote") of
+                true -> xa_ref_lam_refined_p(Rem);
+                false -> case ((Hs =:= "lambda") andalso
+                    al_pairp(al_cdr(X)) andalso
+                    (al_truthy(xa_ref_binders_refined_p(al_nth(1, X))) orelse
+                        (al_pairp(al_cdr(al_cdr(X))) andalso al_truthy(xa_ref_ret_refined_p(al_cdr(al_cdr(X))))))) of
+                    true -> true;
+                    false -> xa_ref_lam_refined_p([al_car(X) | al_cons(al_cdr(X), Rem)])
+                end
+            end
+        end
+    end.
+
+%% Decides whether a unit uses any refinement syntax at all, so an ordinary program pays one top-level pass
+%% and, only when that finds nothing, one read-only tree scan for inline `lambda` refinements.
+xa_ref_needs_p(Forms) ->
+    case al_null(xa_ref_needs_top_p(Forms)) of
+        true -> xa_ref_lam_refined_p(Forms);
+        false -> true
+    end.
+
+%% Rewrites all top-level declarations of the unit under the resolved refinement table.
+xa_ref_rw_top(Forms, Rtab, Tnames, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case (al_null((is_list(F) andalso F =/= [])) orelse
+                al_null(is_atom(al_car(F))) orelse
+                al_null(al_pairp(al_cdr(F)))) of
+                true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(F, Acc));
+                false ->
+                    Hn = xa_ref_low(al_car(F)),
+                    case (Hn =:= "type") of
+                        true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(xa_ref_rw_type_form(F, Tnames), Acc));
+                        false -> case al_truthy(xa_str_in(Hn, "struct", "defstruct")) of
+                            true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(xa_ref_rw_struct(F, Rtab, Tnames), Acc));
+                            false -> case (Hn =:= "data") of
+                                true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(xa_ref_rw_data(F, Rtab, Tnames), Acc));
+                                false -> case (al_truthy(xa_ref_def_head_p(Hn)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                    true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(xa_ref_rw_def(F, Rtab, Tnames), Acc));
+                                    false -> case al_truthy(xa_str_in(Hn, "impl", "trait")) of
+                                        true -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(xa_ref_rw_members(F, Rtab, Tnames, nil), Acc));
+                                        false -> xa_ref_rw_top(al_cdr(Forms), Rtab, Tnames, al_cons(F, Acc))
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Scans a worklist for a symbol naming a refined alias, skipping quoted data and the level's own binder,
+%% whose name may legitimately coincide with a declared alias (`(type P (i64 p (>= p 1)))` folds both to `p`).
+xa_ref_names_alias_loop(Stk, Rtab, Skip) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> X = al_car(Stk),
+            case (is_atom(al_car(X)) andalso (xa_ref_low(al_car(X)) =:= "quote")) of
+                true -> xa_ref_names_alias_loop(al_cdr(Stk), Rtab, Skip);
+                false -> xa_ref_names_alias_loop([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], Rtab, Skip)
+            end;
+            false -> case (is_atom(al_car(Stk)) andalso
+                (not al_null(al_car(Stk))) andalso
+                al_null((xa_ref_low(al_car(Stk)) =:= Skip)) andalso
+                (not al_null(xa_sb_has_p(xa_ref_low(al_car(Stk)), Rtab)))) of
+                true -> xa_ref_low(al_car(Stk));
+                false -> xa_ref_names_alias_loop(al_cdr(Stk), Rtab, Skip)
+            end
+        end
+    end.
+
+%% Scans one resolved alias level by level, so each level's predicates are checked with that level's own
+%% binder exempted; returns the offending alias name or nil.
+xa_ref_self_hit_lvs(Lvs, Rtab) ->
+    case (Lvs =:= nil orelse Lvs =:= []) of
+        true -> nil;
+        false ->
+            Hit = xa_ref_names_alias_loop(al_cdr(al_car(Lvs)), Rtab, xa_ref_low(al_car(al_car(Lvs)))),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_ref_self_hit_lvs(al_cdr(Lvs), Rtab);
+                false -> Hit
+            end
+    end.
+
+%% Rejects a refinement predicate that names a refined alias. Such a predicate is only meaningful as an
+%% annotation inside the predicate itself (a `lambda` binder, say), and expanding it would re-enter the very
+%% alias being expanded, so it fails closed instead of growing without bound.
+xa_ref_chk_no_self(Names, Rtab) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> true;
+        false ->
+            Nm = al_car(Names),
+            Lvs = xa_sb_get_val(Nm, Rtab),
+            Hit = xa_ref_self_hit_lvs(Lvs, Rtab),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_ref_chk_no_self(al_cdr(Names), Rtab);
+                false -> error(("Type error: refinement predicate of " ++ (Nm ++ (" may not name the refined type alias " ++ Hit))))
+            end
+    end.
+
+%% Rewrites one `trait` or `impl` member definition. Parameter refinements are desugared exactly as on a
+%% top-level definition. A refined RETURN becomes a leading `ensures` instead of the `(T pred)` return slot:
+%% the slot changes the member's declared return type, which both the trait/impl signature comparison and
+%% the type-alias expander read verbatim (`-> Port` would turn into the type application `(Port pred)`),
+%% while an `ensures` leaves the declared type byte-identical and reaches the same contract lowering. So
+%% `(impl (HasPort Svc) (def get-port ((x Svc)) -> Port ...))` enforces `Port` under `--check-contracts`
+%% exactly as the same definition does at top level.
+xa_ref_rw_member_def(F, Rtab, Tnames) ->
+    Hdr = al_nth(1, F),
+    Tps = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> al_nth(2, xa_parse_fn_hdr(Hdr, "Function error"));
+        false -> nil
+    end,
+    Tpset = xa_str_list_to_avl(Tps, nil),
+    Ctx = (xa_ref_low(al_car(F)) ++ (" " ++ al_str(xa_def_hdr_name(Hdr)))),
+    Nps = xa_ref_rw_binders(al_nth(2, F), Rtab, Tnames, Tpset, Ctx, nil),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Rawret = case al_truthy(al_nth(0, Sig)) of
+        true -> al_nth(1, Sig);
+        false -> nil
+    end,
+    Nr = case al_truthy(al_nth(0, Sig)) of
+        true -> xa_ref_rw_ret(Rawret, Rtab, Tnames, Tpset, Ctx);
+        false -> nil
+    end,
+    Refined = case al_truthy(al_nth(0, Sig)) of
+        true ->
+            case al_null((Nr =:= Rawret)) of
+                true ->
+                    case (is_list(Nr) andalso Nr =/= []) of
+                        true ->
+                            case al_truthy(xa_proper_list_p(Nr)) of true -> (xa_list_len(Nr) =:= 2); false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Body = case al_truthy(Refined) of
+        true -> al_cons([ensures, al_nth(1, Nr)], al_nth(4, Sig));
+        false -> al_nth(4, Sig)
+    end,
+    Withcap = case al_truthy(al_nth(2, Sig)) of
+        true -> al_cons(al_nth(3, Sig), Body);
+        false -> Body
+    end,
+    Nrest = case al_truthy(al_nth(0, Sig)) of
+        true ->
+            ['->' | al_cons(case al_truthy(Refined) of
+    true -> al_car(Nr);
+    false -> Rawret
+end, Withcap)];
+        false -> Withcap
+    end,
+    [al_car(F) | [Hdr | al_cons(Nps, Nrest)]].
+
+%% Rewrites the member definitions of a `trait` or `impl` body, so an `impl` method and a trait default method
+%% carry the same synthesized contracts a top-level definition does, parameters and return alike.
+xa_ref_rw_members(F, Rtab, Tnames, Acc) ->
+    case (F =:= nil orelse F =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            M = al_car(F),
+            xa_ref_rw_members(
+                al_cdr(F),
+                Rtab,
+                Tnames,
+                al_cons(case ((is_list(M) andalso M =/= []) andalso
+                    is_atom(al_car(M)) andalso
+                    al_truthy(xa_ref_def_head_p(xa_ref_low(al_car(M)))) andalso
+                    al_pairp(al_cdr(M)) andalso
+                    al_pairp(al_cdr(al_cdr(M)))) of
+                    true -> xa_ref_rw_member_def(M, Rtab, Tnames);
+                    false -> M
+                end, Acc)
+            )
+    end.
+
+%% Lowercased names of the unit's own REFINED `(type Name (Base b pred ...))` aliases, read from the RAW
+%% forms. The desugaring rewrites each into a plain `(type Name Base)`, so the interface writer has no other
+%% way to tell a published refined alias apart from a plain one.
+xa_ref_refined_names(Forms) ->
+    xa_ref_refined_names_loop(Forms, xa_ref_collect_tnames(Forms, nil), nil).
+
+%% Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+xa_ref_refined_names_loop(Forms, Tnames, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (xa_ref_low(al_car(F)) =:= "type") andalso
+                al_truthy(xa_proper_list_p(F)) andalso
+                (xa_list_len(F) =:= 3) andalso
+                (xa_ref_spec_kind(al_nth(2, F), Tnames, xa_ref_hdr_tpset(al_nth(1, F))) =:= 2)) of
+                true ->
+                    xa_ref_refined_names_loop(
+                        al_cdr(Forms),
+                        Tnames,
+                        al_cons(string:lowercase(al_nth(0, xa_parse_type_hdr(al_nth(1, F), "Type error"))), Acc)
+                    );
+                false -> xa_ref_refined_names_loop(al_cdr(Forms), Tnames, Acc)
+            end
+    end.
+
+%% Desugars every refinement type alias, refined parameter, return and struct/ADT field of a unit into the
+%% inline refinement slots the rest of the pipeline already lowers, before type-alias expansion and therefore
+%% before contract lowering. Idempotent: a desugared unit declares no refined alias and is returned unchanged.
+xa_ref_desugar(Forms) ->
+    case al_null(xa_ref_needs_p(Forms)) of
+        true -> Forms;
+        false ->
+            Tnames = xa_ref_collect_tnames(Forms, nil),
+            Col = xa_ref_collect_refs(Forms, Tnames, nil, nil, nil),
+            Rtab = xa_ref_resolve_all(al_nth(2, Col), al_nth(0, Col), al_nth(1, Col), nil),
+            _Self = xa_ref_chk_no_self(al_nth(2, Col), Rtab),
+            Top = xa_ref_rw_top(Forms, Rtab, Tnames, nil),
+            xa_ref_rw_lams(Top, Rtab, Tnames, nil)
+    end.
+
+%% Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.
+xa_ref_field_pred(Sp) ->
+    case ((is_list(Sp) andalso Sp =/= []) andalso
+        al_pairp(al_cdr(Sp)) andalso
+        al_pairp(al_cdr(al_cdr(Sp)))) of
+        true -> al_nth(2, Sp);
+        false -> nil
+    end.
+
+%% True for the field-spec tail shapes `xa-mac-validate-fields` accepts: nothing, or exactly one refinement
+%% predicate.
+xa_ref_field_tail_ok_p(Tl) ->
+    ((Tl =:= nil orelse Tl =:= []) orelse
+        ((is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl)) andalso al_pairp(al_car(Tl)))).
+
+%% Constructor parameter of one field spec, carrying the field invariant as an inline refinement so the
+%% generated `make-<T>` gets a `requires` for every refined field.
+xa_ref_mk_param(Sp) ->
+    case al_null(((is_list(Sp) andalso Sp =/= []) andalso al_pairp(al_cdr(Sp)))) of
+        true -> xa_mac_field_name(Sp);
+        false -> case al_null(xa_ref_field_pred(Sp)) of
+            true -> [al_car(Sp), al_nth(1, Sp)];
+            false -> [al_car(Sp), al_nth(1, Sp), xa_ref_field_pred(Sp)]
+        end
+    end.
+
+%% Accessor return annotation of one field spec: a refined field returns `(T pred)`, which the contract lowering
+%% turns into an `ensures` over `result`.
+xa_ref_acc_ret(Sp) ->
+    P = xa_ref_field_pred(Sp),
+    case (P =:= nil orelse P =:= []) of
+        true -> al_nth(1, Sp);
+        false -> [al_nth(1, Sp), xa_ref_bind_pred(P, al_car(Sp), result)]
+    end.
+
+%% Updater value parameter of one field spec: a refined field gives `<T>-with-<field>` a `requires` on the new
+%% value under the updater's own binder name.
+xa_ref_upd_param(Sp, Vsym) ->
+    P = xa_ref_field_pred(Sp),
+    case (P =:= nil orelse P =:= []) of
+        true -> [Vsym, al_nth(1, Sp)];
+        false -> [Vsym, al_nth(1, Sp), xa_ref_bind_pred(P, al_car(Sp), Vsym)]
+    end.
+
+%% Declared type name inside a `"struct:<name>"` tag, the spelling the encapsulation diagnostic names.
+xa_ref_type_nm(V) ->
+    case (is_list(V) andalso (al_len(V) >= 7) andalso al_truthy(string_eq_at(V, 0, "struct:"))) of
+        true -> al_sub(V, 7, al_len(V));
+        false -> V
+    end.
+
+%% Rejects `vec-set` / `put` into a declared struct or ADT value, sealing the forgery hole that let a write
+%% build a value of a declared type that its constructor would never produce. No caller is exempt: the
+%% generated updater rebuilds the value through its constructor op instead of storing into it.
+xa_ref_vecset_seal(Hn, Name) ->
+    error(("Type error: " ++ (Hn ++ (" cannot mutate or forge struct/ADT value of type " ++ (Name ++ ("; use constructor or " ++ (Name ++ "-with-<field>"))))))).
+
+%% Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+xa_ref_union_mem_nm(M, St0) ->
+    Nm = case (is_list(M) andalso al_truthy(xa_ref_prefix_p(M, "struct:"))) of
+        true -> al_sub(M, 7, al_len(M));
+        false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "g") andalso is_list(al_nth(1, M))) of
+            true -> al_nth(1, M);
+            false -> nil
+        end
+    end,
+    case ((Nm =:= nil orelse Nm =:= []) orelse al_null(xa_sb_get_val((" ?typmeta:" ++ Nm), St0))) of
+        true -> nil;
+        false -> Nm
+    end.
+
+%% Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+xa_ref_seal_lim() ->
+    4096.
+
+%% Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
+%% sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
+%% nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+xa_ref_union_parts(T0) ->
+    case al_null((is_list(T0) andalso T0 =/= [])) of
+        true -> nil;
+        false -> case ((al_car(T0) =:= "or") andalso al_pairp(al_cdr(T0)) andalso al_pairp(al_nth(1, T0))) of
+            true -> al_nth(1, T0);
+            false -> case ((al_car(T0) =:= "u") andalso al_pairp(al_cdr(T0))) of
+                true -> al_cdr(T0);
+                false -> case ((al_car(T0) =:= "?") andalso al_pairp(al_cdr(T0))) of
+                    true -> al_cdr(T0);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
+%% `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
+%% nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+xa_ref_vecset_seal_stk(Stk, Hn, St0, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false -> case (N > xa_ref_seal_lim()) of
+            true -> true;
+            false -> M = al_car(Stk),
+            Nm = xa_ref_union_mem_nm(M, St0),
+            case (Nm =:= nil orelse Nm =:= []) of
+                true -> xa_ref_vecset_seal_stk(xa_append_fast(xa_ref_union_parts(M), al_cdr(Stk)), Hn, St0, (N + 1));
+                false -> xa_ref_vecset_seal(Hn, Nm)
+            end
+        end
+    end.
+
+%% Union entry point of the write seal; a non-union type is left to the struct and ADT paths.
+xa_ref_vecset_or_seal(Hn, T0, St0) ->
+    xa_ref_vecset_seal_stk(xa_ref_union_parts(T0), Hn, St0, 0).
+
+%% Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
+%% instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+xa_ta_sub_eff_tok(X, Submap) ->
+    case al_null(is_atom(X)) of
+        true -> X;
+        false ->
+            Hit = xa_avl_get(string:lowercase(al_str(X)), Submap),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> X;
+                false -> al_cdr(Hit)
+            end
+    end.
+
+%% Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
+%% argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+xa_ta_sub_eff_list(Xs, Submap, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            V = xa_ta_sub_eff_tok(al_car(Xs), Submap),
+            case (V =:= nil orelse V =:= []) of
+                true -> xa_ta_sub_eff_list(al_cdr(Xs), Submap, Acc);
+                false -> case (is_atom(V) andalso (string:lowercase(al_str(V)) =:= "!pure")) of
+                    true -> xa_ta_sub_eff_list(al_cdr(Xs), Submap, Acc);
+                    false -> case ((is_list(V) andalso V =/= []) andalso al_truthy(xa_proper_list_p(V))) of
+                        true -> xa_ta_sub_eff_list(al_cdr(Xs), Submap, xa_rev_prepend(V, Acc));
+                        false -> xa_ta_sub_eff_list(al_cdr(Xs), Submap, al_cons(V, Acc))
+                    end
+                end
+            end
+    end.
+
+%% Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
+%% alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
+%% and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
+%% which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
+xa_ta_sub_eff(Eff, Submap) ->
+    case (Submap =:= nil orelse Submap =:= []) of
+        true -> Eff;
+        false ->
+            R = case is_atom(Eff) of
+                true -> xa_ta_sub_eff_tok(Eff, Submap);
+                false -> case ((is_list(Eff) andalso Eff =/= []) andalso al_truthy(xa_proper_list_p(Eff))) of
+                    true -> L = xa_ta_sub_eff_list(Eff, Submap, nil),
+                    case (L =:= nil orelse L =:= []) of
+                        true -> '!pure';
+                        false -> L
+                    end;
+                    false -> Eff
+                end
+            end,
+            case al_truthy(xa_fn_eff_syntax_p(R)) of
+                true -> R;
+                false -> error("Type error: a type alias effect parameter needs an effect argument")
+            end
+    end.
+
+%% Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
+xa_parse_uint_str(S, Idx, Acc) ->
+    case (Idx >= al_len(S)) of
+        true -> Acc;
+        false ->
+            C = (char_code(al_sub(S, Idx, (Idx + 1))) - 48),
+            case ((C >= 0) andalso (C =< 9)) of
+                true -> xa_parse_uint_str(S, (Idx + 1), ((Acc * 10) + C));
+                false -> Acc
+            end
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

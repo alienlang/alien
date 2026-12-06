@@ -2133,7 +2133,7 @@ function xaoBindMvValuesLoop(vars, vals, shadow, evalIv, targetIv, tctx) {
     const v = head(vars);
     const ps = xaoParamSym(v);
     const pt = xaoParamType(v);
-    const dk = xaoDeclaredTypeKind(pt);
+    const dk = xaoDeclaredTypeKindAl(pt, xaoTctxAliases(tctx));
     const hasVal = pairp(vals);
     const tk = (al_truthy(hasVal) ? xaoExprTaintKind(head(vals), shadow, evalIv) : null);
     const nvals = (al_truthy(hasVal) ? tail(vals) : null);
@@ -2153,19 +2153,19 @@ function xaoBindMvValuesLoop(vars, vals, shadow, evalIv, targetIv, tctx) {
  * with declared `int` and `num` binders keeping their own fail-closed kind.
  */
 /** @param {boolean} rhsNi */
-function xaoBindMvSingleLoop(vars, rhsNi, rhsTk, targetIv) {
+function xaoBindMvSingleLoop(vars, rhsNi, rhsTk, targetIv, aliases) {
   if ((vars === null)) {
     return targetIv;
   } else {
     const v = head(vars);
     const ps = xaoParamSym(v);
     const pt = xaoParamType(v);
-    const dk = xaoDeclaredTypeKind(pt);
+    const dk = xaoDeclaredTypeKindAl(pt, aliases);
     if ((ps === null)) {
-      return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, targetIv);
+      return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, targetIv, aliases);
     } else {
       const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(rhsTk === null)) ? mapPut(targetIv, ps, rhsTk) : ((al_truthy(rhsNi) || al_truthy(xaoNonIntTypeP(pt))) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps))));
-      return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, iv1);
+      return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, iv1, aliases);
     }
   }
 }
@@ -2178,7 +2178,7 @@ function xaoBindUpdateMvIntvars(vars, rhs, shadow, evalIv, targetIv, tctx) {
     (!shadow.has(sym("values"))))) {
     return xaoBindMvValuesLoop(vars, tail(rhs), shadow, evalIv, targetIv, tctx);
   } else {
-    return xaoBindMvSingleLoop(vars, xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx), xaoExprTaintKind(rhs, shadow, evalIv), targetIv);
+    return xaoBindMvSingleLoop(vars, xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx), xaoExprTaintKind(rhs, shadow, evalIv), targetIv, xaoTctxAliases(tctx));
   }
 }
 
@@ -2497,7 +2497,7 @@ function xaoBindUpdateIntvarsIntoCtx(b, shadow, evalIv, targetIv, tctx) {
   } else {
     const hasRhs = (pairp(b) ? xaoListLenEq(b, 2n) : null);
     const bt = xaoBindVarType(b);
-    const dk = xaoDeclaredTypeKind(bt);
+    const dk = xaoDeclaredTypeKindAl(bt, xaoTctxAliases(tctx));
     const tk = (al_truthy(hasRhs) ? xaoExprTaintKind(head(tail(b)), shadow, evalIv) : null);
     if ((!(dk === null))) {
       return mapPut(targetIv, vs, dk);
@@ -2813,7 +2813,7 @@ function xaoVstepLambda(from, to_2, ruleName, dir, lawMap, impureFns, shadow, in
     } else {
       const psh = xaoShadowAddParams(ps1, shadow);
       const muts = xaoCollectSetqVarsList(body1, null);
-      const piv = xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParams(ps1, intVars));
+      const piv = xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxAliases(tctx)));
       const d = xaoFindSingleDiffPrefix(body1, body2, piv, null);
       return (
         (!(d === null))

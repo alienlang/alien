@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: an inline refinement written on top of a refined alias conjoins both predicates rather
+;; than replacing the alias predicate.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def high-port ((x Port (> x 1023))) -> i64 x)
+(def main () -> (list i64) (list (high-port 1024) (high-port 65535)))

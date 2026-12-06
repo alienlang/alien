@@ -855,7 +855,7 @@
                      (fn-k (cons 'fn (cons pkinds final-rk)))
                      (st-cnt (xan-st-with-counts st (fx+ base-vc (at chk 1)) (fx+ base-cert (at chk 2))))
                      (lam-desc (vec pnames pkinds pguards has-ret final-rk body env))
-                     (ar (xan-st-alloc-fresh st-cnt (vec 'var "__lambda" fn-k lam-desc))))
+                     (ar (xan-st-alloc-fresh st-cnt (vec 'var "__lambda" (xan-t12-term-kind-view fn-k) lam-desc))))
                 (cons t (list (vec (car ar) fn-k (cdr ar))))))))))))
 
 ;; Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
@@ -999,12 +999,18 @@
      (cons nil (cat "Hygiene violation: cannot call local variable '" (str hd) "'")))
     ((eq hd '__xan_float)
      (cons nil "Unsupported float literal syntax in Alien"))
+    ;; Wave-T12 feature #6: a raw positional write could install a field value that violates a declared field
+    ;; invariant, so it is refused by name on any value whose static kind is a declared struct or ADT.
+    ((and (or (eq hd 'vec-set) (eq hd 'pvec-set) (eq hd 'put)) (fx>= alen 1)
+          (xan-t12-struct-valued-p (car args) env (xan-ge-smap genv) (xan-ge-dmap genv)))
+     (cons nil (cat "Raw positional write (" (str hd) ") on a declared struct/ADT value is rejected: "
+                    "it could install a field violating that type's declared invariant")))
     ((and (eq hd 'quote) (fx= alen 1))
      (let ((qv (car args)))
        (cond
          ((symbolp qv)
           (let ((ar (xan-st-lit st qv 'sym)))
-            (cons t (list (vec (car ar) 'sym (cdr ar))))))
+            (cons t (list (vec (car ar) (xan-t12-sym-lit-kind qv) (cdr ar))))))
          ((null qv)
           (let* ((lk (if (and (not (null exp-k)) (xan-list-kind-p exp-k)) exp-k 'empty-list))
                  (ar (xan-st-lit st 'nil lk))
@@ -1276,7 +1282,7 @@
            (cons (xan-st-add-eq-int st (xan-lin-add (xan-lin-var sv) (xan-lin-const (- 0 k)))) macc)
            (cons (xan-st-add-le st (xan-lin-add (xan-lin-var-c sv -1) (xan-lin-const (+ k 1))))
                  (cons (xan-st-add-le st (xan-lin-add (xan-lin-var sv) (xan-lin-const (+ 1 (- 0 k))))) facc))))
-        ((and (symbolp k) (eq sk 'sym))
+        ((and (symbolp k) (eq (xan-t12-sym-view sk) 'sym))
          (let ((lr (xan-st-lit st k 'sym)))
            (xan-vc-case-one-key k sv sk (cdr sts)
              (cons (xan-st-add-teq (cdr lr) sv (car lr)) macc)
@@ -1316,13 +1322,21 @@
         (xan-rev-append (cdr r) facc)))))
 
 ;; Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee.
+;; The Wave-T12 arm audit (closed-union membership and exhaustiveness) belongs to the scrutinee's DECLARED
+;; type, so it runs only at inline depth 0, on the function's own specification. Inside an inlined callee the
+;; scrutinee kind is narrowed by the call site (a literal `(idem 'get)` argument makes it the singleton
+;; `'get`), under which every arm for another member would read as unreachable; each callee is audited on its
+;; own spec pass instead, so nothing is lost by skipping it here.
 (def xan-vc-eval-case-brs (cls sbrs env genv exp-k acc)
   (if (null sbrs)
     (cons t (reverse acc))
     (let ((b (car sbrs)))
       (if (xan-values-kind-p (at b 1))
         (cons nil "Multi-value (values ...) cannot be used as case scrutinee")
-        (xan-let-ok ((r (xan-vc-eval-case-clauses cls (at b 0) (at b 1) env (list (at b 2)) genv exp-k nil)))
+        (xan-let-ok ((_ex (if (fx= (xan-ge-idepth genv) 0)
+                            (xan-t12-case-symset-check cls (at b 1))
+                            (cons t nil)))
+                     (r (xan-vc-eval-case-clauses cls (at b 0) (at b 1) env (list (at b 2)) genv exp-k nil)))
           (xan-vc-eval-case-brs cls (cdr sbrs) env genv exp-k (xan-rev-append r acc)))))))
 
 ;; Dispatch symbolic match evaluation across every branch returned by evaluating the scrutinee.
@@ -1391,7 +1405,8 @@
 ;; constructor's parameter and the updater's new value)? Mirrors `xa-norm-type-in`: only a type parameter of the
 ;; declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
 ;; in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
-(def xan-field-type-guarded-p (ty tps)
+(def xan-field-type-guarded-p (ty0 tps)
+  (let ((ty (xan-t12-fty-base ty0)))
   (cond
     ((symbolp ty)
      (let ((s (string-downcase (str ty))))
@@ -1401,7 +1416,7 @@
     ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)) (fx= (xan-proper-list-len ty) 2)
           (equal (string-downcase (str (car ty))) "?"))
      (xan-field-type-guarded-p (cadr ty) tps))
-    (t t)))
+    (t t))))
 
 ;; Per-field runtime-guard flags (`xan-field-type-guarded-p`) of a struct's or ADT variant's `(name . type)` field specs,
 ;; used for constructor/updater range assumptions, contract fail-closed checks and accessor trap events.
@@ -1460,8 +1475,9 @@
                                     (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'ctor (list cid)) (cons t (cdr ar))))
                                     (brng (xan-vc-guard-int-args aids aks (cdr fkr) gs
                                             (xan-fx-min) (xan-fx-max) (xan-st-add-int-facts se aids aks)
-                                            (cat "ADT " (str cname) " i64 field fix61"))))
-                         (let* ((sr (xan-st-sizeof brng cid))
+                                            (cat "ADT " (str cname) " i64 field fix61")))
+                                    (finv (xan-t12-prove-field-invs fspecs aids aks brng genv (str cname))))
+                         (let* ((sr (xan-st-sizeof finv cid))
                                 (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids (xan-list-map (lambda (k) (xan-strip-utd k)) aks) (cdr sr))))
                            (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc))))))))))))))))
 
@@ -1559,8 +1575,10 @@
                                       (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'make (list (car ar))) (cons t (cdr ar))))
                                       (brng (xan-vc-guard-int-args aids aks (cdr fkr) gs
                                               int-lo int-hi (xan-st-add-int-facts se aids aks)
-                                              (cat "make-" (str sn) (if is-raw " i64 raw64" " i64 fix61")))))
-                           (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk brng) acc))))))))))))
+                                              (cat "make-" (str sn) (if is-raw " i64 raw64" " i64 fix61"))))
+                                      (finv (xan-t12-prove-field-invs fspecs aids aks brng genv
+                                              (cat "make-" (str sn)))))
+                           (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk finv) acc))))))))))))
         ((eq kind 'get)
          (if (not (fx= (xan-proper-list-len aids) 1))
            (xan-err-cat "Struct accessor expects 1 arg for " (str sn))
@@ -1608,7 +1626,10 @@
                                            (eq (cdr (at sd 1)) sn))
                                     (xan-st-add-teq s1b gid (nth fidx (at sd 2)))
                                     s1b)))
-                         (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec gid rk s2) acc)))))))))))
+                         (xan-let-ok ((asts (xan-t12-accessor-sts (if (xan-utd-p (nth 0 aks)) nil fty)
+                                              gid rk s2 genv)))
+                           (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k
+                             (xan-rev-append (xan-vc-sts-to-brs asts gid rk nil) acc))))))))))))
         ((eq kind 'with)
          (if (not (fx= (xan-proper-list-len aids) 2))
            (xan-err-cat "Struct updater expects 2 args for " (str sn))
@@ -1640,11 +1661,17 @@
                                 (brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list fg)
                                         int-lo int-hi se
                                         (cat (str sn) "-with i64" (if is-raw " raw64" " fix61"))))
-                                (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 brng genv nil)))
+                                (finv (xan-t12-prove-field-invs (list (nth fidx fspecs)) (list vid) (list vk) brng genv
+                                        (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs))))))
+                                (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 finv genv nil)))
                      ;; Lower S-with-f(s, v) to make-S(s.f0, ..., v, ..., s.fk) so all projections work automatically!
+                     ;; The updater copies every other field through unchecked, so an unvalidated receiver must
+                     ;; stay unvalidated: otherwise a forged struct would be laundered into a validated one and
+                     ;; an accessor on another refined field would assume an invariant nothing established.
                      (let* ((fids (car fr)) (s1 (cdr fr))
+                            (rk2 (if (xan-utd-p (nth 0 aks)) (xan-utd-kind sk) sk))
                             (ar (xan-st-app s1 (cat "smake:" (str sn)) (cons 'smake sn) fids sk)))
-                       (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) sk (cdr ar)) acc))))))))))
+                       (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk2 (cdr ar)) acc))))))))))
         (t (cons nil "Unknown struct op"))))))
 
 ;; Build the field-ID vector for S-with-f(s, v) by projecting unchanged fields via sget and substituting v at fidx.
@@ -1676,7 +1703,7 @@
                        ur0)))
             (if (null (car ur1))
               (xan-err-cat "Return type mismatch in polymorphic call to " (str fname))
-              (let ((tr (xan-resolve-tp-args fn-tps (cdr ur1) nil)))
+              (let ((tr (xan-resolve-tp-args fn-tps (xan-t12-bind-length-tps ptypes ret-ty fn-tps (cdr ur1)) nil)))
                 (if (null (car tr))
                   (xan-err-cat "Cannot infer type parameters in call to " (str fname))
                   (let* ((tp-bind (xan-bind-tparams fn-tps (cdr tr) (map)))
@@ -1806,7 +1833,7 @@
            (pk (car pkinds))
            (pg (if (pairp pguards) (car pguards) t))
            (next-pgs (if (pairp pguards) (cdr pguards) nil))
-           (ar (xan-st-alloc-fresh st (vec 'var (str pn) (xan-strip-utd pk))))
+           (ar (xan-st-alloc-fresh st (vec 'var (str pn) (xan-t12-term-kind-view (xan-strip-utd pk)))))
            (vid (car ar))
            (s1 (cond
                  ((and pg bound-i64-p (eq pk 'int))

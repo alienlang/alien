@@ -1035,7 +1035,11 @@ def xar_is_type_expr_list_ctx_p(xs, stbl, tpset, mod_ctx):
 # Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 # compound, or user type).
 def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
-    if symbolp(ty):
+    if al_truthy(xar_t12_sym_lit_p(ty)):
+        return True
+    elif al_truthy(xar_t12_refine_p(ty, stbl, mod_ctx)):
+        return True
+    elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         if al_truthy(isb):
             return al_or(
@@ -1062,19 +1066,39 @@ def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
         if (al_truthy(isb) and al_equal(hn, "vec")):
             return (
                 xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
-                if (al_num_eq(n, 1) or (al_num_eq(n, 2) and (xar_vec_tail_len(args) >= 0)))
+                if al_truthy((
+                    True
+                    if al_num_eq(n, 1)
+                    else (
+                        (True if (xar_vec_tail_len(args) >= 0) else xar_t12_len_var_p(head(tail(args)), stbl, tpset))
+                        if al_num_eq(n, 2)
+                        else None
+                    )
+                ))
                 else None
             )
         elif (al_truthy(isb) and al_equal(hn, "map")):
             return (xar_is_type_expr_list_ctx_p(args, stbl, tpset, mod_ctx) if al_num_eq(n, 2) else None)
         elif al_truthy(xar_prim_vec_head_p(hn)):
-            return (al_bool(al_num_eq(n, 1)) and al_bool((xar_prim_vec_len(args) >= 0)))
+            return (
+                (True if (xar_prim_vec_len(args) >= 0) else xar_t12_len_var_p(head(args), stbl, tpset))
+                if al_num_eq(n, 1)
+                else None
+            )
         elif al_truthy(isb):
             return None
         elif (al_equal(hn, "vec") or al_equal(hn, "pvec")):
             return (
                 xar_is_type_expr_ctx_p(head(args), stbl, tpset, mod_ctx)
-                if (al_num_eq(n, 1) or (al_num_eq(n, 2) and (xar_vec_tail_len(args) >= 0)))
+                if al_truthy((
+                    True
+                    if al_num_eq(n, 1)
+                    else (
+                        (True if (xar_vec_tail_len(args) >= 0) else xar_t12_len_var_p(head(tail(args)), stbl, tpset))
+                        if al_num_eq(n, 2)
+                        else None
+                    )
+                ))
                 else None
             )
         elif (al_equal(hn, "list") or al_equal(hn, "?") or al_equal(hn, "future")):
@@ -1464,6 +1488,14 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
             else xar_render_type_in(sym("any"), lang, kw, env, stbl_sub)
         )
         vlen = (-1 if al_equal(hn, "list") else xar_vec_tail_len(args))
+        slen = xar_t12_len_ident(
+            (
+                ""
+                if al_equal(hn, "list")
+                else xar_t12_vec_tail_len_sym(args, stbl, xar_eff_tpset(None, stbl))
+            ),
+            kw
+        )
         ts_arr = (
             ("readonly (" + elem + ")[]")
             if ((al_truthy(xar_str_contains_p(elem, "=>")) or
@@ -1473,7 +1505,9 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
                 (not al_truthy(xar_paren_wrapped_p(elem))))
             else ("readonly " + elem + "[]")
         )
-        if (vlen < 0):
+        if (al_len(slen) > 0):
+            return xar_t12_sym_len_str("", elem, ts_arr, slen, lang, None)
+        elif (vlen < 0):
             return xar_lang_case(lang, ("list[" + elem + "]"), ts_arr, ("Vec<" + elem + ">"))
         elif al_equal(lang, "py"):
             return ("Annotated[list[" + elem + "], " + str(vlen) + "]")
@@ -1485,8 +1519,11 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
             return ("[" + elem + "; " + str(vlen) + "]")
     elif al_truthy(xar_prim_vec_head_p(hn)):
         vlen = xar_prim_vec_len(args)
+        slen = xar_t12_len_ident(xar_t12_prim_vec_len_sym(args, stbl, xar_eff_tpset(None, stbl)), kw)
         base = xar_render_type_in(head(ty), lang, kw, env, stbl)
-        if (vlen < 0):
+        if (al_len(slen) > 0):
+            return xar_t12_sym_len_str(base, "", "", slen, lang, True)
+        elif (vlen < 0):
             return base
         elif al_equal(lang, "py"):
             return ("Annotated[" + base + ", " + str(vlen) + "]")
@@ -1569,19 +1606,7 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
         else:
             return xar_render_type_in(sym("any"), lang, kw, env, stbl)
     elif al_equal(hn, "or"):
-        ts = xar_dedup_strs(xar_render_type_list_in(xar_flatten_or_args(args), lang, kw, env, stbl_sub, None))
-        if (ts is None):
-            return xar_render_type_in(sym("any"), lang, kw, env, stbl_sub)
-        elif (tail(ts) is None):
-            return head(ts)
-        elif al_equal(lang, "py"):
-            return string_join(ts, " | ")
-        elif al_equal(lang, "js"):
-            return ("(" + string_join(ts, " | ") + ")")
-        elif al_equal(lang, "ts"):
-            return string_join(ts, " | ")
-        else:
-            return ("AlienVal<(" + string_join(ts, ", ") + ")>")
+        return xar_t12_or_str(args, lang, kw, env, stbl_sub)
     elif al_equal(hn, "pid"):
         if pairp(args):
             m = xar_render_type_in(head(args), lang, kw, env, stbl_sub)
@@ -1608,7 +1633,15 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
 # Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 def xar_render_type_in(ty0, lang, kw, env, stbl):
     ty = xar_canon_or_nil_ty(ty0)
-    if symbolp(ty):
+    if al_truthy(xar_t12_sym_lit_p(ty)):
+        return xar_t12_sym_union_str([xar_t12_sym_lit_name(ty)], lang)
+    elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
+        return xar_t12_refine_decorate(
+            xar_render_type_in(xar_t12_refine_base(ty), lang, kw, env, stbl),
+            xar_t12_refine_note(ty),
+            lang
+        )
+    elif symbolp(ty):
         return xar_render_type_symbol(ty, lang, kw, env, stbl)
     elif (pairp(ty) and symbolp(head(ty))):
         return xar_render_type_application(ty, lang, kw, env, stbl)
@@ -3337,9 +3370,12 @@ def xar_sized_vec_form_p(f, stbl, tpset):
                             lambda _isb, hn:
                                 (
                                     lambda args:
-                                        (al_bool((xar_prim_vec_len(args) >= 0)) if al_truthy(xar_prim_vec_head_p(hn)) else ((
+                                        ((
+                                            al_bool((xar_prim_vec_len(args) >= 0)) or
+                                            al_bool((al_len(xar_t12_prim_vec_len_sym(args, stbl, tpset)) > 0))
+                                        ) if al_truthy(xar_prim_vec_head_p(hn)) else ((
                                             xar_is_type_expr_ctx_p(head(args), stbl, ({} if (tpset is None) else tpset), None)
-                                            if (xar_vec_tail_len(args) >= 0)
+                                            if ((xar_vec_tail_len(args) >= 0) or (al_len(xar_t12_vec_tail_len_sym(args, stbl, tpset)) > 0))
                                             else None
                                         ) if (al_equal(hn, "vec") or al_equal(hn, "pvec")) else None))
                                 )(tail(f))
@@ -3386,7 +3422,8 @@ def xar_prescan_top_loop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases):
     s3 = xar_prescan_varfns_loop(forms, s2, None)
     s4 = xar_prescan_lamvars_loop(forms, s3)
     s5 = xar_prescan_sized_vec_loop([cons(forms, None)], s4)
-    return xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, {}, None)
+    s6 = xar_t12_prescan_flags(forms, s5)
+    return xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s6, cases, {}, None)
 
 # Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 def xar_prescan_with_cases(forms, cases):
@@ -3458,17 +3495,28 @@ def xar_render_banner(stats, lang):
     )
     py_ann = (
         (("" if ((st > 0) or al_truthy(has_gen)) else "from __future__ import annotations\n") + "from typing import Annotated\n")
-        if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_sized_vec" in stbl))
+        if (al_equal(lang, "py") and
+            (not (stbl is None)) and
+            (("__has_sized_vec" in stbl) or ("__has_refine" in stbl)))
+        else ""
+    )
+    py_lit = (
+        ((
+            ""
+            if ((st > 0) or al_truthy(has_gen) or (al_len(py_ann) > 0))
+            else "from __future__ import annotations\n"
+        ) + "from typing import Literal\n")
+        if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_sym_lit" in stbl))
         else ""
     )
     py_tr = (
         ((
             ""
-            if ((st > 0) or al_truthy(has_gen) or (al_len(py_ann) > 0))
+            if ((st > 0) or al_truthy(has_gen) or (al_len(py_ann) > 0) or (al_len(py_lit) > 0))
             else "from __future__ import annotations\n"
         ) + "from typing import Protocol\n")
         if (al_equal(lang, "py") and (not (stbl is None)) and ("__has_trait_decl" in stbl))
         else ""
     )
-    return (head_2 + eff_line + int_line + py_dc + py_gen + py_ann + py_tr)
+    return (head_2 + eff_line + int_line + py_dc + py_gen + py_ann + py_lit + py_tr)
 

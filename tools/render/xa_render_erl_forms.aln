@@ -25,14 +25,17 @@
 ;; Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 (def xar-erl-render-defun (form is-local is-macro env0 stbl doc annotate)
   (bind (_fn-sym raw-fn tparams0) (xar-split-fn-hdr (cadr form))
-    (bind (tparams evars) (xar-partition-tparams tparams0)
-      (let* ((params (car (cddr form)))
+    (bind (tparams-all evars) (xar-partition-tparams tparams0)
+      (let* ((lenvs (xar-t12-len-tparams form tparams-all))
+             (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
+             (params (car (cddr form)))
              (rest (cdr (cddr form)))
              (kw (xar-erl-env-kw env0))
              (cm (xar-erl-env-curmod env0))
              (fn-name (xar-erl-flat-fn-name raw-fn cm kw stbl))
              (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env0) (xar-erl-env-unqual env0))))
-             (tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
+             (tpset (xar-t12-tpset-with-lens
+                      (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))) lenvs))
              (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
              (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
              (ann (if annotate (xar-erl-annotate-line form) "")))
@@ -473,9 +476,14 @@
              (tvars (xar-erl-alias-tparams-vars tparams target-ty nil))
              (rhs (xar-erl-render-type target-ty env stbl-tp tpset))
              (ann (if annotate (xar-erl-annotate-line form) ""))
+             ;; Erlang has no block comment, so a refinement alias carries its predicate on its own
+             ;; `%` line above the declaration instead of inline in the type.
+             (note (if (xar-t12-refine-p target-ty stbl (xar-env-to-mod-ctx env))
+                     (cat "% " (xar-t12-refine-note target-ty) "\n")
+                     ""))
              (spos (if (null stbl) nil (get stbl "__erl_safe_pos")))
              (pfx (if (and (not (null spos)) (has spos pos-key)) "-type " "%% -type ")))
-        (cat ann doc pfx tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n")))))
+        (cat ann doc note pfx tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n")))))
 
 ;; Apply (import ...) to Erlang env
 (def xar-erl-env-apply-import (env f stbl)

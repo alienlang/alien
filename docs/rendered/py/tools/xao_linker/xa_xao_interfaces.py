@@ -1676,7 +1676,7 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                     if stringp(nth(1, f))
                                                     else None
                                                 )
-                                                if al_num_eq(xal_list_len(f), 5)
+                                                if (al_num_eq(xal_list_len(f), 5) or (al_num_eq(xal_list_len(f), 6) and al_eq(nth(5, f), True)))
                                                 else None
                                             ) if al_equal(h, "__xa_type_meta") else ((
                                                 (

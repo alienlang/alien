@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in main: argument to put expected (list i64), got (list str)
+COMPILE-ERROR: Type error: put cannot mutate or forge struct/ADT value of type row

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: a `case` covering every member of a closed symbol union is statically exhaustive, so
+;; it needs no `t`/`else` arm and its type is the exact join of the arms (`str`, never `(? str)`).
+(def label ((m (or 'get 'post 'put))) -> str
+  (case m ((get) "G") ((post) "P") ((put) "U")))
+(def main () -> str (cat (label 'get) (cat (label 'post) (label 'put))))

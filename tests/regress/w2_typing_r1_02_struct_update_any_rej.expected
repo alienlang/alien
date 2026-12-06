@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in main: argument to take-box expected (box i64), got (vec any)
+COMPILE-ERROR: Type error: put cannot mutate or forge struct/ADT value of type box
