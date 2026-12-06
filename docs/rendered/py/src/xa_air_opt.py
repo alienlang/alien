@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -572,7 +572,43 @@ def xa_air_opt_subst_insts_if_changed(insts: list[Any], i: int, n: int, subst):
         else:
             return xa_air_opt_subst_insts_loop(insts, al_wrap((i + 1)), n, subst, cons(next, xa_air_opt_gvn_prefix(insts, 0, i, None)))
 
-# Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector.
+# True when some block parameter carries a `len-of` fact naming a substituted value.
+def xa_air_opt_subst_params_need_p(ps, subst):
+    if (ps is None):
+        return None
+    elif (pairp(head(ps)) and
+        pairp(tail(head(ps))) and
+        pairp(tail(tail(head(ps)))) and
+        al_truthy(xa_air_opt_subst_facts_need_p(nth(2, head(ps)), subst))):
+        return True
+    else:
+        return xa_air_opt_subst_params_need_p(tail(ps), subst)
+
+# Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+# eliminated or renamed referent never leaves a dangling parameter fact.
+def xa_air_opt_subst_params(ps, subst):
+    if (not al_truthy(xa_air_opt_subst_params_need_p(ps, subst))):
+        return ps
+    else:
+        return xa_air_opt_subst_params_loop(ps, subst, None)
+
+# Tail-recursive list loop backing xa-air-opt-subst-params.
+def xa_air_opt_subst_params_loop(ps, subst, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        return xa_air_opt_subst_params_loop(tail(ps), subst, cons(
+            (
+                [nth(0, p), nth(1, p), xa_air_opt_subst_facts(nth(2, p), subst, None)]
+                if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p))))
+                else p
+            ),
+            acc
+        ))
+
+# Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+# fact in a block vector.
 def xa_air_opt_apply_subst_blks(blocks, b, nb, subst, acc):
     if (b >= nb):
         return xa_air_list_to_vec(reverse(acc))
@@ -588,13 +624,15 @@ def xa_air_opt_apply_subst_blks(blocks, b, nb, subst, acc):
         bf = (tail(be) if pairp(be) else None)
         ninsts = xa_air_opt_subst_insts_if_changed(insts, 0, al_len(insts), subst)
         nterm = xa_air_opt_subst_term(term, subst)
+        params = (head(bc) if pairp(bc) else None)
+        nparams = xa_air_opt_subst_params(params, subst)
         nblk = (
             blk
-            if (al_eq(ninsts, insts) and al_eq(nterm, term))
+            if (al_eq(ninsts, insts) and al_eq(nterm, term) and al_eq(nparams, params))
             else xa_air_mk_blk(
                 (head(ba) if pairp(ba) else None),
                 (head(bb) if pairp(bb) else None),
-                (head(bc) if pairp(bc) else None),
+                nparams,
                 ninsts,
                 nterm,
                 (head(bf) if pairp(bf) else None)

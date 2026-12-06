@@ -3615,15 +3615,17 @@ func xaAirOptLScStripTerm(term any, dropM any) any {
 	}
 }
 
-// Applies eliminated block params, stripped edge args, and transitive substitutions across reachable blocks.
+// Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
+// across reachable blocks.
 func xaAirOptLScApplyRpo(rpo any, blocks any, dropM any, newBpM any, subst any, blksM any) any {
 	if (rpo == nil) {
 		return blksM
 	} else {
 		b := alHead(rpo)
 		blk := alVecRef(blocks, b)
-		hasNbp := alHas(newBpM, b)
-		bp1 := func() any { if alTruthy(hasNbp) { return alGet(newBpM, b) }; return xaAirBlkParams(blk) }()
+		bp0 := func() any { if alHas(newBpM, b) { return alGet(newBpM, b) }; return xaAirBlkParams(blk) }()
+		bp1 := xaAirOptSubstParams(bp0, subst)
+		hasNbp := (alHas(newBpM, b) || (!(alEq(bp1, bp0))))
 		insts0 := xaAirBlkInsts(blk)
 		insts1 := xaAirOptSubstInstsIfChanged(insts0, 0, alLen(insts0), subst)
 		term0 := xaAirBlkTerm(blk)

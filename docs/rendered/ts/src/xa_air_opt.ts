@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -708,7 +708,53 @@ export function xaAirOptSubstInstsIfChanged(insts: readonly unknown[], i: bigint
   }
 }
 
-/** Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector. */
+/** True when some block parameter carries a `len-of` fact naming a substituted value. */
+export function xaAirOptSubstParamsNeedP(ps: unknown, subst: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    pairp(tail(tail(head(ps)))) &&
+    al_truthy(xaAirOptSubstFactsNeedP(nth(2n, head(ps)), subst)))) {
+    return true;
+  } else {
+    return xaAirOptSubstParamsNeedP(tail(ps), subst);
+  }
+}
+
+/**
+ * Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+ * eliminated or renamed referent never leaves a dangling parameter fact.
+ */
+export function xaAirOptSubstParams(ps: unknown, subst: unknown): unknown {
+  if ((!(al_truthy(xaAirOptSubstParamsNeedP(ps, subst))))) {
+    return ps;
+  } else {
+    return xaAirOptSubstParamsLoop(ps, subst, null);
+  }
+}
+
+/** Tail-recursive list loop backing xa-air-opt-subst-params. */
+export function xaAirOptSubstParamsLoop(ps: unknown, subst: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xaAirOptSubstParamsLoop(tail(ps), subst, cons(
+      (
+        (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p))))
+          ? [nth(0n, p), nth(1n, p), xaAirOptSubstFacts(nth(2n, p), subst, null)]
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+ * fact in a block vector.
+ */
 export function xaAirOptApplySubstBlks(blocks: unknown, b: unknown, nb: unknown, subst: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
@@ -724,13 +770,15 @@ export function xaAirOptApplySubstBlks(blocks: unknown, b: unknown, nb: unknown,
     const bf = (pairp(be) ? tail(be) : null);
     const ninsts = xaAirOptSubstInstsIfChanged(insts, 0n, al_len(insts), subst);
     const nterm = xaAirOptSubstTerm(term, subst);
+    const params = (pairp(bc) ? head(bc) : null);
+    const nparams = xaAirOptSubstParams(params, subst);
     const nblk = (
-      (al_eq(ninsts, insts) && al_eq(nterm, term))
+      (al_eq(ninsts, insts) && al_eq(nterm, term) && al_eq(nparams, params))
         ? blk
         : xaAirMkBlk(
           (pairp(ba) ? head(ba) : null),
           (pairp(bb) ? head(bb) : null),
-          (pairp(bc) ? head(bc) : null),
+          nparams,
           ninsts,
           nterm,
           (pairp(bf) ? head(bf) : null)

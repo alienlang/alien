@@ -1999,7 +1999,7 @@
          (e2e-checks (xa-air-opt-st-e2e-checks e2e-hv e2e-lv eff-results))
          (checks (append h-checks (append l-checks (append inline-checks (append numeric-checks
                    (append edge-checks (append cfg-checks (append e2e-checks (xa-air-opt-st-ffi-mv-checks)))))))))
-         (fails (append (xa-air-opt-st-collect-fails checks nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (xa-air-opt-loop-selftest))))))
+         (fails (append (xa-air-opt-st-collect-fails (append checks (xa-air-opt-st-loop-rp8c3-checks)) nil) (append (xa-air-opt-licm-selftest) (append (xa-air-opt-kb-selftest) (xa-air-opt-loop-selftest))))))
     (if (null fails)
       (list t "xa-air-opt-selftest" (fx+ (xa-list-len checks) 2))
       (list nil "xa-air-opt-selftest" fails))))
@@ -2293,3 +2293,136 @@
     (reverse acc)
     (xa-air-opt-st-collect-fails (cdr xs)
       (if (null (car xs)) acc (cons (car xs) acc)))))
+
+;; rp8c3 loop-pass fixture: a tagged-IV vector loop with a safepoint (`rt_b_cons`) whose limit `n` is `(fix)` when
+;; `nfix` holds and an unproven `val` (possibly a heap pointer) otherwise.
+(def xa-air-opt-st-lp-gcb-src (fname nfix)
+  (cat "  (func " fname " ((v val ((kind i64-vec))) (i val (fix)) (n val" (if nfix " (fix)" "")
+    ") (acc val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" (if nfix " (fix)" "") ") (acc val (fix)))\n"
+    "      (jump (hdr i acc)))\n"
+    "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n"
+    "      (= (x i64) (l.val.bits bi))\n"
+    "      (= (lim i64) (l.val.bits n))\n"
+    "      (= (c b1) (l.lt x lim))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (x8 i64) (l.add x (i 8)))\n"
+    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
+    "      (= (ix i64) (l.sar x (i 3)))\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (ok b1) (l.ult ix ln))\n"
+    "      (br ok rd oob))\n"
+    "    (block rd ()\n"
+    "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n"
+    "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n"
+    "      (= (ws i64) (l.shl w (i 3)))\n"
+    "      (= (ab i64) (l.val.bits ba))\n"
+    "      (= (s i64) (l.add ab ws))\n"
+    "      (= (na val) (l.fix.word s) (attr tag0 t))\n"
+    "      (jump (hdr nx na)))\n"
+    "    (block oob () (attrs cold)\n"
+    "      (trap (sym bounds)))\n"
+    "    (block done ()\n"
+    "      (ret ba)))\n"))
+
+;; rp8c3 loop-pass fixture: the header carries the vector `hv` and its length `hl` with a `(len-of hv)` fact, both
+;; loop invariant, so the versioning dispatch block copies a `len-of` parameter fact.
+(def xa-air-opt-st-lp-lenof-src ()
+  (cat "  (func lp_lenof ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n"
+    "    (attrs (effects read trap div noreturn) loop-opt)\n"
+    "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix)))\n"
+    "      (= (l0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n"
+    "      (jump (hdr i acc v l0)))\n"
+    "    (block hdr ((bi val (fix)) (ba val (fix)) (hv val ((kind i64-vec))) (hl i64 ((len-of hv))))\n"
+    "      (attrs loop-header)\n"
+    "      (= (x i64) (l.val.bits bi))\n"
+    "      (= (lim i64) (l.val.bits n))\n"
+    "      (= (c b1) (l.lt x lim))\n"
+    "      (br c body done))\n"
+    "    (block body ()\n"
+    "      (= (x8 i64) (l.add x (i 8)))\n"
+    "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n"
+    "      (= (ix i64) (l.sar x (i 3)))\n"
+    "      (= (ln i64) (l.load (type i64) hv (i 3)))\n"
+    "      (= (ok b1) (l.ult ix ln))\n"
+    "      (br ok rd oob))\n"
+    "    (block rd ()\n"
+    "      (= (w i64) (l.loadx (type i64) hv ix (i 8) (i 11)))\n"
+    "      (= (ws i64) (l.shl w (i 3)))\n"
+    "      (= (ab i64) (l.val.bits ba))\n"
+    "      (= (s i64) (l.add ab ws))\n"
+    "      (= (na val) (l.fix.word s) (attr tag0 t))\n"
+    "      (jump (hdr nx na hv hl)))\n"
+    "    (block oob () (attrs cold)\n"
+    "      (trap (sym bounds)))\n"
+    "    (block done ()\n"
+    "      (ret ba)))\n"))
+
+;; First block of `fn` whose name contains `part`, or nil.
+(def xa-air-opt-st-blk-named-like (fn part)
+  (xa-air-opt-st-blk-like-loop (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) part))
+
+;; Tail-recursive block loop backing xa-air-opt-st-blk-named-like.
+(def xa-air-opt-st-blk-like-loop (blocks i n part)
+  (cond
+    ((fx>= i n) nil)
+    ((fx>= (string-find (str (xa-air-blk-name (vec-ref blocks i))) part 0) 0) (vec-ref blocks i))
+    (t (xa-air-opt-st-blk-like-loop blocks (fx+ i 1) n part))))
+
+;; True when the BCE phase versions `lp_lenof` (before any cleanup) with a dispatch block whose length parameter's
+;; `len-of` fact names the dispatch block's own vector parameter, not the header's `hv`.
+(def xa-air-opt-st-lp-lenof-disp-p (fn0)
+  (let* ((f1 (if (null fn0) nil (nth 0 (xa-air-opt-loop-phase 'bce fn0 (map) 0 6))))
+         (d (if (null f1) nil (xa-air-opt-st-blk-named-like f1 "_lvd")))
+         (ps (if (null d) nil (xa-air-blk-params d))))
+    (and (fx= (xa-list-len ps) 4) (not (equal (nth 0 (nth 2 ps)) "hv"))
+         (equal (nth 2 (nth 3 ps)) (list (list "len-of" (nth 0 (nth 2 ps))))))))
+
+;; True when every block-parameter `len-of` fact of `fn` names a value of its value table (no dangling referent).
+(def xa-air-opt-st-param-lenof-ok-p (fn)
+  (xa-air-opt-st-param-lenof-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) (xa-air-fn-valtbl fn)))
+
+;; Tail-recursive block loop backing xa-air-opt-st-param-lenof-ok-p.
+(def xa-air-opt-st-param-lenof-blks (blocks i n vt)
+  (cond
+    ((fx>= i n) t)
+    ((not (xa-air-opt-st-param-lenof-ps (xa-air-blk-params (vec-ref blocks i)) vt)) nil)
+    (t (xa-air-opt-st-param-lenof-blks blocks (fx+ i 1) n vt))))
+
+;; True when no parameter of the list has a `len-of` fact naming a value missing from `vt`.
+(def xa-air-opt-st-param-lenof-ps (ps vt)
+  (cond
+    ((null ps) t)
+    ((xa-air-opt-st-dangling-lenof-p (nth 2 (car ps)) vt) nil)
+    (t (xa-air-opt-st-param-lenof-ps (cdr ps) vt))))
+
+;; True when a fact list holds a `len-of` fact naming a value missing from `vt`.
+(def xa-air-opt-st-dangling-lenof-p (facts vt)
+  (cond
+    ((not (pairp facts)) nil)
+    ((and (pairp (car facts)) (equal (car (car facts)) "len-of") (not (pairp (get vt (nth 1 (car facts)))))) t)
+    (t (xa-air-opt-st-dangling-lenof-p (cdr facts) vt))))
+
+;; rp8c3 regressions for the loop pass: no stale pre-GC pointer bits materialized at the loop entry across a loop
+;; safepoint (with a `(fix)` positive control), and dispatch parameter `len-of` facts renamed to dispatch names and
+;; never left dangling after the cleanup, with the transformed module verifier clean.
+(def xa-air-opt-st-loop-rp8c3-checks ()
+  (let* ((src (cat "(air-module loop_rp8c3 (attrs privileged)\n" (xa-air-opt-st-lp-gcb-src "lp_gcb_ptr" nil)
+                (xa-air-opt-st-lp-gcb-src "lp_gcb_fix" t) (xa-air-opt-st-lp-lenof-src) ")\n"))
+         (pr (xa-air-parse-str src))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (m (if (null m0) nil (xa-air-opt-loop-mod m0)))
+         (fp (if (null m) nil (xa-air-opt-st-find-fn m "lp_gcb_ptr")))
+         (ff (if (null m) nil (xa-air-opt-st-find-fn m "lp_gcb_fix")))
+         (fl (if (null m) nil (xa-air-opt-st-find-fn m "lp_lenof"))))
+    (list (xa-air-opt-st-check (and m0 (car (xa-air-verify-mod-opts m0 t))) "loop-rp8c3-fixture-verify")
+          (xa-air-opt-st-check (and m (car (xa-air-verify-mod-opts m t))) "loop-rp8c3-out-verify")
+          (xa-air-opt-st-check (and fp (eq fp (xa-air-opt-st-find-fn m0 "lp_gcb_ptr"))) "loop-valbits-ptr-not-materialized")
+          (xa-air-opt-st-check (and ff (not (null (xa-air-opt-st-blk-named-like ff "_lf")))) "loop-valbits-fix-versioned")
+          (xa-air-opt-st-check (and m0 (xa-air-opt-st-lp-lenof-disp-p (xa-air-opt-st-find-fn m0 "lp_lenof")))
+            "loop-disp-lenof-renamed")
+          (xa-air-opt-st-check (and fl (not (null (xa-air-opt-st-blk-named-like fl "_lf")))
+                                    (xa-air-opt-st-param-lenof-ok-p fl))
+            "loop-lenof-versioned-no-dangling"))))

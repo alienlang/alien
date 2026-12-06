@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_loop_enabled_p/1, xa_air_opt_loop_ref_p/1, xa_air_opt_loop_imm/1, xa_air_opt_loop_def/2, xa_air_opt_loop_dblk/2, xa_air_opt_loop_def_op/2, xa_air_opt_loop_def_args/2, xa_air_opt_loop_kind_p/2, xa_air_opt_loop_param_idx/3, xa_air_opt_loop_fresh_blk/5, xa_air_opt_loop_param_vars/2, xa_air_opt_loop_ninsts/3, xa_air_opt_loop_ncost/4, xa_air_opt_loop_local_facts/2, xa_air_opt_loop_refs/2, xa_air_opt_loop_blk_refs/1, xa_air_opt_loop_refs_to/3, xa_air_opt_loop_edge_args/2, xa_air_opt_loop_rt_ref/4, xa_air_opt_loop_rt_args/5, xa_air_opt_loop_rt_term/4, xa_air_opt_loop_with/3, xa_air_opt_loop_retarget/4, xa_air_opt_loop_jump/1, xa_air_opt_loop_closed_p/5, xa_air_opt_loop_refs_in_p/3, xa_air_opt_loop_fcx/1, xa_air_opt_loop_nested_p/3, xa_air_opt_loop_rec/2, xa_air_opt_loop_inv_param_p/3, xa_air_opt_loop_ms/1, xa_air_opt_loop_emit/6, xa_air_opt_loop_len_load_p/3, xa_air_opt_loop_mat/6, xa_air_opt_loop_mat_var/6, xa_air_opt_loop_mat_ins/6, xa_air_opt_loop_mat_args/7, xa_air_opt_loop_inv_p/3, xa_air_opt_loop_identity_am/2, xa_air_opt_loop_am_from/3, xa_air_opt_loop_guard/2, xa_air_opt_loop_x_p/4, xa_air_opt_loop_add_step/5, xa_air_opt_loop_plain_step/4, xa_air_opt_loop_ovf_edge/6, xa_air_opt_loop_slow_edge/3, xa_air_opt_loop_ovf_fold/9, xa_air_opt_loop_ovf_step/4, xa_air_opt_loop_iv/2, xa_air_opt_loop_name_vals/4, xa_air_opt_loop_name_insts/6, xa_air_opt_loop_name_blks/6, xa_air_opt_loop_ren_ds/3, xa_air_opt_loop_ren_params/3, xa_air_opt_loop_ren_insts/5, xa_air_opt_loop_clone_blk/3, xa_air_opt_loop_clone/4, xa_air_opt_loop_clone_list/4, xa_air_opt_loop_cur_blks/4, xa_air_opt_loop_replace_named/4, xa_air_opt_loop_find_named/2, xa_air_opt_loop_disp/3, xa_air_opt_loop_assemble/6, xa_air_opt_loop_blk_list/6, xa_air_opt_loop_disp_blk/3, xa_air_opt_loop_b0/4, xa_air_opt_loop_all/3, xa_air_opt_loop_zexts/4, xa_air_opt_loop_ands/4, xa_air_opt_loop_check/4, xa_air_opt_loop_checks/5, xa_air_opt_loop_check_conds/8, xa_air_opt_loop_bce_cond/5, xa_air_opt_loop_defs/3, xa_air_opt_loop_dset_insts/4, xa_air_opt_loop_dset/2, xa_air_opt_loop_uses_ops/3, xa_air_opt_loop_uses_insts/5, xa_air_opt_loop_out_uses/6, xa_air_opt_loop_exit_params/5, xa_air_opt_loop_subst_out/6, xa_air_opt_loop_lcssa/5, xa_air_opt_loop_name_vars/2, xa_air_opt_loop_all_in_p/3, xa_air_opt_loop_force/5, xa_air_opt_loop_ck_bids/2, xa_air_opt_loop_bce/4, xa_air_opt_loop_region/2, xa_air_opt_loop_domtree/6, xa_air_opt_loop_sinks/5, xa_air_opt_loop_sinks_refs/5, xa_air_opt_loop_all_in_set_p/2, xa_air_opt_loop_bce_apply/9, xa_air_opt_loop_sr_spec/4, xa_air_opt_loop_sr_mul/5, xa_air_opt_loop_fix_param_p/3, xa_air_opt_loop_sr_cands/6, xa_air_opt_loop_sr_cands_insts/8, xa_air_opt_loop_sr_init/7, xa_air_opt_loop_sr_inits/8, xa_air_opt_loop_sr_names/8, xa_air_opt_loop_drop/5, xa_air_opt_loop_lsr/4, xa_air_opt_loop_lsr_apply/6, xa_air_opt_loop_q0s/2, xa_air_opt_loop_cand_set/2, xa_air_opt_loop_drop_blks/4, xa_air_opt_loop_no_cold_p/2, xa_air_opt_loop_factor/3, xa_air_opt_loop_copies/5, xa_air_opt_loop_unroll_copy/7, xa_air_opt_loop_no_lh/2, xa_air_opt_loop_move_tick/3, xa_air_opt_loop_unroll_head/7, xa_air_opt_loop_unroll_all/10, xa_air_opt_loop_copy_hns/3, xa_air_opt_loop_unroll/4, xa_air_opt_loop_unroll_apply/8, xa_air_opt_loop_dom_ops_p/4, xa_air_opt_loop_arity_p/2, xa_air_opt_loop_arg_types_p/3, xa_air_opt_loop_dom_use_p/4, xa_air_opt_loop_dom_insts_p/5, xa_air_opt_loop_ssa_ok_p/2, xa_air_opt_loop_fn_ok_p/1, xa_air_opt_loop_apply/5, xa_air_opt_loop_mark/3, xa_air_opt_loop_canon_entry/2, xa_air_opt_loop_try/5, xa_air_opt_loop_phase/5, xa_air_opt_loop_phases/1, xa_air_opt_loop_fn/1, xa_air_opt_loop_mod/1, xa_air_opt_loop_fns/2, xa_air_opt_loop_st_bce_src/0, xa_air_opt_loop_st_chain/3, xa_air_opt_loop_st_sr_src/0, xa_air_opt_loop_st_nop_insts/5, xa_air_opt_loop_st_count/5, xa_air_opt_loop_st_blk_count/3, xa_air_opt_loop_st_n/3, xa_air_opt_loop_st_mod/0, xa_air_opt_loop_st_noattr/1, xa_air_opt_loop_selftest/0]).
+-export([xa_air_opt_loop_enabled_p/1, xa_air_opt_loop_ref_p/1, xa_air_opt_loop_imm/1, xa_air_opt_loop_def/2, xa_air_opt_loop_dblk/2, xa_air_opt_loop_def_op/2, xa_air_opt_loop_def_args/2, xa_air_opt_loop_kind_p/2, xa_air_opt_loop_param_idx/3, xa_air_opt_loop_fresh_blk/5, xa_air_opt_loop_param_vars/2, xa_air_opt_loop_ninsts/3, xa_air_opt_loop_ncost/4, xa_air_opt_loop_local_facts/2, xa_air_opt_loop_refs/2, xa_air_opt_loop_blk_refs/1, xa_air_opt_loop_refs_to/3, xa_air_opt_loop_edge_args/2, xa_air_opt_loop_rt_ref/4, xa_air_opt_loop_rt_args/5, xa_air_opt_loop_rt_term/4, xa_air_opt_loop_with/3, xa_air_opt_loop_retarget/4, xa_air_opt_loop_jump/1, xa_air_opt_loop_closed_p/5, xa_air_opt_loop_refs_in_p/3, xa_air_opt_loop_fcx/1, xa_air_opt_loop_nested_p/3, xa_air_opt_loop_rec/2, xa_air_opt_loop_inv_param_p/3, xa_air_opt_loop_ms/1, xa_air_opt_loop_emit/6, xa_air_opt_loop_len_load_p/3, xa_air_opt_loop_mat/6, xa_air_opt_loop_mat_var/6, xa_air_opt_loop_bits_ok_p/4, xa_air_opt_loop_mat_ins/6, xa_air_opt_loop_mat_args/7, xa_air_opt_loop_inv_p/3, xa_air_opt_loop_identity_am/2, xa_air_opt_loop_am_from/3, xa_air_opt_loop_guard/2, xa_air_opt_loop_x_p/4, xa_air_opt_loop_add_step/5, xa_air_opt_loop_plain_step/4, xa_air_opt_loop_ovf_edge/6, xa_air_opt_loop_slow_edge/3, xa_air_opt_loop_ovf_fold/9, xa_air_opt_loop_ovf_step/4, xa_air_opt_loop_iv/2, xa_air_opt_loop_name_vals/4, xa_air_opt_loop_name_insts/6, xa_air_opt_loop_name_blks/6, xa_air_opt_loop_ren_ds/3, xa_air_opt_loop_ren_params/3, xa_air_opt_loop_ren_insts/5, xa_air_opt_loop_clone_blk/3, xa_air_opt_loop_clone/4, xa_air_opt_loop_clone_list/4, xa_air_opt_loop_cur_blks/4, xa_air_opt_loop_replace_named/4, xa_air_opt_loop_find_named/2, xa_air_opt_loop_disp/3, xa_air_opt_loop_assemble/6, xa_air_opt_loop_blk_list/6, xa_air_opt_loop_disp_blk/3, xa_air_opt_loop_b0/4, xa_air_opt_loop_all/3, xa_air_opt_loop_zexts/4, xa_air_opt_loop_ands/4, xa_air_opt_loop_check/4, xa_air_opt_loop_checks/5, xa_air_opt_loop_check_conds/8, xa_air_opt_loop_bce_cond/5, xa_air_opt_loop_defs/3, xa_air_opt_loop_dset_insts/4, xa_air_opt_loop_dset/2, xa_air_opt_loop_uses_ops/3, xa_air_opt_loop_uses_insts/5, xa_air_opt_loop_out_uses/6, xa_air_opt_loop_uses_params/3, xa_air_opt_loop_exit_params/5, xa_air_opt_loop_subst_out/6, xa_air_opt_loop_lcssa/5, xa_air_opt_loop_name_vars/2, xa_air_opt_loop_all_in_p/3, xa_air_opt_loop_force/5, xa_air_opt_loop_ck_bids/2, xa_air_opt_loop_bce/4, xa_air_opt_loop_region/2, xa_air_opt_loop_domtree/6, xa_air_opt_loop_sinks/5, xa_air_opt_loop_sinks_refs/5, xa_air_opt_loop_all_in_set_p/2, xa_air_opt_loop_bce_apply/9, xa_air_opt_loop_sr_spec/4, xa_air_opt_loop_sr_mul/5, xa_air_opt_loop_fix_param_p/3, xa_air_opt_loop_sr_cands/6, xa_air_opt_loop_sr_cands_insts/8, xa_air_opt_loop_sr_init/7, xa_air_opt_loop_sr_inits/8, xa_air_opt_loop_sr_names/8, xa_air_opt_loop_drop/5, xa_air_opt_loop_lsr/4, xa_air_opt_loop_lsr_apply/6, xa_air_opt_loop_q0s/2, xa_air_opt_loop_cand_set/2, xa_air_opt_loop_drop_blks/4, xa_air_opt_loop_no_cold_p/2, xa_air_opt_loop_factor/3, xa_air_opt_loop_copies/5, xa_air_opt_loop_unroll_copy/7, xa_air_opt_loop_no_lh/2, xa_air_opt_loop_move_tick/3, xa_air_opt_loop_unroll_head/7, xa_air_opt_loop_unroll_all/10, xa_air_opt_loop_copy_hns/3, xa_air_opt_loop_unroll/4, xa_air_opt_loop_unroll_apply/8, xa_air_opt_loop_dom_ops_p/4, xa_air_opt_loop_arity_p/2, xa_air_opt_loop_arg_types_p/3, xa_air_opt_loop_dom_use_p/4, xa_air_opt_loop_dom_insts_p/5, xa_air_opt_loop_ssa_ok_p/2, xa_air_opt_loop_fn_ok_p/1, xa_air_opt_loop_apply/5, xa_air_opt_loop_mark/3, xa_air_opt_loop_canon_entry/2, xa_air_opt_loop_try/5, xa_air_opt_loop_phase/5, xa_air_opt_loop_phases/1, xa_air_opt_loop_fn/1, xa_air_opt_loop_mod/1, xa_air_opt_loop_fns/2, xa_air_opt_loop_st_bce_src/0, xa_air_opt_loop_st_chain/3, xa_air_opt_loop_st_sr_src/0, xa_air_opt_loop_st_nop_insts/5, xa_air_opt_loop_st_count/5, xa_air_opt_loop_st_blk_count/3, xa_air_opt_loop_st_n/3, xa_air_opt_loop_st_mod/0, xa_air_opt_loop_st_noattr/1, xa_air_opt_loop_selftest/0]).
 
 %% True when the function carries the `loop-opt` attribute that enables this pass.
 xa_air_opt_loop_enabled_p(Fn) ->
@@ -436,7 +436,39 @@ xa_air_opt_loop_mat_var(Vn, Lp, Fx, Am, Ms, D) ->
         end
     end.
 
-%% Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word).
+%% True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+%% region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+%% same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+xa_air_opt_loop_bits_ok_p(Op, Args, Lp, Fx) ->
+    case (not (Op =:= "l.val.bits")) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case case (is_list(Args) andalso Args =/= []) of
+                true ->
+                    case al_truthy(xa_air_opt_licm_var_p(al_car(Args))) of
+                        true ->
+                            xa_air_opt_licm_nonptr_facts_p(xa_air_opt_licm_facts_of(al_nth(1, al_car(Args)), al_at(Fx, 2)));
+                        false -> nil
+                    end;
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    begin
+                        Blocks = al_at(Fx, 0),
+                        Sum = xa_air_opt_licm_summary(
+                            al_at(Lp, 2),
+                            xa_air_opt_licm_bm_init(Blocks, 0, al_len(Blocks), #{}),
+                            Blocks,
+                            [nil, nil, nil]
+                        ),
+                        (not (al_truthy(al_nth(0, Sum)) orelse al_truthy(al_nth(2, Sum))))
+                    end
+            end
+    end.
+
+%% Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+%% bits only of a proven non-pointer).
 xa_air_opt_loop_mat_ins(Ins, Lp, Fx, Am, Ms, D) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     Dsts = xa_air_inst_dsts(Ins),
@@ -448,6 +480,7 @@ xa_air_opt_loop_mat_ins(Ins, Lp, Fx, Am, Ms, D) ->
     case (not (is_list(Dty) andalso
         (not (Dty =:= "b1")) andalso
         (not (Dty =:= "ptr")) andalso
+        al_truthy(xa_air_opt_loop_bits_ok_p(Op, Args, Lp, Fx)) andalso
         ((xa_air_opt_licm_op_class(Op) =:= pure) orelse
             al_truthy(xa_air_opt_loop_len_load_p(Op, Args, Fx))))) of
         true -> nil;
@@ -990,7 +1023,7 @@ xa_air_opt_loop_disp(Lp, Fx, Taken) ->
     Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
     Dn = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_lvd", 0, al_at(Fx, 1), Taken),
     R = xa_air_opt_loop_name_vals(Hps, Fx, #{}, al_put(Taken, Dn, true)),
-    Dps = xa_air_opt_loop_ren_ds(Hps, al_car(R), nil),
+    Dps = xa_air_opt_loop_ren_params(Hps, al_car(R), nil),
     al_vec([
         Dn,
         Dps,
@@ -1294,10 +1327,31 @@ xa_air_opt_loop_out_uses(Blocks, B, Nb, Body, Defs, Acc) ->
                             false -> xa_air_term_args(Term)
                         end,
                         Defs,
-                        xa_air_opt_loop_uses_insts(xa_air_blk_insts(Blk), 0, al_len(xa_air_blk_insts(Blk)), Defs, Acc)
+                        xa_air_opt_loop_uses_insts(
+                            xa_air_blk_insts(Blk),
+                            0,
+                            al_len(xa_air_blk_insts(Blk)),
+                            Defs,
+                            xa_air_opt_loop_uses_params(xa_air_blk_params(Blk), Defs, Acc)
+                        )
                     )
             end,
             xa_air_opt_loop_out_uses(Blocks, al_wrap((B + 1)), Nb, Body, Defs, Acc1)
+    end.
+
+%% Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+xa_air_opt_loop_uses_params(Ps, Defs, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_opt_loop_uses_params(
+                al_cdr(Ps),
+                Defs,
+                case al_pairp(al_cdr(al_cdr(al_car(Ps)))) of
+                    true -> xa_air_opt_loop_uses_ops(al_nth(2, al_car(Ps)), Defs, Acc);
+                    false -> Acc
+                end
+            )
     end.
 
 %% Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
@@ -1916,27 +1970,32 @@ xa_air_opt_loop_no_lh(Attrs, Acc) ->
     end.
 
 %% Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
-%% once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+%% once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+%% without the mark leaves `blks` unchanged.
 xa_air_opt_loop_move_tick(Blks, Hn, Tn) ->
     Hb = xa_air_opt_loop_find_named(Blks, Hn),
     Tb = xa_air_opt_loop_find_named(Blks, Tn),
-    H2 = xa_air_mk_blk(
-        -1,
-        xa_air_blk_name(Hb),
-        xa_air_blk_params(Hb),
-        xa_air_blk_insts(Hb),
-        xa_air_blk_term(Hb),
-        xa_air_opt_loop_no_lh(xa_air_blk_attrs(Hb), nil)
-    ),
-    T2 = xa_air_mk_blk(
-        -1,
-        Tn,
-        xa_air_blk_params(Tb),
-        xa_air_blk_insts(Tb),
-        xa_air_blk_term(Tb),
-        al_cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(Tb), nil))
-    ),
-    xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(Blks, Hn, H2, nil), Tn, T2, nil).
+    case (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Hb), "loop-header"))) of
+        true -> Blks;
+        false ->
+            H2 = xa_air_mk_blk(
+                -1,
+                xa_air_blk_name(Hb),
+                xa_air_blk_params(Hb),
+                xa_air_blk_insts(Hb),
+                xa_air_blk_term(Hb),
+                xa_air_opt_loop_no_lh(xa_air_blk_attrs(Hb), nil)
+            ),
+            T2 = xa_air_mk_blk(
+                -1,
+                Tn,
+                xa_air_blk_params(Tb),
+                xa_air_blk_insts(Tb),
+                xa_air_blk_term(Tb),
+                al_cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(Tb), nil))
+            ),
+            xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(Blks, Hn, H2, nil), Tn, T2, nil)
+    end.
 
 %% Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
 xa_air_opt_loop_unroll_head(Hb, Tref, Lp, Iv, Vmap, Lm, Cu) ->

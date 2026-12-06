@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -437,7 +437,39 @@ pub fn xa_air_opt_loop_mat_var(vn: Val, lp: Val, fx: Val, am: Val, ms: Val, d: V
     }
 }
 
-/// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word).
+/// True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+/// region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+/// same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+pub fn xa_air_opt_loop_bits_ok_p(op: Val, args: Val, lp: Val, fx: Val) -> Val {
+    if (!(op == "l.val.bits")) {
+        true
+    } else {
+        al_or(
+            if pairp(args) {
+                if al_truthy(&(xa_air_opt_licm_var_p(head(args)))) {
+                    xa_air_opt_licm_nonptr_facts_p(xa_air_opt_licm_facts_of(nth(1, head(args)), fx[2]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            || {
+                let blocks = fx[0];
+                let sum_2 = xa_air_opt_licm_summary(
+                    lp[2],
+                    xa_air_opt_licm_bm_init(blocks, 0, blocks.len(), HashMap::new()),
+                    blocks,
+                    vec![None, None, None]
+                );
+                (!(al_truthy(&(nth(0, sum_2))) || al_truthy(&(nth(2, sum_2)))))
+            }
+        )
+    }
+}
+
+/// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+/// bits only of a proven non-pointer).
 pub fn xa_air_opt_loop_mat_ins(ins: Val, lp: Val, fx: Val, am: Val, ms: Val, d: Val) -> Val {
     let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
     let dsts = xa_air_inst_dsts(ins);
@@ -446,6 +478,7 @@ pub fn xa_air_opt_loop_mat_ins(ins: Val, lp: Val, fx: Val, am: Val, ms: Val, d: 
     if (!(stringp(dty) &&
         (!(dty == "b1")) &&
         (!(dty == "ptr")) &&
+        al_truthy(&(xa_air_opt_loop_bits_ok_p(op, args, lp, fx))) &&
         (al_eq(xa_air_opt_licm_op_class(op), sym("pure")) ||
             al_truthy(&(xa_air_opt_loop_len_load_p(op, args, fx)))))) {
         None
@@ -878,7 +911,7 @@ pub fn xa_air_opt_loop_disp(lp: Val, fx: Val, taken: Val) -> Val {
     let hps = xa_air_blk_params(al_vec_ref(fx[0], lp[0]));
     let dn = xa_air_opt_loop_fresh_blk(lp[5], "_lvd", 0, fx[1], taken);
     let r = xa_air_opt_loop_name_vals(hps, fx, HashMap::new(), map_put(taken, dn, true));
-    let dps = xa_air_opt_loop_ren_ds(hps, head(r), None);
+    let dps = xa_air_opt_loop_ren_params(hps, head(r), None);
     vec![
         dn,
         dps,
@@ -1132,9 +1165,22 @@ pub fn xa_air_opt_loop_out_uses(blocks: Val, b: i64, nb: i64, body: Val, defs: V
         let acc1 = if body.contains_key(b) {
             acc
         } else {
-            xa_air_opt_loop_uses_ops((if term.is_none() { None } else { xa_air_term_args(term) }), defs, xa_air_opt_loop_uses_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), defs, acc))
+            xa_air_opt_loop_uses_ops((if term.is_none() { None } else { xa_air_term_args(term) }), defs, xa_air_opt_loop_uses_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), defs, xa_air_opt_loop_uses_params(xa_air_blk_params(blk), defs, acc)))
         };
         xa_air_opt_loop_out_uses(blocks, al_wrap((b + 1)), nb, body, defs, acc1)
+    }
+}
+
+/// Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+pub fn xa_air_opt_loop_uses_params(ps: Val, defs: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        xa_air_opt_loop_uses_params(tail(ps), defs, if pairp(tail(tail(head(ps)))) {
+            xa_air_opt_loop_uses_ops(nth(2, head(ps)), defs, acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -1677,27 +1723,32 @@ pub fn xa_air_opt_loop_no_lh(attrs: Val, acc: Val) -> Val {
 }
 
 /// Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
-/// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+/// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+/// without the mark leaves `blks` unchanged.
 pub fn xa_air_opt_loop_move_tick(blks: Val, hn: Val, tn: Val) -> Val {
     let hb = xa_air_opt_loop_find_named(blks, hn);
     let tb = xa_air_opt_loop_find_named(blks, tn);
-    let h2 = xa_air_mk_blk(
-        -1,
-        xa_air_blk_name(hb),
-        xa_air_blk_params(hb),
-        xa_air_blk_insts(hb),
-        xa_air_blk_term(hb),
-        xa_air_opt_loop_no_lh(xa_air_blk_attrs(hb), None)
-    );
-    let t2 = xa_air_mk_blk(
-        -1,
-        tn,
-        xa_air_blk_params(tb),
-        xa_air_blk_insts(tb),
-        xa_air_blk_term(tb),
-        cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(tb), None))
-    );
-    xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(blks, hn, h2, None), tn, t2, None)
+    if (!(al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(hb), "loop-header"))))) {
+        blks
+    } else {
+        let h2 = xa_air_mk_blk(
+            -1,
+            xa_air_blk_name(hb),
+            xa_air_blk_params(hb),
+            xa_air_blk_insts(hb),
+            xa_air_blk_term(hb),
+            xa_air_opt_loop_no_lh(xa_air_blk_attrs(hb), None)
+        );
+        let t2 = xa_air_mk_blk(
+            -1,
+            tn,
+            xa_air_blk_params(tb),
+            xa_air_blk_insts(tb),
+            xa_air_blk_term(tb),
+            cons("loop-header", xa_air_opt_loop_no_lh(xa_air_blk_attrs(tb), None))
+        );
+        xa_air_opt_loop_replace_named(xa_air_opt_loop_replace_named(blks, hn, h2, None), tn, t2, None)
+    }
 }
 
 /// Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.

@@ -2542,15 +2542,17 @@ def xa_air_opt_l_sc_strip_term(term, drop_m):
         else:
             return xa_air_mk_term(xa_air_term_op(term), nargs, xa_air_term_src(term), xa_air_term_attrs(term))
 
-# Applies eliminated block params, stripped edge args, and transitive substitutions across reachable blocks.
+# Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
+# across reachable blocks.
 def xa_air_opt_l_sc_apply_rpo(rpo, blocks, drop_m, new_bp_m, subst, blks_m):
     if (rpo is None):
         return blks_m
     else:
         b = head(rpo)
         blk = al_vec_ref(blocks, b)
-        has_nbp = al_bool((b in new_bp_m))
-        bp1 = (new_bp_m.get(b) if al_truthy(has_nbp) else xa_air_blk_params(blk))
+        bp0 = (new_bp_m.get(b) if (b in new_bp_m) else xa_air_blk_params(blk))
+        bp1 = xa_air_opt_subst_params(bp0, subst)
+        has_nbp = (al_bool((b in new_bp_m)) or al_bool((not al_eq(bp1, bp0))))
         insts0 = xa_air_blk_insts(blk)
         insts1 = xa_air_opt_subst_insts_if_changed(insts0, 0, al_len(insts0), subst)
         term0 = xa_air_blk_term(blk)
