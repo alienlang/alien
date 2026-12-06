@@ -194,7 +194,7 @@
   (case bname
     ("vec" "rt_b_vec") ("/" "rt_div2") ("mod" "rt_mod2")
     ("<" "rt_b_lt") ("<=" "rt_b_le") (">" "rt_b_gt") (">=" "rt_b_ge") ("=" "rt_b_num_eq")
-    ("equal" "rt_b_equal") ("cons" "rt_b_cons") ("numberp" "rt_b_numberp") ("strbufp" "rt_b_strbufp")
+    ("equal" "rt_b_equal") ("cons" "rt_b_cons") (("numberp" "integerp") "rt_b_numberp") ("strbufp" "rt_b_strbufp")
     ("strbuf-push-byte!" "rt_b_strbuf_push_byte") ("strbuf-push-str!" "rt_b_strbuf_push_str")
     ("strbuf-push-slice!" "rt_b_strbuf_push_slice") ("strbuf-push-i64!" "rt_b_strbuf_push_i64")
     ("strbuf-push-backref!" "rt_b_strbuf_push_backref")
@@ -274,12 +274,13 @@
          (xaire-req-arity 1 bname vals
            (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))
              (values t (list (if (null dv) t nil))))))
-        (("pairp" "stringp" "symbolp" "vecp" "mapp" "f64p" "slicep" "functionp" "pidp" "futurep")
+        (("pairp" "stringp" "symbolp" "vecp" "mapp" "f64p" "slicep" "functionp" "pidp" "futurep" "fixnump")
          (xaire-req-arity 1 bname vals
            (let ((k (case bname
                       ("functionp" "closure")
                       ("stringp" "string")
                       ("mapp" "map")
+                      ("fixnump" "fix")
                       (else (sub bname 0 (fx- (len bname) 1))))))
              (xaire-ok* ((res (xaire-val-is-kind-p (nth 0 vals) k dgen mem)))
                (values t (list (if res t nil)))))))

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Outside code cannot bypass module privacy by naming a private trait's parameterized-impl check copy (`__xat_bimpl_*`).
+(module m
+  (export go)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+  (impl ((a Ord)) (Ord (list a))
+    (def cmp ((x (list a)) (y (list a))) -> i64 0))
+  (def go ((n i64)) -> i64 (cmp (list n) (list 1))))
+(import m)
+;; Reject forged reference to a private module trait's __xat_bimpl_* check copy.
+(def main () (list (go 5) (__xat_bimpl_mz2ford_list_cmp__xat__chk (list 5) (list 1))))

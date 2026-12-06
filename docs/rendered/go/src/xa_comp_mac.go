@@ -18272,6 +18272,8 @@ func xaModChkPrivLoopEx(stk any, privmap any, ownmod any, chkTypesP any) any {
 					)
 				} else if alEqual(hn, "__xa_setq") {
 					return xaModChkPrivLoopEx(alCons(alHead(args), alCons(nth(1, args), rem)), privmap, ownmod, chkTypesP)
+				} else if alEqual(hn, "__xa_uniq") {
+					return xaModChkPrivUniq(args, rem, privmap, ownmod, chkTypesP)
 				} else {
 					return xaModChkPrivLoopEx(alCons(hd, xaRevPrependSafe(args, rem)), privmap, ownmod, chkTypesP)
 				}
@@ -18430,7 +18432,7 @@ func xaModOwnOfDef(lowfn any, hassl any, privmap any) any {
 	if alTruthy(hassl) {
 		return xaModPrivOfFn(lowfn)
 	} else {
-		hit := func() any { if alTruthy(xaTrImplHelperP(lowfn)) { return xaAvlGet(alCat("__xat_own:", lowfn), privmap) }; return nil }()
+		hit := func() any { if (alTruthy(xaTrImplHelperP(lowfn)) || alTruthy(xaTrBimplNameP(lowfn))) { return xaAvlGet(alCat("__xat_own:", lowfn), privmap) }; return nil }()
 		if (hit == nil) {
 			return nil
 		} else {

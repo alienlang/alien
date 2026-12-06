@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 11 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -159,6 +159,22 @@ export function xaGtypJoinAnyClaim(d1: unknown, d2: unknown, subst: unknown): un
     return d1;
   } else {
     return null;
+  }
+}
+
+/**
+ * Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
+ * under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+ */
+export function xaGtypOrRefineMem(bn: unknown, m: unknown): unknown {
+  if ((al_equal(bn, "fixnump") && (al_equal(m, "int") || al_equal(m, "num")))) {
+    return "i64";
+  } else if ((al_equal(bn, "integerp") && al_equal(m, "num"))) {
+    return "int";
+  } else if ((al_equal(bn, "f64p") && al_equal(m, "num"))) {
+    return "f64";
+  } else {
+    return m;
   }
 }
 

@@ -11420,6 +11420,7 @@
                   (xa-mod-chk-priv-loop-ex (cons (car args) (xa-mod-push-clause-bodies (cdr args) rem)) privmap ownmod chk-types-p))
                  ((equal hn "__xa_setq")
                   (xa-mod-chk-priv-loop-ex (cons (car args) (cons (nth 1 args) rem)) privmap ownmod chk-types-p))
+                 ((equal hn "__xa_uniq") (xa-mod-chk-priv-uniq args rem privmap ownmod chk-types-p))
                  (t
                   (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))
              (xa-mod-chk-priv-loop-ex (cons hd (xa-rev-prepend-safe args rem)) privmap ownmod chk-types-p))))))))
@@ -11520,7 +11521,7 @@
 (def xa-mod-own-of-def (lowfn hassl privmap)
   (if hassl
     (xa-mod-priv-of-fn lowfn)
-    (let ((hit (if (xa-tr-impl-helper-p lowfn) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
+    (let ((hit (if (or (xa-tr-impl-helper-p lowfn) (xa-tr-bimpl-name-p lowfn)) (xa-avl-get (cat "__xat_own:" lowfn) privmap) nil)))
       (if (null hit) nil (cdr hit)))))
 
 ;; Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.

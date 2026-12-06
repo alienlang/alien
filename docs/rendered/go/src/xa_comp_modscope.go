@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1592,5 +1592,12 @@ func xaEsqLoop(stk any, seen any) any {
 			return xaEsqLoop(alCons(alHead(x), alCons(alTail(x), rest)), seen)
 		}
 	}
+}
+
+// Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
+func xaModChkPrivUniq(args any, rem any, privmap any, ownmod any, chkTypesP any) any {
+	_tok := func() any { if (alTruthy(chkTypesP) && pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) { return xaModChkPrivQuote([]any{nth(2, args)}, privmap, ownmod) }; return true }()
+	next := func() any { if (pairp(args) && pairp(alTail(args))) { return alCons(nth(1, args), rem) }; return rem }()
+	return xaModChkPrivLoopEx(next, privmap, ownmod, chkTypesP)
 }
 
