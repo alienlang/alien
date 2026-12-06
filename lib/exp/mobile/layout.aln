@@ -35,7 +35,7 @@
           layoutctx-measure-fn layoutctx-render-row-fn
           layoutctx-list-states layoutctx-scroll-states
           default-measure-text make-default-layout-ctx
-          layout-tree)
+          layout-tree pres-root-h-q4)
 
   ;; ---------------------------------------------------------------------------
   ;; Layout output and context structs
@@ -940,6 +940,13 @@
            (t
             (res/Ok (make-layoutnode node (make-frame x y w h) nil
                                      (res/None) (res/None))))))))))
+
+  ;; Logical root height of one presentation screen: AM_PRES_SHEET roots under AM_PROFILE_UI_V1 lay out at
+  ;; max(0, vp-h - AM_SHEET_TOP_MARGIN_Q4) like am_layout.c (this engine models zero safe insets).
+  (def pres-root-h-q4 ((profile i64) (pres-kind i64) (vp-h-q4 i64)) -> i64
+    (if (and (= profile (p/AM-PROFILE-UI-V1)) (= pres-kind (p/AM-PRES-SHEET)))
+      (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
+      vp-h-q4))
 
   ;; Roots fill the host viewport. Explicit dimensions and constraints apply to children.
   (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
