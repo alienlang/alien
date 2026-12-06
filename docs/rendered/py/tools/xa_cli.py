@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 665 fns, 0 structs | 246 effectful]
+# [Alien pure view (python) | 666 fns, 0 structs | 246 effectful]
 # effects: sys-exec=66, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2407,6 +2407,7 @@ def xac_compiler_modules() -> XacStrList:
         "xa_comp_o2_noalloc.aln",
         "xa_comp_caps.aln",
         "xa_comp_mod.aln",
+        "xa_comp_modscope.aln",
         "xa_acr_driver.aln",
         "xa_acr_x64_switch.aln",
         "xa_acr_a64_switch.aln",
@@ -6934,7 +6935,9 @@ def xac_macro_run_snapshot(runner: Any, entry: str, src: str) -> Any:
     else:
         return [1, "", tail(st)]
 
-# Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+# Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
+# compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
+# so a later build compiles the original source instead of reusing privacy-losing text.
 # local
 # !caps: (!fs !exec !try)
 def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
@@ -6947,9 +6950,14 @@ def xac_macro_program(runner: Any, ctx: Any, path: str, src: str) -> Any:
             return [0, hit, ""]
         else:
             r = xac_macro_run_snapshot(runner, "xa-expand-program-source", src)
-            if al_num_eq(nth(0, r), 0):
+            if (al_num_eq(nth(0, r), 0) and (not al_truthy(xac_macro_nocache_p(nth(1, r))))):
                 xac_macro_publish(ctx, entry, nth(1, r))
             return r
+
+# Whether an expansion carries the compiler's non-cacheable marker line.
+# local
+def xac_macro_nocache_p(txt: str) -> bool:
+    return string_eq_at(txt, 0, ";; xa-mod-flat:")
 
 # Release the staging snapshot of an expansion. It never points at a cache entry.
 # !caps: (!fs !exec !try)
@@ -6988,7 +6996,8 @@ def xac_expand_macro_input(opts: XacOpts, runner: Any, src_path: str, src: str, 
     if (al_truthy(ctx) or al_truthy(required)):
         r = xac_macro_program(runner, ctx, src_path, src)
         if al_num_eq(nth(0, r), 0):
-            if ((not al_truthy(required)) and al_truthy(xac_expanded_has_defmacro_p(nth(1, r)))):
+            if ((not al_truthy(required)) and
+                (al_truthy(xac_expanded_has_defmacro_p(nth(1, r))) or al_truthy(xac_macro_nocache_p(nth(1, r))))):
                 return cons(sym("direct"), src_path)
             else:
                 return xac_let_ok_with(e((cons(sym("err"), e) if al_truthy(required) else cons(sym("direct"), src_path))), (stage(xac_stage_source(nth(1, r))))(), cons(sym("expanded"), stage))

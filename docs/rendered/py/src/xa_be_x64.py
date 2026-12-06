@@ -24658,10 +24658,14 @@ def xa_be_x64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
 # error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 # !caps: (!jit !io !try)
 def xa_be_x64_jit_frontend(forms):
-    uforms = xa_expand_user_macros(forms)
-    mforms = xa_prep_forms_with(
-        uforms,
-        al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+    upm = xa_expand_user_macros_pm(forms, None, None)
+    uforms = head(upm)
+    mforms = xa_mod_localize_gen_privs(
+        xa_prep_forms_with(
+            uforms,
+            al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
+        ),
+        tail(upm)
     )
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = xa_cli_strict_types_p()
