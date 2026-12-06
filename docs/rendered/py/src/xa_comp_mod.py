@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1111 fns, 0 structs | 125 effectful]
+# [Alien pure view (python) | 1112 fns, 0 structs | 124 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2031,9 +2031,11 @@ def xa_jit_aln_whole_p(hmod, symalist):
 # fallback may expand them again.
 # !caps: (!jit !io !try)
 def xa_jit_aln_compile_x64(forms, symalist, jitvbase, entry):
-    uforms = xa_expand_user_macros(forms)
+    upm = xa_expand_user_macros_pm(forms, None, None)
+    uforms = head(upm)
+    pm = tail(upm)
     embed = al_or(xa_forms_use_std_p([uforms]), lambda: xa_air_rest_apply_plp_p(uforms))
-    r = xa_try((lambda : xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry)))
+    r = xa_try((lambda : xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry, pm)))
     if al_equal(al_at(r, 0), sym("ok")):
         return al_at(r, 1)
     else:
@@ -4002,10 +4004,11 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 
 # Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 # !caps: (!jit !io !try)
-def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
+def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    mforms = xa_expand_program_if(forms0, ifm)
-    privmap = (tail(xa_mod_unit_iface(forms0, ifm)) if al_truthy(xa_mod_has_forms_p(forms0)) else None)
+    uforms = (head(xa_mod_xao_privmeta(forms0)) if al_truthy(xme_p) else forms0)
+    mforms = xa_expand_program_if(uforms, ifm)
+    privmap = xa_mod_unit_privmap(forms0, ifm, xme_p)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -4117,12 +4120,12 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
 # Compile one AArch64 module into `XAO1` text format.
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
+    return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None, None)
 
 # Compile one AArch64 module into `XAO7` binary format.
 # !caps: (!jit !io !try)
 def xa_compile_xao7_a64_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
+    return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True, None)
 
 # Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
 def xa_compile_rt_xao_a64_fmt(xao7_p):
@@ -4361,10 +4364,11 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 # Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
 # x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 # !caps: (!jit !io !try)
-def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p):
+def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    mforms = xa_expand_program_if(forms0, ifm)
-    privmap = (tail(xa_mod_unit_iface(forms0, ifm)) if al_truthy(xa_mod_has_forms_p(forms0)) else None)
+    uforms = (head(xa_mod_xao_privmeta(forms0)) if al_truthy(xme_p) else forms0)
+    mforms = xa_expand_program_if(uforms, ifm)
+    privmap = xa_mod_unit_privmap(forms0, ifm, xme_p)
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -4468,12 +4472,12 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
 # Compile one x86-64 AIR module into text-format `XAO1`.
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
+    return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None, None)
 
 # Compile one x86-64 AIR module into binary `XAO7`.
 # !caps: (!jit !io !try)
 def xa_compile_xao7_air_x64_core(forms0, objid, extalist, forcehooks, ifitems):
-    return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
+    return xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True, None)
 
 # Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 # a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
@@ -5285,7 +5289,7 @@ def xa_xif_strip_def(f):
 # Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 # !caps: !jit
 def xa_xao_iface(forms0):
-    return xa_xao_iface_core(forms0, None, None, True)
+    return xa_xao_iface_core(forms0, None, None, True, None)
 
 # Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 # unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
@@ -5300,7 +5304,7 @@ def xa_xao_iface_with(forms0, extforms):
     items = (head(extforms) if pairp(extforms) else None)
     _ok = xa_xao_chk_ifitems(items)
     ifm = xa_xif_pick_item_metas(items, None)
-    return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)))
+    return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), None)
 
 # Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 # (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
@@ -5337,14 +5341,24 @@ def xa_xif_udefs_sig_types(defs, acc):
 # Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 # and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 # !caps: !jit
-def xa_xao_iface_core(forms0, ifm, pins, partial):
-    _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0, None, None))
-    has_mac = xa_umac_has_defmacro_p(forms0)
-    has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
-    mforms0 = (xa_expand_program_if(forms0, ifm) if al_truthy(has_mac) else (xa_xif_expand_mod_forms(forms0, ifm, partial) if al_truthy(has_mod) else forms0))
-    uif = (xa_mod_unit_iface(forms0, ifm) if al_truthy(xa_mod_has_forms_p(forms0)) else cons(None, None))
+def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
+    tp0 = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
+    forms0b = head(tp0)
+    _pgchk = xa_umac_chk_progn_defmacro_loop(xa_umac_tag_forms(forms0b, None, None))
+    has_mac = xa_umac_has_defmacro_p(forms0b)
+    has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0b))
+    mforms0 = (xa_expand_program_if(forms0b, ifm) if al_truthy(has_mac) else (xa_xif_expand_mod_forms(forms0b, ifm, partial) if al_truthy(has_mod) else forms0b))
+    uif = (
+        xa_mod_unit_iface(forms0b, ifm)
+        if al_truthy(xa_mod_has_forms_p(forms0b))
+        else cons(None, None)
+    )
     mod_metas = head(uif)
-    privmap = tail(uif)
+    privmap = (
+        tail(uif)
+        if (tail(tp0) is None)
+        else xa_mod_priv_union(xa_avl_keys_stk([tail(tp0)], None), tail(tp0), tail(uif))
+    )
     tares = xa_ta_xif_expand_if(mforms0, ifm)
     mforms = head(tares)
     tmetas = tail(tares)
@@ -5366,7 +5380,12 @@ def xa_xao_iface_core(forms0, ifm, pins, partial):
     gpub_set = tail(gpub)
     gpub_keys = (None if (privmap is None) else xa_avl_keys_stk([gpub_set], None))
     udefs0 = xa_xif_pick(mforms, ["def", "defun"], None)
-    impl_defs = xa_xif_pick(xa_trm_lower_impls(mforms, None), ["def", "defun"], None)
+    impl_defs0 = xa_xif_pick(xa_trm_lower_impls(mforms, None), ["def", "defun"], None)
+    impl_defs = (
+        impl_defs0
+        if (privmap is None)
+        else head(xa_mod_filter_pub_defs(impl_defs0, privmap, None, None))
+    )
     udefs = (udefs0 if (impl_defs is None) else xa_append_fast(udefs0, impl_defs))
     sig_types = (None if (privmap is None) else xa_xif_udefs_sig_types(udefs, None))
     pub_metas = xa_mod_filter_pub_metas(
@@ -5377,11 +5396,14 @@ def xa_xao_iface_core(forms0, ifm, pins, partial):
         sig_types,
         None
     )
-    metas = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_tr_metas(mforms)))
+    metas = xa_append_fast(
+        mod_metas,
+        xa_append_fast(pub_metas, xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None))
+    )
     r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None)
     r2 = xa_xif_sig_lines(reverse(gdefs), stypes, True, tail(r1), head(r1))
     trigs0 = xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
-    mtrig = xa_xif_mod_triggers(forms0, None, trigs0)
+    mtrig = xa_xif_mod_triggers(forms0b, None, trigs0)
     trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig))
     tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, ["T"])))
     mlines = xa_xif_meta_lines(metas, None)
@@ -5852,16 +5874,17 @@ def xa_uxd_read_compile_req(req, fingerprint):
         else:
             return cons(True, xa_std_parse_lisp(read_file(src_path)))
 
-# Compile pre-macro-expanded forms for a daemon `compile-v2` request through the AIR x86-64 pipeline (request caps,
-# shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien` build) and write the ELF.
+# Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
+# x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
+# `alien` build) and write the ELF.
 # !caps: (!jit !try !fs)
-def xa_uxd_handle_compile_air(forms, req):
+def xa_uxd_handle_compile_air(fpm, req):
     caps = nth(3, req)
     trace_fn = nth(8, req)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
     tc_raw = xa_nth_safe(13, req)
     tc_mode = (sym("strict") if al_eq(tc_raw, sym("strict")) else (True if (not (tc_raw is None)) else None))
-    cmod = xa_air_prep_cmod_tc(forms, ("all" if (caps is None) else caps), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, True, tc_mode, True)
+    cmod = xa_air_prep_cmod_tc(head(fpm), ("all" if (caps is None) else caps), nth(4, req), nth(10, req), nth(5, req), nth(6, req), nth(7, req), tfn, True, tc_mode, (True if (tail(fpm) is None) else tail(fpm)))
     packed = xa_compile_air_m4b_cmod_elf(cmod, nth(10, req))
     _ = xa_write_elf_raw(nth(2, req), packed)
     return ("OK " + (str(head(packed)) + "\n"))
@@ -5879,8 +5902,8 @@ def xa_uxd_err_line(v):
 
 # Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 # !caps: (!jit !try !fs)
-def xa_uxd_compile_air_reply(req, forms):
-    res = xa_try((lambda : xa_uxd_handle_compile_air(forms, req)))
+def xa_uxd_compile_air_reply(req, fpm):
+    res = xa_try((lambda : xa_uxd_handle_compile_air(fpm, req)))
     if al_equal(al_at(res, 0), sym("ok")):
         return al_at(res, 1)
     else:
@@ -5987,7 +6010,7 @@ def xa_uxd_handle_eval(cfd, line: str):
         return xa_uxd_reply_close(cfd, "ERR eval worker failed or exceeded a resource limit\n")
 
 # Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
-# and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+# and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
 # !caps: (!try !fs !jit)
 def xa_uxd_prep_compile(line: str, fingerprint):
     pres = xa_std_parse_lisp_try(line)
@@ -8331,7 +8354,8 @@ def xa_umac_prep_opts(forms0, allow_stash, ifm):
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
     _tmc = xa_tr_chk_macro_collide(mforms, ifm)
     start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
-    return [hasm, mforms, start_id, imp_unqual]
+    scope = (xa_mod_scope_bind_map(forms, ifm) if al_truthy(hasm) else None)
+    return [hasm, mforms, start_id, imp_unqual, scope]
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 def xa_umac_prep(forms0):
@@ -8606,6 +8630,7 @@ def xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm,
     seen_unit2 = xa_tr_macro_names(uforms, seen_unit)
     _tmc = xa_tr_chk_macro_set(uforms, ifm, seen_unit2)
     _tic = xa_tr_chk_unqual_imports(uforms, ifm, imp_unqual)
+    _tnc = xa_umac_chk_trait_names(uforms, imp_unqual)
     if (xa_umac_has_defmacro_p(forms) is None):
         return cons(True, [forms, hset, seen_unit2])
     elif (pass_num >= 16):
@@ -8661,16 +8686,19 @@ def xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, im
                         (
                             lambda _tic:
                                 (
-                                    lambda hasm:
+                                    lambda _tnc:
                                         (
-                                            lambda _symc:
-                                                cons(hasm, seen2)
-                                        )((
-                                                xa_mpm_chk_wave_syms_loop([forms], mpm_allowed)
-                                                if (al_truthy(hasm) and (pass_num > 0) and (not (mpm_allowed is None)))
-                                                else True
-                                            ))
-                                )(xa_umac_has_defmacro_p(forms))
+                                            lambda hasm:
+                                                (
+                                                    lambda _symc:
+                                                        cons(hasm, seen2)
+                                                )((
+                                                        xa_mpm_chk_wave_syms_loop([forms], mpm_allowed)
+                                                        if (al_truthy(hasm) and (pass_num > 0) and (not (mpm_allowed is None)))
+                                                        else True
+                                                    ))
+                                        )(xa_umac_has_defmacro_p(forms))
+                                )(xa_umac_chk_trait_names(forms, imp_unqual))
                         )(xa_tr_chk_unqual_imports(forms, None, imp_unqual))
                 )(xa_tr_chk_macro_set(forms, None, seen2))
         )(xa_tr_macro_names(forms, seen_all)))
@@ -8759,19 +8787,36 @@ def xa_mh_strip_loop(forms, acc):
 def xa_mh_strip(forms):
     return xa_mh_strip_loop(forms, None)
 
+# Privacy map of the `__xa_mod_priv_meta` record that module flattening put in macro-expanded `forms` (nil without
+# modules): enforcement strips the record before struct/data/trait expansion runs, so callers keep the map.
+def xa_umac_out_privmap(hasm, forms):
+    if al_truthy(hasm):
+        return nth(1, xa_mod_find_privmeta(forms, None, None, None, None))
+    else:
+        return None
+
+# Give the helpers struct/data/trait expansion generated after a user-macro expansion stripped `__xa_mod_priv_meta`
+# (`make-*`, predicates, accessors, updaters, impl helpers, specializations of a private generic) the module privacy
+# the final enforcement of a macro-free build gives them, so `--no-macro-cache` matches a warm Tier-1 build byte for
+# byte.
+def xa_mod_localize_gen_privs(forms, pm):
+    return xa_mod_localize_priv_defs(forms, pm, None)
+
 # Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
-# dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
+# dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
+# `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
 # !caps: !jit
 def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
     if (xa_umac_has_defmacro_p(forms0) is None):
         _chkx = xa_umac_chk_no_xam_defs(forms0)
-        return cons(True, forms0)
+        return cons(True, cons(forms0, None))
     else:
         pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
         hasm = nth(0, pr)
         mforms = nth(1, pr)
         start_id = nth(2, pr)
         imp_unqual = nth(3, pr)
+        scope = nth(4, pr)
         res = xa_umac_run_pass_core(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual)
         if (head(res) is None):
             return res
@@ -8780,10 +8825,11 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
             hset = nth(1, tail(res))
             out1 = (xa_mod_enforce_privs(xa_mh_strip(out0)) if al_truthy(hasm) else out0)
             _chk = xa_check_no_internal_ops_opts(out1, allow_stash)
+            _msc = xa_umac_chk_scope_traits(out1, scope)
             out = xa_umac_prune_dead_helpers(out1, hset)
-            return cons(True, out)
+            return cons(True, cons(out, xa_umac_out_privmap(hasm, out0)))
 
-# Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
+# Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`.
 # !caps: (!try !jit)
 def xa_expand_user_macros_try(forms0):
     htry = xa_try((lambda : xa_umac_has_defmacro_p(forms0)))
@@ -8792,7 +8838,7 @@ def xa_expand_user_macros_try(forms0):
     elif (al_at(htry, 1) is None):
         xtry = xa_try((lambda : xa_umac_chk_no_xam_defs(forms0)))
         if al_equal(al_at(xtry, 0), sym("ok")):
-            return cons(True, forms0)
+            return cons(True, cons(forms0, None))
         else:
             return cons(None, (al_at(xtry, 1) if stringp(al_at(xtry, 1)) else format_sexp(al_at(xtry, 1))))
     else:
@@ -8805,6 +8851,7 @@ def xa_expand_user_macros_try(forms0):
             mforms = nth(1, pr)
             start_id = nth(2, pr)
             imp_unqual = nth(3, pr)
+            scope = nth(4, pr)
             res = xa_umac_run_pass_try_core(mforms, start_id, 0, None, xa_umac_total_fuel(), None, imp_unqual)
             if (head(res) is None):
                 return res
@@ -8816,7 +8863,13 @@ def xa_expand_user_macros_try(forms0):
                                 lambda hset:
                                     (
                                         lambda out1:
-                                            (lambda _chk: xa_umac_prune_dead_helpers(out1, hset))(xa_check_no_internal_ops(out1))
+                                            (
+                                                lambda _chk:
+                                                    (
+                                                        lambda _msc:
+                                                            cons(xa_umac_prune_dead_helpers(out1, hset), xa_umac_out_privmap(hasm, out0))
+                                                    )(xa_umac_chk_scope_traits(out1, scope))
+                                            )(xa_check_no_internal_ops(out1))
                                     )((xa_mod_enforce_privs(xa_mh_strip(out0)) if al_truthy(hasm) else out0))
                             )(tail(tail(res)))
                     )(head(tail(res))))
@@ -8831,18 +8884,26 @@ def xa_expand_user_macros_try(forms0):
 def xa_expand_user_macros_opts(forms0, allow_stash):
     return xa_expand_user_macros_if(forms0, allow_stash, None)
 
+# Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
+# returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
+# !caps: !jit
+def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
+    forms1 = forms0
+    spm = None
+    if (xa_umac_has_defmacro_p(forms1) is None):
+        _chkx = xa_umac_chk_no_xam_defs(forms1)
+        return cons(forms1, spm)
+    else:
+        r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm)
+        if al_truthy(head(r)):
+            return cons(head(tail(r)), (spm if (tail(tail(r)) is None) else tail(tail(r))))
+        else:
+            raise RuntimeError(("Macro expansion error: " + tail(r)))
+
 # Expand user macros after recognizing field type names supplied by sibling XIF metadata.
 # !caps: !jit
 def xa_expand_user_macros_if(forms0, allow_stash, ifm):
-    if (xa_umac_has_defmacro_p(forms0) is None):
-        _chkx = xa_umac_chk_no_xam_defs(forms0)
-        return forms0
-    else:
-        r = xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm)
-        if al_truthy(head(r)):
-            return tail(r)
-        else:
-            raise RuntimeError(("Macro expansion error: " + tail(r)))
+    return head(xa_expand_user_macros_pm(forms0, allow_stash, ifm))
 
 # Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
 # !caps: !jit
@@ -8853,22 +8914,6 @@ def xa_expand_user_macros(forms0):
 # !caps: !jit
 def xa_expand_program(forms0):
     return xa_expand_program_if(forms0, None)
-
-# Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
-# !caps: !jit
-def xa_expand_program_if(forms0, ifm):
-    if al_truthy(xa_umac_has_defmacro_p(forms0)):
-        return xa_expand_user_macros_if(forms0, None, ifm)
-    else:
-        forms = xa_norm_vec_lits(forms0)
-        _chk = xa_check_no_internal_ops(forms)
-        _chkx = xa_umac_chk_no_xam_defs(forms)
-        _nchk = xa_mod_chk_nested_modimp(forms)
-        hasm = xa_mod_has_forms_p(forms)
-        if al_truthy(hasm):
-            return xa_mod_enforce_privs(xa_expand_modules_if(forms, ifm))
-        else:
-            return forms
 
 # Check whether a formatted `f64` string already contains `.`, `e`, or `E` so integer-valued floats get a `.0` suffix.
 def xa_fmt_f64_has_dot_exp_p(s, i, n):
@@ -9092,17 +9137,6 @@ def xa_fmt_src_prog_loop(forms, acc, lp, rp):
             return xa_fmt_src_prog_loop(nxt, cons(fstr, acc), lp, rp)
         else:
             return xa_fmt_src_prog_loop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp)
-
-# Expand macros and modules in `forms0` and print the resulting canonical Alien source program.
-# !caps: !jit
-def xa_expand_program_source(forms0):
-    forms = xa_expand_program(forms0)
-    if (forms is None):
-        return ""
-    else:
-        lp = xa_std_lparen()
-        rp = xa_std_rparen()
-        return xa_fmt_src_prog_loop(forms, None, lp, rp)
 
 # Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 def xa_xao_add_mod_exps(mname, syms, acc):
@@ -10533,7 +10567,7 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
     if ((xa_umac_has_defmacro_p(uforms) is None) and
         (hasm is None) and
         (xa_umac_mentions_any(uforms, pmset) is None)):
-        return [uforms, None, None]
+        return [uforms, None, None, (tail(xa_mod_unit_iface(uforms, None)) if al_truthy(hasm) else None)]
     else:
         _clash0 = xa_umac_chk_fn_macro_clash(umforms, xa_umac_top_macro_names(umforms, None))
         start_id = (xa_umac_max_mg_loop([other_p, umforms], 0) + 1)
@@ -10548,7 +10582,7 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
             mac_names = (None if (seen_unit is None) else xa_avl_keys_stk([seen_unit], None))
             uout1 = (xa_mod_enforce_privs(xa_mh_strip(uout0)) if al_truthy(hasm) else uout0)
             _chk4 = xa_check_no_internal_ops(uout1)
-            return [xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names]
+            return [xa_umac_prune_dead_helpers(uout1, hset), mac_names, imp_names, xa_umac_out_privmap(hasm, uout0)]
 
 # Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 # !caps: !jit
@@ -10556,16 +10590,15 @@ def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
     return nth(0, xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str))
 
 # Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-# wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+# wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
+# a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
 # !caps: !jit
 def xa_xao_expand_unit_xme(unit_forms, prelude_items, unit_idx_str):
     res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str)
     hdr = (";; xao-xme-meta: " + (xa_std_format_sexp([nth(1, res), nth(2, res)]) + "\n"))
-    body = (
-        ""
-        if (nth(0, res) is None)
-        else xa_fmt_src_prog_loop(nth(0, res), None, xa_std_lparen(), xa_std_rparen())
-    )
+    pmf = xa_mod_privmeta_src(nth(3, res))
+    out = (nth(0, res) if (pmf is None) else xa_append_fast(nth(0, res), [pmf]))
+    body = ("" if (out is None) else xa_fmt_src_prog_loop(out, None, xa_std_lparen(), xa_std_rparen()))
     return (hdr + body)
 
 # Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
@@ -10940,7 +10973,8 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
     return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None)
 
 # `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
-# instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
+# instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
+# the module privacy map their expansion enforced (`xa-expand-user-macros-try`).
 # !caps: (!jit !try)
 def xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p):
     return xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, tc_mode, pre_p, None, None)
@@ -10977,7 +11011,12 @@ def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace
     strict_tc = al_eq(tc_mode, sym("strict"))
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags = xa_cflags_with_mt(xa_cflags_with_tc(cflags0, no_tc, strict_tc), mt_opts)
-    uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros_opts(forms, allow_stash))
+    upm = (
+        cons(forms, (None if al_eq(pre_p, True) else pre_p))
+        if al_truthy(pre_p)
+        else xa_expand_user_macros_pm(forms, allow_stash, None)
+    )
+    uforms = head(upm)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std)
     needs_plp = xa_air_rest_apply_plp_p(uforms)
@@ -10994,7 +11033,7 @@ def xa_air_prep_cmod_head(forms, caps_str, shk, prof, pure, o2, contracts, trace
             )
         )
     )
-    pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
+    pforms = xa_mod_localize_gen_privs(xa_prep_forms_opts(uforms, need_embed, allow_stash), tail(upm))
     std_roots0 = xa_air_std_roots(no_std_hooks_p, (0 if (al_truthy(shk) and al_truthy(no_std_hooks_p)) else hmask), tfn)
     std_roots = (cons("xa-std-proper-list-p", std_roots0) if al_truthy(needs_plp) else std_roots0)
     mod0a = xa_cmod_new()
@@ -17842,7 +17881,8 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags1 = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
     cflags = xa_cflags_with_mt(cflags1, mt_opts)
-    uforms = xa_expand_user_macros_opts(forms, allow_stash)
+    upm = xa_expand_user_macros_pm(forms, allow_stash, None)
+    uforms = head(upm)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, True, has_user_std)
     needs_plp = xa_air_rest_apply_plp_p(uforms)
@@ -17851,7 +17891,7 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
         if al_truthy(has_user_std)
         else (needs_plp if al_truthy(needs_plp) else al_bool((not al_num_eq((hmask & 96), 0))))
     )
-    pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
+    pforms = xa_mod_localize_gen_privs(xa_prep_forms_opts(uforms, need_embed, allow_stash), tail(upm))
     std_roots0a = xa_air_std_roots(True, (0 if al_truthy(shk) else hmask), None)
     std_roots0 = (cons("xa-std-proper-list-p", std_roots0a) if al_truthy(needs_plp) else std_roots0a)
     mod0a = xa_cmod_new()
@@ -19128,16 +19168,17 @@ def xa_jit_aln_fe_mod(mforms):
 # the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
 # in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
 # hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
-def xa_jit_aln_prep_fast(uforms, embed):
+def xa_jit_aln_prep_fast(uforms, embed, pm):
     if al_truthy(embed):
-        return cons(xa_prep_forms_with(uforms, True), None)
+        return cons(xa_mod_localize_gen_privs(xa_prep_forms_with(uforms, True), pm), None)
     else:
         flags = xa_fe_scan_forms_opts(uforms, None)
         forms = (xa_nvl_forms(uforms) if (not al_equal((flags & 1), 0)) else uforms)
         hasmod = al_bool((not al_equal((flags & 2), 0)))
         modded = (xa_expand_modules(forms) if al_truthy(hasmod) else forms)
-        expanded = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else modded)))
-        return cons(expanded, cons(uforms, expanded))
+        expanded0 = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else modded)))
+        expanded = xa_mod_localize_gen_privs(expanded0, pm)
+        return cons(expanded, [uforms, expanded, pm])
 
 # Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
 # check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
@@ -19145,7 +19186,7 @@ def xa_jit_aln_prep_fast(uforms, embed):
 def xa_jit_aln_chk_prep(rchk):
     if (rchk is None):
         return True
-    elif al_equal(xa_prep_forms_with(head(rchk), None), tail(rchk)):
+    elif al_equal(xa_mod_localize_gen_privs(xa_prep_forms_with(nth(0, rchk), None), nth(2, rchk)), nth(1, rchk)):
         return True
     else:
         raise RuntimeError("xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with")
@@ -19297,8 +19338,8 @@ def xa_jit_aln_overlap_worth_p(full, gchk):
 # recompiles it afterwards. Every check runs before a package is returned and deferring changes no module, so the
 # package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
 # !caps: (!jit !io !try)
-def xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry):
-    pr = xa_jit_aln_prep_fast(uforms, embed)
+def xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry, pm):
+    pr = xa_jit_aln_prep_fast(uforms, embed, pm)
     rchk = tail(pr)
     mod1c = xa_jit_aln_fe_mod(head(pr))
     tr = xa_infer_types_mod_core(xa_infer_fixparams(xa_shake_mod(mod1c, None)), True, True, True)
