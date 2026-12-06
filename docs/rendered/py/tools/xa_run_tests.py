@@ -2380,7 +2380,10 @@ def xrt_fmt_check_files(repo_root):
         "bench/quant/alien_arm.aln",
         "bench/quant/run.aln",
         "bench/html5/alien_arm.aln",
-        "bench/html5/run.aln"
+        "bench/html5/run.aln",
+        "bench/jsonschema/run.aln",
+        "bench/jsonschema/alien_arm.aln",
+        "bench/jsonschema/fixtures.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2615,7 +2618,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_quant_regress_test.aln",
         "tests/exp_html5_test.aln",
         "tests/exp_html5_hostile_test.aln",
-        "tests/exp_html5_regress_test.aln"
+        "tests/exp_html5_regress_test.aln",
+        "tests/exp_jsonschema_test.aln",
+        "tests/exp_jsonschema_hostile_test.aln",
+        "tests/exp_jsonschema_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2787,7 +2793,10 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["spice"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
         xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
-        xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["html5"]), env_s, wd, None)
+        xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["html5"]), env_s, wd, None),
+        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
+        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
