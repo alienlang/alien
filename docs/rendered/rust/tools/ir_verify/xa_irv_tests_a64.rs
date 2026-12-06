@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 17 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 30 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -20,6 +20,21 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 // local
 fn xav_a64_dump(fname: String, insts: Vec<Val>) -> Vec<Val> {
     vec![sym("xa-air-a64-mir-dump"), "a64-test", None, None, vec![vec![fname, 0, 32, true, insts]]]
+}
+
+/// Build a two-function AArch64 MIR dump fixture (a verified sibling entry `xfn_w6sib` for tail-guard / closure targets).
+// local
+fn xav_a64_dump2(fname: String, insts: Vec<Val>) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        None,
+        None,
+        vec![
+            vec![fname, 0, 32, true, insts],
+            vec!["xfn_w6sib", 0, 32, true, vec![vec![sym("lbl"), "xfn_w6sib"], vec![sym("ret")]]]
+        ]
+    ]
 }
 
 /// Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata.
@@ -1090,7 +1105,7 @@ fn xav_a64_neg_b4_cases_a() -> Vec<Val> {
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
             ]),
-            "unverified catch record field store at offset 24"
+            "catch record field store outside the verified catch-enter sequence"
         ],
         vec![
             "a64-neg-b4-stp-head-wrong-field",
@@ -1289,6 +1304,7 @@ fn xav_a64_neg_b4_cases_a() -> Vec<Val> {
                 vec![sym("and-bm"), 17, 0, 0, 2],
                 vec![sym("cmp-i"), 17, 4],
                 vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
                 vec![sym("ldur-x"), 16, 0, 4],
                 vec![sym("blr"), 16],
                 vec![sym("lbl"), ".Lx"],
@@ -1692,6 +1708,1672 @@ fn xav_a64_b4_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Build a framed function that runs `pre`, tag-4 guards x0, copies it into x9 and calls its code word with `blr`
+/// (the W6 closure-provenance fixtures vary only how x0 is produced).
+// local
+fn xav_a64_w6_clo_call(fname: String, pre: Vec<Val>) -> Vec<Val> {
+    xav_a64_dump(fname, append(
+        vec![
+            vec![sym("lbl"), fname],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 32]
+        ],
+        append(
+            pre,
+            vec![
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]
+        )
+    ))
+}
+
+/// Build a frameless function that runs `pre`, then tail-calls rt_tail_guard (guard code 1 in x11).
+// local
+fn xav_a64_w6_tail_guard(fname: String, pre: Vec<Val>) -> Vec<Val> {
+    xav_a64_dump2(fname, append(
+        vec![vec![sym("lbl"), fname]],
+        append(pre, vec![vec![sym("movz"), 11, 1, 0], vec![sym("b"), "rt_tail_guard"]])
+    ))
+}
+
+/// Negative W6 fixtures (A7 closure provenance, part 1): forged values reaching the tag-4 guard through constants,
+/// label addresses, ALU results, merges, FP moves, own stack slots, thread-context words and static data loads.
+// local
+fn xav_a64_neg_w6_a7_cases_a() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-a7-data-label-blr",
+            true,
+            xav_a64_dump("xfn_t", vec![
+                vec![sym("lbl"), "xfn_t"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_7", 4],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-movz-movk-blr",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a2", vec![vec![sym("movz"), 0, 4, 0], vec![sym("movk"), 0, 4096, 1]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-data-label-br",
+            true,
+            xav_a64_dump("xfn_w6a3", vec![
+                vec![sym("lbl"), "xfn_w6a3"],
+                vec![sym("adr-lbl-add"), 0, "xstr_7", 4],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "unvalidated indirect branch br x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-movz-movk-br",
+            true,
+            xav_a64_dump("xfn_w6a4", vec![
+                vec![sym("lbl"), "xfn_w6a4"],
+                vec![sym("movz"), 0, 4, 0],
+                vec![sym("movk"), 0, 4096, 1],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "unvalidated indirect branch br x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-alu-param",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a5", vec![vec![sym("add-i"), 0, 0, 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-local-label",
+            None,
+            xav_a64_w6_clo_call("xfn_w6a6", vec![vec![sym("adr-lbl-add"), 0, ".Lx", 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-fn-entry",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a7", vec![vec![sym("adr-lbl-add"), 0, "xfn_w6a7", 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-stack-launder",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a8", vec![
+                vec![sym("movz"), 0, 4, 0],
+                vec![sym("movk"), 0, 4096, 1],
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("ldur-x"), 0, 29, -16]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-stack-uninit",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a9", vec![vec![sym("ldur-x"), 0, 29, -16]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-stack-partial",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a10", vec![
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("stur-w"), 1, 29, -12],
+                vec![sym("ldur-x"), 0, 29, -16]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-stack-released",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a11", vec![
+                vec![sym("stp-pre"), 0, 1, 31, -2],
+                vec![sym("ldp-post"), 2, 3, 31, 2],
+                vec![sym("ldur-x"), 0, 31, -16]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-tc-extra-arg",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a12", vec![
+                vec![sym("movz"), 1, 4, 0],
+                vec![sym("movk"), 1, 4096, 1],
+                vec![sym("str-x"), 1, 28, 512],
+                vec![sym("ldr-x"), 0, 28, 512]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-tc-mv-root",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a13", vec![
+                vec![sym("movz"), 1, 4, 0],
+                vec![sym("movk"), 1, 4096, 1],
+                vec![sym("str-x"), 1, 28, 240],
+                vec![sym("ldr-x"), 0, 28, 240]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-tc-partial",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a14", vec![vec![sym("str-w"), 1, 28, 512], vec![sym("ldr-x"), 0, 28, 512]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-merge",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a15", vec![
+                vec![sym("cbz"), 1, ".La"],
+                vec![sym("movz"), 0, 4, 0],
+                vec![sym("movk"), 0, 4096, 1],
+                vec![sym("lbl"), ".La"]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-csel",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a16", vec![vec![sym("movz"), 2, 4, 0], vec![sym("movk"), 2, 4096, 1], vec![sym("csel"), 0, 0, 2, "eq"]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-fmov-launder",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a17", vec![
+                vec![sym("movz"), 1, 4, 0],
+                vec![sym("movk"), 1, 4096, 1],
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("fmov-xd"), 0, 0]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-static-str-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a18", vec![vec![sym("adr-lbl-add"), 1, "xstr_7", 2], vec![sym("ldur-x"), 0, 1, 6]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-static-pool-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a19", vec![vec![sym("adr-lbl"), 1, "xba_dfk_1"], vec![sym("add-i"), 1, 1, 0], vec![sym("ldr-x"), 0, 1, 0]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-partial-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a20", vec![vec![sym("ldr-w"), 0, 1, 0]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-x27-launder",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a21", vec![
+                vec![sym("movz"), 1, 4, 0],
+                vec![sym("movk"), 1, 4096, 1],
+                vec![sym("str-x"), 1, 27, 0],
+                vec![sym("ldr-x"), 0, 27, 0]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-unk-ptr-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a22", vec![vec![sym("orr-r"), 2, 31, 28], vec![sym("ldr-x"), 0, 2, 512]]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-a7-movz-tag4",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a23", vec![vec![sym("movz"), 0, 4100, 0]]),
+            "unvalidated indirect call blr x16"
+        ]
+    ]
+}
+
+/// Negative W6 fixtures (A7 closure provenance, part 2): the closure environment x9 and the runtime sinks that call a
+/// register-supplied closure or code address (rt_call_clo*, rt_b_funcall / rt_b_apply argv[0], rt_tail_guard x10,
+/// rt_alloc_clo code pointer).
+// local
+fn xav_a64_neg_w6_a7_cases_b() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-a7-x9-env-blr",
+            true,
+            xav_a64_dump("xfn_w6b1", vec![
+                vec![sym("lbl"), "xfn_w6b1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("adr-lbl-add"), 9, "xstr_7", 4],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure call blr x16 without a guarded closure environment in x9"
+        ],
+        vec![
+            "a64-neg-w6-a7-x9-env-br",
+            true,
+            xav_a64_dump("xfn_w6b2", vec![
+                vec![sym("lbl"), "xfn_w6b2"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("movz"), 9, 4, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "closure tail br x16 without a guarded closure environment in x9"
+        ],
+        vec![
+            "a64-neg-w6-a7-x9-env-clobbered",
+            true,
+            xav_a64_dump("xfn_w6b3", vec![
+                vec![sym("lbl"), "xfn_w6b3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("add-i"), 9, 9, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure call blr x16 without a guarded closure environment in x9"
+        ],
+        vec![
+            "a64-neg-w6-a7-call-clo-forged",
+            true,
+            xav_a64_dump("xfn_w6b4", vec![
+                vec![sym("lbl"), "xfn_w6b4"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 0, 4, 0],
+                vec![sym("movk"), 0, 4096, 1],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("bl"), "rt_call_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+        ],
+        vec![
+            "a64-neg-w6-a7-call-clo-data-label",
+            None,
+            xav_a64_dump("xfn_w6b5", vec![
+                vec![sym("lbl"), "xfn_w6b5"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_7", 4],
+                vec![sym("bl"), "rt_call_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+        ],
+        vec![
+            "a64-neg-w6-a7-funcall-argv-forged",
+            true,
+            xav_a64_dump("xfn_w6b6", vec![
+                vec![sym("lbl"), "xfn_w6b6"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("movz"), 2, 4, 0],
+                vec![sym("movk"), 2, 4096, 1],
+                vec![sym("stur-x"), 2, 29, -16],
+                vec![sym("movz"), 0, 1, 0],
+                vec![sym("sub-i"), 1, 29, 16],
+                vec![sym("bl"), "rt_b_funcall"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure dispatcher rt_b_funcall called with an unverified closure value in argv[0]"
+        ],
+        vec![
+            "a64-neg-w6-a7-apply-argv-unknown",
+            true,
+            xav_a64_dump("xfn_w6b7", vec![
+                vec![sym("lbl"), "xfn_w6b7"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 0, 2, 0],
+                vec![sym("bl"), "rt_b_apply"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "closure dispatcher rt_b_apply called with an unverified closure value in argv[0]"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-int",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6b8", vec![vec![sym("movz"), 10, 4096, 0]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-cond",
+            true,
+            xav_a64_dump("xfn_w6b9", vec![
+                vec![sym("lbl"), "xfn_w6b9"],
+                vec![sym("movz"), 10, 4096, 0],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("cbz"), 0, "rt_tail_guard"],
+                vec![sym("ret")]
+            ]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-disp",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6b10", vec![
+                vec![sym("adr-lbl"), 10, "rt_call_clo"],
+                vec![sym("movz"), 0, 4, 0],
+                vec![sym("movk"), 0, 4096, 1]
+            ]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-trap",
+            None,
+            xav_a64_w6_tail_guard("xfn_w6b11", vec![vec![sym("adr-lbl"), 10, "rt_unwind_return"]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-self",
+            None,
+            xav_a64_w6_tail_guard("xfn_w6b12", vec![vec![sym("adr-lbl"), 10, "rt_tail_guard"]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-tail-guard-no-env",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6b13", vec![
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", "rt_err_notfn"],
+                vec![sym("ldur-x"), 10, 0, 4]
+            ]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-alloc-clo-int",
+            true,
+            xav_a64_dump("xfn_w6b14", vec![
+                vec![sym("lbl"), "xfn_w6b14"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 0, 4096, 0],
+                vec![sym("movz"), 1, 1, 0],
+                vec![sym("movz"), 2, 1, 0],
+                vec![sym("movz"), 3, 7, 0],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-alloc-clo-disp",
+            true,
+            xav_a64_dump("xfn_w6b15", vec![
+                vec![sym("lbl"), "xfn_w6b15"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl"), 0, "rt_b_funcall"],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-alloc-clo-data",
+            true,
+            xav_a64_dump("xfn_w6b16", vec![
+                vec![sym("lbl"), "xfn_w6b16"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl"), 0, "xstr_7"],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        vec![
+            "a64-neg-w6-a7-alloc-clo-entry-plus",
+            true,
+            xav_a64_dump2("xfn_w6b17", vec![
+                vec![sym("lbl"), "xfn_w6b17"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl"), 0, "xfn_w6sib"],
+                vec![sym("add-i"), 0, 0, 4],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ]
+    ]
+}
+
+/// Negative W6 fixtures (A6): unsaved writes of the callee-saved FP/SIMD registers d8..d15 (scalar, load, NEON lane and
+/// vector destinations), wrong-slot / partial / overwritten restores, and tail exits with a dirty register.
+// local
+fn xav_a64_neg_w6_a6_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-a6-fmov-dx-d8",
+            true,
+            xav_a64_dump("xfn_t", vec![vec![sym("lbl"), "xfn_t"], vec![sym("fmov-dx"), 8, 0], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-fadd-d8",
+            true,
+            xav_a64_dump("xfn_t", vec![vec![sym("lbl"), "xfn_t"], vec![sym("fadd-d"), 8, 0, 1], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-ldr-q8",
+            true,
+            xav_a64_dump("xfn_t", vec![vec![sym("lbl"), "xfn_t"], vec![sym("ldr-q"), 8, 0, 0], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-movi0-d8",
+            true,
+            xav_a64_dump("xfn_t", vec![vec![sym("lbl"), "xfn_t"], vec![sym("v-movi0"), 8], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-dup-elt-d15",
+            true,
+            xav_a64_dump("xfn_w6c5", vec![vec![sym("lbl"), "xfn_w6c5"], vec![sym("v-dup-elt"), sym("s4"), 15, 0, 1], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=16384"
+        ],
+        vec![
+            "a64-neg-w6-a6-v-add-d9",
+            true,
+            xav_a64_dump("xfn_w6c6", vec![vec![sym("lbl"), "xfn_w6c6"], vec![sym("v-add"), sym("s4"), 9, 0, 1], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=256"
+        ],
+        vec![
+            "a64-neg-w6-a6-scvtf-d12",
+            true,
+            xav_a64_dump("xfn_w6c7", vec![vec![sym("lbl"), "xfn_w6c7"], vec![sym("scvtf-dx"), 12, 0], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=2048"
+        ],
+        vec![
+            "a64-neg-w6-a6-fmadd-d13",
+            true,
+            xav_a64_dump("xfn_w6c8", vec![vec![sym("lbl"), "xfn_w6c8"], vec![sym("fmadd-d"), 13, 0, 1, 2], vec![sym("ret")]]),
+            "unrestored callee-saved register(s) mask=4096"
+        ],
+        vec![
+            "a64-neg-w6-a6-ldp-d-unsaved",
+            true,
+            xav_a64_dump("xfn_w6c9", vec![
+                vec![sym("lbl"), "xfn_w6c9"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("ldp-d-off"), 10, 11, 29, -2],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=1536"
+        ],
+        vec![
+            "a64-neg-w6-a6-wrong-slot",
+            true,
+            xav_a64_dump("xfn_w6c10", vec![
+                vec![sym("lbl"), "xfn_w6c10"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-d"), 8, 29, -16],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("ldur-d"), 8, 29, -8],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-partial-restore",
+            true,
+            xav_a64_dump("xfn_w6c11", vec![
+                vec![sym("lbl"), "xfn_w6c11"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-d"), 8, 29, -16],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("ldur-s"), 8, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-save-overwritten",
+            true,
+            xav_a64_dump("xfn_w6c12", vec![
+                vec![sym("lbl"), "xfn_w6c12"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-d"), 8, 29, -16],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("ldur-d"), 8, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-dirty-save",
+            true,
+            xav_a64_dump("xfn_w6c13", vec![
+                vec![sym("lbl"), "xfn_w6c13"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("stur-d"), 8, 29, -16],
+                vec![sym("ldur-d"), 8, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-gpr-restore-keeps-fp",
+            true,
+            xav_a64_dump("xfn_w6c14", vec![
+                vec![sym("lbl"), "xfn_w6c14"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-x"), 19, 29, -16],
+                vec![sym("movz"), 19, 1, 0],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-q-save-clobbered",
+            true,
+            xav_a64_dump("xfn_w6c15", vec![
+                vec![sym("lbl"), "xfn_w6c15"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("stur-q"), 8, 29, -32],
+                vec![sym("v-add"), sym("s4"), 8, 0, 1],
+                vec![sym("stur-x"), 0, 29, -32],
+                vec![sym("ldur-q"), 8, 29, -32],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-tail-dirty",
+            None,
+            xav_a64_dump("xfn_w6c16", vec![vec![sym("lbl"), "xfn_w6c16"], vec![sym("fmov-dd"), 8, 0], vec![sym("b"), "xfn_other"]]),
+            "tail branch to xfn_other with unrestored callee-saved register(s) mask=128"
+        ],
+        vec![
+            "a64-neg-w6-a6-cond-tail-dirty",
+            None,
+            xav_a64_dump("xfn_w6c17", vec![
+                vec![sym("lbl"), "xfn_w6c17"],
+                vec![sym("fsqrt-d"), 14, 0],
+                vec![sym("cbz"), 0, "xfn_other"],
+                vec![sym("fmov-dd"), 14, 0],
+                vec![sym("ret")]
+            ]),
+            "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192"
+        ]
+    ]
+}
+
+/// Negative W6 fixtures (A8 fused unwind tail, bonus red team): the fused `ldp-off 29 16 9 1` tail needs a verified
+/// catch top, runtime cells and code labels are not loadable by `adr-ldr-x`, and nothing may be stored through a static
+/// label address (jump tables, static closures, code and literals live in the writable image).
+// local
+fn xav_a64_neg_w6_b_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-a8-fused-tail-unverified",
+            true,
+            xav_a64_dump("xfn_w6d1", vec![
+                vec![sym("lbl"), "xfn_w6d1"],
+                vec![sym("ldp-off"), 29, 16, 9, 1],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ldr-x"), 16, 9, 24],
+                vec![sym("br"), 16]
+            ]),
+            "catch unwind tail without verified non-null catch-top in x9"
+        ],
+        vec![
+            "a64-neg-w6-a8-fused-not-tail",
+            true,
+            xav_a64_dump("xfn_w6d2", vec![
+                vec![sym("lbl"), "xfn_w6d2"],
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("cbz"), 9, "rt_unwind_return"],
+                vec![sym("ldp-off"), 29, 16, 9, 1],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ret")]
+            ]),
+            "corrupted frame pointer x29"
+        ],
+        vec![
+            "a64-neg-w6-adr-ldr-main-tc",
+            true,
+            xav_a64_dump("xfn_w6d3", vec![
+                vec![sym("lbl"), "xfn_w6d3"],
+                vec![sym("adr-ldr-x"), 0, "rt_sa_main_tc"],
+                vec![sym("str-x"), 1, 0, 504],
+                vec![sym("ret")]
+            ]),
+            "forbidden adr-ldr-x of runtime cell: rt_sa_main_tc"
+        ],
+        vec![
+            "a64-neg-w6-adr-lbl-main-tc",
+            None,
+            xav_a64_dump("xfn_w6d4", vec![
+                vec![sym("lbl"), "xfn_w6d4"],
+                vec![sym("adr-lbl"), 0, "rt_sa_main_tc"],
+                vec![sym("ldr-x"), 0, 0, 0],
+                vec![sym("str-x"), 1, 0, 504],
+                vec![sym("ret")]
+            ]),
+            "forbidden adr-lbl of runtime data or internal label: rt_sa_main_tc"
+        ],
+        vec![
+            "a64-neg-w6-adr-lbl-rt-internal",
+            None,
+            xav_a64_dump("xfn_w6d5", vec![vec![sym("lbl"), "xfn_w6d5"], vec![sym("adr-lbl"), 0, "rt_gc_run"], vec![sym("ret")]]),
+            "forbidden adr-lbl of runtime data or internal label: rt_gc_run"
+        ],
+        vec![
+            "a64-neg-w6-adr-ldr-jtbl",
+            None,
+            xav_a64_dump("xfn_w6d6", vec![vec![sym("lbl"), "xfn_w6d6"], vec![sym("adr-ldr-x"), 0, "xjtbl_w6"], vec![sym("ret")]]),
+            "forbidden adr-ldr-x of code or jump-table label: xjtbl_w6"
+        ],
+        vec![
+            "a64-neg-w6-adr-ldr-fn-entry",
+            None,
+            xav_a64_dump("xfn_w6d7", vec![vec![sym("lbl"), "xfn_w6d7"], vec![sym("adr-ldr-x"), 0, "xfn_w6d7"], vec![sym("ret")]]),
+            "forbidden adr-ldr-x of code or jump-table label: xfn_w6d7"
+        ],
+        vec![
+            "a64-neg-w6-adr-ldr-local",
+            None,
+            xav_a64_dump("xfn_w6d8", vec![
+                vec![sym("lbl"), "xfn_w6d8"],
+                vec![sym("adr-ldr-x"), 0, ".Lx"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "forbidden adr-ldr-x of code or jump-table label: .Lx"
+        ],
+        vec![
+            "a64-neg-w6-jtbl-overwrite",
+            true,
+            xav_a64_jtbl_dump("xfn_w6d9", vec![
+                vec![sym("lbl"), "xfn_w6d9"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6d9"],
+                vec![sym("movz"), 2, 4096, 0],
+                vec![sym("str-x"), 2, 1, 0],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("adr-lbl"), 16, "xjtbl_w6d9"],
+                vec![sym("ldr-rx"), 16, 16, 0, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), "xjta_w6d9"],
+                vec![sym("ret")]
+            ], vec![vec!["xjtbl_w6d9", "xjta_w6d9"]]),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-w6-static-clo-overwrite",
+            true,
+            xav_a64_w6_clo_call("xfn_w6d10", vec![
+                vec![sym("adr-lbl"), 1, "xclo_w6"],
+                vec![sym("movz"), 2, 4096, 0],
+                vec![sym("str-x"), 2, 1, 8],
+                vec![sym("adr-lbl-add"), 0, "xclo_w6", 4]
+            ]),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-w6-code-overwrite",
+            true,
+            xav_a64_dump("xfn_w6d11", vec![
+                vec![sym("lbl"), "xfn_w6d11"],
+                vec![sym("adr-lbl"), 0, "xfn_w6d11"],
+                vec![sym("str-x"), 1, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-w6-static-derived-store",
+            true,
+            xav_a64_dump("xfn_w6d12", vec![
+                vec![sym("lbl"), "xfn_w6d12"],
+                vec![sym("adr-lbl-add"), 1, "xclo_w6", 4],
+                vec![sym("add-i"), 2, 1, 4],
+                vec![sym("stp-off"), 3, 4, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-literal-store",
+            true,
+            xav_a64_dump("xfn_w6d13", vec![
+                vec![sym("lbl"), "xfn_w6d13"],
+                vec![sym("adr-lbl-add"), 1, "xstr_7", 2],
+                vec![sym("str-b"), 0, 1, 14],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-w6-static-atomic",
+            true,
+            xav_a64_dump("xfn_w6d14", vec![
+                vec![sym("lbl"), "xfn_w6d14"],
+                vec![sym("adr-lbl"), 2, "xjtbl_w6"],
+                vec![sym("ldaddal-x"), 0, 1, 2],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-static-loaded-base",
+            true,
+            xav_a64_dump("xfn_w6d15", vec![
+                vec![sym("lbl"), "xfn_w6d15"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("ldr-x"), 2, 1, 0],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ]
+    ]
+}
+
+/// Build a real-shaped catch function: a 144-byte frame saving x19..x25 and d8..d15, the compiler catch-enter sequence
+/// installing handler `.Lh`, the protected code `mid`, the record pop, and a handler running `hnd` before restoring every
+/// callee-saved register and joining the epilogue.
+// local
+fn xav_a64_w6_catch_fn(fname: String, mid: Vec<Val>, hnd: Vec<Val>) -> Vec<Val> {
+    xav_a64_dump(fname, append(
+        vec![vec![sym("lbl"), fname]],
+        append(
+            vec![
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 144],
+                vec![sym("stp-off"), 20, 19, 29, -3],
+                vec![sym("stp-off"), 22, 21, 29, -5],
+                vec![sym("stp-off"), 24, 23, 29, -7],
+                vec![sym("stur-x"), 25, 29, -72],
+                vec![sym("stp-d-off"), 9, 8, 29, -11],
+                vec![sym("stp-d-off"), 11, 10, 29, -13],
+                vec![sym("stp-d-off"), 13, 12, 29, -15],
+                vec![sym("stp-d-off"), 15, 14, 29, -17],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("cbz"), 1, ".Li"],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lf"],
+                vec![sym("b"), ".Lg"],
+                vec![sym("lbl"), ".Li"],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 512],
+                vec![sym("lbl"), ".Lg"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208]
+            ],
+            append(
+                mid,
+                append(
+                    vec![
+                        vec![sym("ldr-x"), 16, 28, 208],
+                        vec![sym("ldr-x"), 16, 16, 0],
+                        vec![sym("str-x"), 16, 28, 208],
+                        vec![sym("b"), ".Lj"],
+                        vec![sym("lbl"), ".Lh"]
+                    ],
+                    append(
+                        hnd,
+                        vec![
+                            vec![sym("ldp-off"), 20, 19, 29, -3],
+                            vec![sym("ldp-off"), 22, 21, 29, -5],
+                            vec![sym("ldp-off"), 24, 23, 29, -7],
+                            vec![sym("ldur-x"), 25, 29, -72],
+                            vec![sym("ldp-d-off"), 9, 8, 29, -11],
+                            vec![sym("ldp-d-off"), 11, 10, 29, -13],
+                            vec![sym("ldp-d-off"), 13, 12, 29, -15],
+                            vec![sym("ldp-d-off"), 15, 14, 29, -17],
+                            vec![sym("lbl"), ".Lj"],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")],
+                            vec![sym("lbl"), ".Lf"],
+                            vec![sym("bl"), "rt_err_catch_depth"],
+                            vec![sym("brk"), 0]
+                        ]
+                    )
+                )
+            )
+        )
+    ))
+}
+
+/// Build a small framed function that installs a catch record with handler `.Lh` and then runs `tail-insts`.
+// local
+fn xav_a64_w6_install_then(fname: String, tail_insts: Vec<Val>) -> Vec<Val> {
+    xav_a64_dump(fname, append(
+        vec![vec![sym("lbl"), fname]],
+        append(
+            vec![
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lh"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208]
+            ],
+            append(
+                tail_insts,
+                vec![
+                    vec![sym("lbl"), ".Lh"],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ]
+            )
+        )
+    ))
+}
+
+/// Negative W6 fixtures (catch handlers, bonus red team): a handler block entered only by the unwinder is verified with
+/// the unwind-entry state, record fields change only through the exact catch-enter sequence, an installed record pins
+/// the frame (no ret, tail exit or inline unwind tail), and every potential throw needs a known handler stack.
+// local
+fn xav_a64_neg_w6_catch_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-handler-x18",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e1", vec![vec![sym("bl"), "rt_b_car"]], vec![vec![sym("movz"), 18, 0, 0]]),
+            "forbidden write to platform register x18"
+        ],
+        vec![
+            "a64-neg-w6-handler-private-tc",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e2", vec![vec![sym("bl"), "rt_b_car"]], vec![vec![sym("str-x"), 0, 28, 504]]),
+            "forbidden write to private TC slot [x28 + 504]"
+        ],
+        vec![
+            "a64-neg-w6-handler-below-sp",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e3", vec![vec![sym("bl"), "rt_b_car"]], vec![vec![sym("stur-x"), 0, 31, -16]]),
+            "write below stack pointer sp"
+        ],
+        vec![
+            "a64-neg-w6-handler-save-overwritten",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e4", vec![vec![sym("stur-x"), 0, 29, -16], vec![sym("bl"), "rt_b_car"]], None),
+            "ret with unrestored callee-saved register(s) mask=1"
+        ],
+        vec![
+            "a64-neg-w6-handler-rewritten",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e5", vec![
+                vec![sym("add-i12"), 3, 28, 2],
+                vec![sym("add-i"), 3, 3, 512],
+                vec![sym("adr-lbl"), 0, ".Lj"],
+                vec![sym("str-x"), 0, 3, 24],
+                vec![sym("bl"), "rt_b_car"]
+            ], None),
+            "catch record field store outside the verified catch-enter sequence"
+        ],
+        vec![
+            "a64-neg-w6-record-sp-rewritten",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e6", vec![vec![sym("sub-i"), 0, 31, 16], vec![sym("str-x"), 0, 2, 16], vec![sym("bl"), "rt_b_car"]], None),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-w6-throw-above-record-sp",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e7", vec![vec![sym("add-i"), 31, 31, 16], vec![sym("bl"), "rt_b_car"], vec![sym("sub-i"), 31, 31, 16]], None),
+            "potential throw outside the frame of its installed catch record"
+        ],
+        vec![
+            "a64-neg-w6-handler-stack-unknown",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e8", vec![vec![sym("ldr-x"), 5, 28, 208], vec![sym("str-x"), 5, 28, 208], vec![sym("bl"), "rt_b_car"]], None),
+            "potential throw with an unknown catch handler stack"
+        ],
+        vec![
+            "a64-neg-w6-ret-record-installed",
+            true,
+            xav_a64_w6_install_then("xfn_w6e9", vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("ret")]]),
+            "ret with own catch record still installed"
+        ],
+        vec![
+            "a64-neg-w6-tail-record-installed",
+            None,
+            xav_a64_w6_install_then("xfn_w6e10", vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("b"), "xfn_other"]]),
+            "tail branch to xfn_other with own catch record still installed"
+        ],
+        vec![
+            "a64-neg-w6-unwind-tail-record-installed",
+            true,
+            xav_a64_w6_install_then("xfn_w6e11", vec![
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("cbz"), 9, "rt_unwind_return"],
+                vec![sym("ldr-x"), 29, 9, 8],
+                vec![sym("ldr-x"), 16, 9, 16],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ldr-x"), 16, 9, 24],
+                vec![sym("br"), 16]
+            ]),
+            "catch unwind tail with own catch record still installed"
+        ],
+        vec![
+            "a64-neg-w6-handler-stack-merge",
+            true,
+            xav_a64_w6_install_then("xfn_w6e12", vec![
+                vec![sym("cbz"), 3, ".Lm"],
+                vec![sym("ldr-x"), 16, 28, 208],
+                vec![sym("ldr-x"), 16, 16, 0],
+                vec![sym("str-x"), 16, 28, 208],
+                vec![sym("lbl"), ".Lm"],
+                vec![sym("nop")]
+            ]),
+            "catch handler stack mismatch at CFG merge"
+        ],
+        vec![
+            "a64-neg-w6-catch-enter-reordered",
+            true,
+            xav_a64_dump("xfn_w6e13", vec![
+                vec![sym("lbl"), "xfn_w6e13"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lh"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("adr-lbl"), 3, ".Lh"],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("str-x"), 3, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("lbl"), ".Lh"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "catch record field store outside the verified catch-enter sequence"
+        ],
+        vec![
+            "a64-neg-w6-catch-enter-frameless",
+            true,
+            xav_a64_dump("xfn_w6e14", vec![
+                vec![sym("lbl"), "xfn_w6e14"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lh"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("ldr-x"), 16, 28, 208],
+                vec![sym("ldr-x"), 16, 16, 0],
+                vec![sym("str-x"), 16, 28, 208],
+                vec![sym("lbl"), ".Lh"],
+                vec![sym("ret")]
+            ]),
+            "catch record installed outside an active x29 frame"
+        ]
+    ]
+}
+
+/// Build a framed function (32-byte locals) running `body`; used by the review fixtures.
+// local
+fn xav_a64_w6_framed(fname: String, body: Vec<Val>) -> Vec<Val> {
+    xav_a64_dump(fname, append(
+        vec![
+            vec![sym("lbl"), fname],
+            vec![sym("stp-pre"), 29, 30, 31, -2],
+            vec![sym("mov-rr"), 29, 31],
+            vec![sym("sub-i"), 31, 31, 32]
+        ],
+        append(
+            body,
+            vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("ret")]]
+        )
+    ))
+}
+
+/// Negative W6 fixtures (independent review of the W6 hardening): register-offset index operands, static-address taint
+/// laundered through stack/TC words or FP registers, and catch records re-installed while live or built from a stale top.
+// local
+fn xav_a64_neg_w6_review_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w6-rv-ldr-rx-frame-index",
+            true,
+            xav_a64_w6_clo_call("xfn_w6f1", vec![
+                vec![sym("movz"), 2, 4, 0],
+                vec![sym("movk"), 2, 4096, 1],
+                vec![sym("stur-x"), 2, 29, -16],
+                vec![sym("movz"), 1, 65520, 0],
+                vec![sym("movk"), 1, 65535, 1],
+                vec![sym("movk"), 1, 65535, 2],
+                vec![sym("movk"), 1, 65535, 3],
+                vec![sym("ldr-rx"), 0, 1, 29, 0]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-rv-ldr-rx-tc-index",
+            true,
+            xav_a64_w6_clo_call("xfn_w6f2", vec![
+                vec![sym("movz"), 2, 4, 0],
+                vec![sym("movk"), 2, 4096, 1],
+                vec![sym("str-x"), 2, 28, 512],
+                vec![sym("movz"), 1, 512, 0],
+                vec![sym("ldr-rx"), 0, 1, 28, 0]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-rv-ldr-rx-static-index",
+            true,
+            xav_a64_w6_clo_call("xfn_w6f3", vec![
+                vec![sym("adr-lbl-add"), 1, "xstr_7", 2],
+                vec![sym("movz"), 2, 6, 0],
+                vec![sym("ldr-rx"), 0, 2, 1, 0]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-rv-str-rx-frame-index",
+            true,
+            xav_a64_w6_framed("xfn_w6f4", vec![vec![sym("movz"), 1, 40, 0], vec![sym("str-rx"), 0, 1, 29, 0]]),
+            "forbidden indexed store with frame/stack/TC index x29"
+        ],
+        vec![
+            "a64-neg-w6-rv-str-rx-tc-index",
+            true,
+            xav_a64_dump("xfn_w6f5", vec![
+                vec![sym("lbl"), "xfn_w6f5"],
+                vec![sym("movz"), 1, 504, 0],
+                vec![sym("str-rx"), 0, 1, 28, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden indexed store with frame/stack/TC index x28"
+        ],
+        vec![
+            "a64-neg-w6-rv-str-rx-stack-index",
+            true,
+            xav_a64_w6_framed("xfn_w6f6", vec![vec![sym("mov-rr"), 2, 31], vec![sym("movz"), 1, 48, 0], vec![sym("str-rw"), 0, 1, 2, 0]]),
+            "forbidden indexed store with frame/stack/TC index x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-str-rx-static-index",
+            true,
+            xav_a64_dump("xfn_w6f7", vec![
+                vec![sym("lbl"), "xfn_w6f7"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("movz"), 2, 0, 0],
+                vec![sym("str-rx"), 0, 2, 1, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-stack-spill",
+            true,
+            xav_a64_w6_framed("xfn_w6f8", vec![
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("stur-x"), 1, 29, -16],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("str-x"), 0, 2, 0]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-tc-spill",
+            true,
+            xav_a64_dump("xfn_w6f9", vec![
+                vec![sym("lbl"), "xfn_w6f9"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("str-x"), 1, 28, 512],
+                vec![sym("ldr-x"), 2, 28, 512],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-partial-spill",
+            true,
+            xav_a64_w6_framed("xfn_w6f10", vec![
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("stur-x"), 1, 29, -16],
+                vec![sym("stur-w"), 3, 29, -16],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("str-x"), 0, 2, 0]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-below-sp",
+            true,
+            xav_a64_w6_framed("xfn_w6f11", vec![
+                vec![sym("stp-pre"), 3, 4, 31, -2],
+                vec![sym("ldp-post"), 3, 4, 31, 2],
+                vec![sym("ldur-x"), 2, 31, -16],
+                vec![sym("str-x"), 0, 2, 0]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-fmov",
+            true,
+            xav_a64_dump("xfn_w6f12", vec![
+                vec![sym("lbl"), "xfn_w6f12"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("fmov-xd"), 2, 0],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-scvtf",
+            true,
+            xav_a64_dump("xfn_w6f13", vec![
+                vec![sym("lbl"), "xfn_w6f13"],
+                vec![sym("adr-lbl"), 1, "xclo_w6"],
+                vec![sym("scvtf-dx"), 0, 1],
+                vec![sym("fadd-d"), 3, 0, 4],
+                vec![sym("fcvtzs-xd"), 2, 3],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-fp-reload",
+            true,
+            xav_a64_w6_framed("xfn_w6f14", vec![
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("stur-x"), 1, 29, -16],
+                vec![sym("ldur-d"), 0, 29, -16],
+                vec![sym("fmov-xd"), 2, 0],
+                vec![sym("str-x"), 0, 2, 0]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-fp-spill",
+            true,
+            xav_a64_w6_framed("xfn_w6f21", vec![
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("stur-d"), 0, 29, -16],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("str-x"), 0, 2, 0]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-neon-lane",
+            true,
+            xav_a64_dump("xfn_w6f22", vec![
+                vec![sym("lbl"), "xfn_w6f22"],
+                vec![sym("adr-lbl"), 1, "xjtbl_w6"],
+                vec![sym("v-dup-gpr"), sym("d2"), 0, 1],
+                vec![sym("v-umov-d"), 2, 0, 1],
+                vec![sym("str-x"), 0, 2, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x2"
+        ],
+        vec![
+            "a64-neg-w6-rv-sa-spill-static-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6f15", vec![
+                vec![sym("adr-lbl-add"), 1, "xstr_7", 2],
+                vec![sym("stur-x"), 1, 29, -16],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("ldur-x"), 0, 2, 6]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        vec![
+            "a64-neg-w6-rv-reinstall-initial-frame",
+            true,
+            xav_a64_w6_framed("xfn_w6f16", vec![
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("cbz"), 1, ".Li"],
+                vec![sym("b"), ".Lo"],
+                vec![sym("lbl"), ".Li"],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 512],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lo"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("ldr-x"), 5, 28, 208],
+                vec![sym("add-i12"), 3, 28, 2],
+                vec![sym("add-i"), 3, 3, 512],
+                vec![sym("stp-off"), 5, 29, 3, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 3, 16],
+                vec![sym("adr-lbl"), 0, ".Lo"],
+                vec![sym("str-x"), 0, 3, 24],
+                vec![sym("str-x"), 3, 28, 208],
+                vec![sym("lbl"), ".Lo"]
+            ]),
+            "TC initial catch frame installed while the catch top may be non-null"
+        ],
+        vec![
+            "a64-neg-w6-rv-reinstall-record",
+            true,
+            xav_a64_w6_install_then("xfn_w6f17", vec![
+                vec![sym("ldr-x"), 5, 28, 208],
+                vec![sym("stp-off"), 5, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-w6-rv-record-stale-top",
+            true,
+            xav_a64_w6_install_then("xfn_w6f18", vec![
+                vec![sym("add-i"), 3, 1, 32],
+                vec![sym("movz"), 12, 63392, 0],
+                vec![sym("add-r"), 11, 28, 12],
+                vec![sym("cmp-r"), 3, 11],
+                vec![sym("bcond"), "cs", "rt_err_catch_depth"],
+                vec![sym("stp-off"), 1, 29, 3, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 3, 16],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("str-x"), 0, 3, 24],
+                vec![sym("str-x"), 3, 28, 208]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-w6-rv-record-from-link",
+            true,
+            xav_a64_w6_framed("xfn_w6f19", vec![
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("ldr-x"), 4, 1, 0],
+                vec![sym("add-i"), 2, 4, 32],
+                vec![sym("movz"), 12, 63392, 0],
+                vec![sym("add-r"), 11, 28, 12],
+                vec![sym("cmp-r"), 2, 11],
+                vec![sym("bcond"), "cs", ".Lo"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lo"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("lbl"), ".Lo"]
+            ]),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        vec![
+            "a64-neg-w6-rv-initial-frame-after-call",
+            true,
+            xav_a64_w6_framed("xfn_w6f20", vec![
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("cbz"), 1, ".Li"],
+                vec![sym("b"), ".Lo"],
+                vec![sym("lbl"), ".Li"],
+                vec![sym("bl"), "rt_b_car"],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 512],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("str-x"), 0, 2, 16],
+                vec![sym("adr-lbl"), 0, ".Lo"],
+                vec![sym("str-x"), 0, 2, 24],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("lbl"), ".Lo"]
+            ]),
+            "TC initial catch frame installed while the catch top may be non-null"
+        ],
+        vec![
+            "a64-neg-w6-rv-unwind-sa-gpr",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6f21", vec![
+                vec![sym("adr-lbl"), 19, "xjtbl_w6"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("mov-rr"), 1, 31],
+                vec![sym("bl"), "rt_b_error"]
+            ], vec![vec![sym("str-x"), 0, 19, 0]]),
+            "forbidden store through static code/data label address x19"
+        ],
+        vec![
+            "a64-neg-w6-rv-unwind-sa-fp",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6f22", vec![
+                vec![sym("adr-lbl"), 0, "xjtbl_w6"],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("mov-rr"), 1, 31],
+                vec![sym("bl"), "rt_b_error"]
+            ], vec![vec![sym("fmov-xd"), 1, 8], vec![sym("str-x"), 0, 1, 0]]),
+            "forbidden store through static code/data label address x1"
+        ]
+    ]
+}
+
+/// Positive W6 fixtures: real closure provenance shapes (spill/reload across a call, static closure, csel with nil,
+/// TC extra argument, verified rt_tail_guard / rt_alloc_clo / rt_b_funcall uses), d8..d15 save/restore, and the
+/// fused multi-value catch-return unwind tail (A8).
+// local
+fn xav_a64_w6_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-w6-a7-spill-reload",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p1", vec![vec![sym("stur-x"), 0, 29, -16], vec![sym("bl"), "rt_b_cons"], vec![sym("ldur-x"), 0, 29, -16]])
+        ],
+        vec![
+            "a64-pos-w6-a7-static-clo",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p2", vec![vec![sym("adr-lbl-add"), 0, "xclo_w6", 4]])
+        ],
+        vec![
+            "a64-pos-w6-a7-csel-nil",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p3", vec![vec![sym("movz"), 16, 7, 0], vec![sym("csel"), 0, 0, 16, "gt"]])
+        ],
+        vec![
+            "a64-pos-w6-a7-tc-extra-arg",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p4", vec![vec![sym("ldr-x"), 0, 28, 512]])
+        ],
+        vec![
+            "a64-pos-w6-a7-call-result",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p5", vec![vec![sym("bl"), "rt_b_car"]])
+        ],
+        vec![
+            "a64-pos-w6-a7-tail-guard-entry",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6p6", vec![vec![sym("adr-lbl"), 10, "xfn_w6sib"]])
+        ],
+        vec![
+            "a64-pos-w6-a7-tail-guard-clo",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6p7", vec![
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", "rt_err_notfn"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 10, 9, 4]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-a7-alloc-clo",
+            true,
+            xav_a64_dump2("xfn_w6p8", vec![
+                vec![sym("lbl"), "xfn_w6p8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl"), 0, "xfn_w6sib"],
+                vec![sym("movz"), 1, 1, 0],
+                vec![sym("movz"), 2, 1, 0],
+                vec![sym("movz"), 3, 7, 0],
+                vec![sym("bl"), "rt_alloc_clo"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-a7-funcall-argv",
+            true,
+            xav_a64_dump("xfn_w6p9", vec![
+                vec![sym("lbl"), "xfn_w6p9"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("movz"), 0, 1, 0],
+                vec![sym("sub-i"), 1, 29, 16],
+                vec![sym("bl"), "rt_b_funcall"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-a6-pair-save-restore",
+            true,
+            xav_a64_dump("xfn_w6p10", vec![
+                vec![sym("lbl"), "xfn_w6p10"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stp-d-off"), 9, 8, 29, -2],
+                vec![sym("fmov-dx"), 8, 0],
+                vec![sym("fadd-d"), 9, 8, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldp-d-off"), 9, 8, 29, -2],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-a6-q-save-restore",
+            true,
+            xav_a64_dump("xfn_w6p11", vec![
+                vec![sym("lbl"), "xfn_w6p11"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("str-q"), 8, 31, 0],
+                vec![sym("v-add"), sym("s4"), 8, 0, 1],
+                vec![sym("v-dup-elt"), sym("s4"), 8, 8, 0],
+                vec![sym("ldr-q"), 8, 31, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-rv-literal-spill-across-call",
+            true,
+            xav_a64_w6_framed("xfn_w6p15", vec![
+                vec![sym("adr-lbl-add"), 0, "xstr_7", 2],
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("bl"), "rt_b_car"],
+                vec![sym("ldur-x"), 0, 29, -16],
+                vec![sym("bl"), "rt_b_cons"]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-rv-ldr-rx-heap",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p16", vec![vec![sym("ldr-rx"), 0, 1, 2, 1]])
+        ],
+        vec![
+            "a64-pos-w6-rv-static-f64-scvtf",
+            true,
+            xav_a64_w6_framed("xfn_w6p18", vec![
+                vec![sym("adr-lbl-add"), 0, "xba_df64_1", 5],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("bcond"), "ne", ".Lz"],
+                vec![sym("sbfm"), 0, 0, 3, 63],
+                vec![sym("scvtf-dx"), 0, 0],
+                vec![sym("fmov-dd"), 1, 0],
+                vec![sym("lbl"), ".Lz"]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-rv-str-rx-heap",
+            true,
+            xav_a64_dump("xfn_w6p17", vec![vec![sym("lbl"), "xfn_w6p17"], vec![sym("str-rx"), 3, 1, 2, 1], vec![sym("ret")]])
+        ],
+        vec![
+            "a64-pos-w6-catch-fn-call",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6p13", vec![vec![sym("bl"), "rt_b_car"]], None)
+        ],
+        vec![
+            "a64-pos-w6-catch-fn-throw",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6p14", vec![vec![sym("movz"), 0, 0, 0], vec![sym("mov-rr"), 1, 31], vec![sym("bl"), "rt_b_error"]], None)
+        ],
+        vec![
+            "a64-pos-w6-a8-fused-mv-catch-ret",
+            true,
+            xav_a64_dump("xfn_w6p12", vec![
+                vec![sym("lbl"), "xfn_w6p12"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 9, 28, 208],
+                vec![sym("cbz"), 9, "rt_unwind_return"],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("str-x"), 16, 28, 216],
+                vec![sym("ldr-x"), 16, 9, 8],
+                vec![sym("str-x"), 16, 28, 224],
+                vec![sym("ldr-x"), 16, 9, 0],
+                vec![sym("str-x"), 16, 28, 208],
+                vec![sym("ldp-off"), 29, 16, 9, 1],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ldr-x"), 16, 9, 24],
+                vec![sym("br"), 16]
+            ])
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -1848,7 +3530,7 @@ fn xav_a64_run_real_dumps(comp: String, td: String, rt_a: Vec<Val>, rt_b: Vec<Va
     }
 }
 
-/// Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
+/// Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
@@ -1861,12 +3543,34 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                 xav_a64_neg_policy_cases(),
                 append(
                     xav_a64_neg_hardening_cases(),
-                    append(xav_a64_neg_round2_cases(), append(xav_a64_neg_b4_cases_a(), xav_a64_neg_b4_cases_b()))
+                    append(
+                        xav_a64_neg_round2_cases(),
+                        append(
+                            xav_a64_neg_b4_cases_a(),
+                            append(
+                                xav_a64_neg_b4_cases_b(),
+                                append(
+                                    xav_a64_neg_w6_a7_cases_a(),
+                                    append(
+                                        xav_a64_neg_w6_a7_cases_b(),
+                                        append(
+                                            xav_a64_neg_w6_a6_cases(),
+                                            append(
+                                                xav_a64_neg_w6_b_cases(),
+                                                append(xav_a64_neg_w6_catch_cases(), xav_a64_neg_w6_review_cases())
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
     );
-    let (okp, np, errp) = xav_a64_run_pos_loop(append(xav_a64_pos_cases(), xav_a64_b4_pos_cases()), rt_a, rt_b, 0);
+    let poss = append(xav_a64_pos_cases(), append(xav_a64_b4_pos_cases(), xav_a64_w6_pos_cases()));
+    let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
     if okp.is_none() {
         vec![None, 0, np, None, errp]
     } else {

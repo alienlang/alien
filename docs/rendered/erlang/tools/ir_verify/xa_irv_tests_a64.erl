@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 17 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 30 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -7,6 +7,18 @@
 % -spec xav_a64_dump(string(), list()) -> list().
 xav_a64_dump(Fname, Insts) ->
     ['xa-air-a64-mir-dump', "a64-test", nil, nil, [[Fname, 0, 32, true, Insts]]].
+
+%% Build a two-function AArch64 MIR dump fixture (a verified sibling entry `xfn_w6sib` for tail-guard / closure targets).
+% local
+% -spec xav_a64_dump2(string(), list()) -> list().
+xav_a64_dump2(Fname, Insts) ->
+    [
+        'xa-air-a64-mir-dump',
+        "a64-test",
+        nil,
+        nil,
+        [[Fname, 0, 32, true, Insts], ["xfn_w6sib", 0, 32, true, [[lbl, "xfn_w6sib"], [ret]]]]
+    ].
 
 %% Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata.
 % local
@@ -1098,7 +1110,7 @@ xav_a64_neg_b4_cases_a() ->
                     [ret]
                 ]
             ),
-            "unverified catch record field store at offset 24"
+            "catch record field store outside the verified catch-enter sequence"
         ],
         [
             "a64-neg-b4-stp-head-wrong-field",
@@ -1310,6 +1322,7 @@ xav_a64_neg_b4_cases_a() ->
                     ['and-bm', 17, 0, 0, 2],
                     ['cmp-i', 17, 4],
                     [bcond, "ne", ".Lx"],
+                    ['mov-rr', 9, 0],
                     ['ldur-x', 16, 0, 4],
                     [blr, 16],
                     [lbl, ".Lx"],
@@ -1725,6 +1738,1734 @@ xav_a64_b4_pos_cases() ->
         ]
     ].
 
+%% Build a framed function that runs `pre`, tag-4 guards x0, copies it into x9 and calls its code word with `blr`
+%% (the W6 closure-provenance fixtures vary only how x0 is produced).
+% local
+% -spec xav_a64_w6_clo_call(string(), list()) -> list().
+xav_a64_w6_clo_call(Fname, Pre) ->
+    xav_a64_dump(
+        Fname,
+        ([[lbl, Fname], ['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31], ['sub-i', 31, 31, 32]] ++ (Pre ++ [
+            ['and-bm', 17, 0, 0, 2],
+            ['cmp-i', 17, 4],
+            [bcond, "ne", ".Lx"],
+            ['mov-rr', 9, 0],
+            ['ldur-x', 16, 0, 4],
+            [blr, 16],
+            [lbl, ".Lx"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ]))
+    ).
+
+%% Build a frameless function that runs `pre`, then tail-calls rt_tail_guard (guard code 1 in x11).
+% local
+% -spec xav_a64_w6_tail_guard(string(), list()) -> list().
+xav_a64_w6_tail_guard(Fname, Pre) ->
+    xav_a64_dump2(Fname, ([[lbl, Fname]] ++ (Pre ++ [[movz, 11, 1, 0], [b, "rt_tail_guard"]]))).
+
+%% Negative W6 fixtures (A7 closure provenance, part 1): forged values reaching the tag-4 guard through constants,
+%% label addresses, ALU results, merges, FP moves, own stack slots, thread-context words and static data loads.
+% local
+% -spec xav_a64_neg_w6_a7_cases_a() -> list().
+xav_a64_neg_w6_a7_cases_a() ->
+    [
+        [
+            "a64-neg-w6-a7-data-label-blr",
+            true,
+            xav_a64_dump(
+                "xfn_t",
+                [
+                    [lbl, "xfn_t"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_7", 4],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    ['ldur-x', 16, 0, 4],
+                    [blr, 16],
+                    [lbl, ".Lx"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-movz-movk-blr",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a2", [[movz, 0, 4, 0], [movk, 0, 4096, 1]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-data-label-br",
+            true,
+            xav_a64_dump(
+                "xfn_w6a3",
+                [
+                    [lbl, "xfn_w6a3"],
+                    ['adr-lbl-add', 0, "xstr_7", 4],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    ['mov-rr', 9, 0],
+                    ['ldur-x', 16, 0, 4],
+                    [br, 16],
+                    [lbl, ".Lx"],
+                    [ret]
+                ]
+            ),
+            "unvalidated indirect branch br x16"
+        ],
+        [
+            "a64-neg-w6-a7-movz-movk-br",
+            true,
+            xav_a64_dump(
+                "xfn_w6a4",
+                [
+                    [lbl, "xfn_w6a4"],
+                    [movz, 0, 4, 0],
+                    [movk, 0, 4096, 1],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    ['mov-rr', 9, 0],
+                    ['ldur-x', 16, 0, 4],
+                    [br, 16],
+                    [lbl, ".Lx"],
+                    [ret]
+                ]
+            ),
+            "unvalidated indirect branch br x16"
+        ],
+        [
+            "a64-neg-w6-a7-alu-param",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a5", [['add-i', 0, 0, 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-local-label",
+            nil,
+            xav_a64_w6_clo_call("xfn_w6a6", [['adr-lbl-add', 0, ".Lx", 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-fn-entry",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a7", [['adr-lbl-add', 0, "xfn_w6a7", 4]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-stack-launder",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a8",
+                [[movz, 0, 4, 0], [movk, 0, 4096, 1], ['stur-x', 0, 29, -16], ['ldur-x', 0, 29, -16]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-stack-uninit",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a9", [['ldur-x', 0, 29, -16]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-stack-partial",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a10",
+                [['stur-x', 0, 29, -16], ['stur-w', 1, 29, -12], ['ldur-x', 0, 29, -16]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-stack-released",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a11",
+                [['stp-pre', 0, 1, 31, -2], ['ldp-post', 2, 3, 31, 2], ['ldur-x', 0, 31, -16]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-tc-extra-arg",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a12",
+                [[movz, 1, 4, 0], [movk, 1, 4096, 1], ['str-x', 1, 28, 512], ['ldr-x', 0, 28, 512]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-tc-mv-root",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a13",
+                [[movz, 1, 4, 0], [movk, 1, 4096, 1], ['str-x', 1, 28, 240], ['ldr-x', 0, 28, 240]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-tc-partial",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a14", [['str-w', 1, 28, 512], ['ldr-x', 0, 28, 512]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-merge",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a15",
+                [[cbz, 1, ".La"], [movz, 0, 4, 0], [movk, 0, 4096, 1], [lbl, ".La"]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-csel",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a16", [[movz, 2, 4, 0], [movk, 2, 4096, 1], [csel, 0, 0, 2, "eq"]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-fmov-launder",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a17",
+                [[movz, 1, 4, 0], [movk, 1, 4096, 1], ['fmov-dx', 0, 1], ['fmov-xd', 0, 0]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-static-str-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a18", [['adr-lbl-add', 1, "xstr_7", 2], ['ldur-x', 0, 1, 6]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-static-pool-load",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a19",
+                [['adr-lbl', 1, "xba_dfk_1"], ['add-i', 1, 1, 0], ['ldr-x', 0, 1, 0]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-partial-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a20", [['ldr-w', 0, 1, 0]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-x27-launder",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6a21",
+                [[movz, 1, 4, 0], [movk, 1, 4096, 1], ['str-x', 1, 27, 0], ['ldr-x', 0, 27, 0]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-unk-ptr-load",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a22", [['orr-r', 2, 31, 28], ['ldr-x', 0, 2, 512]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-a7-movz-tag4",
+            true,
+            xav_a64_w6_clo_call("xfn_w6a23", [[movz, 0, 4100, 0]]),
+            "unvalidated indirect call blr x16"
+        ]
+    ].
+
+%% Negative W6 fixtures (A7 closure provenance, part 2): the closure environment x9 and the runtime sinks that call a
+%% register-supplied closure or code address (rt_call_clo*, rt_b_funcall / rt_b_apply argv[0], rt_tail_guard x10,
+%% rt_alloc_clo code pointer).
+% local
+% -spec xav_a64_neg_w6_a7_cases_b() -> list().
+xav_a64_neg_w6_a7_cases_b() ->
+    [
+        [
+            "a64-neg-w6-a7-x9-env-blr",
+            true,
+            xav_a64_dump(
+                "xfn_w6b1",
+                [
+                    [lbl, "xfn_w6b1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    ['adr-lbl-add', 9, "xstr_7", 4],
+                    ['ldur-x', 16, 0, 4],
+                    [blr, 16],
+                    [lbl, ".Lx"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure call blr x16 without a guarded closure environment in x9"
+        ],
+        [
+            "a64-neg-w6-a7-x9-env-br",
+            true,
+            xav_a64_dump(
+                "xfn_w6b2",
+                [
+                    [lbl, "xfn_w6b2"],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    [movz, 9, 4, 0],
+                    ['ldur-x', 16, 0, 4],
+                    [br, 16],
+                    [lbl, ".Lx"],
+                    [ret]
+                ]
+            ),
+            "closure tail br x16 without a guarded closure environment in x9"
+        ],
+        [
+            "a64-neg-w6-a7-x9-env-clobbered",
+            true,
+            xav_a64_dump(
+                "xfn_w6b3",
+                [
+                    [lbl, "xfn_w6b3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", ".Lx"],
+                    ['mov-rr', 9, 0],
+                    ['add-i', 9, 9, 0],
+                    ['ldur-x', 16, 0, 4],
+                    [blr, 16],
+                    [lbl, ".Lx"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure call blr x16 without a guarded closure environment in x9"
+        ],
+        [
+            "a64-neg-w6-a7-call-clo-forged",
+            true,
+            xav_a64_dump(
+                "xfn_w6b4",
+                [
+                    [lbl, "xfn_w6b4"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [movz, 0, 4, 0],
+                    [movk, 0, 4096, 1],
+                    [movz, 1, 0, 0],
+                    [bl, "rt_call_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+        ],
+        [
+            "a64-neg-w6-a7-call-clo-data-label",
+            nil,
+            xav_a64_dump(
+                "xfn_w6b5",
+                [
+                    [lbl, "xfn_w6b5"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl-add', 0, "xstr_7", 4],
+                    [bl, "rt_call_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+        ],
+        [
+            "a64-neg-w6-a7-funcall-argv-forged",
+            true,
+            xav_a64_dump(
+                "xfn_w6b6",
+                [
+                    [lbl, "xfn_w6b6"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    [movz, 2, 4, 0],
+                    [movk, 2, 4096, 1],
+                    ['stur-x', 2, 29, -16],
+                    [movz, 0, 1, 0],
+                    ['sub-i', 1, 29, 16],
+                    [bl, "rt_b_funcall"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure dispatcher rt_b_funcall called with an unverified closure value in argv[0]"
+        ],
+        [
+            "a64-neg-w6-a7-apply-argv-unknown",
+            true,
+            xav_a64_dump(
+                "xfn_w6b7",
+                [
+                    [lbl, "xfn_w6b7"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [movz, 0, 2, 0],
+                    [bl, "rt_b_apply"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "closure dispatcher rt_b_apply called with an unverified closure value in argv[0]"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-int",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6b8", [[movz, 10, 4096, 0]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-cond",
+            true,
+            xav_a64_dump(
+                "xfn_w6b9",
+                [[lbl, "xfn_w6b9"], [movz, 10, 4096, 0], [movz, 11, 1, 0], [cbz, 0, "rt_tail_guard"], [ret]]
+            ),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-disp",
+            true,
+            xav_a64_w6_tail_guard(
+                "xfn_w6b10",
+                [['adr-lbl', 10, "rt_call_clo"], [movz, 0, 4, 0], [movk, 0, 4096, 1]]
+            ),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-trap",
+            nil,
+            xav_a64_w6_tail_guard("xfn_w6b11", [['adr-lbl', 10, "rt_unwind_return"]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-self",
+            nil,
+            xav_a64_w6_tail_guard("xfn_w6b12", [['adr-lbl', 10, "rt_tail_guard"]]),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-tail-guard-no-env",
+            true,
+            xav_a64_w6_tail_guard(
+                "xfn_w6b13",
+                [['and-bm', 17, 0, 0, 2], ['cmp-i', 17, 4], [bcond, "ne", "rt_err_notfn"], ['ldur-x', 10, 0, 4]]
+            ),
+            "rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w6-a7-alloc-clo-int",
+            true,
+            xav_a64_dump(
+                "xfn_w6b14",
+                [
+                    [lbl, "xfn_w6b14"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    [movz, 0, 4096, 0],
+                    [movz, 1, 1, 0],
+                    [movz, 2, 1, 0],
+                    [movz, 3, 7, 0],
+                    [bl, "rt_alloc_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        [
+            "a64-neg-w6-a7-alloc-clo-disp",
+            true,
+            xav_a64_dump(
+                "xfn_w6b15",
+                [
+                    [lbl, "xfn_w6b15"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl', 0, "rt_b_funcall"],
+                    [bl, "rt_alloc_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        [
+            "a64-neg-w6-a7-alloc-clo-data",
+            true,
+            xav_a64_dump(
+                "xfn_w6b16",
+                [
+                    [lbl, "xfn_w6b16"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl', 0, "xstr_7"],
+                    [bl, "rt_alloc_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ],
+        [
+            "a64-neg-w6-a7-alloc-clo-entry-plus",
+            true,
+            xav_a64_dump2(
+                "xfn_w6b17",
+                [
+                    [lbl, "xfn_w6b17"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl', 0, "xfn_w6sib"],
+                    ['add-i', 0, 0, 4],
+                    [bl, "rt_alloc_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "rt_alloc_clo code pointer x0 is not a verified function entry"
+        ]
+    ].
+
+%% Negative W6 fixtures (A6): unsaved writes of the callee-saved FP/SIMD registers d8..d15 (scalar, load, NEON lane and
+%% vector destinations), wrong-slot / partial / overwritten restores, and tail exits with a dirty register.
+% local
+% -spec xav_a64_neg_w6_a6_cases() -> list().
+xav_a64_neg_w6_a6_cases() ->
+    [
+        [
+            "a64-neg-w6-a6-fmov-dx-d8",
+            true,
+            xav_a64_dump("xfn_t", [[lbl, "xfn_t"], ['fmov-dx', 8, 0], [ret]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-fadd-d8",
+            true,
+            xav_a64_dump("xfn_t", [[lbl, "xfn_t"], ['fadd-d', 8, 0, 1], [ret]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-ldr-q8",
+            true,
+            xav_a64_dump("xfn_t", [[lbl, "xfn_t"], ['ldr-q', 8, 0, 0], [ret]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-movi0-d8",
+            true,
+            xav_a64_dump("xfn_t", [[lbl, "xfn_t"], ['v-movi0', 8], [ret]]),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-dup-elt-d15",
+            true,
+            xav_a64_dump("xfn_w6c5", [[lbl, "xfn_w6c5"], ['v-dup-elt', s4, 15, 0, 1], [ret]]),
+            "unrestored callee-saved register(s) mask=16384"
+        ],
+        [
+            "a64-neg-w6-a6-v-add-d9",
+            true,
+            xav_a64_dump("xfn_w6c6", [[lbl, "xfn_w6c6"], ['v-add', s4, 9, 0, 1], [ret]]),
+            "unrestored callee-saved register(s) mask=256"
+        ],
+        [
+            "a64-neg-w6-a6-scvtf-d12",
+            true,
+            xav_a64_dump("xfn_w6c7", [[lbl, "xfn_w6c7"], ['scvtf-dx', 12, 0], [ret]]),
+            "unrestored callee-saved register(s) mask=2048"
+        ],
+        [
+            "a64-neg-w6-a6-fmadd-d13",
+            true,
+            xav_a64_dump("xfn_w6c8", [[lbl, "xfn_w6c8"], ['fmadd-d', 13, 0, 1, 2], [ret]]),
+            "unrestored callee-saved register(s) mask=4096"
+        ],
+        [
+            "a64-neg-w6-a6-ldp-d-unsaved",
+            true,
+            xav_a64_dump(
+                "xfn_w6c9",
+                [
+                    [lbl, "xfn_w6c9"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['ldp-d-off', 10, 11, 29, -2],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=1536"
+        ],
+        [
+            "a64-neg-w6-a6-wrong-slot",
+            true,
+            xav_a64_dump(
+                "xfn_w6c10",
+                [
+                    [lbl, "xfn_w6c10"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-d', 8, 29, -16],
+                    ['fmov-dx', 8, 0],
+                    ['ldur-d', 8, 29, -8],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-partial-restore",
+            true,
+            xav_a64_dump(
+                "xfn_w6c11",
+                [
+                    [lbl, "xfn_w6c11"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-d', 8, 29, -16],
+                    ['fmov-dx', 8, 0],
+                    ['ldur-s', 8, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-save-overwritten",
+            true,
+            xav_a64_dump(
+                "xfn_w6c12",
+                [
+                    [lbl, "xfn_w6c12"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-d', 8, 29, -16],
+                    ['fmov-dx', 8, 0],
+                    ['stur-x', 0, 29, -16],
+                    ['ldur-d', 8, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-dirty-save",
+            true,
+            xav_a64_dump(
+                "xfn_w6c13",
+                [
+                    [lbl, "xfn_w6c13"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['fmov-dx', 8, 0],
+                    ['stur-d', 8, 29, -16],
+                    ['ldur-d', 8, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-gpr-restore-keeps-fp",
+            true,
+            xav_a64_dump(
+                "xfn_w6c14",
+                [
+                    [lbl, "xfn_w6c14"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-x', 19, 29, -16],
+                    [movz, 19, 1, 0],
+                    ['fmov-dx', 8, 0],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-q-save-clobbered",
+            true,
+            xav_a64_dump(
+                "xfn_w6c15",
+                [
+                    [lbl, "xfn_w6c15"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    ['stur-q', 8, 29, -32],
+                    ['v-add', s4, 8, 0, 1],
+                    ['stur-x', 0, 29, -32],
+                    ['ldur-q', 8, 29, -32],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-tail-dirty",
+            nil,
+            xav_a64_dump("xfn_w6c16", [[lbl, "xfn_w6c16"], ['fmov-dd', 8, 0], [b, "xfn_other"]]),
+            "tail branch to xfn_other with unrestored callee-saved register(s) mask=128"
+        ],
+        [
+            "a64-neg-w6-a6-cond-tail-dirty",
+            nil,
+            xav_a64_dump(
+                "xfn_w6c17",
+                [[lbl, "xfn_w6c17"], ['fsqrt-d', 14, 0], [cbz, 0, "xfn_other"], ['fmov-dd', 14, 0], [ret]]
+            ),
+            "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192"
+        ]
+    ].
+
+%% Negative W6 fixtures (A8 fused unwind tail, bonus red team): the fused `ldp-off 29 16 9 1` tail needs a verified
+%% catch top, runtime cells and code labels are not loadable by `adr-ldr-x`, and nothing may be stored through a static
+%% label address (jump tables, static closures, code and literals live in the writable image).
+% local
+% -spec xav_a64_neg_w6_b_cases() -> list().
+xav_a64_neg_w6_b_cases() ->
+    [
+        [
+            "a64-neg-w6-a8-fused-tail-unverified",
+            true,
+            xav_a64_dump(
+                "xfn_w6d1",
+                [[lbl, "xfn_w6d1"], ['ldp-off', 29, 16, 9, 1], ['mov-rr', 31, 16], ['ldr-x', 16, 9, 24], [br, 16]]
+            ),
+            "catch unwind tail without verified non-null catch-top in x9"
+        ],
+        [
+            "a64-neg-w6-a8-fused-not-tail",
+            true,
+            xav_a64_dump(
+                "xfn_w6d2",
+                [
+                    [lbl, "xfn_w6d2"],
+                    ['ldr-x', 9, 28, 208],
+                    [cbz, 9, "rt_unwind_return"],
+                    ['ldp-off', 29, 16, 9, 1],
+                    ['mov-rr', 31, 16],
+                    [ret]
+                ]
+            ),
+            "corrupted frame pointer x29"
+        ],
+        [
+            "a64-neg-w6-adr-ldr-main-tc",
+            true,
+            xav_a64_dump(
+                "xfn_w6d3",
+                [[lbl, "xfn_w6d3"], ['adr-ldr-x', 0, "rt_sa_main_tc"], ['str-x', 1, 0, 504], [ret]]
+            ),
+            "forbidden adr-ldr-x of runtime cell: rt_sa_main_tc"
+        ],
+        [
+            "a64-neg-w6-adr-lbl-main-tc",
+            nil,
+            xav_a64_dump(
+                "xfn_w6d4",
+                [
+                    [lbl, "xfn_w6d4"],
+                    ['adr-lbl', 0, "rt_sa_main_tc"],
+                    ['ldr-x', 0, 0, 0],
+                    ['str-x', 1, 0, 504],
+                    [ret]
+                ]
+            ),
+            "forbidden adr-lbl of runtime data or internal label: rt_sa_main_tc"
+        ],
+        [
+            "a64-neg-w6-adr-lbl-rt-internal",
+            nil,
+            xav_a64_dump("xfn_w6d5", [[lbl, "xfn_w6d5"], ['adr-lbl', 0, "rt_gc_run"], [ret]]),
+            "forbidden adr-lbl of runtime data or internal label: rt_gc_run"
+        ],
+        [
+            "a64-neg-w6-adr-ldr-jtbl",
+            nil,
+            xav_a64_dump("xfn_w6d6", [[lbl, "xfn_w6d6"], ['adr-ldr-x', 0, "xjtbl_w6"], [ret]]),
+            "forbidden adr-ldr-x of code or jump-table label: xjtbl_w6"
+        ],
+        [
+            "a64-neg-w6-adr-ldr-fn-entry",
+            nil,
+            xav_a64_dump("xfn_w6d7", [[lbl, "xfn_w6d7"], ['adr-ldr-x', 0, "xfn_w6d7"], [ret]]),
+            "forbidden adr-ldr-x of code or jump-table label: xfn_w6d7"
+        ],
+        [
+            "a64-neg-w6-adr-ldr-local",
+            nil,
+            xav_a64_dump("xfn_w6d8", [[lbl, "xfn_w6d8"], ['adr-ldr-x', 0, ".Lx"], [lbl, ".Lx"], [ret]]),
+            "forbidden adr-ldr-x of code or jump-table label: .Lx"
+        ],
+        [
+            "a64-neg-w6-jtbl-overwrite",
+            true,
+            xav_a64_jtbl_dump(
+                "xfn_w6d9",
+                [
+                    [lbl, "xfn_w6d9"],
+                    ['adr-lbl', 1, "xjtbl_w6d9"],
+                    [movz, 2, 4096, 0],
+                    ['str-x', 2, 1, 0],
+                    [movz, 0, 0, 0],
+                    ['adr-lbl', 16, "xjtbl_w6d9"],
+                    ['ldr-rx', 16, 16, 0, 1],
+                    [br, 16],
+                    [lbl, "xjta_w6d9"],
+                    [ret]
+                ],
+                [["xjtbl_w6d9", "xjta_w6d9"]]
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-w6-static-clo-overwrite",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6d10",
+                [
+                    ['adr-lbl', 1, "xclo_w6"],
+                    [movz, 2, 4096, 0],
+                    ['str-x', 2, 1, 8],
+                    ['adr-lbl-add', 0, "xclo_w6", 4]
+                ]
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-w6-code-overwrite",
+            true,
+            xav_a64_dump(
+                "xfn_w6d11",
+                [[lbl, "xfn_w6d11"], ['adr-lbl', 0, "xfn_w6d11"], ['str-x', 1, 0, 0], [ret]]
+            ),
+            "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-w6-static-derived-store",
+            true,
+            xav_a64_dump(
+                "xfn_w6d12",
+                [
+                    [lbl, "xfn_w6d12"],
+                    ['adr-lbl-add', 1, "xclo_w6", 4],
+                    ['add-i', 2, 1, 4],
+                    ['stp-off', 3, 4, 2, 0],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-literal-store",
+            true,
+            xav_a64_dump(
+                "xfn_w6d13",
+                [[lbl, "xfn_w6d13"], ['adr-lbl-add', 1, "xstr_7", 2], ['str-b', 0, 1, 14], [ret]]
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-w6-static-atomic",
+            true,
+            xav_a64_dump(
+                "xfn_w6d14",
+                [[lbl, "xfn_w6d14"], ['adr-lbl', 2, "xjtbl_w6"], ['ldaddal-x', 0, 1, 2], [ret]]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-static-loaded-base",
+            true,
+            xav_a64_dump(
+                "xfn_w6d15",
+                [[lbl, "xfn_w6d15"], ['adr-lbl', 1, "xjtbl_w6"], ['ldr-x', 2, 1, 0], ['str-x', 0, 2, 0], [ret]]
+            ),
+            "forbidden store through static code/data label address x2"
+        ]
+    ].
+
+%% Build a real-shaped catch function: a 144-byte frame saving x19..x25 and d8..d15, the compiler catch-enter sequence
+%% installing handler `.Lh`, the protected code `mid`, the record pop, and a handler running `hnd` before restoring every
+%% callee-saved register and joining the epilogue.
+% local
+% -spec xav_a64_w6_catch_fn(string(), list(), list()) -> list().
+xav_a64_w6_catch_fn(Fname, Mid, Hnd) ->
+    xav_a64_dump(
+        Fname,
+        ([[lbl, Fname]] ++ ([
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 144],
+            ['stp-off', 20, 19, 29, -3],
+            ['stp-off', 22, 21, 29, -5],
+            ['stp-off', 24, 23, 29, -7],
+            ['stur-x', 25, 29, -72],
+            ['stp-d-off', 9, 8, 29, -11],
+            ['stp-d-off', 11, 10, 29, -13],
+            ['stp-d-off', 13, 12, 29, -15],
+            ['stp-d-off', 15, 14, 29, -17],
+            ['ldr-x', 1, 28, 208],
+            [cbz, 1, ".Li"],
+            ['add-i', 2, 1, 32],
+            ['add-i12', 0, 28, 15],
+            ['add-i', 0, 0, 1952],
+            ['cmp-r', 2, 0],
+            [bcond, "cs", ".Lf"],
+            [b, ".Lg"],
+            [lbl, ".Li"],
+            ['add-i12', 2, 28, 2],
+            ['add-i', 2, 2, 512],
+            [lbl, ".Lg"],
+            ['stp-off', 1, 29, 2, 0],
+            ['mov-rr', 0, 31],
+            ['str-x', 0, 2, 16],
+            ['adr-lbl', 0, ".Lh"],
+            ['str-x', 0, 2, 24],
+            ['str-x', 2, 28, 208]
+        ] ++ (Mid ++ ([['ldr-x', 16, 28, 208], ['ldr-x', 16, 16, 0], ['str-x', 16, 28, 208], [b, ".Lj"], [lbl, ".Lh"]] ++ (Hnd ++ [
+            ['ldp-off', 20, 19, 29, -3],
+            ['ldp-off', 22, 21, 29, -5],
+            ['ldp-off', 24, 23, 29, -7],
+            ['ldur-x', 25, 29, -72],
+            ['ldp-d-off', 9, 8, 29, -11],
+            ['ldp-d-off', 11, 10, 29, -13],
+            ['ldp-d-off', 13, 12, 29, -15],
+            ['ldp-d-off', 15, 14, 29, -17],
+            [lbl, ".Lj"],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret],
+            [lbl, ".Lf"],
+            [bl, "rt_err_catch_depth"],
+            [brk, 0]
+        ])))))
+    ).
+
+%% Build a small framed function that installs a catch record with handler `.Lh` and then runs `tail-insts`.
+% local
+% -spec xav_a64_w6_install_then(string(), list()) -> list().
+xav_a64_w6_install_then(Fname, TailInsts) ->
+    xav_a64_dump(
+        Fname,
+        ([[lbl, Fname]] ++ ([
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 16],
+            ['ldr-x', 1, 28, 208],
+            ['add-i', 2, 1, 32],
+            ['add-i12', 0, 28, 15],
+            ['add-i', 0, 0, 1952],
+            ['cmp-r', 2, 0],
+            [bcond, "cs", ".Lh"],
+            ['stp-off', 1, 29, 2, 0],
+            ['mov-rr', 0, 31],
+            ['str-x', 0, 2, 16],
+            ['adr-lbl', 0, ".Lh"],
+            ['str-x', 0, 2, 24],
+            ['str-x', 2, 28, 208]
+        ] ++ (TailInsts ++ [[lbl, ".Lh"], ['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]])))
+    ).
+
+%% Negative W6 fixtures (catch handlers, bonus red team): a handler block entered only by the unwinder is verified with
+%% the unwind-entry state, record fields change only through the exact catch-enter sequence, an installed record pins
+%% the frame (no ret, tail exit or inline unwind tail), and every potential throw needs a known handler stack.
+% local
+% -spec xav_a64_neg_w6_catch_cases() -> list().
+xav_a64_neg_w6_catch_cases() ->
+    [
+        [
+            "a64-neg-w6-handler-x18",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e1", [[bl, "rt_b_car"]], [[movz, 18, 0, 0]]),
+            "forbidden write to platform register x18"
+        ],
+        [
+            "a64-neg-w6-handler-private-tc",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e2", [[bl, "rt_b_car"]], [['str-x', 0, 28, 504]]),
+            "forbidden write to private TC slot [x28 + 504]"
+        ],
+        [
+            "a64-neg-w6-handler-below-sp",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e3", [[bl, "rt_b_car"]], [['stur-x', 0, 31, -16]]),
+            "write below stack pointer sp"
+        ],
+        [
+            "a64-neg-w6-handler-save-overwritten",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e4", [['stur-x', 0, 29, -16], [bl, "rt_b_car"]], nil),
+            "ret with unrestored callee-saved register(s) mask=1"
+        ],
+        [
+            "a64-neg-w6-handler-rewritten",
+            true,
+            xav_a64_w6_catch_fn(
+                "xfn_w6e5",
+                [
+                    ['add-i12', 3, 28, 2],
+                    ['add-i', 3, 3, 512],
+                    ['adr-lbl', 0, ".Lj"],
+                    ['str-x', 0, 3, 24],
+                    [bl, "rt_b_car"]
+                ],
+                nil
+            ),
+            "catch record field store outside the verified catch-enter sequence"
+        ],
+        [
+            "a64-neg-w6-record-sp-rewritten",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6e6", [['sub-i', 0, 31, 16], ['str-x', 0, 2, 16], [bl, "rt_b_car"]], nil),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-w6-throw-above-record-sp",
+            true,
+            xav_a64_w6_catch_fn(
+                "xfn_w6e7",
+                [['add-i', 31, 31, 16], [bl, "rt_b_car"], ['sub-i', 31, 31, 16]],
+                nil
+            ),
+            "potential throw outside the frame of its installed catch record"
+        ],
+        [
+            "a64-neg-w6-handler-stack-unknown",
+            true,
+            xav_a64_w6_catch_fn(
+                "xfn_w6e8",
+                [['ldr-x', 5, 28, 208], ['str-x', 5, 28, 208], [bl, "rt_b_car"]],
+                nil
+            ),
+            "potential throw with an unknown catch handler stack"
+        ],
+        [
+            "a64-neg-w6-ret-record-installed",
+            true,
+            xav_a64_w6_install_then("xfn_w6e9", [['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]]),
+            "ret with own catch record still installed"
+        ],
+        [
+            "a64-neg-w6-tail-record-installed",
+            nil,
+            xav_a64_w6_install_then(
+                "xfn_w6e10",
+                [['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [b, "xfn_other"]]
+            ),
+            "tail branch to xfn_other with own catch record still installed"
+        ],
+        [
+            "a64-neg-w6-unwind-tail-record-installed",
+            true,
+            xav_a64_w6_install_then(
+                "xfn_w6e11",
+                [
+                    ['ldr-x', 9, 28, 208],
+                    [cbz, 9, "rt_unwind_return"],
+                    ['ldr-x', 29, 9, 8],
+                    ['ldr-x', 16, 9, 16],
+                    ['mov-rr', 31, 16],
+                    ['ldr-x', 16, 9, 24],
+                    [br, 16]
+                ]
+            ),
+            "catch unwind tail with own catch record still installed"
+        ],
+        [
+            "a64-neg-w6-handler-stack-merge",
+            true,
+            xav_a64_w6_install_then(
+                "xfn_w6e12",
+                [
+                    [cbz, 3, ".Lm"],
+                    ['ldr-x', 16, 28, 208],
+                    ['ldr-x', 16, 16, 0],
+                    ['str-x', 16, 28, 208],
+                    [lbl, ".Lm"],
+                    [nop]
+                ]
+            ),
+            "catch handler stack mismatch at CFG merge"
+        ],
+        [
+            "a64-neg-w6-catch-enter-reordered",
+            true,
+            xav_a64_dump(
+                "xfn_w6e13",
+                [
+                    [lbl, "xfn_w6e13"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['ldr-x', 1, 28, 208],
+                    ['add-i', 2, 1, 32],
+                    ['add-i12', 0, 28, 15],
+                    ['add-i', 0, 0, 1952],
+                    ['cmp-r', 2, 0],
+                    [bcond, "cs", ".Lh"],
+                    ['stp-off', 1, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['adr-lbl', 3, ".Lh"],
+                    ['str-x', 0, 2, 16],
+                    ['str-x', 3, 2, 24],
+                    ['str-x', 2, 28, 208],
+                    [lbl, ".Lh"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "catch record field store outside the verified catch-enter sequence"
+        ],
+        [
+            "a64-neg-w6-catch-enter-frameless",
+            true,
+            xav_a64_dump(
+                "xfn_w6e14",
+                [
+                    [lbl, "xfn_w6e14"],
+                    ['ldr-x', 1, 28, 208],
+                    ['add-i', 2, 1, 32],
+                    ['add-i12', 0, 28, 15],
+                    ['add-i', 0, 0, 1952],
+                    ['cmp-r', 2, 0],
+                    [bcond, "cs", ".Lh"],
+                    ['stp-off', 1, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 2, 16],
+                    ['adr-lbl', 0, ".Lh"],
+                    ['str-x', 0, 2, 24],
+                    ['str-x', 2, 28, 208],
+                    ['ldr-x', 16, 28, 208],
+                    ['ldr-x', 16, 16, 0],
+                    ['str-x', 16, 28, 208],
+                    [lbl, ".Lh"],
+                    [ret]
+                ]
+            ),
+            "catch record installed outside an active x29 frame"
+        ]
+    ].
+
+%% Build a framed function (32-byte locals) running `body`; used by the review fixtures.
+% local
+% -spec xav_a64_w6_framed(string(), list()) -> list().
+xav_a64_w6_framed(Fname, Body) ->
+    xav_a64_dump(
+        Fname,
+        ([[lbl, Fname], ['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31], ['sub-i', 31, 31, 32]] ++ (Body ++ [['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]]))
+    ).
+
+%% Negative W6 fixtures (independent review of the W6 hardening): register-offset index operands, static-address taint
+%% laundered through stack/TC words or FP registers, and catch records re-installed while live or built from a stale top.
+% local
+% -spec xav_a64_neg_w6_review_cases() -> list().
+xav_a64_neg_w6_review_cases() ->
+    [
+        [
+            "a64-neg-w6-rv-ldr-rx-frame-index",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6f1",
+                [
+                    [movz, 2, 4, 0],
+                    [movk, 2, 4096, 1],
+                    ['stur-x', 2, 29, -16],
+                    [movz, 1, 65520, 0],
+                    [movk, 1, 65535, 1],
+                    [movk, 1, 65535, 2],
+                    [movk, 1, 65535, 3],
+                    ['ldr-rx', 0, 1, 29, 0]
+                ]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-rv-ldr-rx-tc-index",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6f2",
+                [
+                    [movz, 2, 4, 0],
+                    [movk, 2, 4096, 1],
+                    ['str-x', 2, 28, 512],
+                    [movz, 1, 512, 0],
+                    ['ldr-rx', 0, 1, 28, 0]
+                ]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-rv-ldr-rx-static-index",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6f3",
+                [['adr-lbl-add', 1, "xstr_7", 2], [movz, 2, 6, 0], ['ldr-rx', 0, 2, 1, 0]]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-rv-str-rx-frame-index",
+            true,
+            xav_a64_w6_framed("xfn_w6f4", [[movz, 1, 40, 0], ['str-rx', 0, 1, 29, 0]]),
+            "forbidden indexed store with frame/stack/TC index x29"
+        ],
+        [
+            "a64-neg-w6-rv-str-rx-tc-index",
+            true,
+            xav_a64_dump("xfn_w6f5", [[lbl, "xfn_w6f5"], [movz, 1, 504, 0], ['str-rx', 0, 1, 28, 0], [ret]]),
+            "forbidden indexed store with frame/stack/TC index x28"
+        ],
+        [
+            "a64-neg-w6-rv-str-rx-stack-index",
+            true,
+            xav_a64_w6_framed("xfn_w6f6", [['mov-rr', 2, 31], [movz, 1, 48, 0], ['str-rw', 0, 1, 2, 0]]),
+            "forbidden indexed store with frame/stack/TC index x2"
+        ],
+        [
+            "a64-neg-w6-rv-str-rx-static-index",
+            true,
+            xav_a64_dump(
+                "xfn_w6f7",
+                [[lbl, "xfn_w6f7"], ['adr-lbl', 1, "xjtbl_w6"], [movz, 2, 0, 0], ['str-rx', 0, 2, 1, 0], [ret]]
+            ),
+            "forbidden store through static code/data label address x1"
+        ],
+        [
+            "a64-neg-w6-rv-sa-stack-spill",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f8",
+                [['adr-lbl', 1, "xjtbl_w6"], ['stur-x', 1, 29, -16], ['ldur-x', 2, 29, -16], ['str-x', 0, 2, 0]]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-tc-spill",
+            true,
+            xav_a64_dump(
+                "xfn_w6f9",
+                [
+                    [lbl, "xfn_w6f9"],
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['str-x', 1, 28, 512],
+                    ['ldr-x', 2, 28, 512],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-partial-spill",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f10",
+                [
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['stur-x', 1, 29, -16],
+                    ['stur-w', 3, 29, -16],
+                    ['ldur-x', 2, 29, -16],
+                    ['str-x', 0, 2, 0]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-below-sp",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f11",
+                [['stp-pre', 3, 4, 31, -2], ['ldp-post', 3, 4, 31, 2], ['ldur-x', 2, 31, -16], ['str-x', 0, 2, 0]]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-fmov",
+            true,
+            xav_a64_dump(
+                "xfn_w6f12",
+                [
+                    [lbl, "xfn_w6f12"],
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['fmov-dx', 0, 1],
+                    ['fmov-xd', 2, 0],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-scvtf",
+            true,
+            xav_a64_dump(
+                "xfn_w6f13",
+                [
+                    [lbl, "xfn_w6f13"],
+                    ['adr-lbl', 1, "xclo_w6"],
+                    ['scvtf-dx', 0, 1],
+                    ['fadd-d', 3, 0, 4],
+                    ['fcvtzs-xd', 2, 3],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-fp-reload",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f14",
+                [
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['stur-x', 1, 29, -16],
+                    ['ldur-d', 0, 29, -16],
+                    ['fmov-xd', 2, 0],
+                    ['str-x', 0, 2, 0]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-fp-spill",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f21",
+                [
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['fmov-dx', 0, 1],
+                    ['stur-d', 0, 29, -16],
+                    ['ldur-x', 2, 29, -16],
+                    ['str-x', 0, 2, 0]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-neon-lane",
+            true,
+            xav_a64_dump(
+                "xfn_w6f22",
+                [
+                    [lbl, "xfn_w6f22"],
+                    ['adr-lbl', 1, "xjtbl_w6"],
+                    ['v-dup-gpr', d2, 0, 1],
+                    ['v-umov-d', 2, 0, 1],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-w6-rv-sa-spill-static-load",
+            true,
+            xav_a64_w6_clo_call(
+                "xfn_w6f15",
+                [
+                    ['adr-lbl-add', 1, "xstr_7", 2],
+                    ['stur-x', 1, 29, -16],
+                    ['ldur-x', 2, 29, -16],
+                    ['ldur-x', 0, 2, 6]
+                ]
+            ),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-w6-rv-reinstall-initial-frame",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f16",
+                [
+                    ['ldr-x', 1, 28, 208],
+                    [cbz, 1, ".Li"],
+                    [b, ".Lo"],
+                    [lbl, ".Li"],
+                    ['add-i12', 2, 28, 2],
+                    ['add-i', 2, 2, 512],
+                    ['stp-off', 1, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 2, 16],
+                    ['adr-lbl', 0, ".Lo"],
+                    ['str-x', 0, 2, 24],
+                    ['str-x', 2, 28, 208],
+                    ['ldr-x', 5, 28, 208],
+                    ['add-i12', 3, 28, 2],
+                    ['add-i', 3, 3, 512],
+                    ['stp-off', 5, 29, 3, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 3, 16],
+                    ['adr-lbl', 0, ".Lo"],
+                    ['str-x', 0, 3, 24],
+                    ['str-x', 3, 28, 208],
+                    [lbl, ".Lo"]
+                ]
+            ),
+            "TC initial catch frame installed while the catch top may be non-null"
+        ],
+        [
+            "a64-neg-w6-rv-reinstall-record",
+            true,
+            xav_a64_w6_install_then(
+                "xfn_w6f17",
+                [
+                    ['ldr-x', 5, 28, 208],
+                    ['stp-off', 5, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 2, 16],
+                    ['adr-lbl', 0, ".Lh"],
+                    ['str-x', 0, 2, 24],
+                    ['str-x', 2, 28, 208]
+                ]
+            ),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-w6-rv-record-stale-top",
+            true,
+            xav_a64_w6_install_then(
+                "xfn_w6f18",
+                [
+                    ['add-i', 3, 1, 32],
+                    [movz, 12, 63392, 0],
+                    ['add-r', 11, 28, 12],
+                    ['cmp-r', 3, 11],
+                    [bcond, "cs", "rt_err_catch_depth"],
+                    ['stp-off', 1, 29, 3, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 3, 16],
+                    ['adr-lbl', 0, ".Lh"],
+                    ['str-x', 0, 3, 24],
+                    ['str-x', 3, 28, 208]
+                ]
+            ),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-w6-rv-record-from-link",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f19",
+                [
+                    ['ldr-x', 1, 28, 208],
+                    ['ldr-x', 4, 1, 0],
+                    ['add-i', 2, 4, 32],
+                    [movz, 12, 63392, 0],
+                    ['add-r', 11, 28, 12],
+                    ['cmp-r', 2, 11],
+                    [bcond, "cs", ".Lo"],
+                    ['stp-off', 1, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 2, 16],
+                    ['adr-lbl', 0, ".Lo"],
+                    ['str-x', 0, 2, 24],
+                    ['str-x', 2, 28, 208],
+                    [lbl, ".Lo"]
+                ]
+            ),
+            "forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-w6-rv-initial-frame-after-call",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6f20",
+                [
+                    ['ldr-x', 1, 28, 208],
+                    [cbz, 1, ".Li"],
+                    [b, ".Lo"],
+                    [lbl, ".Li"],
+                    [bl, "rt_b_car"],
+                    ['ldr-x', 1, 28, 208],
+                    ['add-i12', 2, 28, 2],
+                    ['add-i', 2, 2, 512],
+                    ['stp-off', 1, 29, 2, 0],
+                    ['mov-rr', 0, 31],
+                    ['str-x', 0, 2, 16],
+                    ['adr-lbl', 0, ".Lo"],
+                    ['str-x', 0, 2, 24],
+                    ['str-x', 2, 28, 208],
+                    [lbl, ".Lo"]
+                ]
+            ),
+            "TC initial catch frame installed while the catch top may be non-null"
+        ],
+        [
+            "a64-neg-w6-rv-unwind-sa-gpr",
+            true,
+            xav_a64_w6_catch_fn(
+                "xfn_w6f21",
+                [['adr-lbl', 19, "xjtbl_w6"], [movz, 0, 0, 0], ['mov-rr', 1, 31], [bl, "rt_b_error"]],
+                [['str-x', 0, 19, 0]]
+            ),
+            "forbidden store through static code/data label address x19"
+        ],
+        [
+            "a64-neg-w6-rv-unwind-sa-fp",
+            true,
+            xav_a64_w6_catch_fn(
+                "xfn_w6f22",
+                [
+                    ['adr-lbl', 0, "xjtbl_w6"],
+                    ['fmov-dx', 8, 0],
+                    [movz, 0, 0, 0],
+                    ['mov-rr', 1, 31],
+                    [bl, "rt_b_error"]
+                ],
+                [['fmov-xd', 1, 8], ['str-x', 0, 1, 0]]
+            ),
+            "forbidden store through static code/data label address x1"
+        ]
+    ].
+
+%% Positive W6 fixtures: real closure provenance shapes (spill/reload across a call, static closure, csel with nil,
+%% TC extra argument, verified rt_tail_guard / rt_alloc_clo / rt_b_funcall uses), d8..d15 save/restore, and the
+%% fused multi-value catch-return unwind tail (A8).
+% local
+% -spec xav_a64_w6_pos_cases() -> list().
+xav_a64_w6_pos_cases() ->
+    [
+        [
+            "a64-pos-w6-a7-spill-reload",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p1", [['stur-x', 0, 29, -16], [bl, "rt_b_cons"], ['ldur-x', 0, 29, -16]])
+        ],
+        [
+            "a64-pos-w6-a7-static-clo",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p2", [['adr-lbl-add', 0, "xclo_w6", 4]])
+        ],
+        [
+            "a64-pos-w6-a7-csel-nil",
+            true,
+            xav_a64_w6_clo_call("xfn_w6p3", [[movz, 16, 7, 0], [csel, 0, 0, 16, "gt"]])
+        ],
+        ["a64-pos-w6-a7-tc-extra-arg", true, xav_a64_w6_clo_call("xfn_w6p4", [['ldr-x', 0, 28, 512]])],
+        ["a64-pos-w6-a7-call-result", true, xav_a64_w6_clo_call("xfn_w6p5", [[bl, "rt_b_car"]])],
+        [
+            "a64-pos-w6-a7-tail-guard-entry",
+            true,
+            xav_a64_w6_tail_guard("xfn_w6p6", [['adr-lbl', 10, "xfn_w6sib"]])
+        ],
+        [
+            "a64-pos-w6-a7-tail-guard-clo",
+            true,
+            xav_a64_w6_tail_guard(
+                "xfn_w6p7",
+                [
+                    ['and-bm', 17, 0, 0, 2],
+                    ['cmp-i', 17, 4],
+                    [bcond, "ne", "rt_err_notfn"],
+                    ['mov-rr', 9, 0],
+                    ['ldur-x', 10, 9, 4]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-a7-alloc-clo",
+            true,
+            xav_a64_dump2(
+                "xfn_w6p8",
+                [
+                    [lbl, "xfn_w6p8"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['adr-lbl', 0, "xfn_w6sib"],
+                    [movz, 1, 1, 0],
+                    [movz, 2, 1, 0],
+                    [movz, 3, 7, 0],
+                    [bl, "rt_alloc_clo"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-a7-funcall-argv",
+            true,
+            xav_a64_dump(
+                "xfn_w6p9",
+                [
+                    [lbl, "xfn_w6p9"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stur-x', 0, 29, -16],
+                    [movz, 0, 1, 0],
+                    ['sub-i', 1, 29, 16],
+                    [bl, "rt_b_funcall"],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-a6-pair-save-restore",
+            true,
+            xav_a64_dump(
+                "xfn_w6p10",
+                [
+                    [lbl, "xfn_w6p10"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['stp-d-off', 9, 8, 29, -2],
+                    ['fmov-dx', 8, 0],
+                    ['fadd-d', 9, 8, 8],
+                    [bl, "rt_b_cons"],
+                    ['ldp-d-off', 9, 8, 29, -2],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-a6-q-save-restore",
+            true,
+            xav_a64_dump(
+                "xfn_w6p11",
+                [
+                    [lbl, "xfn_w6p11"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 16],
+                    ['str-q', 8, 31, 0],
+                    ['v-add', s4, 8, 0, 1],
+                    ['v-dup-elt', s4, 8, 8, 0],
+                    ['ldr-q', 8, 31, 0],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-rv-literal-spill-across-call",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6p15",
+                [
+                    ['adr-lbl-add', 0, "xstr_7", 2],
+                    ['stur-x', 0, 29, -16],
+                    [bl, "rt_b_car"],
+                    ['ldur-x', 0, 29, -16],
+                    [bl, "rt_b_cons"]
+                ]
+            )
+        ],
+        ["a64-pos-w6-rv-ldr-rx-heap", true, xav_a64_w6_clo_call("xfn_w6p16", [['ldr-rx', 0, 1, 2, 1]])],
+        [
+            "a64-pos-w6-rv-static-f64-scvtf",
+            true,
+            xav_a64_w6_framed(
+                "xfn_w6p18",
+                [
+                    ['adr-lbl-add', 0, "xba_df64_1", 5],
+                    ['tst-bm', 0, 0, 2],
+                    [bcond, "ne", ".Lz"],
+                    [sbfm, 0, 0, 3, 63],
+                    ['scvtf-dx', 0, 0],
+                    ['fmov-dd', 1, 0],
+                    [lbl, ".Lz"]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-rv-str-rx-heap",
+            true,
+            xav_a64_dump("xfn_w6p17", [[lbl, "xfn_w6p17"], ['str-rx', 3, 1, 2, 1], [ret]])
+        ],
+        ["a64-pos-w6-catch-fn-call", true, xav_a64_w6_catch_fn("xfn_w6p13", [[bl, "rt_b_car"]], nil)],
+        [
+            "a64-pos-w6-catch-fn-throw",
+            true,
+            xav_a64_w6_catch_fn("xfn_w6p14", [[movz, 0, 0, 0], ['mov-rr', 1, 31], [bl, "rt_b_error"]], nil)
+        ],
+        [
+            "a64-pos-w6-a8-fused-mv-catch-ret",
+            true,
+            xav_a64_dump(
+                "xfn_w6p12",
+                [
+                    [lbl, "xfn_w6p12"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['ldr-x', 9, 28, 208],
+                    [cbz, 9, "rt_unwind_return"],
+                    [movz, 16, 2, 0],
+                    ['str-x', 16, 28, 216],
+                    ['ldr-x', 16, 9, 8],
+                    ['str-x', 16, 28, 224],
+                    ['ldr-x', 16, 9, 0],
+                    ['str-x', 16, 28, 208],
+                    ['ldp-off', 29, 16, 9, 1],
+                    ['mov-rr', 31, 16],
+                    ['ldr-x', 16, 9, 24],
+                    [br, 16]
+                ]
+            )
+        ]
+    ].
+
 %% Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 % local
 % -spec xav_a64_run_pos_loop(list(), list(), list(), integer()) -> {boolean(), integer(), string() | nil}.
@@ -1865,14 +3606,15 @@ xav_a64_run_real_dumps(Comp, Td, RtA, RtB, Verbose) ->
         end
     end.
 
-%% Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
+%% Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
 %% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 % !caps: (!fs !exec !try)
 % -spec xav_run_a64_selftest(string(), string(), list(), any()) -> list().
 xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
-    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ xav_a64_neg_b4_cases_b())))))),
-    {values, Okp, Np, Errp} = xav_a64_run_pos_loop((xav_a64_pos_cases() ++ xav_a64_b4_pos_cases()), RtA, RtB, 0),
+    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ xav_a64_neg_w6_review_cases())))))))))))),
+    Poss = (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ xav_a64_w6_pos_cases())),
+    {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of
         true -> al_vec([nil, 0, Np, nil, Errp]);
         false ->
