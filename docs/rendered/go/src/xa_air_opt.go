@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -816,7 +816,46 @@ func xaAirOptSubstInstsIfChanged(insts []any, i int64, n int64, subst any) any {
 	}
 }
 
-// Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector.
+// True when some block parameter carries a `len-of` fact naming a substituted value.
+func xaAirOptSubstParamsNeedP(ps any, subst any) any {
+	if (ps == nil) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		pairp(alTail(alTail(alHead(ps)))) &&
+		alTruthy(xaAirOptSubstFactsNeedP(nth(2, alHead(ps)), subst))) {
+		return true
+	} else {
+		return xaAirOptSubstParamsNeedP(alTail(ps), subst)
+	}
+}
+
+// Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+// eliminated or renamed referent never leaves a dangling parameter fact.
+func xaAirOptSubstParams(ps any, subst any) any {
+	if (!(alTruthy(xaAirOptSubstParamsNeedP(ps, subst)))) {
+		return ps
+	} else {
+		return xaAirOptSubstParamsLoop(ps, subst, nil)
+	}
+}
+
+// Tail-recursive list loop backing xa-air-opt-subst-params.
+func xaAirOptSubstParamsLoop(ps any, subst any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xaAirOptSubstParamsLoop(
+			alTail(ps),
+			subst,
+			alCons(func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return []any{nth(0, p), nth(1, p), xaAirOptSubstFacts(nth(2, p), subst, nil)} }; return p }(), acc),
+		)
+	}
+}
+
+// Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+// fact in a block vector.
 func xaAirOptApplySubstBlks(blocks any, b any, nb any, subst any, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -832,14 +871,16 @@ func xaAirOptApplySubstBlks(blocks any, b any, nb any, subst any, acc any) any {
 		bf := func() any { if pairp(be) { return alTail(be) }; return nil }()
 		ninsts := xaAirOptSubstInstsIfChanged(insts, 0, alLen(insts), subst)
 		nterm := xaAirOptSubstTerm(term, subst)
+		params := func() any { if pairp(bc) { return alHead(bc) }; return nil }()
+		nparams := xaAirOptSubstParams(params, subst)
 		nblk := func() any {
-			if (alEq(ninsts, insts) && alEq(nterm, term)) {
+			if (alEq(ninsts, insts) && alEq(nterm, term) && alEq(nparams, params)) {
 				return blk
 			} else {
 				return xaAirMkBlk(
 					func() any { if pairp(ba) { return alHead(ba) }; return nil }(),
 					func() any { if pairp(bb) { return alHead(bb) }; return nil }(),
-					func() any { if pairp(bc) { return alHead(bc) }; return nil }(),
+					nparams,
 					ninsts,
 					nterm,
 					func() any { if pairp(bf) { return alHead(bf) }; return nil }(),
