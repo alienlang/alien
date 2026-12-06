@@ -1,0 +1,105 @@
+;;; bench/db/bench_pager_alndb.aln -- exp.db.pager larger-than-pool OLTP benchmark (pairs with bench_pager_oss.cpp)
+;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_pager_alndb.aln --run main
+;;; 1,000,000 (i64 key, i64 value) rows loaded in a scattered key order through a fixed 4,096-frame (16 MiB) buffer
+;;; pool, so the ~70%-full leaf level outgrows the pool and every phase evicts. Phases (same keys, orders and
+;;; checksums as the C++ SQLite3 / LMDB / RocksDB baselines):
+;;;   load   1,000,000 inserts, a WAL commit (one OS write) every 10,000
+;;;   get    1,000,000 random point lookups
+;;;   scan   10,000 range scans of 100 consecutive keys
+;;;   update 200,000 random value updates, a WAL commit every 1,000
+
+(import exp.db.pager :as pg)
+
+;; Rows in the table.
+(def- nrows () -> i64 1000000)
+
+;; The i-th key of the scattered load order (a permutation of 0..N-1: 7919 is coprime with 10^6).
+(def- load-key ((i i64)) -> i64 (fxmod (fx* i 7919) (nrows)))
+
+;; The i-th pseudo-random probe key: two 32-bit LCG (69069) rounds with xorshift mixing reduced to 0..N-1, so probes
+;; are not a stride (a Weyl stride would be a cyclic, LRU-hostile pattern). bench_pager_oss.cpp matches it bit for bit.
+(def- probe-key ((i i64)) -> i64
+  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+    (fxmod (fxxor h2 (fxshr h2 13)) (nrows))))
+
+;; Initial value of key k.
+(def- val0 ((k i64)) -> i64 (fxmod (fx+ (fx* k 7919) 13) 100000))
+
+;; Format nanoseconds as milliseconds with two decimals.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Load phase: insert every key in scattered order, committing every 10,000 puts.
+(def- load-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i n)
+    (pg/pager-commit st)
+    (let* ((k (load-key i))
+           ((s1 !i64-vec) (pg/pager-put st k (val0 k))))
+      (load-loop (if (fx= (fxmod i 10000) 9999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Get phase: n random point lookups summing found values into the found-free scan-n register.
+(def- get-loop ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i n)
+    (i64-vec-set st (pg/pager-ix-scan-n) acc)
+    (let* (((s1 !i64-vec) (pg/pager-get st (probe-key i)))
+           (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) 0)))
+      (get-loop s1 (fx+ i 1) n (fx+ acc v)))))
+
+;; Scan phase: n scans of 100 keys from a random start, summing every returned value.
+(def- scan-loop ((st !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i n)
+    (i64-vec-set st (pg/pager-ix-scan-n) acc)
+    (let* ((lo (fxmod (probe-key i) (fx- (nrows) 100)))
+           ((s1 !i64-vec) (pg/pager-scan-range st lo (fx+ lo 99) 100))
+           (v (i64-vec-ref s1 (pg/pager-ix-val))))
+      (scan-loop s1 (fx+ i 1) n (fx+ acc v)))))
+
+;; Update phase: n random updates (value + 1), committing every 1,000.
+(def- update-loop ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+  (if (fx>= i n)
+    (pg/pager-commit st)
+    (let* ((k (probe-key (fx+ i 5000000)))
+           ((s1 !i64-vec) (pg/pager-put st k (fx+ (val0 k) 1))))
+      (update-loop (if (fx= (fxmod i 1000) 999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Print one phase line with the pool counters.
+(def- report ((tag str) (ms str) (chk i64) (st !i64-vec)) -> !i64-vec !io
+  (let ((_ (print (cat "  " tag "=" ms " ms (chk=" (str chk) ", reads=" (str (i64-vec-ref st (pg/pager-ix-reads)))
+                       ", writes=" (str (i64-vec-ref st (pg/pager-ix-writes))) ", evicts="
+                       (str (i64-vec-ref st (pg/pager-ix-evicts))) ")"))))
+    st))
+
+;; Run the four phases on a fresh database under /tmp and print latencies and checksums.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat "/tmp/alndb_pager_bench_" (str (sys-time-ns))))
+         ((s0 !i64-vec) (pg/pager-open dir 4096 0))
+         (t0 (sys-time-ns))
+         ((s1 !i64-vec) (load-loop s0 0 (nrows)))
+         (t1 (sys-time-ns))
+         ((s1r !i64-vec) (report "load1M" (fmt-ms (fx- t1 t0)) (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
+         (t2 (sys-time-ns))
+         ((s2 !i64-vec) (get-loop s1r 0 1000000 0))
+         (t3 (sys-time-ns))
+         ((s2r !i64-vec) (report "get1M" (fmt-ms (fx- t3 t2)) (i64-vec-ref s2 (pg/pager-ix-scan-n)) s2))
+         (t4 (sys-time-ns))
+         ((s3 !i64-vec) (scan-loop s2r 0 10000 0))
+         (t5 (sys-time-ns))
+         ((s3r !i64-vec) (report "scan10kx100" (fmt-ms (fx- t5 t4)) (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
+         (t6 (sys-time-ns))
+         ((s4 !i64-vec) (update-loop s3r 0 200000))
+         (t7 (sys-time-ns))
+         ((s4r !i64-vec) (report "update200k" (fmt-ms (fx- t7 t6)) (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
+         (pages (i64-vec-ref s4r (pg/pager-ix-npages)))
+         (ht (i64-vec-ref s4r (pg/pager-ix-height)))
+         (err (i64-vec-ref s4r (pg/pager-ix-err)))
+         (rc (pg/pager-close s4r))
+         (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+    (progn
+      (print (cat "AlienDB Pager (-O2, 16 MiB pool) | load1M=" (fmt-ms (fx- t1 t0)) " ms | get1M=" (fmt-ms (fx- t3 t2))
+                  " ms | scan10kx100=" (fmt-ms (fx- t5 t4)) " ms | update200k=" (fmt-ms (fx- t7 t6)) " ms | pages="
+                  (str pages) " (" (str (fx/ (fx* pages 4) 1024)) " MiB) height=" (str ht) " err=" (str err)))
+      rc)))

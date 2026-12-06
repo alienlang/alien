@@ -225,6 +225,11 @@
   ;; Tier 2 WAL extent preallocation chunk size (256 KiB, one fallocate per ~1,700 single-row commits).
   (def- WAL-PREALLOC-CHUNK () 262144)
 
+  ;; Tier 1 WAL extent preallocation chunk size (4 MiB). One btrfs/XFS fallocate costs about 0.2-0.5 ms whatever its
+  ;; length, so buffered commits reserve in large steps (one fallocate per ~39,000 single-row commits) and every later
+  ;; pwrite lands in already allocated blocks instead of growing the extent tree per write.
+  (def- WAL-T1-PREALLOC-CHUNK () 4194304)
+
   ;; Rebuild the DiskDb struct with updated fields.
   (def- ddb-with ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64)) -> DiskDb
     (make-diskdb (diskdb-dir ddb) (diskdb-mode ddb) ep wb
@@ -484,20 +489,21 @@
   ;; through the next WAL-PREALLOC-CHUNK boundary with fd-fallocate-keep-size, so later commits write into allocated
   ;; blocks while EOF stays at the logical WAL end (recovery, O_APPEND writes and torn-tail checks are unchanged).
   ;; Returns the new alloc-end; a failed fallocate (ENOSYS, EOPNOTSUPP) returns -1, disabling it for the handle.
-  (def- wal-maybe-prealloc ((wfd i64) (end i64) (alloc-end i64)) -> i64 (!fs)
+  (def- wal-maybe-prealloc ((wfd i64) (end i64) (alloc-end i64) (chunk i64)) -> i64 (!fs)
     (if (or (fx< alloc-end 0) (fx<= (fx+ end 4096) alloc-end))
       alloc-end
-      (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) (WAL-PREALLOC-CHUNK)) 1) (WAL-PREALLOC-CHUNK))))
+      (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))
         (if (fx< (fd-fallocate-keep-size wfd end (fx- new-end end)) 0) -1 new-end))))
 
   ;; Make a WAL write ending at end durable per tier: Tier 1 returns aend untouched; Tier 2 grows the preallocation
   ;; (wal-maybe-prealloc) and then issues the commit's one real fdatasync. Returns the new alloc-end, or -2 when the
   ;; fdatasync failed (the caller fences).
   (def- wal-sync-tail ((wfd i64) (end i64) (aend i64) (sync-p bool)) -> i64 (!fs)
-    (if (not sync-p)
-      aend
-      (let ((aend2 (wal-maybe-prealloc wfd end aend)))
-        (if (fx< (fd-fdatasync wfd) 0) -2 aend2))))
+    (let ((aend2 (wal-maybe-prealloc wfd end aend (if sync-p (WAL-PREALLOC-CHUNK) (WAL-T1-PREALLOC-CHUNK)))))
+      (cond
+        ((not sync-p) aend2)
+        ((fx< (fd-fdatasync wfd) 0) -2)
+        (t aend2))))
 
   ;; True when a Tier 1 WAL pwrite failing with ENOSYS (the Apple PAL stub) at offset off may append through the path
   ;; instead: only when the WAL file really ends at off (KEEP_SIZE preallocation never moves EOF; anything else, such
@@ -526,50 +532,69 @@
     (let ((eng0 (diskdb-engine ddb)))
       (if (st/dbengine-fenced eng0)
         (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery"))
-        (match (st/db-snap-put-direct (st/dbengine-snap eng0) tid row (st/dbengine-max-mem-rows eng0))
-          ((res/Err e) (DiskTxnErr ddb e))
-          ((res/Ok pub-snap) (put-row-commit ddb eng0 pub-snap tid row))))))
+        (let ((snap0 (st/dbengine-snap eng0))
+              (maxr (st/dbengine-max-mem-rows eng0)))
+          (match (st/db-snap-put-direct snap0 tid row maxr)
+            ((res/Err e) (DiskTxnErr ddb e))
+            ((res/Ok pub-snap) (put-row-commit ddb eng0 snap0 pub-snap tid row maxr)))))))
 
   ;; Build the committed engine for a fast single PUT (SI history only while leases are pinned, pruned like
   ;; publish-commit), then make it durable.
-  (def- put-row-commit ((ddb DiskDb) (eng0 st/DbEngine) (pub-snap st/DbSnap) (tid i64) (row dbt/DbRow))
+  (def- put-row-commit ((ddb DiskDb) (eng0 st/DbEngine) (snap0 st/DbSnap) (pub-snap st/DbSnap) (tid i64)
+                        (row dbt/DbRow) (maxr i64))
       -> (DiskTxnOut bool) (!fs !try)
     (let* ((ntx (st/dbsnap-tx-id pub-snap))
            (pk (dbt/dbrow-pk row))
-           (has-leases (fx> (len (st/dbengine-leases eng0)) 0))
+           (leases (st/dbengine-leases eng0))
+           (has-leases (fx> (len leases) 0))
            (hist1 (if has-leases
                     (cons (st/make-commithistentry ntx (put (map) (cat (str tid) ":" (str pk)) t))
                           (st/dbengine-history eng0))
                     nil))
            (min-ret (if has-leases (st/dbengine-min-retained-tx eng0) ntx))
-           (eng-c (st/make-dbengine pub-snap hist1 min-ret (st/dbengine-leases eng0)
-                                    (st/dbengine-next-lease-id eng0) nil (st/dbengine-max-mem-rows eng0)))
-           (eng1 (if has-leases (st/db-prune-history eng-c) eng-c)))
-      (match (diskdb-mode ddb)
+           (eng-c (st/make-dbengine pub-snap hist1 min-ret leases (st/dbengine-next-lease-id eng0) nil maxr))
+           (eng1 (if has-leases (st/db-prune-history eng-c) eng-c))
+           (mode (diskdb-mode ddb)))
+      (match mode
         (DurableMemory (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
-        (_ (put-row-wal-fast ddb (st/dbengine-snap eng0) eng1 tid pk row)))))
+        (_ (put-row-wal-fast ddb mode snap0 pub-snap eng1 tid pk row)))))
 
-  ;; Encode the PUT frame with one string builder (both CRCs by crc32c-str) and pwrite it at the WAL offset. No WAL fd,
-  ;; a row needing the validating encoder, or an allowed ENOSYS write takes the generic path.
-  (def- put-row-wal-fast ((ddb DiskDb) (snap0 st/DbSnap) (eng1 st/DbEngine) (tid i64) (pk i64) (row dbt/DbRow))
+  ;; Encode the PUT frame with one string builder (both CRCs by crc32c-str) and pwrite it at the WAL offset inside a
+  ;; scratch arena (the frame never outlives the write). No WAL fd, a row needing the validating encoder, or an
+  ;; allowed ENOSYS write takes the generic path.
+  (def- put-row-wal-fast ((ddb DiskDb) (mode DurabilityMode) (snap0 st/DbSnap) (pub st/DbSnap) (eng1 st/DbEngine)
+                          (tid i64) (pk i64) (row dbt/DbRow))
       -> (DiskTxnOut bool) (!fs !try)
     (let ((wfd (diskdb-wal-fd ddb))
           (total (wal/wal-put-frame-size pk row)))
       (if (or (< wfd 0) (fx<= total 0))
         (wal-commit-single ddb eng1 t (list (st/TxnPut tid pk row)))
         (let* ((foff (diskdb-wal-bytes ddb))
-               (pub (st/dbengine-snap eng1))
-               (frame (wal/wal-encode-put-frame (diskdb-crc-tbl ddb) snap0 (st/dbsnap-lsn pub) (st/dbsnap-tx-id pub)
-                                                tid pk row total))
-               (rc (fd-pwrite wfd frame foff)))
+               (lsn (st/dbsnap-lsn pub))
+               (txid (st/dbsnap-tx-id pub))
+               (tbl (diskdb-crc-tbl ddb))
+               (rc (with-arena (fd-pwrite wfd (wal/wal-encode-put-frame tbl snap0 lsn txid tid pk row total) foff))))
           (cond
             ((fx= rc total)
-             (let ((aend (wal-sync-tail wfd (fx+ foff total) (diskdb-wal-alloc-end ddb) (tier2-p (diskdb-mode ddb)))))
+             (let ((aend (wal-sync-tail wfd (fx+ foff total) (diskdb-wal-alloc-end ddb) (tier2-p mode))))
                (if (fx< aend -1)
                  (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal fdatasync failed"))
-                 (finish-wal-commit-at ddb eng1 t total aend))))
+                 (finish-put-commit ddb mode eng1 (fx+ foff total) aend))))
             ((enosys-append-ok-p ddb rc foff) (wal-commit-append ddb eng1 t (list (st/TxnPut tid pk row))))
             (t (DiskTxnErr (fenced-ddb ddb) (dbt/DbErrUncertainWrite "wal write failed"))))))))
+
+  ;; Publish a fast PUT whose frame ends at WAL offset wlen: the handle at eng1/wlen/aend, then the auto-checkpoint
+  ;; threshold exactly as finish-wal-commit-at applies it.
+  (def- finish-put-commit ((ddb DiskDb) (mode DurabilityMode) (eng1 st/DbEngine) (wlen i64) (aend i64))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let* ((thr (diskdb-ckpt-thresh ddb))
+           (ddb1 (make-diskdb (diskdb-dir ddb) mode (diskdb-epoch ddb) wlen thr eng1 (diskdb-crc-tbl ddb)
+                              (diskdb-wal-fd ddb) (diskdb-lock-fd ddb) (diskdb-wal-scratch ddb) aend)))
+      (if (and (fx> thr 0) (fx>= wlen thr))
+        (match (disk-db-checkpoint ddb1)
+          ((res/Err _) (DiskTxnOk ddb1 t))
+          ((res/Ok ddb2) (DiskTxnOk ddb2 t)))
+        (DiskTxnOk ddb1 t))))
 
   ;; Commit through append-file on the WAL path: Tier 1 without a WAL fd, or after an allowed ENOSYS pwrite. Tier 2
   ;; requires the fd; any failure fences the handle.

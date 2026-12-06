@@ -1,0 +1,1235 @@
+;;; lib/exp/db/pager.aln -- larger-than-RAM 4 KiB slotted-page buffer-pool B+Tree with physiological redo WAL
+;;;
+;;; The whole engine state (header registers, CLOCK frame table, page-id hash directory, WAL staging buffer, scan
+;;; buffer and every 4 KiB buffer-pool frame) lives in ONE affine `!i64-vec` that each operation consumes and returns,
+;;; so page edits are in-place word stores with zero heap allocation. Results come back in header registers read with
+;;; `(i64-vec-ref st (pager-ix-...))`. Keep the state out of `with-arena` scopes (an arena turns in-place updates into
+;;; copies), and inside this module bind every branch result to a `!i64-vec` binder before storing into it: an `if`
+;;; written directly as the vector argument of `i64-vec-set` loses the uniqueness proof and copies the whole state.
+;;;
+;;; On-disk files in the database directory:
+;;;   pager.db  : page pid at byte offset pid * 4096. Pages 0 and 1 are the two alternating Meta slots.
+;;;   pager.wal : CRC32C-framed blocks of physiological redo records, truncated by every checkpoint.
+;;;
+;;; Page format APG1 (64 B header = 8 words, then packed sorted (i64 key, i64 val-or-child) pairs, 252 per page):
+;;;   w0 magic "APG1" + page-type * 2^32 (Meta=0, Internal=1, Leaf=2, Free=3)   w1 page-id   w2 page LSN
+;;;   w3 key-count   w4 free-start + free-end * 2^16 + first entry slot * 2^32 (entries sit in the middle so an edit
+;;;   shifts the shorter side)   w5 leftmost child (Internal)   w6 right sibling (Leaf, 0 = none)
+;;;   w7 trailing SSE4.2 CRC32C over bytes [0, 56) and [64, 4096), verified on every disk read.
+
+(module exp.db.pager
+  (export
+    pager-open pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
+    pager-crash-close pager-ix-val pager-ix-found pager-ix-err pager-ix-scan-n pager-ix-scan-key pager-ix-scan-val
+    pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
+    pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
+    PG-ERR-LOCKED)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Layout constants (compile-time macros, so hot paths index the state with literals)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Header register index of a named state field (fd numbers, counters, result registers, region bases).
+  (defmacro hx (name)
+    (let ((e (assoc name '((magic 0) (cap 1) (dbfd 2) (walfd 3) (hand 4) (npages 5) (root 6) (height 7) (lsn 8)
+                           (flsn 9) (ckpt 10) (woff 11) (sync 12) (err 13) (r0 14) (r1 15) (r2 16) (used 17)
+                           (mask 18) (rows 19) (ring 20) (wblen 21) (opstart 22) (pathlen 23) (pinlen 24)
+                           (mslot 25) (reads 26) (writes 27) (evicts 28) (walbytes 29) (scann 30) (dirlen 31)
+                           (flushes 32) (oplsn 33) (fmb 34) (dirb 35) (pdb 36) (recov 37) (dpages 38)
+                           (walthr 39) (r3 40) (mseq 41) (r4 42)))))
+      (if (null e) (error (cat "hx: unknown header field " (str name))) (car (cdr e)))))
+
+  ;; Base word index of a fixed state region: root-to-leaf path, op pin list, directory path bytes, scan output,
+  ;; WAL staging buffer (and its capacity in words), then the frame table that starts the capacity-sized regions.
+  (defmacro rx (name)
+    (let ((e (assoc name '((path 128) (pins 192) (dpath 320) (scan 832) (wb 2880) (wbcap 65536) (fm 68416)))))
+      (if (null e) (error (cat "rx: unknown region " (str name))) (car (cdr e)))))
+
+  ;; Word offset of a named APG1 page header field inside a 512-word page.
+  (defmacro px (name)
+    (let ((e (assoc name '((magic 0) (id 1) (lsn 2) (n 3) (free 4) (left 5) (right 6) (crc 7) (e0 8)))))
+      (if (null e) (error (cat "px: unknown page field " (str name))) (car (cdr e)))))
+
+  ;; WAL record type code: leaf update, leaf delete, full page image, meta, internal insert, leaf insert, row count
+  ;; +1 and row count -1 (the last two carry no page change: they keep the row count exact when a page image stands
+  ;; in for a logical insert or delete).
+  (defmacro wx (name)
+    (let ((e (assoc name '((put 1) (del 2) (image 3) (meta 4) (iins 5) (ins 6) (rowinc 7) (rowdec 8)))))
+      (if (null e) (error (cat "wx: unknown WAL record type " (str name))) (car (cdr e)))))
+
+  ;; Append n little-endian words st[b .. b+n) to builder sb as one straight-line expression, so a loop can turn
+  ;; state words into bytes while only borrowing the affine state (b must be a variable).
+  (defmacro sb-words (sb st b k0 n)
+    (let ((go (lambda (self acc k)
+                (if (= k (+ k0 n))
+                  acc
+                  (self self (list 'strbuf-push-u64! acc (list 'i64-vec-ref st (list 'fx+ b k))) (+ k 1))))))
+      (go go sb k0)))
+
+  ;; Copy n state words from src.. to dst.. as one straight-line block that reads every source word before the
+  ;; first store (so overlapping moves in either direction are exact); src and dst must be variables.
+  (defmacro move-words (st dst src n)
+    (let* ((nm (lambda (k) (sym (cat "mw-t" (str k)))))
+           (binds (lambda (self k acc)
+                    (if (< k 0) acc (self self (- k 1) (cons (list (nm k) (list 'i64-vec-ref st (list 'fx+ src k))) acc)))))
+           (stores (lambda (self k acc)
+                     (if (= k n) acc (self self (+ k 1) (list 'i64-vec-set acc (list 'fx+ dst k) (nm k)))))))
+      (list 'let* (binds binds (- n 1) nil) (stores stores 0 st))))
+
+  ;; Load n little-endian words of string s from byte offset so into state words b.. as straight-line stores.
+  (defmacro load-words (st b s so n)
+    (let ((go (lambda (self k acc)
+                (if (= k n)
+                  acc
+                  (self self (+ k 1)
+                        (list 'i64-vec-set acc (list 'fx+ b k) (list 'bytes-i64-at s (list 'fx+ so (* k 8)))))))))
+      (go go 0 st)))
+
+  ;; Zero n state words from b as straight-line stores.
+  (defmacro zero-words (st b n)
+    (let ((go (lambda (self k acc) (if (= k n) acc (self self (+ k 1) (list 'i64-vec-set acc (list 'fx+ b k) 0))))))
+      (go go 0 st)))
+
+  ;; Read state word i (a borrow of the affine state).
+  (defmacro rd (st i) `(i64-vec-ref ,st ,i))
+
+  ;; Store word v at state index i (an in-place update of the affine state).
+  (defmacro wr (st i v) `(i64-vec-set ,st ,i ,v))
+
+  ;; Word index of field k (0 pid, 1 pin count, 2 dirty, 3 CLOCK reference bit) of frame f.
+  (defmacro fmx (f k) `(fx+ (rx fm) (fx+ (fx* ,f 4) ,k)))
+
+  ;; Entries per page: (4096 - 64) / 16.
+  (defmacro MAXE () 252)
+
+  ;; APG1 magic as a little-endian u32 ("APG1").
+  (defmacro PG-MAGIC () 826757185)
+
+  ;; WAL block magic ("APW1" as a little-endian u32).
+  (defmacro WAL-MAGIC () 827806785)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Exported register indices and error codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result register: value found by pager-get, or the sum of values returned by pager-scan-range.
+  (def pager-ix-val () -> i64 14)
+  ;; Result register: 1 when pager-get found the key, pager-put inserted a new key or pager-del removed one.
+  (def pager-ix-found () -> i64 15)
+  ;; Sticky error register (0 = ok, else a PG-ERR-* code); every operation is a no-op once it is set.
+  (def pager-ix-err () -> i64 13)
+  ;; Number of rows pager-scan-range visited (at most its limit).
+  (def pager-ix-scan-n () -> i64 30)
+  ;; State index of the key of scan result i (i < pager-scan-max).
+  (def pager-ix-scan-key ((i i64)) -> i64 (fx+ 832 (fx* i 2)))
+  ;; State index of the value of scan result i (i < pager-scan-max).
+  (def pager-ix-scan-val ((i i64)) -> i64 (fx+ 833 (fx* i 2)))
+  ;; Live row count register.
+  (def pager-ix-rows () -> i64 19)
+  ;; Counter of page reads from pager.db (buffer-pool misses).
+  (def pager-ix-reads () -> i64 26)
+  ;; Counter of page writes to pager.db (evictions and checkpoints).
+  (def pager-ix-writes () -> i64 27)
+  ;; Counter of buffer-pool evictions.
+  (def pager-ix-evicts () -> i64 28)
+  ;; Counter of bytes appended to pager.wal.
+  (def pager-ix-wal-bytes () -> i64 29)
+  ;; Counter of WAL block writes (one OS write each).
+  (def pager-ix-flushes () -> i64 32)
+  ;; B+Tree height register (1 = the root is a leaf).
+  (def pager-ix-height () -> i64 7)
+  ;; Allocated page count register (the next page id).
+  (def pager-ix-npages () -> i64 5)
+  ;; Capacity of the scan result buffer in (key, value) pairs.
+  (def pager-scan-max () -> i64 1024)
+  ;; Page size in bytes.
+  (def pager-page-bytes () -> i64 4096)
+  ;; Error: an OS read, write, open, sync or truncate failed or came up short.
+  (def PG-ERR-IO () -> i64 1)
+  ;; Error: a page read from pager.db failed its CRC32C, magic or page-id check.
+  (def PG-ERR-CRC () -> i64 2)
+  ;; Error: every buffer-pool frame is pinned, so no victim can be evicted.
+  (def PG-ERR-FULL () -> i64 3)
+  ;; Error: the WAL could not be written or a replayed record could not be applied.
+  (def PG-ERR-WAL () -> i64 4)
+  ;; Error: the tree structure is inconsistent (bad page type or depth).
+  (def PG-ERR-CORRUPT () -> i64 6)
+  ;; Error: another open pager holds the exclusive flock on pager.db.
+  (def PG-ERR-LOCKED () -> i64 7)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. State allocation, errors and the page-id hash directory
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smallest power of two at least twice the frame capacity (the directory stays at most half full).
+  (def- dir-size-for ((cap i64) (d i64)) -> i64
+    (if (fx>= d (fx* cap 2)) d (dir-size-for cap (fx* d 2))))
+
+  ;; Mark frames f .. cap-1 free (pid -1) in a fresh state.
+  (def- frames-init ((st !i64-vec) (f i64) (cap i64)) -> !i64-vec
+    (if (fx>= f cap) st (frames-init (wr st (fmx f 0) -1) (fx+ f 1) cap)))
+
+  ;; Allocate a zeroed engine state for cap frames with the region bases recorded in the header.
+  (def- st-new ((cap i64)) -> !i64-vec
+    (let* ((ds (dir-size-for cap 64))
+           (dirb (fx+ (rx fm) (fx* cap 4)))
+           (pdb (fx+ dirb (fx* ds 2)))
+           ((s0 !i64-vec) (i64-vec-make (fx+ pdb (fx* cap 512)) 0))
+           ((s1 !i64-vec) (wr (wr (wr (wr (wr s0 (hx cap) cap) (hx mask) (fx- ds 1)) (hx fmb) (rx fm)) (hx dirb) dirb)
+                              (hx pdb) pdb)))
+      (frames-init (wr (wr s1 (hx walthr) 67108864) (hx magic) 1) 0 cap)))
+
+  ;; Record error code (the first error sticks; later ones are ignored).
+  (def- set-err ((st !i64-vec) (code i64)) -> !i64-vec
+    (if (fx= (rd st (hx err)) 0) (wr st (hx err) code) st))
+
+  ;; True when the state carries an error.
+  (defmacro errp (st) `(not (fx= (rd ,st (hx err)) 0)))
+
+  ;; Home slot of page pid in a directory of mask+1 slots (Fibonacci hashing).
+  (def- dir-home ((pid i64) (mask i64)) -> i64
+    (fxand (fxshr (fx* pid 2654435761) 7) mask))
+
+  ;; Probe for pid (stored as pid+1, 0 = empty slot) from slot h; leaves the frame index, or -1, in r2.
+  (def- dir-find-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> !i64-vec
+    (let ((v (rd st (fx+ b (fx* h 2)))))
+      (cond
+        ((fx= v 0) (wr st (hx r2) -1))
+        ((fx= v key) (let ((f (rd st (fx+ b (fx+ (fx* h 2) 1))))) (wr st (hx r2) f)))
+        (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
+
+  ;; Look pid up in the directory, leaving its frame (or -1) in r2.
+  (def- dir-find ((st !i64-vec) (pid i64)) -> !i64-vec
+    (let ((mask (rd st (hx mask)))
+          (b (rd st (hx dirb))))
+      (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
+
+  ;; Insert pid -> frame f at the first empty slot from h (pid is known to be absent).
+  (def- dir-insert-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64) (f i64)) -> !i64-vec
+    (let ((i (fx+ b (fx* h 2))))
+      (if (fx= (rd st i) 0)
+        (wr (wr st i key) (fx+ i 1) f)
+        (dir-insert-loop st b mask (fxand (fx+ h 1) mask) key f))))
+
+  ;; Map page pid to frame f in the directory.
+  (def- dir-insert ((st !i64-vec) (pid i64) (f i64)) -> !i64-vec
+    (let ((mask (rd st (hx mask)))
+          (b (rd st (hx dirb))))
+      (dir-insert-loop st b mask (dir-home pid mask) (fx+ pid 1) f)))
+
+  ;; True when slot k's home h lies cyclically outside (i, j], so its entry may move back into the hole at i.
+  (def- dir-movable-p ((h i64) (i i64) (j i64)) -> bool
+    (if (fx<= i j) (or (fx<= h i) (fx> h j)) (and (fx<= h i) (fx> h j))))
+
+  ;; Backward-shift deletion for linear probing: refill the hole at slot i from the following cluster.
+  (def- dir-shift-loop ((st !i64-vec) (b i64) (mask i64) (i i64) (j i64)) -> !i64-vec
+    (let* ((jx (fx+ b (fx* j 2)))
+           (v (rd st jx)))
+      (cond
+        ((fx= v 0) (wr (wr st (fx+ b (fx* i 2)) 0) (fx+ b (fx+ (fx* i 2) 1)) 0))
+        ((dir-movable-p (dir-home (fx- v 1) mask) i j)
+         (let ((ix (fx+ b (fx* i 2)))
+               (fv (rd st (fx+ jx 1))))
+           (dir-shift-loop (wr (wr st ix v) (fx+ ix 1) fv) b mask j (fxand (fx+ j 1) mask))))
+        (t (dir-shift-loop st b mask i (fxand (fx+ j 1) mask))))))
+
+  ;; Find the slot holding key from h, then delete it by backward shifting.
+  (def- dir-delete-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> !i64-vec
+    (let ((v (rd st (fx+ b (fx* h 2)))))
+      (cond
+        ((fx= v 0) st)
+        ((fx= v key) (dir-shift-loop st b mask h (fxand (fx+ h 1) mask)))
+        (t (dir-delete-loop st b mask (fxand (fx+ h 1) mask) key)))))
+
+  ;; Remove page pid from the directory if present.
+  (def- dir-delete ((st !i64-vec) (pid i64)) -> !i64-vec
+    (let ((mask (rd st (hx mask)))
+          (b (rd st (hx dirb))))
+      (dir-delete-loop st b mask (dir-home pid mask) (fx+ pid 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Page encoding, CRC32C sealing and disk I/O
+  ;; ---------------------------------------------------------------------------
+
+  ;; First state word of frame f's page.
+  (defmacro fb (st f) `(fx+ (rd ,st (hx pdb)) (fx* ,f 512)))
+
+  ;; The 4096 bytes of the page whose first word is st[b] (b must be a variable), CRC slot not yet sealed.
+  (defmacro page-str (st b)
+    `(strbuf-to-str
+       (sb-words (sb-words (sb-words (sb-words (sb-words (sb-words (sb-words (sb-words (strbuf-new 4104)
+                                                                                          ,st ,b 0 64)
+                                                                                ,st ,b 64 64)
+                                                                      ,st ,b 128 64)
+                                                            ,st ,b 192 64)
+                                                  ,st ,b 256 64)
+                                        ,st ,b 320 64)
+                              ,st ,b 384 64)
+                    ,st ,b 448 64)))
+
+  ;; CRC32C of an APG1 page image: bytes [0, 56) then [64, 4096), skipping the CRC word itself.
+  (def- page-crc ((s str)) -> i64
+    (crc32c-str (crc32c-str 0 s 0 56) s 64 4032))
+
+  ;; Seal a page image by storing its CRC32C in bytes [56, 60).
+  (def- page-seal ((s str)) -> str
+    (bytes-patch-u32 s 56 (page-crc s)))
+
+  ;; True when s is a full 4096-byte APG1 page image for pid with a valid CRC32C.
+  (def- page-valid-p ((s str) (pid i64)) -> bool
+    (and (fx= (len s) 4096)
+         (fx= (bytes-u32-at s 0) (PG-MAGIC))
+         (fx= (bytes-i64-at s 8) pid)
+         (fx= (bytes-u32-at s 56) (page-crc s))))
+
+  ;; Copy the 512 words of page image s (from byte offset so) into state words b .. b+511.
+  (def- words-load ((st !i64-vec) (b i64) (s str) (so i64) (i i64)) -> !i64-vec
+    (if (fx>= i 512)
+      st
+      (let ((bi (fx+ b i))
+            (oi (fx+ so (fx* i 8))))
+        (words-load (load-words st bi s oi 16) b s so (fx+ i 16)))))
+
+  ;; Zero the 512 words of the page at b.
+  (def- words-zero ((st !i64-vec) (b i64) (i i64)) -> !i64-vec
+    (if (fx>= i 512)
+      st
+      (let ((bi (fx+ b i)))
+        (words-zero (zero-words st bi 16) b (fx+ i 16)))))
+
+  ;; Initialize an empty page header of type ty for pid at b (n 0, free-start 64, free-end 4096, no siblings).
+  (def- page-init ((st !i64-vec) (b i64) (pid i64) (ty i64)) -> !i64-vec
+    (let (((s1 !i64-vec) (words-zero st b 0)))
+      (wr (wr (wr s1 b (fx+ (PG-MAGIC) (fx* ty 4294967296))) (fx+ b (px id)) pid) (fx+ b (px free))
+          (fx+ 64 (fx* 4096 65536)))))
+
+  ;; Page type of the page at b.
+  (defmacro ptype (st b) `(fxshr (rd ,st ,b) 32))
+
+  ;; Write frame f's page to pager.db at pid * 4096 and mark it clean; a short write sets PG-ERR-IO.
+  (def- page-write ((st !i64-vec) (f i64)) -> !i64-vec (!fs)
+    (let* ((b (fb st f))
+           (pid (rd st (fmx f 0)))
+           (s (page-seal (page-str st b)))
+           (rc (fd-pwrite (rd st (hx dbfd)) s (fx* pid 4096))))
+      (if (fx= rc 4096)
+        (let ((w (fx+ (rd st (hx writes)) 1)))
+          (wr (wr st (fmx f 2) 0) (hx writes) w))
+        (set-err st (PG-ERR-IO)))))
+
+  ;; Read page pid from pager.db into frame f. A page past EOF is created empty only while replaying the WAL (a page
+  ;; allocated after the last checkpoint); a CRC failure is PG-ERR-CRC outside recovery and a blank page (LSN -1,
+  ;; awaiting its WAL page image) during it.
+  (def- page-read ((st !i64-vec) (f i64) (pid i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((b (fb st f))
+           (s (fd-pread (rd st (hx dbfd)) 4096 (fx* pid 4096)))
+           (recov (fx= (rd st (hx recov)) 1))
+           (nr (fx+ (rd st (hx reads)) 1))
+           ((s1 !i64-vec) (wr st (hx reads) nr)))
+      (cond
+        ((page-valid-p s pid) (words-load s1 b s 0 0))
+        (recov (wr (wr (words-zero s1 b 0) (fx+ b (px lsn)) -1) (fx+ b (px id)) pid))
+        ((fx< (len s) 4096) (set-err s1 (PG-ERR-IO)))
+        (t (set-err s1 (PG-ERR-CRC))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. WAL staging, CRC32C-framed block writes and the WAL-before-page rule
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collect st[b+i .. b+n) as byte chunks (64 words per straight-line chunk, then single words) into acc, newest first.
+  (def- wal-chunks ((st !i64-vec) (b i64) (i i64) (n i64) (acc (list str))) -> !i64-vec (!fs)
+    (cond
+      ((fx<= (fx+ i 64) n)
+       (let* ((cb (fx+ b i))
+              (c (strbuf-to-str (sb-words (strbuf-new 520) st cb 0 64))))
+         (wal-chunks st b (fx+ i 64) n (cons c acc))))
+      ((fx< i n) (let ((c (bytes-u64 (rd st (fx+ b i))))) (wal-chunks st b (fx+ i 1) n (cons c acc))))
+      (t (wal-block-write st n (reverse acc)))))
+
+  ;; Write staged words [0, n) as one block (magic, first LSN, word count, CRC32C over header and payload) with one OS
+  ;; write at the WAL offset, fdatasync in sync mode, then slide the unwritten words down and advance the flushed LSN.
+  (def- wal-block-write ((st !i64-vec) (n i64) (chunks (list str))) -> !i64-vec (!fs)
+    (let* ((wb (rx wb))
+           (hdr (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) (WAL-MAGIC))
+                                                                   (rd st (fx+ wb 1)))
+                                                 n)))
+           (crc (wal-crc-chunks chunks (crc32c-str 0 hdr 0 24)))
+           (blk (bytes-concat (cons hdr (cons (bytes-u64 crc) chunks))))
+           (wfd (rd st (hx walfd)))
+           (rc (fd-pwrite wfd blk (rd st (hx woff))))
+           (ok (and (fx= rc (len blk)) (or (fx= (rd st (hx sync)) 0) (fx= (fd-fdatasync wfd) 0)))))
+      (if (not ok)
+        (set-err st (PG-ERR-WAL))
+        (let* ((left (fx- (rd st (hx wblen)) n))
+               (last (if (fx= left 0) (rd st (hx lsn)) (rd st (hx oplsn))))
+               (woff (fx+ (rd st (hx woff)) (len blk)))
+               (ops (fx- (rd st (hx opstart)) n))
+               (wbytes (fx+ (rd st (hx walbytes)) (len blk)))
+               (fl (fx+ (rd st (hx flushes)) 1))
+               ((s1 !i64-vec) (wb-slide st wb n 0 left)))
+          (wr (wr (wr (wr (wr (wr s1 (hx woff) woff) (hx wblen) left) (hx opstart) ops) (hx flsn) last)
+                  (hx walbytes) wbytes)
+              (hx flushes) fl)))))
+
+  ;; Chain the CRC32C of every chunk onto c.
+  (def- wal-crc-chunks ((cs (list str)) (c i64)) -> i64
+    (if (null cs) c (wal-crc-chunks (cdr cs) (crc32c-str c (car cs) 0 (len (car cs))))))
+
+  ;; Move staged words [n, n+left) to [0, left).
+  (def- wb-slide ((st !i64-vec) (wb i64) (n i64) (i i64) (left i64)) -> !i64-vec
+    (if (fx>= i left)
+      st
+      (let ((w (rd st (fx+ wb (fx+ n i)))))
+        (wb-slide (wr st (fx+ wb i) w) wb n (fx+ i 1) left))))
+
+  ;; Write the first n staged words (no-op when n is 0 or an error is pending).
+  (def- wal-flush-n ((st !i64-vec) (n i64)) -> !i64-vec (!fs)
+    (if (or (fx<= n 0) (not (fx= (rd st (hx err)) 0))) st (wal-chunks st (rx wb) 0 n nil)))
+
+  ;; Write every staged record (the commit path).
+  (def- wal-flush-all ((st !i64-vec)) -> !i64-vec (!fs)
+    (let ((n (rd st (hx wblen))))
+      (wal-flush-n st n)))
+
+  ;; Start an operation: make room for its worst-case records (flushing complete operations first), then remember
+  ;; where it starts so an eviction mid-operation flushes only the records of operations that already finished.
+  (def- op-begin ((st !i64-vec)) -> !i64-vec (!fs)
+    (let (((s1 !i64-vec) (if (fx> (fx+ (rd st (hx wblen)) 24576) (rx wbcap)) (wal-flush-all st) st)))
+      (let ((wl (rd s1 (hx wblen)))
+            (l (rd s1 (hx lsn))))
+        (wr (wr s1 (hx opstart) wl) (hx oplsn) l))))
+
+  ;; Honor WAL-before-page for evicting a dirty page with LSN plsn: flush the finished operations' records first.
+  (def- wal-before-page ((st !i64-vec) (plsn i64)) -> !i64-vec (!fs)
+    (let ((ops (rd st (hx opstart))))
+      (if (fx<= plsn (rd st (hx flsn))) st (wal-flush-n st ops))))
+
+  ;; Append a small record (header word type | words << 8, LSN, pid, a, b) of nw words (3 to 5); return its LSN in r4.
+  (def- wal-rec ((st !i64-vec) (ty i64) (nw i64) (pid i64) (a i64) (b i64)) -> !i64-vec
+    (let* ((wl (rd st (hx wblen)))
+           (p (fx+ (rx wb) wl))
+           (lsn (fx+ (rd st (hx lsn)) 1)))
+      (wr (wr (wr (wr (wr (wr (wr (wr st p (fx+ ty (fx* nw 256))) (fx+ p 1) lsn) (fx+ p 2) pid) (fx+ p 3) a) (fx+ p 4) b)
+                  (hx wblen) (fx+ wl nw))
+              (hx lsn) lsn)
+          (hx r4) lsn)))
+
+  ;; Copy the 512 words of the page at b into the staging buffer from word p.
+  (def- wb-copy-page ((st !i64-vec) (b i64) (p i64) (i i64)) -> !i64-vec
+    (if (fx>= i 512)
+      st
+      (let ((src (fx+ b i))
+            (dst (fx+ p i)))
+        (wb-copy-page (move-words st dst src 16) b p (fx+ i 16)))))
+
+  ;; Append a full page-image record for frame f (stamping the page with the record's LSN first); LSN in r4.
+  (def- wal-image ((st !i64-vec) (f i64)) -> !i64-vec
+    (let* ((b (fb st f))
+           (wl (rd st (hx wblen)))
+           (p (fx+ (rx wb) wl))
+           (lsn (fx+ (rd st (hx lsn)) 1))
+           (pid (rd st (fmx f 0)))
+           ((s1 !i64-vec) (wr (wr (wr (wr st (fx+ b (px lsn)) lsn) p (fx+ (wx image) (fx* 515 256))) (fx+ p 1) lsn)
+                              (fx+ p 2) pid)))
+      (wr (wr (wr (wb-copy-page s1 b (fx+ p 3) 0) (hx wblen) (fx+ wl 515)) (hx lsn) lsn) (hx r4) lsn)))
+
+  ;; Append a meta record (root, page count, height) so replay restores tree-shape changes after the checkpoint.
+  (def- wal-meta ((st !i64-vec)) -> !i64-vec
+    (let* ((wl (rd st (hx wblen)))
+           (p (fx+ (rx wb) wl))
+           (lsn (fx+ (rd st (hx lsn)) 1))
+           (root (rd st (hx root)))
+           (np (rd st (hx npages)))
+           (ht (rd st (hx height))))
+      (wr (wr (wr (wr (wr (wr (wr (wr st p (fx+ (wx meta) (fx* 6 256))) (fx+ p 1) lsn) (fx+ p 2) 0) (fx+ p 3) root)
+                          (fx+ p 4) np)
+                      (fx+ p 5) ht)
+                  (hx wblen) (fx+ wl 6))
+              (hx lsn) lsn)))
+
+  ;; Log a change already made to frame f: a full page image when the page was last modified at or before the
+  ;; checkpoint (full-page-write, so a torn page write is repaired by replay), else the logical record; then stamp
+  ;; the page LSN and mark the frame dirty.
+  (def- log-change ((st !i64-vec) (f i64) (ty i64) (nw i64) (a i64) (b i64)) -> !i64-vec
+    (let* ((pb (fb st f))
+           (pid (rd st (fmx f 0)))
+           (fpw (fx<= (rd st (fx+ pb (px lsn))) (rd st (hx ckpt))))
+           ((s1 !i64-vec) (if fpw (wal-image st f) (wal-rec st ty nw pid a b)))
+           (lsn (rd s1 (hx r4)))
+           ((s2 !i64-vec) (wr (wr s1 (fx+ pb (px lsn)) lsn) (fmx f 2) 1)))
+      (cond
+        ((and fpw (fx= ty (wx ins))) (wal-rec s2 (wx rowinc) 3 0 0 0))
+        ((and fpw (fx= ty (wx del))) (wal-rec s2 (wx rowdec) 3 0 0 0))
+        (t s2))))
+
+  ;; Log an image of frame f unconditionally (splits and new pages) and mark it dirty.
+  (def- log-image ((st !i64-vec) (f i64)) -> !i64-vec
+    (wr (wal-image st f) (fmx f 2) 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Buffer pool: CLOCK eviction, pinning and page fetch
+  ;; ---------------------------------------------------------------------------
+
+  ;; CLOCK sweep from hand for an unpinned frame whose reference bit is clear (clearing bits as it passes), giving up
+  ;; after two full turns; the victim (or -1) goes to r2.
+  (def- clock-loop ((st !i64-vec) (hand i64) (cap i64) (left i64)) -> !i64-vec
+    (cond
+      ((fx<= left 0) (wr st (hx r2) -1))
+      ((fx> (rd st (fmx hand 1)) 0) (clock-loop st (fxmod (fx+ hand 1) cap) cap (fx- left 1)))
+      ((fx= (rd st (fmx hand 3)) 1) (clock-loop (wr st (fmx hand 3) 0) (fxmod (fx+ hand 1) cap) cap (fx- left 1)))
+      (t (wr (wr st (hx hand) (fxmod (fx+ hand 1) cap)) (hx r2) hand))))
+
+  ;; Evict the page in frame f: write it back when dirty (after its WAL records), then drop it from the directory.
+  ;; A failed WAL flush aborts before the page write (WAL-before-page) and a failed page write keeps the frame resident.
+  (def- evict ((st !i64-vec) (f i64)) -> !i64-vec (!fs)
+    (let* ((pid (rd st (fmx f 0)))
+           (dirty (fx= (rd st (fmx f 2)) 1))
+           (plsn (rd st (fx+ (fb st f) (px lsn))))
+           ((s0 !i64-vec) (if dirty (wal-before-page st plsn) st))
+           ((s1 !i64-vec) (if (and dirty (not (errp s0))) (page-write s0 f) s0))
+           (ev (fx+ (rd s1 (hx evicts)) 1)))
+      (if (errp s1) s1 (wr (wr (dir-delete s1 pid) (fmx f 0) -1) (hx evicts) ev))))
+
+  ;; Find a frame for a new resident page (a never-used frame, else a CLOCK victim), left in r2 (-1 sets PG-ERR-FULL).
+  (def- frame-acquire ((st !i64-vec)) -> !i64-vec (!fs)
+    (let ((used (rd st (hx used)))
+          (cap (rd st (hx cap))))
+      (if (fx< used cap)
+        (wr (wr st (hx used) (fx+ used 1)) (hx r2) used)
+        (let* ((hand (rd st (hx hand)))
+               ((s1 !i64-vec) (clock-loop st hand cap (fx* cap 2)))
+               (v (rd s1 (hx r2))))
+          (if (fx< v 0)
+            (set-err s1 (PG-ERR-FULL))
+            (let (((s2 !i64-vec) (evict s1 v)))
+              (wr s2 (hx r2) v)))))))
+
+  ;; Pin frame f (and, when track is 1, record it so op-end unpins it); track -1 only sets the CLOCK reference bit
+  ;; (a read-only descent that never revisits the page after fetching the next one).
+  (def- pin ((st !i64-vec) (f i64) (track i64)) -> !i64-vec
+    (if (fx< track 0)
+      (if (fx= (rd st (fmx f 3)) 1) st (wr st (fmx f 3) 1))
+      (let* ((pc (fx+ (rd st (fmx f 1)) 1))
+             ((s1 !i64-vec) (wr (wr st (fmx f 1) pc) (fmx f 3) 1)))
+        (if (fx= track 1)
+          (let ((n (rd s1 (hx pinlen))))
+            (wr (wr s1 (fx+ (rx pins) n) f) (hx pinlen) (fx+ n 1)))
+          s1))))
+
+  ;; Release one pin on frame f.
+  (def- unpin ((st !i64-vec) (f i64)) -> !i64-vec
+    (let ((pc (fx- (rd st (fmx f 1)) 1)))
+      (wr st (fmx f 1) pc)))
+
+  ;; Release every pin recorded by the current operation.
+  (def- unpin-all ((st !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      (wr st (hx pinlen) 0)
+      (let ((f (rd st (fx+ (rx pins) i))))
+        (unpin-all (unpin st f) (fx+ i 1) n))))
+
+  ;; Finish an operation: release its pins and mark its records complete, so a later eviction may flush them.
+  (def- op-end ((st !i64-vec)) -> !i64-vec
+    (let ((n (rd st (hx pinlen)))
+          (wl (rd st (hx wblen)))
+          (l (rd st (hx lsn))))
+      (wr (wr (unpin-all st 0 n) (hx opstart) wl) (hx oplsn) l)))
+
+  ;; Bring page pid into the pool and pin it; its frame goes to r2 (-1 on error).
+  (def- fetch ((st !i64-vec) (pid i64) (track i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (dir-find st pid))
+           (f (rd s1 (hx r2))))
+      (if (fx>= f 0)
+        (wr (pin s1 f track) (hx r2) f)
+        (let* (((s2 !i64-vec) (frame-acquire s1))
+               (g (rd s2 (hx r2))))
+          (if (not (fx= (rd s2 (hx err)) 0))
+            (wr s2 (hx r2) -1)
+            (let* (((s3 !i64-vec) (page-read (wr (wr s2 (fmx g 0) pid) (fmx g 2) 0) g pid)))
+              (if (not (fx= (rd s3 (hx err)) 0))
+                (wr (wr s3 (fmx g 0) -1) (hx r2) -1)
+                (wr (pin (dir-insert s3 pid g) g track) (hx r2) g))))))))
+
+  ;; Allocate page id npages as an empty page of type ty in a pinned, dirty frame; frame in r2, pid in r3.
+  (def- new-page ((st !i64-vec) (ty i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((pid (rd st (hx npages)))
+           ((s1 !i64-vec) (frame-acquire st))
+           (g (rd s1 (hx r2))))
+      (if (not (fx= (rd s1 (hx err)) 0))
+        s1
+        (let* ((b (fb s1 g))
+               ((s2 !i64-vec) (page-init (wr (wr s1 (fmx g 0) pid) (fmx g 2) 1) b pid ty)))
+          (wr (wr (wr (pin (dir-insert s2 pid g) g 1) (hx npages) (fx+ pid 1)) (hx r2) g) (hx r3) pid)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. In-page search and edits
+  ;; ---------------------------------------------------------------------------
+
+  ;; First slot of the page at b: entries occupy slots [start, start+n) of the 252, so an insert or delete shifts
+  ;; whichever side of the position is shorter (half the average word moves of a left-packed page).
+  (defmacro pstart (st b) `(fxand (fxshr (rd ,st (fx+ ,b (px free))) 32) 65535))
+
+  ;; Word index of entry 0 (the key of the first live entry) of the page at b.
+  (defmacro ebase (st b) `(fx+ ,b (fx+ 8 (fx* (pstart ,st ,b) 2))))
+
+  ;; Lower bound over entries at entry base eb: first index in [lo, hi) whose key is >= key, into r2.
+  (def- lb-loop ((st !i64-vec) (eb i64) (lo i64) (hi i64) (key i64)) -> !i64-vec
+    (if (fx>= lo hi)
+      (wr st (hx r2) lo)
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (rd st (fx+ eb (fx* mid 2))) key)
+          (lb-loop st eb (fx+ mid 1) hi key)
+          (lb-loop st eb lo mid key)))))
+
+  ;; Upper bound over entries at entry base eb: first index in [lo, hi) whose key is > key, into r2.
+  (def- ub-loop ((st !i64-vec) (eb i64) (lo i64) (hi i64) (key i64)) -> !i64-vec
+    (if (fx>= lo hi)
+      (wr st (hx r2) lo)
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx<= (rd st (fx+ eb (fx* mid 2))) key)
+          (ub-loop st eb (fx+ mid 1) hi key)
+          (ub-loop st eb lo mid key)))))
+
+  ;; Child page of internal page b covering key: the child of the last separator <= key, else the leftmost child.
+  (def- child-for ((st !i64-vec) (b i64) (key i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           ((s1 !i64-vec) (ub-loop st eb 0 n key))
+           (i (rd s1 (hx r2)))
+           (c (if (fx= i 0) (rd s1 (fx+ b (px left))) (rd s1 (fx+ eb (fx- (fx* i 2) 1))))))
+      (wr s1 (hx r2) c)))
+
+  ;; Store a page's key count n and first slot start: w4 = free-start (first byte past the entries) + free-end * 2^16
+  ;; + start * 2^32.
+  (def- set-count ((st !i64-vec) (b i64) (n i64) (start i64)) -> !i64-vec
+    (wr (wr st (fx+ b (px n)) n) (fx+ b (px free))
+        (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))))
+
+  ;; Move nw words from src to dst (any overlap): 8-word straight-line blocks taken from the end that moves first.
+  (def- move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
+    (cond
+      ((fx<= nw 0) st)
+      ((fx> dst src)
+       (if (fx>= nw 8)
+         (let ((s8 (fx+ src (fx- nw 8)))
+               (d8 (fx+ dst (fx- nw 8))))
+           (move-block (move-words st d8 s8 8) dst src (fx- nw 8)))
+         (let ((s2 (fx+ src (fx- nw 2)))
+               (d2 (fx+ dst (fx- nw 2))))
+           (move-block (move-words st d2 s2 2) dst src (fx- nw 2)))))
+      ((fx>= nw 8) (move-block (move-words st dst src 8) (fx+ dst 8) (fx+ src 8) (fx- nw 8)))
+      (t (move-block (move-words st dst src 2) (fx+ dst 2) (fx+ src 2) (fx- nw 2)))))
+
+  ;; Insert (key, v) at entry pos of the page at b (which has room), moving the shorter side: the entries before pos
+  ;; one slot down when that side is shorter and slot 0 is free, else the entries from pos one slot up.
+  (def- entry-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (start (pstart st b))
+           (eb (fx+ b (fx+ 8 (fx* start 2))))
+           (down (and (fx> start 0) (or (fx< pos (fxshr n 1)) (fx>= (fx+ start n) (MAXE))))))
+      (if down
+        (let* (((s1 !i64-vec) (move-block st (fx- eb 2) eb (fx* pos 2)))
+               (e (fx+ eb (fx* (fx- pos 1) 2))))
+          (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) (fx- start 1)))
+        (let* ((e (fx+ eb (fx* pos 2)))
+               ((s1 !i64-vec) (move-block st (fx+ e 2) e (fx* (fx- n pos) 2))))
+          (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) start)))))
+
+  ;; Remove entry pos of the page at b, closing the gap from the shorter side.
+  (def- entry-remove ((st !i64-vec) (b i64) (pos i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (start (pstart st b))
+           (eb (fx+ b (fx+ 8 (fx* start 2)))))
+      (if (fx< pos (fxshr n 1))
+        (set-count (move-block st (fx+ eb 2) eb (fx* pos 2)) b (fx- n 1) (fx+ start 1))
+        (let ((e (fx+ eb (fx* pos 2))))
+          (set-count (move-block st e (fx+ e 2) (fx* (fx- n (fx+ pos 1)) 2)) b (fx- n 1) start)))))
+
+  ;; Re-lay the page at b with its n entries centered (start = (252 - n) / 2), so both sides have room to grow.
+  (def- page-center ((st !i64-vec) (b i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (start (pstart st b))
+           (ns (fxshr (fx- (MAXE) n) 1)))
+      (if (fx= ns start)
+        st
+        (set-count (move-block st (fx+ b (fx+ 8 (fx* ns 2))) (fx+ b (fx+ 8 (fx* start 2))) (fx* n 2)) b n ns))))
+
+  ;; Upsert (key, v) into the leaf at b without logging (replay of a put or insert record); a full leaf is an error.
+  (def- leaf-upsert-raw ((st !i64-vec) (b i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           (pos (rd s1 (hx r2))))
+      (cond
+        ((and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key)) (wr s1 (fx+ eb (fx+ 1 (fx* pos 2))) v))
+        ((fx>= n (MAXE)) (set-err s1 (PG-ERR-WAL)))
+        (t (entry-insert s1 b pos key v)))))
+
+  ;; Delete key from the leaf at b without logging (replay of a delete record).
+  (def- leaf-delete-raw ((st !i64-vec) (b i64) (key i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           (pos (rd s1 (hx r2))))
+      (if (and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key)) (entry-remove s1 b pos) s1)))
+
+  ;; Insert separator (key, child) into the internal page at b without logging; a full page is an error.
+  (def- int-insert-raw ((st !i64-vec) (b i64) (key i64) (child i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           ((s1 !i64-vec) (ub-loop st eb 0 n key)))
+      (if (fx>= n (MAXE)) (set-err s1 (PG-ERR-WAL)) (let ((pos (rd s1 (hx r2)))) (entry-insert s1 b pos key child)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. B+Tree descent, insert with leaf/internal splits and root growth, delete
+  ;; ---------------------------------------------------------------------------
+
+  ;; Descend from page pid to the leaf for key, pinning every page and recording (pid, frame) per level in the path;
+  ;; the leaf frame goes to r2 (-1 on error).
+  (def- descend ((st !i64-vec) (pid i64) (key i64) (depth i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (fetch st pid 1))
+           (f (rd s1 (hx r2))))
+      (cond
+        ((fx< f 0) s1)
+        ((fx> depth 30) (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))
+        (t
+         (let* ((b (fb s1 f))
+                (pe (fx+ (rx path) (fx* depth 2)))
+                ((s2 !i64-vec) (wr (wr (wr s1 pe pid) (fx+ pe 1) f) (hx pathlen) (fx+ depth 1)))
+                (ty (ptype s2 b)))
+           (cond
+             ((fx= ty 2) (wr s2 (hx r2) f))
+             ((fx= ty 1)
+              (let* (((s3 !i64-vec) (child-for s2 b key))
+                     (c (rd s3 (hx r2))))
+                (descend s3 c key (fx+ depth 1))))
+             (t (wr (set-err s2 (PG-ERR-CORRUPT)) (hx r2) -1))))))))
+
+  ;; Read-only descent from page pid to the leaf for key without pinning or recording a path (each page is used up
+  ;; before the next fetch may evict it); the leaf frame goes to r2 (-1 on error).
+  (def- descend-ro ((st !i64-vec) (pid i64) (key i64) (depth i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (fetch st pid -1))
+           (f (rd s1 (hx r2))))
+      (cond
+        ((fx< f 0) s1)
+        ((fx> depth 30) (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))
+        (t
+         (let* ((b (fb s1 f))
+                (ty (ptype s1 b)))
+           (cond
+             ((fx= ty 2) s1)
+             ((fx= ty 1)
+              (let* (((s3 !i64-vec) (child-for s1 b key))
+                     (c (rd s3 (hx r2))))
+                (descend-ro s3 c key (fx+ depth 1))))
+             (t (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))))))))
+
+  ;; Grow a new root over the old root and right sibling child separated by key.
+  (def- root-grow ((st !i64-vec) (key i64) (child i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((old (rd st (hx root)))
+           ((s1 !i64-vec) (new-page st 1)))
+      (if (not (fx= (rd s1 (hx err)) 0))
+        s1
+        (let* ((g (rd s1 (hx r2)))
+               (b (fb s1 g))
+               (npid (rd s1 (hx r3)))
+               (ht (fx+ (rd s1 (hx height)) 1))
+               ((s2 !i64-vec) (set-count (wr (wr (wr s1 (fx+ b (px left)) old) (fx+ b 8) key) (fx+ b 9) child) b 1 0)))
+          (wr (wr (log-image s2 g) (hx root) npid) (hx height) ht)))))
+
+  ;; Split the full internal page in frame f at its middle separator (which moves up), insert (key, child) into the
+  ;; proper half, log both halves as images and continue one level up with the promoted separator.
+  (def- int-split ((st !i64-vec) (lvl i64) (f i64) (key i64) (child i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (new-page st 1)))
+      (if (not (fx= (rd s1 (hx err)) 0))
+        s1
+        (let* ((g (rd s1 (hx r2)))
+               (qpid (rd s1 (hx r3)))
+               (b (fb s1 f))
+               (qb (fb s1 g))
+               (n (rd s1 (fx+ b (px n))))
+               (start (pstart s1 b))
+               (eb (fx+ b (fx+ 8 (fx* start 2))))
+               (mid (fxshr n 1))
+               (up (rd s1 (fx+ eb (fx* mid 2))))
+               (lc (rd s1 (fx+ eb (fx+ 1 (fx* mid 2)))))
+               (qn (fx- n (fx+ mid 1)))
+               ((s2 !i64-vec) (wr s1 (fx+ qb (px left)) lc))
+               ((s3 !i64-vec) (set-count (move-block s2 (fx+ qb 8) (fx+ eb (fx* (fx+ mid 1) 2)) (fx* qn 2)) qb qn 0))
+               ((s3c !i64-vec) (page-center (page-center (set-count s3 b mid start) b) qb))
+               ((s4 !i64-vec) (if (fx< key up) (int-insert-raw s3c b key child) (int-insert-raw s3c qb key child))))
+          (int-insert (log-image (log-image s4 f) g) (fx- lvl 1) up qpid)))))
+
+  ;; Insert separator (key, child) into the internal page at path level lvl (a new root when lvl < 0), splitting a
+  ;; full page.
+  (def- int-insert ((st !i64-vec) (lvl i64) (key i64) (child i64)) -> !i64-vec (!fs !fs-ro)
+    (cond
+      ((not (fx= (rd st (hx err)) 0)) st)
+      ((fx< lvl 0) (root-grow st key child))
+      (t
+       (let* ((f (rd st (fx+ (rx path) (fx+ (fx* lvl 2) 1))))
+              (b (fb st f)))
+         (if (fx>= (rd st (fx+ b (px n))) (MAXE))
+           (int-split st lvl f key child)
+           (log-change (int-insert-raw st b key child) f (wx iins) 5 key child))))))
+
+  ;; Split the full leaf in frame f to insert (key, v) at pos: an append past the last key of the rightmost leaf moves
+  ;; nothing (sequential loads fill pages), otherwise the upper half moves to the new right sibling. Both halves are
+  ;; logged as images, then the right sibling's first key is inserted into the parent.
+  (def- leaf-split ((st !i64-vec) (f i64) (pos i64) (key i64) (v i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (new-page st 2)))
+      (if (not (fx= (rd s1 (hx err)) 0))
+        s1
+        (let* ((g (rd s1 (hx r2)))
+               (rpid (rd s1 (hx r3)))
+               (b (fb s1 f))
+               (rb (fb s1 g))
+               (n (rd s1 (fx+ b (px n))))
+               (m (if (and (fx= pos n) (fx= (rd s1 (fx+ b (px right))) 0)) n (fxshr n 1)))
+               (oldr (rd s1 (fx+ b (px right))))
+               ((s2 !i64-vec) (wr (wr s1 (fx+ rb (px right)) oldr) (fx+ b (px right)) rpid))
+               (start (pstart s2 b))
+               (eb (fx+ b (fx+ 8 (fx* start 2))))
+               ((s3 !i64-vec) (set-count (set-count (move-block s2 (fx+ rb 8) (fx+ eb (fx* m 2)) (fx* (fx- n m) 2)) rb
+                                                    (fx- n m) 0)
+                                         b m start))
+               ((s3c !i64-vec) (if (fx= m n) s3 (page-center (page-center s3 b) rb)))
+               ((s4 !i64-vec) (if (fx< pos m) (entry-insert s3c b pos key v) (entry-insert s3c rb (fx- pos m) key v)))
+               ((s5 !i64-vec) (wal-rec (log-image (log-image s4 f) g) (wx rowinc) 3 0 0 0))
+               (sep (rd s5 (ebase s5 rb)))
+               (lvl (fx- (rd s5 (hx pathlen)) 2)))
+          (int-insert s5 lvl sep rpid)))))
+
+  ;; Upsert (key, v) into the pinned leaf in frame f, logging the change; r1 = 1 for a new key.
+  (def- leaf-put ((st !i64-vec) (f i64) (key i64) (v i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((b (fb st f))
+           (n (rd st (fx+ b (px n))))
+           (eb (ebase st b))
+           ((s1 !i64-vec) (lb-loop st eb 0 n key))
+           (pos (rd s1 (hx r2))))
+      (cond
+        ((and (fx< pos n) (fx= (rd s1 (fx+ eb (fx* pos 2))) key))
+         (wr (log-change (wr s1 (fx+ eb (fx+ 1 (fx* pos 2))) v) f (wx put) 5 key v) (hx r1) 0))
+        ((fx< n (MAXE))
+         (let ((rows (fx+ (rd s1 (hx rows)) 1)))
+           (wr (wr (log-change (entry-insert s1 b pos key v) f (wx ins) 5 key v) (hx r1) 1) (hx rows) rows)))
+        (t
+         (let* ((np0 (rd s1 (hx npages)))
+                (rows (fx+ (rd s1 (hx rows)) 1))
+                ((s2 !i64-vec) (leaf-split s1 f pos key v))
+                (grew (not (fx= (rd s2 (hx npages)) np0)))
+                ((s3 !i64-vec) (if grew (wal-meta s2) s2)))
+           (wr (wr s3 (hx r1) 1) (hx rows) rows))))))
+
+  ;; Insert or update key -> v (both 61-bit integers); r1 is 1 when the key was new. The change is staged in the WAL
+  ;; buffer and becomes durable at the next pager-commit (or WAL flush).
+  (def pager-put ((st !i64-vec) (key i64) (v i64)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let* ((root (rd st (hx root)))
+             ((s1 !i64-vec) (descend (op-begin st) root key 0))
+             (f (rd s1 (hx r2))))
+        (op-end (if (fx< f 0) s1 (leaf-put s1 f key v))))))
+
+  ;; Look key up; r1 = 1 and r0 = its value when present, else r1 = 0.
+  (def pager-get ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let* ((root (rd st (hx root)))
+             ((s1 !i64-vec) (descend-ro st root key 0))
+             (f (rd s1 (hx r2))))
+        (if (fx< f 0)
+          s1
+          (let* ((b (fb s1 f))
+                 (n (rd s1 (fx+ b (px n))))
+                 (eb (ebase s1 b))
+                 ((s2 !i64-vec) (lb-loop s1 eb 0 n key))
+                 (pos (rd s2 (hx r2)))
+                 (hit (and (fx< pos n) (fx= (rd s2 (fx+ eb (fx* pos 2))) key)))
+                 (v (if hit (rd s2 (fx+ eb (fx+ 1 (fx* pos 2)))) 0)))
+            (wr (wr s2 (hx r1) (if hit 1 0)) (hx r0) v))))))
+
+  ;; Delete key if present (r1 = 1 when removed). Leaves are not merged: an emptied leaf stays linked and is skipped.
+  (def pager-del ((st !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let* ((root (rd st (hx root)))
+             ((s1 !i64-vec) (descend (op-begin st) root key 0))
+             (f (rd s1 (hx r2))))
+        (if (fx< f 0)
+          (op-end s1)
+          (let* ((b (fb s1 f))
+                 (n (rd s1 (fx+ b (px n))))
+                 (eb (ebase s1 b))
+                 ((s2 !i64-vec) (lb-loop s1 eb 0 n key))
+                 (pos (rd s2 (hx r2)))
+                 (rows (fx- (rd s2 (hx rows)) 1)))
+            (op-end (if (and (fx< pos n) (fx= (rd s2 (fx+ eb (fx* pos 2))) key))
+                      (wr (wr (log-change (entry-remove s2 b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)
+                      (wr s2 (hx r1) 0))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Range scan cursor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Visit entries i.. of the leaf in frame f while key <= hi and fewer than limit rows were taken (cnt so far, value
+  ;; sum so far), storing the first pager-scan-max pairs in the scan buffer, then follow the right sibling. No page is
+  ;; pinned: a leaf is finished before the next fetch may evict it. The count and sum land in their registers at the end.
+  (def- scan-leaf ((st !i64-vec) (f i64) (i i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((b (fb st f))
+           (n (rd st (fx+ b (px n)))))
+      (cond
+        ((fx>= cnt limit) (wr (wr st (hx scann) cnt) (hx r0) sum))
+        ((fx< i n)
+         (let* ((e (fx+ (ebase st b) (fx* i 2)))
+                (k (rd st e))
+                (v (rd st (fx+ e 1))))
+           (cond
+             ((fx> k hi) (wr (wr st (hx scann) cnt) (hx r0) sum))
+             ((fx< cnt 1024)
+              (let ((o (fx+ (rx scan) (fx* cnt 2))))
+                (scan-leaf (wr (wr st o k) (fx+ o 1) v) f (fx+ i 1) hi limit (fx+ cnt 1) (fx+ sum v))))
+             (t (scan-leaf st f (fx+ i 1) hi limit (fx+ cnt 1) (fx+ sum v))))))
+        (t
+         (let ((rp (rd st (fx+ b (px right)))))
+           (if (fx= rp 0)
+             (wr (wr st (hx scann) cnt) (hx r0) sum)
+             (let* (((s1 !i64-vec) (fetch st rp -1))
+                    (g (rd s1 (hx r2))))
+               (if (fx< g 0) s1 (scan-leaf s1 g 0 hi limit cnt sum)))))))))
+
+  ;; Range scan over lo <= key <= hi returning at most limit rows: the row count goes to the scan-n register, the sum
+  ;; of their values to r0 and the first pager-scan-max (key, value) pairs to the scan buffer.
+  (def pager-scan-range ((st !i64-vec) (lo i64) (hi i64) (limit i64)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let* ((root (rd st (hx root)))
+             ((s1 !i64-vec) (descend-ro (wr (wr st (hx scann) 0) (hx r0) 0) root lo 0))
+             (f (rd s1 (hx r2))))
+        (if (fx< f 0)
+          s1
+          (let* ((b (fb s1 f))
+                 (n (rd s1 (fx+ b (px n))))
+                 (eb (ebase s1 b))
+                 ((s2 !i64-vec) (lb-loop s1 eb 0 n lo))
+                 (i (rd s2 (hx r2))))
+            (scan-leaf s2 f i hi limit 0 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Commit, checkpoint and meta pages
+  ;; ---------------------------------------------------------------------------
+
+  ;; A 4096-byte meta page image for slot pid: checkpoint LSN, root, page count, height, row count and sequence.
+  (def- meta-page ((pid i64) (seq i64) (lsn i64) (root i64) (np i64) (ht i64) (rows i64)) -> str
+    (let ((sb (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 4104) (PG-MAGIC)) pid)
+                                                    lsn)
+                                  root)
+                np)
+              ht)
+            rows)
+          0)
+        1)
+      seq)))
+      (page-seal (cat (strbuf-to-str sb) (bytes-from-tvec (i64-vec-make 502 0) 0 502)))))
+
+  ;; Write every dirty resident page (frames f..cap-1), batching up to 64 page images per io_uring submission (or
+  ;; per-page fd-pwrite when no ring is open).
+  (def- flush-dirty ((st !i64-vec) (f i64) (bufs (list str)) (offs (list i64)) (k i64)) -> !i64-vec (!fs)
+    (cond
+      ((or (fx>= f (rd st (hx used))) (fx>= k 64))
+       (let* (((s1 !i64-vec) (flush-batch st bufs offs k)))
+         (if (fx>= f (rd s1 (hx used))) s1 (flush-dirty s1 f nil nil 0))))
+      ((and (fx= (rd st (fmx f 2)) 1) (fx>= (rd st (fmx f 0)) 0))
+       (let* ((b (fb st f))
+              (s (page-seal (page-str st b)))
+              (off (fx* (rd st (fmx f 0)) 4096)))
+         (flush-dirty (wr st (fmx f 2) 0) (fx+ f 1) (cons s bufs) (cons off offs) (fx+ k 1))))
+      (t (flush-dirty st (fx+ f 1) bufs offs k))))
+
+  ;; Write one batch of k page images through the persistent ring (falling back to fd-pwrite).
+  (def- flush-batch ((st !i64-vec) (bufs (list str)) (offs (list i64)) (k i64)) -> !i64-vec (!fs)
+    (if (fx= k 0)
+      st
+      (let* ((ring (rd st (hx ring)))
+             (dbfd (rd st (hx dbfd)))
+             (rc (if (fx> ring 0) (uring-ring-pwrite-sync ring dbfd (apply vec bufs) (apply vec offs) 0) -1))
+             (ok (if (fx= rc (fx* k 4096)) t (pwrite-each dbfd bufs offs)))
+             (w (fx+ (rd st (hx writes)) k))
+             ((s1 !i64-vec) (wr st (hx writes) w)))
+        (if ok s1 (set-err s1 (PG-ERR-IO))))))
+
+  ;; Write each page image with fd-pwrite, returning nil on the first short write.
+  (def- pwrite-each ((fd i64) (bufs (list str)) (offs (list i64))) -> bool (!fs)
+    (cond
+      ((null bufs) t)
+      ((fx= (fd-pwrite fd (car bufs) (car offs)) 4096) (pwrite-each fd (cdr bufs) (cdr offs)))
+      (t nil)))
+
+  ;; Commit: write every staged WAL record as one block with one OS write (plus fdatasync in sync mode). A WAL past the
+  ;; auto-checkpoint threshold then checkpoints.
+  (def pager-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let (((s1 !i64-vec) (wal-flush-all st)))
+        (if (fx>= (rd s1 (hx woff)) (rd s1 (hx walthr))) (pager-checkpoint s1) s1))))
+
+  ;; Checkpoint: commit the WAL, write all dirty pages, fdatasync pager.db, write the other meta slot with the
+  ;; checkpoint LSN (fdatasync again), then truncate pager.wal and fsync the directory. Replay skips records at or
+  ;; below the checkpoint LSN, so a crash anywhere in between recovers correctly.
+  (def pager-checkpoint ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (if (errp st)
+      st
+      (let* (((s0 !i64-vec) (wal-flush-all st))
+             ((s1 !i64-vec) (if (errp s0) s0 (flush-dirty s0 0 nil nil 0)))
+             (dbfd (rd s1 (hx dbfd)))
+             (slot (fx- 1 (rd s1 (hx mslot))))
+             (seq (fx+ (rd s1 (hx mseq)) 1))
+             (ok1 (and (not (errp s1)) (fx= (fd-fdatasync dbfd) 0)))
+             (mp (meta-page slot seq (rd s1 (hx lsn)) (rd s1 (hx root)) (rd s1 (hx npages)) (rd s1 (hx height))
+                            (rd s1 (hx rows))))
+             (ok2 (and ok1 (fx= (fd-pwrite dbfd mp (fx* slot 4096)) 4096)
+                       (fx= (fd-fdatasync dbfd) 0)))
+             (wfd (rd s1 (hx walfd)))
+             (ok3 (and ok2 (fx= (fd-ftruncate wfd 0) 0) (or (fx= (rd s1 (hx sync)) 0) (fx= (fd-fdatasync wfd) 0)))))
+        (if (not ok3)
+          (set-err s1 (PG-ERR-IO))
+          (let ((lsn (rd s1 (hx lsn)))
+                (np (rd s1 (hx npages))))
+            (dir-fsync (wr (wr (wr (wr (wr (wr s1 (hx mslot) slot) (hx mseq) seq) (hx ckpt) lsn) (hx woff) 0) (hx flsn) lsn)
+                           (hx dpages) np)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11. Recovery: meta selection, WAL replay with LSN idempotence and torn-tail truncation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sequence number of a valid meta page image for slot pid, or -1.
+  (def- meta-seq ((s str) (pid i64)) -> i64
+    (if (page-valid-p s pid) (bytes-i64-at s 72) -1))
+
+  ;; Load the newer valid meta slot into the header (checkpoint LSN, root, page count, height, rows); none valid sets
+  ;; PG-ERR-CRC.
+  (def- meta-load ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (let* ((dbfd (rd st (hx dbfd)))
+           (m0 (fd-pread dbfd 4096 0))
+           (m1 (fd-pread dbfd 4096 4096))
+           (q0 (meta-seq m0 0))
+           (q1 (meta-seq m1 1))
+           (slot (if (fx> q1 q0) 1 0))
+           (m (if (fx= slot 1) m1 m0)))
+      (if (and (fx< q0 0) (fx< q1 0))
+        (set-err st (PG-ERR-CRC))
+        (wr (wr (wr (wr (wr (wr (wr (wr (wr (wr st (hx mslot) slot) (hx mseq) (if (fx= slot 1) q1 q0)) (hx ckpt)
+                                            (bytes-i64-at m 16))
+                                        (hx lsn) (bytes-i64-at m 16))
+                                    (hx flsn) (bytes-i64-at m 16))
+                                (hx root) (bytes-i64-at m 24))
+                            (hx npages) (bytes-i64-at m 32))
+                        (hx height) (bytes-i64-at m 40))
+                    (hx rows) (bytes-i64-at m 48))
+            (hx dpages) (fxshr (fd-size dbfd) 12)))))
+
+  ;; Apply one replayed record of type ty for page pid (payload words from byte offset po of the block): the change
+  ;; is redone only when the record LSN is newer than the page LSN (idempotent), and the frame is left dirty.
+  (def- replay-page ((st !i64-vec) (ty i64) (lsn i64) (pid i64) (p str) (po i64)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (fetch st pid 0))
+           (f (rd s1 (hx r2))))
+      (if (fx< f 0)
+        s1
+        (let* ((b (fb s1 f))
+               (plsn (rd s1 (fx+ b (px lsn))))
+               ((s2 !i64-vec)
+                (cond
+                  ((fx>= plsn lsn) s1)
+                  ((fx= ty (wx image)) (words-load s1 b p po 0))
+                  ((fx< plsn 0) (set-err s1 (PG-ERR-WAL)))
+                  ((or (fx= ty (wx put)) (fx= ty (wx ins))) (leaf-upsert-raw s1 b (bytes-i64-at p po)
+                                                                             (bytes-i64-at p (fx+ po 8))))
+                  ((fx= ty (wx del)) (leaf-delete-raw s1 b (bytes-i64-at p po)))
+                  (t (int-insert-raw s1 b (bytes-i64-at p po) (bytes-i64-at p (fx+ po 8)))))))
+          (unpin (if (or (fx>= plsn lsn) (errp s2)) s2 (wr (wr s2 (fx+ b (px lsn)) lsn) (fmx f 2) 1)) f)))))
+
+  ;; Row-count delta of a replayed record (inserts +1, deletes -1, others 0).
+  (def- rec-row-delta ((ty i64)) -> i64
+    (cond
+      ((or (fx= ty (wx ins)) (fx= ty (wx rowinc))) 1)
+      ((or (fx= ty (wx del)) (fx= ty (wx rowdec))) -1)
+      (t 0)))
+
+  ;; Smallest word count a well-formed record of type ty occupies (header, LSN, pid, then its payload), so replay
+  ;; never reads past a crafted record; an unknown type gets 3 and is rejected after the size check.
+  (def- rec-min-words ((ty i64)) -> i64
+    (cond
+      ((fx= ty (wx image)) 515)
+      ((fx= ty (wx meta)) 6)
+      ((fx= ty (wx del)) 4)
+      ((or (fx= ty (wx put)) (fx= ty (wx ins)) (fx= ty (wx iins))) 5)
+      (t 3)))
+
+  ;; Replay the records of one verified block payload p (nw words) from word w, skipping LSNs at or below the
+  ;; checkpoint and tracking the highest LSN seen.
+  (def- replay-recs ((st !i64-vec) (p str) (w i64) (nw i64)) -> !i64-vec (!fs !fs-ro)
+    (if (or (fx>= w nw) (errp st))
+      st
+      (let* ((o (fx* w 8))
+             (h (bytes-i64-at p o))
+             (ty (fxand h 255))
+             (sz (fxshr h 8))
+             (fits (and (fx>= sz (rec-min-words ty)) (fx<= sz (fx- nw w))))
+             (lsn (if fits (bytes-i64-at p (fx+ o 8)) 0))
+             (pid (if fits (bytes-i64-at p (fx+ o 16)) 0)))
+        (cond
+          ((not fits) (set-err st (PG-ERR-WAL)))
+          ((and (fx>= ty 1) (fx<= ty 6) (not (fx= ty (wx meta))) (or (fx< pid 2) (fx> pid 1099511627776)))
+           (set-err st (PG-ERR-WAL)))
+          ((fx<= lsn (rd st (hx ckpt))) (replay-recs st p (fx+ w sz) nw))
+          (t
+           (let* ((ml (if (fx> lsn (rd st (hx lsn))) lsn (rd st (hx lsn))))
+                  (rows (fx+ (rd st (hx rows)) (rec-row-delta ty)))
+                  ((s1 !i64-vec) (wr (wr st (hx lsn) ml) (hx rows) rows))
+                  ((s2 !i64-vec)
+                   (cond
+                     ((or (fx= ty (wx rowinc)) (fx= ty (wx rowdec))) s1)
+                     ((fx= ty (wx meta))
+                      (wr (wr (wr s1 (hx root) (bytes-i64-at p (fx+ o 24))) (hx npages) (bytes-i64-at p (fx+ o 32)))
+                          (hx height) (bytes-i64-at p (fx+ o 40))))
+                     ((and (fx>= ty 1) (fx<= ty 6)) (replay-page s1 ty lsn pid p (fx+ o 24)))
+                     (t (set-err s1 (PG-ERR-WAL))))))
+             (replay-recs s2 p (fx+ w sz) nw)))))))
+
+  ;; Replay WAL blocks from byte offset off; the first incomplete, mis-framed or CRC-failing block is a torn tail
+  ;; and the WAL is truncated there.
+  (def- replay-blocks ((st !i64-vec) (off i64) (size i64)) -> !i64-vec (!fs !fs-ro)
+    (let* ((wfd (rd st (hx walfd)))
+           (hdr (if (fx<= (fx+ off 32) size) (fd-pread wfd 32 off) ""))
+           (nw (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
+           (okh (and (fx= (len hdr) 32) (fx= (bytes-u32-at hdr 0) (WAL-MAGIC)) (fx> nw 0)
+                     (fx<= nw (fxshr (fx- size (fx+ off 32)) 3))))
+           (p (if okh (fd-pread wfd (fx* nw 8) (fx+ off 32)) ""))
+           (okc (and okh (fx= (len p) (fx* nw 8))
+                     (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))))
+      (cond
+        ((errp st) st)
+        (okc (replay-blocks (replay-recs st p 0 nw) (fx+ off (fx+ 32 (fx* nw 8))) size))
+        ((fx< off size) (if (fx= (fd-ftruncate wfd off) 0) (wr st (hx woff) off) (set-err st (PG-ERR-IO))))
+        (t (wr st (hx woff) off)))))
+
+  ;; Drop every clean resident frame whose page is blank (a CRC failure seen during replay that no page image
+  ;; repaired), so a later access re-reads it and reports PG-ERR-CRC.
+  (def- drop-blank ((st !i64-vec) (f i64)) -> !i64-vec
+    (cond
+      ((fx>= f (rd st (hx used))) st)
+      ((and (fx>= (rd st (fmx f 0)) 0) (fx< (rd st (fx+ (fb st f) (px lsn))) 0))
+       (let ((pid (rd st (fmx f 0))))
+         (drop-blank (wr (dir-delete st pid) (fmx f 0) -1) (fx+ f 1))))
+      (t (drop-blank st (fx+ f 1)))))
+
+  ;; Recover an existing database: load the meta page, replay the WAL, then checkpoint the recovered state.
+  (def- recover ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (meta-load st)))
+      (if (errp s1)
+        s1
+        (let* ((wsz (fd-size (rd s1 (hx walfd))))
+               ((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
+               ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
+               (lsn (rd s3 (hx lsn))))
+          (pager-checkpoint (wr s3 (hx flsn) lsn))))))
+
+  ;; Format a fresh database: an empty root leaf at page 2, then a checkpoint writes it and both meta slots.
+  (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+    (let* (((s1 !i64-vec) (new-page (wr (wr (wr st (hx npages) 2) (hx height) 1) (hx mslot) 1) 2))
+           (pid (rd s1 (hx r3)))
+           ((s2 !i64-vec) (op-end (wr (wr s1 (hx root) pid) (hx ckpt) -1)))
+           ((s3 !i64-vec) (pager-checkpoint s2)))
+      (pager-checkpoint s3)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 12. Open and close
+  ;; ---------------------------------------------------------------------------
+
+  ;; Store directory path bytes dir[i..) as 7-byte words from state word w (fixnum-safe for any byte value).
+  (def- dir-store ((st !i64-vec) (dir str) (i i64) (w i64)) -> !i64-vec
+    (if (fx>= i (len dir))
+      st
+      (let ((chunk (if (fx<= (fx+ i 7) (len dir))
+                     (bytes-u56-at dir i)
+                     (bytes-u56-at (cat (sub dir i (len dir)) (bytes-u64 0)) 0))))
+        (dir-store (wr st w chunk) dir (fx+ i 7) (fx+ w 1)))))
+
+  ;; Rebuild the stored directory path from its 7-byte words, then fsync the directory (best effort: ENOSYS where
+  ;; the platform has no directory fsync).
+  (def- dir-fsync-loop ((st !i64-vec) (w i64) (nw i64) (acc (list str))) -> !i64-vec (!fs)
+    (if (fx>= w nw)
+      (let* ((n (rd st (hx dirlen)))
+             (_ (if (fx> n 0) (fd-fsync-dir (sub (bytes-concat (reverse acc)) 0 n)) 0)))
+        st)
+      (let ((c (sub (bytes-u64 (rd st (fx+ (rx dpath) w))) 0 7)))
+        (dir-fsync-loop st (fx+ w 1) nw (cons c acc)))))
+
+  ;; fsync the database directory.
+  (def- dir-fsync ((st !i64-vec)) -> !i64-vec (!fs)
+    (let ((nw (fx/ (fx+ (rd st (hx dirlen)) 6) 7)))
+      (dir-fsync-loop st 0 nw nil)))
+
+  ;; Create dir if missing (an existing directory is fine).
+  (def- ensure-dir ((dir str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-mkdir dir))))) t))
+
+  ;; Open (creating when absent) the pager in dir (one mkdir level: the parent must exist) with a pool of cap 4 KiB
+  ;; frames (at least 16), holding an exclusive flock on pager.db (a second opener gets PG-ERR-LOCKED; a platform
+  ;; without flock, ENOSYS, runs unlocked). sync 1 fdatasyncs every WAL block write (power-loss durable commits); 0
+  ;; writes it to the OS only (process-crash durable). An existing database is recovered (WAL replay + checkpoint).
+  ;; Check pager-ix-err afterwards; on error every fd is already closed.
+  (def pager-open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((c (if (fx< cap 16) 16 cap))
+           ((s0 !i64-vec) (st-new c))
+           (_d (ensure-dir dir))
+           (dbfd (fd-open (cat dir "/pager.db") 6 420))
+           (wfd (fd-open (cat dir "/pager.wal") 6 420))
+           (lk (if (fx>= dbfd 0) (fd-flock dbfd 6) -1))
+           (lk-ok (or (fx>= lk 0) (fx= lk -38)))
+           (ring (if (and (fx>= dbfd 0) (fx>= wfd 0) lk-ok) (uring-open 64) -1))
+           (dl (if (fx<= (len dir) 3584) (len dir) 0))
+           ((s1 !i64-vec) (wr (wr (wr (wr (wr (dir-store s0 (sub dir 0 dl) 0 (rx dpath)) (hx dirlen) dl) (hx dbfd) dbfd)
+                                      (hx walfd) wfd)
+                                  (hx ring) (if (fx> ring 0) ring -1))
+                              (hx sync) (if (fx= sync 0) 0 1))))
+      (open-finish (open-files s1 dbfd wfd lk lk-ok))))
+
+  ;; Validate the opened files and bring the database up: a missing fd or a failed flock (EAGAIN = PG-ERR-LOCKED,
+  ;; any other errno = PG-ERR-IO) fails; both files empty formats a fresh database; a pager.db shorter than its two
+  ;; meta pages (or empty beside a non-empty WAL) is truncated or corrupt and fails closed with PG-ERR-CORRUPT, the
+  ;; file left untouched; anything else is recovered.
+  (def- open-files ((st !i64-vec) (dbfd i64) (wfd i64) (lk i64) (lk-ok bool)) -> !i64-vec (!fs !fs-ro)
+    (cond
+      ((or (fx< dbfd 0) (fx< wfd 0)) (set-err st (PG-ERR-IO)))
+      ((fx= lk -11) (set-err st (PG-ERR-LOCKED)))
+      ((not lk-ok) (set-err st (PG-ERR-IO)))
+      ((and (fx= (fd-size dbfd) 0) (fx= (fd-size wfd) 0)) (format-new st))
+      ((fx< (fd-size dbfd) 8192) (set-err st (PG-ERR-CORRUPT)))
+      (t (recover st))))
+
+  ;; On a failed open, close the ring and both fds (releasing the flock) and mark them closed (-1), so the caller
+  ;; never leaks them and pager-close or pager-crash-close on the returned state is a harmless no-op.
+  (def- open-finish ((st !i64-vec)) -> !i64-vec (!fs)
+    (if (not (errp st))
+      st
+      (let* ((ring (rd st (hx ring)))
+             (_r (if (fx> ring 0) (uring-close ring) 0))
+             (_a (if (fx>= (rd st (hx dbfd)) 0) (fd-close (rd st (hx dbfd))) 0))
+             (_b (if (fx>= (rd st (hx walfd)) 0) (fd-close (rd st (hx walfd))) 0)))
+        (wr (wr (wr st (hx ring) -1) (hx dbfd) -1) (hx walfd) -1))))
+
+  ;; Close the file descriptors and the ring without flushing anything (the WAL staging buffer and dirty pages are
+  ;; lost), which is exactly what a process crash leaves behind; returns the error register.
+  (def pager-crash-close ((st !i64-vec)) -> i64 (!fs)
+    (let* ((e (rd st (hx err)))
+           (ring (rd st (hx ring)))
+           (_r (if (fx> ring 0) (uring-close ring) 0))
+           (_a (if (fx>= (rd st (hx dbfd)) 0) (fd-close (rd st (hx dbfd))) 0))
+           (_b (if (fx>= (rd st (hx walfd)) 0) (fd-close (rd st (hx walfd))) 0)))
+      e))
+
+  ;; Checkpoint and close; returns 0 or the PG-ERR-* code.
+  (def pager-close ((st !i64-vec)) -> i64 (!fs !fs-ro)
+    (pager-crash-close (pager-checkpoint st))))
