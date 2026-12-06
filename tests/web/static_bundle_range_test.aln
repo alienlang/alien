@@ -34,9 +34,13 @@
     ((wt/RespBytes s) s)
     (_ "")))
 
+;; Construct a synthetic WebReq with explicit method.
+(def- mk-req-m ((meth str) (path str) (hdrs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "cdn.example.com" hdrs (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "req-r"))
+
 ;; Construct a synthetic GET WebReq.
 (def- mk-req ((path str) (hdrs (list (pair str str)))) -> wt/WebReq
-  (wt/make-webreq (wt/ProtoH1) "GET" path "" "cdn.example.com" hdrs (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "req-r"))
+  (mk-req-m "GET" path hdrs))
 
 ;; Construct a synthetic ReqEnv.
 (def- mk-env () -> wt/ReqEnv
@@ -63,9 +67,9 @@
     (chk "rng-oob-416"
       (match (sb/static-parse-byte-range "bytes=10-12" 10)
         ((sb/RangeUnsatisfiable) t) (_ nil)))
-    (chk "rng-inverted-416"
+    (chk "rng-inverted-ignore"
       (match (sb/static-parse-byte-range "bytes=5-2" 10)
-        ((sb/RangeUnsatisfiable) t) (_ nil)))
+        ((sb/RangeIgnore) t) (_ nil)))
     (chk "rng-zero-suffix-416"
       (match (sb/static-parse-byte-range "bytes=-0" 10)
         ((sb/RangeUnsatisfiable) t) (_ nil)))
@@ -87,7 +91,9 @@
          (r-multi (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-1, 4-5"))) env))
          (r-ir-ok (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "\"app-1\""))) env))
          (r-ir-bad (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "\"other\""))) env))
-         (r-ir-weak (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "W/\"app-1\""))) env)))
+         (r-ir-weak (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "W/\"app-1\""))) env))
+         (r-inv (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=5-2"))) env))
+         (r-head-rng (sb/static-bundle-serve b1 (mk-req-m "HEAD" "/app.js" (list (cons "range" "bytes=0-2"))) env)))
     (and
       (chk "serve-206-status" (fx= (wt/webresp-status r-206) 206))
       (chk "serve-206-body" (equal (resp-body-str r-206) "2345"))
@@ -105,7 +111,10 @@
       (chk "serve-if-range-mismatch-200" (and (fx= (wt/webresp-status r-ir-bad) 200)
                                               (equal (resp-body-str r-ir-bad) "0123456789")))
       (chk "serve-if-range-weak-200" (and (fx= (wt/webresp-status r-ir-weak) 200)
-                                          (equal (resp-body-str r-ir-weak) "0123456789"))))))
+                                          (equal (resp-body-str r-ir-weak) "0123456789")))
+      (chk "serve-inverted-range-200" (and (fx= (wt/webresp-status r-inv) 200)
+                                           (equal (resp-body-str r-inv) "0123456789")))
+      (chk "serve-head-ignores-range-200" (fx= (wt/webresp-status r-head-rng) 200)))))
 
 ;; 3. Pre-compressed br/gzip variant registration, qvalue negotiation, Vary, and distinct ETag tests.
 (def- test-compressed-negotiation () -> bool
@@ -132,7 +141,14 @@
          ;; Range on br variant slices compressed representation cleanly
          (r-br-206 (sb/static-bundle-serve b3 (mk-req "/bundle.wasm"
                                                 (list (cons "accept-encoding" "br")
-                                                      (cons "range" "bytes=0-1"))) env)))
+                                                      (cons "range" "bytes=0-1"))) env))
+         ;; Pre-compressed HTML must preserve raw-html-unsafe=t for both 200 and 206
+         (bh1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/index.html" "<h1>Hi</h1>" "\"h1\"" t)))
+         (bh2 (ok-b (sb/static-bundle-add-encoded bh1 "/index.html" "br" "BR-HTML-BYTES")))
+         (r-html-br-200 (sb/static-bundle-serve bh2 (mk-req "/index.html" (list (cons "accept-encoding" "br"))) env))
+         (r-html-br-206 (sb/static-bundle-serve bh2 (mk-req "/index.html"
+                                                      (list (cons "accept-encoding" "br")
+                                                            (cons "range" "bytes=0-3"))) env)))
     (and
       (chk "enc-reject-unknown" (match bad-enc ((res/Err _) t) (_ nil)))
       (chk "enc-reject-missing-base" (match bad-path ((res/Err _) t) (_ nil)))
@@ -159,7 +175,15 @@
       (chk "enc-br-range-206" (and (fx= (wt/webresp-status r-br-206) 206)
                                    (equal (resp-hdr r-br-206 "content-encoding") "br")
                                    (equal (resp-hdr r-br-206 "content-range") "bytes 0-1/8")
-                                   (equal (resp-body-str r-br-206) "BR"))))))
+                                   (equal (resp-body-str r-br-206) "BR")))
+      (chk "enc-br-html-200-raw-flag" (and (fx= (wt/webresp-status r-html-br-200) 200)
+                                           (equal (resp-hdr r-html-br-200 "content-encoding") "br")
+                                           (equal (resp-hdr r-html-br-200 "content-type") "text/html; charset=utf-8")
+                                           (wt/webresp-raw-html-unsafe r-html-br-200)))
+      (chk "enc-br-html-206-raw-flag" (and (fx= (wt/webresp-status r-html-br-206) 206)
+                                           (equal (resp-hdr r-html-br-206 "content-encoding") "br")
+                                           (equal (resp-hdr r-html-br-206 "content-type") "text/html; charset=utf-8")
+                                           (wt/webresp-raw-html-unsafe r-html-br-206))))))
 
 ;; Run all Range and compression tests for exp.web.static_bundle.
 (def main () -> i64
