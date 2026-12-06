@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; fd-mmap-ro, uring-batch-pwrite-sync and uring-batch-pread-u8 must reject a descriptor outside [0, 2^31) as EBADF:
+;; Linux truncates fds to 32 bits, so fd + k * 2^32 used to map, overwrite or read the open file behind fd itself.
+
+;; Out-of-range descriptor values; the first four have the same low 32 bits as fd, so the kernel would see fd.
+(def- bad-fds ((fd i64)) -> (list i64)
+  (list (+ fd 4294967296) (- fd 4294967296) (+ fd 576460752303423488) (+ fd -1152921504606846976)
+        2147483648 4294967295 -1 -100))
+
+;; List of n copies of x.
+(def- rep-str ((n i64) (x str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-str (fx- n 1) x (cons x acc))))
+
+;; List of n copies of the integer x.
+(def- rep-int ((n i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-int (fx- n 1) x (cons x acc))))
+
+;; List of the integers i, i + 1, ..., n - 1.
+(def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
+
+;; Failure list acc with label prepended unless ok holds.
+(def- note ((ok bool) (label str) (acc (list str))) -> (list str)
+  (if ok acc (cons label acc)))
+
+;; Labels of the checks that failed for one bad descriptor (the file behind the real fd must stay untouched).
+(def- bad-fd-fails ((bad i64) (acc (list str))) -> (list str) (!fs !fs-ro !try)
+  (let* ((h (fd-mmap-ro bad 16 0))
+         (w1 (uring-batch-pwrite-sync bad (vec "XXXX") (vec 0) 0))
+         (w40 (uring-batch-pwrite-sync bad (apply vec (rep-str 40 "Y" nil)) (apply vec (iota 0 40 nil)) 1))
+         (r1 (at (xa-try (lambda () (uring-batch-pread-u8 bad (vec 4) (vec 0)))) 0))
+         (r40 (at (xa-try (lambda () (uring-batch-pread-u8 bad (apply vec (rep-int 40 1 nil)) (apply vec (iota 0 40 nil))))) 0))
+         (tag (cat " fd=" (str bad))))
+    (note (eq r40 'err) (cat "pread40" tag)
+      (note (eq r1 'err) (cat "pread1" tag)
+        (note (fx= w40 -9) (cat "pwrite40" tag " rc=" (str w40))
+          (note (fx= w1 -9) (cat "pwrite1" tag " rc=" (str w1))
+            (note (fx= h -9) (cat "mmap" tag " h=" (str h)) acc)))))))
+
+;; Labels of failed checks across every bad descriptor, newest last.
+(def- all-fails ((bads (list i64)) (acc (list str))) -> (list str) (!fs !fs-ro !try)
+  (if (null bads) (reverse acc) (all-fails (cdr bads) (bad-fd-fails (car bads) acc))))
+
+;; Positive control: the real descriptor still maps, writes and reads through all three builtins.
+(def- good-fd-ok ((fd i64)) -> bool (!fs !fs-ro !try)
+  (let* ((h (fd-mmap-ro fd 16 0))
+         (m (if (fx> h 0) (fd-mmap-read-u8 h 0 4) (u8-vec-make 0 0)))
+         (_ (if (fx> h 0) (fd-munmap h) 0))
+         (w (uring-batch-pwrite-sync fd (vec "tail") (vec 16) 1))
+         (r (uring-batch-pread-u8 fd (vec 4 4) (vec 0 16))))
+    (and (fx> h 0) (fx= (u8-vec-len m) 4) (fx= (u8-vec-ref m 0) 83) (fx= w 4)
+         (fx= (u8-vec-ref (vec-ref r 0) 0) 83) (fx= (u8-vec-ref (vec-ref r 1) 0) 116))))
+
+;; Write a 16-byte file, probe every bad descriptor, then check the file is unchanged and the real fd still works.
+(def main () -> str (!io !fs !fs-ro !try)
+  (let* ((path (cat "/tmp/r46_uring_mmap_fd_range_" (str (sys-time-ns)) ".bin"))
+         (fd (fd-open path 22 384))
+         (_ (fd-pwrite fd "SECRET-0123456789" 0))
+         (fails (all-fails (bad-fds fd) nil))
+         (after (fd-pread fd 17 0))
+         (good (good-fd-ok fd))
+         (_ (fd-close fd))
+         (_ (sys-unlink path)))
+    (cond
+      ((not (null fails)) (cat "FAIL: " (string-join fails ", ")))
+      ((not (equal after "SECRET-0123456789")) (cat "FAIL: file changed to " after))
+      ((not good) "FAIL: real descriptor no longer works")
+      (t "R46_URING_MMAP_FD_RANGE_OK"))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1112 fns, 0 structs | 123 effectful]
+// [Alien pure view (js) | 1113 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2690,6 +2690,16 @@ function xaXaoTextRipopExt(opc, r, lbl, pos, rem, tbl, chs, defs, rels) {
   return xaXaoTextLoop(rem, (pos + 7n), tbl, cons(pk, chs), defs, cons(cons((pos + 3n), lbl), rels));
 }
 
+/** Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external. */
+function xaXaoTextMovdquXrip(xmm, lbl, pos, rem, tbl, chs, defs, rels) {
+  const sz = ((xaRegHi(xaChkReg16(xmm, "movdqu-xrip")) === 1n) ? 9n : 8n);
+  if ((!(al_truthy(xaSbHasP(lbl, tbl))))) {
+    return xaXaoTextLoop(rem, (pos + sz), tbl, xaEncMovdquXripExt(xmm, chs), defs, cons(cons((pos + (sz - 4n)), lbl), rels));
+  } else {
+    return xaXaoTextLoop(rem, (pos + sz), tbl, xaEncMovdquXripRaw(xmm, lbl, pos, tbl, chs), defs, rels);
+  }
+}
+
 /** Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations. */
 function xaXaoTextLoop(insts, pos, tbl, chs, defs, rels) {
   if ((insts === null)) {
@@ -2712,6 +2722,8 @@ function xaXaoTextLoop(insts, pos, tbl, chs, defs, rels) {
       return xaXaoTextRipop(139n, nth(1n, ins), nth(2n, ins), pos, rem, tbl, chs, defs, rels);
     } else if (al_equal(op, 17n)) {
       return xaXaoTextRipop(137n, nth(2n, ins), nth(1n, ins), pos, rem, tbl, chs, defs, rels);
+    } else if (al_equal(op, 180n)) {
+      return xaXaoTextMovdquXrip(nth(1n, ins), nth(2n, ins), pos, rem, tbl, chs, defs, rels);
     } else {
       const sz = xaInstSize(ins, pos);
       const nchs = xaEncInstRaw(ins, pos, tbl, chs);
