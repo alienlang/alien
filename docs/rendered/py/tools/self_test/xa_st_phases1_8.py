@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 94 fns, 0 structs | 60 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 61 effectful]
 # effects: sys-exec=23, spawn=11
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2358,10 +2358,25 @@ def xat_verify_os_builtins(td):
                 else:
                     return None
 
-# Run `alien-eval --self-test` when the evaluator binary is present.
-# !caps: (!fs-ro !exec)
-def xat_verify_eval_bin(eval_bin):
+# Forward each `[SKIP]` line a child self-test printed to the phase's skips.log under tool tag "=" (printed verbatim),
+# so a skipped child check makes the phase PASS-WITH-SKIPS instead of vanishing behind its PASS.
+# !caps: (!io !fs)
+def xat_forward_child_skips(lines, td):
+    if (lines is None):
+        return None
+    else:
+        ln = xat_trim(head(lines))
+        sk = xat_td_of(td)
+        if (al_truthy(xat_startswith(ln, "[SKIP] ")) and (not al_equal(sk, ""))):
+            print(("  " + ln))
+            append_file((sk + "/skips.log"), ("=|" + al_sub(ln, 7, al_len(ln)) + "\n"))
+        return xat_forward_child_skips(tail(lines), td)
+
+# Run `alien-eval --self-test` when the evaluator binary is present; a missing binary is logged as a skip.
+# !caps: (!io !fs !fs-ro !exec)
+def xat_verify_eval_bin(eval_bin, td):
     if (al_equal(eval_bin, "") or (xat_stat_exists(eval_bin) is None)):
+        xat_skip("alien-eval", "Phase 6 alien-eval --self-test", td)
         return (None, "eval:skip")
     else:
         ok, out, err = xat_exec_check([eval_bin, "--self-test"], "", "Phase6 eval --self-test")
@@ -2370,16 +2385,19 @@ def xat_verify_eval_bin(eval_bin):
         else:
             return (out, "eval:FAIL")
 
-# Run `alien-link --self-test` plus cold, warm, and 1-file-edit incremental XAO link verification.
-# !caps: (!fs !exec)
+# Run `alien-link --self-test` (with this phase's compiler, its [SKIP] lines forwarded) plus cold, warm, and 1-file-edit
+# incremental XAO link verification; a missing linker binary is logged as a skip.
+# !caps: (!io !fs !exec)
 def xat_verify_linker_bin(linker_bin, comp, td):
     if (al_equal(linker_bin, "") or (xat_stat_exists(linker_bin) is None)):
+        xat_skip("alien-link", "Phase 6 alien-link --self-test and XAO links", td)
         return (None, "linker:skip")
     else:
-        ok0, out0, err0 = xat_exec_check([linker_bin, "--self-test"], "", "Phase6 linker --self-test")
+        ok0, out0, err0 = xat_exec_check([linker_bin, "--self-test", "--compiler", comp], "", "Phase6 linker --self-test")
         if (ok0 is None):
             return (out0, "linker:FAIL")
         else:
+            _sk = xat_forward_child_skips(xat_split_lines_loop(out0, 0, al_len(out0), None), td)
             xa = xat_put_file(
                 td,
                 "xao_a.aln",
@@ -2608,10 +2626,11 @@ def xat_verify_linker_xmod(linker_bin, comp, td):
             )
         )
 
-# Verify the standalone `alien` CLI compiles and runs a program.
+# Verify the standalone `alien` CLI compiles and runs a program; a missing CLI binary is logged as a skip.
 # !caps: (!io !fs !exec)
 def xat_verify_cli_bin(cli_bin, comp, td):
     if (al_equal(cli_bin, "") or (xat_stat_exists(cli_bin) is None)):
+        xat_skip("alien", "Phase 6 alien CLI ELF run", td)
         return (None, "cli:skip")
     else:
         src = xat_put_file(
@@ -2638,7 +2657,7 @@ def xat_run_phase6(cfg, td):
         xat_verify_os_builtins(td),
         lambda: xat_bind_err(
             e_ev(s_ev),
-            xat_verify_eval_bin(cfg.get("eval")),
+            xat_verify_eval_bin(cfg.get("eval"), td),
             xat_bind_err(
                 e_lk(s_lk),
                 xat_verify_linker_bin(cfg.get("linker"), comp, td),

@@ -2,6 +2,7 @@
 ;;; Run with: build/alien --lib-dir lib --file tests/db/run_db_tests.aln --run main
 
 (import result :as res)
+(import exp.testkit :as tk)
 (import exp.db.types :as dbt)
 (import exp.db.btree :as bt)
 (import exp.db.store :as st)
@@ -1056,7 +1057,8 @@
 (def- test-tier1-enosys () -> bool (!io !fs !fs-ro !exec !try)
   (in-storage-scratch "enosys" (lambda ((work str)) (tier1-enosys-cases work))))
 
-;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing summary and returning 0 on pass or 1 on failure.
+;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing the summary; returns 0 on pass and fails closed (nonzero
+;; exit via tk/finish!) otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t1 (test-types-and-codecs))
          (t2 (test-btree))
@@ -1074,6 +1076,5 @@
          (t13 (test-storage-integration))
          (t14 (test-tier1-enosys))
          (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14)))
-    (if all
-      (progn (print "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED") 0)
-      (progn (print "[FAIL] AlienDB M0+Tier2+mmap+uring suite had failures") 1))))
+    (tk/finish! all "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED" "AlienDB M0+Tier2+mmap+uring suite had failures"))
+)

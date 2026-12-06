@@ -31,6 +31,7 @@
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.num :as num)
 (import exp.ml.runtime :as rt)
 (import exp.ml.tensor :as ten)
@@ -931,6 +932,4 @@
         (if (not (and (vecp run-res) (eq (at run-res 0) 'ok)))
           (print (cat "ERROR: " (format-sexp run-res)))
           nil)
-        (if (fx= rc 0)
-          (progn (print "M9_RLVR_E2E_ALL_PASSED") 0)
-          (progn (print "M9_RLVR_E2E_FAILED") 1))))))
+        (tk/finish! (fx= rc 0) "M9_RLVR_E2E_ALL_PASSED" "M9_RLVR_E2E_FAILED")))))

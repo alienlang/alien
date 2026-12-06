@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 94 fns, 0 structs | 60 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 61 effectful]
 % effects: sys-exec=23, spawn=11
 -module(alien_mod).
--export([xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/4, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_tcp_pair_run/5, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_verify_eval_bin/1, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0]).
+-export([xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/4, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_tcp_pair_run/5, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_forward_child_skips/2, xat_verify_eval_bin/2, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0]).
 
 %% Emit GAS assembly for the direct IR opcode test, assemble/link with `as`/`ld`, run it, and check `ldd`/`objdump`.
 % !caps: (!io !fs !exec)
@@ -2745,11 +2745,31 @@ xat_verify_os_builtins(Td) ->
         end
     end.
 
-%% Run `alien-eval --self-test` when the evaluator binary is present.
-% !caps: (!fs-ro !exec)
-xat_verify_eval_bin(EvalBin) ->
+%% Forward each `[SKIP]` line a child self-test printed to the phase's skips.log under tool tag "=" (printed verbatim),
+%% so a skipped child check makes the phase PASS-WITH-SKIPS instead of vanishing behind its PASS.
+% !caps: (!io !fs)
+xat_forward_child_skips(Lines, Td) ->
+    case (Lines =:= nil orelse Lines =:= []) of
+        true -> nil;
+        false ->
+            Ln = xat_trim(al_car(Lines)),
+            Sk = xat_td_of(Td),
+            case (al_truthy(xat_startswith(Ln, "[SKIP] ")) andalso (not (Sk =:= ""))) of
+                true ->
+                    print(("  " ++ Ln)),
+                    append_file((Sk ++ "/skips.log"), ("=|" ++ al_sub(Ln, 7, al_len(Ln)) ++ "\n"));
+                false -> nil
+            end,
+            xat_forward_child_skips(al_cdr(Lines), Td)
+    end.
+
+%% Run `alien-eval --self-test` when the evaluator binary is present; a missing binary is logged as a skip.
+% !caps: (!io !fs !fs-ro !exec)
+xat_verify_eval_bin(EvalBin, Td) ->
     case ((EvalBin =:= "") orelse al_null(xat_stat_exists(EvalBin))) of
-        true -> {values, nil, "eval:skip"};
+        true ->
+            xat_skip("alien-eval", "Phase 6 alien-eval --self-test", Td),
+            {values, nil, "eval:skip"};
         false ->
             {values, Ok, Out, Err} = xat_exec_check([EvalBin, "--self-test"], "", "Phase6 eval --self-test"),
             case al_truthy(Ok) of
@@ -2758,16 +2778,20 @@ xat_verify_eval_bin(EvalBin) ->
             end
     end.
 
-%% Run `alien-link --self-test` plus cold, warm, and 1-file-edit incremental XAO link verification.
-% !caps: (!fs !exec)
+%% Run `alien-link --self-test` (with this phase's compiler, its [SKIP] lines forwarded) plus cold, warm, and 1-file-edit
+%% incremental XAO link verification; a missing linker binary is logged as a skip.
+% !caps: (!io !fs !exec)
 xat_verify_linker_bin(LinkerBin, Comp, Td) ->
     case ((LinkerBin =:= "") orelse al_null(xat_stat_exists(LinkerBin))) of
-        true -> {values, nil, "linker:skip"};
+        true ->
+            xat_skip("alien-link", "Phase 6 alien-link --self-test and XAO links", Td),
+            {values, nil, "linker:skip"};
         false ->
-            {values, Ok0, Out0, Err0} = xat_exec_check([LinkerBin, "--self-test"], "", "Phase6 linker --self-test"),
+            {values, Ok0, Out0, Err0} = xat_exec_check([LinkerBin, "--self-test", "--compiler", Comp], "", "Phase6 linker --self-test"),
             case (Ok0 =:= nil orelse Ok0 =:= []) of
                 true -> {values, Out0, "linker:FAIL"};
                 false ->
+                    _Sk = xat_forward_child_skips(xat_split_lines_loop(Out0, 0, al_len(Out0), nil), Td),
                     Xa = xat_put_file(
                         Td,
                         "xao_a.aln",
@@ -3050,11 +3074,13 @@ xat_verify_linker_xmod(LinkerBin, Comp, Td) ->
             end
     end.
 
-%% Verify the standalone `alien` CLI compiles and runs a program.
+%% Verify the standalone `alien` CLI compiles and runs a program; a missing CLI binary is logged as a skip.
 % !caps: (!io !fs !exec)
 xat_verify_cli_bin(CliBin, Comp, Td) ->
     case ((CliBin =:= "") orelse al_null(xat_stat_exists(CliBin))) of
-        true -> {values, nil, "cli:skip"};
+        true ->
+            xat_skip("alien", "Phase 6 alien CLI ELF run", Td),
+            {values, nil, "cli:skip"};
         false ->
             Src = xat_put_file(
                 Td,
@@ -3082,7 +3108,7 @@ xat_run_phase6(Cfg, Td) ->
         _ ->
             xat_bind_err(
                 e_ev('s-ev'),
-                xat_verify_eval_bin(maps:get("eval", Cfg, nil)),
+                xat_verify_eval_bin(maps:get("eval", Cfg, nil), Td),
                 xat_bind_err(
                     e_lk('s-lk'),
                     xat_verify_linker_bin(maps:get("linker", Cfg, nil), Comp, Td),

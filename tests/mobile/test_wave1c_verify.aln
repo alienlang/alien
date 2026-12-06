@@ -189,7 +189,8 @@
     ((sh/exec-p (car paths)) (missing-tool (cdr paths)))
     (t (car paths))))
 
-;; Confirm that both the runtime fixtures and the native mutation gate are exercised.
+;; Confirm that both the runtime fixtures and the native mutation gate are exercised. Exit status 77 (not 1, which a
+;; failed check also produces) means everything ran except the optional Lean audit, so a runner can tell the two apart.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (runtime-checks)
   (window-ast-check)
@@ -207,7 +208,7 @@
               0)
             (progn
               (print "[SKIP] Wave 1C Lean theorem audit: lean not found")
-              1))))
+              77))))
       (progn
         (print (cat "[SKIP] Wave 1C native mutation: " missing " not found"))
         1))))

@@ -1724,23 +1724,39 @@
                        "Phase6 bytes-u32-at / bytes-u64-at mismatch")
                       (t nil)))))))))))))
 
-;; Run `alien-eval --self-test` when the evaluator binary is present.
-(def xat-verify-eval-bin (eval-bin) (!fs-ro !exec)
+;; Forward each `[SKIP]` line a child self-test printed to the phase's skips.log under tool tag "=" (printed verbatim),
+;; so a skipped child check makes the phase PASS-WITH-SKIPS instead of vanishing behind its PASS.
+(def xat-forward-child-skips (lines td) (!io !fs)
+  (if (null lines)
+    nil
+    (let ((ln (xat-trim (car lines)))
+          (sk (xat-td-of td)))
+      (if (and (xat-startswith ln "[SKIP] ") (not (equal sk "")))
+        (progn
+          (print (cat "  " ln))
+          (append-file (cat sk "/skips.log") (cat "=|" (sub ln 7 (len ln)) "\n")))
+        nil)
+      (xat-forward-child-skips (cdr lines) td))))
+
+;; Run `alien-eval --self-test` when the evaluator binary is present; a missing binary is logged as a skip.
+(def xat-verify-eval-bin (eval-bin td) (!io !fs !fs-ro !exec)
   (if (or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
-    (values nil "eval:skip")
+    (progn (xat-skip "alien-eval" "Phase 6 alien-eval --self-test" td) (values nil "eval:skip"))
     (bind (ok out err)
       (xat-exec-check (list eval-bin "--self-test") "" "Phase6 eval --self-test")
       (if ok (values nil "eval:PASS") (values out "eval:FAIL")))))
 
-;; Run `alien-link --self-test` plus cold, warm, and 1-file-edit incremental XAO link verification.
-(def xat-verify-linker-bin (linker-bin comp td) (!fs !exec)
+;; Run `alien-link --self-test` (with this phase's compiler, its [SKIP] lines forwarded) plus cold, warm, and 1-file-edit
+;; incremental XAO link verification; a missing linker binary is logged as a skip.
+(def xat-verify-linker-bin (linker-bin comp td) (!io !fs !exec)
   (if (or (equal linker-bin "") (null (xat-stat-exists linker-bin)))
-    (values nil "linker:skip")
+    (progn (xat-skip "alien-link" "Phase 6 alien-link --self-test and XAO links" td) (values nil "linker:skip"))
     (bind (ok0 out0 err0)
-      (xat-exec-check (list linker-bin "--self-test") "" "Phase6 linker --self-test")
+      (xat-exec-check (list linker-bin "--self-test" "--compiler" comp) "" "Phase6 linker --self-test")
       (if (null ok0)
         (values out0 "linker:FAIL")
-        (let* ((xa (xat-put-file td "xao_a.aln" "(defun bias () 10)\n(defun-local h (x) (fx+ x 1))\n(defun fa (x) (fx+ (h x) (bias)))\n"))
+        (let* ((_sk (xat-forward-child-skips (xat-split-lines-loop out0 0 (len out0) nil) td))
+               (xa (xat-put-file td "xao_a.aln" "(defun bias () 10)\n(defun-local h (x) (fx+ x 1))\n(defun fa (x) (fx+ (h x) (bias)))\n"))
                (xb (xat-put-file td "xao_b.aln" "(defun-local h (x) (fx* x 2))\n(defun fb (x) (fx+ (fa x) (h x)))\n"))
                (xm (xat-put-file td "xao.manifest" (cat xa "\n" xb "\n")))
                (xc (xat-path-join td "xao_cache"))
@@ -1885,10 +1901,10 @@
                                   ;; dropping the ! from A's signature makes the shared use legal again (N recompiles)
                                   (xat-xm-link linker-bin comp xmn xe xc nil "Phase6 xmod unique->plain signature change"))))))))))))))))))
 
-;; Verify the standalone `alien` CLI compiles and runs a program.
+;; Verify the standalone `alien` CLI compiles and runs a program; a missing CLI binary is logged as a skip.
 (def xat-verify-cli-bin (cli-bin comp td) (!io !fs !exec)
   (if (or (equal cli-bin "") (null (xat-stat-exists cli-bin)))
-    (values nil "cli:skip")
+    (progn (xat-skip "alien" "Phase 6 alien CLI ELF run" td) (values nil "cli:skip"))
     (let ((src (xat-put-file td "cli_demo.aln" "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n")))
       (bind (ok1 out1 err1)
         (xat-exec-check (list cli-bin "--native-compiler" comp "--file" src "--run" "sq-sum" "--args" "(100 0)")
@@ -1902,7 +1918,7 @@
   (let* ((t0 (sys-time-ns))
          (comp (get cfg "compiler")))
     (or (xat-verify-os-builtins td)
-        (xat-bind-err (e-ev s-ev) (xat-verify-eval-bin (get cfg "eval"))
+        (xat-bind-err (e-ev s-ev) (xat-verify-eval-bin (get cfg "eval") td)
           (xat-bind-err (e-lk s-lk) (xat-verify-linker-bin (get cfg "linker") comp td)
             (xat-bind-err (e-cl s-cl) (xat-verify-cli-bin (get cfg "cli") comp td)
               (or (xat-verify-linker-xmod (get cfg "linker") comp td)

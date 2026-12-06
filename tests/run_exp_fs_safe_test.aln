@@ -4,6 +4,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -61,13 +62,24 @@
        (let ((ap (sh/abs-path cand-repo))) (if (null ap) cand-repo ap)))
       (t (sh/which "alien")))))
 
-;; Run one exp_fs_safe check in repo-dir, verifying exit code 0 and ALL_TESTS_PASSED, updating (pass . fail).
+;; Prints each forwarded [SKIP] line indented under the check that produced it.
+(def- print-skips ((lines (list str))) -> bool !io
+  (if (null lines)
+    t
+    (progn
+      (print (cat "  " (car lines)))
+      (print-skips (cdr lines)))))
+
+;; Run one exp_fs_safe check in repo-dir, verifying exit code 0 and ALL_TESTS_PASSED, updating (pass . fail). The
+;; check's [SKIP] lines (tk/skip-scan) are forwarded on every outcome, so a skipped subcheck (such as the permission
+;; checks under root) is never hidden behind a plain [PASS].
 (def run-one-test (repo-dir desc argv tally) (!io !exec)
   (let* ((res (sh/exec-in-dir repo-dir nil argv ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
-         (f-cnt (cdr tally)))
+         (f-cnt (cdr tally))
+         (_sk (print-skips (tk/skip-scan out))))
     (cond
       ((not (fx= rc 0))
        (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))

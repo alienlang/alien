@@ -14,8 +14,8 @@
 ;;;   (3) The same parity and CUDA Graph checks on a physical GPU when one is available ([SKIP] otherwise).
 ;;;   (4) PyTorch CUDA parity through bench/ml/bench_gpu_recsys_plan.aln --parity-only when a GPU and a
 ;;;       PyTorch interpreter (ALIEN_ML_TORCH_PY or ALIEN_BENCH_PY) are available ([SKIP] otherwise).
-;;;   (5) Optional: --asan builds a Clang ASan + UBSan daemon (ALIEN_ML_ASAN_CC, else clang on PATH) and
-;;;       reruns gate (2) on mock CUDA.
+;;;   (5) Optional: --asan builds an ASan + UBSan daemon with the compiler exp.san_probe finds (ALIEN_ML_SAN_CC,
+;;;       ALIEN_ML_SANITIZER_CC, clang, gcc, cc; [SKIP] when none links the sanitizers) and reruns gate (2) on mock CUDA.
 ;;;   Gates (2), (3) and (5) also run the fix-round regressions first: TBE_BWD_ADAGRAD with bags that overlap
 ;;;   across tables over recycled scratch (direct and plan; active rows clamped to rows_cap), PLAN_RUN inside a
 ;;;   caller's CGRAPH_BEGIN capture replayed after PLAN_FREE, PLAN_FREE refused mid-capture, and a
@@ -29,6 +29,7 @@
 (import exp.ml.runtime :as rt)
 (import exp.ml.bin_codec :as bc)
 (import exp.sh :as sh)
+(import exp.san_probe :as sp)
 (import exp.str :as s)
 (import exp.ml.cuda_ops :as cops)
 (import exp.ml.gpu_ir :as ir)
@@ -87,12 +88,14 @@
          (_o (sh/write-atomic out (at r 1) 384)))
     (at r 1)))
 
-;; Runs ptxas -v for one target and checks every kernel reports 0 spill bytes.
+;; Runs ptxas -v for one target and checks every kernel reports 0 spill bytes. An optional target [SKIP]s only when this
+;; ptxas does not know it ("is not defined for option 'gpu-name'"); any other ptxas failure fails the gate.
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n-entries i64) (optional bool)) -> bool
   (!io !exec)
   (let ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) "")))
     (cond
-      ((and optional (not (fx= 0 (at r 0))))
+      ((and optional (not (fx= 0 (at r 0)))
+            (s/contains (cat (at r 1) (at r 2)) "is not defined for option 'gpu-name'"))
        (let ((_m (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))) t))
       (t
        (let* ((_ok (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0))))
@@ -1262,13 +1265,12 @@
          (print "[M12] PyTorch CUDA parity PASS (DLRM f32 / INT8 fwd + train step, HSTU fwd + train step at bench shapes)")
          t)))))
 
-;; Gate 5: Clang ASan + UBSan daemon on mock CUDA (direct verbs, plans, PLAN_FREE, handle release).
+;; Gate 5: ASan + UBSan daemon on mock CUDA (direct verbs, plans, PLAN_FREE, handle release), built with the compiler
+;; exp.san_probe proves can build and run sanitized programs ([SKIP] when none can); a build error fails.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((clang (let ((e (sh/getenv "ALIEN_ML_ASAN_CC"))
-                     (c (sh/which "clang")))
-                 (cond ((and (stringp e) (sh/exec-p e)) e) ((stringp c) c) (t "")))))
-    (if (fx= (len clang) 0)
-      (let ((_m (print "[SKIP] ASan gate: clang not found"))) t)
+  (let ((clang (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate")))
+    (if (null clang)
+      t
       (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
              (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                                    "-fno-omit-frame-pointer" "-ffp-contract=off" "ext/ml/alien_ml_rt.c" "-o" bin
@@ -1276,7 +1278,7 @@
         (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
         (mock-gate! bin dir "asan" (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
                                          "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
-        (print "[M12] Clang ASan + UBSan mock-CUDA plans + PLAN_FREE PASS")
+        (print (cat "[M12] ASan + UBSan (" clang ") mock-CUDA plans + PLAN_FREE PASS"))
         t))))
 
 ;; Drives the gates.

@@ -19,6 +19,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 (import exp.ml.cuda_graph :as cg)
 (import exp.ml.cuda_xform_ops :as xf)
@@ -614,26 +615,31 @@
     ((equal (car args) flag) (car (cdr args)))
     (t (cli-opt (cdr args) flag dflt))))
 
-;; Resolves the alien-ml-rt daemon binary path, building it if absent.
+;; Resolves the alien-ml-rt daemon binary path, building it if absent; nil only when no C11 compiler exists (a skip),
+;; while a daemon that fails to compile raises instead of passing for a missing optional tool.
 (def- resolve-rt-bin! ((args (list str))) -> (? str) (!fs !fs-ro !exec)
   (let ((override (cli-opt args "--rt" "")))
     (if (and (fx> (len override) 0) (sh/exec-p override))
       override
       (let ((br (rt/rt-build-daemon "." nil)))
-        (if (eq (car br) 'ok) (cdr br) nil)))))
+        (cond
+          ((eq (car br) 'ok) (cdr br))
+          ((eq (car br) 'no-cc) nil)
+          (t (error (cat "m13_a100_infer_parity: alien-ml-rt build failed: " (str (cdr br))))))))))
 
-;; Runs the A100 inference parity and handle-leak smoke suite, skipping cleanly without CUDA.
+;; Runs the A100 inference parity and handle-leak smoke suite; without a C11 compiler or a CUDA GPU nothing runs, so it
+;; declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
          (rt-bin (resolve-rt-bin! args)))
     (if (null rt-bin)
       (progn
-        (print "[SKIP] m13_a100_infer_parity: alien-ml-rt not available")
+        (tk/skip-suite! "m13_a100_infer_parity" "alien-ml-rt not available (no C11 compiler)")
         0)
       (let ((sess-r (rt/rt-start-device rt-bin "cuda" 0)))
         (if (eq (car sess-r) 'err)
           (progn
-            (print (cat "[SKIP] m13_a100_infer_parity: CUDA GPU not available (" (str (cdr sess-r)) ")"))
+            (tk/skip-suite! "m13_a100_infer_parity" (cat "CUDA GPU not available (" (str (cdr sess-r)) ")"))
             0)
           (let* ((sess (cdr sess-r))
                  (_fp (must "flash prepare" (fa/flash-attn-prepare! sess)))

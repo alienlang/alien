@@ -6,6 +6,7 @@
 (import exp.db.store :as st)
 (import exp.db.wal :as wal)
 (import exp.db.tier25 :as t25)
+(import exp.testkit :as tk)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -405,4 +406,4 @@
          (all (and ok1 ok2 ok3 ok4)))
     (if all
       (let ((_ (say "ALL TIER 2.5 TESTS PASSED"))) 0)
-      (let ((_ (say "SOME TIER 2.5 TESTS FAILED"))) 1))))
+      (let ((_ (say "SOME TIER 2.5 TESTS FAILED"))) (tk/fail! "tier25: some Tier 2.5 tests failed")))))

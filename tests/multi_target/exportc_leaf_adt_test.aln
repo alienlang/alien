@@ -55,10 +55,11 @@
     "(export-c \"which_direct\" which   ((n i64)) -> i64)\n"
     "(export-c \"ctrl_add1\"    add1    ((n i64)) -> i64)\n"))
 
-;; True when `sym`'s body in objdump -d output contains no `call <needle>` (the folded test).
+;; True when `sym`'s body in objdump -d output contains no `call <needle>` (the folded test); nil when `sym` never
+;; appears, so a renamed or missing symbol cannot pass vacuously.
 (def- adt-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
   (cond
-    ((null rows) t)
+    ((null rows) in)
     (in (cond
           ((s/blank-p (car rows)) t)
           ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)
@@ -189,7 +190,8 @@
     "  printf(\"test_direct cycles/call=%llu\\n\", (unsigned long long)((t5-t4)/N));\n"
     "  return 0;\n}\n"))
 
-;; Build and run the live microbench if gcc is available. Soft-skip otherwise.
+;; Build and run the live microbench if gcc is available ([SKIP] otherwise); a host program that fails to compile against
+;; the exported object, or that crashes, fails the suite instead of skipping.
 (def- adt-live-bench (dir obj) (!io !fs !fs-ro !exec !try)
   (let* ((gcc (sh/which "gcc"))
          (host (cat dir "/host.c"))
@@ -198,9 +200,11 @@
       ((null gcc) (print "[SKIP] live microbench: gcc not found") 0)
       (t (write-file host (adt-live-host))
          (let ((cc (sys-exec (list gcc "-O2" host obj "-o" exe) "")))
-           (if (not (fx= (at cc 0) 0))
-             (progn (print (cat "[SKIP] live microbench: cc failed: " (at cc 2))) 0)
-             (let ((r (sys-exec (list exe) "")))
-               (if (fx= (at r 0) 0)
-                 (progn (print "[LIVE] microbench:") (print (at r 1)) 0)
-                 (progn (print (cat "[SKIP] live microbench: run failed: " (at r 2))) 0))))))))) 
+           (adt-check (cat "live microbench host builds against the exported object" (if (fx= (at cc 0) 0) "" (cat ": " (at cc 2))))
+                      (fx= (at cc 0) 0))
+           (let ((r (sys-exec (list exe) "")))
+             (adt-check (cat "live microbench runs" (if (fx= (at r 0) 0) "" (cat ": rc=" (str (at r 0)) " " (at r 2))))
+                        (fx= (at r 0) 0))
+             (print "[LIVE] microbench:")
+             (print (at r 1))
+             0))))))

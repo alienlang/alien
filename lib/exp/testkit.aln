@@ -1,4 +1,5 @@
-;;; lib/exp/testkit.aln -- Opt-in test, assembly verification, backend compile, and skip-accounting library
+;;; lib/exp/testkit.aln -- Opt-in test, assembly verification, backend compile, skip-accounting and fail-closed exit
+;;; library (the sanitizer compiler probe lives in exp.san_probe)
 ;;; Usage:
 ;;;   (import exp.testkit :as tk)
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
@@ -7,6 +8,7 @@
   (import exp.str :as s)
   (export check-assembled backend-entry compile-aln
           skip-scan skip-tools
+          fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line
           expect-eq expect-contains expect-rc)
 
   ;; Ordered list of strings for tool names, commands, and diagnostic messages.
@@ -486,6 +488,96 @@
       ""
       (let ((tools (sort-uniq-strs (collect-skip-tools-loop skip-lines nil))))
         (if (null tools) "" (string-join tools ", ")))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Fail-closed exits, canonical skips, and runner-side failure / whole-suite skip detection
+  ;; -------------------------------------------------------------------------
+
+  ;; Result of a helper that never returns because it always raises; gradual so a call fits any return position.
+  (type NoReturn any)
+
+  ;; Prints `[FAIL] <msg>` on stdout and raises it, so the process exits nonzero under every entrypoint: `--run main`
+  ;; and `--call main` map only an xa-cli-main integer return to the exit status, so a main returning 1 exits 0.
+  ;; Never call it inside xa-try, which would catch the raise.
+  (def fail! ((msg str)) -> NoReturn !io
+    (print (cat "[FAIL] " msg))
+    (error (cat "[FAIL] " msg)))
+
+  ;; Ends a test entrypoint: prints marker and returns 0 when ok, otherwise fails closed with fail-msg via fail!.
+  (def finish! ((ok bool) (marker str) (fail-msg str)) -> i64 !io
+    (if ok
+      (progn
+        (print marker)
+        0)
+      (fail! fail-msg)))
+
+  ;; Prints the canonical `[SKIP] <check>: <reason>` line that runners count, returning t (nothing failed).
+  (def skip! ((check str) (reason str)) -> bool !io
+    (print (cat "[SKIP] " check ": " reason))
+    t)
+
+  ;; Declares a whole-suite skip: prints `[SKIP] <suite>: <reason>` and the `[SKIP-SUITE] <suite>: <reason>` sentinel,
+  ;; returning t. The caller then exits 0 without its pass marker; a runner counts that exit as a skip only when the
+  ;; sentinel is present and no failure line appears (has-skip-suite, fail-lines).
+  (def skip-suite! ((suite str) (reason str)) -> bool !io
+    (print (cat "[SKIP] " suite ": " reason))
+    (print (cat "[SKIP-SUITE] " suite ": " reason))
+    t)
+
+  ;; Tests whether the first word of a trimmed line is a failure banner such as M9_RLVR_E2E_FAILED (or `..._FAILED:`).
+  (def- failed-banner-p ((ln str)) -> bool
+    (let* ((w (sub ln 0 (scan-word-end ln 0 (len ln))))
+           (n (len w))
+           (w2 (if (and (fx> n 0) (fx= (at w (fx- n 1)) 58)) (sub w 0 (fx- n 1)) w)))
+      (s/ends-with w2 "_FAILED")))
+
+  ;; Tests one output line, ignoring surrounding whitespace, for a failure report: `[FAIL]`, `FAIL:`, `FAIL `, `ERROR`
+  ;; or `LispError` at its start, or a leading `*_FAILED` banner word.
+  (def- fail-line-p ((raw str)) -> bool
+    (let ((ln (trim-str raw)))
+      (or (s/starts-with ln "[FAIL]") (s/starts-with ln "FAIL:") (s/starts-with ln "FAIL ") (s/starts-with ln "ERROR")
+          (s/starts-with ln "LispError") (failed-banner-p ln))))
+
+  ;; Keeps the trimmed failure-report lines of lines, in order.
+  (def- fail-lines-loop ((lines StrList) (acc StrList)) -> StrList
+    (cond
+      ((null lines) (reverse acc))
+      ((fail-line-p (car lines)) (fail-lines-loop (cdr lines) (cons (trim-str (car lines)) acc)))
+      (t (fail-lines-loop (cdr lines) acc))))
+
+  ;; Failure-report lines of a captured output, in order (nil when nothing reported a failure), so a runner never
+  ;; counts an exit-0 run that printed `[FAIL]`, `FAIL <name>`, `ERROR` or a `*_FAILED` banner as a pass or a skip.
+  ;; Raises on a non-string (e.g. a whole exec result vector), like skip-scan.
+  (def fail-lines ((text CheckValue)) -> StrList
+    (if (not (stringp text))
+      (error "exp.testkit/fail-lines: text must be a string (pass the captured output, not the result vector)")
+      (fail-lines-loop (split-lines-loop text 0 (len text) nil) nil)))
+
+  ;; Tests whether any line starts, after leading whitespace, with the `[SKIP-SUITE]` sentinel.
+  (def- skip-suite-loop ((lines StrList)) -> bool
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (trim-str (car lines)) "[SKIP-SUITE]") t)
+      (t (skip-suite-loop (cdr lines)))))
+
+  ;; Tests whether a captured output carries the whole-suite skip sentinel that skip-suite! prints; nil for a
+  ;; non-string.
+  (def has-skip-suite ((text CheckValue)) -> bool
+    (and (stringp text) (skip-suite-loop (split-lines-loop text 0 (len text) nil))))
+
+  ;; Tests whether any trimmed line of lines equals m or its quoted form qm.
+  (def- output-line-loop ((lines StrList) (m str) (qm str)) -> bool
+    (cond
+      ((null lines) nil)
+      ((let ((ln (trim-str (car lines)))) (or (equal ln m) (equal ln qm))) t)
+      (t (output-line-loop (cdr lines) m qm))))
+
+  ;; Tests whether marker is a whole trimmed line of text, bare or in the quoted form a returned string prints, so a
+  ;; short marker such as t or 42 never matches inside an unrelated line; nil for a non-string or empty marker.
+  (def has-output-line ((text CheckValue) (marker CheckValue)) -> bool
+    (and (stringp text) (stringp marker) (fx> (len marker) 0)
+         (output-line-loop (split-lines-loop text 0 (len text) nil) marker (cat "\"" marker "\""))))
+
 
   ;; -------------------------------------------------------------------------
   ;; Structured Pass / Fail Assertion Helpers

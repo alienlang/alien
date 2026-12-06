@@ -587,14 +587,18 @@
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
-;; Builds the sanitizer daemon (falling back to the plain one, reported as [SKIP]) under tmpdir.
+;; Builds the sanitizer daemon under tmpdir. Only a host where no compiler builds sanitized programs (rt-build-daemon's
+;; no-sanitizer result) falls back to the plain daemon, reported as [SKIP]; a sanitized build that fails to compile
+;; fails.
 (def- build-daemon! ((tmpdir str)) -> (pair str bool) (!io !fs !fs-ro !exec)
   (let ((b (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt_asan") t)))
-    (if (eq (car b) 'ok)
-      (cons (cdr b) t)
-      (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
-             (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
-        (cons (expect-ok "build plain daemon" p) nil)))))
+    (cond
+      ((eq (car b) 'ok) (cons (cdr b) t))
+      ((not (eq (car b) 'no-sanitizer)) (cons (expect-ok "build ASan+UBSan daemon" b) t))
+      (t
+       (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
+              (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
+         (cons (expect-ok "build plain daemon" p) nil))))))
 
 ;; Starts the mock-CUDA session, runs R1-R7 and R9, and checks the daemon exits cleanly with no reports.
 (def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)

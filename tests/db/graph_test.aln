@@ -2,6 +2,7 @@
 ;;; Run with: build/alien --acr --lib-dir lib --file tests/db/graph_test.aln --run main
 
 (import result :as res)
+(import exp.testkit :as tk)
 (import exp.db.sql_render :as sr)
 (import exp.db.graph :as gr)
 (import exp.db.graph_acr :as gacr)
@@ -180,13 +181,13 @@
          (_st (gacr/graph-cluster-stop cl)))
     (chk "r64-graph-stale-count-isolated" (= cnt 1))))
 
-;; Run both pure AlienGraph and distributed 2-tier ACR AlienGraph test suites.
+;; Run both pure AlienGraph and distributed 2-tier ACR AlienGraph test suites; any failure exits nonzero via tk/finish!.
 (def main () -> i64 (!io !actors)
   (let* ((t1 (test-graph-pure))
          (t2 (test-graph-acr-cluster))
          (t3 (test-graph-refill-fence-and-flush))
          (t4 (test-graph-canonical-and-anti-entropy))
          (t5 (test-graph-stale-reply-isolation)))
-    (if (and t1 t2 t3 t4 t5)
-      (progn (print "[PASS] AlienDB AlienGraph pure graph + 2-tier ACR leader/follower cache ALL PASSED") 0)
-      (progn (print "[FAIL] AlienDB AlienGraph suite had failures") 1))))
+    (tk/finish! (and t1 t2 t3 t4 t5) "[PASS] AlienDB AlienGraph pure graph + 2-tier ACR leader/follower cache ALL PASSED"
+                "AlienDB AlienGraph suite had failures"))
+)
