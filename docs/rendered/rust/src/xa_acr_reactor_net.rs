@@ -1443,11 +1443,11 @@ fn xa_acr_reactor_tcp_table_routines() -> Val {
                                         ],
                                         vec![sym("if"), vec![sym("=="), sym("gen"), 0], vec![sym("set!"), sym("gen"), 1]],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 0, sym("gen")],
+                                        vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 16, 0],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 24, sym("kind")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 48, 0],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 56, 0],
-                                        vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         vec![
                                             sym("store-rel"),
                                             sym("i64"),
