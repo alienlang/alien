@@ -116,10 +116,11 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
-;;;   dw       AlienDW M1a+M1b suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
-;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
+;;;   dw       AlienDW M1a-W5E suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
+;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln), the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
-;;;            both --strict-types --caps none, every mode plus AArch64 -O2 under qemu-aarch64.
+;;;            and the round-60/64/67/69 M2a/M1c storage/streaming/HTAP regressions (tests/dw/dw_r60_regress_test.aln),
+;;;            every mode plus AArch64 -O2 under qemu-aarch64.
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -2077,11 +2078,11 @@
                    nil nil tally)))
         (if (sh/file-p bin)
           (run-marker-check repo-dir "dw_r60 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
-            "ALIEN-DW R60 REGRESSION SUITE: 10 / 10 PASS" t1)
+            "ALIEN-DW R60 REGRESSION SUITE: 11 / 11 PASS" t1)
           t1)))))
 
-;; Section dw: the AlienDW M1a-W5C suite (its file and lock tests need the default capabilities), the round-54 and
-;; round-56 strict pure regressions, and the round-60/64/67 M2a/M1c regressions in every mode plus AArch64 -O2 under qemu.
+;; Section dw: the AlienDW M1a-W5E suite (its file and lock tests need the default capabilities), the round-54 and
+;; round-56 strict pure regressions, and the round-60/64/67/69 M2a/M1c regressions in every mode plus AArch64 -O2 under qemu.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W5E suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W5E TEST SUITE: 18 / 18 PASS"
@@ -2093,7 +2094,7 @@
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")
     (run-modes repo-dir alien "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln"
-      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 10 / 10 PASS" (all-modes))
+      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 11 / 11 PASS" (all-modes))
     (run-dw-r60-a64 repo-dir alien tmp-dir)))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.

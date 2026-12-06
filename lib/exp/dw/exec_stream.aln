@@ -193,7 +193,11 @@
                     ((res/Ok fu)
                      (if (not (fx= (u8-vec-len fu) flen))
                        (res/Err (s/DwErrCorrupt "short pread on ALNDW1 footer"))
-                       (f/dw-stripe-open-parts sc hdr trl (u8-vec-to-str fu) sz (f/TrustWarehouse))))))))))))))
+                       (match (res/from-try
+                                (xa-try (lambda () -> (res/Result f/DwStripeHandle s/DwErr)
+                                          (f/dw-stripe-open-parts sc hdr trl (u8-vec-to-str fu) sz (f/TrustWarehouse)))))
+                         ((res/Ok r) r)
+                         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "ALNDW1 stripe open failed: " msg)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Direct Single-Copy Mmap & Decompressed Column Page Readers
@@ -1072,97 +1076,209 @@
                           (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv 0 (pvec-len pk)
                                                base hi sums seen))))))))))))))
 
+  ;; Remove pid p from list ps tail-recursively.
+  (def- pid-remove ((p (pid i64)) (ps (list (pid i64))) (acc (list (pid i64)))) -> (list (pid i64))
+    (cond
+      ((null ps) acc)
+      ((equal p (car ps)) (pid-remove p (cdr ps) acc))
+      (t (pid-remove p (cdr ps) (cons (car ps) acc)))))
+
   ;; Bitwise OR u8-vec `src` into affine `dst`, then tail-call dense-recv-workers!
   (def- or-u8-into-recv ((src u8-vec) (dst !u8-vec) (i i64) (span i64)
-                         (rem i64) (wpids (list (pid i64))) (sums f64-vec) (first-err (? s/DwErr)))
+                         (pend-res (list (pid i64))) (pend-down (list (pid i64)))
+                         (sums f64-vec) (first-err (? s/DwErr)))
                          -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
     (if (fx>= i span)
-      (dense-recv-workers rem wpids t sums dst span first-err)
+      (dense-recv-workers pend-res pend-down t sums dst span first-err)
       (or-u8-into-recv src (if (fx= (u8-vec-ref src i) 0) dst (u8-vec-set dst i 1))
-                       (fx+ i 1) span rem wpids sums first-err)))
+                       (fx+ i 1) span pend-res pend-down sums first-err)))
 
   ;; Private tagged envelope isolating parallel dense worker replies directly on the caller's mailbox (0 extra coord!).
   (struct DenseWorkerMsg
     (wp (pid i64))
     (res (res/Result (pair f64-vec u8-vec) s/DwErr)))
 
-  ;; Spawn nw dense perfect-hash streaming workers guarded by xa-try (sandbox=3 preserves in-place old-gen FBIP!).
-  ;; Any disk I/O or runtime error returns DwErrIo and sends DenseWorkerMsg so caller never hangs or leaks its lease.
+  ;; Internal selective-receive event for dense worker reply vs monitor down notice.
+  (data DenseRecvEv
+    (EvRes (wp (pid i64)) (res (res/Result (pair f64-vec u8-vec) s/DwErr)))
+    (EvDown (wp (pid i64))))
+
+  ;; Spawn nw monitored dense perfect-hash workers (per-stripe/page traps + monitor containment, zero loop-level xa-try).
   (def- dense-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
                              (c-key i64) (c-val i64) (base i64) (hi i64) (span i64)
                              (me (pid DenseWorkerMsg)) (acc (list (pid i64)))) -> (list (pid i64)) (!fs !fs-ro !actors !try)
     (if (fx>= w nw)
       acc
-      (let ((p (spawn (lambda ((wid i64)) -> i64
-                        (let* ((r (match (res/from-try
-                                           (xa-try (lambda () -> (res/Result (pair f64-vec u8-vec) s/DwErr)
-                                                     (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base hi
-                                                                            (s/dw-make-f64-vec-mut span 0.0)
-                                                                            (u8-vec-make span 0)))))
-                                    ((res/Ok dr) dr)
-                                    ((res/Err msg) (res/Err (s/DwErrIo (cat "stream dense worker failed: " msg))))))
-                               (_s (send me (make-denseworkermsg (self) r))))
-                          0))
-                      (list w))))
+      (let* ((p (spawn (lambda ((wid i64)) -> i64
+                         (let* ((r (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base hi
+                                                          (s/dw-make-f64-vec-mut span 0.0)
+                                                          (u8-vec-make span 0)))
+                                (_s (send me (make-denseworkermsg (self) r))))
+                           0))
+                       (list w)))
+             (_m (monitor p)))
         (dense-spawn-workers sdir sc snames (fx+ w 1) nw ns c-key c-val base hi span me (cons p acc)))))
 
-  ;; Merge ALL nw worker dense (sums . seen) arrays via native AVX2 f64-vec-add selectively without disturbing caller mailbox!
-  (def- dense-recv-workers ((rem i64) (wpids (list (pid i64))) (has bool) (sums f64-vec) (seen !u8-vec) (span i64)
+  ;; Merge one worker result into dense (sums, seen) arrays or record first error, then continue receiving.
+  (def- dense-apply-worker-res ((r (res/Result (pair f64-vec u8-vec) s/DwErr))
+                                (pend-res (list (pid i64))) (pend-down (list (pid i64)))
+                                (has bool) (sums f64-vec) (seen !u8-vec) (span i64)
+                                (first-err (? s/DwErr))) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
+    (match r
+      ((res/Err e) (dense-recv-workers pend-res pend-down has sums seen span (if (null first-err) e first-err)))
+      ((res/Ok pr)
+       (if (not (null first-err))
+         (dense-recv-workers pend-res pend-down has sums seen span first-err)
+         (let ((nsums (if (not has) (car pr) (f64-vec-add sums (car pr)))))
+           (or-u8-into-recv (cdr pr) seen 0 span pend-res pend-down nsums first-err))))))
+
+  ;; Merge ALL nw worker dense (sums . seen) arrays and drain every monitor down notice without disturbing caller mailbox!
+  (def- dense-recv-workers ((pend-res (list (pid i64))) (pend-down (list (pid i64))) (has bool)
+                            (sums f64-vec) (seen !u8-vec) (span i64)
                             (first-err (? s/DwErr))) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
-    (if (fx<= rem 0)
+    (if (and (null pend-res) (null pend-down))
       (if (null first-err) (res/Ok (cons sums seen)) (res/Err first-err))
       (match (recv-match
-               ((DenseWorkerMsg p r) :when (pid-in-list-p p wpids) r))
-        ((res/Err e) (dense-recv-workers (fx- rem 1) wpids has sums seen span (if (null first-err) e first-err)))
-        ((res/Ok pr)
-         (if (not (null first-err))
-           (dense-recv-workers (fx- rem 1) wpids has sums seen span first-err)
-           (let ((nsums (if (not has) (car pr) (f64-vec-add sums (car pr)))))
-             (or-u8-into-recv (cdr pr) seen 0 span (fx- rem 1) wpids nsums first-err)))))))
+               ((DenseWorkerMsg p r) :when (pid-in-list-p p pend-res) (EvRes p r))
+               ((list 'down p _) :when (and (pidp p) (pid-in-list-p p pend-down)) (EvDown p)))
+        ((EvRes p r)
+         (dense-apply-worker-res r (pid-remove p pend-res nil) pend-down has sums seen span first-err))
+        ((EvDown p)
+         (let ((nd (pid-remove p pend-down nil)))
+           (if (not (pid-in-list-p p pend-res))
+             (dense-recv-workers pend-res nd has sums seen span first-err)
+             (let ((r (recv-match
+                        ((DenseWorkerMsg p2 r2) :when (equal p2 p) r2)
+                        ((:after 0) (res/Err (s/DwErrIo "stream dense worker exited abnormally"))))))
+               (dense-apply-worker-res r (pid-remove p pend-res nil) nd has sums seen span first-err))))))))
 
   ;; Run parallel dense group-topn fan-out/fan-in directly from caller with private tagged selective receive (0 coord spawn!).
   (def- run-isolated-dense-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
                                     (c-key i64) (c-val i64) (base i64) (hi i64) (span i64) (top-n i64))
                                     -> (res/Result (list (pair i64 f64)) s/DwErr) (!fs !fs-ro !actors !try)
     (let ((wpids (dense-spawn-workers sdir sc snames 0 nw ns c-key c-val base hi span (self) nil)))
-      (match (dense-recv-workers nw wpids nil (s/dw-make-f64-vec-mut 0 0.0) (u8-vec-make span 0) span nil)
+      (match (dense-recv-workers wpids wpids nil (s/dw-make-f64-vec-mut 0 0.0) (u8-vec-make span 0) span nil)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
-         (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n (s/dw-f64-ninf) 0 nil))))))
+         (res/Ok (dense-topn-extract (car pr) (cdr pr) span base top-n))))))
 
-  ;; Insert (key . sum) into descending-by-sum Top-N sorted list using canonical DuckDB/PG float total order!
-  (def- topn-insert ((k i64) (v f64) (xs (list (pair i64 f64))) (lim i64)) -> (list (pair i64 f64))
+  ;; True iff (k1, v1) ranks strictly worse than (k2, v2) under ORDER BY val DESC, key ASC (DuckDB/PG total order).
+  (def- topn-worse-p ((k1 i64) (v1 f64) (k2 i64) (v2 f64)) -> bool
+    (let ((c (s/dw-f64-cmp-total v1 v2)))
+      (or (fx< c 0) (and (fx= c 0) (> k1 k2)))))
+
+  ;; Sift newly inserted min-heap entry at idx upward while worse than parent, then resume topn-build-heap.
+  (def- topn-build-sift-up ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
+                            (i i64) (n i64) (base i64) (cap i64) (hsize i64)
+                            (hk !i64-vec) (hv !f64-vec) (idx i64)) -> (list (pair i64 f64))
+    (if (fx<= idx 0)
+      (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
+      (let* ((par (fxshr (fx- idx 1) 1))
+             (ck (i64-vec-ref hk idx))
+             (cv (f64-vec-ref hv idx))
+             (pk (i64-vec-ref hk par))
+             (pv (f64-vec-ref hv par)))
+        (if (topn-worse-p ck cv pk pv)
+          (topn-build-sift-up dense-p ks seen vs i n base cap hsize
+                              (i64-vec-set (i64-vec-set hk idx pk) par ck)
+                              (f64-vec-set (f64-vec-set hv idx pv) par cv)
+                              par)
+          (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)))))
+
+  ;; Sift replaced min-heap root at idx downward to restore invariant, then resume topn-build-heap.
+  (def- topn-build-sift-down ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
+                              (i i64) (n i64) (base i64) (cap i64) (hsize i64)
+                              (hk !i64-vec) (hv !f64-vec) (idx i64)) -> (list (pair i64 f64))
+    (let ((l (fx+ (fxshl idx 1) 1)))
+      (if (fx>= l hsize)
+        (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
+        (let* ((r (fx+ l 1))
+               (lk (i64-vec-ref hk l))
+               (lv (f64-vec-ref hv l))
+               (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+               (bk (i64-vec-ref hk best))
+               (bv (f64-vec-ref hv best))
+               (ik (i64-vec-ref hk idx))
+               (iv (f64-vec-ref hv idx)))
+          (if (topn-worse-p bk bv ik iv)
+            (topn-build-sift-down dense-p ks seen vs i n base cap hsize
+                                  (i64-vec-set (i64-vec-set hk idx bk) best ik)
+                                  (f64-vec-set (f64-vec-set hv idx bv) best iv)
+                                  best)
+            (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv))))))
+
+  ;; Sift root downward during min-heap drain, then resume topn-drain-heap.
+  (def- topn-drain-sift-down ((hk !i64-vec) (hv !f64-vec) (idx i64) (hsize i64)
+                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (let ((l (fx+ (fxshl idx 1) 1)))
+      (if (fx>= l hsize)
+        (topn-drain-heap hk hv hsize acc)
+        (let* ((r (fx+ l 1))
+               (lk (i64-vec-ref hk l))
+               (lv (f64-vec-ref hv l))
+               (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+               (bk (i64-vec-ref hk best))
+               (bv (f64-vec-ref hv best))
+               (ik (i64-vec-ref hk idx))
+               (iv (f64-vec-ref hv idx)))
+          (if (topn-worse-p bk bv ik iv)
+            (topn-drain-sift-down (i64-vec-set (i64-vec-set hk idx bk) best ik)
+                                  (f64-vec-set (f64-vec-set hv idx bv) best iv)
+                                  best hsize acc)
+            (topn-drain-heap hk hv hsize acc))))))
+
+  ;; Pop worst-first from min-heap and cons onto acc, yielding exact DESC-sum / ASC-key list in O(1) stack.
+  (def- topn-drain-heap ((hk !i64-vec) (hv !f64-vec) (hsize i64)
+                         (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx<= hsize 0)
+      acc
+      (let ((nacc (cons (cons (i64-vec-ref hk 0) (f64-vec-ref hv 0)) acc))
+            (nh (fx- hsize 1)))
+        (if (fx<= nh 0)
+          nacc
+          (let ((lk (i64-vec-ref hk nh))
+                (lv (f64-vec-ref hv nh)))
+            (topn-drain-sift-down (i64-vec-set hk 0 lk) (f64-vec-set hv 0 lv) 0 nh nacc))))))
+
+  ;; Scan dense or sparse entries tail-recursively into an affine bounded min-heap (O(n log cap), O(1) stack).
+  (def- topn-build-heap ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
+                         (i i64) (n i64) (base i64) (cap i64) (hsize i64)
+                         (rk i64) (rv f64) (hk !i64-vec) (hv !f64-vec)) -> (list (pair i64 f64))
     (cond
-      ((fx<= lim 0) nil)
-      ((null xs) (list (cons k v)))
+      ((fx>= i n) (topn-drain-heap hk hv hsize nil))
+      ((and dense-p (fx= (u8-vec-ref seen i) 0))
+       (topn-build-heap dense-p ks seen vs (fx+ i 1) n base cap hsize rk rv hk hv))
       (t
-       (let* ((hd (car xs))
-              (hk (car hd))
-              (hv (cdr hd))
-              (cmp (s/dw-f64-cmp-total v hv)))
-         (if (or (fx> cmp 0) (and (fx= cmp 0) (< k hk)))
-           (cons (cons k v) (take-n xs (fx- lim 1)))
-           (cons hd (topn-insert k v (cdr xs) (fx- lim 1))))))))
+       (let ((k (if dense-p (fx+ base i) (i64-vec-ref ks i)))
+             (v (f64-vec-ref vs i)))
+         (cond
+           ((fx< hsize cap)
+            (topn-build-sift-up dense-p ks seen vs (fx+ i 1) n base cap (fx+ hsize 1)
+                                (i64-vec-set hk hsize k) (f64-vec-set hv hsize v) hsize))
+           ((or (f64< v rv)
+                (let ((c (s/dw-f64-cmp-total v rv)))
+                  (or (fx< c 0) (and (fx= c 0) (>= k rk)))))
+            (topn-build-heap dense-p ks seen vs (fx+ i 1) n base cap hsize rk rv hk hv))
+           (t
+            (topn-build-sift-down dense-p ks seen vs (fx+ i 1) n base cap hsize
+                                  (i64-vec-set hk 0 k) (f64-vec-set hv 0 v) 0)))))))
 
-  ;; Take at most n elements from a list.
-  (def- take-n ((xs (list (pair i64 f64))) (n i64)) -> (list (pair i64 f64))
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+  ;; Extract Top-N (key . sum) pairs from dense (sums, seen) arrays in O(span log cap) and O(1) stack.
+  (def- dense-topn-extract ((sums f64-vec) (seen u8-vec) (span i64) (base i64) (lim i64)) -> (list (pair i64 f64))
+    (let ((cap (if (fx< lim span) lim span)))
+      (if (fx<= cap 0)
+        nil
+        (topn-build-heap t (i64-vec-make 0 0) seen sums 0 span base cap 0 0 (s/dw-f64-ninf)
+                         (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
 
-  ;; Extract Top-N (key . sum) pairs from dense (sums, seen) arrays in O(span) using canonical total order.
-  (def- dense-topn-loop ((sums f64-vec) (seen u8-vec) (i i64) (span i64) (base i64) (lim i64)
-                         (min-v f64) (len-acc i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((fx>= i span) acc)
-      ((fx= (u8-vec-ref seen i) 0)
-       (dense-topn-loop sums seen (fx+ i 1) span base lim min-v len-acc acc))
-      (t
-       (let ((v (f64-vec-ref sums i)))
-         (if (and (fx>= len-acc lim) (fx< (s/dw-f64-cmp-total v min-v) 0))
-           (dense-topn-loop sums seen (fx+ i 1) span base lim min-v len-acc acc)
-           (let* ((acc2 (topn-insert (fx+ base i) v acc lim))
-                  (nlen (if (fx< len-acc lim) (fx+ len-acc 1) lim))
-                  (nmin (if (fx>= nlen lim) (cdr (nth (fx- lim 1) acc2)) min-v)))
-             (dense-topn-loop sums seen (fx+ i 1) span base lim nmin nlen acc2)))))))
+  ;; Extract Top-N (key . sum) pairs from sparse (keys, sums) vectors in O(n log cap) and O(1) stack.
+  (def- pair-topn-extract ((ks i64-vec) (vs f64-vec) (lim i64)) -> (list (pair i64 f64))
+    (let* ((n (i64-vec-len ks))
+           (cap (if (fx< lim n) lim n)))
+      (if (fx<= cap 0)
+        nil
+        (topn-build-heap nil ks (u8-vec-make 0 0) vs 0 n 0 cap 0 0 (s/dw-f64-ninf)
+                         (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
 
   ;; Copy slice v[i..n) into dst[off..) and continue concat-i64-vecs.
   (def- copy-i64-slice ((v i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec) (rest (list i64-vec))) -> i64-vec
@@ -1250,19 +1366,6 @@
                              (sparse-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val
                                                      nkl nvl ntot thresh))))))))))))))))
 
-  ;; Extract Top-N from compact (keys . sums) pair returned by i64-vec-hash-sum using canonical total order.
-  (def- pair-topn-loop ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (lim i64)
-                        (min-v f64) (len-acc i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx>= i n)
-      acc
-      (let ((v (f64-vec-ref vs i)))
-        (if (and (fx>= len-acc lim) (fx< (s/dw-f64-cmp-total v min-v) 0))
-          (pair-topn-loop ks vs (fx+ i 1) n lim min-v len-acc acc)
-          (let* ((acc2 (topn-insert (i64-vec-ref ks i) v acc lim))
-                 (nlen (if (fx< len-acc lim) (fx+ len-acc 1) lim))
-                 (nmin (if (fx>= nlen lim) (cdr (nth (fx- lim 1) acc2)) min-v)))
-            (pair-topn-loop ks vs (fx+ i 1) n lim nmin nlen acc2))))))
-
   ;; Out-of-core streaming `SELECT key, SUM(val) FROM tbl GROUP BY key ORDER BY SUM(val) DESC LIMIT top-n`.
   (def dw-stream-group-topn-mmap ((tdir str) (mode i64) (c-key i64) (c-val i64) (top-n i64) (n-workers i64))
                                  -> (res/Result (list (pair i64 f64)) s/DwErr) (!fs !fs-ro !io !actors !try)
@@ -1287,8 +1390,7 @@
                           (let* ((snames (f/dwmanifest-stripes m))
                                  (ns (pvec-len snames))
                                  (sdir (pjoin tdir "stripes"))
-                                 (nw (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers)))
-                                 (ninf (s/dw-f64-ninf)))
+                                 (nw (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers))))
                             (match (probe-key-bounds-loop sdir sc snames 0 ns c-key c-val 0 0 0)
                               ((res/Err e) (res/Err e))
                               ((res/Ok kb)
@@ -1298,25 +1400,20 @@
                                         (hi (vec-ref kb 2))
                                         (span (fx+ (fx- hi base) 1)))
                                    (if (fx<= nw 1)
-                                     (match (res/from-try
-                                              (xa-try (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
-                                                        (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base hi
-                                                                                      (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))
-                                                          ((res/Err e) (res/Err e))
-                                                          ((res/Ok pr)
-                                                           (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n ninf 0 nil)))))))
-                                       ((res/Ok r) r)
-                                       ((res/Err msg) (res/Err (s/DwErrIo (cat "streaming dense topn failed: " msg)))))
+                                     (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base hi
+                                                                   (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok pr)
+                                        (res/Ok (dense-topn-extract (car pr) (cdr pr) span base top-n))))
                                      (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base hi span top-n)))
                                  ;; Tier 2: Arbitrary sparse keys via native i64-vec-hash-sum!
-                                 (match (res/from-try
-                                          (xa-try (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
-                                                    (match (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288)
-                                                      ((res/Err e) (res/Err e))
-                                                      ((res/Ok pr)
-                                                       (res/Ok (pair-topn-loop (car pr) (cdr pr) 0 (i64-vec-len (car pr))
-                                                                               top-n ninf 0 nil)))))))
-                                   ((res/Ok r) r)
-                                   ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming sparse topn failed: " msg)))))))))))))))
+                                 (match (match (res/from-try
+                                                 (xa-try (lambda () -> (res/Result (pair i64-vec f64-vec) s/DwErr)
+                                                           (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288))))
+                                          ((res/Ok r) r)
+                                          ((res/Err msg) (res/Err (s/DwErrIo (cat "streaming sparse topn failed: " msg)))))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok pr)
+                                    (res/Ok (pair-topn-extract (car pr) (cdr pr) top-n))))))))))))))
                 (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
            res-topn))))))

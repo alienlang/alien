@@ -718,12 +718,21 @@
                                           (fx= (cdc/dwhtapstats-pending-txs st0) 0)))
                        (_ nil)))
          (neg-tmo-rej (res/err-p (cdc/dw-htap-durable-query-count-timeout hp 1 5 5 -1)))
+         ;; LOW-2: max boundary (365 days) succeeds; huge/overflow timeouts fail closed BEFORE sending any RPC!
+         (max-tmo-ok (res/ok-p (cdc/dw-htap-durable-stats-timeout hp 31536000000)))
+         (over1-rej (res/err-p (cdc/dw-htap-durable-stats-timeout hp 31536000001)))
+         (huge1-rej (res/err-p (cdc/dw-htap-durable-stats-timeout hp 1152921504606)))
+         (huge2-rej (res/err-p (cdc/dw-htap-durable-query-count-timeout hp 1 5 5 4611686018427)))
+         ;; Rejecting stop-timeout on overflow MUST NOT send HtapStopT (actor remains alive for stats afterwards!).
+         (huge-stop-rej (res/err-p (cdc/dw-htap-durable-stop-timeout hp 1152921504606)))
+         (still-alive (res/ok-p (cdc/dw-htap-durable-stats hp)))
          (forged-kept (recv-match ((cdc/HtapOkCnt v) (fx= v 99999)) ((:after 200) nil)))
          (sent-kept (recv-match (777888999 t) ((:after 200) nil)))
          (no-stray (recv-match (_ nil) ((:after 50) t)))
          (_stop (cdc/dw-htap-durable-stop hp)))
     (chk "r67-htap-unique-token-no-stale-reply"
          (and base-ok p1-ok locked-ok tmo-010 tmo-st q55-ok post-st-ok neg-tmo-rej
+              max-tmo-ok over1-rej huge1-rej huge2-rej huge-stop-rej still-alive
               forged-kept sent-kept no-stray))))
 
 ;; Craft a 1-row 2-column ALNDW1 stripe with valid zone map [1..2] but corrupt LZ4 key payload (triggers error in dense read!).
@@ -755,8 +764,40 @@
          (trl (bytes-concat (list (bytes-u32 flen) (bytes-u32 fcrc) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))))
     (bytes-concat (list hdr k-pay v-pay footer trl))))
 
-;; Group 9: dense Top-N T=1 and T=2 worker errors fail cleanly without hanging, leaking leases, or dirtying mailbox!
-(def- test-r67-dense-worker-error-lease ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+;; No-op child entrypoint used to probe whether native strace can execute this binary directly.
+(def g9-noop () -> i64 0)
+
+;; Child entrypoint run under strace pread64 EIO injection to prove dense T=2 workers fail cleanly with 0 leaks.
+(def g9-eio-child ((tdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((_sent (send (self) 654321987))
+         (r (es/dw-stream-group-topn-mmap tdir (f/LOCK-MODE-M2) 0 1 5 2))
+         (err-ok (match r ((res/Err (s/DwErrIo _)) t) (_ nil)))
+         (no-lease (not (has-lease-file-p (sys-readdir (pjoin tdir "leases")))))
+         (sent-ok (recv-match (654321987 t) ((:after 200) nil)))
+         (no-stray (recv-match (_ nil) ((:after 30) t))))
+    (if (and err-ok no-lease sent-ok no-stray)
+      (progn (print "G9-EIO-OK") 0)
+      (progn (print "G9-EIO-FAIL" err-ok no-lease sent-ok no-stray) 1))))
+
+;; Run g9-eio-child under strace injecting EIO on worker pread64 calls (when-expr); returns t iff contained in < 4s.
+(def- run-g9-eio-case ((timeout-bin str) (strace-bin str) (exe str) (tdir str) (when-expr str)) -> bool (!exec)
+  (let* ((args (list timeout-bin "-k" "1" "4" strace-bin "-f" "-qq" "-o" "/dev/null"
+                     "-e" "trace=pread64" "-e" (cat "inject=pread64:error=EIO:when=" when-expr)
+                     exe "--call" "g9-eio-child" "--args" (cat "(\"" tdir "\")")))
+         (res (sys-exec args "")))
+    (and (fx= (at res 0) 0) (fx>= (string-find (at res 1) "G9-EIO-OK" 0) 0))))
+
+;; Build a 2-stripe x 6-chunk (12,288-row/stripe) M2 kv table: main thread does 7 preads, each T=2 worker does 15 preads
+;; (3 header/footer + 12 page reads), so strace per-thread pread64 EIO at when=10+/12+ always strikes worker page reads!
+(def- build-g9-eio-table ((wdir str) (sc s/DwSchema)) -> str (!io !fs !fs-ro !try)
+  (let* ((tdir (pjoin wdir "g9_eio_tbl"))
+         (_c (st/dw-create-table! wdir "g9_eio_tbl" sc (f/LOCK-MODE-M2)))
+         (sts (build-large-kv-stripes sc 0 2 12288 1 24576 (pvec-empty)))
+         (_cm (st/dw-commit-append-codec! wdir tdir (f/LOCK-MODE-M2) 0 sts (f/CODEC-NONE))))
+    tdir))
+
+;; Group 9 (LOW-3): dense Top-N T=1/T=2 corrupt-page AND genuine worker pread64 EIO containment (fails on R64!).
+(def- test-r67-dense-worker-error-lease ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try !exec)
   (let* ((sc (kv-sc))
          (tk (pjoin wdir "g9_dense_err"))
          (_ck (st/dw-create-table! wdir "g9_dense_err" sc (f/LOCK-MODE-M2)))
@@ -774,10 +815,111 @@
          (t1-err (res/err-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 1)))
          (t2-err (res/err-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2)))
          (no-lease-leak (not (has-lease-file-p (sys-readdir (pjoin tk "leases")))))
-         (mb-ok (fx= (recv) 654321987)))
-    (chk "r67-dense-worker-error-lease-cleanup" (and t1-err t2-err no-lease-leak mb-ok))))
+         (mb-ok (fx= (recv) 654321987))
+         (strace-bin (sh/which "strace"))
+         (timeout-bin (sh/which "timeout"))
+         (exe (sys-readlink "/proc/self/exe"))
+         (eio-ok
+           (if (or (null strace-bin) (null timeout-bin) (null exe))
+             (progn (print "[SKIP] r69-dense-worker-eio: strace/timeout not found") t)
+             (let ((probe (sys-exec (list timeout-bin "-k" "1" "4" strace-bin "-f" "-qq" "-o" "/dev/null"
+                                          "-e" "trace=pread64" exe "--call" "g9-noop") "")))
+               (if (not (fx= (at probe 0) 0))
+                 (progn (print "[SKIP] r69-dense-worker-eio: native strace unavailable (e.g. qemu-aarch64)") t)
+                 (let ((eio-dir (build-g9-eio-table wdir sc)))
+                   (and (run-g9-eio-case timeout-bin strace-bin exe eio-dir "10+")
+                        (run-g9-eio-case timeout-bin strace-bin exe eio-dir "12+"))))))))
+    (chk "r67-dense-worker-error-lease-cleanup" (and t1-err t2-err no-lease-leak mb-ok eio-ok))))
 
-;; Run all 10 Round-60/64/67 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
+;; Fill one 2-column (k: i64, v: f64) chunk directly into typed vectors with intentional value ties (every pair shares v).
+(def- fill-kv-chunk ((start i64) (i i64) (n i64) (mul i64) (tot i64) (kv !i64-vec) (vv !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n)
+    (cons kv vv)
+    (let* ((g (fx+ start i))
+           (k (fx* g mul))
+           ;; Descending value with pairs of ties ((tot - g) / 2) to stress both value DESC and key ASC tie-breaking!
+           (v (f64 (fx/ (fx- tot g) 2))))
+      (fill-kv-chunk start (fx+ i 1) n mul tot (i64-vec-set kv i k) (f64-vec-set vv i v)))))
+
+;; Build canonical 2,048-row chunks for one stripe of [start .. start+rows).
+(def- build-kv-chunks ((start i64) (off i64) (rows i64) (mul i64) (tot i64)
+                       (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= off rows)
+    acc
+    (let* ((k (if (fx< (fx+ off 2048) rows) 2048 (fx- rows off)))
+           (pr (fill-kv-chunk (fx+ start off) 0 k mul tot (i64-vec-make k 0) (s/dw-make-f64-vec-mut k 0.0)))
+           (cs (s/dw-pvec-from-list (list (c/ChunkI64 (car pr) nil) (c/ChunkF64 (cdr pr) nil)))))
+      (build-kv-chunks start (fx+ off k) rows mul tot (pvec-push acc (c/make-dwchunk k cs))))))
+
+;; Build nst stripes of per rows each into a fresh M2 table (mul=1 dense, mul=1000 sparse).
+(def- build-large-kv-stripes ((sc s/DwSchema) (j i64) (nst i64) (per i64) (mul i64) (tot i64)
+                              (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (fx>= j nst)
+    acc
+    (let* ((chs (build-kv-chunks (fx* j per) 0 per mul tot (pvec-empty)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0)))
+      (build-large-kv-stripes sc (fx+ j 1) nst per mul tot (pvec-push acc st)))))
+
+;; Verify a Top-N list tail-recursively: exact length want, strictly ordered DESC-val / ASC-key, and expected head/tail.
+(def- check-topn-list ((xs (list (pair i64 f64))) (want i64) (mul i64) (tot i64)
+                       (idx i64) (prev-k i64) (prev-v f64)) -> bool
+  (if (null xs)
+    (fx= idx want)
+    (let* ((hd (car xs))
+           (k (car hd))
+           (v (cdr hd))
+           (exp-k (fx* idx mul))
+           (exp-v (f64 (fx/ (fx- tot idx) 2)))
+           (ord-ok (or (fx= idx 0)
+                       (let ((cmp (s/dw-f64-cmp-total prev-v v)))
+                         (or (fx> cmp 0) (and (fx= cmp 0) (< prev-k k)))))))
+      (if (and ord-ok (= k exp-k) (f64= v exp-v))
+        (check-topn-list (cdr xs) want mul tot (fx+ idx 1) k v)
+        nil))))
+
+;; Group 10 (MED-2): LIMIT 15,000 and 25,000 pass with O(1) stack across dense (1-stripe, T=1, T=4) and sparse tiers!
+(def- test-r69-topn-large-limit ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sc (kv-sc))
+         ;; 1. Single-stripe 30,000-key dense table (forces nw=1 even when T=2 requested!).
+         (d1-dir (pjoin wdir "g10_d1"))
+         (_c1 (st/dw-create-table! wdir "g10_d1" sc (f/LOCK-MODE-M2)))
+         (_m1 (st/dw-commit-append-codec! wdir d1-dir (f/LOCK-MODE-M2) 0
+                                          (build-large-kv-stripes sc 0 1 30000 1 30000 (pvec-empty)) (f/CODEC-NONE)))
+         (d1-25k-t1 (match (es/dw-stream-group-topn-mmap d1-dir (f/LOCK-MODE-M2) 0 1 25000 1)
+                      ((res/Ok xs) (check-topn-list xs 25000 1 30000 0 0 0.0)) (_ nil)))
+         (d1-25k-t2 (match (es/dw-stream-group-topn-mmap d1-dir (f/LOCK-MODE-M2) 0 1 25000 2)
+                      ((res/Ok xs) (check-topn-list xs 25000 1 30000 0 0 0.0)) (_ nil)))
+         ;; 2. 4-stripe 40,000-key dense table: LIMIT 15,000 & 25,000 at T=1 and T=4, plus huge LIMIT > span clamp.
+         (d4-dir (pjoin wdir "g10_d4"))
+         (_c4 (st/dw-create-table! wdir "g10_d4" sc (f/LOCK-MODE-M2)))
+         (_m4 (st/dw-commit-append-codec! wdir d4-dir (f/LOCK-MODE-M2) 0
+                                          (build-large-kv-stripes sc 0 4 10000 1 40000 (pvec-empty)) (f/CODEC-NONE)))
+         (d4-15k-t1 (match (es/dw-stream-group-topn-mmap d4-dir (f/LOCK-MODE-M2) 0 1 15000 1)
+                      ((res/Ok xs) (check-topn-list xs 15000 1 40000 0 0 0.0)) (_ nil)))
+         (d4-25k-t1 (match (es/dw-stream-group-topn-mmap d4-dir (f/LOCK-MODE-M2) 0 1 25000 1)
+                      ((res/Ok xs) (check-topn-list xs 25000 1 40000 0 0 0.0)) (_ nil)))
+         (d4-25k-t4 (match (es/dw-stream-group-topn-mmap d4-dir (f/LOCK-MODE-M2) 0 1 25000 4)
+                      ((res/Ok xs) (check-topn-list xs 25000 1 40000 0 0 0.0)) (_ nil)))
+         ;; 3. 4-stripe 40,000-key sparse table (keys i*1000, span=40M > 524,288): LIMIT 15,000 & 25,000 + huge LIMIT clamp!
+         (sp-dir (pjoin wdir "g10_sp"))
+         (_cs (st/dw-create-table! wdir "g10_sp" sc (f/LOCK-MODE-M2)))
+         (_ms (st/dw-commit-append-codec! wdir sp-dir (f/LOCK-MODE-M2) 0
+                                          (build-large-kv-stripes sc 0 4 10000 1000 40000 (pvec-empty)) (f/CODEC-NONE)))
+         (sp-15k (match (es/dw-stream-group-topn-mmap sp-dir (f/LOCK-MODE-M2) 0 1 15000 1)
+                   ((res/Ok xs) (check-topn-list xs 15000 1000 40000 0 0 0.0)) (_ nil)))
+         (sp-25k (match (es/dw-stream-group-topn-mmap sp-dir (f/LOCK-MODE-M2) 0 1 25000 1)
+                   ((res/Ok xs) (check-topn-list xs 25000 1000 40000 0 0 0.0)) (_ nil)))
+         ;; 4. Huge LIMIT >> n (1,000,000,000) on 4-row table must clamp allocation to n without OOM!
+         (sm-dir (pjoin wdir "g10_sm"))
+         (_cm (st/dw-create-table! wdir "g10_sm" sc (f/LOCK-MODE-M2)))
+         (_mm (st/dw-commit-append-codec! wdir sm-dir (f/LOCK-MODE-M2) 0
+                                          (build-large-kv-stripes sc 0 1 4 1 4 (pvec-empty)) (f/CODEC-NONE)))
+         (huge-lim-ok (match (es/dw-stream-group-topn-mmap sm-dir (f/LOCK-MODE-M2) 0 1 1000000000 1)
+                        ((res/Ok xs) (check-topn-list xs 4 1 4 0 0 0.0)) (_ nil))))
+    (chk "r69-topn-large-limit-25000"
+         (and d1-25k-t1 d1-25k-t2 d4-15k-t1 d4-25k-t1 d4-25k-t4 sp-15k sp-25k huge-lim-ok))))
+
+;; Run all 11 Round-60/64/67/69 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_r60"
     (lambda ((wdir str)) -> i64
@@ -791,6 +933,7 @@
              (p7 (test-r67-fifo-nonblocking wdir))
              (p8 (test-r67-htap-unique-token wdir))
              (p9 (test-r67-dense-worker-error-lease wdir))
-             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 p9)))))))))))
-        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 10 PASS")
-        (if (fx= tot 10) 0 1)))))
+             (p10 (test-r69-topn-large-limit wdir))
+             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 p10))))))))))))
+        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 11 PASS")
+        (if (fx= tot 11) 0 1)))))
