@@ -140,7 +140,7 @@
   (let* ((stkt (acr_tls_psk/make-tlsserverticket 4865 issued 3600 4294967290 psk "h2" ""))
          (blob (acr_tls_psk/tls-psk-seal-server-ticket tkey (make-buf 12) stkt))
          (ctkt (acr_tls_psk/make-tlsclientticket 4865 issued 3600 4294967290 psk "h2" blob ""))
-         (ch0 (acr_tls_msg/tls-build-client-hello (make-buf 32) (make-buf 32) "localhost" (list 4865) (list "h2"))))
+         (ch0 (acr_tls_msg/tls-build-client-hello (make-buf 32) (list (cons 29 (make-buf 32))) "localhost" (list 4865) (list "h2"))))
     (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt now "")))
 
 ;; Select a PSK under the negotiated suite; returns -9 when no identity is eligible.
@@ -245,7 +245,7 @@
       (let ((cfg cfg0))
         (spawn tls-echo-srv-actor (list lfd cfg 5 me))
         (let* (;; 1. Full handshake -> captures NewSessionTicket.
-               (copts (map 'cipher-pref suite 'alpn "h2"))
+               (copts (map 'cipher-pref suite 'alpn "h2" 'insecure-skip-verify "true"))
                (r1 (tls-client-rt port copts "hello1"))
                (tkt1 (at r1 1))
                ;; 2. Resumed handshake with valid ticket -> resumed == t!
@@ -257,7 +257,7 @@
                (r4 (tls-client-rt port (put (put copts 'alpn "http/1.1") 'session-ticket tkt1) "hello4"))
                (pin (acr_tls/acr-tls-cert-pubkey cert))
                (r5 (if (null pin) (error "missing test public key")
-                     (tls-client-rt port (put (put copts 'pin pin) 'session-ticket tkt1) "hello5")))
+                     (tls-client-rt port (map 'cipher-pref suite 'alpn "h2" 'pin pin 'session-ticket tkt1) "hello5")))
                (srv-res (recv)))
           (assert-ok (cat suite " full !resumed") (not (at r1 0)))
           (assert-ok (cat suite " full echo") (equal (at r1 2) "echo:hello1"))
@@ -295,7 +295,7 @@
     (if (null cfg0) (error "bad bench cfg")
       (let ((cfg cfg0))
         (spawn tls-echo-srv-actor (list lfd cfg (fx+ (fx* n 2) 1) me))
-        (let* ((base-opts (map 'cipher-pref "aes128gcm"))
+        (let* ((base-opts (map 'cipher-pref "aes128gcm" 'insecure-skip-verify "true"))
                (seed-rt (tls-client-rt port base-opts "seed"))
                (tkt (at seed-rt 1))
                (t0 (sys-time-ns))

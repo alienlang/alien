@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 23 structs | 73 effectful]
+# [Alien pure view (python) | 99 fns, 23 structs | 75 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1506,24 +1506,6 @@ def acr_ws__wss_tls_fd(conn: tls.Tlsconnection) -> int:
     else:
         return None
 
-# Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-# is applied, which lets the pump notice an update the writer may owe.
-# local
-def acr_ws__wss_peer_secret(conn: tls.Tlsconnection) -> str:
-    __xar_m = conn
-    if False:
-        if al_truthy(client):
-            return s_secret
-        else:
-            return c_secret
-    else:
-        return None
-
-# True when the TLS state records that this endpoint owes the peer a KeyUpdate.
-# local
-def acr_ws__wss_update_owed_p(conn: tls.Tlsconnection) -> bool:
-    return tls.acr_tls_update_owed(conn)
-
 # Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
 # local
 # !caps: !io
@@ -1977,14 +1959,12 @@ def acr_ws__wss_pump_credits(inflight: int) -> int:
                 case AcrWs__WssPumpCredit(n):
                     return acr_ws__wss_pump_credits(al_wrap((inflight - n)))
 
-# TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-# read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-# forwarding the data that followed, so replies to that data go out under the updated keys.
+# Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data.
 # local
 # !caps: (!io !actors)
-def acr_ws__wss_pump_loop(conn: tls.Tlsconnection, reader: Pid[AcrWs__WsReaderCmd], writer: Pid[AcrWs__WsWriterCmd], peer_secret: str, inflight: int) -> str:
+def acr_ws__wss_pump_loop(conn: tls.Tlsconnection, reader: Pid[AcrWs__WsReaderCmd], writer: Pid[AcrWs__WsWriterCmd], inflight: int) -> str:
     credit = acr_ws__wss_pump_credits(inflight)
-    rd = tls.acr_tls_read(conn, -1)
+    rd = tls.acr_tls_read_duplex(conn, -1, (lambda : (send(writer, AcrWs__WsWriteKeyUpdate()), True)[-1]))
     if (rd is None):
         send(reader, AcrWs__WsReaderPumpEof())
         return sym("tls-error")
@@ -1994,14 +1974,27 @@ def acr_ws__wss_pump_loop(conn: tls.Tlsconnection, reader: Pid[AcrWs__WsReaderCm
     else:
         c1 = head(rd)
         chunk = tail(rd)
-        sec1 = acr_ws__wss_peer_secret(c1)
-        if (al_truthy(acr_ws__wss_update_owed_p(c1)) and (not al_equal(sec1, peer_secret))):
-            send(writer, AcrWs__WsWriteKeyUpdate())
         if al_num_eq(al_len(chunk), 0):
-            return acr_ws__wss_pump_loop(c1, reader, writer, sec1, credit)
+            return acr_ws__wss_pump_loop(c1, reader, writer, credit)
         else:
             send(reader, AcrWs__WsReaderPumpData(chunk))
-            return acr_ws__wss_pump_loop(c1, reader, writer, sec1, al_wrap((credit + 1)))
+            return acr_ws__wss_pump_loop(c1, reader, writer, al_wrap((credit + 1)))
+
+# Prioritize already authenticated KeyUpdate requests over a queued application frame.
+# local
+# !caps: (!io !actors)
+def acr_ws__wss_write_ready(c: tls.Tlsconnection | None) -> tls.Tlsconnection | None:
+    if (c is None):
+        return None
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return c
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrWs__WsWriteKeyUpdate():
+                    return acr_ws__wss_write_ready(tls.acr_tls_key_update(c, None))
 
 # Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
 # also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
@@ -2022,7 +2015,8 @@ def acr_ws__wss_writer_loop(conn: tls.Tlsconnection | None, is_client: bool, clo
             else:
                 mask4 = (acr_ws__acr_ws_rand_bytes(4) if al_truthy(is_client) else "")
                 wire_2 = wire.encode_ws_frame(opcode, fin, is_client, mask4, payload)
-                c1 = acr_ws__wss_tls_write_all(conn, wire_2)
+                ready = acr_ws__wss_write_ready(conn)
+                c1 = (None if (ready is None) else acr_ws__wss_tls_write_all(ready, wire_2))
                 ok = al_bool((not (c1 is None)))
                 send(reply_to, AcrWs__WsWriteAck(wself, ok, None))
                 return acr_ws__wss_writer_loop((c1 if al_truthy(ok) else conn), is_client, close_sent, al_bool((not al_truthy(ok))), owner)
@@ -2043,7 +2037,10 @@ def acr_ws__wss_writer_loop(conn: tls.Tlsconnection | None, is_client: bool, clo
                             lambda mask4:
                                 (
                                     lambda wire_2:
-                                        acr_ws__wss_tls_write_all(conn, wire_2)
+                                        (
+                                            lambda ready:
+                                                (None if (ready is None) else acr_ws__wss_tls_write_all(ready, wire_2))
+                                        )(acr_ws__wss_write_ready(conn))
                                 )(wire.encode_ws_frame(8, True, is_client, mask4, payload))
                         )((acr_ws__acr_ws_rand_bytes(4) if al_truthy(is_client) else ""))
                 )(wire.encode_close_payload(code, reason))
@@ -2153,16 +2150,15 @@ def acr_ws__wss_reader_loop(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: 
         case [_xa_m0, _, _] if _xa_m0 == sym("down"):
             return acr_ws__wss_reader_loop(st, is_client, max_frame_bytes, writer, pump, owner)
 
-# Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-# linked pump with the receiving half (so killing the reader also stops the pump).
+# Give the writer only the sending capability and the linked pump only the receiving capability.
 # local
 # !caps: (!io !fs-ro !actors)
-def acr_ws__wss_make_conn(conn: tls.Tlsconnection, is_client: bool, opts: AcrWs__WsOpts, leftover: str, path: str, headers: dict[str, str], owner: Pid[AcrWs__WsConnReply] | None) -> AcrWs__WsConn:
+def acr_ws__wss_start_owned(tx: tls.Tlsconnection, rx: tls.Tlsconnection, is_client: bool, opts: AcrWs__WsOpts, leftover: str, path: str, headers: dict[str, str], owner: Pid[AcrWs__WsConnReply] | None) -> AcrWs__WsConn:
     max_fb = acr_ws__wsopts_max_frame_bytes(opts)
     rd_tmo = acr_ws__wsopts_read_timeout_ms(opts)
-    fd = acr_ws__wss_tls_fd(conn)
+    fd = acr_ws__wss_tls_fd(tx)
     writer: Pid[AcrWs__WsWriterCmd] = spawn(
-        (lambda : ((monitor(owner) if (not (owner is None)) else None), acr_ws__wss_writer_loop(conn, is_client, None, None, owner))[-1]),
+        (lambda : ((monitor(owner) if (not (owner is None)) else None), acr_ws__wss_writer_loop(tx, is_client, None, None, owner))[-1]),
         None
     )
     reader: Pid[AcrWs__WsReaderCmd] = spawn(
@@ -2171,14 +2167,21 @@ def acr_ws__wss_make_conn(conn: tls.Tlsconnection, is_client: bool, opts: AcrWs_
                 (
                     lambda pump:
                         acr_ws__wss_reader_loop(acr_ws__wss_rd_init(leftover), is_client, max_fb, writer, pump, owner)
-                )(spawn(
-                        (lambda : (sup.link(rself), acr_ws__wss_pump_loop(conn, rself, writer, acr_ws__wss_peer_secret(conn), 0))[-1]),
-                        None
-                    ))
+                )(spawn((lambda : (sup.link(rself), acr_ws__wss_pump_loop(rx, rself, writer, 0))[-1]), None))
         )(self()))[-1]),
         None
     )
     return acr_ws__make_wsconn(fd, is_client, max_fb, rd_tmo, writer, reader, path, headers)
+
+# Consume the upgraded TLS state before starting either actor, never by copying the original handle.
+# local
+# !caps: (!io !fs-ro !actors)
+def acr_ws__wss_make_conn(conn: tls.Tlsconnection, is_client: bool, opts: AcrWs__WsOpts, leftover: str, path: str, headers: dict[str, str], owner: Pid[AcrWs__WsConnReply] | None) -> AcrWs__WsConn | None:
+    owned = tls.acr_tls_handoff_duplex(conn)
+    if (owned is None):
+        return None
+    else:
+        return acr_ws__wss_start_owned(head(owned), tail(owned), is_client, opts, leftover, path, headers, owner)
 
 # Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
 # one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.

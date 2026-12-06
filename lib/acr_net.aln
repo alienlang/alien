@@ -15,7 +15,7 @@
     acr-tcp6-listen-reuseport acr-tcp6-listen-reuseport-opt
     acr-udp-bind-opt acr-udp-send-to-opt acr-udp-recv-from-opt
     udp-recv-batch udp-send-batch
-    acr-dns-query-server acr-dns-resolve acr-monotonic-ns)
+    acr-dns-query-server acr-dns-resolve acr-monotonic-ns acr-tcp-owner-cas)
 
   ;; Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
   (type FdPort (pair i64 i64))
@@ -93,6 +93,10 @@
   ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_tcp_close ((fd i64)) -> bool !io
     (acr-net-hook-if nil (fx>= fd 0)))
+
+  ;; Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
+  (def- __acr_rt_tcp_owner_cas ((fd i64) (lane i64) (expect i64) (new i64)) -> bool !io
+    (acr-net-hook-cond (and (fx< fd -1) (fx= lane 9) (fx= expect new)) t nil))
 
   ;; Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
   (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io
@@ -262,6 +266,11 @@
   ;; Returns total bytes written on success, or nil on timeout/error.
   (def (acr-tcp-write r) ((fd i64) (data str) (timeout-ms i64)) -> r !io
     (acr-net-compat (__acr_rt_tcp_write fd data timeout-ms)))
+
+  ;; Atomically claim, split or retire the socket epoch. Lane 0 is the original owner; lanes 1 (TX) and 2 (RX)
+  ;; are reserved for owners after a duplex handoff. Stale or invalid transitions return nil.
+  (def acr-tcp-owner-cas ((fd i64) (lane i64) (expect i64) (new i64)) -> bool !io
+    (__acr_rt_tcp_owner_cas fd lane expect new))
 
   ;; Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
   (def acr-tcp-close ((fd i64)) -> bool !io

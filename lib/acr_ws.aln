@@ -1144,16 +1144,6 @@
     (match conn
       ((tls/TLSConnection f _ _ _ _ _ _ _ _ _ _) f)))
 
-  ;; Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-  ;; is applied, which lets the pump notice an update the writer may owe.
-  (def- wss-peer-secret ((conn tls/TLSConnection)) -> str
-    (match conn
-      ((tls/TLSConnection _ client _ _ _ _ _ _ c-secret s-secret _) (if client s-secret c-secret))))
-
-  ;; True when the TLS state records that this endpoint owes the peer a KeyUpdate.
-  (def- wss-update-owed-p ((conn tls/TLSConnection)) -> bool
-    (tls/acr-tls-update-owed conn))
-
   ;; Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
   (def- wss-tls-write-all ((conn tls/TLSConnection) (data str)) -> (? tls/TLSConnection) !io
     (tls/acr-tls-write conn data))
@@ -1513,13 +1503,11 @@
         ((WssPumpCredit n) (wss-pump-credits (fx- inflight n)))
         ((:after 0) inflight))))
 
-  ;; TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-  ;; read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-  ;; forwarding the data that followed, so replies to that data go out under the updated keys.
+  ;; Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data.
   (def- wss-pump-loop ((conn tls/TLSConnection) (reader (pid WsReaderCmd)) (writer (pid WsWriterCmd))
-                       (peer-secret str) (inflight i64)) -> sym (!io !actors)
+                       (inflight i64)) -> sym (!io !actors)
     (let* ((credit (wss-pump-credits inflight))
-           (rd (tls/acr-tls-read conn -1)))
+           (rd (tls/acr-tls-read-duplex conn -1 (lambda () (progn (send writer (WsWriteKeyUpdate)) t)))))
       (cond
         ((null rd)
          (send reader (WsReaderPumpEof))
@@ -1528,17 +1516,19 @@
          (send reader (WsReaderPumpEof))
          'close-notify)
         (t
-         (let* ((c1 (car rd))
-                (chunk (cdr rd))
-                (sec1 (wss-peer-secret c1)))
-           (if (and (wss-update-owed-p c1) (not (equal sec1 peer-secret)))
-             (send writer (WsWriteKeyUpdate))
-             nil)
+         (let ((c1 (car rd)) (chunk (cdr rd)))
            (if (fx= (len chunk) 0)
-             (wss-pump-loop c1 reader writer sec1 credit)
+             (wss-pump-loop c1 reader writer credit)
              (progn
                (send reader (WsReaderPumpData chunk))
-               (wss-pump-loop c1 reader writer sec1 (fx+ credit 1)))))))))
+               (wss-pump-loop c1 reader writer (fx+ credit 1)))))))))
+
+  ;; Prioritize already authenticated KeyUpdate requests over a queued application frame.
+  (def- wss-write-ready ((c (? tls/TLSConnection))) -> (? tls/TLSConnection) (!io !actors)
+    (if (null c) nil
+      (recv-match
+        ((WsWriteKeyUpdate) (wss-write-ready (tls/acr-tls-key-update c nil)))
+        ((:after 0) c))))
 
   ;; Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
   ;; also answers a KeyUpdate the peer requested and sends close_notify with its latest state.
@@ -1559,7 +1549,8 @@
              (wss-writer-loop conn is-client close-sent conn-closed owner))
            (let* ((mask4 (if is-client (acr-ws-rand-bytes 4) ""))
                   (wire (wire/encode-ws-frame opcode fin is-client mask4 payload))
-                  (c1 (wss-tls-write-all conn wire))
+                  (ready (wss-write-ready conn))
+                  (c1 (if (null ready) nil (wss-tls-write-all ready wire)))
                   (ok (not (null c1))))
              (send reply-to (WsWriteAck wself ok nil))
              (wss-writer-loop (if ok c1 conn) is-client close-sent (not ok) owner))))
@@ -1569,22 +1560,24 @@
            (let ((c1 (tls/acr-tls-key-update conn nil)))
              (wss-writer-loop (if (null c1) conn c1) is-client close-sent (null c1) owner))))
         ((WsWriteClose reply-to code reason shutdown-fd)
-         (let* ((already close-sent)
-                (c1 (if (or close-sent conn-closed (null conn))
-                      conn
-                      (let* ((payload (wire/encode-close-payload code reason))
-                             (mask4 (if is-client (acr-ws-rand-bytes 4) ""))
-                             (wire (wire/encode-ws-frame 8 t is-client mask4 payload)))
-                        (wss-tls-write-all conn wire))))
-                (ok (or close-sent conn-closed (null conn) (not (null c1))))
-                (write-failed (and (not close-sent) (not conn-closed) (not (null conn)) (null c1)))
-                (already-closed (or conn-closed write-failed))
-                (_cl (if (and shutdown-fd (not already-closed) (not (null c1)))
-                       (tls/acr-tls-close c1)
-                       nil))
-                (next-closed (or already-closed shutdown-fd)))
-           (send reply-to (WsWriteAck wself ok already))
-           (wss-writer-loop (if (null c1) conn c1) is-client t next-closed owner)))
+          (let* ((already close-sent)
+                 (c1
+                   (if (or close-sent conn-closed (null conn))
+                     conn
+                     (let* ((payload (wire/encode-close-payload code reason))
+                            (mask4 (if is-client (acr-ws-rand-bytes 4) ""))
+                            (wire (wire/encode-ws-frame 8 t is-client mask4 payload))
+                            (ready (wss-write-ready conn)))
+                       (if (null ready) nil (wss-tls-write-all ready wire)))))
+                 (ok (or close-sent conn-closed (null conn) (not (null c1))))
+                 (write-failed (and (not close-sent) (not conn-closed) (not (null conn)) (null c1)))
+                 (already-closed (or conn-closed write-failed))
+                 (_cl (if (and shutdown-fd (not already-closed) (not (null c1)))
+                        (tls/acr-tls-close c1)
+                        nil))
+                 (next-closed (or already-closed shutdown-fd)))
+            (send reply-to (WsWriteAck wself ok already))
+            (wss-writer-loop (if (null c1) conn c1) is-client t next-closed owner)))
         ((WsWriterStop reply-to)
          (if (and (not conn-closed) (not (null conn)))
            (tls/acr-tls-close conn)
@@ -1648,17 +1641,16 @@
         ((list 'down _ _)
          (wss-reader-loop st is-client max-frame-bytes writer pump owner)))))
 
-  ;; Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-  ;; linked pump with the receiving half (so killing the reader also stops the pump).
-  (def- wss-make-conn ((conn tls/TLSConnection) (is-client bool) (opts WsOpts) (leftover str)
-                       (path str) (headers (map str str)) (owner (? (pid WsConnReply)))) -> WsConn (!io !fs-ro !actors)
+  ;; Give the writer only the sending capability and the linked pump only the receiving capability.
+  (def- wss-start-owned ((tx tls/TLSConnection) (rx tls/TLSConnection) (is-client bool) (opts WsOpts) (leftover str)
+                         (path str) (headers (map str str)) (owner (? (pid WsConnReply)))) -> WsConn (!io !fs-ro !actors)
     (let* ((max-fb (wsopts-max-frame-bytes opts))
            (rd-tmo (wsopts-read-timeout-ms opts))
-           (fd (wss-tls-fd conn))
+           (fd (wss-tls-fd tx))
            ((writer (pid WsWriterCmd))
             (spawn (lambda ()
               (if (not (null owner)) (monitor owner) nil)
-              (wss-writer-loop conn is-client nil nil owner))
+              (wss-writer-loop tx is-client nil nil owner))
               nil))
            ((reader (pid WsReaderCmd))
             (spawn (lambda ()
@@ -1667,11 +1659,17 @@
                      ((pump (pid WssPumpCmd))
                       (spawn (lambda ()
                         (sup/link rself)
-                        (wss-pump-loop conn rself writer (wss-peer-secret conn) 0))
+                        (wss-pump-loop rx rself writer 0))
                         nil)))
                 (wss-reader-loop (wss-rd-init leftover) is-client max-fb writer pump owner)))
               nil)))
       (make-wsconn fd is-client max-fb rd-tmo writer reader path headers)))
+
+  ;; Consume the upgraded TLS state before starting either actor, never by copying the original handle.
+  (def- wss-make-conn ((conn tls/TLSConnection) (is-client bool) (opts WsOpts) (leftover str)
+                       (path str) (headers (map str str)) (owner (? (pid WsConnReply)))) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((owned (tls/acr-tls-handoff-duplex conn)))
+      (if (null owned) nil (wss-start-owned (car owned) (cdr owned) is-client opts leftover path headers owner))))
 
   ;; ---------------------------------------------------------------------------
   ;; 11f. WSS Server: HTTP/1.1 Upgrade over TLS

@@ -658,19 +658,18 @@ def acr_grpc__gs_norm_opts(o: AcrGrpc__GrpcServerOpts) -> AcrGrpc__GrpcServerOpt
         acr_grpc__clamp_opt(acr_grpc__grpcserveropts_idle_ms(o), 15000, 1, 86400000)
     )
 
-# Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
-# cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
+# Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
 # !caps: (!io !actors !try)
 def acr_grpc__grpc_h2_tls_transport(conn: tls.Tlsconnection) -> h2.H2transport | None:
-    if (al_equal(tls.acr_tls_alpn(conn), "h2") and (not al_truthy(tls.acr_tls_update_owed(conn)))):
-        return head(gt.tls_split(conn))
-    else:
-        __xar_m = conn
-        if False:
-            net.acr_tcp_close(fd)
+    if al_equal(tls.acr_tls_alpn(conn), "h2"):
+        sp = gt.tls_split(conn)
+        if (sp is None):
             return None
         else:
-            return None
+            return head(sp)
+    else:
+        tls.acr_tls_close(conn)
+        return None
 
 # Build a GrpcTlsLink from a handshaken connection, failing closed (closing the socket) unless the
 # negotiated ALPN protocol is exactly "h2".
@@ -684,13 +683,16 @@ def acr_grpc__tls_link(conn: tls.Tlsconnection | None) -> AcrGrpc__GrpcTlsLink |
         return None
     else:
         sp = gt.tls_split(conn)
-        return acr_grpc__make_grpctlslink(
-            head(sp),
-            tail(sp),
-            tls.acr_tls_cipher(conn),
-            tls.acr_tls_alpn(conn),
-            tls.acr_tls_peer_cert(conn)
-        )
+        if (sp is None):
+            return None
+        else:
+            return acr_grpc__make_grpctlslink(
+                head(sp),
+                tail(sp),
+                tls.acr_tls_cipher(conn),
+                tls.acr_tls_alpn(conn),
+                tls.acr_tls_peer_cert(conn)
+            )
 
 # Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
 # acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.

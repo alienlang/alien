@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 60 effectful]
+// [Alien pure view (ts) | 113 fns, 0 structs | 62 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -56,7 +56,7 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 export namespace acr_net {
-  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+  // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
   /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
   export type FdPort = [bigint, bigint];
@@ -169,6 +169,13 @@ export namespace acr_net {
   /** @caps !io */
   function __acr_rt_tcp_close(fd: bigint): boolean {
     return acrNetHookIf(null, al_bool((fd >= 0n)));
+  }
+
+  /** Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch. */
+  // local
+  /** @caps !io */
+  function __acr_rt_tcp_owner_cas(fd: bigint, lane: bigint, expect: bigint, new_: bigint): boolean {
+    return acrNetHookCond((al_bool((fd < -1n)) && (al_bool((lane === 9n)) && al_bool((expect === new_)))), true, null);
   }
 
   /** Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine. */
@@ -472,6 +479,15 @@ export namespace acr_net {
   /** @caps !io */
   export function acrTcpWrite<R>(fd: bigint, data: string, timeoutMs: bigint): R {
     return acrNetCompat(__acr_rt_tcp_write(fd, data, timeoutMs));
+  }
+
+  /**
+   * Atomically claim, split or retire the socket epoch. Lane 0 is the original owner; lanes 1 (TX) and 2 (RX)
+   * are reserved for owners after a duplex handoff. Stale or invalid transitions return nil.
+   */
+  /** @caps !io */
+  export function acrTcpOwnerCas(fd: bigint, lane: bigint, expect: bigint, new_: bigint): boolean {
+    return __acr_rt_tcp_owner_cas(fd, lane, expect, new_);
   }
 
   /** Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */

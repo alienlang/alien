@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 29 fns, 3 structs | 20 effectful]
+// [Alien pure view (go) | 32 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 package acr_grpc_tls
 
@@ -57,6 +57,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -121,6 +122,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
@@ -135,6 +137,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // import acr_tls as tls
 
 // import acr_grpc_codec as gc
+
+// import acr_supervisor as sup
 
 // Catch mailbox-full errors on control paths that must still release ownership.
 // !caps: (!actors !try)
@@ -186,6 +190,20 @@ func tlsDirLive(d GrpcTlsDir) bool {
 	return (!((grpctlsdirSeqHi(d) == 4294967295) && (grpctlsdirSeqLo(d) == 4294967295)))
 }
 
+// Compare sequence limbs directly so an out-of-budget count cannot wrap a fixnum.
+// local
+func tlsDirCountGe(d GrpcTlsDir, n int64) bool {
+	hi := alShr(n, 32)
+	return ((grpctlsdirSeqHi(d) > hi) ||
+		((grpctlsdirSeqHi(d) == hi) && (grpctlsdirSeqLo(d) >= (n & 4294967295))))
+}
+
+// The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
+// local
+func tlsDirTxFull(d GrpcTlsDir) bool {
+	return tlsDirCountGe(d, alWrap((tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), nil) - 1)))
+}
+
 // Advance after exactly one successfully authenticated or transmitted record.
 func tlsDirNext(d GrpcTlsDir) GrpcTlsDir {
 	lo := alWrap((grpctlsdirSeqLo(d) + 1))
@@ -232,7 +250,8 @@ func tlsDirNonce(d GrpcTlsDir) string {
 // Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
 // !caps: !io
 func tlsRecordWrite(fd int64, d GrpcTlsDir, typ int64, body string, until int64) bool {
-	if (!alTruthy(tlsDirLive(d))) {
+	if ((!alTruthy(tlsDirLive(d))) ||
+		alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), nil)))) {
 		return nil
 	} else {
 		key := grpctlsdirKey(d)
@@ -319,7 +338,14 @@ func tlsInner(s string, i int64) *struct{ Head int64; Tail string } {
 // needed), returning its (type . content) and the unconsumed input, or nil.
 // !caps: !io
 func tlsRecordRead(fd int64, d GrpcTlsDir, raw string, until int64) *struct{ Head struct{ Head int64; Tail string }; Tail string } {
-	buf := func() any { if alTruthy(tlsDirLive(d)) { return tlsFill(fd, raw, 5, until) }; return nil }()
+	buf := func() any {
+		if (alTruthy(tlsDirLive(d)) &&
+			(!(alTruthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(alLen(grpctlsdirKey(d)), true)))))) {
+			return tlsFill(fd, raw, 5, until)
+		} else {
+			return nil
+		}
+	}()
 	if ((buf == nil) || (!(alAt(buf, 0) == 23)) || (!(gc.rdU16(buf, 1) == 771))) {
 		return nil
 	} else {
@@ -545,7 +571,8 @@ func tlsWriteOwed(fd int64, d GrpcTlsDir, until int64) *GrpcTlsDir {
 	}
 }
 
-// Chunk a transport write into TLS records, sharing the same deadline throughout.
+// Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
+// KeyUpdate before a key reaches its record budget.
 // local
 // !caps: (!io !actors)
 func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *GrpcTlsDir {
@@ -553,7 +580,8 @@ func tlsWriteData(fd int64, d GrpcTlsDir, data string, off int64, until int64) *
 		return d
 	} else {
 		end := gc.imin(alLen(data), alWrap((off + 16384)))
-		ready := tlsWriteOwed(fd, d, until)
+		owed := tlsWriteOwed(fd, d, until)
+		ready := func() any { if ((owed == nil) || (!alTruthy(tlsDirTxFull(owed)))) { return owed }; return tlsWriteUpdate(fd, owed, nil, until) }()
 		if ((!(ready == nil)) && alTruthy(tlsRecordWrite(fd, ready, 23, alSub(data, off, end), until))) {
 			return tlsWriteData(fd, tlsDirNext(ready), data, end, until)
 		} else {
@@ -726,6 +754,9 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, raw string, client bool, 
 	if false {
 		r := func() any { if (alLen(buf) > 0) { return []any{d, buf, raw} }; return tlsReadData(fd, d, raw, client, writer, tlsUntil(ms), makeGrpctlspost(nil, 0, 4), 32) }()
 		if ((r == nil) || (alLen(alAt(r, 1)) == 0)) {
+			if (r == nil) {
+				net.acrTcpClose(fd)
+			}
 			grpcSend(reply, h2.h2trreadres(me, func() any { if (r == nil) { return nil }; return "" }()))
 			return alSym("input-ended")
 		} else {
@@ -750,32 +781,81 @@ func tlsReaderLoop(fd int64, d GrpcTlsDir, buf string, raw string, client bool, 
 	return tlsReaderLoop(fd, d, buf, raw, client, writer)
 }
 
-// Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-// structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+// Publish a transport only after both actors have started. Partial startup closes the owned socket and
+// terminates the unpublished writer, which cannot have received a write request yet.
+// local
 // !caps: (!io !actors !try)
-func tlsSplit(conn tls.Tlsconnection) struct{ Head h2.H2transport; Tail AlPid[GrpcTlsCtl] } {
-	_ = conn
-	if false {
-		c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
-		s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
-		out := func() any { if alTruthy(client) { return c }; return s }()
-		in := func() any { if alTruthy(client) { return s }; return c }()
-		wp := spawn(
+func tlsStartSplit(fd int64, out GrpcTlsDir, in GrpcTlsDir, raw string, client bool) P {
+	result := func() P {
+		w := xaTry(
 			func() any {
-				return tlsWriterLoop(fd, out, nil)
+				return spawn(
+					func() any {
+						return tlsWriterLoop(fd, out, nil)
+					},
+					nil,
+				)
 			},
-			nil,
 		)
-		var wCmd AlPid[h2.H2transportcmd] = wp
-		var wCtl AlPid[GrpcTlsCtl] = wp
-		var rCmd AlPid[h2.H2transportcmd] = spawn(
-			func() any {
-				return tlsReaderLoop(fd, in, "", "", client, wCtl)
-			},
-			nil,
-		)
-		return alCons(h2.h2actortransport(rCmd, wCmd), wCtl)
-	}
-	panic("non-exhaustive")
+		if (!(vecp(w) && alEq(alAt(w, 0), alSym("ok")))) {
+			net.acrTcpClose(fd)
+			return nil
+		} else {
+			var wCtl AlPid[GrpcTlsCtl] = alAt(w, 1)
+			var wCmd AlPid[h2.H2transportcmd] = alAt(w, 1)
+			r := xaTry(
+				func() any {
+					return spawn(
+						func() any {
+							return tlsReaderLoop(fd, in, "", raw, client, wCtl)
+						},
+						nil,
+					)
+				},
+			)
+			if (!(vecp(r) && alEq(alAt(r, 0), alSym("ok")))) {
+				net.acrTcpClose(fd)
+				sup.exitActor(wCmd, alSym("kill"))
+				return nil
+			} else {
+				return alCons(h2.h2actortransport(alAt(r, 1), wCmd), wCtl)
+			}
+		}
+	}()
+	alAssert(alTruthy(pair(h2.h2transport, pid(grpctlsctl))), "ensures")
+	return result
+}
+
+// Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
+// acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
+// connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+// two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+// !caps: (!io !actors !try)
+func tlsSplit(conn tls.Tlsconnection) P {
+	result := func() P {
+		owned := tls.acrTlsHandoff(conn)
+		if (owned == nil) {
+			return nil
+		} else {
+			_ = owned
+			if false {
+				c := makeGrpctlsdir(cs, ck, ci, alAt(cq, 1), alAt(cq, 2))
+				s := makeGrpctlsdir(ss, sk, si, alAt(sq, 1), alAt(sq, 2))
+				raw := tls.acrTlsReadAhead(owned)
+				out := func() any { if alTruthy(client) { return c }; return s }()
+				in := func() any { if alTruthy(client) { return s }; return c }()
+				ready := func() any { if alTruthy(tls.acrTlsUpdateOwed(owned)) { return tlsWriteUpdate(fd, out, nil, tlsUntil(1500)) }; return out }()
+				if (ready == nil) {
+					net.acrTcpClose(fd)
+					return nil
+				} else {
+					return tlsStartSplit(fd, ready, in, raw, client)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}()
+	alAssert(alTruthy(pair(h2.h2transport, pid(grpctlsctl))), "ensures")
+	return result
 }
 

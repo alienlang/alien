@@ -194,6 +194,8 @@ func xaAcrPHookInfo(nm any) any {
 			return []any{"rt_acr_tcp_sendfile", []any{"io", "fs-ro"}, 3}
 		} else if alEqual(b, "__acr_rt_tcp_close") {
 			return []any{"rt_acr_tcp_close", "io", 1}
+		} else if alEqual(b, "__acr_rt_tcp_owner_cas") {
+			return []any{"rt_acr_tcp_owner_cas", "io", 4}
 		} else if alEqual(b, "__acr_rt_tcp6_listen") {
 			return []any{"rt_acr_tcp6_listen", "io", 1}
 		} else if alEqual(b, "__acr_rt_tcp6_listen_reuseport") {
