@@ -1698,6 +1698,7 @@ fn xa_acr_lib_free_routines() -> Val {
                         vec![sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096]
                     ]
                 ],
+                vec![sym("call-void"), "rt_acr_msg_pool_drain"],
                 vec![sym("tailcall"), "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -1910,6 +1911,13 @@ fn xa_acr_lib_gate_routines() -> Val {
                 sym("store-rel"),
                 sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_cblk_end"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_msg_cap"]],
                 0,
                 0
             ],
