@@ -1013,6 +1013,10 @@
     ((equal name "uring-probe") (list 0 "rt_b_uring_probe" "rt_clo_uring_probe"))
     ((equal name "uring-batch-pwrite-sync") (list 4 "rt_b_uring_batch_pwrite_sync" "rt_clo_uring_batch_pwrite_sync"))
     ((equal name "uring-batch-pread-u8") (list 3 "rt_b_uring_batch_pread_u8" "rt_clo_uring_batch_pread_u8"))
+    ((equal name "uring-open") (list 1 "rt_b_uring_open" "rt_clo_uring_open"))
+    ((equal name "uring-close") (list 1 "rt_b_uring_close" "rt_clo_uring_close"))
+    ((equal name "uring-ring-pwrite-sync") (list 5 "rt_b_uring_ring_pwrite_sync" "rt_clo_uring_ring_pwrite_sync"))
+    ((equal name "uring-ring-pread-u8") (list 4 "rt_b_uring_ring_pread_u8" "rt_clo_uring_ring_pread_u8"))
     (t (xa-builtin-info-u8 name))))
 
 ;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.

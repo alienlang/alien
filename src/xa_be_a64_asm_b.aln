@@ -1334,6 +1334,7 @@
                       (else nil)))
                (116 (and (fx= n 15) (equal lbl "rt_tcp_conn_cnt")))
                (117 (case n
+                      (12 (equal lbl "rt_uring_tab"))
                       (13 (equal lbl "rt_ux_fd_lock"))
                       (14 (equal lbl "rt_unix_fd_tab"))
                       (16 (equal lbl "rt_user_cli_list"))
