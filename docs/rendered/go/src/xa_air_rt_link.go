@@ -704,6 +704,9 @@ func xaAirRtBcloTable() any {
 			[]any{"f64_beam_sort", 3},
 			[]any{"f32_vec_rng_select", 10},
 			[]any{"f32_beam_step", 10},
+			[]any{"f32_beam_search", 10},
+			[]any{"u8_vec_hamming_rows", 6},
+			[]any{"u8_vec_adc_rows", 6},
 			[]any{"uring_probe", 0},
 			[]any{"uring_batch_pwrite_sync", 4},
 			[]any{"uring_batch_pread_u8", 3},
@@ -757,7 +760,13 @@ func xaAirRtSimdFact(rtn any) any {
 		alTruthy(stringEqAt(rtn, 0, "rt_b_f64_beam_")) ||
 		alTruthy(stringEqAt(rtn, 0, "rt_fbip_f64_beam_")) ||
 		alEqual(rtn, "rt_b_f32_beam_step") ||
-		alEqual(rtn, "rt_fbip_f32_beam_step")) {
+		alEqual(rtn, "rt_fbip_f32_beam_step") ||
+		alEqual(rtn, "rt_b_f32_beam_search") ||
+		alEqual(rtn, "rt_fbip_f32_beam_search") ||
+		alEqual(rtn, "rt_b_u8_vec_hamming_rows") ||
+		alEqual(rtn, "rt_fbip_u8_vec_hamming_rows") ||
+		alEqual(rtn, "rt_b_u8_vec_adc_rows") ||
+		alEqual(rtn, "rt_fbip_u8_vec_adc_rows")) {
 		return []any{"kind", "f64-vec"}
 	} else {
 		return nil

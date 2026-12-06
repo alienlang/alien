@@ -1115,9 +1115,12 @@ xa_builtin_info_f32(Name) ->
                                                         true -> [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
                                                         false -> case (Name =:= "f32-beam-step") of
                                                             true -> [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
-                                                            false -> case (Name =:= "f32-vec-rng-select") of
-                                                                true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
-                                                                false -> nil
+                                                            false -> case (Name =:= "f32-beam-search") of
+                                                                true -> [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"];
+                                                                false -> case (Name =:= "f32-vec-rng-select") of
+                                                                    true -> [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
+                                                                    false -> nil
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -1807,7 +1810,13 @@ xa_builtin_info_u8(Name) ->
                                     true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
                                     false -> case (Name =:= "u8-vec-sum") of
                                         true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                        false -> nil
+                                        false -> case (Name =:= "u8-vec-hamming-rows") of
+                                            true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
+                                            false -> case (Name =:= "u8-vec-adc-rows") of
+                                                true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
+                                                false -> nil
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -4021,7 +4030,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                     ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
                                     ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
                                     ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
-                                    ((Argc =:= 10) andalso (Hname =:= "f32-beam-step")) orelse
+                                    ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
+                                    ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse
                                     ((Argc =:= 4) andalso (Hname =:= "f64-beam-reset")) orelse
                                     ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
                                     ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of

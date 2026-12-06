@@ -1144,6 +1144,8 @@ function xaBuiltinInfoF32(name) {
     return [5n, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"];
   } else if (al_equal(name, "f32-beam-step")) {
     return [10n, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"];
+  } else if (al_equal(name, "f32-beam-search")) {
+    return [10n, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"];
   } else if (al_equal(name, "f32-vec-rng-select")) {
     return [10n, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
   } else {
@@ -1737,6 +1739,10 @@ function xaBuiltinInfoU8(name) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
     return [1n, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
+  } else if (al_equal(name, "u8-vec-hamming-rows")) {
+    return [6n, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
+  } else if (al_equal(name, "u8-vec-adc-rows")) {
+    return [6n, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
   } else {
     return null;
   }
@@ -3753,7 +3759,8 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 5n) && al_equal(hname, "f64-vec-scatter-add")) ||
         (al_equal(argc, 8n) && al_equal(hname, "f32-vec-dot-batch")) ||
         (al_equal(argc, 7n) && al_truthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
-        (al_equal(argc, 10n) && al_equal(hname, "f32-beam-step")) ||
+        (al_equal(argc, 10n) && al_truthy(xaStrIn(hname, "f32-beam-step", "f32-beam-search"))) ||
+        (al_equal(argc, 6n) && al_truthy(xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||
         (al_equal(argc, 4n) && al_equal(hname, "f64-beam-reset")) ||
         (al_equal(argc, 2n) && al_equal(hname, "f64-beam-pop")) ||
         (al_equal(argc, 3n) && al_equal(hname, "f64-beam-sort")))) {

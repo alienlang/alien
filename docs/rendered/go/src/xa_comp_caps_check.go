@@ -1129,12 +1129,15 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		return 7
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
+	} else if (alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) {
+		return 5
 	} else if ((alEqual(argc, 4) && alEqual(hn, "f64-beam-reset")) ||
 		(alEqual(argc, 7) && alEqual(hn, "f64-beam-merge")) ||
 		(alEqual(argc, 2) && alEqual(hn, "f64-beam-pop")) ||
 		(alEqual(argc, 3) && alEqual(hn, "f64-beam-sort")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-vec-rng-select")) ||
-		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step"))) {
+		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step")) ||
+		(alEqual(argc, 10) && alEqual(hn, "f32-beam-search"))) {
 		return 0
 	} else {
 		return -1

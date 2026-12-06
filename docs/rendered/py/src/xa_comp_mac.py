@@ -996,6 +996,8 @@ def xa_builtin_info_f32(name):
         return [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"]
     elif al_equal(name, "f32-beam-step"):
         return [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"]
+    elif al_equal(name, "f32-beam-search"):
+        return [10, "rt_b_f32_beam_search", "rt_clo_f32_beam_search"]
     elif al_equal(name, "f32-vec-rng-select"):
         return [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     else:
@@ -1516,6 +1518,10 @@ def xa_builtin_info_u8(name):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
         return [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"]
+    elif al_equal(name, "u8-vec-hamming-rows"):
+        return [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"]
+    elif al_equal(name, "u8-vec-adc-rows"):
+        return [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"]
     else:
         return None
 
@@ -3183,7 +3189,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 5) and al_equal(hname, "f64-vec-scatter-add")) or
                 (al_equal(argc, 8) and al_equal(hname, "f32-vec-dot-batch")) or
                 (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge"))) or
-                (al_equal(argc, 10) and al_equal(hname, "f32-beam-step")) or
+                (al_equal(argc, 10) and al_truthy(xa_str_in(hname, "f32-beam-step", "f32-beam-search"))) or
+                (al_equal(argc, 6) and al_truthy(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) or
                 (al_equal(argc, 4) and al_equal(hname, "f64-beam-reset")) or
                 (al_equal(argc, 2) and al_equal(hname, "f64-beam-pop")) or
                 (al_equal(argc, 3) and al_equal(hname, "f64-beam-sort"))):

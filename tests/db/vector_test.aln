@@ -346,6 +346,23 @@
            (and (= (vec/hnsw-count hb) 300) (same-answers hb hs qs 0 15)))
          (chk "Flat bulk build maps slots to external ids" (and (not (null fr)) (= (car (car fr)) 9))))))
 
+;; Batch search with distances agrees with single searches; a slab swapped out and back in keeps the answers.
+(def- test-batch-dist () -> bool
+  (let* ((vp (gen-rand-vecs 250 12 515))
+         (data (apply vec (map-vals (car vp) 249 nil)))
+         (qs (apply vec (map-vals (car (gen-rand-vecs 6 12 (cdr vp))) 5 nil)))
+         (h (vec/hnsw-build-batch (vec/VecDistCosine) 12 8 40 data))
+         (pr (vec/hnsw-search-batch-dist h qs 5 64))
+         (one (vec/hnsw-search h (vec-ref qs 2) 5 64))
+         (moved (vec/hnsw-with-flat (vec/hnsw-with-flat h (f32-vec-make 0 0.0)) (vec/hnsw-flat h))))
+    (and (chk "batch-dist ids == batch ids" (equal (row-ids (car pr) 0 30 nil) (row-ids (vec/hnsw-search-batch h qs 5 64) 0 30 nil)))
+         (chk "batch-dist row 2 == single search ids" (equal (row-ids (car pr) 10 5 nil) (res-ids one)))
+         (chk "batch-dist distance == single search distance" (f64< (dabs (f64- (f64-vec-ref (cdr pr) 10) (cdr (car one)))) 1.0e-9))
+         (chk "slab round trip keeps answers" (equal (vec/hnsw-search moved (vec-ref qs 2) 5 64) one)))))
+
+;; |x|.
+(def- dabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
 ;; Checks cosine HNSW, inner-product flat and bulk IVF builds on small data.
 (def- test-metrics () -> bool
   (let* ((vp (gen-rand-vecs 200 8 99))
@@ -492,5 +509,5 @@
   (first-fail
     (list (test-distances) (test-flat-index) (test-hnsw-basic) (test-hnsw-delete) (test-hnsw-filtered)
           (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
-          (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch))
+          (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist))
     1))

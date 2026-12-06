@@ -929,12 +929,15 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
     return 7n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
+  } else if ((al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
+    return 5n;
   } else if (((al_equal(argc, 4n) && al_equal(hn, "f64-beam-reset")) ||
     (al_equal(argc, 7n) && al_equal(hn, "f64-beam-merge")) ||
     (al_equal(argc, 2n) && al_equal(hn, "f64-beam-pop")) ||
     (al_equal(argc, 3n) && al_equal(hn, "f64-beam-sort")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-vec-rng-select")) ||
-    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")))) {
+    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")) ||
+    (al_equal(argc, 10n) && al_equal(hn, "f32-beam-search")))) {
     return 0n;
   } else {
     return -1n;

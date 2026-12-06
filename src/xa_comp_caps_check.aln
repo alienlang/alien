@@ -537,10 +537,12 @@
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
     ((and (equal argc 7) (equal hn "f32-vec-dot-rows")) 6)
+    ((and (equal argc 6) (xa-str-in hn "u8-vec-hamming-rows" "u8-vec-adc-rows")) 5)
     ((or (and (equal argc 4) (equal hn "f64-beam-reset")) (and (equal argc 7) (equal hn "f64-beam-merge"))
          (and (equal argc 2) (equal hn "f64-beam-pop")) (and (equal argc 3) (equal hn "f64-beam-sort"))
          (and (equal argc 10) (equal hn "f32-vec-rng-select"))
-         (and (equal argc 10) (equal hn "f32-beam-step")))
+         (and (equal argc 10) (equal hn "f32-beam-step"))
+         (and (equal argc 10) (equal hn "f32-beam-search")))
      0)
     (t -1)))
 

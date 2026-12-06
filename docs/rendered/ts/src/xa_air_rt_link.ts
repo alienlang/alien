@@ -637,6 +637,9 @@ export function xaAirRtBcloTable(): unknown {
     ["f64_beam_sort", 3n],
     ["f32_vec_rng_select", 10n],
     ["f32_beam_step", 10n],
+    ["f32_beam_search", 10n],
+    ["u8_vec_hamming_rows", 6n],
+    ["u8_vec_adc_rows", 6n],
     ["uring_probe", 0n],
     ["uring_batch_pwrite_sync", 4n],
     ["uring_batch_pread_u8", 3n],
@@ -687,7 +690,13 @@ export function xaAirRtSimdFact(rtn: unknown): unknown {
     al_truthy(stringEqAt(rtn, 0n, "rt_b_f64_beam_")) ||
     al_truthy(stringEqAt(rtn, 0n, "rt_fbip_f64_beam_")) ||
     al_equal(rtn, "rt_b_f32_beam_step") ||
-    al_equal(rtn, "rt_fbip_f32_beam_step"))) {
+    al_equal(rtn, "rt_fbip_f32_beam_step") ||
+    al_equal(rtn, "rt_b_f32_beam_search") ||
+    al_equal(rtn, "rt_fbip_f32_beam_search") ||
+    al_equal(rtn, "rt_b_u8_vec_hamming_rows") ||
+    al_equal(rtn, "rt_fbip_u8_vec_hamming_rows") ||
+    al_equal(rtn, "rt_b_u8_vec_adc_rows") ||
+    al_equal(rtn, "rt_fbip_u8_vec_adc_rows"))) {
     return ["kind", "f64-vec"];
   } else {
     return null;
