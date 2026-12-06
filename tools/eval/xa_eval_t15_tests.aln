@@ -215,6 +215,15 @@
              (len (map-keys (merged))))"
       (list "a" 443 "new" 12 77 2)
       (xae-make-env))
+    (xae-assert-run "t15-record-struct-accessor-and-list-literal"
+      "(type Entry (record (:k i64) (:v str)))
+       (struct Table (rows (list Entry)) (name str))
+       (def (rehost r) ((cfg (record (:k i64) &open r))) -> (record (:k i64) &open r) (put cfg ':k 9))
+       (def ksum ((rs (list Entry)) (acc i64)) -> i64 (if (null rs) acc (ksum (cdr rs) (+ acc (get (car rs) ':k)))))
+       (let* ((t (make-Table (list (map ':k 1 ':v \"a\") (map ':k 2 ':v \"b\")) \"t\")))
+         (list (ksum (Table-rows t) 0) (ksum (list (map ':k 5 ':v \"x\")) 0) (get (rehost (car (Table-rows t))) ':k)))"
+      (list 3 5 9)
+      (xae-make-env))
     (xae-assert-err "t15-record-param-guard-missing-key"
       "(def f ((c (record (:host str) (:port i64)))) -> str (get c ':host))
        (def untyped (x) x)
