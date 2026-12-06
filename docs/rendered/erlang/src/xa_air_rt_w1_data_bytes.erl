@@ -1920,7 +1920,7 @@ xa_air_rt_w1d_bytes_part_07() ->
             [
                 'let*',
                 [
-                    [size, i64, ['and', ['+', cap, 31], -8]],
+                    [size, i64, ['and', ['+', cap, 32], -8]],
                     [p, i64, [call, "rt_alloc", size]],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
