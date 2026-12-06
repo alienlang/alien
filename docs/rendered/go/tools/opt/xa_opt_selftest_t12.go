@@ -1180,6 +1180,31 @@ func xaoStTestT12BinderShadow(laws any) bool {
 			},
 			laws,
 		),
+		xaoStCheckProg(
+			"t14-refine-per-decl-binder-scoping",
+			"(type P (i64 p (>= p 1))) (type Q (i64 p (<= p 10))) (def h ((x P) (y Q)) -> i64 (fx* (fx+ x 1) 8))",
+			[]any{
+				[]any{
+					alSym("type"),
+					alSym("p"),
+					[]any{alSym("i64"), alSym("p"), []any{alSym(">="), alSym("p"), 1}},
+				},
+				[]any{
+					alSym("type"),
+					alSym("q"),
+					[]any{alSym("i64"), alSym("p"), []any{alSym("<="), alSym("p"), 10}},
+				},
+				[]any{
+					alSym("def"),
+					alSym("h"),
+					[]any{[]any{alSym("x"), alSym("p")}, []any{alSym("y"), alSym("q")}},
+					alSym("->"),
+					alSym("i64"),
+					[]any{alSym("fxshl"), []any{alSym("fx+"), alSym("x"), 1}, 3},
+				},
+			},
+			laws,
+		),
 	)
 }
 

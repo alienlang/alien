@@ -18,6 +18,7 @@
     dedup-empty dedup-check-and-apply dedup-retire-clients
     db-shard-start db-shard-create-table db-shard-put db-shard-get db-shard-del db-shard-apply-ops
     db-shard-begin-si db-shard-commit-si db-shard-release-si db-shard-si-lease-count
+    SHARD-NONCE-FLOOR db-shard-snap-ref db-shard-begin-si-ref db-shard-commit-si-ref
     db-shard-index-eq db-shard-index-range db-shard-count
     db-shard-snap db-shard-subscribe db-shard-ack-cdc db-shard-stop
     db-cluster-start db-cluster-create-table db-cluster-put db-cluster-get db-cluster-del
@@ -52,7 +53,7 @@
     (ShardRows (ref i64) (rows (list dbt/DbRow)))
     (ShardCountReply (ref i64) (cnt i64))
     (ShardSnapReply (ref i64) (snap st/DbSnap))
-    (ShardTxnReply (ref i64) (tx st/DbTxn))
+    (ShardTxnReply (ref i64) (tx st/DbTxn) (origin (pid ShardCmd)))
     (ShardErr (ref i64) (msg str)))
 
   ;; Typed commands accepted by each shared-nothing DbShard green actor.
@@ -257,7 +258,7 @@
             (shard-actor-loop ddb2 subs2)))))
       ((ShardBeginSi rto ref)
        (let* ((pr (stor/disk-db-begin-si ddb 0 (dbt/DB-I61-MAX)))
-              (_ (send rto (ShardTxnReply ref (cdr pr)))))
+              (_ (send rto (ShardTxnReply ref (cdr pr) (self)))))
          (shard-actor-loop (car pr) subs)))
       ((ShardCommitSi tx rto ref)
        (let ((ops (reverse (st/dbtxn-ops tx))))
@@ -341,9 +342,65 @@
       ((ShardRows r rws) :when (= r ref) (ShardRows r rws))
       ((ShardCountReply r c) :when (= r ref) (ShardCountReply r c))
       ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
-      ((ShardTxnReply r tx) :when (= r ref) (ShardTxnReply r tx))
+      ((ShardTxnReply r tx o) :when (= r ref) (ShardTxnReply r tx o))
       ((ShardErr r m) :when (= r ref) (ShardErr r m))
       ((:after timeout-ms) (ShardErr ref "shard request timeout"))))
+
+  ;; Smallest caller-chosen correlation ref (2^40): the fixed per-operation refs of the plain API stay below it, so a
+  ;; caller that draws a fresh ref per request (db-shard-*-ref) never accepts the late reply of a timed-out one.
+  (def SHARD-NONCE-FLOOR () -> i64 1099511627776)
+
+  ;; Wait for the reply to the caller-unique ref within one overall deadline (timeout-ms from the call, however many
+  ;; late replies arrive meanwhile), discarding late replies to older timed-out nonce requests (refs at or above
+  ;; SHARD-NONCE-FLOOR) so they neither answer this call nor pile up in the caller's mailbox.
+  (def- await-nonce-reply ((ref i64) (timeout-ms i64)) -> ShardReply (!actors !io)
+    (nonce-wait ref (fx+ (sys-time-ns) (fx* (if (fx> timeout-ms 0) timeout-ms 0) 1000000))))
+
+  ;; One receive of await-nonce-reply bounded by the time left before deadline-ns; a discarded late transaction has
+  ;; its SI lease released on the shard that granted it (the reply's origin), since its requester gave up on it.
+  (def- nonce-wait ((ref i64) (deadline-ns i64)) -> ShardReply (!actors !io)
+    (let* ((fl (SHARD-NONCE-FLOOR))
+           (left-ns (fx- deadline-ns (sys-time-ns)))
+           (left-ms (if (fx> left-ns 0) (fx/ (fx+ left-ns 999999) 1000000) 0)))
+      (recv-match
+        ((ShardSnapReply r sn) :when (= r ref) (ShardSnapReply r sn))
+        ((ShardTxnReply r tx o) :when (= r ref) (ShardTxnReply r tx o))
+        ((ShardOk r) :when (= r ref) (ShardOk r))
+        ((ShardErr r m) :when (= r ref) (ShardErr r m))
+        ((ShardSnapReply r _) :when (>= r fl) (nonce-wait ref deadline-ns))
+        ((ShardTxnReply r tx o) :when (>= r fl)
+         (let ((_ (send o (ShardReleaseSi (st/dbtxn-lease-id tx))))) (nonce-wait ref deadline-ns)))
+        ((ShardOk r) :when (>= r fl) (nonce-wait ref deadline-ns))
+        ((ShardErr r _) :when (>= r fl) (nonce-wait ref deadline-ns))
+        ((:after left-ms) (ShardErr ref "shard request timeout")))))
+
+  ;; A caller-unique ref must be at least SHARD-NONCE-FLOOR: below it the late-reply filter cannot tell it from the
+  ;; plain API's fixed refs, so the -ref calls refuse it without sending anything.
+  (def- nonce-ref-p ((ref i64)) -> bool (fx>= ref (SHARD-NONCE-FLOOR)))
+
+  ;; Fetch the shard's current snapshot under a caller-unique ref (at least SHARD-NONCE-FLOOR), or nil on timeout or
+  ;; an invalid ref.
+  (def db-shard-snap-ref ((sh DbShard) (ref i64) (timeout-ms i64)) -> (? st/DbSnap) (!actors !io)
+    (if (not (nonce-ref-p ref)) nil
+      (let ((_ (send (dbshard-pid sh) (ShardSnap (self) ref))))
+        (match (await-nonce-reply ref timeout-ms) ((ShardSnapReply _ sn) sn) (_ nil)))))
+
+  ;; Begin a shard-owned SI transaction under a caller-unique ref, or nil on timeout or an invalid ref.
+  (def db-shard-begin-si-ref ((sh DbShard) (ref i64) (timeout-ms i64)) -> (? st/DbTxn) (!actors !io)
+    (if (not (nonce-ref-p ref)) nil
+      (let ((_ (send (dbshard-pid sh) (ShardBeginSi (self) ref))))
+        (match (await-nonce-reply ref timeout-ms) ((ShardTxnReply _ tx _) tx) (_ nil)))))
+
+  ;; Commit a shard-owned SI transaction under a caller-unique ref: the outcome reported is this commit's own, never
+  ;; that of an earlier commit whose reply arrived after its timeout.
+  (def db-shard-commit-si-ref ((sh DbShard) (tx st/DbTxn) (ref i64) (timeout-ms i64)) -> (res/Result bool str)
+      (!actors !io)
+    (if (not (nonce-ref-p ref)) (res/Err "invalid shard nonce ref")
+      (let ((_ (send (dbshard-pid sh) (ShardCommitSi tx (self) ref))))
+        (match (await-nonce-reply ref timeout-ms)
+          ((ShardOk _) (res/Ok t))
+          ((ShardErr _ m) (res/Err m))
+          (_ (res/Err "unexpected reply"))))))
 
   ;; Register a table schema on shard sh.
   (def db-shard-create-table ((sh DbShard) (sc dbt/TableSchema) (timeout-ms i64))
@@ -377,14 +434,16 @@
         ((ShardErr _ m) (res/Err m))
         (_ (res/Err "unexpected reply")))))
 
-  ;; Begin a shard-owned SI transaction and pin its conflict history lease.
+  ;; Begin a shard-owned SI transaction and pin its conflict history lease. Uses a fixed ref: a caller that can time
+  ;; out and retry should use db-shard-begin-si-ref.
   (def db-shard-begin-si ((sh DbShard) (timeout-ms i64)) -> (? st/DbTxn) !actors
     (let ((_ (send (dbshard-pid sh) (ShardBeginSi (self) 13))))
       (match (await-reply 13 timeout-ms)
-        ((ShardTxnReply _ tx) tx)
+        ((ShardTxnReply _ tx _) tx)
         (_ nil))))
 
-  ;; Commit a shard-owned SI transaction, rejecting overlapping concurrent writes.
+  ;; Commit a shard-owned SI transaction, rejecting overlapping concurrent writes. Uses a fixed ref, so after a timeout
+  ;; the late reply would answer the next commit: callers that can time out must use db-shard-commit-si-ref.
   (def db-shard-commit-si ((sh DbShard) (tx st/DbTxn) (timeout-ms i64)) -> (res/Result bool str) !actors
     (let ((_ (send (dbshard-pid sh) (ShardCommitSi tx (self) 14))))
       (match (await-reply 14 timeout-ms)
@@ -435,7 +494,7 @@
         ((ShardCountReply _ c) c)
         (_ -1))))
 
-  ;; Return an immutable DbSnap handle from shard sh.
+  ;; Return an immutable DbSnap handle from shard sh (fixed ref; see db-shard-snap-ref for callers that time out).
   (def db-shard-snap ((sh DbShard) (timeout-ms i64)) -> (? st/DbSnap) !actors
     (let ((_ (send (dbshard-pid sh) (ShardSnap (self) 9))))
       (match (await-reply 9 timeout-ms)

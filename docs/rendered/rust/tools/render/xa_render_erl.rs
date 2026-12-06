@@ -3115,7 +3115,15 @@ fn xar_erl_render_collection_call(hn: String, args: Val, n: i64, env: Val, stbl:
             "i32-vec-from-list",
             "u8-vec-from-list"
         ),
-        "al_vec(lists:duplicate("("))")(2, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"),
+        "al_vec(lists:duplicate("("))")(
+            2,
+            "vec-make",
+            "i64-vec-make",
+            "f64-vec-make",
+            "f32-vec-make",
+            "i32-vec-make",
+            "u8-vec-make"
+        ),
         "al_vec_sum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
         (xar_adt_ctor_head_p(hn, env, stbl))(
             {

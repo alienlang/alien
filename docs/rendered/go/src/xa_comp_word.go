@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 48 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -88,6 +88,8 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{2, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"}
 	} else if alEqual(name, "f64-vec-make") {
 		return []any{2, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"}
+	} else if alEqual(name, "vec-make") {
+		return []any{2, "rt_b_vec_make", "rt_clo_vec_make"}
 	} else if alEqual(name, "bytes-ascii-upcase") {
 		return []any{1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"}
 	} else if alEqual(name, "bytes-ascii-downcase") {
@@ -148,12 +150,14 @@ func xaWordXxhP(hn any) any {
 }
 
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-// f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+// f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
 func xaWordRetType(hn any, argc any) any {
 	if (alEqual(argc, 2) && alTruthy(xaWordF64loadP(hn))) {
 		return "f64"
 	} else if (alEqual(argc, 2) && alEqual(hn, "f64-vec-make")) {
 		return "f64-vec"
+	} else if (alEqual(argc, 2) && alEqual(hn, "vec-make")) {
+		return "vec"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordCaseP(hn))) {
 		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaWordXxhP(hn))) {
@@ -168,7 +172,7 @@ func xaWordRetType(hn any, argc any) any {
 }
 
 // Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-// offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
+// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
 // two fixnum bounds and an exact integer seed.
 func xaWordArgType(hn any, argc any, idx any) any {
 	if (alEqual(argc, 2) && alTruthy(xaWordF64loadP(hn))) {
@@ -177,7 +181,7 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
-	} else if (alEqual(argc, 2) && alEqual(hn, "f64-vec-make")) {
+	} else if (alEqual(argc, 2) && alTruthy(xaStrIn(hn, "f64-vec-make", "vec-make"))) {
 		if alEqual(idx, 0) {
 			return 1
 		} else {
@@ -210,10 +214,22 @@ func xaWordRtKind(rtn any) any {
 		return "f64"
 	} else if alEqual(rtn, "rt_b_f64_vec_make") {
 		return "f64-vec"
+	} else if alEqual(rtn, "rt_b_vec_make") {
+		return "vec"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) {
 		return "string"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
 		return "fix"
+	} else {
+		return nil
+	}
+}
+
+// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
+// fresh boxed vector), else nil.
+func xaWordRtKindFact(rtn any) any {
+	if alEqual(xaWordRtKind(rtn), "vec") {
+		return []any{"kind", "vec"}
 	} else {
 		return nil
 	}
@@ -244,8 +260,8 @@ func xaWordRtNogcP(rtn any) any {
 	return alOr(xaWordRtFixP(rtn), func() any { return alEqual(rtn, "rt_w1d_strbuf_writable") })
 }
 
-// Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
-// fixed arity two (backend ABI descriptors).
+// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
+// all of fixed arity two (backend ABI descriptors).
 func xaWordRtArity2P(rtn any) any {
 	return alOr(
 		xaWordRtFixP(rtn),
@@ -256,7 +272,12 @@ func xaWordRtArity2P(rtn any) any {
 					return alOr(
 						(xaWordPushfRtWidth(rtn) > 0),
 						func() any {
-							return alOr(xaWordRtF64P(rtn), func() any { return alEqual(rtn, "rt_b_f64_vec_make") })
+							return alOr(
+								xaWordRtF64P(rtn),
+								func() any {
+									return (alEqual(rtn, "rt_b_f64_vec_make") || alEqual(rtn, "rt_b_vec_make"))
+								},
+							)
 						},
 					)
 				},

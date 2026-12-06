@@ -56,6 +56,7 @@
     (put (put (put (put st p (fxand w0 4294967295)) (fx+ p 1) (fxand w1 4294967295)) (fx+ p 2) (fxand w2 4294967295)) (fx+ p 3)
       (fxand w3 4294967295)))
 
-  ;; Computes the next pc of the simple conditional at p, without changing the operand stack.
-  (def simple-branch-pc ((code i64-vec) (p i64) (v i64)) -> i64
-    (if (if (fx= (i64-vec-ref code p) 5) (not (fx= v 0)) (fx= v 0)) (i64-vec-ref code (fx+ p 1)) (fx+ p 2))))
+  ;; Computes the next pc of a validated simple conditional without another native call or stack round trip.
+  (defmacro simple-branch-pc (code p v)
+    `(let ((p# ,p))
+       (if (eq (fx= (i64-vec-ref ,code p#) 5) (not (fx= ,v 0))) (i64-vec-ref ,code (fx+ p# 1)) (fx+ p# 2)))))

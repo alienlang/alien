@@ -377,7 +377,8 @@
            (ibin (at sum 6))
            (xms (xal-xif-mods-for idx cbin pbin ibin ictx))
            ;; Wave-T9C: the mangled impl helpers a sibling publishes join this unit's candidate references, so
-           ;; the trait-method calls Pass B rewrites into direct calls resolve as ordinary externs.
+           ;; the trait-method calls Pass B rewrites into direct calls resolve as ordinary externs; Wave-T14 adds
+           ;; every name an imported template mentions and the externs its link list declares.
            (xcbin (if (fx= (len (at xms 2)) 0) cbin (cat cbin (at xms 2))))
            (exts-raw (if (fx= (len ibin) 0)
                        (xal-collect-externs-bin xcbin 0 (len xcbin) gmap umap cmap nil)
@@ -386,9 +387,10 @@
                               (em1 (xal-collect-import-externs ibin 0 (len ibin) mod-sig-map self-sigs em0)))
                          (xal-map-to-alist (map-keys em1) em1 nil))))
            (selfrec (get (at ictx 0) idx))
-           (exts (xal-sort-by-car-str (xal-xif-drop-self exts-raw (xal-xif-self-names (at selfrec 2) (map)) nil)))
+           (exts (xal-sort-by-car-str (xal-xif-drop-self (xal-tgen-add-externs exts-raw (at xms 3))
+                                        (xal-xif-self-names (at selfrec 2) (map)) nil)))
            (ext-bytes (cat (xal-format-externs exts)
-                        (xal-xif-items-with-pins (xal-xif-text-of xms cbin ictx) (xal-xif-pin-for ictx idx))))
+                        (xal-xif-items-with-pins (xal-xif-text-of xms xcbin ictx) (xal-xif-pin-for ictx idx))))
            (key-parts (if (fx= (len global-decls-h16) 0)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes global-decls-h16)))
@@ -1420,13 +1422,14 @@
        (ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map)))
                (xal-dbase-pins imap0 n-user)))
        (gmap (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1))
+       (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap))
        (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
                 (if std-raw (put m0 std-x2 std-raw) m0)))
        ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
        (bind (user-x2s comp-jobs uhits umisses raws-map)
          (xal-plan-all-objs
            user-paths eff-paths hashes sizes sums
-           (vec compiler-bin comp-key cache-dir gmap umap cmap secret ictx (cons target tc-mode))
+           (vec compiler-bin comp-key cache-dir gmap umap cmap2 secret ictx (cons target tc-mode))
            raws0))
        (fail-if (xal-run-compile-jobs comp-jobs nw))
        (all-x2s (cons rt-x2 (if include-stdlib (cons std-x2 user-x2s) user-x2s)))
@@ -1588,3 +1591,311 @@
                  user-paths fstats src-map mkey plan-path manifest-path out-elf
                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
                  cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding
+;;; ---------------------------------------------------------------------------
+;;; A unit publishes `(__xa_tgen_meta "<name>" <pub> <def-form> (("<fn>" <ar> <umask> <cmask> <pub> <stub>) ...) ("<free>" ...))` for every
+;;; template its public constrained generics reach (`xa-tgx-plan` in src/xa_comp_traits.aln). A unit that pulls the
+;;; record gets the template's free references as candidate references (so its stdlib and sibling callees resolve as externs)
+;;; and the linked functions of the link list as externs with exactly the record's masks; link-time CAP/UNIQ equality
+;;; then re-checks those masks against the defining object. Every caller emits its instances under the template's
+;;; deterministic `<fn>__xat_<types>` name, so two units instantiating one specialization define one symbol twice:
+;;; `xal-check-dup-syms` folds such `__xat_` duplicates (a name no source definition may take) when their capability
+;;; and uniqueness exports agree, keeping the first definition in manifest order, and rejects every other symbol two
+;;; user units both define.
+
+;; Module prefix of a qualified name (`m` of `m/f`), or "" for an unqualified name, as `xa-tr-name-mod` reads it.
+(def xal-tgen-mod-of ((nm str)) -> str
+  (let ((sl (xal-xif-last-slash nm 0 (len nm) -1)))
+    (if (fx<= sl 0) "" (sub nm 0 sl))))
+
+;; A published name: non-empty, lowercase, outside the reserved `__xat_` namespace.
+(def xal-tgen-name-p (nm) -> bool
+  (and (stringp nm) (fx> (len nm) 0) (equal nm (string-downcase nm)) (fx< (string-find nm "__xat_" 0) 0)))
+
+;; An integer in `[lo, hi)`.
+(def xal-tgen-int-in-p (x (lo i64) (hi i64)) -> bool
+  (and (numberp x) (not (f64p x)) (>= x lo) (< x hi)))
+
+;; One generic header entry: a bare type or effect parameter, or a constrained `(a Trait ...)` list of symbols.
+(def xal-tgen-tp-p (x) -> bool
+  (or (and (symbolp x) (not (null x)))
+      (and (pairp x) (xal-xif-proper-list-p x) (pairp (cdr x)) (xal-xif-sym-list-p x))))
+
+;; Every entry of a header tail is a valid generic parameter, and at least one (`seen`) carries a trait constraint.
+(def xal-tgen-tps-p (xs (seen bool)) -> bool
+  (cond
+    ((null xs) seen)
+    ((and (pairp xs) (xal-tgen-tp-p (car xs))) (xal-tgen-tps-p (cdr xs) (or seen (pairp (car xs)))))
+    (t nil)))
+
+;; The template definition: a proper `def`/`def-`/`defun`/`defun-local` form defining exactly `nm` under a
+;; constrained generic header, with a proper parameter list and a body.
+(def xal-tgen-def-p (f (nm str)) -> bool
+  (and (pairp f) (xal-xif-proper-list-p f) (fx>= (xal-list-len f) 4) (symbolp (car f)) (not (null (car f)))
+       (let ((h (string-downcase (str (car f)))))
+         (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local")))
+       (let ((hdr (nth 1 f)))
+         (and (pairp hdr) (xal-xif-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))
+              (equal (string-downcase (str (car hdr))) nm)
+              (xal-tgen-tps-p (cdr hdr) nil)))
+       (xal-xif-proper-list-p (nth 2 f))
+       (xal-tgen-has-body-p (cdr (cddr f)))))
+
+;; The link list: `("<fn>" <ar> <umask> <cmask> <pub> <stub>)` entries naming functions of the template's own module
+;; (a top-level template links only public top-level functions), an arity below 4096, a non-negative fixnum unique
+;; mask, a capability mask of defined bits (0..9) and a body-less `defun` stub of exactly that name and arity.
+(def xal-tgen-links-p (ls (mod str)) -> bool
+  (cond
+    ((null ls) t)
+    ((not (pairp ls)) nil)
+    (t
+     (let ((e (car ls)))
+       (and (pairp e) (xal-xif-proper-list-p e) (fx= (xal-list-len e) 6)
+            (xal-tgen-name-p (nth 0 e))
+            (equal (xal-tgen-mod-of (nth 0 e)) mod)
+            (xal-tgen-int-in-p (nth 1 e) 0 4096)
+            (numberp (nth 2 e)) (not (f64p (nth 2 e))) (>= (nth 2 e) 0) (<= (nth 2 e) 1152921504606846975)
+            (xal-tgen-int-in-p (nth 3 e) 0 1024)
+            (or (null (nth 4 e)) (eq (nth 4 e) t))
+            (or (not (equal mod "")) (eq (nth 4 e) t))
+            (xal-tgen-stub-p (nth 5 e) (nth 0 e) (nth 1 e))
+            (xal-tgen-links-p (cdr ls) mod))))))
+
+;; The tail of a stub after its parameters: an optional `-> <ret>`, an optional capability spec, then the `nil` body.
+(def xal-tgen-stub-tail-p (xs) -> bool
+  (let* ((r1 (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cddr xs) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xal-tgen-cap-spec-p (car r1))) (cdr r1) r1)))
+    (and (pairp r2) (null (car r2)) (null (cdr r2)))))
+
+;; A capability spec: a `!cap` symbol or a non-empty proper list of them.
+(def xal-tgen-cap-spec-p (x) -> bool
+  (or (xal-tgen-bang-p x)
+      (and (pairp x) (xal-xif-proper-list-p x) (xal-tgen-all-bang-p x))))
+
+;; A non-nil symbol spelled with a leading `!`.
+(def xal-tgen-bang-p (x) -> bool
+  (and (symbolp x) (not (null x)) (fx> (len (str x)) 1) (fx= (at (str x) 0) 33)))
+
+;; Every element of a proper list is a `!` symbol.
+(def xal-tgen-all-bang-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((xal-tgen-bang-p (car xs)) (xal-tgen-all-bang-p (cdr xs)))
+    (t nil)))
+
+;; A template body follows the parameters, an optional `-> <ret>` and an optional capability spec.
+(def xal-tgen-has-body-p (xs) -> bool
+  (let* ((r1 (if (and (pairp xs) (eq (car xs) '->) (pairp (cdr xs))) (cddr xs) xs))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xal-tgen-cap-spec-p (car r1))) (cdr r1) r1)))
+    (pairp r2)))
+
+;; A link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` under a plain
+;; or unconstrained generic header, with `ar` parameters and no `&rest` tail.
+(def xal-tgen-stub-p (st (nm str) (ar i64)) -> bool
+  (and (pairp st) (xal-xif-proper-list-p st) (eq (car st) 'defun)
+       (fx>= (xal-list-len st) 4) (xal-tgen-stub-tail-p (cdr (cdr (cdr st))))
+       (let ((hdr (nth 1 st)))
+         (or (and (symbolp hdr) (not (null hdr)) (equal (string-downcase (str hdr)) nm))
+             (and (pairp hdr) (xal-xif-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))
+                  (equal (string-downcase (str (car hdr))) nm) (xal-xif-sym-list-p (cdr hdr)))))
+       (xal-xif-proper-list-p (nth 2 st))
+       (not (xal-tgen-has-rest-p (nth 2 st)))
+       (fx= (xal-xif-param-count (nth 2 st) 0) ar)))
+
+;; Whether a parameter list carries an `&rest` marker.
+(def xal-tgen-has-rest-p (ps) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (symbolp (car ps)) (not (null (car ps))) (equal (string-downcase (str (car ps))) "&rest")) t)
+    (t (xal-tgen-has-rest-p (cdr ps)))))
+
+;; Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/xa_comp_traits.aln.
+(def xal-tgen-valid-p (f) -> bool
+  (and (pairp f) (xal-xif-proper-list-p f) (fx= (xal-list-len f) 6)
+       (xal-tgen-name-p (nth 1 f))
+       (or (null (nth 2 f)) (eq (nth 2 f) t))
+       (xal-tgen-def-p (nth 3 f) (nth 1 f))
+       (xal-tgen-links-p (nth 4 f) (xal-tgen-mod-of (nth 1 f)))
+       (xal-tgen-frees-p (nth 5 f))))
+
+;; The free-reference list: a proper list of published names.
+(def xal-tgen-frees-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (xal-tgen-name-p (car xs))) (xal-tgen-frees-p (cdr xs)))
+    (t nil)))
+
+;; Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+(def xal-tgen-forms ((metas xal-StrList) (acc (list any))) -> (list any)
+  (if (null metas)
+    acc
+    (xal-tgen-forms (cdr metas)
+      (if (string-eq-at (car metas) 0 "(__xa_tgen_meta")
+        (let ((r (try-parse-lisp (car metas))))
+          (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (cons (car (at r 1)) acc) acc))
+        acc))))
+
+;; Adds every string of a list to a set unless `self` (the caller's own definitions) holds it.
+(def xal-tgen-add-names (xs (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (cond
+    ((not (pairp xs)) acc)
+    ((has self (car xs)) (xal-tgen-add-names (cdr xs) self acc))
+    (t (xal-tgen-add-names (cdr xs) self (put acc (car xs) t)))))
+
+;; Adds the link-list names of one record to a set unless `self` holds them.
+(def xal-tgen-add-links (ls (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (cond
+    ((not (pairp ls)) acc)
+    ((has self (nth 0 (car ls))) (xal-tgen-add-links (cdr ls) self acc))
+    (t (xal-tgen-add-links (cdr ls) self (put acc (nth 0 (car ls)) t)))))
+
+;; The candidate references the imported templates of a record list add to a caller: each record's free
+;; references and linked functions, never a name the caller defines itself (a caller definition must not be
+;; overridden by an extern, and one that collides with a template reference is refused by the caller's compile).
+(def xal-tgen-tokens ((fs (list any)) (self xal-StrSet) (acc xal-StrSet)) -> xal-StrSet
+  (if (null fs)
+    acc
+    (xal-tgen-tokens (cdr fs) self (xal-tgen-add-links (nth 4 (car fs)) self (xal-tgen-add-names (nth 5 (car fs)) self acc)))))
+
+;; Extern entry value of one link-list entry, in the `xal-ext-sig-val` shape.
+(def xal-tgen-ext-val (e) -> any
+  (let ((ar (nth 1 e)) (um (nth 2 e)) (cm (nth 3 e)))
+    (cond
+      ((fx> cm 0) (cons ar (cons um cm)))
+      ((fx> um 0) (cons ar um))
+      (t ar))))
+
+;; Map of the externs the link lists of a record list declare, `name -> extern value`.
+(def xal-tgen-link-map ((fs (list any)) (acc (map str any))) -> (map str any)
+  (if (null fs)
+    acc
+    (xal-tgen-link-map (cdr fs) (xal-tgen-link-map-one (nth 4 (car fs)) acc))))
+
+;; Adds one record's link-list entries to an extern map.
+(def xal-tgen-link-map-one (ls (acc (map str any))) -> (map str any)
+  (if (not (pairp ls)) acc (xal-tgen-link-map-one (cdr ls) (put acc (nth 0 (car ls)) (xal-tgen-ext-val (car ls))))))
+
+;; Pull closure of a unit's imported templates: their symbols are scanned like the unit's own candidate references,
+;; pulling the sibling units and signatures they name, until no new symbol appears (bounded, since each round only
+;; grows `toks`). Returns (vec mods sigs toks forms).
+(def xal-tgen-extend ((self i64) (ictx vec) mods sigs (toks xal-StrSet) (rounds i64) (own xal-StrSet)) -> vec
+  (let* ((fs (xal-tgen-forms (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil) nil))
+         (ntoks (xal-tgen-tokens fs own toks)))
+    (if (or (null fs) (fx= (len ntoks) (len toks)) (fx> rounds 64))
+      (vec mods sigs ntoks fs)
+      (let* ((bin (xal-xif-names-bin (xal-sort-str-list (map-keys ntoks)) nil))
+             (r (xal-xif-scan-cands bin 0 (len bin) self ictx mods sigs))
+             (seed (xal-xif-closure-seed (map-keys (at r 1)) (at ictx 2) (map-keys (at r 0)) (at ictx 0) nil))
+             (m2 (xal-xif-meta-closure seed self ictx (at r 0))))
+        (xal-tgen-extend self ictx m2 (at r 1) ntoks (fx+ rounds 1) own)))))
+
+;; Adds the names of a packed `[u32 len, name]*` table to a set: applied to a unit's XSG8 pruned references, the
+;; names it both references and defines itself (public, `def-` and module members alike).
+(def xal-tgen-bin-names ((bin str) (pos i64) (n i64) acc) -> xal-StrSet
+  (if (fx>= pos n)
+    acc
+    (bind (nm np) (xal-read-str-at bin pos)
+      (xal-tgen-bin-names bin np n (put acc nm t)))))
+
+;; Adds the extern entries of a template link map that a unit's externs alist does not already carry.
+(def xal-tgen-add-externs ((exts (list xal-StrAnyPair)) (lm (map str any))) -> (list xal-StrAnyPair)
+  (if (fx= (len lm) 0)
+    exts
+    (let ((have (xal-tgen-ext-names exts (map))))
+      (xal-tgen-add-externs-loop (map-keys lm) lm have exts))))
+
+;; The names of an externs alist.
+(def xal-tgen-ext-names ((exts (list xal-StrAnyPair)) (acc xal-StrSet)) -> xal-StrSet
+  (if (null exts) acc (xal-tgen-ext-names (cdr exts) (put acc (car (car exts)) t))))
+
+;; Appends every link-map entry whose name `have` lacks.
+(def xal-tgen-add-externs-loop ((ks xal-StrList) (lm (map str any)) (have xal-StrSet) (acc (list xal-StrAnyPair))) -> (list xal-StrAnyPair)
+  (if (null ks)
+    acc
+    (xal-tgen-add-externs-loop (cdr ks) lm have
+      (if (has have (car ks)) acc (cons (cons (car ks) (get lm (car ks))) acc)))))
+
+;; A COMDAT symbol: the function or closure symbol of a compiler-generated `__xat_` definition (a template instance
+;; or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
+;; it identically from one published template and the manifest's single impl per `(trait, type)`.
+(def xal-comdat-sym-p ((sym str)) -> bool
+  (and (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:"))
+       (fx>= (string-find sym "__xat_" 0) 0)))
+
+;; Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key).
+(def xal-dup-sym-fn ((sym str)) -> str
+  (string-downcase (sub sym (if (string-eq-at sym 0 "xfn:") 4 5) (len sym))))
+
+;; Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+(def xal-comdat-agree-p ((sym str) (a vec) (b vec)) -> bool
+  (let ((fn (xal-dup-sym-fn sym)))
+    (and (equal (get (xal-unpack-u64-map (at a 18)) fn) (get (xal-unpack-u64-map (at b 18)) fn))
+         (equal (get (xal-unpack-u64-map (at a 16)) fn) (get (xal-unpack-u64-map (at b 16)) fn)))))
+
+;; Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
+(def xal-dup-syms-bin ((bin str) (pos i64) (n i64) (idx i64) (obj vec) (owners xal-IntMap) (objs xal-IdxVecMap)) -> vec
+  (if (fx>= pos n)
+    (vec owners nil)
+    (let* ((slen (xal-read-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8))
+           (sym (xal-read-slice-at bin s0 slen "def sym"))
+           (prev (if (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:")) (get owners sym) nil)))
+      (cond
+        ((or (null prev) (fx= prev idx))
+         (xal-dup-syms-bin bin (fx+ s0 slen) n idx obj
+           (if (or (string-eq-at sym 0 "xfn:") (string-eq-at sym 0 "xclo:")) (put owners sym idx) owners) objs))
+        ((not (xal-comdat-sym-p sym))
+         (vec owners (cat "Link error: symbol " sym " is defined by both units " (at (get objs prev) 0) " and " (at obj 0))))
+        ((not (xal-comdat-agree-p sym (get objs prev) obj))
+         (vec owners (cat "Link error: template instance " sym " has different capability or uniqueness exports in units "
+                          (at (get objs prev) 0) " and " (at obj 0))))
+        (t (xal-dup-syms-bin bin (fx+ s0 slen) n idx obj owners objs))))))
+
+;; Walks every user object's global text and deferred closure definitions in manifest order (`xal-check-dup-syms`).
+(def xal-dup-syms-loop ((iobjs (list xal-IdxObjPair)) (owners xal-IntMap) (objs xal-IdxVecMap)) -> any
+  (if (null iobjs)
+    nil
+    (let* ((idx (car (car iobjs)))
+           (obj (cdr (car iobjs))))
+      (if (or (at obj 2) (not (xal-obj-has-local-pfx (at obj 0))))
+        (xal-dup-syms-loop (cdr iobjs) owners objs)
+        (let* ((objs1 (put objs idx obj))
+               (r1 (xal-dup-syms-bin (at obj 7) 0 (len (at obj 7)) idx obj owners objs1))
+               (r2 (if (at r1 1) r1 (xal-dup-syms-bin (at obj 15) 0 (len (at obj 15)) idx obj (at r1 0) objs1))))
+          (if (at r2 1) (at r2 1) (xal-dup-syms-loop (cdr iobjs) (at r2 0) objs1)))))))
+
+;; Rejects a function or closure symbol two user units both define, except a COMDAT `__xat_` duplicate whose
+;; exports agree; the layout passes then keep its first definition (`xal-reg-defs-loop`, `xal-scan-xclo-defs-loop`).
+;; Returns an error string or nil.
+(def xal-check-dup-syms ((iobjs (list xal-IdxObjPair))) -> any
+  (xal-dup-syms-loop iobjs (map) (map)))
+
+;; Capability mask of an `S` stub's trailing capability spec (the form before its `nil` body), or 0.
+(def xal-stub-cap-mask (stub) -> i64
+  (let* ((n (if (xal-xif-proper-list-p stub) (xal-list-len stub) 0))
+         (c (if (fx>= n 5) (nth (fx- n 2) stub) nil)))
+    (cond
+      ((xal-tgen-bang-p c) (xal-cap-tok-mask (string-downcase (str c))))
+      ((and (pairp c) (xal-tgen-cap-spec-p c)) (xal-stub-cap-list-mask c 0))
+      (t 0))))
+
+;; Sum of the masks of a list of `!cap` symbols.
+(def xal-stub-cap-list-mask (cs (acc i64)) -> i64
+  (if (null cs) acc (xal-stub-cap-list-mask (cdr cs) (fxor acc (xal-cap-tok-mask (string-downcase (str (car cs))))))))
+
+;; Seeds the capability masks of the Wave-T9C impl helpers (`__xat_impl_*`) from their `S` stubs. No source scan sees a
+;; lowered impl name, so without this a caller's extern for an effectful impl method carries mask 0 and either fails
+;; the link-time CAP_EXPORT equality or misses the caller's compile-time capability check.
+(def xal-xif-seed-impl-caps ((names xal-StrList) (smap xal-VecMap) (cmap xal-IntMap)) -> xal-IntMap
+  (if (null names)
+    cmap
+    (let ((nm (car names)))
+      (xal-xif-seed-impl-caps (cdr names) smap
+        (if (and (string-eq-at nm 0 "__xat_impl_") (not (has cmap nm)))
+          (let* ((r (try-parse-lisp (at (get smap nm) 2)))
+                 (st (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (car (at r 1)) nil))
+                 (cm (if (null st) 0 (xal-stub-cap-mask st))))
+            (if (fx> cm 0) (put cmap nm cm) cmap))
+          cmap)))))
