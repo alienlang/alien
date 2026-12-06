@@ -6,7 +6,7 @@
 
 (module exp.unicode_utf8
   (export max-bytes limit-error dec bad-len cp-len push-cp valid-to count-cps sanitize scalar? cp2 cp3 ok3 quick?
-          prev-start)
+          prev-start ascii-step w2? w3? w4?)
   (import result :as res)
 
   ;; The runtime string size limit, 64 MiB.
@@ -37,6 +37,34 @@
   ;; True when bit is set in the quick block digit of the BMP scalar cp (digits below 57 decode as code - 35).
   (defmacro quick? (qt cp bit)
     `(fx> (fxand (fx- (byte ,qt (fxshr ,cp 5)) 35) ,bit) 0))
+
+  ;; Word loops: a hot loop reads the little-endian word w = (bytes-u32-at s i) while i + 4 <= n and decides the
+  ;; character at i from it, which costs one bounds check for up to four bytes.
+
+  ;; True when word w starts with the bit pattern of a two-byte sequence (110xxxxx 10xxxxxx).
+  (defmacro w2? (w)
+    `(fx= (fxand ,w 49376) 32960))
+
+  ;; True when word w starts with the bit pattern of a three-byte sequence (1110xxxx 10xxxxxx 10xxxxxx).
+  (defmacro w3? (w)
+    `(fx= (fxand ,w 12632304) 8421600))
+
+  ;; True when word w has the bit pattern of a four-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx).
+  (defmacro w4? (w)
+    `(fx= (fxand ,w 3233857784) 2155905264))
+
+  ;; Offset just past the ASCII bytes at the start of word w, read at byte i with i + 4 <= n and an ASCII first
+  ;; byte: four at once, the SIMD scanner once two whole words are ASCII, else up to the first non-ASCII byte of w.
+  (defmacro ascii-step (s n i w)
+    `(let ((s# ,s) (n# ,n) (i# ,i) (w# ,w))
+       (cond
+         ((fx= (fxand w# 2155905152) 0)
+          (if (and (fx<= (fx+ i# 8) n#) (fx= (fxand (bytes-u32-at s# (fx+ i# 4)) 2155905152) 0))
+            (bytes-find-non-ascii s# (fx+ i# 8))
+            (fx+ i# 4)))
+         ((fx> (fxand w# 32768) 0) (fx+ i# 1))
+         ((fx> (fxand w# 8388608) 0) (fx+ i# 2))
+         (t (fx+ i# 3)))))
 
   ;; Start of the code point that ends just before byte j > 0 of well-formed text.
   (def prev-start ((s str) (j i64)) -> i64

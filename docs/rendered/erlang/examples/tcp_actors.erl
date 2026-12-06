@@ -4,8 +4,12 @@
 -export([run_server/2, run_client/1, spawn_server/4, demo_with_server/1, demo/0]).
 -export_type([payloadvec/0, tcpreplytuple/0, tcpreplylist/0, tcppid/0, execresult/0, execpid/0]).
 
-%% TCP port number used for local loopback actor node communication.
+%% Valid TCP port number (1..65535) used for local loopback actor node communication.
+% refine p: (and (>= p 1) (<= p 65535))
 %% -type port() :: integer().
+
+%% Closed singleton reply tag carried by verified TcpOk messages.
+%% -type tcpoktag() :: tcp_actors_ok.
 
 %% Integer vector payload transmitted inside TCP actor request messages.
 -type payloadvec() :: list(integer()).
@@ -20,7 +24,7 @@
 %% Message protocol ADT exchanged between the TCP server and client actor nodes.
 %% The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
 %% i64 guard, and therefore any closed union over i64, would reject.
-%% -type tcpmsg() :: {tcpreq, integer(), payloadvec()} | {tcpok, atom(), integer(), integer()}.
+%% -type tcpmsg() :: {tcpreq, integer(), payloadvec()} | {tcpok, tcpoktag(), integer(), integer()}.
 
 %% Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.
 -type tcppid() :: pid().

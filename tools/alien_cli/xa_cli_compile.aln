@@ -185,6 +185,161 @@
       ((equal v "off") "--no-a64-lse")
       (t nil))))
 
+;; Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
+;; `xac-debug-spec` source description.
+(def xac-air-dbg-args ((opts xac-Opts) (spec str)) -> str
+  (let ((full (xac-air-full-prof-args opts)))
+    (cat (sub full 0 (fx- (len full) 1)) " " spec ")")))
+
+;; Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+;; was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+(def xac-debug-info-err ((opts xac-Opts)) -> any
+  (let ((bad-map (xac-debug-bad-map (get opts "debug-prefix-map-rev"))))
+    (cond
+      ((and (not (null (get opts "debug-prefix-map-rev"))) (null (get opts "debug-info")))
+       "--debug-prefix-map requires -g")
+      ((not (null bad-map)) (cat "--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " bad-map))
+      ((null (get opts "debug-info")) nil)
+      ((xac-non-x64-target-p opts)
+       (cat "-g is not supported for --target " (get opts "target") " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)"))
+      ((get opts "acr") "-g is not supported with --acr yet")
+      ((or (get opts "xao-cache") (get opts "auto-xao")) "-g is not supported with --xao-cache or --auto-xao yet")
+      (t nil))))
+
+;; The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.
+(def xac-debug-bad-map ((vals any)) -> any
+  (cond
+    ((null vals) nil)
+    ((fx<= (string-find (car vals) "=" 0) 0) (car vals))
+    (t (xac-debug-bad-map (cdr vals)))))
+
+;; `(mode . message)` when `-g` or `--debug-prefix-map` reaches a mode that builds no binary or object (render, lean,
+;; verify, the JIT, the daemons, fmt, emit-air ...), which would otherwise drop it silently; nil when none applies.
+(def xac-debug-info-mode-err ((opts xac-Opts)) -> any
+  (let ((nc (xac-active-non-compile-flag opts)))
+    (if (and (not (null nc)) (or (get opts "debug-info") (not (null (get opts "debug-prefix-map-rev")))))
+      (cons "cli" (cat (if (get opts "debug-info") "-g" "--debug-prefix-map") " cannot be combined with " nc
+                       " (debug info is only produced by builds)"))
+      nil)))
+
+;; `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
+;; absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
+;; `.` and `..` segments when it matches).
+(def xac-debug-maps ((cwd str) (rev any) (acc any)) -> any
+  (if (null rev)
+    acc
+    (let* ((v (car rev))
+           (e (string-find v "=" 0)))
+      (xac-debug-maps cwd (cdr rev) (cons (cons (xac-caller-path cwd (sub v 0 e)) (sub v (fx+ e 1) (len v))) acc)))))
+
+;; Absolute forms of `paths` against `cwd`.
+(def xac-abs-paths ((cwd str) (paths xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null paths) (reverse acc) (xac-abs-paths cwd (cdr paths) (cons (xac-caller-path cwd (car paths)) acc))))
+
+;; Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
+(def xac-debug-import-paths ((opts xac-Opts) (cwd str) (entry str)) -> xac-StrList (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (xac-resolve-entry-deps-ex opts entry t)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (eq (car (at r 1)) 'mods))
+      (xac-debug-pair-paths cwd (cdr (at r 1)) entry nil)
+      nil)))
+
+;; Absolute paths of `(path . source)` pairs, skipping `entry`.
+(def xac-debug-pair-paths ((cwd str) (pairs any) (entry str) (acc xac-StrList)) -> xac-StrList
+  (if (null pairs)
+    (reverse acc)
+    (let ((p (xac-caller-path cwd (car (car pairs)))))
+      (xac-debug-pair-paths cwd (cdr pairs) entry (if (equal p entry) acc (cons p acc))))))
+
+;; Insert string `s` into the ascending list `xs`.
+(def xac-str-insert ((s str) (xs xac-StrList)) -> xac-StrList
+  (cond
+    ((null xs) (list s))
+    ((xac-str-lt-p s (car xs) 0) (cons s xs))
+    (t (cons (car xs) (xac-str-insert s (cdr xs))))))
+
+;; Byte-wise lexicographic `a < b` from index `i`.
+(def xac-str-lt-p ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xac-str-lt-p a b (fx+ i 1)))))
+
+;; Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
+;; shards, plus `xa_comp_mod.aln` (trampolines).
+(def xac-debug-rt-names ((names any) (acc xac-StrList)) -> xac-StrList
+  (if (null names)
+    acc
+    (let ((n (car names)))
+      (xac-debug-rt-names (cdr names)
+        (if (and (stringp n)
+                 (xac-str-ends-with-p n ".aln")
+                 (or (equal n "xa_comp_mod.aln")
+                     (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0))))
+          (xac-str-insert n acc)
+          acc)))))
+
+;; Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
+;; `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
+(def xac-debug-rt-sources ((cwd str) (compiler str)) -> any (!fs-ro !try)
+  (let* ((root (xac-dirname (xac-dirname (xac-caller-path cwd compiler))))
+         (src (xac-path-join root "src"))
+         (r (xa-try (lambda () (sys-readdir src)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (cons root (xac-abs-paths src (xac-debug-rt-names (at r 1) nil) nil))
+      (list nil))))
+
+;; Alien list literal of strings.
+(def xac-lisp-str-list ((xs xac-StrList) (acc xac-StrList)) -> str
+  (if (null xs)
+    (cat "(" (bytes-concat (reverse acc)) ")")
+    (xac-lisp-str-list (cdr xs) (cons (cat (if (null acc) "" " ") (xac-lisp-str (car xs))) acc))))
+
+;; `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
+;; file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
+;; the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
+(def xac-debug-parts ((opts xac-Opts) (compiler str)) -> (list any) (!fs-ro !exec !try)
+  (let* ((cwd (or (xac-current-dir) "/"))
+         (man (get opts "manifest"))
+         (entry (xac-caller-path cwd (or (xac-orig-label opts "file") man "")))
+         (prog (if man
+                 (xac-abs-paths cwd (xac-manifest-dup-paths (read-file man) 0 (xac-dirname man) nil) nil)
+                 (cons entry (xac-debug-import-paths opts cwd entry))))
+         (rt (xac-debug-rt-sources cwd compiler)))
+    (list cwd prog (cdr rt) (xac-debug-maps cwd (get opts "debug-prefix-map-rev") nil) (car rt))))
+
+;; Alien list literal of `(old . new)` string pairs.
+(def xac-lisp-pair-list ((ps any) (acc xac-StrList)) -> str
+  (if (null ps)
+    (cat "(" (bytes-concat (reverse acc)) ")")
+    (xac-lisp-pair-list (cdr ps)
+      (cons (cat (if (null acc) "" " ") "(" (xac-lisp-str (car (car ps))) " . " (xac-lisp-str (cdr (car ps))) ")") acc))))
+
+;; The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
+(def xac-debug-spec ((opts xac-Opts) (compiler str)) -> str (!fs-ro !exec !try)
+  (let ((p (xac-debug-parts opts compiler)))
+    (cat "(" (xac-lisp-str (nth 0 p)) " " (xac-lisp-str-list (nth 1 p) nil) " " (xac-lisp-str-list (nth 2 p) nil) " "
+         (xac-lisp-pair-list (nth 3 p) nil) " " (if (null (nth 4 p)) "nil" (xac-lisp-str (nth 4 p))) ")")))
+
+;; Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
+;; nil): `--debug-comp-dir`, `--debug-src`, `--debug-rt` and `--debug-map` per entry, and `--debug-rt-root`.
+(def xac-debug-obj-flags ((parts any) (acc xac-StrList)) -> xac-StrList
+  (if (null parts)
+    acc
+    (let ((a1 (xac-debug-push-each "--debug-rt" (nth 2 parts)
+                (xac-debug-push-each "--debug-src" (nth 1 parts) (cons (nth 0 parts) (cons "--debug-comp-dir" acc))))))
+      (xac-push-opt-kv (xac-debug-push-each "--debug-map" (xac-debug-map-strs (nth 3 parts) nil) a1)
+        "--debug-rt-root" (nth 4 parts)))))
+
+;; `OLD=NEW` strings of `(old . new)` pairs, in order.
+(def xac-debug-map-strs ((ps any) (acc xac-StrList)) -> xac-StrList
+  (if (null ps) (reverse acc) (xac-debug-map-strs (cdr ps) (cons (cat (car (car ps)) "=" (cdr (car ps))) acc))))
+
+;; Push `flag path` for every path onto the reversed argv `acc`.
+(def xac-debug-push-each ((flag str) (paths xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null paths) acc (xac-debug-push-each flag (cdr paths) (cons (car paths) (cons flag acc)))))
+
 ;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 ;; the `*-full-prof` entry with the flag argument list.
 (def xac-run-elf-compile ((opts xac-Opts) (compiler str) (bin-path str)) -> (list any) !exec
@@ -225,6 +380,11 @@
                      (append (list compiler "--call" entry)
                              in-flags
                              tail)))
+                  ((get opts "debug-spec")
+                   (append (list compiler "--call" "xa-compile-air-m4b-elf-dbg")
+                           in-flags
+                           (list "--args" (xac-air-dbg-args opts (get opts "debug-spec")))
+                           tail))
                   (use-full
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-m4b-elf-full-prof"))
                            in-flags
@@ -242,7 +402,8 @@
 
 ;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
-  (let* ((ex (xac-run-elf-compile opts compiler bin-path))
+  (let* ((ex (xac-run-elf-compile (if (get opts "debug-info") (put opts "debug-spec" (xac-debug-spec opts compiler)) opts)
+               compiler bin-path))
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
@@ -275,7 +436,8 @@
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
        (null (get opts "gc-size"))
-       (null (get opts "profile"))))
+       (null (get opts "profile"))
+       (null (get opts "debug-info"))))
 
 ;; Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
 (def xac-current-dir () -> any (!fs-ro !try)
@@ -455,7 +617,7 @@
          (r11 (if (not (null man))
                 (xac-push-opt-kv r10a "--aln-manifest" man)
                 (xac-push-opt-kv r10a "--file" (get opts "file")))))
-    (reverse r11)))
+    (reverse (xac-debug-obj-flags (get opts "debug-parts") r11))))
 
 ;; Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
 (def xac-prefix-link-args-loop ((items xac-StrList) (pfx str) (acc xac-StrList)) -> xac-StrList
@@ -672,7 +834,8 @@
       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
         ((tmp-dir (xac-build-staging-dir dest)))
         (let* ((staged-obj (xac-path-join tmp-dir (xac-staged-obj-name opts)))
-               (cmd (xac-obj-compile-argv opts compiler staged-obj))
+               (cmd (xac-obj-compile-argv (if (get opts "debug-info") (put opts "debug-parts" (xac-debug-parts opts compiler)) opts)
+                      compiler staged-obj))
                (ex (sys-exec cmd ""))
                (rc (nth 0 ex))
                (out (nth 1 ex))
@@ -1418,6 +1581,8 @@
     (cond
       ((or (get opts "sandbox") (get opts "safe-jit"))
        (xac-err-opts opts "cli" "--sandbox and --safe-jit require --jit-aln <path>" 1 t0))
+      ((not (null (xac-debug-info-err opts)))
+       (xac-err-opts opts "cli" (xac-debug-info-err opts) 1 t0))
       ((and (null file-p) (null man-p))
        (xac-err-opts opts "cli"
          "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>"

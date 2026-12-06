@@ -124,7 +124,8 @@
 
 (def rs ((h i64) (p i64)) (make-style -1 h 0 536870911 0 536870911 p p p p 112 0 1 -1 1 0 255))
 (def vs ((h i64) (p i64) (g i64))
-  (make-style -1 h 0 536870911 0 536870911 p p p p 112 g 1 (if (= g 1) 0 -1) 3 0 255))
+  (let ((f (> g 0)))
+    (make-style -1 h 0 536870911 0 536870911 p p p p 112 (if f 1 0) 1 (if f 0 -1) 3 0 (if (= g 2) 3 255))))
 
 (def tx ((k i64) (fg i64) (sz i64) (s str))
   (v-node 4 k (vec (make-prop 2 fg) (make-prop 3 sz) (make-prop 4 700) (make-prop 100 s))
@@ -143,13 +144,13 @@
 
 (def pimg ((k i64) (w i64) (x (vec i64)) (act bool) (h i64))
   (v-node 7 k
-    (vec (make-prop 12 1) (make-prop 18 1)
+    (vec (make-prop 12 1) (make-prop 18 (if (= h 3680) 1 0))
          (make-prop 23 (if act (vec-get x 1) 256))
          (make-prop 24 (if act (vec-get x 2) 0))
          (make-prop 25 (if act (vec-get x 3) 0))
          (make-prop 27 (if (and act (= (vec-get x 9) 1)) 220 0))
          (make-prop 28 2) (make-prop 102 (str-cat "photo_" (int->str w))))
-    nil nil (vs h 0 1) nil))
+    nil nil (vs h 0 2) nil))
 
 (def chip ((fw i64) (pl (vec i64)) (w i64))
   (let ((a (= fw w)))
@@ -187,7 +188,7 @@
                (btn 2 343998719 -1 "Share" 21)
                (btn 3 card fg "Copy Link" 22))
           (rs 640 0) nil)
-        (tx 5 (vec-get pl 4) 192 (if (str-eq ts "") "Pinch or pan." ts)))
+        (tx 5 (vec-get pl 4) 192 ts))
       (vs -1 192 0) nil)))
 
 (def view ((s State))
@@ -205,7 +206,7 @@
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (rs 640 96) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
-                 (vec (make-bind 6 10) (make-bind 12 2))
+                 (vec (make-bind 12 2))
                  nil (vs -1 0 1) (vec 42 (if (< fw 0) 10000 (/ (+ (- 10000 fw) 5) 6)) 5440 1 4 0 (vec-get m 3))))
              (vs -1 0 0) nil)))
     (if (>= sp 0) (view-tree root (make-present 1 2 "Detail" (render-sheet s sp))) root)))

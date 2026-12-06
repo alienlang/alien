@@ -6,6 +6,8 @@
 ;;; emulated here with exact f64 arithmetic rounded to binary32 after each operation.
 ;;; Scores are minimized (squared L2, or -dot for inner product) with ties broken by the
 ;;; smaller id, exactly like FAISS IndexFlat / IndexIVFFlat / IndexIVFPQ search order.
+;;; Typed entry points use the closed AnnMetric / AnnKind unions, the refined AnnDim alias,
+;;; and (f32-vec N) whole-vector distances; the sym-based API is unchanged for older callers.
 
 (module exp.ml.ann
   (import exp.ml.num :as num)
@@ -19,7 +21,9 @@
           ann-minstd-next ann-seq-raw ann-raw-score ann-score-output
           ann-assign ann-kmeans ann-exact-topk ann-ivf-topk
           ann-pq-train ann-pq-encode ann-ivfpq-topk
-          ann-bitmap-from-ids ann-recall-at-k ann-hit-rate-at-k ann-mrr)
+          ann-bitmap-from-ids ann-recall-at-k ann-hit-rate-at-k ann-mrr
+          AnnMetric AnnKind AnnDim ann-metric-token ann-kind-token ann-typed-spec
+          ann-dist-n ann-score-n)
 
   ;; Index specification: kind is one of 'flat 'ivf-flat 'ivf-pq 'hnsw, metric 'l2 or 'ip.
   (struct AnnSpec
@@ -43,6 +47,15 @@
 
   ;; Top-k result row entry (score . id).
   (type ScoreId (pair f64 i64))
+
+  ;; Distance metric: squared L2, or inner product (scored as -dot).
+  (type AnnMetric (or 'l2 'ip))
+
+  ;; Index family understood by the native daemon.
+  (type AnnKind (or 'flat 'ivf-flat 'ivf-pq 'hnsw))
+
+  ;; Vector dimension accepted by the daemon, matching ann-spec-validate's [1, 65536].
+  (type AnnDim (i64 d (and (>= d 1) (<= d 65536))))
 
   ;; ---------------------------------------------------------------------------
   ;; Specs and wire formatting
@@ -101,6 +114,28 @@
          " efc=" (str (annspec-efc s))
          " seed=" (str (annspec-seed s))
          " iters=" (str (annspec-iters s))))
+
+  ;; Daemon metric token for a typed metric; dispatch is checked exhaustive.
+  (def ann-metric-token ((m AnnMetric)) -> str
+    (case m
+      ((l2) "l2")
+      ((ip) "ip")))
+
+  ;; Daemon type token for a typed index kind; a new kind without an arm fails to compile.
+  (def ann-kind-token ((k AnnKind)) -> str
+    (case k
+      ((flat) "flat")
+      ((ivf-flat) "ivf_flat")
+      ((ivf-pq) "ivf_pq")
+      ((hnsw) "hnsw")))
+
+  ;; Typed spec constructor over closed kind/metric unions and an AnnDim d; m is the PQ sub-quantizer count or HNSW degree.
+  (def ann-typed-spec ((kind AnnKind) (metric AnnMetric) (d AnnDim) (nlist i64) (m i64) (seed i64) (iters i64)) -> AnnSpec
+    (case kind
+      ((flat) (ann-flat-spec metric d))
+      ((ivf-flat) (ann-ivf-flat-spec metric d nlist seed iters))
+      ((ivf-pq) (ann-ivf-pq-spec metric d nlist m nil seed iters))
+      ((hnsw) (ann-hnsw-spec metric d m 40 seed))))
 
   ;; Builds search parameters with FAISS-like defaults for the unused knobs.
   (def ann-search-params ((k i64) (nprobe i64) (ef i64) (rerank i64)) -> AnnSearchParams
@@ -163,6 +198,16 @@
   (def ann-raw-score ((raw f64) (metric sym)) -> f64
     (let ((s (if (eq metric 'l2) raw (num/f64-neg raw))))
       (if (num/f64-nan-p s) (num/f64-inf) s)))
+
+  ;; Bit-exact SEQ-order raw distance between two equal-length vectors (squared L2 or dot).
+  (def (ann-dist-n N) ((metric AnnMetric) (a (f32-vec N)) (b (f32-vec N))) -> f64
+    (case metric
+      ((l2) (seq-l2-loop a 0 b 0 0 (len a) 0.0))
+      ((ip) (seq-ip-loop a 0 b 0 0 (len a) 0.0))))
+
+  ;; Minimized search score between two equal-length vectors, identical to ann-raw-score of ann-dist-n.
+  (def (ann-score-n N) ((metric AnnMetric) (a (f32-vec N)) (b (f32-vec N))) -> f64
+    (ann-raw-score (ann-dist-n metric a b) metric))
 
   ;; True when (s1, i1) ranks strictly before (s2, i2).
   (def- before-p ((s1 f64) (i1 i64) (s2 f64) (i2 i64)) -> bool

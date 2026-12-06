@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 21 fns, 3 structs | 1 effectful]
+% [Alien pure view (erlang) | 23 fns, 3 structs | 1 effectful]
 -module(alien_mod).
 -export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, score_or/2, keep_seed/2, demo/0]).
 -export_type([optscore/0, scorepair/0, arenareport/0, arenastats/0, adtstats/0, simdstats/0, headerinfo/0, demoresult/0]).
@@ -11,6 +11,17 @@
 
 %% Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
 %% -type adt_core__result(Ok, Err) :: {ok, Ok} | {err, Err}.
+
+%% Non-negative 61-bit integer refinement alias.
+% refine n: (>= n 0)
+%% -type nonnegi64() :: integer().
+
+%% Strictly positive 61-bit integer refinement alias.
+% refine n: (> n 0)
+%% -type posi64() :: integer().
+
+%% Closed singleton symbol union tagging the outcome of demo.
+%% -type purestatus() :: pure_ok | pure_degraded.
 
 %% Optional integer score returning nil outside the supported tier range.
 -type optscore() :: integer() | nil.
@@ -33,7 +44,7 @@
 %% Fixed 3-tuple packing magic tag, version number, and payload value.
 -type headerinfo() :: {string(), integer(), integer()}.
 
-%% Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+%% Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries.
 -type demoresult() :: {atom(), arenastats(), adtstats(), simdstats(), headerinfo()}.
 
 % module adt.core
@@ -103,15 +114,22 @@ keep_seed(_F, X) ->
 
 %% Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 % local
-% -spec clamp_pos(integer()) -> integer().
+% -spec clamp_pos(posi64()) -> nonnegi64().
 clamp_pos(X) ->
-    al_assert((X > 0), "requires"),
-    Result_1 = case (X > 100) of
+    case (X > 100) of
         true -> 100;
         false -> X
-    end,
-    al_assert((Result_1 >= 0), "ensures"),
-    Result_1.
+    end.
+
+%% Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm).
+% local
+% -spec status_code(purestatus()) -> integer().
+status_code(St) ->
+    case St of
+        'pure-ok' -> 1;
+        'pure-degraded' -> 0;
+        _ -> nil
+    end.
 
 %% Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 % local
@@ -138,10 +156,9 @@ compute_adt_none(Fallback) ->
 
 %% Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 % local
-% -spec bump_i32(list(integer()), integer()) -> list(integer()).
+% -spec bump_i32(list(integer()), nonnegi64()) -> list(integer()).
 bump_i32(Iv, Rem) ->
     % decreases: Rem
-    al_assert((Rem >= 0), "requires"),
     case (Rem =< 0) of
         true -> Iv;
         false ->
@@ -162,6 +179,16 @@ bump_i32(Iv, Rem) ->
                     );
                 false -> Iv
             end
+    end.
+
+%% Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N.
+% local
+% -spec dot_i32(list(integer()), list(integer())) -> nonnegi64().
+dot_i32(A, B) ->
+    Raw = i32_vec_dot(A, B),
+    case ((Raw >= 0) andalso (Raw =< 1000000)) of
+        true -> Raw;
+        false -> 0
     end.
 
 %% Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
@@ -188,14 +215,7 @@ make_tags_u8() ->
 simd_summary() ->
     W0 = make_weights_i32(),
     Iv1 = make_bumped_i32(),
-    IdotRaw = case (al_len(W0) == al_len(Iv1)) of
-        true -> i32_vec_dot(W0, Iv1);
-        false -> 0
-    end,
-    Idot = case ((IdotRaw >= 0) andalso (IdotRaw =< 1000000)) of
-        true -> IdotRaw;
-        false -> 0
-    end,
+    Idot = dot_i32(W0, Iv1),
     IsumRaw = al_vec_sum(Iv1),
     Isum = case ((IsumRaw >= 0) andalso (IsumRaw =< 1000000)) of
         true -> IsumRaw;
@@ -282,8 +302,12 @@ demo() ->
     ArenaRes = run_arena_pass(SeedVal, Fallback),
     Simd = simd_summary(),
     Hdr = make_header("ALIEN", 2, al_at(ArenaRes, 2)),
+    St = case (status_code('pure-ok') == 1) of
+        true -> 'pure-ok';
+        false -> 'pure-degraded'
+    end,
     al_vec([
-        'pure-ok',
+        St,
         al_vec([al_at(ArenaRes, 0), al_at(ArenaRes, 1), al_at(ArenaRes, 2), al_at(ArenaRes, 3)]),
         al_vec([al_at(ArenaRes, 4), al_at(ArenaRes, 5)]),
         Simd,

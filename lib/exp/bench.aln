@@ -5,9 +5,13 @@
 
 (module exp.bench
   (import exp.str :as s)
-  (export median-i64 min-i64 max-i64 median-f64 min-f64
+  (export PosRuns median-i64 min-i64 max-i64 median-f64 min-f64
+          paired-delta-f64 paired-sum-sq-diff-f64 weighted-mean-f64
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
           time-cmd-reps run-ab-bench)
+
+  ;; Positive bounded repetition count for timed command and A/B benchmark loops.
+  (type PosRuns (i64 r (and (>= r 1) (<= r 1152921504606846975))))
 
   ;; List of strings for command arguments and formatted summary rows.
   (type StrList (list str))
@@ -420,6 +424,19 @@
   (def min-f64 ((xs NumList))
     (if (null xs) nil (min-f64-loop (cdr xs) (f64 (car xs)))))
 
+  ;; Computes element-wise (new[i] - old[i]) across equal-length timing vectors, preserving static length N.
+  (def (paired-delta-f64 N) ((old (f64-vec N)) (new (f64-vec N))) -> (f64-vec N)
+    (f64-vec-add new (f64-vec-scale old -1.0)))
+
+  ;; Computes the squared L2 distance sum_i (new[i] - old[i])^2 across equal-length timing vectors.
+  (def (paired-sum-sq-diff-f64 N) ((old (f64-vec N)) (new (f64-vec N))) -> f64
+    (let ((d (paired-delta-f64 old new)))
+      (f64-vec-dot d d)))
+
+  ;; Computes the weighted mean dot(xs, ws) / sum(ws) across equal-length vectors, or nil when non-finite or weight sum <= 0.
+  (def (weighted-mean-f64 N) ((xs (f64-vec N)) (ws (f64-vec N))) -> (? f64)
+    (finite-ratio (f64-vec-dot xs ws) (f64-vec-sum ws)))
+
   ;; -------------------------------------------------------------------------
   ;; Formatting & Ratio Gate Predicates
   ;; -------------------------------------------------------------------------
@@ -516,7 +533,7 @@
 
   ;; Verify exact output digest parity (warmup runs under warm-pfx, e.g. the memory cap + pin) and run interleaved
   ;; A/B timings for each entrypoint in fn-names under time-pfx (pin only), so wrapper startup never skews samples.
-  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs i64) (acc (list AbRow))) -> AbBenchResult (!io !exec)
+  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs PosRuns) (acc (list AbRow))) -> AbBenchResult (!io !exec)
     (if (null fns)
       (vec t (reverse acc) "")
       (let ((fn (car fns)))

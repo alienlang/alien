@@ -94,6 +94,9 @@
     "xa_comp_refine.aln"
     "xa_comp_mod.aln"
     "xa_comp_modscope.aln"
+    "xa_dwarf_cfi.aln"
+    "xa_dwarf.aln"
+    "xa_dwarf_obj.aln"
     "xa_acr_driver.aln"
     "xa_acr_x64_switch.aln"
     "xa_acr_a64_switch.aln"
@@ -552,6 +555,7 @@
       ((xac-non-x64-target-p opts) (cat "--target " (get opts "target")))
       ((get opts "no-shake") "--no-shake")
       ((and (get opts "shake") (not (equal mode "compile-daemon"))) "--shake")
+      ((get opts "debug-info") "-g")
       (t nil))))
 
 ;; Fail closed instead of silently dropping a capability restriction, contract checks, tracing, profiling, -O2, an
@@ -758,6 +762,8 @@
                     (xac-strict-types-conflict-err opts0))
                    ((not (null (xac-acr-conflict-err opts0)))
                     (xac-acr-conflict-err opts0))
+                   ((not (null (xac-debug-info-mode-err opts0)))
+                    (xac-debug-info-mode-err opts0))
                    ((not (null (xac-daemon-flags-conflict-err opts0)))
                     (xac-daemon-flags-conflict-err opts0))
                    ((not (null (xac-no-typecheck-conflict-err opts0)))

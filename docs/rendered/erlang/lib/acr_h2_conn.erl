@@ -1,9 +1,13 @@
-% [Alien pure view (erlang) | 47 fns, 14 structs | 17 effectful]
+% [Alien pure view (erlang) | 56 fns, 15 structs | 17 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2]).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
+
+%% Frames the writer encoded but has not yet handed to the transport (newest first), flushed as one
+%% write; evs holds coordinator events (-1 = control-reply ack, else sid*2+kind) released after it.
+-record(h2outbuf, {chunks, bytes, frames, evs}).
 
 %% Per-stream server receive assembly state (clen is -1 when no content-length was received).
 -record(h2srvstream, {method, path, scheme, authority, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed}).
@@ -62,6 +66,17 @@ h2pendingdata_off(#h2pendingdata{off = Val}) -> Val.
 h2pendingdata_with_off(Rec, Val) -> Rec#h2pendingdata{off = Val}.
 h2pendingdata_end_stream(#h2pendingdata{end_stream = Val}) -> Val.
 h2pendingdata_with_end_stream(Rec, Val) -> Rec#h2pendingdata{end_stream = Val}.
+
+make_h2outbuf(Chunks, Bytes, Frames, Evs) -> #h2outbuf{chunks = Chunks, bytes = Bytes, frames = Frames, evs = Evs}.
+h2outbuf_p(X) -> is_record(X, h2outbuf).
+h2outbuf_chunks(#h2outbuf{chunks = Val}) -> Val.
+h2outbuf_with_chunks(Rec, Val) -> Rec#h2outbuf{chunks = Val}.
+h2outbuf_bytes(#h2outbuf{bytes = Val}) -> Val.
+h2outbuf_with_bytes(Rec, Val) -> Rec#h2outbuf{bytes = Val}.
+h2outbuf_frames(#h2outbuf{frames = Val}) -> Val.
+h2outbuf_with_frames(Rec, Val) -> Rec#h2outbuf{frames = Val}.
+h2outbuf_evs(#h2outbuf{evs = Val}) -> Val.
+h2outbuf_with_evs(Rec, Val) -> Rec#h2outbuf{evs = Val}.
 
 make_h2srvstream(Method, Path, Scheme, Authority, Headers, BodyChunks, RecvBytes, Clen, RecvWin, RecvConsumed) -> #h2srvstream{method = Method, path = Path, scheme = Scheme, authority = Authority, headers = Headers, body_chunks = BodyChunks, recv_bytes = RecvBytes, clen = Clen, recv_win = RecvWin, recv_consumed = RecvConsumed}.
 h2srvstream_p(X) -> is_record(X, h2srvstream).
@@ -547,6 +562,66 @@ writer_ack(ReplyTo) ->
     end,
     true.
 
+%% Fresh empty writer output batch.
+% -spec outbuf_new() -> h2outbuf().
+outbuf_new() ->
+    make_h2outbuf(nil, 0, 0, nil).
+
+%% Append one encoded frame to the batch, keeping wire order.
+% -spec outbuf_push(h2outbuf(), string()) -> h2outbuf().
+outbuf_push(Ob, Wire) ->
+    make_h2outbuf(
+        al_cons(Wire, h2outbuf_chunks(Ob)),
+        al_wrap((h2outbuf_bytes(Ob) + al_len(Wire))),
+        al_wrap((h2outbuf_frames(Ob) + 1)),
+        h2outbuf_evs(Ob)
+    ).
+
+%% Defer one coordinator event until the bytes buffered so far have been flushed.
+% -spec outbuf_defer(h2outbuf(), integer()) -> h2outbuf().
+outbuf_defer(Ob, Ev) ->
+    h2outbuf_with_evs(Ob, al_cons(Ev, h2outbuf_evs(Ob))).
+
+%% Drop the buffered bytes (the transport failed) while keeping the deferred events to deliver.
+% -spec outbuf_drop_bytes(h2outbuf()) -> h2outbuf().
+outbuf_drop_bytes(Ob) ->
+    make_h2outbuf(nil, 0, 0, h2outbuf_evs(Ob)).
+
+%% Concatenate the batch into the single byte string handed to one transport write.
+% -spec outbuf_wire(h2outbuf()) -> string().
+outbuf_wire(Ob) ->
+    Cs = h2outbuf_chunks(Ob),
+    case ((not (Cs =:= nil orelse Cs =:= [])) andalso al_null(al_cdr(Cs))) of
+        true -> al_car(Cs);
+        false -> bytes_concat(lists:reverse(Cs))
+    end.
+
+%% Return t when n more bytes still fit the batch cap (an empty batch always accepts a frame).
+% -spec outbuf_fits_p(h2outbuf(), integer(), integer()) -> boolean().
+outbuf_fits_p(Ob, N, Cap) ->
+    ((h2outbuf_bytes(Ob) =:= 0) orelse (al_wrap((h2outbuf_bytes(Ob) + N)) =< Cap)).
+
+%% Return t when the batch reached its byte cap or 64 frames and must be flushed now.
+% -spec outbuf_full_p(h2outbuf(), integer()) -> boolean().
+outbuf_full_p(Ob, Cap) ->
+    ((h2outbuf_bytes(Ob) >= Cap) orelse (h2outbuf_frames(Ob) >= 64)).
+
+%% Largest DATA payload to encode next: fill the rest of the batch when the remaining body fits or at
+%% least 1 KiB of room is left (so a TLS record is never split into a full record plus a 9-byte tail),
+%% otherwise size a fresh cap-sized frame that flushes the batch first.
+% -spec outbuf_data_limit(h2outbuf(), integer(), integer()) -> integer().
+outbuf_data_limit(Ob, Cap, Rem) ->
+    Fill = al_wrap((al_wrap((Cap - h2outbuf_bytes(Ob))) - 9)),
+    case ((Fill >= Rem) orelse (Fill >= 1024)) of
+        true -> Fill;
+        false -> al_wrap((Cap - 9))
+    end.
+
+%% Return t when nothing is buffered and no event awaits a flush.
+% -spec outbuf_idle_p(h2outbuf()) -> boolean().
+outbuf_idle_p(Ob) ->
+    (al_null(h2outbuf_chunks(Ob)) andalso al_null(h2outbuf_evs(Ob))).
+
 %% Block until the coordinator grants more read credit, returning -1 once it tells this reader to
 %% stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
 %% connection; the timeout is only a last resort for a coordinator that died without one.
@@ -894,4 +969,8 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

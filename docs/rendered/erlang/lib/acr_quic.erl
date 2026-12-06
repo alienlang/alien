@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 292 fns, 25 structs | 46 effectful]
+% [Alien pure view (erlang) | 178 fns, 16 structs | 44 effectful]
 % effects: spawn=5
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -30,28 +30,9 @@
 %% Handle to a QUIC listener (endpoint actor, bound port and UDP socket handle).
 -record(quiclistener, {pid, port, fd}).
 
-%% One sent ack-eliciting packet awaiting acknowledgement.
--record(qsent, {pn, time, size, frames}).
-
 %% One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 %% stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 -record(qspace, {next_pn, largest_rx, rx_ranges, rx_floor, ack_pending, largest_acked, sent, pending, crypto_tx, crypto_rx, crypto_rx_off, crypto_buf, tx, rx}).
-
-%% One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
-%% (reversed), final size, highest offset, advertised limit, bytes read and reset code.
--record(qstream, {id, tx_buf, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
-
-%% RFC 9002 congestion and RTT state (nanoseconds).
--record(qcong, {cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes}).
-
-%% Connection flow control and stream accounting.
--record(qflow, {peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed}).
-
-%% Packet counters.
--record(qcnt, {sent, recv, lost, retx, dropped, app_elic}).
-
-%% Handshake secrets and progress (client steps 0..5, server steps 10..12).
--record(qhs, {priv, pub, random, transcript, hs_secret, c_hs, s_hs, peer_key, step}).
 
 %% A blocked API call waiting for data, a peer stream or handshake completion.
 -record(qpend, {reply, tag, sid, deadline}).
@@ -60,10 +41,6 @@
 %% handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit, and path-resps counts
 %% queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
 -record(qconn, {client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps}).
-
-%% Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
-%% newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
--record(rxins, {chunks, off, data, ok}).
 
 %% Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
 -record(rdres, {c, status, data, fin}).
@@ -83,222 +60,17 @@
 %% ok t with empty data and fin nil means the receive timed out.
 %% -type qreply() :: {qrbool, integer(), boolean()} | {qrint, integer(), integer()} | {qrdata, integer(), string(), boolean(), boolean()} | {qrconn, integer(), pid() | nil} | {qrinfo, integer(), quicstats()}.
 
-%% Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
-%% tree whose nodes cache their height and chunk count (CkTip is the empty tree).
-%% -type chunktree() :: {cktip} | {cknode, chunktree(), integer(), string(), chunktree(), integer(), integer()}.
-
-%% In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
-%% their height, packet count and latest send time (SnTip is the empty tree).
-%% -type senttree() :: {sntip} | {snnode, senttree(), qsent(), senttree(), integer(), integer(), integer()}.
-
 % module acr_quic
-
-%% Encode the low 8 bits of v as one byte.
-% local
-% -spec b1(integer()) -> string().
-b1(V) ->
-    bytes_byte((V band 255)).
-
-%% Encode the low 16 bits of v big-endian.
-% local
-% -spec be16(integer()) -> string().
-be16(V) ->
-    (b1((V bsr 8)) ++ b1(V)).
-
-%% Encode the low 24 bits of v big-endian (handshake message lengths).
-% local
-% -spec be24(integer()) -> string().
-be24(V) ->
-    (b1((V bsr 16)) ++ b1((V bsr 8)) ++ b1(V)).
-
-%% Encode the low 32 bits of v big-endian.
-% local
-% -spec be32(integer()) -> string().
-be32(V) ->
-    (be16((V bsr 16)) ++ be16(V)).
-
-%% Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
-% local
-% -spec be64(integer()) -> string().
-be64(V) ->
-    (be32((V bsr 32)) ++ be32(V)).
-
-%% Read a big-endian 24-bit integer at offset i.
-% local
-% -spec rd24(string(), integer()) -> integer().
-rd24(S, I) ->
-    (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2))))).
-
-%% Read a big-endian 32-bit integer at offset i.
-% local
-% -spec rd32(string(), integer()) -> integer().
-rd32(S, I) ->
-    (al_wrap((rd24(S, I) bsl 8)) bor al_at(S, al_wrap((I + 3)))).
-
-%% Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-% local
-% -spec be_int(string(), integer(), integer(), integer()) -> integer().
-be_int(S, I, End, Acc) ->
-    case (I >= End) of
-        true -> Acc;
-        false -> be_int(S, al_wrap((I + 1)), End, (al_wrap((Acc bsl 8)) bor al_at(S, I)))
-    end.
-
-%% Accumulate n copies of byte b into chunk list acc.
-% local
-% -spec rep_loop(integer(), string(), list(string())) -> string().
-rep_loop(N, B, Acc) ->
-    case (N =< 0) of
-        true -> bytes_concat(Acc);
-        false -> rep_loop(al_wrap((N - 1)), B, al_cons(B, Acc))
-    end.
-
-%% Build n zero bytes for padding, nonces and HKDF inputs.
-% local
-% -spec zeros(integer()) -> string().
-zeros(N) ->
-    case (N =< 0) of
-        true -> "";
-        false -> zeros_pos(N)
-    end.
-
-%% n > 0 zero bytes built from 8-byte chunks.
-% local
-% -spec zeros_pos(integer()) -> string().
-zeros_pos(N) ->
-    rep_loop((N bsr 3), bytes_u64(0), [al_sub(bytes_u64(0), 0, (N band 7))]).
-
-%% XOR two byte strings over the length of a, building the result back to front.
-% local
-% -spec xor_loop(string(), string(), integer(), list(string())) -> string().
-xor_loop(A, B, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> xor_loop(A, B, al_wrap((I - 1)), al_cons(b1((al_at(A, I) bxor al_at(B, I))), Acc))
-    end.
-
-%% XOR equal-length byte strings (nonce construction and header protection masks).
-% local
-% -spec xor_bytes(string(), string()) -> string().
-xor_bytes(A, B) ->
-    xor_loop(A, B, al_wrap((al_len(A) - 1)), nil).
-
-%% Accumulate byte differences so the comparison time depends only on the length.
-% local
-% -spec ct_eq_loop(string(), string(), integer(), integer()) -> boolean().
-ct_eq_loop(A, B, I, D) ->
-    case (I >= al_len(A)) of
-        true -> (D =:= 0);
-        false -> ct_eq_loop(A, B, al_wrap((I + 1)), (D bor (al_at(A, I) bxor al_at(B, I))))
-    end.
-
-%% Constant-time equality for Finished verification.
-% local
-% -spec ct_eq(string(), string()) -> boolean().
-ct_eq(A, B) ->
-    case (al_len(A) =:= al_len(B)) of true -> ct_eq_loop(A, B, 0, 0); false -> nil end.
-
-%% Smaller of two fixnums.
-% local
-% -spec imin(integer(), integer()) -> integer().
-imin(A, B) ->
-    case (A < B) of
-        true -> A;
-        false -> B
-    end.
-
-%% Larger of two fixnums.
-% local
-% -spec imax(integer(), integer()) -> integer().
-imax(A, B) ->
-    case (A > B) of
-        true -> A;
-        false -> B
-    end.
-
-%% Lowercase hex digit for a nibble.
-% local
-% -spec hex_nib(integer()) -> string().
-hex_nib(V) ->
-    bytes_byte(
-        case (V < 10) of
-            true -> al_wrap((48 + V));
-            false -> al_wrap((87 + V))
-        end
-    ).
-
-%% Hex-encode s from the end so the chunk list comes out in order.
-% local
-% -spec hex_loop(string(), integer(), list(string())) -> string().
-hex_loop(S, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false ->
-            hex_loop(
-                S,
-                al_wrap((I - 1)),
-                [hex_nib((al_at(S, I) bsr 4)) | al_cons(hex_nib((al_at(S, I) band 15)), Acc)]
-            )
-    end.
 
 %% Lowercase hex encoding of a byte string, used by tests and diagnostics.
 % -spec quic_hex(string()) -> string().
 quic_hex(S) ->
     hex_loop(S, al_wrap((al_len(S) - 1)), nil).
 
-%% Decode one hex digit to 0..15, or -1 when invalid.
-% local
-% -spec unhex_val(integer()) -> integer().
-unhex_val(C) ->
-    case ((C >= 48) andalso (C =< 57)) of
-        true -> al_wrap((C - 48));
-        false -> case ((C >= 97) andalso (C =< 102)) of
-            true -> al_wrap((C - 87));
-            false -> case ((C >= 65) andalso (C =< 70)) of
-                true -> al_wrap((C - 55));
-                false -> -1
-            end
-        end
-    end.
-
-%% Decode hex pairs from offset i, failing on any invalid digit.
-% local
-% -spec unhex_loop(string(), integer(), list(string())) -> string() | nil.
-unhex_loop(S, I, Acc) ->
-    case (I >= al_len(S)) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            H = unhex_val(al_at(S, I)),
-            L = unhex_val(al_at(S, al_wrap((I + 1)))),
-            case ((H < 0) orelse (L < 0)) of
-                true -> nil;
-                false -> unhex_loop(S, al_wrap((I + 2)), al_cons(b1((al_wrap((H bsl 4)) bor L)), Acc))
-            end
-    end.
-
 %% Decode a hex string to bytes, or nil for odd length or invalid digits.
 % -spec quic_unhex(string()) -> string() | nil.
 quic_unhex(S) ->
-    case ((al_len(S) band 1) =:= 1) of
-        true -> nil;
-        false -> unhex_loop(S, 0, nil)
-    end.
-
-%% Decode a trusted constant hex string, failing loudly on a typo.
-% local
-% -spec hexc(string()) -> string().
-hexc(S) ->
-    R = quic_unhex(S),
-    case (R =:= nil orelse R =:= []) of
-        true -> error("acr_quic: bad hex constant");
-        false -> R
-    end.
-
-%% Largest varint this implementation represents (fixnum ceiling 2^60-1, below the RFC's 2^62-1).
-% local
-% -spec vlq_ceiling() -> integer().
-vlq_ceiling() ->
-    1152921504606846975.
+    unhex(S).
 
 %% Minimal encoded size of v in bytes (1, 2, 4 or 8).
 % -spec quic_vlq_len(integer()) -> integer().
@@ -317,58 +89,12 @@ quic_vlq_len(V) ->
 %% Minimal varint encoding of v, or nil when v is negative or above the fixnum ceiling.
 % -spec quic_vlq_encode(integer()) -> string() | nil.
 quic_vlq_encode(V) ->
-    case ((V < 0) orelse (V > vlq_ceiling())) of
-        true -> nil;
-        false -> case (V < 64) of
-            true -> b1(V);
-            false -> case (V < 16384) of
-                true -> be16((V bor 16384));
-                false -> case (V < 1073741824) of
-                    true -> be32((V bor 2147483648));
-                    false -> (be32(((V bsr 32) bor 3221225472)) ++ be32(V))
-                end
-            end
-        end
-    end.
-
-%% Encode a varint the implementation produced itself; an out-of-range value is a bug.
-% local
-% -spec vlq(integer()) -> string().
-vlq(V) ->
-    E = quic_vlq_encode(V),
-    case (E =:= nil orelse E =:= []) of
-        true -> error("acr_quic: varint out of range");
-        false -> E
-    end.
-
-%% Encoded size announced by the two high bits of the first byte.
-% local
-% -spec vlq_size_at(string(), integer()) -> integer().
-vlq_size_at(S, Off) ->
-    al_wrap((1 bsl ((al_at(S, Off) bsr 6) band 63))).
-
-%% True when a complete varint fits before end and its value stays within the fixnum ceiling.
-% local
-% -spec vlq_ok(string(), integer(), integer()) -> boolean().
-vlq_ok(S, Off, End) ->
-    ((Off >= 0) andalso
-        (Off < End) andalso
-        (al_wrap((Off + vlq_size_at(S, Off))) =< End) andalso
-        ((al_at(S, Off) < 192) orelse ((al_at(S, Off) band 63) < 16))).
-
-%% Value of the varint at off (caller has checked vlq-ok).
-% local
-% -spec vlq_at(string(), integer()) -> integer().
-vlq_at(S, Off) ->
-    be_int(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63)).
+    vlq_encode(V).
 
 %% Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 % -spec quic_vlq_decode(string(), integer()) -> {integer(), integer()} | nil.
 quic_vlq_decode(S, Off) ->
-    case al_truthy(vlq_ok(S, Off, al_len(S))) of
-        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
-        false -> nil
-    end.
+    vlq_decode(S, Off).
 
 %% Like quic-vlq-decode but also rejects non-minimal encodings (required for frame types).
 % -spec quic_vlq_decode_min(string(), integer()) -> {integer(), integer()} | nil.
@@ -377,18 +103,6 @@ quic_vlq_decode_min(S, Off) ->
         (vlq_size_at(S, Off) =:= quic_vlq_len(vlq_at(S, Off)))) of
         true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
         false -> nil
-    end.
-
-%% Read n consecutive varints before end as (values . next-offset), or nil when malformed.
-% local
-% -spec vlqs(string(), integer(), integer(), integer(), list(integer())) -> {list(integer()), integer()} | nil.
-vlqs(S, Off, End, N, Acc) ->
-    case (N =< 0) of
-        true -> al_cons(lists:reverse(Acc), Off);
-        false -> case al_truthy(vlq_ok(S, Off, End)) of
-            true -> vlqs(S, al_wrap((Off + vlq_size_at(S, Off))), End, al_wrap((N - 1)), al_cons(vlq_at(S, Off), Acc));
-            false -> nil
-        end
     end.
 
 %% Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
@@ -430,36 +144,6 @@ quic_pn_decode(Largest, Truncated, Nbits) ->
             false -> Cand
         end
     end.
-
-%% Low n bytes of pn, big-endian.
-% local
-% -spec pn_bytes(integer(), integer()) -> string().
-pn_bytes(Pn, N) ->
-    al_sub(be32(Pn), al_wrap((4 - N)), 4).
-
-%% Encode the additional ACK ranges as gap/length varint pairs after the first range.
-% local
-% -spec enc_ack_ranges(integer(), list({integer(), integer()}), list(string())) -> string().
-enc_ack_ranges(PrevLo, Rs, Acc) ->
-    case (Rs =:= nil orelse Rs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Hi = al_car(al_car(Rs)),
-            Lo = al_cdr(al_car(Rs)),
-            enc_ack_ranges(
-                Lo,
-                al_cdr(Rs),
-                al_cons((vlq(al_wrap((al_wrap((PrevLo - Hi)) - 2))) ++ vlq(al_wrap((Hi - Lo)))), Acc)
-            )
-    end.
-
-%% Encode an ACK frame (type 0x02) from descending ranges.
-% local
-% -spec enc_ack(integer(), list({integer(), integer()})) -> string().
-enc_ack(Delay, Rs) ->
-    Hi = al_car(al_car(Rs)),
-    Lo = al_cdr(al_car(Rs)),
-    (b1(2) ++ vlq(Hi) ++ vlq(Delay) ++ vlq(al_wrap((al_len(Rs) - 1))) ++ vlq(al_wrap((Hi - Lo))) ++ enc_ack_ranges(Lo, al_cdr(Rs), nil)).
 
 %% Wire encoding of one frame; STREAM frames always carry an explicit length.
 % -spec quic_encode_frame(qframe()) -> string().
@@ -520,71 +204,6 @@ enc_frames_loop(Fs, Acc) ->
 quic_encode_frames(Fs) ->
     enc_frames_loop(Fs, nil).
 
-%% Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
-%% received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
-% local
-% -spec max_stream_count() -> integer().
-max_stream_count() ->
-    288230376151711744.
-
-%% Count a run of zero bytes (consecutive PADDING frames).
-% local
-% -spec zero_run(string(), integer(), integer()) -> integer().
-zero_run(S, I, End) ->
-    case ((I < End) andalso (al_at(S, I) =:= 0)) of
-        true -> zero_run(S, al_wrap((I + 1)), End);
-        false -> I
-    end.
-
-%% Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
-%% 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
-% local
-% -spec stream_count_at(string(), integer(), integer()) -> {integer(), integer()} | nil.
-stream_count_at(S, Off, End) ->
-    case al_truthy(vlq_ok(S, Off, End)) of
-        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
-        false -> case ((Off >= 0) andalso
-            (al_wrap((Off + 8)) =< End) andalso
-            (al_at(S, Off) =:= 208) andalso
-            (zero_run(S, al_wrap((Off + 1)), al_wrap((Off + 8))) =:= al_wrap((Off + 8)))) of
-            true -> al_cons(vlq_ceiling(), al_wrap((Off + 8)));
-            false -> nil
-        end
-    end.
-
-%% Decode additional ACK ranges, rejecting any that would go below packet number zero.
-% local
-% -spec dec_ack_ranges(string(), integer(), integer(), integer(), integer(), list({integer(), integer()})) -> {list({integer(), integer()}), integer()} | nil.
-dec_ack_ranges(S, P, End, N, PrevLo, Acc) ->
-    case (N =< 0) of
-        true -> al_cons(lists:reverse(Acc), P);
-        false ->
-            R = vlqs(S, P, End, 2, nil),
-            case (R =:= nil orelse R =:= []) of
-                true -> nil;
-                false ->
-                    Gap = al_nth(0, al_car(R)),
-                    Rl = al_nth(1, al_car(R)),
-                    case ((Gap < 0) orelse (PrevLo < 2) orelse (Gap > al_wrap((PrevLo - 2)))) of
-                        true -> nil;
-                        false ->
-                            Hi = al_wrap((al_wrap((PrevLo - Gap)) - 2)),
-                            case ((Rl < 0) orelse (Rl > Hi)) of
-                                true -> nil;
-                                false ->
-                                    dec_ack_ranges(
-                                        S,
-                                        al_cdr(R),
-                                        End,
-                                        al_wrap((N - 1)),
-                                        al_wrap((Hi - Rl)),
-                                        al_cons(al_cons(Hi, al_wrap((Hi - Rl))), Acc)
-                                    )
-                            end
-                    end
-            end
-    end.
-
 %% Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03).
 % local
 % -spec dec_ack(string(), integer(), integer(), boolean()) -> {qframe(), integer()} | nil.
@@ -614,21 +233,6 @@ dec_ack(S, P, End, Ecn) ->
                                 false -> al_cons({fack, Delay, al_cons(al_cons(Largest, al_wrap((Largest - First))), al_car(Rr))}, al_cdr(After))
                             end
                     end
-            end
-    end.
-
-%% Decode a varint length followed by that many bytes as (bytes . next), or nil.
-% local
-% -spec dec_lenbytes(string(), integer(), integer()) -> {string(), integer()} | nil.
-dec_lenbytes(S, P, End) ->
-    case (not al_truthy(vlq_ok(S, P, End))) of
-        true -> nil;
-        false ->
-            N = vlq_at(S, P),
-            Q = al_wrap((P + vlq_size_at(S, P))),
-            case ((N < 0) orelse (N > al_wrap((End - Q)))) of
-                true -> nil;
-                false -> al_cons(al_sub(S, Q, al_wrap((Q + N))), al_wrap((Q + N)))
             end
     end.
 
@@ -911,27 +515,6 @@ quic_initial_secrets(Odcid) ->
     Init = acr_tls:hkdf_extract(hexc("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), Odcid),
     al_cons(acr_tls:hkdf_expand_label(Init, "client in", "", 32), acr_tls:hkdf_expand_label(Init, "server in", "", 32)).
 
-%% Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
-% local
-% -spec pn_nonce(string(), integer()) -> string().
-pn_nonce(Iv, Pn) ->
-    xor_bytes(Iv, (zeros(4) ++ be64(Pn))).
-
-%% ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
-% local
-% -spec hp_mask(string(), string()) -> string().
-hp_mask(Hp, Sample) ->
-    al_sub(acr_tls:chacha20_block(Hp, bytes_u32_at(Sample, 0), al_sub(Sample, 4, 16)), 0, 5).
-
-%% Append zero bytes (PADDING frames) until payload has at least n bytes.
-% local
-% -spec pad_min(string(), integer()) -> string().
-pad_min(Payload, N) ->
-    case (al_len(Payload) >= N) of
-        true -> Payload;
-        false -> (Payload ++ zeros(al_wrap((N - al_len(Payload)))))
-    end.
-
 %% Encrypt payload under hdr (ending with the packet number) and apply header protection.
 % local
 % -spec protect(string(), integer(), integer(), integer(), string(), qkeys(), boolean()) -> string().
@@ -1022,15 +605,6 @@ quic_parse_header(S, ShortDcidLen) ->
             end
         end
     end.
-
-%% True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
-% local
-% -spec reserved_set(boolean(), integer()) -> boolean().
-reserved_set(Long, B0) ->
-    (not ((B0 band case al_truthy(Long) of
-    true -> 12;
-    false -> 24
-end) =:= 0)).
 
 %% Remove header protection and authenticate the packet; nil on any failure, including nonzero
 %% reserved bits after unmasking and a short header Key Phase of 1 (key updates are not implemented).
@@ -1181,17 +755,6 @@ quic_config_with_drop(C, N) ->
 quic_config_with_windows(C, MaxData, MaxStreamData) ->
     quicconfig_with_max_stream_data(quicconfig_with_max_data(C, MaxData), MaxStreamData).
 
-make_qsent(Pn, Time, Size, Frames) -> #qsent{pn = Pn, time = Time, size = Size, frames = Frames}.
-qsent_p(X) -> is_record(X, qsent).
-qsent_pn(#qsent{pn = Val}) -> Val.
-qsent_with_pn(Rec, Val) -> Rec#qsent{pn = Val}.
-qsent_time(#qsent{time = Val}) -> Val.
-qsent_with_time(Rec, Val) -> Rec#qsent{time = Val}.
-qsent_size(#qsent{size = Val}) -> Val.
-qsent_with_size(Rec, Val) -> Rec#qsent{size = Val}.
-qsent_frames(#qsent{frames = Val}) -> Val.
-qsent_with_frames(Rec, Val) -> Rec#qsent{frames = Val}.
-
 make_qspace(NextPn, LargestRx, RxRanges, RxFloor, AckPending, LargestAcked, Sent, Pending, CryptoTx, CryptoRx, CryptoRxOff, CryptoBuf, Tx, Rx) -> #qspace{next_pn = NextPn, largest_rx = LargestRx, rx_ranges = RxRanges, rx_floor = RxFloor, ack_pending = AckPending, largest_acked = LargestAcked, sent = Sent, pending = Pending, crypto_tx = CryptoTx, crypto_rx = CryptoRx, crypto_rx_off = CryptoRxOff, crypto_buf = CryptoBuf, tx = Tx, rx = Rx}.
 qspace_p(X) -> is_record(X, qspace).
 qspace_next_pn(#qspace{next_pn = Val}) -> Val.
@@ -1222,139 +785,6 @@ qspace_tx(#qspace{tx = Val}) -> Val.
 qspace_with_tx(Rec, Val) -> Rec#qspace{tx = Val}.
 qspace_rx(#qspace{rx = Val}) -> Val.
 qspace_with_rx(Rec, Val) -> Rec#qspace{rx = Val}.
-
-make_qstream(Id, TxBuf, TxOff, TxFin, TxFinSent, TxMax, TxReset, RxChunks, RxOff, RxReady, RxReadyLen, RxFin, RxHigh, RxMax, RxRead, RxReset, FinDelivered) -> #qstream{id = Id, tx_buf = TxBuf, tx_off = TxOff, tx_fin = TxFin, tx_fin_sent = TxFinSent, tx_max = TxMax, tx_reset = TxReset, rx_chunks = RxChunks, rx_off = RxOff, rx_ready = RxReady, rx_ready_len = RxReadyLen, rx_fin = RxFin, rx_high = RxHigh, rx_max = RxMax, rx_read = RxRead, rx_reset = RxReset, fin_delivered = FinDelivered}.
-qstream_p(X) -> is_record(X, qstream).
-qstream_id(#qstream{id = Val}) -> Val.
-qstream_with_id(Rec, Val) -> Rec#qstream{id = Val}.
-qstream_tx_buf(#qstream{tx_buf = Val}) -> Val.
-qstream_with_tx_buf(Rec, Val) -> Rec#qstream{tx_buf = Val}.
-qstream_tx_off(#qstream{tx_off = Val}) -> Val.
-qstream_with_tx_off(Rec, Val) -> Rec#qstream{tx_off = Val}.
-qstream_tx_fin(#qstream{tx_fin = Val}) -> Val.
-qstream_with_tx_fin(Rec, Val) -> Rec#qstream{tx_fin = Val}.
-qstream_tx_fin_sent(#qstream{tx_fin_sent = Val}) -> Val.
-qstream_with_tx_fin_sent(Rec, Val) -> Rec#qstream{tx_fin_sent = Val}.
-qstream_tx_max(#qstream{tx_max = Val}) -> Val.
-qstream_with_tx_max(Rec, Val) -> Rec#qstream{tx_max = Val}.
-qstream_tx_reset(#qstream{tx_reset = Val}) -> Val.
-qstream_with_tx_reset(Rec, Val) -> Rec#qstream{tx_reset = Val}.
-qstream_rx_chunks(#qstream{rx_chunks = Val}) -> Val.
-qstream_with_rx_chunks(Rec, Val) -> Rec#qstream{rx_chunks = Val}.
-qstream_rx_off(#qstream{rx_off = Val}) -> Val.
-qstream_with_rx_off(Rec, Val) -> Rec#qstream{rx_off = Val}.
-qstream_rx_ready(#qstream{rx_ready = Val}) -> Val.
-qstream_with_rx_ready(Rec, Val) -> Rec#qstream{rx_ready = Val}.
-qstream_rx_ready_len(#qstream{rx_ready_len = Val}) -> Val.
-qstream_with_rx_ready_len(Rec, Val) -> Rec#qstream{rx_ready_len = Val}.
-qstream_rx_fin(#qstream{rx_fin = Val}) -> Val.
-qstream_with_rx_fin(Rec, Val) -> Rec#qstream{rx_fin = Val}.
-qstream_rx_high(#qstream{rx_high = Val}) -> Val.
-qstream_with_rx_high(Rec, Val) -> Rec#qstream{rx_high = Val}.
-qstream_rx_max(#qstream{rx_max = Val}) -> Val.
-qstream_with_rx_max(Rec, Val) -> Rec#qstream{rx_max = Val}.
-qstream_rx_read(#qstream{rx_read = Val}) -> Val.
-qstream_with_rx_read(Rec, Val) -> Rec#qstream{rx_read = Val}.
-qstream_rx_reset(#qstream{rx_reset = Val}) -> Val.
-qstream_with_rx_reset(Rec, Val) -> Rec#qstream{rx_reset = Val}.
-qstream_fin_delivered(#qstream{fin_delivered = Val}) -> Val.
-qstream_with_fin_delivered(Rec, Val) -> Rec#qstream{fin_delivered = Val}.
-
-make_qcong(Cwnd, Ssthresh, Bif, Recovery, Srtt, Rttvar, Latest, PtoCount, Probes) -> #qcong{cwnd = Cwnd, ssthresh = Ssthresh, bif = Bif, recovery = Recovery, srtt = Srtt, rttvar = Rttvar, latest = Latest, pto_count = PtoCount, probes = Probes}.
-qcong_p(X) -> is_record(X, qcong).
-qcong_cwnd(#qcong{cwnd = Val}) -> Val.
-qcong_with_cwnd(Rec, Val) -> Rec#qcong{cwnd = Val}.
-qcong_ssthresh(#qcong{ssthresh = Val}) -> Val.
-qcong_with_ssthresh(Rec, Val) -> Rec#qcong{ssthresh = Val}.
-qcong_bif(#qcong{bif = Val}) -> Val.
-qcong_with_bif(Rec, Val) -> Rec#qcong{bif = Val}.
-qcong_recovery(#qcong{recovery = Val}) -> Val.
-qcong_with_recovery(Rec, Val) -> Rec#qcong{recovery = Val}.
-qcong_srtt(#qcong{srtt = Val}) -> Val.
-qcong_with_srtt(Rec, Val) -> Rec#qcong{srtt = Val}.
-qcong_rttvar(#qcong{rttvar = Val}) -> Val.
-qcong_with_rttvar(Rec, Val) -> Rec#qcong{rttvar = Val}.
-qcong_latest(#qcong{latest = Val}) -> Val.
-qcong_with_latest(Rec, Val) -> Rec#qcong{latest = Val}.
-qcong_pto_count(#qcong{pto_count = Val}) -> Val.
-qcong_with_pto_count(Rec, Val) -> Rec#qcong{pto_count = Val}.
-qcong_probes(#qcong{probes = Val}) -> Val.
-qcong_with_probes(Rec, Val) -> Rec#qcong{probes = Val}.
-
-make_qflow(PeerMaxData, TxData, RxMaxData, RxData, RxRead, PeerSdBl, PeerSdBr, PeerSdUni, PeerMaxBidi, PeerMaxUni, NextBidi, NextUni, PeerBidiCount, PeerUniCount, OurMaxBidi, OurMaxUni, PeerBidiClosed, PeerUniClosed) -> #qflow{peer_max_data = PeerMaxData, tx_data = TxData, rx_max_data = RxMaxData, rx_data = RxData, rx_read = RxRead, peer_sd_bl = PeerSdBl, peer_sd_br = PeerSdBr, peer_sd_uni = PeerSdUni, peer_max_bidi = PeerMaxBidi, peer_max_uni = PeerMaxUni, next_bidi = NextBidi, next_uni = NextUni, peer_bidi_count = PeerBidiCount, peer_uni_count = PeerUniCount, our_max_bidi = OurMaxBidi, our_max_uni = OurMaxUni, peer_bidi_closed = PeerBidiClosed, peer_uni_closed = PeerUniClosed}.
-qflow_p(X) -> is_record(X, qflow).
-qflow_peer_max_data(#qflow{peer_max_data = Val}) -> Val.
-qflow_with_peer_max_data(Rec, Val) -> Rec#qflow{peer_max_data = Val}.
-qflow_tx_data(#qflow{tx_data = Val}) -> Val.
-qflow_with_tx_data(Rec, Val) -> Rec#qflow{tx_data = Val}.
-qflow_rx_max_data(#qflow{rx_max_data = Val}) -> Val.
-qflow_with_rx_max_data(Rec, Val) -> Rec#qflow{rx_max_data = Val}.
-qflow_rx_data(#qflow{rx_data = Val}) -> Val.
-qflow_with_rx_data(Rec, Val) -> Rec#qflow{rx_data = Val}.
-qflow_rx_read(#qflow{rx_read = Val}) -> Val.
-qflow_with_rx_read(Rec, Val) -> Rec#qflow{rx_read = Val}.
-qflow_peer_sd_bl(#qflow{peer_sd_bl = Val}) -> Val.
-qflow_with_peer_sd_bl(Rec, Val) -> Rec#qflow{peer_sd_bl = Val}.
-qflow_peer_sd_br(#qflow{peer_sd_br = Val}) -> Val.
-qflow_with_peer_sd_br(Rec, Val) -> Rec#qflow{peer_sd_br = Val}.
-qflow_peer_sd_uni(#qflow{peer_sd_uni = Val}) -> Val.
-qflow_with_peer_sd_uni(Rec, Val) -> Rec#qflow{peer_sd_uni = Val}.
-qflow_peer_max_bidi(#qflow{peer_max_bidi = Val}) -> Val.
-qflow_with_peer_max_bidi(Rec, Val) -> Rec#qflow{peer_max_bidi = Val}.
-qflow_peer_max_uni(#qflow{peer_max_uni = Val}) -> Val.
-qflow_with_peer_max_uni(Rec, Val) -> Rec#qflow{peer_max_uni = Val}.
-qflow_next_bidi(#qflow{next_bidi = Val}) -> Val.
-qflow_with_next_bidi(Rec, Val) -> Rec#qflow{next_bidi = Val}.
-qflow_next_uni(#qflow{next_uni = Val}) -> Val.
-qflow_with_next_uni(Rec, Val) -> Rec#qflow{next_uni = Val}.
-qflow_peer_bidi_count(#qflow{peer_bidi_count = Val}) -> Val.
-qflow_with_peer_bidi_count(Rec, Val) -> Rec#qflow{peer_bidi_count = Val}.
-qflow_peer_uni_count(#qflow{peer_uni_count = Val}) -> Val.
-qflow_with_peer_uni_count(Rec, Val) -> Rec#qflow{peer_uni_count = Val}.
-qflow_our_max_bidi(#qflow{our_max_bidi = Val}) -> Val.
-qflow_with_our_max_bidi(Rec, Val) -> Rec#qflow{our_max_bidi = Val}.
-qflow_our_max_uni(#qflow{our_max_uni = Val}) -> Val.
-qflow_with_our_max_uni(Rec, Val) -> Rec#qflow{our_max_uni = Val}.
-qflow_peer_bidi_closed(#qflow{peer_bidi_closed = Val}) -> Val.
-qflow_with_peer_bidi_closed(Rec, Val) -> Rec#qflow{peer_bidi_closed = Val}.
-qflow_peer_uni_closed(#qflow{peer_uni_closed = Val}) -> Val.
-qflow_with_peer_uni_closed(Rec, Val) -> Rec#qflow{peer_uni_closed = Val}.
-
-make_qcnt(Sent, Recv, Lost, Retx, Dropped, AppElic) -> #qcnt{sent = Sent, recv = Recv, lost = Lost, retx = Retx, dropped = Dropped, app_elic = AppElic}.
-qcnt_p(X) -> is_record(X, qcnt).
-qcnt_sent(#qcnt{sent = Val}) -> Val.
-qcnt_with_sent(Rec, Val) -> Rec#qcnt{sent = Val}.
-qcnt_recv(#qcnt{recv = Val}) -> Val.
-qcnt_with_recv(Rec, Val) -> Rec#qcnt{recv = Val}.
-qcnt_lost(#qcnt{lost = Val}) -> Val.
-qcnt_with_lost(Rec, Val) -> Rec#qcnt{lost = Val}.
-qcnt_retx(#qcnt{retx = Val}) -> Val.
-qcnt_with_retx(Rec, Val) -> Rec#qcnt{retx = Val}.
-qcnt_dropped(#qcnt{dropped = Val}) -> Val.
-qcnt_with_dropped(Rec, Val) -> Rec#qcnt{dropped = Val}.
-qcnt_app_elic(#qcnt{app_elic = Val}) -> Val.
-qcnt_with_app_elic(Rec, Val) -> Rec#qcnt{app_elic = Val}.
-
-make_qhs(Priv, Pub, Random, Transcript, HsSecret, CHs, SHs, PeerKey, Step) -> #qhs{priv = Priv, pub = Pub, random = Random, transcript = Transcript, hs_secret = HsSecret, c_hs = CHs, s_hs = SHs, peer_key = PeerKey, step = Step}.
-qhs_p(X) -> is_record(X, qhs).
-qhs_priv(#qhs{priv = Val}) -> Val.
-qhs_with_priv(Rec, Val) -> Rec#qhs{priv = Val}.
-qhs_pub(#qhs{pub = Val}) -> Val.
-qhs_with_pub(Rec, Val) -> Rec#qhs{pub = Val}.
-qhs_random(#qhs{random = Val}) -> Val.
-qhs_with_random(Rec, Val) -> Rec#qhs{random = Val}.
-qhs_transcript(#qhs{transcript = Val}) -> Val.
-qhs_with_transcript(Rec, Val) -> Rec#qhs{transcript = Val}.
-qhs_hs_secret(#qhs{hs_secret = Val}) -> Val.
-qhs_with_hs_secret(Rec, Val) -> Rec#qhs{hs_secret = Val}.
-qhs_c_hs(#qhs{c_hs = Val}) -> Val.
-qhs_with_c_hs(Rec, Val) -> Rec#qhs{c_hs = Val}.
-qhs_s_hs(#qhs{s_hs = Val}) -> Val.
-qhs_with_s_hs(Rec, Val) -> Rec#qhs{s_hs = Val}.
-qhs_peer_key(#qhs{peer_key = Val}) -> Val.
-qhs_with_peer_key(Rec, Val) -> Rec#qhs{peer_key = Val}.
-qhs_step(#qhs{step = Val}) -> Val.
-qhs_with_step(Rec, Val) -> Rec#qhs{step = Val}.
 
 make_qpend(Reply, Tag, Sid, Deadline) -> #qpend{reply = Reply, tag = Tag, sid = Sid, deadline = Deadline}.
 qpend_p(X) -> is_record(X, qpend).
@@ -1460,26 +890,7 @@ qconn_with_path_resps(Rec, Val) -> Rec#qconn{path_resps = Val}.
 % local
 % -spec new_space(qkeys(), qkeys()) -> qspace().
 new_space(Tx, Rx) ->
-    make_qspace(0, -1, nil, 0, nil, -1, {sntip}, nil, 0, {cktip}, 0, "", Tx, Rx).
-
-%% Fresh stream with the given send and receive limits.
-% local
-% -spec new_stream(integer(), integer(), integer()) -> qstream().
-new_stream(Sid, TxMax, RxMax) ->
-    make_qstream(Sid, "", 0, nil, nil, TxMax, nil, {cktip}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
-
-%% Derive 32 independent bytes for purpose label from a connection seed.
-% local
-% -spec seed_bytes(string(), string()) -> string().
-seed_bytes(Seed, Label) ->
-    hmac_sha256(Seed, Label).
-
-%% 32-byte seed from three kernel CSPRNG UUIDs.
-% local
-% !caps: !fs-ro
-% -spec random_seed() -> string().
-random_seed() ->
-    sha256((read_file("/proc/sys/kernel/random/uuid") ++ read_file("/proc/sys/kernel/random/uuid") ++ read_file("/proc/sys/kernel/random/uuid"))).
+    make_qspace(0, -1, nil, 0, nil, -1, sntip(), nil, 0, cktip(), 0, "", Tx, Rx).
 
 %% Build connection state; Initial keys come from the client's original DCID.
 % local
@@ -1661,15 +1072,6 @@ queue_crypto(C, I, Data) ->
 install_keys(C, I, Tx, Rx) ->
     cset(C, I, qspace_with_rx(qspace_with_tx(cspace(C, I), Tx), Rx)).
 
-%% Sum the in-flight bytes of sent packets.
-% local
-% -spec sent_bytes(list(qsent()), integer()) -> integer().
-sent_bytes(Ps, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false -> sent_bytes(al_cdr(Ps), al_wrap((Acc + qsent_size(al_car(Ps)))))
-    end.
-
 %% Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
 % local
 % -spec discard_space(qconn(), integer()) -> qconn().
@@ -1684,7 +1086,7 @@ discard_space(C, I) ->
             I,
             qspace_with_ack_pending(
                 qspace_with_pending(
-                    qspace_with_sent(qspace_with_rx(qspace_with_tx(Sp, no_keys()), no_keys()), {sntip}),
+                    qspace_with_sent(qspace_with_rx(qspace_with_tx(Sp, no_keys()), no_keys()), sntip()),
                     nil
                 ),
                 nil
@@ -1692,52 +1094,6 @@ discard_space(C, I) ->
         ),
         qcong_with_bif(Cc, imax(0, al_wrap((qcong_bif(Cc) - Freed))))
     ).
-
-%% Keep at most n leading ranges.
-% local
-% -spec take_ranges(list({integer(), integer()}), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
-take_ranges(Rs, N, Acc) ->
-    case ((Rs =:= nil orelse Rs =:= []) orelse (N =< 0)) of
-        true -> lists:reverse(Acc);
-        false -> take_ranges(al_cdr(Rs), al_wrap((N - 1)), al_cons(al_car(Rs), Acc))
-    end.
-
-%% Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
-% local
-% -spec ranges_add_loop(list({integer(), integer()}), integer(), list({integer(), integer()})) -> list({integer(), integer()}).
-ranges_add_loop(Rs, Pn, Prefix) ->
-    case (Rs =:= nil orelse Rs =:= []) of
-        true -> (lists:reverse(Prefix) ++ [al_cons(Pn, Pn)]);
-        false ->
-            Hi = al_car(al_car(Rs)),
-            Lo = al_cdr(al_car(Rs)),
-            case (Pn > al_wrap((Hi + 1))) of
-                true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Pn), Rs));
-                false -> case (Pn =:= al_wrap((Hi + 1))) of
-                    true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Pn, Lo), al_cdr(Rs)));
-                    false -> case (Pn >= Lo) of
-                        true -> (lists:reverse(Prefix) ++ Rs);
-                        false -> case (Pn =:= al_wrap((Lo - 1))) of
-                            true -> Rest = al_cdr(Rs),
-                            case ((not (Rest =:= nil orelse Rest =:= [])) andalso (al_car(al_car(Rest)) =:= al_wrap((Pn - 1)))) of
-                                true -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, al_cdr(al_car(Rest))), al_cdr(Rest)));
-                                false -> (lists:reverse(Prefix) ++ al_cons(al_cons(Hi, Pn), Rest))
-                            end;
-                            false -> ranges_add_loop(al_cdr(Rs), Pn, al_cons(al_car(Rs), Prefix))
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Ranges after the first n (the ones take-ranges drops).
-% local
-% -spec drop_ranges(list({integer(), integer()}), integer()) -> list({integer(), integer()}).
-drop_ranges(Rs, N) ->
-    case ((Rs =:= nil orelse Rs =:= []) orelse (N =< 0)) of
-        true -> Rs;
-        false -> drop_ranges(al_cdr(Rs), al_wrap((N - 1)))
-    end.
 
 %% Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past every
 %% evicted range so an evicted packet can never be processed again; returns (ranges . floor).
@@ -1759,331 +1115,6 @@ quic_pn_window_dup(Rs, Floor, Pn) ->
             ranges_has(Rs, Pn)
     end.
 
-%% True when pn was already received (duplicate suppression).
-% local
-% -spec ranges_has(list({integer(), integer()}), integer()) -> boolean().
-ranges_has(Rs, Pn) ->
-    case (Rs =:= nil orelse Rs =:= []) of
-        true -> nil;
-        false -> case ((Pn =< al_car(al_car(Rs))) andalso (Pn >= al_cdr(al_car(Rs)))) of
-            true -> true;
-            false -> ranges_has(al_cdr(Rs), Pn)
-        end
-    end.
-
-%% True when pn lies in one of the acknowledged ranges.
-% local
-% -spec in_ranges(list({integer(), integer()}), integer()) -> boolean().
-in_ranges(Rs, Pn) ->
-    ranges_has(Rs, Pn).
-
-make_rxins(Chunks, Off, Data, Ok) -> #rxins{chunks = Chunks, off = Off, data = Data, ok = Ok}.
-rxins_p(X) -> is_record(X, rxins).
-rxins_chunks(#rxins{chunks = Val}) -> Val.
-rxins_with_chunks(Rec, Val) -> Rec#rxins{chunks = Val}.
-rxins_off(#rxins{off = Val}) -> Val.
-rxins_with_off(Rec, Val) -> Rec#rxins{off = Val}.
-rxins_data(#rxins{data = Val}) -> Val.
-rxins_with_data(Rec, Val) -> Rec#rxins{data = Val}.
-rxins_ok(#rxins{ok = Val}) -> Val.
-rxins_with_ok(Rec, Val) -> Rec#rxins{ok = Val}.
-
-%% Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
-%% needs about 262).
-% local
-% -spec stream_chunk_cap() -> integer().
-stream_chunk_cap() ->
-    1024.
-
-%% Most out-of-order CRYPTO chunks buffered per packet number space (a 64 KiB window of 900-byte
-%% frames needs about 73).
-% local
-% -spec crypto_chunk_cap() -> integer().
-crypto_chunk_cap() ->
-    256.
-
-%% Height of a chunk tree (0 when empty).
-% local
-% -spec ck_height(chunktree()) -> integer().
-ck_height(Ck) ->
-    case Ck of
-        {cknode, _, _, _, _, H, _} -> H;
-        _ -> 0
-    end.
-
-%% Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
-% local
-% -spec ck_count(chunktree()) -> integer().
-ck_count(Ck) ->
-    case Ck of
-        {cknode, _, _, _, _, _, N} -> N;
-        _ -> 0
-    end.
-
-%% Node over two subtrees with its cached height and chunk count.
-% local
-% -spec ck_node(chunktree(), integer(), string(), chunktree()) -> chunktree().
-ck_node(L, K, V, R) ->
-    {cknode, L, K, V, R, al_wrap((1 + imax(ck_height(L), ck_height(R)))), al_wrap((1 + al_wrap((ck_count(L) + ck_count(R)))))}.
-
-%% Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
-% local
-% -spec ck_balance(chunktree(), integer(), string(), chunktree()) -> chunktree().
-ck_balance(L, K, V, R) ->
-    Hl = ck_height(L),
-    Hr = ck_height(R),
-    case (Hl > al_wrap((Hr + 1))) of
-        true -> case L of
-            {cknode, Ll, Lk, Lv, Lr, _, _} -> case (ck_height(Ll) >= ck_height(Lr)) of
-                true -> ck_node(Ll, Lk, Lv, ck_node(Lr, K, V, R));
-                false ->
-                    case Lr of
-                        {cknode, Ml, Mk, Mv, Mr, _, _} -> ck_node(ck_node(Ll, Lk, Lv, Ml), Mk, Mv, ck_node(Mr, K, V, R));
-                        _ -> ck_node(L, K, V, R)
-                    end
-            end;
-            _ -> ck_node(L, K, V, R)
-        end;
-        false -> case (Hr > al_wrap((Hl + 1))) of
-            true -> case R of
-                {cknode, Rl, Rk, Rv, Rr, _, _} -> case (ck_height(Rr) >= ck_height(Rl)) of
-                    true -> ck_node(ck_node(L, K, V, Rl), Rk, Rv, Rr);
-                    false ->
-                        case Rl of
-                            {cknode, Ml_1, Mk_1, Mv_1, Mr_1, _, _} -> ck_node(ck_node(L, K, V, Ml_1), Mk_1, Mv_1, ck_node(Mr_1, Rk, Rv, Rr));
-                            _ -> ck_node(L, K, V, R)
-                        end
-                end;
-                _ -> ck_node(L, K, V, R)
-            end;
-            false -> ck_node(L, K, V, R)
-        end
-    end.
-
-%% Insert the chunk v starting at k (replacing a chunk with an equal start).
-% local
-% -spec ck_put(chunktree(), integer(), string()) -> chunktree().
-ck_put(Ck, K, V) ->
-    case Ck of
-        {cknode, L, K0, V0, R, _, _} -> case (K < K0) of
-            true -> ck_balance(ck_put(L, K, V), K0, V0, R);
-            false -> case (K > K0) of
-                true -> ck_balance(L, K0, V0, ck_put(R, K, V));
-                false -> ck_node(L, K, V, R)
-            end
-        end;
-        _ -> ck_node({cktip}, K, V, {cktip})
-    end.
-
-%% Lowest chunk as (start . data), or nil when the tree is empty.
-% local
-% -spec ck_min(chunktree()) -> {integer(), string()} | nil.
-ck_min(Ck) ->
-    case Ck of
-        {cknode, L, K, V, _, _, _} -> case (ck_count(L) =:= 0) of
-            true -> al_cons(K, V);
-            false -> ck_min(L)
-        end;
-        _ -> nil
-    end.
-
-%% Tree without its lowest chunk.
-% local
-% -spec ck_drop_min(chunktree()) -> chunktree().
-ck_drop_min(Ck) ->
-    case Ck of
-        {cknode, L, K, V, R, _, _} -> case (ck_count(L) =:= 0) of
-            true -> R;
-            false -> ck_balance(ck_drop_min(L), K, V, R)
-        end;
-        _ -> Ck
-    end.
-
-%% Chunk with the greatest start at or below x as (start . data), else best.
-% local
-% -spec ck_floor(chunktree(), integer(), {integer(), string()} | nil) -> {integer(), string()} | nil.
-ck_floor(Ck, X, Best) ->
-    case Ck of
-        {cknode, L, K, V, R, _, _} -> case (K =:= X) of
-            true -> al_cons(K, V);
-            false -> case (K < X) of
-                true -> ck_floor(R, X, al_cons(K, V));
-                false -> ck_floor(L, X, Best)
-            end
-        end;
-        _ -> Best
-    end.
-
-%% Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
-% local
-% -spec ck_range(chunktree(), integer(), integer(), list({integer(), string()})) -> list({integer(), string()}).
-ck_range(Ck, Lo, Hi, Acc) ->
-    case Ck of
-        {cknode, L, K, V, R, _, _} -> Acc1 = case (al_wrap((K + 1)) < Hi) of
-            true -> ck_range(R, Lo, Hi, Acc);
-            false -> Acc
-        end,
-        Acc2 = case ((K >= Lo) andalso (K < Hi)) of
-            true -> al_cons(al_cons(K, V), Acc1);
-            false -> Acc1
-        end,
-        case (K > Lo) of
-            true -> ck_range(L, Lo, Hi, Acc2);
-            false -> Acc2
-        end;
-        _ -> Acc
-    end.
-
-%% Total bytes buffered in a chunk tree.
-% local
-% -spec ck_bytes(chunktree()) -> integer().
-ck_bytes(Ck) ->
-    case Ck of
-        {cknode, L, _, V, R, _, _} -> al_wrap((al_len(V) + al_wrap((ck_bytes(L) + ck_bytes(R)))));
-        _ -> 0
-    end.
-
-%% Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
-%% uncovered from a onward, prepended to acc.
-% local
-% -spec gap_pieces(string(), integer(), integer(), integer(), list({integer(), string()}), list({integer(), string()})) -> list({integer(), string()}).
-gap_pieces(D, Off, End, A, Cs, Acc) ->
-    case (Cs =:= nil orelse Cs =:= []) of
-        true ->
-            case (A < End) of
-                true -> al_cons(al_cons(A, al_sub(D, al_wrap((A - Off)), al_wrap((End - Off)))), Acc);
-                false -> Acc
-            end;
-        false ->
-            K = al_car(al_car(Cs)),
-            Acc1 = case (A < K) of
-                true -> al_cons(al_cons(A, al_sub(D, al_wrap((A - Off)), al_wrap((K - Off)))), Acc);
-                false -> Acc
-            end,
-            gap_pieces(D, Off, End, imax(A, al_wrap((K + al_len(al_cdr(al_car(Cs)))))), al_cdr(Cs), Acc1)
-    end.
-
-%% Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
-%% chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
-% local
-% -spec uncovered_pieces(chunktree(), integer(), string()) -> list({integer(), string()}).
-uncovered_pieces(Ck, Off, D) ->
-    End = al_wrap((Off + al_len(D))),
-    P = ck_floor(Ck, Off, nil),
-    A = case (P =:= nil orelse P =:= []) of
-        true -> Off;
-        false -> imax(Off, al_wrap((al_car(P) + al_len(al_cdr(P)))))
-    end,
-    gap_pieces(D, Off, End, A, ck_range(Ck, al_wrap((Off + 1)), End, nil), nil).
-
-%% Store disjoint pieces in the chunk tree.
-% local
-% -spec put_pieces(chunktree(), list({integer(), string()})) -> chunktree().
-put_pieces(Ck, Ps) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Ck;
-        false -> put_pieces(ck_put(Ck, al_car(al_car(Ps)), al_cdr(al_car(Ps))), al_cdr(Ps))
-    end.
-
-%% Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
-%% (chunks . tail) where tail is the part of the one chunk that may straddle end.
-% local
-% -spec absorb(chunktree(), integer(), string()) -> {chunktree(), string()}.
-absorb(Ck, End, Tail) ->
-    M = ck_min(Ck),
-    case (M =:= nil orelse M =:= []) of
-        true -> al_cons(Ck, Tail);
-        false ->
-            K = al_car(M),
-            X = al_cdr(M),
-            case (K >= End) of
-                true -> al_cons(Ck, Tail);
-                false ->
-                    absorb(
-                        ck_drop_min(Ck),
-                        End,
-                        case (al_wrap((K + al_len(X))) > End) of
-                            true -> al_sub(X, al_wrap((End - K)), al_len(X));
-                            false -> Tail
-                        end
-                    )
-            end
-    end.
-
-%% Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
-% local
-% -spec reasm_drain(chunktree(), integer(), list(string())) -> rxins().
-reasm_drain(Ck, Rxo, Acc) ->
-    M = ck_min(Ck),
-    case (M =:= nil orelse M =:= []) of
-        true -> make_rxins(Ck, Rxo, lists:reverse(Acc), true);
-        false -> case (not (al_car(M) =:= Rxo)) of
-            true -> make_rxins(Ck, Rxo, lists:reverse(Acc), true);
-            false -> reasm_drain(ck_drop_min(Ck), al_wrap((Rxo + al_len(al_cdr(M)))), al_cons(al_cdr(M), Acc))
-        end
-    end.
-
-%% Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
-%% trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-%% held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-%% buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-%% included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
-% local
-% -spec reasm_insert(chunktree(), integer(), integer(), string(), integer()) -> rxins().
-reasm_insert(Chunks, Rxo, Off, D, Cap) ->
-    End = al_wrap((Off + al_len(D))),
-    case ((al_len(D) =:= 0) orelse (End =< Rxo)) of
-        true -> make_rxins(Chunks, Rxo, nil, true);
-        false -> case (Off =< Rxo) of
-            true -> Head = al_sub(D, al_wrap((Rxo - Off)), al_len(D)),
-            Ab = absorb(Chunks, End, ""),
-            First = case (al_len(al_cdr(Ab)) =:= 0) of
-                true -> [Head];
-                false -> [al_cdr(Ab), Head]
-            end,
-            reasm_drain(al_car(Ab), al_wrap((End + al_len(al_cdr(Ab)))), First);
-            false -> Ps = uncovered_pieces(Chunks, Off, D),
-            case (Ps =:= nil orelse Ps =:= []) of
-                true -> make_rxins(Chunks, Rxo, nil, true);
-                false -> case (al_wrap((ck_count(Chunks) + al_len(Ps))) > Cap) of
-                    true -> make_rxins(Chunks, Rxo, nil, nil);
-                    false -> make_rxins(put_pieces(Chunks, Ps), Rxo, nil, true)
-                end
-            end
-        end
-    end.
-
-%% Total length of byte chunks.
-% local
-% -spec chunks_len(list(string()), integer()) -> integer().
-chunks_len(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> chunks_len(al_cdr(Xs), al_wrap((Acc + al_len(al_car(Xs)))))
-    end.
-
-%% Prepend xs onto acc in reverse (pushes in-order chunks onto a reversed queue).
-% local
-% -spec rev_onto(list(string()), list(string())) -> list(string()).
-rev_onto(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> rev_onto(al_cdr(Xs), al_cons(al_car(Xs), Acc))
-    end.
-
-%% Encode one integer transport parameter.
-% local
-% -spec tp_int(integer(), integer()) -> string().
-tp_int(Id, V) ->
-    E = vlq(V),
-    (vlq(Id) ++ vlq(al_len(E)) ++ E).
-
-%% Encode one byte-string transport parameter.
-% local
-% -spec tp_bytes(integer(), string()) -> string().
-tp_bytes(Id, B) ->
-    (vlq(Id) ++ vlq(al_len(B)) ++ B).
-
 %% Our transport parameters (the server also echoes original_destination_connection_id).
 % local
 % -spec encode_tp(qconn()) -> string().
@@ -2096,160 +1127,15 @@ encode_tp(C) ->
     false -> tp_bytes(0, qconn_odcid(C))
 end ++ tp_int(1, quicconfig_idle_ms(Cfg)) ++ tp_int(3, 1452) ++ tp_int(4, quicconfig_max_data(Cfg)) ++ tp_int(5, Msd) ++ tp_int(6, Msd) ++ tp_int(7, Msd) ++ tp_int(8, Ms) ++ tp_int(9, Ms) ++ tp_int(11, 5) ++ tp_bytes(15, qconn_scid(C))).
 
-%% Decode transport parameters into id -> raw value, rejecting duplicates and truncation.
-% local
-% -spec decode_tp(string(), integer(), #{integer() => string()}) -> #{integer() => string()} | nil.
-decode_tp(S, Off, Acc) ->
-    case (Off >= al_len(S)) of
-        true -> Acc;
-        false -> case (not al_truthy(vlq_ok(S, Off, al_len(S)))) of
-            true -> nil;
-            false -> Id = vlq_at(S, Off),
-            Rs = dec_lenbytes(S, al_wrap((Off + vlq_size_at(S, Off))), al_len(S)),
-            case ((Rs =:= nil orelse Rs =:= []) orelse maps:is_key(Id, Acc)) of
-                true -> nil;
-                false -> decode_tp(S, al_cdr(Rs), al_put(Acc, Id, al_car(Rs)))
-            end
-        end
-    end.
-
-%% Integer transport parameter id, dflt when absent, or -1 when malformed.
-% local
-% -spec tp_get(#{integer() => string()}, integer(), integer()) -> integer().
-tp_get(M, Id, Dflt) ->
-    case (not maps:is_key(Id, M)) of
-        true -> Dflt;
-        false ->
-            Raw = maps:get(Id, M, nil),
-            R = quic_vlq_decode(Raw, 0),
-            case ((not (R =:= nil orelse R =:= [])) andalso (al_cdr(R) =:= al_len(Raw))) of
-                true -> al_car(R);
-                false -> -1
-            end
-    end.
-
-%% Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
-%% absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
-% local
-% -spec tp_stream_count(#{integer() => string()}, integer(), integer()) -> integer().
-tp_stream_count(M, Id, Dflt) ->
-    case (not maps:is_key(Id, M)) of
-        true -> Dflt;
-        false ->
-            Raw = maps:get(Id, M, nil),
-            R = stream_count_at(Raw, 0, al_len(Raw)),
-            case ((not (R =:= nil orelse R =:= [])) andalso (al_cdr(R) =:= al_len(Raw))) of
-                true -> imin(al_car(R), max_stream_count());
-                false -> -1
-            end
-    end.
-
-%% Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
-%% not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
+%% Apply and authenticate the peer's transport parameters, failing the connection on any violation.
 % local
 % -spec apply_peer_tp(qconn(), #{integer() => string()}) -> qconn().
 apply_peer_tp(C, M) ->
-    Fl = qconn_flow(C),
-    Idle = tp_get(M, 1, 0),
-    Udp = tp_get(M, 3, 65527),
-    Md = tp_get(M, 4, 0),
-    Bl = tp_get(M, 5, 0),
-    Br = tp_get(M, 6, 0),
-    Uni = tp_get(M, 7, 0),
-    Mb = tp_stream_count(M, 8, 0),
-    Mu = tp_stream_count(M, 9, 0),
-    Ade = tp_get(M, 10, 3),
-    Mad = tp_get(M, 11, 25),
-    Acl = tp_get(M, 14, 2),
-    MigBad = (maps:is_key(12, M) andalso (not (al_len(maps:get(12, M, nil)) =:= 0))),
-    CidOk = (maps:is_key(15, M) andalso (maps:get(15, M, nil) =:= qconn_dcid(C))),
-    OdcidOk = ((not al_truthy(qconn_client(C))) orelse
-        (maps:is_key(0, M) andalso (maps:get(0, M, nil) =:= qconn_odcid(C)))),
-    RoleOk = case al_truthy(qconn_client(C)) of
-        true -> (not maps:is_key(16, M));
-        false -> (not (maps:is_key(0, M) orelse maps:is_key(2, M) orelse maps:is_key(13, M) orelse maps:is_key(16, M)))
-    end,
-    Bad = case MigBad of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            ((Idle < 0) orelse
-                (Udp < 1200) orelse
-                (Md < 0) orelse
-                (Bl < 0) orelse
-                (Br < 0) orelse
-                (Uni < 0) orelse
-                (Mb < 0) orelse
-                (Mu < 0) orelse
-                (Ade < 0) orelse
-                (Ade > 20) orelse
-                (Mad < 0) orelse
-                (Mad >= 16384) orelse
-                (Acl < 2))
-    end,
-    case (al_truthy(Bad) orelse
-        (not al_truthy(CidOk)) orelse
-        (not al_truthy(OdcidOk)) orelse
-        (not al_truthy(RoleOk))) of
+    Fl = peer_tp_flow(M, qconn_flow(C), qconn_client(C), qconn_dcid(C), qconn_odcid(C)),
+    case (Fl =:= nil orelse Fl =:= []) of
         true -> fail(C, 8, "transport parameter error");
-        false ->
-            qconn_with_flow(
-                C,
-                qflow_with_peer_max_uni(
-                    qflow_with_peer_max_bidi(
-                        qflow_with_peer_sd_uni(
-                            qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(Fl, Md), Bl), Br),
-                            Uni
-                        ),
-                        Mb
-                    ),
-                    Mu
-                )
-            )
+        false -> qconn_with_flow(C, Fl)
     end.
-
-%% Frame one handshake message as type, 24-bit length and body.
-% local
-% -spec hs_wrap(integer(), string()) -> string().
-hs_wrap(Mt, Body) ->
-    (b1(Mt) ++ be24(al_len(Body)) ++ Body).
-
-%% TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
-% local
-% -spec hs_secrets(string(), string()) -> list(string()).
-hs_secrets(Shared, Th) ->
-    Z = zeros(32),
-    Early = acr_tls:hkdf_extract(Z, Z),
-    Hs = acr_tls:hkdf_extract(acr_tls:derive_secret(Early, "derived", ""), Shared),
-    [
-        Hs,
-        acr_tls:hkdf_expand_label(Hs, "c hs traffic", Th, 32),
-        acr_tls:hkdf_expand_label(Hs, "s hs traffic", Th, 32)
-    ].
-
-%% TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
-% local
-% -spec ap_secrets(string(), string()) -> {string(), string()}.
-ap_secrets(Hs, Th) ->
-    Master = acr_tls:hkdf_extract(acr_tls:derive_secret(Hs, "derived", ""), zeros(32)),
-    al_cons(acr_tls:hkdf_expand_label(Master, "c ap traffic", Th, 32), acr_tls:hkdf_expand_label(Master, "s ap traffic", Th, 32)).
-
-%% Finished verify_data: HMAC of the transcript hash under the finished key of base.
-% local
-% -spec finished_mac(string(), string()) -> string().
-finished_mac(Base, Th) ->
-    hmac_sha256(acr_tls:hkdf_expand_label(Base, "finished", "", 32), Th).
-
-%% TLS 1.3 CertificateVerify signed content for the server.
-% local
-% -spec cv_content(string()) -> string().
-cv_content(Th) ->
-    (rep_loop(64, " ", nil) ++ "TLS 1.3, server CertificateVerify" ++ b1(0) ++ Th).
-
-%% Encode ALPN as a one-byte length prefix and the protocol name.
-% local
-% -spec alpn_bytes(string()) -> string().
-alpn_bytes(Alpn) ->
-    (b1(al_len(Alpn)) ++ Alpn).
 
 %% Start the client handshake by queueing the ClientHello in the Initial space.
 % local
@@ -2510,246 +1396,6 @@ on_crypto(C, I, Off, D) ->
         end
     end.
 
-%% Height of a sent-packet tree (0 when empty).
-% local
-% -spec sn_height(senttree()) -> integer().
-sn_height(St) ->
-    case St of
-        {snnode, _, _, _, H, _, _} -> H;
-        _ -> 0
-    end.
-
-%% Number of in-flight packets in a sent-packet tree, cached in every node.
-% local
-% -spec sn_count(senttree()) -> integer().
-sn_count(St) ->
-    case St of
-        {snnode, _, _, _, _, N, _} -> N;
-        _ -> 0
-    end.
-
-%% Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
-% local
-% -spec sn_tmax(senttree()) -> integer().
-sn_tmax(St) ->
-    case St of
-        {snnode, _, _, _, _, _, Tm} -> Tm;
-        _ -> -1
-    end.
-
-%% Node over two subtrees with its cached height, packet count and latest send time.
-% local
-% -spec sn_node(senttree(), qsent(), senttree()) -> senttree().
-sn_node(L, P, R) ->
-    {snnode, L, P, R, al_wrap((1 + imax(sn_height(L), sn_height(R)))), al_wrap((1 + al_wrap((sn_count(L) + sn_count(R))))), imax(qsent_time(P), imax(sn_tmax(L), sn_tmax(R)))}.
-
-%% Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
-% local
-% -spec sn_balance(senttree(), qsent(), senttree()) -> senttree().
-sn_balance(L, P, R) ->
-    Hl = sn_height(L),
-    Hr = sn_height(R),
-    case (Hl > al_wrap((Hr + 1))) of
-        true -> case L of
-            {snnode, Ll, Lp, Lr, _, _, _} -> case (sn_height(Ll) >= sn_height(Lr)) of
-                true -> sn_node(Ll, Lp, sn_node(Lr, P, R));
-                false ->
-                    case Lr of
-                        {snnode, Ml, Mp, Mr, _, _, _} -> sn_node(sn_node(Ll, Lp, Ml), Mp, sn_node(Mr, P, R));
-                        _ -> sn_node(L, P, R)
-                    end
-            end;
-            _ -> sn_node(L, P, R)
-        end;
-        false -> case (Hr > al_wrap((Hl + 1))) of
-            true -> case R of
-                {snnode, Rl, Rp, Rr, _, _, _} -> case (sn_height(Rr) >= sn_height(Rl)) of
-                    true -> sn_node(sn_node(L, P, Rl), Rp, Rr);
-                    false ->
-                        case Rl of
-                            {snnode, Ml_1, Mp_1, Mr_1, _, _, _} -> sn_node(sn_node(L, P, Ml_1), Mp_1, sn_node(Mr_1, Rp, Rr));
-                            _ -> sn_node(L, P, R)
-                        end
-                end;
-                _ -> sn_node(L, P, R)
-            end;
-            false -> sn_node(L, P, R)
-        end
-    end.
-
-%% Insert packet p (replacing an entry with the same packet number).
-% local
-% -spec sn_put(senttree(), qsent()) -> senttree().
-sn_put(St, P) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> case (qsent_pn(P) < qsent_pn(Q)) of
-            true -> sn_balance(sn_put(L, P), Q, R);
-            false -> case (qsent_pn(P) > qsent_pn(Q)) of
-                true -> sn_balance(L, Q, sn_put(R, P));
-                false -> sn_node(L, P, R)
-            end
-        end;
-        _ -> sn_node({sntip}, P, {sntip})
-    end.
-
-%% In-flight packet pn, or nil.
-% local
-% -spec sn_get(senttree(), integer()) -> qsent() | nil.
-sn_get(St, Pn) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> case (Pn < qsent_pn(Q)) of
-            true -> sn_get(L, Pn);
-            false -> case (Pn > qsent_pn(Q)) of
-                true -> sn_get(R, Pn);
-                false -> Q
-            end
-        end;
-        _ -> nil
-    end.
-
-%% Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
-% local
-% -spec sn_min(senttree()) -> qsent() | nil.
-sn_min(St) ->
-    case St of
-        {snnode, L, Q, _, _, _, _} -> case (sn_count(L) =:= 0) of
-            true -> Q;
-            false -> sn_min(L)
-        end;
-        _ -> nil
-    end.
-
-%% Tree without its lowest numbered packet.
-% local
-% -spec sn_drop_min(senttree()) -> senttree().
-sn_drop_min(St) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> case (sn_count(L) =:= 0) of
-            true -> R;
-            false -> sn_balance(sn_drop_min(L), Q, R)
-        end;
-        _ -> St
-    end.
-
-%% Tree without packet pn (unchanged when pn is not in flight).
-% local
-% -spec sn_del(senttree(), integer()) -> senttree().
-sn_del(St, Pn) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> case (Pn < qsent_pn(Q)) of
-            true -> sn_balance(sn_del(L, Pn), Q, R);
-            false -> case (Pn > qsent_pn(Q)) of
-                true -> sn_balance(L, Q, sn_del(R, Pn));
-                false -> M = sn_min(R),
-                case (M =:= nil orelse M =:= []) of
-                    true -> L;
-                    false -> sn_balance(L, M, sn_drop_min(R))
-                end
-            end
-        end;
-        _ -> St
-    end.
-
-%% Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
-%% packets returned.
-% local
-% -spec sn_range_desc(senttree(), integer(), integer(), list(qsent())) -> list(qsent()).
-sn_range_desc(St, Lo, Hi, Acc) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> K = qsent_pn(Q),
-        Acc1 = case (K > Lo) of
-            true -> sn_range_desc(L, Lo, Hi, Acc);
-            false -> Acc
-        end,
-        Acc2 = case ((K >= Lo) andalso (K =< Hi)) of
-            true -> al_cons(Q, Acc1);
-            false -> Acc1
-        end,
-        case (K < Hi) of
-            true -> sn_range_desc(R, Lo, Hi, Acc2);
-            false -> Acc2
-        end;
-        _ -> Acc
-    end.
-
-%% Every in-flight packet in descending packet number order, prepended to acc.
-% local
-% -spec sn_all(senttree(), list(qsent())) -> list(qsent()).
-sn_all(St, Acc) ->
-    case St of
-        {snnode, L, Q, R, _, _, _} -> sn_all(R, al_cons(Q, sn_all(L, Acc)));
-        _ -> Acc
-    end.
-
-%% Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
-% local
-% -spec loss_delay(qconn()) -> integer().
-loss_delay(C) ->
-    Cc = qconn_cc(C),
-    imax(1000000, al_wrap(al_div(al_wrap((9 * imax(qcong_srtt(Cc), qcong_latest(Cc)))), 8))).
-
-%% Probe timeout period for space i, before exponential backoff.
-% local
-% -spec pto_period(qconn(), integer()) -> integer().
-pto_period(C, I) ->
-    Cc = qconn_cc(C),
-    al_wrap((qcong_srtt(Cc) + al_wrap((imax(al_wrap((4 * qcong_rttvar(Cc))), 1000000) + case (I =:= 2) of
-    true -> 5000000;
-    false -> 0
-end)))).
-
-%% Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
-% local
-% -spec rtt_update(qconn(), integer()) -> qconn().
-rtt_update(C, Sample) ->
-    Cc = qconn_cc(C),
-    S = imax(Sample, 1000),
-    qconn_with_cc(
-        C,
-        case (qcong_latest(Cc) =:= 0) of
-            true -> qcong_with_latest(qcong_with_rttvar(qcong_with_srtt(Cc, S), al_wrap(al_div(S, 2))), S);
-            false ->
-                Var = al_wrap((al_wrap(al_div(al_wrap((3 * qcong_rttvar(Cc))), 4)) + al_wrap(al_div(imax(al_wrap((qcong_srtt(Cc) - S)), al_wrap((S - qcong_srtt(Cc)))), 4)))),
-                qcong_with_latest(
-                    qcong_with_rttvar(
-                        qcong_with_srtt(
-                            Cc,
-                            al_wrap((al_wrap(al_div(al_wrap((7 * qcong_srtt(Cc))), 8)) + al_wrap(al_div(S, 8))))
-                        ),
-                        Var
-                    ),
-                    S
-                )
-        end
-    ).
-
-%% NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
-% local
-% -spec cc_on_ack(qcong(), qsent()) -> qcong().
-cc_on_ack(Cc, P) ->
-    Bif = qcong_with_bif(Cc, imax(0, al_wrap((qcong_bif(Cc) - qsent_size(P))))),
-    case (qsent_time(P) =< qcong_recovery(Cc)) of
-        true -> Bif;
-        false -> case (qcong_cwnd(Cc) < qcong_ssthresh(Cc)) of
-            true -> qcong_with_cwnd(Bif, al_wrap((qcong_cwnd(Cc) + qsent_size(P))));
-            false -> qcong_with_cwnd(
-                Bif,
-                al_wrap((qcong_cwnd(Cc) + imax(1, al_wrap(al_div(al_wrap((1200 * qsent_size(P))), qcong_cwnd(Cc))))))
-            )
-        end
-    end.
-
-%% NewReno congestion event: halve the window once per recovery period.
-% local
-% -spec cc_on_loss(qcong(), integer(), integer()) -> qcong().
-cc_on_loss(Cc, SentTime, Now) ->
-    case (SentTime =< qcong_recovery(Cc)) of
-        true -> Cc;
-        false ->
-            Half = imax(2400, al_wrap(al_div(qcong_cwnd(Cc), 2))),
-            qcong_with_cwnd(qcong_with_ssthresh(qcong_with_recovery(Cc, Now), Half), Half)
-    end.
-
 %% Keep only frames worth retransmitting (ACK, PADDING, CLOSE and PATH_RESPONSE are regenerated).
 % local
 % -spec retx_frames(list(qframe()), list(qframe())) -> list(qframe()).
@@ -2787,7 +1433,7 @@ live_frames(C, Fs, Acc) ->
 
 %% Requeue the retransmittable frames of a lost packet ahead of other queued frames in space i.
 % local
-% -spec requeue(qconn(), integer(), qsent()) -> qconn().
+% -spec requeue(qconn(), integer(), qsent(qframe())) -> qconn().
 requeue(C, I, P) ->
     Fs = live_frames(C, retx_frames(qsent_frames(P), nil), nil),
     Sp = cspace(C, I),
@@ -2799,7 +1445,7 @@ requeue(C, I, P) ->
 
 %% Process each newly acknowledged packet of space i, in descending packet number order.
 % local
-% -spec ack_each(qconn(), integer(), list(qsent())) -> qconn().
+% -spec ack_each(qconn(), integer(), list(qsent(qframe()))) -> qconn().
 ack_each(C, I, Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> C;
@@ -2810,96 +1456,9 @@ ack_each(C, I, Ps) ->
             ack_each(qconn_with_cc(C1, cc_on_ack(qconn_cc(C1), P)), I, al_cdr(Ps))
     end.
 
-%% True when every range of rs is non-empty and lies strictly below the range before it, as in every
-%% decoded ACK frame, so no packet number falls in two ranges.
-% local
-% -spec ranges_descending(list({integer(), integer()})) -> boolean().
-ranges_descending(Rs) ->
-    case (Rs =:= nil orelse Rs =:= []) of
-        true -> true;
-        false -> ranges_desc_loop(al_cdr(Rs), al_car(Rs))
-    end.
-
-%% ranges-descending step: prev is the range before rs.
-% local
-% -spec ranges_desc_loop(list({integer(), integer()}), {integer(), integer()}) -> boolean().
-ranges_desc_loop(Rs, Prev) ->
-    case (al_cdr(Prev) > al_car(Prev)) of
-        true -> nil;
-        false -> case (Rs =:= nil orelse Rs =:= []) of
-            true -> true;
-            false -> case (al_car(al_car(Rs)) >= al_cdr(Prev)) of
-                true -> nil;
-                false -> ranges_desc_loop(al_cdr(Rs), al_car(Rs))
-            end
-        end
-    end.
-
-%% In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
-% local
-% -spec acked_scan(list(qsent()), list({integer(), integer()}), list(qsent())) -> list(qsent()).
-acked_scan(Ps, Rs, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false ->
-            acked_scan(
-                al_cdr(Ps),
-                Rs,
-                case al_truthy(in_ranges(Rs, qsent_pn(al_car(Ps)))) of
-                    true -> al_cons(al_car(Ps), Acc);
-                    false -> Acc
-                end
-            )
-    end.
-
-%% In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
-% local
-% -spec acked_ranges_loop(senttree(), list({integer(), integer()}), list(qsent())) -> list(qsent()).
-acked_ranges_loop(Sent, Rs, Acc) ->
-    case (Rs =:= nil orelse Rs =:= []) of
-        true -> Acc;
-        false ->
-            acked_ranges_loop(
-                Sent,
-                al_cdr(Rs),
-                sn_range_desc(Sent, al_cdr(al_car(Rs)), al_car(al_car(Rs)), Acc)
-            )
-    end.
-
-%% In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
-%% and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-%% over every packet in flight; any other range list (built only by local callers) is scanned in full.
-% local
-% -spec acked_packets(senttree(), list({integer(), integer()})) -> list(qsent()).
-acked_packets(Sent, Rs) ->
-    case al_truthy(ranges_descending(Rs)) of
-        true -> acked_ranges_loop(Sent, lists:reverse(Rs), nil);
-        false -> acked_scan(lists:reverse(sn_all(Sent, nil)), Rs, nil)
-    end.
-
-%% Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
-%% the same order.
-% local
-% -spec lost_packets(list(qsent()), integer(), integer(), list(qsent())) -> list(qsent()).
-lost_packets(Ps, La, Cutoff, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            P = al_car(Ps),
-            lost_packets(
-                al_cdr(Ps),
-                La,
-                Cutoff,
-                case ((al_wrap((La - qsent_pn(P))) >= 3) orelse (qsent_time(P) =< Cutoff)) of
-                    true -> al_cons(P, Acc);
-                    false -> Acc
-                end
-            )
-    end.
-
 %% Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 % local
-% -spec declare_lost(qconn(), integer(), list(qsent()), integer(), integer()) -> qconn().
+% -spec declare_lost(qconn(), integer(), list(qsent(qframe())), integer(), integer()) -> qconn().
 declare_lost(C, I, Ps, Latest, Now) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> qconn_with_cc(C, cc_on_loss(qconn_cc(C), Latest, Now));
@@ -2919,9 +1478,11 @@ declare_lost(C, I, Ps, Latest, Now) ->
 %% In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
 %% candidates for loss and time-threshold deadlines.
 % local
-% -spec below_largest_acked(qspace()) -> list(qsent()).
+% -spec below_largest_acked(qspace()) -> list().
 below_largest_acked(Sp) ->
-    sn_range_desc(qspace_sent(Sp), -1, al_wrap((qspace_largest_acked(Sp) - 1)), nil).
+    Result_1 = sn_range_desc(qspace_sent(Sp), -1, al_wrap((qspace_largest_acked(Sp) - 1)), nil),
+    al_assert(al_truthy(qsent(qframe)), "ensures"),
+    Result_1.
 
 %% Run packet- and time-threshold loss detection on space i.
 % local
@@ -2932,7 +1493,7 @@ detect_loss(C, I, Now) ->
     case (La < 0) of
         true -> C;
         false ->
-            Lost = lost_packets(below_largest_acked(Sp), La, al_wrap((Now - loss_delay(C))), nil),
+            Lost = lost_packets(below_largest_acked(Sp), La, al_wrap((Now - loss_delay(qconn_cc(C)))), nil),
             case (Lost =:= nil orelse Lost =:= []) of
                 true -> C;
                 false -> declare_lost(C, I, Lost, 0, Now)
@@ -2966,7 +1527,7 @@ on_ack_ne(C, I, Rs, Now) ->
                     Lp = sn_get(Sent, Largest),
                     C2 = case (Lp =:= nil orelse Lp =:= []) of
                         true -> C1;
-                        false -> rtt_update(C1, al_wrap((Now - qsent_time(Lp))))
+                        false -> qconn_with_cc(C1, rtt_update(qconn_cc(C1), al_wrap((Now - qsent_time(Lp)))))
                     end,
                     Sp2 = cspace(C2, I),
                     C3 = cset(C2, I, qspace_with_largest_acked(Sp2, imax(Largest, qspace_largest_acked(Sp2)))),
@@ -2975,29 +1536,11 @@ on_ack_ne(C, I, Rs, Now) ->
             end
     end.
 
-%% Earliest non-negative deadline of ps (send time plus delay), else best.
-% local
-% -spec loss_deadline_loop(list(qsent()), integer(), integer()) -> integer().
-loss_deadline_loop(Ps, Delay, Best) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Best;
-        false ->
-            Dl = al_wrap((qsent_time(al_car(Ps)) + Delay)),
-            loss_deadline_loop(
-                al_cdr(Ps),
-                Delay,
-                case ((Dl >= 0) andalso ((Best < 0) orelse (Dl < Best))) of
-                    true -> Dl;
-                    false -> Best
-                end
-            )
-    end.
-
 %% Earliest time-threshold loss deadline for space i, or -1.
 % local
 % -spec loss_deadline(qconn(), integer()) -> integer().
 loss_deadline(C, I) ->
-    loss_deadline_loop(below_largest_acked(cspace(C, I)), loss_delay(C), -1).
+    loss_deadline_loop(below_largest_acked(cspace(C, I)), loss_delay(qconn_cc(C)), -1).
 
 %% PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
 % local
@@ -3007,22 +1550,7 @@ pto_deadline(C, I) ->
     Ls = sn_tmax(qspace_sent(Sp)),
     case ((Ls < 0) orelse (not al_truthy(keys_ok(qspace_tx(Sp))))) of
         true -> -1;
-        false -> al_wrap((Ls + al_wrap((pto_period(C, I) * al_wrap((1 bsl (imin(10, qcong_pto_count(qconn_cc(C))) band 63)))))))
-    end.
-
-%% Minimum of two deadlines where -1 means none.
-% local
-% -spec dl_min(integer(), integer()) -> integer().
-dl_min(A, B) ->
-    case (A < 0) of
-        true -> B;
-        false -> case (B < 0) of
-            true -> A;
-            false -> case (A < B) of
-                true -> A;
-                false -> B
-            end
-        end
+        false -> al_wrap((Ls + al_wrap((pto_period(qconn_cc(C), I) * al_wrap((1 bsl (imin(10, qcong_pto_count(qconn_cc(C))) band 63)))))))
     end.
 
 %% Earliest PTO deadline across spaces.
@@ -3069,12 +1597,6 @@ local_sid(C, Sid) ->
     false -> 1
 end).
 
-%% True for unidirectional stream ids.
-% local
-% -spec uni_sid(integer()) -> boolean().
-uni_sid(Sid) ->
-    ((Sid band 2) =:= 2).
-
 %% Replace stream sid.
 % local
 % -spec put_stream(qconn(), qstream()) -> qconn().
@@ -3088,24 +1610,6 @@ enqueue_send(C, Sid) ->
     case al_truthy(member(Sid, qconn_sendq(C))) of
         true -> C;
         false -> qconn_with_sendq(C, (qconn_sendq(C) ++ [Sid]))
-    end.
-
-%% True when a stream has bytes or a FIN waiting to be sent.
-% local
-% -spec stream_sendable(qstream()) -> boolean().
-stream_sendable(St) ->
-    case (not al_truthy(qstream_tx_reset(St))) of
-        true ->
-            case (al_len(qstream_tx_buf(St)) > 0) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case al_truthy(qstream_tx_fin(St)) of
-                        true ->
-                            (not al_truthy(qstream_tx_fin_sent(St)));
-                        false -> nil
-                    end
-            end;
-        false -> nil
     end.
 
 %% Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -3209,19 +1713,6 @@ maybe_gc(C, Sid) ->
             end
     end.
 
-%% Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
-%% stays bounded by the live stream map (itself bounded by MAX_STREAMS).
-% local
-% -spec drop_sid(list(integer()), integer(), list(integer())) -> list(integer()).
-drop_sid(Xs, Sid, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (al_car(Xs) =:= Sid) of
-            true -> drop_sid(al_cdr(Xs), Sid, Acc);
-            false -> drop_sid(al_cdr(Xs), Sid, al_cons(al_car(Xs), Acc))
-        end
-    end.
-
 %% Count a closed peer stream and raise MAX_STREAMS when half the window has been used.
 % local
 % -spec credit_streams(qconn(), boolean()) -> qconn().
@@ -3287,8 +1778,8 @@ stream_rx(C, Sid, Off, D, Fin) ->
                                 true -> fail(C, 6, "final size changed");
                                 false -> case (al_truthy(Fin) andalso (End < High)) of
                                     true -> fail(C, 6, "final size below received data");
-                                    false -> Rxd = al_wrap((qflow_rx_data(Fl) + imax(0, al_wrap((End - High))))),
-                                    case (Rxd > qflow_rx_max_data(Fl)) of
+                                    false -> Delta = imax(0, al_wrap((End - High))),
+                                    case (Delta > al_wrap((qflow_rx_max_data(Fl) - qflow_rx_data(Fl)))) of
                                         true -> fail(C, 3, "connection flow control exceeded");
                                         false ->
                                             Ins = reasm_insert(qstream_rx_chunks(St), qstream_rx_off(St), Off, D, stream_chunk_cap()),
@@ -3318,7 +1809,7 @@ stream_rx(C, Sid, Off, D, Fin) ->
                                                         -1,
                                                         qstream_fin_delivered(St)
                                                     ),
-                                                    qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl, Rxd))
+                                                    qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
                                             end
                                     end
                                 end
@@ -3404,7 +1895,7 @@ on_reset(C, Sid, Code, Final) ->
             end;
             false -> St = maps:get(Sid, qconn_streams(C), nil),
             Fl_1 = qconn_flow(C),
-            Rxd = al_wrap((qflow_rx_data(Fl_1) + imax(0, al_wrap((Final - qstream_rx_high(St)))))),
+            Delta = imax(0, al_wrap((Final - qstream_rx_high(St)))),
             case (qstream_rx_reset(St) >= 0) of
                 true -> case (Final =:= qstream_rx_fin(St)) of
                     true -> C;
@@ -3416,16 +1907,19 @@ on_reset(C, Sid, Code, Final) ->
                         true -> fail(C, 6, "reset final size changed");
                         false -> case (Final > qstream_rx_max(St)) of
                             true -> fail(C, 3, "reset final size exceeds stream flow control");
-                            false -> case (Rxd > qflow_rx_max_data(Fl_1)) of
+                            false -> case (Delta > al_wrap((qflow_rx_max_data(Fl_1) - qflow_rx_data(Fl_1)))) of
                                 true -> fail(C, 3, "reset final size exceeds connection flow control");
                                 false -> St2 = qstream_with_rx_chunks(
                                     qstream_with_rx_ready_len(
                                         qstream_with_rx_ready(qstream_with_rx_fin(qstream_with_rx_reset(St, Code), Final), nil),
                                         0
                                     ),
-                                    {cktip}
+                                    cktip()
                                 ),
-                                C1 = qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl_1, Rxd)),
+                                C1 = qconn_with_flow(
+                                    put_stream(C, St2),
+                                    qflow_with_rx_data(Fl_1, al_wrap((qflow_rx_data(Fl_1) + Delta)))
+                                ),
                                 C2 = consume_credit(C1, St2, imax(0, al_wrap((Final - qstream_rx_read(St))))),
                                 maybe_gc(C2, Sid)
                             end
@@ -3510,12 +2004,6 @@ send_part_frame(C, Sid, What) ->
             end
         end
     end.
-
-%% Most PATH_RESPONSE frames queued at once; further PATH_CHALLENGEs are dropped until one is sent.
-% local
-% -spec max_path_resps() -> integer().
-max_path_resps() ->
-    8.
 
 %% Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
 %% max-path-resps responses are queued.
@@ -3840,9 +2328,9 @@ stream_totals(C, Ks, B, N, Off) ->
 
 %% Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 %% starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-%% contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-%% stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-%% and app-pending the number of frames queued in the application space.
+%% contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+%% stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+%% app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
 % -spec quic_debug_frames(quicconfig(), boolean(), integer(), list(qframe())) -> list(integer()).
 quic_debug_frames(Cfg, Client, I, Fs) ->
     C0 = new_conn(
@@ -3879,7 +2367,8 @@ quic_debug_frames(Cfg, Client, I, Fs) ->
         al_wrap((al_nth(1, Tot) + ck_count(Cr))),
         al_wrap((al_nth(2, Tot) + qspace_crypto_rx_off(Sp))),
         al_len(qconn_new_streams(C)),
-        al_len(qspace_pending(qconn_sp2(C)))
+        al_len(qspace_pending(qconn_sp2(C))),
+        qflow_rx_max_data(qconn_flow(C))
     ].
 
 %% Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
@@ -3934,7 +2423,7 @@ quic_debug_dgrams(Cfg, Client, I, Ds) ->
 %% Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
 %% time 10 + pn and carries MAX_DATA pn.
 % local
-% -spec debug_sent(integer(), integer(), integer(), senttree()) -> senttree().
+% -spec debug_sent(integer(), integer(), integer(), senttree(qframe())) -> senttree(qframe()).
 debug_sent(Pn, Hi, Step, St) ->
     case (Pn >= Hi) of
         true -> St;
@@ -3953,15 +2442,6 @@ debug_sent(Pn, Hi, Step, St) ->
                     )
                 )
             )
-    end.
-
-%% Sum of the packet numbers of ps.
-% local
-% -spec pn_sum(list(qsent()), integer()) -> integer().
-pn_sum(Ps, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false -> pn_sum(al_cdr(Ps), al_wrap((Acc + qsent_pn(al_car(Ps)))))
     end.
 
 %% Order-sensitive digest of queued MAX_DATA frames: the sum of (position + 1) * limit.
@@ -4008,7 +2488,7 @@ quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
         K
     ),
     Sp = cspace(C0, 2),
-    Sent = debug_sent(0, N, imax(Step, 1), {sntip}),
+    Sent = debug_sent(0, N, imax(Step, 1), sntip()),
     C1 = qconn_with_cc(
         cset(C0, 2, qspace_with_next_pn(qspace_with_sent(Sp, Sent), N)),
         qcong_with_bif(qconn_cc(C0), sent_bytes(sn_all(Sent, nil), 0))
@@ -4223,13 +2703,6 @@ send_packet(C, I, Fs, Now) ->
     ),
     add_tx(qconn_with_cnt(qconn_with_cc(cset(C, I, Sp2), Cc2), Cnt2), al_len(Pkt)).
 
-%% Largest protected packet the send path builds (padded Initial with a 20-byte DCID), used to keep
-%% the anti-amplification check conservative.
-% local
-% -spec max_pkt() -> integer().
-max_pkt() ->
-    1300.
-
 %% Send packets in space i until nothing remains, the congestion window is full or the
 %% anti-amplification budget could be exceeded by one more packet.
 % local
@@ -4376,38 +2849,52 @@ rdres_with_data(Rec, Val) -> Rec#rdres{data = Val}.
 rdres_fin(#rdres{fin = Val}) -> Val.
 rdres_with_fin(Rec, Val) -> Rec#rdres{fin = Val}.
 
-%% Raise the stream and connection receive windows after the application consumed n bytes.
+%% Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+% local
+% -spec window_end(integer(), integer()) -> integer().
+window_end(Consumed, W) ->
+    case (W > al_wrap((vlq_ceiling() - Consumed))) of
+        true -> vlq_ceiling();
+        false -> al_wrap((Consumed + W))
+    end.
+
+%% Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+%% varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
 % local
 % -spec consume_credit(qconn(), qstream(), integer()) -> qconn().
 consume_credit(C, St, N) ->
     W = quicconfig_max_stream_data(qconn_cfg(C)),
     Cw = quicconfig_max_data(qconn_cfg(C)),
     Read = al_wrap((qstream_rx_read(St) + N)),
+    Smax = window_end(Read, W),
     Bump = ((qstream_rx_fin(St) < 0) andalso
-        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2))))),
+        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2)))) andalso
+        (Smax > qstream_rx_max(St))),
     St2 = qstream_with_rx_max(
         qstream_with_rx_read(St, Read),
         case al_truthy(Bump) of
-            true -> al_wrap((Read + W));
+            true -> Smax;
             false -> qstream_rx_max(St)
         end
     ),
     C1 = case al_truthy(Bump) of
-        true -> queue_frame(put_stream(C, St2), 2, {fmaxstreamdata, qstream_id(St), al_wrap((Read + W))});
+        true -> queue_frame(put_stream(C, St2), 2, {fmaxstreamdata, qstream_id(St), Smax});
         false -> put_stream(C, St2)
     end,
     Fl = qconn_flow(C1),
     Tot = al_wrap((qflow_rx_read(Fl) + N)),
-    Cbump = (al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))),
+    Cmax = window_end(Tot, Cw),
+    Cbump = ((al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))) andalso
+        (Cmax > qflow_rx_max_data(Fl))),
     Fl2 = qflow_with_rx_max_data(
         qflow_with_rx_read(Fl, Tot),
         case al_truthy(Cbump) of
-            true -> al_wrap((Tot + Cw));
+            true -> Cmax;
             false -> qflow_rx_max_data(Fl)
         end
     ),
     case al_truthy(Cbump) of
-        true -> queue_frame(qconn_with_flow(C1, Fl2), 2, {fmaxdata, al_wrap((Tot + Cw))});
+        true -> queue_frame(qconn_with_flow(C1, Fl2), 2, {fmaxdata, Cmax});
         false -> qconn_with_flow(C1, Fl2)
     end.
 
@@ -4624,12 +3111,6 @@ api_send(C, Sid, Data, Fin) ->
 ), true)
             end
     end.
-
-%% Absolute deadline tmo milliseconds after now.
-% local
-% -spec deadline_after(integer(), integer()) -> integer().
-deadline_after(Now, Tmo) ->
-    al_wrap((Now + al_wrap((imax(0, Tmo) * 1000000)))).
 
 %% Earliest pending-call deadline.
 % local
@@ -4966,12 +3447,6 @@ qep_with_stopping(Rec, Val) -> Rec#qep{stopping = Val}.
 qep_kills(#qep{kills = Val}) -> Val.
 qep_with_kills(Rec, Val) -> Rec#qep{kills = Val}.
 
-%% Most concurrently live server connections per listener.
-% local
-% -spec max_server_conns() -> integer().
-max_server_conns() ->
-    512.
-
 %% True when any frame is a CRYPTO frame.
 % local
 % -spec has_crypto(list(qframe())) -> boolean().
@@ -4996,21 +3471,6 @@ initial_ok(D, H) ->
         false -> quic_decode_frames(qpacket_payload(Up))
     end,
     case (not (Fs =:= nil orelse Fs =:= [])) of true -> has_crypto(Fs); false -> nil end.
-
-%% Destination connection ID of a datagram's first packet, or "".
-% local
-% -spec dgram_dcid(string()) -> string().
-dgram_dcid(D) ->
-    case (al_len(D) < 9) of
-        true -> "";
-        false -> case ((al_at(D, 0) band 128) =:= 0) of
-            true -> al_sub(D, 1, 9);
-            false -> case (al_wrap((6 + al_at(D, 5))) > al_len(D)) of
-                true -> "";
-                false -> al_sub(D, 6, al_wrap((6 + al_at(D, 5))))
-            end
-        end
-    end.
 
 %% Route a datagram to its connection, or create a server connection for a new Initial only after
 %% the packet authenticated (junk never allocates an actor or a routing entry).
@@ -5244,13 +3704,6 @@ ep_start(Fd, Port, Cfg) ->
     erlang:monitor(process, Rd),
     ep_loop(make_qep(Fd, Port, Cfg, #{}, #{}, nil, nil, nil, 0), Rd).
 
-%% Unique tag for correlating one call with its reply.
-% local
-% !caps: !io
-% -spec call_tag() -> integer().
-call_tag() ->
-    sys_time_ns().
-
 %% Bind a UDP socket on host:port (port 0 picks an ephemeral port) and start a QUIC listener.
 % !caps: (!io !actors !fs-ro)
 % -spec quic_listen(string(), integer(), quicconfig()) -> quiclistener() | nil.
@@ -5438,6 +3891,12 @@ quic_stats(C) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_assert(Cond, Kind) ->
+    case al_truthy(Cond) of
+        true -> ok;
+        false -> erlang:error({contract_failed, Kind})
+    end.
 
 al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     Q = A div B,

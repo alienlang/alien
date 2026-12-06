@@ -2721,7 +2721,8 @@ def xa_be_x64_selftest_c4(s):
         "_p2_",
         xa_cmod_xcmpure(cmod0),
         xa_cmod_xcmo2(cmod0),
-        xa_cmod_xcmqlbls(cmod0)
+        xa_cmod_xcmqlbls(cmod0),
+        None
     )
     par_lbl_ok = al_equal(head(xa_be_x64_new_data_lbl("xjtbl_", [None, None, par_cmod])), "_p2_xjtbl_1")
     neg_chk = xa_be_x64_check_ir([[0, "xfn_bad"], [21]], True, 2)

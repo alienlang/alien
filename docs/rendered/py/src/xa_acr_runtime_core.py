@@ -1340,6 +1340,40 @@ def xa_acr_rt_core_tc_pool_get():
         ],
         [
             sym("routine"),
+            "rt_acr_pagesz",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("pg"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("pg"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("pg"), [sym("call"), "rt_acr_probe_pagesz"]],
+                        [
+                            sym("store-rel"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]],
+                            0,
+                            [sym("if"), [sym("=="), sym("pg"), 0], -1, sym("pg")]
+                        ]
+                    ]
+                ],
+                [sym("ret"), [sym("if"), [sym("<"), sym("pg"), 0], 0, sym("pg")]]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_madvise_inward",
             [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
             sym("->"),
@@ -1351,30 +1385,7 @@ def xa_acr_rt_core_tc_pool_get():
                 [
                     sym("impl"),
                     [sym("apple"), [sym("set!"), sym("pg"), 16384]],
-                    [
-                        sym("portable"),
-                        [
-                            sym("progn"),
-                            [
-                                sym("set!"),
-                                sym("pg"),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("=="), sym("pg"), 0],
-                                [
-                                    sym("progn"),
-                                    [sym("set!"), sym("pg"), [sym("call"), "rt_acr_probe_pagesz"]],
-                                    [
-                                        sym("if"),
-                                        [sym("!="), sym("pg"), 0],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0, sym("pg")]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
+                    [sym("portable"), [sym("set!"), sym("pg"), [sym("call"), "rt_acr_pagesz"]]]
                 ],
                 [sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
                 [sym("ret")]
@@ -1409,14 +1420,7 @@ def xa_acr_rt_core_tc_pool_get():
                 [
                     sym("impl"),
                     [sym("apple"), [sym("set!"), sym("pg"), 16384]],
-                    [
-                        sym("portable"),
-                        [
-                            sym("set!"),
-                            sym("pg"),
-                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0]
-                        ]
-                    ]
+                    [sym("portable"), [sym("set!"), sym("pg"), [sym("call"), "rt_acr_pagesz"]]]
                 ],
                 [sym("if"), [sym("=="), sym("pg"), 0], [sym("ret")]],
                 [
