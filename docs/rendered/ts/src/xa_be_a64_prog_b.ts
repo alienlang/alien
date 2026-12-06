@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 117 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 120 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2026,10 +2026,10 @@ export function xaBeA64TrampClearErrOnto(libP: unknown, lseP: unknown, done: unk
 }
 
 /**
- * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
- * Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
+ * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
+ * with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
  */
-export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown): unknown {
+export function xaBeA64EmitCTrampCoreLse(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown, lseP: unknown): unknown {
   const m = xaListLen(params);
   const clsList = xaBeA64ClassifyArgs(params, tgtDesc, 0n);
   const gcBytes = xaBeA64AlignUp(al_wrap((al_wrap((m + 3n)) * 8n)), 16n);
@@ -2072,7 +2072,7 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
   const a7 = (() => {
     const __th_1 = a6;
     const __th_2 = xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1);
-    const __th_3 = xaBeA64TrampClearErrOnto(libP, ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null), (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
+    const __th_3 = xaBeA64TrampClearErrOnto(libP, lseP, (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
     const __th_4 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_3);
     const __th_5 = cons([sym("add-i"), 16n, 16n, 1n], __th_4);
     return xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_5);
@@ -2137,7 +2137,7 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
     const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, al_wrap((base + 400n)), 17n, __th_1);
     const __th_3 = cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
     const __th_4 = xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3);
-    const __th_5 = xaBeA64TrampClearErrOnto(libP, ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null), (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
+    const __th_5 = xaBeA64TrampClearErrOnto(libP, lseP, (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
     const __th_6 = xaBeA64EmitStoreOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_5);
     const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_6);
     const __th_8 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_7);
@@ -3131,13 +3131,31 @@ export function xaBeA64LeafSelftest(): unknown {
   return ("OK " + al_str(al_wrap((nm + na))));
 }
 
-/** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */
-export function xaBeA64EmitExportCTrampLblOpts(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown): unknown {
+/** Emit an AArch64 C-ABI entry trampoline using target-default LSE (Darwin/iOS-sim on, else LL/SC). */
+export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown): unknown {
+  const lseP = (
+    al_bool((!(tgtDesc === null))) &&
+    (al_equal(xaTgtOs(tgtDesc), "darwin") || al_equal(xaTgtOs(tgtDesc), "ios-sim"))
+  );
+  return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP);
+}
+
+/** Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle. */
+export function xaBeA64EmitExportCTrampLblOptsLse(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown, lseP: unknown): unknown {
   const cSym = xaFfiExpCSym(exportDecl);
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = xaFfiExpRet(exportDecl);
-  return xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc);
+  return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP);
+}
+
+/** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */
+export function xaBeA64EmitExportCTrampLblOpts(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown): unknown {
+  const lseP = (
+    al_bool((!(tgtDesc === null))) &&
+    (al_equal(xaTgtOs(tgtDesc), "darwin") || al_equal(xaTgtOs(tgtDesc), "ios-sim"))
+  );
+  return xaBeA64EmitExportCTrampLblOptsLse(exportDecl, libPfx, tgtDesc, alienFnLbl, libP, lseP);
 }
 
 /** Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode). */
@@ -3146,7 +3164,7 @@ export function xaBeA64EmitExportCTrampLbl(exportDecl: unknown, libPfx: unknown,
 }
 
 /** Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors. */
-export function xaBeA64EmitCallbackTrampsLoop(cbs: unknown, libP: unknown, tgtDesc: unknown, fnLblMap: unknown, acc: unknown): unknown {
+export function xaBeA64EmitCallbackTrampsLoop(cbs: unknown, libP: unknown, tgtDesc: unknown, fnLblMap: unknown, lseP: unknown, acc: unknown): unknown {
   if ((cbs === null)) {
     return reverse(acc);
   } else {
@@ -3158,14 +3176,23 @@ export function xaBeA64EmitCallbackTrampsLoop(cbs: unknown, libP: unknown, tgtDe
     const k = stringDowncase(al_str(afn));
     const hit = ((fnLblMap === null) ? null : xaSbGet(k, fnLblMap));
     const flbl = ((hit === null) ? xaBeA64FnLbl(k, fnLblMap) : head(tail(hit)));
-    const tir = xaBeA64EmitCTrampCore(cbLbl, flbl, params, retTy, libP, tgtDesc);
-    return xaBeA64EmitCallbackTrampsLoop(tail(cbs), libP, tgtDesc, fnLblMap, xaRevPrepend(tir, acc));
+    const tir = xaBeA64EmitCTrampCoreLse(cbLbl, flbl, params, retTy, libP, tgtDesc, lseP);
+    return xaBeA64EmitCallbackTrampsLoop(tail(cbs), libP, tgtDesc, fnLblMap, lseP, xaRevPrepend(tir, acc));
   }
+}
+
+/** Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle. */
+export function xaBeA64EmitCallbackTrampsLse(cbs: unknown, libP: unknown, tgtDesc: unknown, fnLblMap: unknown, lseP: unknown): unknown {
+  return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, null);
 }
 
 /** Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors. */
 export function xaBeA64EmitCallbackTramps(cbs: unknown, libP: unknown, tgtDesc: unknown, fnLblMap: unknown): unknown {
-  return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, null);
+  const lseP = (
+    al_bool((!(tgtDesc === null))) &&
+    (al_equal(xaTgtOs(tgtDesc), "darwin") || al_equal(xaTgtOs(tgtDesc), "ios-sim"))
+  );
+  return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, null);
 }
 
 /** Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly. */

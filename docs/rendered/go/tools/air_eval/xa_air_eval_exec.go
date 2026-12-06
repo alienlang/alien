@@ -1481,6 +1481,22 @@ func xaireEvalLFloat(op string, args XaaeAnyList, d0ty any) any {
 				alValues(true, xaireMkF64(func() any { if alTruthy(isF32) { return xaireF32Fma(a, b, c) }; return xaireF64Fma(a, b, c) }())),
 			),
 		)
+	case "l.fmsub":
+		return xaireReqMinArity(
+			3,
+			"l.fmsub",
+			args,
+			xaireOkStar(
+				(a(xaireReqF64(nth(0, args), op)))(
+					b(xaireReqF64(nth(1, args), op)),
+					c(xaireReqF64(nth(2, args), op)),
+				),
+				func() any {
+					nb := xaireF64NegBits(b)
+					return alValues(true, xaireMkF64(func() any { if alTruthy(isF32) { return xaireF32Fma(a, nb, c) }; return xaireF64Fma(a, nb, c) }()))
+				}(),
+			),
+		)
 	case "l.cvt.i64.f64":
 		return xaireReqMinArity(
 			1,

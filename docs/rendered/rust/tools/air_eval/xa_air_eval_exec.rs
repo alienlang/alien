@@ -1364,6 +1364,23 @@ pub fn xaire_eval_l_float(op: String, args: XaaeAnyList, d0ty: Val) -> Val {
                 )
             )
         }
+        "l.fmsub" => {
+            xaire_req_min_arity(
+                3,
+                "l.fmsub",
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(
+                        b(xaire_req_f64(nth(1, args), op)),
+                        c(xaire_req_f64(nth(2, args), op))
+                    ),
+                    {
+                        let nb = xaire_f64_neg_bits(b);
+                        (true, xaire_mk_f64((if al_truthy(&(is_f32)) { xaire_f32_fma(a, nb, c) } else { xaire_f64_fma(a, nb, c) })))
+                    }
+                )
+            )
+        }
         "l.cvt.i64.f64" => {
             xaire_req_min_arity(
                 1,

@@ -1241,6 +1241,7 @@ def xav_air_op_rows() -> list[Any]:
         ["l.fdiv", 2, 2, None],
         ["l.fsqrt", 1, 1, None],
         ["l.fma", 3, 3, None],
+        ["l.fmsub", 3, 3, None],
         ["l.fcmp", 2, 3, None],
         ["l.fence", 0, 1, None],
         ["l.fp.get", 0, 0, True],
@@ -2497,7 +2498,8 @@ def xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiSt
         al_equal(op, "l.fmul") or
         al_equal(op, "l.fdiv") or
         al_equal(op, "l.fsqrt") or
-        al_equal(op, "l.fma")):
+        al_equal(op, "l.fma") or
+        al_equal(op, "l.fmsub")):
         return al_or(
             xav_air_dst1_err(dsts, "float", op),
             lambda: xav_air_opnds_in_err(args, d0, val_ty, op, 0)

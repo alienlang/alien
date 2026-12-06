@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1002 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 1008 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1919,90 +1919,93 @@ pub fn xa_be_x64_inst_may_use_tmp_p(ins: Val) -> Val {
                                     (
                                         (op == "l.fma") ||
                                         (
-                                            (op == "l.fsqrt") ||
+                                            (op == "l.fmsub") ||
                                             (
-                                                (op == "l.fadd") ||
+                                                (op == "l.fsqrt") ||
                                                 (
-                                                    (op == "l.fsub") ||
+                                                    (op == "l.fadd") ||
                                                     (
-                                                        (op == "l.fmul") ||
+                                                        (op == "l.fsub") ||
                                                         (
-                                                            (op == "l.fdiv") ||
+                                                            (op == "l.fmul") ||
                                                             (
-                                                                (op == "l.fcmp") ||
+                                                                (op == "l.fdiv") ||
                                                                 (
-                                                                    (op == "l.cvt.i64.f64") ||
+                                                                    (op == "l.fcmp") ||
                                                                     (
-                                                                        (op == "l.cvt.f64.i64") ||
+                                                                        (op == "l.cvt.i64.f64") ||
                                                                         (
-                                                                            (op == "l.cvt.f32.f64") ||
+                                                                            (op == "l.cvt.f64.i64") ||
                                                                             (
-                                                                                (op == "l.cvt.f64.f32") ||
+                                                                                (op == "l.cvt.f32.f64") ||
                                                                                 (
-                                                                                    (op == "l.add.ovf") ||
+                                                                                    (op == "l.cvt.f64.f32") ||
                                                                                     (
-                                                                                        (op == "l.sub.ovf") ||
+                                                                                        (op == "l.add.ovf") ||
                                                                                         (
-                                                                                            (op == "l.mul.ovf") ||
+                                                                                            (op == "l.sub.ovf") ||
                                                                                             (
-                                                                                                (op == "l.add.c") ||
+                                                                                                (op == "l.mul.ovf") ||
                                                                                                 (
-                                                                                                    (op == "l.sub.c") ||
+                                                                                                    (op == "l.add.c") ||
                                                                                                     (
-                                                                                                        (op == "l.load") ||
+                                                                                                        (op == "l.sub.c") ||
                                                                                                         (
-                                                                                                            (op == "l.load.imm") ||
+                                                                                                            (op == "l.load") ||
                                                                                                             (
-                                                                                                                (op == "l.load.vol") ||
+                                                                                                                (op == "l.load.imm") ||
                                                                                                                 (
-                                                                                                                    (op == "l.load.acq") ||
+                                                                                                                    (op == "l.load.vol") ||
                                                                                                                     (
-                                                                                                                        (op == "l.load.sc") ||
+                                                                                                                        (op == "l.load.acq") ||
                                                                                                                         (
-                                                                                                                            (op == "l.loadx") ||
+                                                                                                                            (op == "l.load.sc") ||
                                                                                                                             (
-                                                                                                                                (op == "l.store") ||
+                                                                                                                                (op == "l.loadx") ||
                                                                                                                                 (
-                                                                                                                                    (op == "l.store.rel") ||
+                                                                                                                                    (op == "l.store") ||
                                                                                                                                     (
-                                                                                                                                        (op == "l.store.sc") ||
+                                                                                                                                        (op == "l.store.rel") ||
                                                                                                                                         (
-                                                                                                                                            (op == "l.storex") ||
+                                                                                                                                            (op == "l.store.sc") ||
                                                                                                                                             (
-                                                                                                                                                (op == "l.tc.load") ||
+                                                                                                                                                (op == "l.storex") ||
                                                                                                                                                 (
-                                                                                                                                                    (op == "l.tc.store") ||
+                                                                                                                                                    (op == "l.tc.load") ||
                                                                                                                                                     (
-                                                                                                                                                        (op == "v.load") ||
+                                                                                                                                                        (op == "l.tc.store") ||
                                                                                                                                                         (
-                                                                                                                                                            (op == "v.store") ||
+                                                                                                                                                            (op == "v.load") ||
                                                                                                                                                             (
-                                                                                                                                                                (op == "v.add") ||
+                                                                                                                                                                (op == "v.store") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (op == "v.mul") ||
+                                                                                                                                                                    (op == "v.add") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (op == "v.fma") ||
+                                                                                                                                                                        (op == "v.mul") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (op == "v.cmpeq") ||
+                                                                                                                                                                            (op == "v.fma") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (op == "v.movemask") ||
+                                                                                                                                                                                (op == "v.cmpeq") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (op == "v.broadcast") ||
+                                                                                                                                                                                    (op == "v.movemask") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (op == "v.reduce") ||
+                                                                                                                                                                                        (op == "v.broadcast") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (op == "l.eq") ||
+                                                                                                                                                                                            (op == "v.reduce") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (op == "l.ne") ||
+                                                                                                                                                                                                (op == "l.eq") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (op == "l.lt") ||
+                                                                                                                                                                                                    (op == "l.ne") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (op == "l.le") ||
+                                                                                                                                                                                                        (op == "l.lt") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (op == "l.gt") ||
+                                                                                                                                                                                                            (op == "l.le") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (op == "l.ge") ||
-                                                                                                                                                                                                                ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+                                                                                                                                                                                                                (op == "l.gt") ||
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (op == "l.ge") ||
+                                                                                                                                                                                                                    ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge"))))
+                                                                                                                                                                                                                )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
@@ -8758,9 +8761,10 @@ pub fn xa_be_x64_op_xmm_reg(op: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
     }
 }
 
-/// Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
-pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Emit the SSE2 fallback for `l.fma` (`neg-b-p = nil`, `c + a*b`) or `l.fmsub` (`neg-b-p = t`, `c - a*b`).
+pub fn xa_be_x64_emit_soft_fma_ex(simd16_p: Val, neg_b_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let f32_p = (ety == "f32");
+    let add_op = (if al_truthy(&(neg_b_p)) { 87 } else { 86 });
     let dx = xa_be_x64_op_xmm_id(d0_xloc);
     let r_d = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(None) });
     let bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr);
@@ -8785,12 +8789,12 @@ pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val,
         let __th_3 = xa_be_x64_emit(vec![116, t2, t2], __th_2);
         let __th_4 = xa_be_x64_emit(vec![116, r_d, r_d], __th_3);
         let __th_5 = xa_be_x64_emit(vec![88, t1, t2], __th_4);
-        let __th_6 = xa_be_x64_emit(vec![86, r_d, t1], __th_5);
+        let __th_6 = xa_be_x64_emit(vec![add_op, r_d, t1], __th_5);
         xa_be_x64_emit(vec![117, r_d, r_d], __th_6)
     } } else { (if (!al_truthy(&(simd16_p))) { {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_emit(vec![88, t1, t2], __th_1);
-        xa_be_x64_emit(vec![86, r_d, t1], __th_2)
+        xa_be_x64_emit(vec![add_op, r_d, t1], __th_2)
     } } else { {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_emit(vec![100, t1, t2], __th_1);
@@ -8809,9 +8813,26 @@ pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val,
     }
 }
 
-/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
-/// Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
-pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
+pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_soft_fma_ex(simd16_p, None, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
+/// Flip the IEEE-754 sign bit of scalar XMM `rb` (bit 31 for f32, bit 63 for f64) using r11 and saved r10.
+// local
+fn xa_be_x64_neg_xmm_sign(rb: Val, ety: Val, tmp3: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![3, 5, tmp3, 10], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![80, 11, rb], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![4, 10, 1], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![34, 10, (if (ety == "f32") { 31 } else { 63 })], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![27, 11, 10], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![79, rb, 11], __th_6);
+    xa_be_x64_emit(vec![2, 10, 5, tmp3], __th_7)
+}
+
+/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for `l.fma` (`neg-b-p = nil`) or `l.fmsub` (`neg-b-p = t`).
+pub fn xa_be_x64_emit_hw_fma_ex(packed_p: Val, neg_b_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let dx = xa_be_x64_op_xmm_id(dst);
     let ax = xa_be_x64_op_xmm_reg(op_a, loc_map, vmap, fr);
     let bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr);
@@ -8820,12 +8841,21 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     let forbid = vec![rd, ax, bx, cx];
     let save_a = ((ax < 0) || ((ax == rd) && (!(cx == rd))));
     let ra = (if al_truthy(&(save_a)) { xa_be_x64_pick_xmm_temp(forbid) } else { ax });
-    let same_ab = (if al_truthy(&(save_a)) { (op_a == op_b) } else { None });
-    let save_b = ((!al_truthy(&(same_ab))) && ((bx < 0) || ((bx == rd) && (!(cx == rd)))));
+    let same_ab = if (!al_truthy(&(neg_b_p))) {
+        (if al_truthy(&(save_a)) { (op_a == op_b) } else { None })
+    } else {
+        None
+    };
+    let save_b = if al_truthy(&(neg_b_p)) {
+        neg_b_p
+    } else {
+        ((!al_truthy(&(same_ab))) && ((bx < 0) || ((bx == rd) && (!(cx == rd)))))
+    };
     let rb = (if al_truthy(&(same_ab)) { ra } else { (if al_truthy(&(save_b)) { xa_be_x64_pick_xmm_temp(cons(ra, forbid)) } else { bx }) });
     let tmp0 = xa_be_x64_fr_tmp0(fr);
     let tmp1 = xa_be_x64_fr_tmp1(fr);
     let tmp2 = xa_be_x64_fr_tmp2(fr);
+    let tmp3 = xa_be_x64_fr_tmp3(fr);
     let s0 = (if (dx < 0) { xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, rd), st) } else { st });
     let s1 = if al_truthy(&(save_a)) {
         {
@@ -8845,9 +8875,10 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     } else {
         s1
     };
+    let s2b = (if al_truthy(&(neg_b_p)) { xa_be_x64_neg_xmm_sign(rb, ety, tmp3, s2) } else { s2 });
     let opc = (if al_truthy(&(packed_p)) { (if (ety == "f32") { 125 } else { 110 }) } else { (if (ety == "f32") { 162 } else { 161 }) });
     let s3 = {
-        let __th_1 = s2;
+        let __th_1 = s2b;
         let __th_2 = xa_be_x64_load_op_xmm_typed(op_c, ety, rd, loc_map, vmap, fr, data_map, __th_1);
         xa_be_x64_emit(vec![opc, rd, ra, rb], __th_2)
     };
@@ -8870,8 +8901,13 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     }
 }
 
-/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
-pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_hw_fma_ex(packed_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
+/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path (`neg-b-p` for `l.fmsub`).
+pub fn xa_be_x64_emit_hw_fma_core_ex(simd16_p: Val, neg_b_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let ls = xa_be_x64_new_lbl(".Lfmasf_", st);
     let ld = xa_be_x64_new_lbl(".Lfmadn_", tail(ls));
     let s0 = {
@@ -8879,16 +8915,21 @@ pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, 
         let __th_2 = xa_be_x64_emit(vec![16, 11, "rt_has_avx2_fma"], __th_1);
         let __th_3 = xa_be_x64_emit(vec![28, 11, 11], __th_2);
         let __th_4 = xa_be_x64_emit(vec![5, "e", head(ls)], __th_3);
-        let __th_5 = xa_be_x64_emit_hw_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4);
+        let __th_5 = xa_be_x64_emit_hw_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4);
         xa_be_x64_emit(vec![0, head(ld)], __th_5)
     };
     let s1 = vec![vec![vec![0, head(ls)]], None, nth(2, s0)];
     let s2 = if (al_truthy(&(simd16_p)) && (ety == "f32")) {
         xa_be_x64_emit_v_lane_op("v.fma", dst, vec![sym("vec"), sym("f32"), 4], op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     } else {
-        xa_be_x64_emit_soft_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
+        xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     };
     vec![nth(0, s0), xa_append_fast(cons(vec![7, head(ld)], nth(0, s2)), nth(1, s0)), nth(2, s2)]
+}
+
+/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
+pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_hw_fma_core_ex(simd16_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 }
 
 /// Lower v.fma using runtime-checked FMA3 for (vec f64 2) and (vec f32 4), or lane emulation for other vector types.
@@ -10716,8 +10757,12 @@ fn xa_be_x64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Vec<Val>, st: 
                     } else {
                         s5
                     }
-                } else if (opstr == "l.fma") {
-                    xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+                } else if ((opstr == "l.fma") || (opstr == "l.fmsub")) {
+                    if (opstr == "l.fmsub") {
+                        xa_be_x64_emit_fmsub(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+                    } else {
+                        xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+                    }
                 } else if (opstr == "l.fcmp") {
                     xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
                 } else if (opstr == "l.fence") {
@@ -11241,6 +11286,12 @@ pub fn xa_be_x64_sys_num(sname: Val) -> Val {
 pub fn xa_be_x64_emit_fma(dst_xloc: Val, d0_ty: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let ety = (if (d0_ty.to_string() == "f32") { "f32" } else { "f64" });
     xa_be_x64_emit_hw_fma_core(None, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
+/// Exact hardware fused multiply-subtract (`c - a*b` via sign-flipped `b` + FMA3) + clean scalar SSE2 fallback.
+pub fn xa_be_x64_emit_fmsub(dst_xloc: Val, d0_ty: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let ety = (if (d0_ty.to_string() == "f32") { "f32" } else { "f64" });
+    xa_be_x64_emit_hw_fma_core_ex(None, true, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 }
 
 /// Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge; 32-byte vector
@@ -13927,12 +13978,16 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
                         xa_be_x64_lower_blk_insts(insts, al_wrap((i + head(sam))), n, bstart, air_fn, ctx, tail(sam))
                     } else {
                         let ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))));
-                        let st1 = if ((c0 == 108) && (c2 == 102) && (opstr == "l.fma")) {
+                        let st1 = if ((c0 == 108) && (c2 == 102) && ((opstr == "l.fma") || (opstr == "l.fmsub"))) {
                             {
                                 let args = xa_air_inst_args(ins);
                                 let d0 = head(xa_air_inst_dsts(ins));
                                 let d0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4));
-                                xa_be_x64_emit_fma(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                if (opstr == "l.fmsub") {
+                                    xa_be_x64_emit_fmsub(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                } else {
+                                    xa_be_x64_emit_fma(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                }
                             }
                         } else {
                             xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0, c2)
@@ -25907,6 +25962,27 @@ pub fn xa_be_x64_nogc_fixture_cli() -> Val {
     let obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None);
     xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj));
     0
+}
+
+/// Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+pub fn xa_be_x64_emit_air_raw_elf(forms: Val) -> Val {
+    let pr = xa_air_parse_mod(head(forms));
+    let cr = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true)
+    } else {
+        xa_air_err(concat("parse: ", tail(pr).to_string()))
+    };
+    if al_truthy(&(xa_air_err_p(cr))) {
+        panic!("{}", concat("xa-be-x64-emit-air-raw-elf: ", tail(cr).to_string()));
+    } else {
+        let drv = xa_norm_insts(head(tail(forms)));
+        let dat = xa_append_fast(
+            xa_norm_insts(nth(2, forms)),
+            xa_norm_insts(reverse(xa_cmod_xcmdata(nth(1, tail(cr)))))
+        );
+        let code = xa_append_fast(drv, xa_norm_insts(xa_obj_flatten_irs_rev(nth(0, tail(cr)), None)));
+        xa_emit_elf_packed(code, dat, 0)
+    }
 }
 
 /// Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
