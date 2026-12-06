@@ -4,11 +4,13 @@
 ;;; Run from the repository root: build/alien-run tests/crypto/ct_taint_test.aln (or execute it directly).
 ;;; Positive cases extract the real constant-time functions verbatim from lib/ (bytes-ct-eq, the whole
 ;;; exp.crypto_scalar25519 module, ct-diff-mask and ct-select-bytes) plus a mask-select ct-select, and require
-;;; PASS at both Level A (AIR-L) and Level B (x86-64 MIR) at -O1 and -O2. Negative cases require a clean FAIL with
-;;; the expected diagnostic for secret branches, secret table lookups, secret division, secret variable shifts,
-;;; secret allocation lengths, store/reload aliasing, early-exit compares, and (on synthetic post-RA MIR and
-;;; AIR-L dumps) secret spill-reload-then-branch, secret indirect call/jump, sbb carry into an address,
-;;; cmp/setcc/jcc, idiv, cl shifts, unaudited runtime calls and unmodeled opcodes, with cmov/adc positives.
+;;; PASS at both Level A (AIR-L) and Level B (post-RA MIR) at -O1 and -O2 on x86-64 and on AArch64. Negative cases
+;;; require the same clean FAIL diagnostics on both targets for secret branches, secret table lookups, secret
+;;; division, secret variable shifts, secret allocation lengths, store/reload aliasing and early-exit compares;
+;;; synthetic post-RA x86-64 and AArch64 MIR and AIR-L dumps cover spill-reload-then-branch, indirect transfers,
+;;; flag consumers, divisions, variable shifts, TCB stores, jump tables, unaudited runtime calls and unmodeled
+;;; opcodes. Live audits bundle lib/exp/crypto_mlkem_ntt, crypto_mldsa_ntt, crypto_aes_ct and x509_crypto with
+;;; their imports and check their hot CT functions on both targets, pinning the constructs that still fail closed.
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>"; a missing tool prints [SKIP] and exits 0.
 
 (import exp.sh :as sh)
@@ -138,13 +140,25 @@
     (list "bsf-keeps-flags" "(10 7 0) (78 0 6) (5 \"l\" 1) (0 1) (21)" "jcc l on secret RFLAGS")
     (list "imul-rri-keeps-flags" "(10 7 0) (77 0 6 3) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "imul-rr-keeps-flags" "(10 7 0) (37 6 6) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
-    (list "shl2-keeps-flags" "(10 7 0) (34 6 2) (5 \"l\" 1) (0 1) (21)" "jcc l on secret RFLAGS")))
+    (list "shl2-keeps-flags" "(10 7 0) (34 6 2) (5 \"l\" 1) (0 1) (21)" "jcc l on secret RFLAGS")
+    (list "setcc-movzx-public" "(1 1 7) (37 1 7) (10 6 5) (140 \"e\" 1) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)" nil)
+    (list "setcc-movzx-secret" "(10 7 5) (140 \"e\" 1) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "setcc-stale-movzx" "(1 1 7) (37 1 7) (10 6 5) (140 \"e\" 1) (1 1 7) (141 1) (28 1 1) (5 \"e\" 1) (0 1) (21)"
+          "jcc e on secret RFLAGS")))
 
 ;; Raw multi-function MIR dumps checked with spec xfn_t:0: (name dump-text expected-substring-or-nil-for-PASS).
 (def- raw-mir-cases () -> list
   (list
     (list "callee-unk-store-caller-frame" (callee-store-dump "7") "jcc e on secret RFLAGS")
-    (list "callee-unk-store-public" (callee-store-dump "3") nil)))
+    (list "callee-unk-store-public" (callee-store-dump "3") nil)
+    (list "jtbl-named-labels-public" (jtbl-dump "6") nil)
+    (list "jtbl-named-labels-secret" (jtbl-dump "7") "secret index register in memory operand")))
+
+;; x86-64 jump table through named local labels (as emitted for const-table switches), indexed by register r.
+(def- jtbl-dump ((r str)) -> str
+  (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((0 \"xfn_t\") (10 " r " 1) (5 \"a\" 9) (15 11 \"xjtbl_1\") "
+       "(44 11 11 " r ") (60 11) (0 \"xjta_b_1\") (21) (0 \"xjta_b_2\") (21) (0 9) (21)) "
+       "((\"xjtbl_1\" \"xjta_b_1\" \"xjta_b_2\")))))\n"))
 
 ;; xfn_t passes &[rbp-8] to xfn_u, which realigns it (losing the exact offset) and stores register r through it;
 ;; xfn_t then reloads [rbp-8] and branches on it.
@@ -193,6 +207,147 @@
           "(air-module m (func f ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (p1 i64) (l.sub (i 0) s)) (= (p2 i64) (l.sub (i 0) p1)) (= (r val) (call.rt (sym rt_b_str) p2)) (ret r))))"
           "non-CT-summarized function rt_b_str")))
 
+;; Synthetic post-RA AArch64 MIR dump of one function xfn_t with the given instruction text and jump-table manifest.
+(def- a64-dump-jt ((insts str) (jtbls str)) -> str
+  (cat "(xa-air-a64-mir-dump \"a64\" nil nil ((\"xfn_t\" 0 0 nil ((lbl \"xfn_t\") " insts ") " jtbls ")))\n"))
+
+;; Synthetic post-RA AArch64 MIR dump of one function xfn_t without jump tables.
+(def- a64-dump ((insts str)) -> str (a64-dump-jt insts "nil"))
+
+;; Synthetic AArch64 MIR cases (spec xfn_t:0, so x0 is the secret): (name instruction-text expected-or-nil-for-PASS).
+;; The first block mirrors the x86-64 cases above (same sinks, same PASS/FAIL verdicts).
+(def- a64-mir-cases () -> list
+  (list
+    (list "a64-secret-bcond" "(cmp-i 0 5) (bcond \"gt\" 1) (lbl 1) (ret)" "b.gt on secret NZCV flags (secret branch)")
+    (list "a64-secret-cbz" "(cbz 0 1) (lbl 1) (ret)" "cbz on secret register x0 (secret branch)")
+    (list "a64-secret-tbnz" "(tbnz 0 3 1) (lbl 1) (ret)" "tbnz on secret register x0 (secret branch)")
+    (list "a64-public-cbz" "(cbz 1 1) (lbl 1) (ret)" nil)
+    (list "a64-cset-cbnz" "(cmp-i 0 0) (cset 1 \"eq\") (cbnz 1 1) (lbl 1) (ret)" "cbnz on secret register x1")
+    (list "a64-secret-table-load" "(adr-lbl 1 \"xraw_tbl\") (ldr-rb 2 1 0 0) (ret)" "secret index register in memory operand")
+    (list "a64-secret-base-load" "(ldur-x 1 0 0) (ret)" "secret base address register in memory operand")
+    (list "a64-secret-sdiv" "(movz 1 7 0) (sdiv 2 1 0) (ret)" "secret operand to variable-latency sdiv")
+    (list "a64-secret-udiv" "(movz 1 7 0) (udiv 2 0 1) (ret)" "secret operand to variable-latency udiv")
+    (list "a64-secret-lslv" "(movz 1 1 0) (lslv 2 1 0) (ret)" "secret variable shift count in lslv")
+    (list "a64-public-lslv" "(movz 1 3 0) (lslv 2 0 1) (ret)" nil)
+    (list "a64-csel-select" "(movz 1 1 0) (movz 2 2 0) (cmp-i 0 0) (csel 3 1 2 \"eq\") (csinc 4 1 2 \"ne\") (ret)" nil)
+    (list "a64-masked-alu"
+          "(sbfm 1 0 63 63) (eor-r 2 3 4) (and-r 2 2 1) (eor-r 2 2 4) (add-r 2 2 0) (sub-r-lsl 2 2 0 3) (mul 3 2 0) (madd 3 2 0 3) (smulh 4 2 0) (umulh 5 2 0) (orr-r-lsl 6 2 0 3) (ubfm 7 0 61 60) (and-bm 8 0 61 60) (eor-bm0 9 0 0 7) (ror-i64 10 0 13) (clz 11 0) (rev 12 0) (cmp-r 0 1) (cset 13 \"ne\") (csinv 14 1 2 \"lt\") (csneg 15 1 2 \"ge\") (ret)"
+          nil)
+    (list "a64-fixnum-identity" "(sbfm 1 0 3 63) (ubfm 2 1 61 60) (cmp-r-asr 1 2 3) (bcond \"ne\" 1) (lbl 1) (ret)" nil)
+    (list "a64-tst-carry-undecided" "(movz 1 0 0) (tst-r 1 0) (bcond \"cs\" 1) (lbl 1) (ret)" "b.cs on secret NZCV flags")
+    (list "a64-tst-zero-decided" "(movz 1 0 0) (tst-r 1 0) (bcond \"ne\" 1) (lbl 1) (ret)" nil)
+    (list "a64-spill-reload-branch"
+          "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 0 29 -8) (movz 0 0 0) (ldur-x 1 29 -8) (cbz 1 1) (lbl 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"
+          "cbz on secret register x1 (secret branch)")
+    (list "a64-stack-public-reload"
+          "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 2 29 -8) (stur-x 0 29 -16) (ldur-x 1 29 -8) (cbz 1 1) (lbl 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"
+          nil)
+    (list "a64-pair-distinct-values"
+          "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stp-off 0 1 29 -2) (ldp-off 2 3 29 -2) (cmp-r 2 3) (bcond \"eq\" 1) (lbl 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)"
+          "b.eq on secret NZCV flags")
+    (list "a64-caller-frame-store" "(stur-x 0 31 8) (ret)" "store into the caller frame")
+    (list "a64-ret-unbalanced" "(sub-i 31 31 16) (ret)" "ret with unbalanced or untracked stack")
+    (list "a64-secret-br" "(br 0)" "indirect br on secret target register")
+    (list "a64-public-blr" "(movz 1 0 0) (blr 1) (ret)" "indirect blr (unaudited control transfer")
+    (list "a64-unaudited-rt-call" "(bl \"rt_b_str\") (ret)" "unaudited runtime helper rt_b_str")
+    (list "a64-secret-tcb-store" "(str-x 0 28 40) (ret)" "secret store into the thread control block")
+    (list "a64-public-tcb-roundtrip" "(str-x 31 28 224) (ldr-x 1 28 224) (cbz 1 1) (lbl 1) (ret)" nil)
+    (list "a64-secret-fp" "(fmov-dx 1 0) (fadd-d 2 1 1) (ret)" "secret operand to floating-point MIR opcode fadd-d")
+    (list "a64-unmodeled-atomic" "(movz 1 0 0) (casal-x 2 0 1) (ret)" "unmodeled AArch64 MIR opcode casal-x")
+    (list "a64-unmodeled-system" "(mrs-cntvct 1) (ret)" "unmodeled AArch64 MIR opcode mrs-cntvct")))
+
+;; Raw AArch64 MIR dumps checked with spec xfn_t:1 (x1 is the secret): (name dump-text expected-or-nil-for-PASS).
+(def- a64-raw-cases () -> list
+  (let ((body (lambda ((ix str)) -> str
+                (cat "(cmp-i " ix " 1) (bcond \"hi\" 9) (adr-lbl 16 \"xjtbl_1\") (ldr-rx 16 16 " ix " 1) (br 16) "
+                     "(lbl \"xjtb_a\") (movz 0 1 0) (ret) (lbl \"xjtb_b\") (movz 0 2 0) (ret) (lbl 9) (ret)")))
+        (jt "((\"xjtbl_1\" \"xjtb_a\" \"xjtb_b\"))"))
+    (list
+      (list "a64-jtbl-public-index" (a64-dump-jt (funcall body "0") jt) nil)
+      (list "a64-jtbl-secret-index" (a64-dump-jt (funcall body "1") jt) "secret index register in memory operand")
+      (list "a64-br-without-jtbl" (a64-dump (funcall body "0")) "indirect br without audited jump table"))))
+
+;; Concatenate library sources (relative to repo) so a fixture can import them without a library path.
+(def- bundle ((repo str) (paths (list str))) -> str (!fs-ro)
+  (if (null paths) "" (cat (read-file (cat repo "/" (car paths))) "\n" (bundle repo (cdr paths)))))
+
+;; Post-quantum and AES audit fixture: ML-KEM / ML-DSA NTT arithmetic, the bitsliced AES circuit and probes that
+;; build secret polynomials and round keys from secret bytes (public indices, fixnum-range secret contents).
+(def- pq-fixture ((repo str)) -> str (!fs-ro)
+  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln"
+                          "lib/exp/crypto_mldsa_ntt.aln" "lib/exp/crypto_aes_ct.aln"))
+       "(import exp.crypto_mlkem_ntt :as kn)\n(import exp.crypto_mldsa_ntt :as dn)\n(import exp.crypto_aes_ct :as aes)\n"
+       "(def- poly-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
+       "  (if (fx>= i 256) v (poly-from s (fx+ i 1) (put v i (byte s (fxand i 31))))))\n"
+       "(def- ks-from ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
+       "  (if (fx>= i 88) v (ks-from s (fx+ i 1) (put v i (byte s (fxand i 15))))))\n"
+       "(def- kem-ntt-probe ((s str)) -> i64 (at (kn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
+       "(def- kem-invntt-probe ((s str)) -> i64 (at (kn/invntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
+       "(def- dsa-ntt-probe ((s str)) -> i64 (at (dn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
+       "(def- aes-block-probe ((k str) (blk str)) -> str (aes/aes-ct-encrypt-block (ks-from k 0 (i64-vec-make 88 0)) blk))\n"
+       "(def xa-cli-main () !io\n"
+       "  (let ((key \"0123456789abcdef\"))\n"
+       "    (progn (print (kn/barrett-reduce 12345)) (print (kn/montgomery-reduce 12345)) (print (kn/fqmul 17 19))\n"
+       "           (print (kn/compress-d 1234 10)) (print (kn/decompress-d 123 10)) (print (kem-ntt-probe key))\n"
+       "           (print (kem-invntt-probe key)) (print (dn/montgomery-reduce 12345)) (print (dn/reduce32 12345))\n"
+       "           (print (dn/caddq -5)) (print (dn/freeze 77)) (print (dn/high-bits 12345 95232)) (print (dn/low-bits 12345 95232))\n"
+       "           (print (dn/parts-hi (dn/decompose 12345 95232))) (print (dn/make-hint 1 2 95232)) (print (dn/use-hint 1 12345 95232))\n"
+       "           (print (dsa-ntt-probe key)) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (aes/aes128-ct-block key key)) 0)))\n"))
+
+;; P-256 audit fixture: exp.x509_crypto with its import closure and a driver reaching the CT field/scalar code.
+(def- x509-fixture ((repo str)) -> str (!fs-ro)
+  (cat (bundle repo (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln"
+                          "lib/exp/crypto_scalar25519.aln" "lib/exp/crypto.aln" "lib/exp/x509_crypto.aln"))
+       "(import exp.x509_crypto :as xc)\n"
+       "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
+
+;; ML-KEM / ML-DSA / AES hot functions that must PASS both levels on both targets.
+(def- pq-pass-specs () -> (list str)
+  (list "barrett-reduce:0x" "exp.crypto_mlkem_ntt/montgomery-reduce:0x" "fqmul:0x,1x" "compress-d:0x" "decompress-d:0x"
+        "kem-ntt-probe:0s" "kem-invntt-probe:0s" "exp.crypto_mldsa_ntt/montgomery-reduce:0x" "reduce32:0x" "caddq:0x"
+        "freeze:0x" "high-bits:0x" "low-bits:0x" "make-hint:0x,1x" "use-hint:0x,1x" "dsa-ntt-probe:0s"
+        "aes-ct-sub-word:0x" "shift-rows:0" "rot-r1:0" "rot-r2:0" "mix-out:0x,1x,2x,3x" "gather:1,2,3,4" "spread:0"
+        "word-of:1,2,3,4,5"))
+
+;; Audit findings that still fail closed on both targets: (spec needle). ML-DSA decompose builds its Parts result
+;; through an unaudited rt_alloc (and, unoptimized, a tag dispatch rt_val_to_raw_i64 on the secret fields); the
+;; bitsliced AES rounds pass their 8 secret planes (11 arguments, 8 return values) through thread-control-block
+;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove.
+(def- pq-findings () -> list
+  (list (list "decompose:0x" "unaudited runtime helper rt_alloc")
+        (list "aes-block-probe:0s,1s" "secret store into the thread control block")
+        (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
+
+;; P-256 scalar CT primitives that must PASS both levels on both targets.
+(def- x509-pass-specs () -> (list str)
+  (list "exp.x509_crypto/ct-sel:0x,1x,2x" "exp.x509_crypto/borrow52:0x" "mul52-lo:0x,1x" "mul52-hi:0x,1x"
+        "exp.x509_crypto/ct-eq-mask:0x,1x"))
+
+;; P-256 findings: the Fe256 limb constructors allocate through an unaudited rt_alloc (Level B fails closed).
+(def- x509-findings () -> list
+  (list (list "fe256-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "unaudited runtime helper rt_alloc")
+        (list "scn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "unaudited runtime helper rt_alloc")))
+
+;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
+;; at -O1 and -O2: (pair fails count).
+(def- check-audit ((ivf str) (comp str) (path str) (src str) (pass (list str)) (finds list) (a64-p bool))
+  -> (pair (list str) i64) (!fs !exec)
+  (let* ((_w (write-file path src))
+         (r (run-verify ivf (ct-args (append pass (map-firsts finds)) (arch-args a64-p (list "--compiler" comp "--file" path)))))
+         (out (car r))
+         (tg (arch-tags a64-p))
+         (f0 (if (fx= (cdr r) (if (null finds) 0 1)) nil (list (cat path " (" (car tg) "): unexpected verifier exit " (str (cdr r))))))
+         (f1 (fold-specs out pass (car tg) (fold-specs out pass (nth 1 tg) f0)))
+         (f2 (fold-neg out finds (car tg) (fold-neg out finds (nth 1 tg) f1))))
+    (cons f2 (fx+ 1 (fx* 2 (fx+ (len pass) (len finds)))))))
+
+;; All live crypto audits on one target: (pair fails count).
+(def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
+  (let ((a (check-audit ivf comp (cat dir "/ct_pq.aln") (pq-fixture repo) (pq-pass-specs) (pq-findings) a64-p))
+        (b (check-audit ivf comp (cat dir "/ct_x509.aln") (x509-fixture repo) (x509-pass-specs) (x509-findings) a64-p)))
+    (cons (append (car a) (car b)) (fx+ (cdr a) (cdr b)))))
+
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
 ;; its indented detail lines, or "" when absent.
 (def- report-of ((out str) (tag str) (spec str)) -> str
@@ -230,18 +385,27 @@
   (let ((r (sh/exec-cmd (cons ivf args) "")))
     (cons (cat (at r 1) (at r 2)) (at r 0))))
 
-;; Positive real-function checks at -O1 and -O2: (pair fails count).
-(def- check-real ((ivf str) (comp str) (dir str) (repo str)) -> (pair (list str) i64) (!fs !exec)
+;; Report tags of a --file run: O1/O2 on x86-64, a64-O1/a64-O2 on AArch64.
+(def- arch-tags ((a64-p bool)) -> (list str)
+  (if a64-p (list "a64-O1" "a64-O2") (list "O1" "O2")))
+
+;; Verifier arguments selecting the Level B target of a --file run.
+(def- arch-args ((a64-p bool) (base (list str))) -> (list str)
+  (if a64-p (append (list "--arch" "aarch64") base) base))
+
+;; Positive real-function checks at -O1 and -O2 on one target: (pair fails count).
+(def- check-real ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((path (cat dir "/ct_real.aln"))
          (_w (write-file path (real-fixture repo)))
          (specs (list "bytes-ct-eq:0s,1s" "ed-reduce64-ct:0s" "ed-scalar-muladd-ct:0s,1s,2s" "ed-scalar-lt-l-ct:0s"
                       "ct-diff-mask:0s,1s" "ct-select-bytes:0x,1s,2s" "ct-select:0,1,2"))
-         (args (ct-args specs (list "--compiler" comp "--file" path "--ct-declassify" "bytes-ct-eq-loop"
-                                        "--ct-declassify" "ed-scalar-lt-l-ct")))
+         (args (ct-args specs (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "bytes-ct-eq-loop"
+                                                      "--ct-declassify" "ed-scalar-lt-l-ct"))))
          (r (run-verify ivf args))
          (out (car r))
-         (f0 (if (fx= (cdr r) 0) nil (list (cat "real CT functions: verifier exit " (str (cdr r)) "\n" out))))
-         (f1 (fold-specs out specs "O1" (fold-specs out specs "O2" f0))))
+         (tg (arch-tags a64-p))
+         (f0 (if (fx= (cdr r) 0) nil (list (cat "real CT functions (" (car tg) "): verifier exit " (str (cdr r)) "\n" out))))
+         (f1 (fold-specs out specs (car tg) (fold-specs out specs (nth 1 tg) f0))))
     (cons f1 (fx+ 1 (fx* 2 (len specs))))))
 
 ;; Append "--ct-check spec" pairs for every spec to the base argument list.
@@ -252,18 +416,19 @@
 (def- fold-specs ((out str) (specs (list str)) (tag str) (fails (list str))) -> (list str)
   (if (null specs) fails (fold-specs out (cdr specs) tag (want-pass out tag (car specs) (car specs) fails))))
 
-;; Negative source checks at -O1 and -O2: (pair fails count).
-(def- check-neg ((ivf str) (comp str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+;; Negative source checks at -O1 and -O2 on one target: (pair fails count).
+(def- check-neg ((ivf str) (comp str) (dir str) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((path (cat dir "/ct_neg.aln"))
          (_w (write-file path (neg-fixture)))
          (cases (list (list "leak-branch:0" "secret branch") (list "leak-table:1" "secret table lookup")
                       (list "leak-div:0" "variable-latency") (list "leak-shift:0" "secret variable shift count")
                       (list "leak-len:0" "secret capacity") (list "leak-alias:0" "secret table lookup")
                       (list "leak-early-eq:0s,1s" "secret branch")))
-         (r (run-verify ivf (ct-args (map-firsts cases) (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq"))))
+         (r (run-verify ivf (ct-args (map-firsts cases) (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "leak-early-eq")))))
          (out (car r))
-         (f0 (if (fx= (cdr r) 1) nil (list (cat "negative fixture: expected exit 1, got " (str (cdr r))))))
-         (f1 (fold-neg out cases "O1" (fold-neg out cases "O2" f0))))
+         (tg (arch-tags a64-p))
+         (f0 (if (fx= (cdr r) 1) nil (list (cat "negative fixture (" (car tg) "): expected exit 1, got " (str (cdr r))))))
+         (f1 (fold-neg out cases (car tg) (fold-neg out cases (nth 1 tg) f0))))
     (cons f1 (fx+ 1 (fx* 2 (len cases))))))
 
 ;; First elements of a list of lists.
@@ -277,20 +442,24 @@
     (let ((c (car cases)))
       (fold-neg out (cdr cases) tag (want-fail out tag (nth 0 c) (nth 1 c) (nth 0 c) fails)))))
 
+;; Dump text of a synthetic case body: wrapped as one x86-64 ("x64") or AArch64 ("a64") MIR function, else verbatim.
+(def- synth-text ((kind str) (body str)) -> str
+  (cond ((equal kind "x64") (mir-dump body)) ((equal kind "a64") (a64-dump body)) (t body)))
+
 ;; Synthetic dump checks (MIR or AIR-L): write each case, run --air-file, and check PASS/FAIL: (pair fails count).
-(def- check-synth ((ivf str) (dir str) (cases list) (spec str) (mir-p bool) (fails (list str)) (n i64)) -> (pair (list str) i64) (!fs !exec)
+(def- check-synth ((ivf str) (dir str) (cases list) (spec str) (kind str) (fails (list str)) (n i64)) -> (pair (list str) i64) (!fs !exec)
   (if (null cases)
     (cons fails n)
     (let* ((c (car cases))
            (path (cat dir "/" (nth 0 c) ".airdump"))
-           (_w (write-file path (if mir-p (mir-dump (nth 1 c)) (nth 1 c))))
+           (_w (write-file path (synth-text kind (nth 1 c))))
            (r (run-verify ivf (list "--air-file" path "--ct-check" spec)))
            (want (nth 2 c))
            (f2 (cond
                  ((null want) (if (fx= (cdr r) 0) (want-pass (car r) "dump" spec (nth 0 c) fails) (cons (cat (nth 0 c) " expected exit 0") fails)))
                  ((fx= (cdr r) 1) (want-fail (car r) "dump" spec want (nth 0 c) fails))
                  (t (cons (cat (nth 0 c) " expected exit 1, got " (str (cdr r))) fails)))))
-      (check-synth ivf dir (cdr cases) spec mir-p f2 (fx+ n 1)))))
+      (check-synth ivf dir (cdr cases) spec kind f2 (fx+ n 1)))))
 
 ;; CLI usage checks: malformed specs and a missing input are rejected with a nonzero exit: (pair fails count).
 (def- check-cli ((ivf str)) -> (pair (list str) i64) !exec
@@ -298,12 +467,16 @@
          (r2 (run-verify ivf (list "--ct-check" "f:0q" "--air-file" "/nonexistent.airdump")))
          (r3 (run-verify ivf (list "--ct-check" "f:0")))
          (r4 (run-verify ivf (list "--ct-level" "c")))
+         (r5 (run-verify ivf (list "--target" "riscv64-linux")))
+         (r6 (run-verify ivf (list "--target" "aarch64-linux" "--ct-check" "f:0")))
          (f (->> nil
               (cli-chk (and (not (fx= (cdr r1) 0)) (s/contains (car r1) "CT-CHECK FAIL")) "missing dump is reported")
               (cli-chk (not (fx= (cdr r2) 0)) "bad index suffix is rejected")
               (cli-chk (and (not (fx= (cdr r3) 0)) (s/contains (car r3) "requires --file")) "--ct-check needs an input")
-              (cli-chk (not (fx= (cdr r4) 0)) "bad --ct-level is rejected"))))
-    (cons f 4)))
+              (cli-chk (not (fx= (cdr r4) 0)) "bad --ct-level is rejected")
+              (cli-chk (and (not (fx= (cdr r5) 0)) (s/contains (car r5) "invalid --target")) "bad --target is rejected")
+              (cli-chk (and (not (fx= (cdr r6) 0)) (s/contains (car r6) "requires --file")) "--target aarch64-linux is accepted"))))
+    (cons f 6)))
 
 ;; Fail-closed level checks: a requested level absent from the dump, or a dump with no level, exits 1: (pair fails count).
 (def- check-levels ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
@@ -334,17 +507,22 @@
 (def- run-all ((repo str) (ivf str) (comp str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (sh/with-temp-dir "ct_taint"
     (lambda ((dir str)) -> (pair (list str) i64)
-      (let* ((a (check-real ivf comp dir repo))
-             (b (check-neg ivf comp dir))
-             (m (check-synth ivf dir (mir-cases) "xfn_t:0" t nil 0))
-             (l0 (check-synth ivf dir (air-cases) "f:0" nil nil 0))
-             (ls (check-synth ivf dir (air-str-cases) "f:0s" nil nil 0))
-             (r (check-synth ivf dir (raw-mir-cases) "xfn_t:0" nil nil 0))
-             (l (cons (append (car l0) (append (car ls) (car r))) (fx+ (cdr l0) (fx+ (cdr ls) (cdr r)))))
-             (u (check-cli ivf))
-             (v (check-levels ivf dir)))
-        (cons (append (car a) (append (car b) (append (car m) (append (car l) (append (car u) (car v))))))
-              (fx+ (cdr a) (fx+ (cdr b) (fx+ (cdr m) (fx+ (cdr l) (fx+ (cdr u) (cdr v)))))))))))
+      (sum-groups
+        (list (check-real ivf comp dir repo nil) (check-real ivf comp dir repo t)
+              (check-neg ivf comp dir nil) (check-neg ivf comp dir t)
+              (check-synth ivf dir (mir-cases) "xfn_t:0" "x64" nil 0)
+              (check-synth ivf dir (a64-mir-cases) "xfn_t:0" "a64" nil 0)
+              (check-synth ivf dir (air-cases) "f:0" "raw" nil 0)
+              (check-synth ivf dir (air-str-cases) "f:0s" "raw" nil 0)
+              (check-synth ivf dir (raw-mir-cases) "xfn_t:0" "raw" nil 0)
+              (check-synth ivf dir (a64-raw-cases) "xfn_t:1" "raw" nil 0)
+              (check-audits ivf comp dir repo nil) (check-audits ivf comp dir repo t)
+              (check-cli ivf) (check-levels ivf dir))
+        nil 0))))
+
+;; Sum a list of (pair fails count) group results.
+(def- sum-groups ((gs list) (fails (list str)) (n i64)) -> (pair (list str) i64)
+  (if (null gs) (cons fails n) (sum-groups (cdr gs) (append fails (car (car gs))) (fx+ n (cdr (car gs))))))
 
 ;; Entry point: preflight the verifier and compiler, then run all groups from the repository root.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)

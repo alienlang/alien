@@ -661,7 +661,7 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_fbip_strbuf_push_u16") or
         al_equal(name, "rt_fbip_strbuf_push_byte")):
         return "sbpush"
-    elif al_equal(name, "rt_b_strbuf_to_str"):
+    elif (al_equal(name, "rt_b_strbuf_to_str") or al_equal(name, "rt_fbip_strbuf_to_str")):
         return "sbstr"
     elif (al_equal(name, "rt_w1d_vec_writable") or
         al_equal(name, "rt_w1d_strbuf_writable") or
@@ -672,6 +672,7 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_prim_oob") or
         al_equal(name, "rt_b_error") or
         al_equal(name, "rt_sb_stack_err") or
+        al_equal(name, "rt_div_zero") or
         al_truthy(xav_str_starts_with_p(name, "rt_err_"))):
         return "abort"
     else:
@@ -737,7 +738,11 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_pub(c, a0, ("buffer pointer passed to " + name), where)
         ms, mfx = xct_rg_read_loop(c1, xct_base_ids(a0), 8, None, True)
         cs, cfx = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, True)
-        return (xct_rg_put(c1, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        return (xct_rg_put((
+            xct_viol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+            if al_truthy(ms)
+            else c1
+        ), site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
 
 # Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 # Helpers without a summary fail closed when any input (or anything it points to) is secret.
@@ -1921,9 +1926,11 @@ def xct_get_parsed(c: XaiCfgMap, name: str):
         pf = xct_parse_func(c.get("fns").get(name))
         return (map_put(c, "pfs", map_put(c.get("pfs"), name, pf)), pf)
 
-# Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+# Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+# once a function has many contexts, bounding recursion: the widened values range over a finite set.
 def xct_widen(v):
-    return xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v))
+    p = xct_po(v)
+    return xct_with_po(xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v)), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
 
 # Serialize an argument list into a context key suffix.
 def xct_ser_list(avs: list[Any]) -> str:
