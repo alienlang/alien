@@ -207,10 +207,29 @@
     (and (fx= (o/solution-iterations (unwrap (o/lbfgs-minimize large-gradient x 8 1e201 1))) 0)
       (res/err-p (o/lbfgs-minimize nonfinite-gradient x 8 1e201 1)))))
 
+;; Generates deterministic data for larger-k k-means separation-skip parity checks.
+(def- synth-km ((v !f64-vec) (i i64) (size i64) (st i64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((ns (fxmod (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (synth-km (f64-vec-set v i (f64/ (f64 ns) 2147483648.0)) (fx+ i 1) size ns))))
+
+;; Compares two packed label vectors lane by lane.
+(def- same-ints? ((x i32-vec) (y i32-vec) (i i64)) -> bool
+  (or (fx= i (i32-vec-len x))
+    (and (fx= (i32-vec-ref x i) (i32-vec-ref y i)) (same-ints? x y (fx+ i 1)))))
+
+;; Verifies k-means Hamerly + separation-skip labels match fresh kmeans-predict at larger k.
+(def- kmeans-large-k? () -> bool
+  (let* ((rows 320) (dim 4) (x (synth-km (f64-vec-make (fx* rows dim) 0.0) 0 (fx* rows dim) 17))
+         (m (unwrap (km/kmeans-fit-fixed x rows dim 64 10 42 nil)))
+         (p (unwrap (km/kmeans-predict m x rows nil))))
+    (and (fx= (km/kmeans-iterations m) 10)
+         (same-ints? (km/kmeans-labels m) p 0))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
-  (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 16) (kd-edges))) (error "KD tree"))
-    ((not (kmeans)) (error "k-means++")) ((not (gbdt nil)) (error "GBDT regression"))
+  (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
+    ((not (and (kmeans) (kmeans-large-k?))) (error "k-means++")) ((not (gbdt nil)) (error "GBDT regression"))
     ((not (gbdt t)) (error "GBDT classification")) ((not (rejects)) (error "invalid inputs"))
     ((not (tied-histograms?)) (error "tied histogram gains"))
     ((not (settled-fit?)) (error "fixed-budget Lloyd fit"))
