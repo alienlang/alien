@@ -1154,7 +1154,7 @@
                 (xa-be-a64-emit-store-off wk t0 base-reg disp th)
                 (xa-be-a64-emit-load-off 'x t0 29 tmp1 17))))))))))
 
-;; Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+;; Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 (def xa-be-a64-emit-store (args atom-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args))

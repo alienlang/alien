@@ -1914,7 +1914,7 @@
     ((l.hp.get l.hp.set l.hl.get l.hl.set l.fp.get l.sym.addr l.alloca l.icache.flush l.fence l.spin-hint
       l.sys)
      (xaire-exec-l-rt inst st))
-    ((l.alloc l.alloc.fill l.tag l.addr l.load l.load.imm l.load.vol l.store l.loadx l.storex
+    ((l.alloc l.alloc.fill l.tag l.addr l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex
       l.store.wb l.memcpy l.memset l.tc.load l.tc.store l.load.acq l.load.sc l.store.rel
       l.store.sc l.cas l.xchg l.xadd)
      (xaire-eval-l-mem inst st))

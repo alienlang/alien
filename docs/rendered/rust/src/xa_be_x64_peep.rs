@@ -1261,7 +1261,8 @@ fn xa_be_x64_peep_feeds_fx_guard_p(d: i64, xs: Val, fuel: i64) -> Val {
             (op == 8) ||
             (op == 9) ||
             (op == 21) ||
-            (op == 75)) {
+            (op == 75) ||
+            (op == 186)) {
             None
         } else if al_truthy(&(xa_be_x64_peep_overwrites_gpr_p(ins, d))) {
             None

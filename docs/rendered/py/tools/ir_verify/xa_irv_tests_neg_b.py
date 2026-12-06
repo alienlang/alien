@@ -1442,7 +1442,7 @@ def xav_air_neg_group_23() -> list[Any]:
             [3, 2, 16, 4],
             [3, 2, 24, 0],
             [71, 208, 2],
-            [9, "rt_error"],
+            [9, "rt_type_err"],
             [1, 4, 5],
             [19, 5],
             [21],
@@ -1477,7 +1477,7 @@ def xav_air_neg_group_23() -> list[Any]:
             [15, 0, 12],
             [3, 2, 24, 0],
             [71, 208, 2],
-            [9, "rt_error"],
+            [9, "rt_type_err"],
             [1, 4, 5],
             [19, 5],
             [21],
@@ -1723,6 +1723,7 @@ def xav_air_neg_group_23() -> list[Any]:
             [19, 5],
             [21],
             [0, 12],
+            [4, 6, 7],
             [9, "rt_b_cons"],
             [2, 3, 5, -16],
             [2, 14, 5, -24],
@@ -2418,7 +2419,7 @@ def xav_air_neg_group_25() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 7, 1094795585], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 12], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[0, 12], [4, 6, 7], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r34-h2-tail-mv-raw",
@@ -2494,6 +2495,7 @@ def xav_air_neg_group_25() -> list[Any]:
                 [4, 7, 1094795585],
                 [9, "rt_unwind_return"],
                 [0, 12],
+                [4, 6, 7],
                 [3, 5, -40, 0],
                 [9, "rt_b_cons"],
                 [9, "rt_type_err"]
@@ -2656,7 +2658,7 @@ def xav_air_neg_group_26() -> list[Any]:
             [
                 [4, 1, 1094795585],
                 [3, 5, -48, 1],
-                [9, "rt_b_error"],
+                [9, "rt_type_err"],
                 [0, 12],
                 [2, 0, 5, -48],
                 [3, 5, -40, 0],
@@ -2778,8 +2780,9 @@ def xav_air_neg_group_26() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [
                 [142, 5, -8, 4],
-                [9, "rt_b_error"],
+                [9, "rt_type_err"],
                 [0, 12],
+                [4, 6, 7],
                 [9, "rt_b_cons"],
                 [3, 5, -48, 0],
                 [9, "rt_b_cons"],
@@ -2871,7 +2874,7 @@ def xav_air_neg_group_26() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 1, 1094795585], [3, 5, -16, 1], [5, "o", "rt_fx_ovf"]],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         xav_amir_neg(
             "air-mir-neg-r34-h4-ctop32-null-record",
@@ -2973,7 +2976,7 @@ def xav_air_neg_group_27() -> list[Any]:
             [18, 5],
             [1, 5, 4],
             [20, 0],
-            [15, 0, 12],
+            [15, 11, 12],
             [1, 4, 5],
             [19, 5],
             [21],
@@ -3044,7 +3047,7 @@ def xav_air_neg_group_27() -> list[Any]:
             xav_amir_catch_exit_seq(),
             [[1, 8, 5], [4, 6, 7], [0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 12], [3, 8, 8, 6], [9, "rt_type_err"]]
+            [[0, 12], [4, 8, 7], [4, 6, 7], [3, 8, 8, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-tcb-overwrite",
@@ -3057,7 +3060,7 @@ def xav_air_neg_group_27() -> list[Any]:
             xav_amir_catch_exit_seq(),
             [[70, 8, 0], [4, 6, 7], [0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 12], [3, 8, 0, 6], [9, "rt_type_err"]]
+            [[0, 12], [4, 8, 7], [4, 6, 7], [3, 8, 0, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-stale-rslots",
@@ -3081,7 +3084,7 @@ def xav_air_neg_group_27() -> list[Any]:
             xav_amir_catch_exit_seq(),
             [[4, 1, 1094795585], [3, 5, -48, 1], [0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 12], [2, 0, 5, -48], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[0, 12], [4, 6, 7], [2, 0, 5, -48], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-rc-nslots",
@@ -3107,7 +3110,7 @@ def xav_air_neg_group_27() -> list[Any]:
             xav_amir_catch_exit_seq(),
             [[142, 5, -8, 4], [4, 1, 1094795585], [3, 5, -48, 1], [0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 12], [2, 0, 5, -48], [3, 5, -16, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[0, 12], [4, 6, 7], [2, 0, 5, -48], [3, 5, -16, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-nested-wrong-handler",
@@ -3120,7 +3123,16 @@ def xav_air_neg_group_27() -> list[Any]:
             xav_amir_catch_enter_seq(13, 14, 15),
             [[4, 2, 7], [1, 8, 5], [4, 6, 7], [0, 20]],
             xav_amir_catch_ret_tail_seq(2),
-            [[0, 13], [4, 8, 7], [9, "rt_type_err"], [0, 12], [3, 8, 8, 6], [9, "rt_type_err"]]
+            [
+                [0, 13],
+                [4, 8, 7],
+                [9, "rt_type_err"],
+                [0, 12],
+                [4, 8, 7],
+                [4, 6, 7],
+                [3, 8, 8, 6],
+                [9, "rt_type_err"]
+            ]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h1-pop-add-rsp",
@@ -3434,7 +3446,7 @@ def xav_air_neg_group_28() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 6, 7], [1, 7, 5], [15, 11, "rt_unwind_return"], [59, 11]],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [3, 0, 8, 6], [9, "rt_type_err"]]
+            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h3-callr-unwind-tcb",
@@ -3445,7 +3457,7 @@ def xav_air_neg_group_28() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 6, 7], [70, 7, 0], [15, 11, "rt_unwind_return"], [59, 11]],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [3, 0, 0, 6], [9, "rt_type_err"]]
+            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 0, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r35-h3-callr-unwind-raw",
@@ -3466,7 +3478,7 @@ def xav_air_neg_group_28() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 7, 1094795585], [15, 11, "rt_unwind_return"], [59, 11]],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         cons(
             "air-mir-neg-r35-h3-jmpr-unwind-rbp",
@@ -3525,7 +3537,7 @@ def xav_air_neg_group_28() -> list[Any]:
                                 xav_amir_catch_enter_seq(12, 9, 11),
                                 [[9, "xfn_r35_445b"]],
                                 xav_amir_catch_exit_seq(),
-                                [[1, 4, 5], [19, 5], [21], [0, 12], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+                                [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
                             ],
                             None
                         )
@@ -3569,7 +3581,7 @@ def xav_air_neg_group_28() -> list[Any]:
                                 xav_amir_catch_enter_seq(12, 9, 11),
                                 [[9, "xfn_r35_446b"]],
                                 xav_amir_catch_exit_seq(),
-                                [[1, 4, 5], [19, 5], [21], [0, 12], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+                                [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
                             ],
                             None
                         )
@@ -3604,7 +3616,7 @@ def xav_air_neg_group_28() -> list[Any]:
             xav_amir_catch_enter_seq(12, 9, 11),
             [[4, 6, 7], [1, 7, 5], [15, 11, ".Lm4b_ur_noar"], [59, 11]],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [3, 0, 8, 6], [9, "rt_type_err"]]
+            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg(
             "air-mir-neg-r35-h3-call-sb-longjmp",
@@ -3783,6 +3795,7 @@ def xav_air_neg_group_29() -> list[Any]:
                 [4, 7, 7],
                 [9, "rt_unwind_return"],
                 [0, 12],
+                [4, 6, 7],
                 [9, "rt_b_cons"],
                 [9, "rt_type_err"]
             ]
@@ -3951,6 +3964,7 @@ def xav_air_neg_group_29() -> list[Any]:
             [19, 5],
             [21],
             [0, 12],
+            [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
             [4, 0, 1094795585],
@@ -4126,6 +4140,7 @@ def xav_air_neg_group_29() -> list[Any]:
             [19, 5],
             [21],
             [0, 12],
+            [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
             [9, "rt_type_err"]
@@ -4872,7 +4887,7 @@ def xav_air_neg_group_31() -> list[Any]:
                 [0, 20]
             ],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
+            [[4, 0, 7], [1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg_segs(
             "air-mir-neg-r30-h1-cprev-p56-retaddr",
@@ -4930,7 +4945,17 @@ def xav_air_neg_group_31() -> list[Any]:
                 [0, 20]
             ],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [3, 5, -16, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, 12],
+                [4, 6, 7],
+                [3, 5, -16, 0],
+                [9, "rt_b_cons"],
+                [9, "rt_type_err"]
+            ]
         ),
         xav_amir_neg_jtbl(
             "air-mir-neg-r30-h2-jtbl-rrip-deliver",
@@ -5027,6 +5052,9 @@ def xav_air_neg_group_31() -> list[Any]:
             [3, 0, 8, 6],
             [9, "rt_type_err"],
             [0, 12],
+            [4, 1, 7],
+            [4, 2, 7],
+            [4, 9, 7],
             [1, 11, 0],
             [1, 0, 5],
             [59, 11],
@@ -5042,10 +5070,15 @@ def xav_air_neg_group_31() -> list[Any]:
             [[15, 7, 13], [13, 7, 7], [5, "ne", 20], [7, "rt_unwind_return"], [0, 20]],
             xav_amir_catch_exit_seq(),
             [
+                [4, 0, 7],
                 [1, 4, 5],
                 [19, 5],
                 [21],
                 [0, 12],
+                [4, 1, 7],
+                [4, 2, 7],
+                [4, 7, 7],
+                [4, 9, 7],
                 [1, 11, 0],
                 [1, 0, 5],
                 [59, 11],
@@ -5087,10 +5120,15 @@ def xav_air_neg_group_31() -> list[Any]:
             ],
             xav_amir_catch_exit_seq(),
             [
+                [4, 0, 7],
                 [1, 4, 5],
                 [19, 5],
                 [21],
                 [0, 12],
+                [4, 1, 7],
+                [4, 2, 7],
+                [4, 7, 7],
+                [4, 9, 7],
                 [1, 11, 0],
                 [1, 0, 5],
                 [59, 11],
@@ -5146,6 +5184,7 @@ def xav_air_neg_group_31() -> list[Any]:
             [4, 6, 7],
             [9, "rt_type_err"],
             [0, 12],
+            [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
             [9, "rt_type_err"]
@@ -5944,7 +5983,7 @@ def xav_air_neg_group_33() -> list[Any]:
                 [0, 20]
             ],
             xav_amir_catch_exit_seq(),
-            [[1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
+            [[4, 0, 7], [1, 4, 5], [19, 5], [21], [0, 12], [4, 6, 7], [3, 0, 8, 6], [9, "rt_type_err"]]
         ),
         xav_amir_neg(
             "air-mir-neg-r31-h2-rrip-entry-root",
@@ -6366,6 +6405,7 @@ def xav_air_neg_group_34() -> list[Any]:
             ],
             xav_amir_catch_exit_seq(),
             [
+                [4, 0, 7],
                 [1, 4, 5],
                 [19, 5],
                 [21],
@@ -8531,6 +8571,36 @@ def xav_air_neg_group_38() -> list[Any]:
             [20, 1515870755],
             [12, 4, 24],
             [9, "rt_err_type"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-3",
+            "xfn_s2_684",
+            0,
+            True,
+            [0, "xfn_s2_684"],
+            [1, 0, 7],
+            [186, 3],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-float",
+            "xfn_s2_685",
+            0,
+            True,
+            [0, "xfn_s2_685"],
+            [1, 0, 7],
+            [186, 1.5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-extra-arg",
+            "xfn_s2_686",
+            0,
+            True,
+            [0, "xfn_s2_686"],
+            [1, 0, 7],
+            [186, 1, 2],
+            [21]
         )
     ]
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1288,7 +1288,7 @@ export function xaBeX64LoadI16Safe(dstXloc: unknown, baseReg: unknown, disp: unk
   }
 }
 
-/** Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol) */
+/** Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc) */
 export function xaBeX64LoadI16Atomic(dstXloc: unknown, opBase: unknown, opOff: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const dg = xaBeX64OpGprId(dstXloc);
   const needSaveRcx = al_bool((!(dg === 1n)));
@@ -1421,6 +1421,37 @@ export function xaBeX64EmitScFence(fr: unknown, st: unknown): unknown {
   const __th_1 = st;
   const __th_2 = xaBeX64Emit([4n, 11n, 0n], __th_1);
   return xaBeX64Emit([73n, 5n, xaBeX64FrTmp2(fr), 11n], __th_2);
+}
+
+/**
+ * Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+ * preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+ */
+export function xaBeX64EmitFence(ins: unknown, args: unknown, fr: unknown, st: unknown): unknown {
+  const ioOrd = xaAirVIoFenceOrd(args, xaAirInstAttrs(ins));
+  if (al_equal(ioOrd, "io-acq")) {
+    return xaBeX64Emit([186n, 0n], st);
+  } else if (al_equal(ioOrd, "io-rel")) {
+    return xaBeX64Emit([186n, 1n], st);
+  } else if (al_equal(ioOrd, "io-seq")) {
+    return xaBeX64Emit([186n, 2n], st);
+  } else {
+    const ord = (() => {
+      const h = xaAirVGetAttr(xaAirInstAttrs(ins), "ord");
+      if ((h === null)) {
+        return "sc";
+      } else {
+        return al_str(tail(h));
+      }
+    })();
+    if ((al_equal(ord, "sc") || al_equal(ord, "acqrel"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([4n, 11n, 0n], __th_1);
+      return xaBeX64Emit([73n, 5n, xaBeX64FrTmp2(fr), 11n], __th_2);
+    } else {
+      return st;
+    }
+  }
 }
 
 /**
@@ -1567,7 +1598,7 @@ export function xaBeX64StoreToMem(ty: unknown, baseReg: unknown, disp: unknown, 
   }
 }
 
-/** Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp. */
+/** Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp. */
 export function xaBeX64EmitStore(args: unknown, scP: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
   const rem = (al_truthy(hasTy) ? tail(args) : args);

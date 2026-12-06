@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1072,7 +1072,7 @@ func xavAirCheckBlkDomInsts(insts []any, bid int64, idx int64, domB XaiIntSet, d
 		return nil
 	} else {
 		ins := alHead(insts)
-		uvs := xavAirOpndsVarsLoop(nth(2, ins), nil)
+		uvs := func() any { if alEqual(nth(1, ins), "l.fence") { return nil }; return xavAirOpndsVarsLoop(nth(2, ins), nil) }()
 		e1 := xavAirCheckUsesList(uvs, bid, idx, domB, defBlk, defPos, fnName, bname)
 		if (!(e1 == nil)) {
 			return e1
@@ -1606,6 +1606,7 @@ func xavAirOpRows() []any {
 		[]any{"l.store.wb", 3, 4, nil},
 		[]any{"l.store.rel", 4, 4, nil},
 		[]any{"l.store.sc", 4, 4, nil},
+		[]any{"l.store.vol", 4, 4, nil},
 		[]any{"l.sub", 2, 2, nil},
 		[]any{"l.sub.ovf", 2, 2, nil},
 		[]any{"l.sub.c", 2, 2, nil},
@@ -2389,8 +2390,9 @@ func xavAirType0OpP(op string) bool {
 	return (alEqual(op, "l.load") ||
 		alEqual(op, "l.load.imm") ||
 		alEqual(op, "l.load.vol") ||
-		alEqual(op, "l.store") ||
 		alEqual(op, "l.loadx") ||
+		alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
 		alEqual(op, "l.storex") ||
 		alEqual(op, "l.load.acq") ||
 		alEqual(op, "l.load.sc") ||
@@ -2418,6 +2420,7 @@ func xavAirMemLoadOpP(op string) bool {
 func xavAirMemBaseOpP(op string) bool {
 	return (alTruthy(xavAirMemLoadOpP(op)) ||
 		alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
 		alEqual(op, "l.storex") ||
 		alEqual(op, "l.store.wb") ||
 		alEqual(op, "l.store.rel") ||
@@ -2562,7 +2565,10 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 		} else {
 			return nil
 		}
-	} else if (alEqual(op, "l.store") || alEqual(op, "l.store.rel") || alEqual(op, "l.store.sc")) {
+	} else if (alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
+		alEqual(op, "l.store.rel") ||
+		alEqual(op, "l.store.sc")) {
 		return alOr(
 			xavAirNoDstErr(dsts, op),
 			func() any {
@@ -3575,12 +3581,17 @@ func xavAirCheckInstTypes(ins any, env []any, pfx string) *string {
 				xavAirDstsValidErr(dsts, op),
 				func() any {
 					return alOr(
-						xavAirOpTypingErr(dsts, op, args, valTy, alAt(env, 1), alAt(env, 6)),
+						func() any { if (pairp(cls) || alEqual(op, "l.fence")) { return xavAirFenceOrderErr(op, args, xavAirOrderClauses(cls, nil)) }; return nil }(),
 						func() any {
 							return alOr(
-								xavAirPtrOpndsErr(op, args, args, valTy, 0),
+								xavAirOpTypingErr(dsts, op, args, valTy, alAt(env, 1), alAt(env, 6)),
 								func() any {
-									return func() any { if (alTruthy(xavAirHasPtrDstP(dsts)) && (!(alTruthy(xavAirPtrDstOkP(op, ffiI2pP))))) { return alCat(op, " cannot define a ptr destination") }; return nil }()
+									return alOr(
+										xavAirPtrOpndsErr(op, args, args, valTy, 0),
+										func() any {
+											return func() any { if (alTruthy(xavAirHasPtrDstP(dsts)) && (!(alTruthy(xavAirPtrDstOkP(op, ffiI2pP))))) { return alCat(op, " cannot define a ptr destination") }; return nil }()
+										},
+									)
 								},
 							)
 						},
@@ -3681,6 +3692,76 @@ func xavAirClauseAttr(cls any, key string) struct{ Head bool; Tail any } {
 	}
 }
 
+// Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates.
+// local
+func xavAirOrderClauses(cls any, acc any) []any {
+	if (!pairp(cls)) {
+		return acc
+	} else {
+		c := alHead(cls)
+		hd := func() any { if pairp(c) { return xavAirId(alHead(c)) }; return nil }()
+		k := func() any { if (alEqual(hd, "attr") && pairp(alTail(c))) { return xavAirId(nth(1, c)) }; return nil }()
+		if (alEqual(hd, "ord") && pairp(alTail(c)) && (alTail(alTail(c)) == nil)) {
+			return xavAirOrderClauses(alTail(cls), alCons(nth(1, c), acc))
+		} else if ((alEqual(k, "ord") || alEqual(k, "ordering")) &&
+			pairp(alTail(alTail(c))) &&
+			(alTail(alTail(alTail(c))) == nil)) {
+			return xavAirOrderClauses(alTail(cls), alCons(nth(2, c), acc))
+		} else if (alEqual(hd, "ord") || alEqual(k, "ord") || alEqual(k, "ordering")) {
+			return xavAirOrderClauses(alTail(cls), alCons(nil, acc))
+		} else {
+			return xavAirOrderClauses(alTail(cls), acc)
+		}
+	}
+}
+
+// Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops.
+// local
+func xavAirFenceOrderErr(op string, args any, orders []any) *string {
+	fenceP := alEqual(op, "l.fence")
+	raw := func() any {
+		if pairp(orders) {
+			return alHead(orders)
+		} else if (alTruthy(fenceP) && pairp(args)) {
+			return alHead(args)
+		} else {
+			return nil
+		}
+	}()
+	ord := func() any {
+		if (alTruthy(fenceP) &&
+			(orders == nil) &&
+			pairp(raw) &&
+			pairp(alTail(raw)) &&
+			(alTail(alTail(raw)) == nil) &&
+			alTruthy(member(xavAirId(alHead(raw)), []any{"sym", "str"}))) {
+			return xavAirId(nth(1, raw))
+		} else {
+			return xavAirId(raw)
+		}
+	}()
+	ioP := member(ord, []any{"io-acq", "io-rel", "io-seq"})
+	if (pairp(orders) && (pairp(alTail(orders)) || (alTruthy(fenceP) && pairp(args)))) {
+		return "multiple ordering clauses"
+	} else if alTruthy(fenceP) {
+		if (alTruthy(ioP) || alTruthy(member(ord, []any{"acq", "rel", "acqrel", "sc"}))) {
+			return nil
+		} else {
+			return "invalid or missing l.fence ordering"
+		}
+	} else if alTruthy(ioP) {
+		return "I/O ordering is only valid on l.fence"
+	} else if (pairp(orders) &&
+		(!(alTruthy(member(
+			op,
+			[]any{"l.load.acq", "l.load.sc", "l.store.rel", "l.store.sc", "l.cas", "l.xchg", "l.xadd"},
+		))))) {
+		return "ordering attributes are only valid on atomic ops and l.fence"
+	} else {
+		return nil
+	}
+}
+
 // Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
 // function, rt_call_clo(_vec), or an rt_b_* builtin.
 func xavAirRtReturnsValP(cn *string, sigm map[string]any) bool {
@@ -3766,6 +3847,8 @@ func xavAirCheckTermTypes(term any, env []any, pfx string) *string {
 	e := func() any {
 		if (info == nil) {
 			return alCat("unknown AIR terminator '", op, "'")
+		} else if (pairp(nth(3, term)) && pairp(xavAirOrderClauses(nth(3, term), nil))) {
+			return "ordering attributes are not valid on terminators"
 		} else if ((nargs < alAt(info, 0)) || ((alAt(info, 1) >= 0) && (nargs > alAt(info, 1)))) {
 			return alCat("AIR terminator '", op, "' arity mismatch (got ", alStr(nargs), " operands)")
 		} else if alEqual(op, "br") {

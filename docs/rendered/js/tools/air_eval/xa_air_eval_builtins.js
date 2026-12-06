@@ -4089,6 +4089,7 @@ function xaireExecInst(inst, st) {
     case sym("l.load.imm"):
     case sym("l.load.vol"):
     case sym("l.store"):
+    case sym("l.store.vol"):
     case sym("l.loadx"):
     case sym("l.storex"):
     case sym("l.store.wb"):

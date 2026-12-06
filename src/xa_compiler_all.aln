@@ -268,6 +268,7 @@
            ((equal op "div-r") 65)
            ((equal op "divsd-xx") 89)
            (t (xa-op-id-bad op))))
+       (102 (if (equal op "fence") 186 (xa-op-id-bad op)))
        (105
          (cond
            ((equal op "imul-rr") 37)
@@ -1503,6 +1504,7 @@
                 ((and (fx= op1 3) (fx= (car (cdr prev)) 5) (fx= (car (cdr (cdr ins))) 5) (fx= (car (cdr (cdr prev))) (car (cdr (cdr (cdr ins))))))
                  (xa-peep-o2-fold-storeload (car (cdr (cdr (cdr prev)))) (car (cdr ins)) acc rem))
                 ((and (fx= op1 2)
+                   (fx= (car (cdr (cdr ins))) 5)
                    (fx= (car (cdr prev)) (car (cdr ins)))
                    (fx= (car (cdr (cdr prev))) (car (cdr (cdr ins))))
                    (fx= (car (cdr (cdr (cdr prev)))) (car (cdr (cdr (cdr ins)))))
@@ -1889,7 +1891,7 @@
 ;; Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 (def xa-gcd-regpos (op)
   (case op
-    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150) nil)
+    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150 186) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) '(1 2))
     ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 141 177 178)
      '(1))
@@ -2622,6 +2624,8 @@
     (178 (xa-cat3 "  wrgsbase " (xa-reg-name (nth 1 ins)) "\n"))
     (180 (xa-cat5 "  movdqu " (xa-xmm-name (nth 1 ins)) ", xmmword ptr [rip + " (xa-gas-lbl (nth 2 ins)) "]\n"))
     (181 (xa-gas-xx "  pcmpgtb " (nth 1 ins) (nth 2 ins)))
+    (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
+           (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
     (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
@@ -2800,7 +2804,7 @@
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
     (103 2)
-    ((104 105) 3)
+    ((104 105 186) 3)
     ((106 111 121 126 127 134) (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     ((107 122 128) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     ((108 109 110 113 123 124 125 129 130 131 132 133 161 162) 5)
@@ -3115,7 +3119,19 @@
     (178 (xa-enc-gsbase-raw 3 (nth 1 ins) acc))
     (180 (xa-enc-movdqu-xrip-raw (nth 1 ins) (nth 2 ins) vaddr lbls acc))
     (181 (xa-enc-xx-raw 102 100 (nth 1 ins) (nth 2 ins) acc))
+    (184 (error "xa-enc-inst-raw: op 184 is reserved/unsupported"))
+    (185 (error "xa-enc-inst-raw: op 185 is reserved/unsupported"))
+    (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
+
+;; Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
+;; Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+(def xa-enc-fence-raw (k acc)
+  (cond
+    ((fx= k 0) (cons (xa-pk3 15 174 232) acc))
+    ((fx= k 1) (cons (xa-pk3 15 174 248) acc))
+    ((fx= k 2) (cons (xa-pk3 15 174 240) acc))
+    (t (error (cat "xa-enc-fence-raw: invalid fence kind (expected 0=lfence, 1=sfence, 2=mfence): " (str k))))))
 
 ;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 (def xa-enc-inst-raw (ins vaddr lbls acc)
@@ -12470,13 +12486,18 @@
       (equal name "oom")
       (equal name "user")))
 
-;; Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
+;; Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
+(def xa-air-io-ord-p (name) -> bool
+  (or (equal name "io-acq") (equal name "io-rel") (equal name "io-seq")))
+
+;; Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 (def xa-air-ord-valid-p (name) -> bool
   (or (equal name "rlx")
       (equal name "acq")
       (equal name "rel")
       (equal name "acqrel")
-      (equal name "sc")))
+      (equal name "sc")
+      (xa-air-io-ord-p name)))
 
 ;;; ============================================================================
 ;;; 3. Header Kinds (Appendix A), TC Slots (Appendix B), Facts
@@ -12850,6 +12871,7 @@
     ((equal op "l.spin-hint") '("l" "op" 0 0 128 24))
     ((equal op "l.srem")      '("l" "op" 2 2 32  0))
     ((equal op "l.store")     '("l" "op" 4 4 2   16))
+    ((equal op "l.store.vol") '("l" "op" 4 4 130 528))
     ((equal op "l.storex")    '("l" "op" 5 6 2   16))
     ((equal op "l.store.wb")  '("l" "op" 3 4 2   16))
     ((equal op "l.store.rel") '("l" "op" 4 4 130 24))
@@ -14502,6 +14524,7 @@
       (equal op "l.load.imm")
       (equal op "l.load.vol")
       (equal op "l.store")
+      (equal op "l.store.vol")
       (equal op "l.loadx")
       (equal op "l.storex")
       (equal op "l.load.acq")
@@ -16071,6 +16094,7 @@
       (equal opstr "l.load.imm")
       (equal opstr "l.load.vol")
       (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.store.wb")
       (equal opstr "v.load")
       (equal opstr "v.store")
@@ -16190,8 +16214,8 @@
 
 ;; Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 (def xa-air-v-ptr-mem-store-op-p (opstr)
-  (or (equal opstr "l.store") (equal opstr "l.storex") (equal opstr "l.store.rel") (equal opstr "l.store.sc")
-      (equal opstr "l.tc.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")))
+  (or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.storex")
+      (equal opstr "l.store.rel") (equal opstr "l.store.sc") (equal opstr "l.tc.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")))
 
 ;; Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 (def xa-air-v-last-arg (args)
@@ -16293,6 +16317,7 @@
 ;; Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 (def xa-air-v-atomic-ord-bad-p (opstr ostr)
   (cond
+    ((xa-air-io-ord-p ostr) (not (equal opstr "l.fence")))
     ((equal opstr "l.load.acq")
      (or (equal ostr "rel") (equal ostr "release")
          (equal ostr "acqrel") (equal ostr "acq_rel")
@@ -16346,23 +16371,42 @@
           (let ((ki (xa-air-kind-info (cdr kh))))
             (if (null ki) nil (nth 1 ki))))))))
 
+;; Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+(def xa-air-v-explicit-ord (opstr args attrs)
+  (let* ((oa1 (xa-air-v-get-attr attrs "ord"))
+         (oa2 (if (null oa1) (xa-air-v-get-attr attrs "ordering") oa1)))
+    (if (and (null oa2) (equal opstr "l.fence") (pairp args)
+             (or (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                 (eq (xa-air-v-op-tag (car args)) 'imm-str)))
+      (cons t (xa-air-v-op-arg1 (car args)))
+      oa2)))
+
+;; Returns the hardware I/O fence order for both canonical attributes and positional spelling.
+(def xa-air-v-io-fence-ord (args attrs)
+  (let* ((oa (xa-air-v-explicit-ord "l.fence" args attrs))
+         (ord (if (null oa) nil (str (cdr oa)))))
+    (if (xa-air-io-ord-p ord) ord nil)))
+
+;; Count both spellings so extra ordering clauses cannot be silently ignored.
+(def xa-air-v-ord-attr-count (attrs)
+  (fx+ (xa-air-v-count-tag attrs "ord" 0) (xa-air-v-count-tag attrs "ordering" 0)))
+
 ;; Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 (def xa-air-v-check-atomic (opstr flags args attrs valtbl blocks fn-name blk-name src errs)
   (if (fx= (fxand flags 8) 0)
-    errs
-    (let* ((ord-cnt (fx+ (xa-air-v-count-tag attrs "ord" 0)
-                         (xa-air-v-count-tag attrs "ordering" 0)))
-           (e0 (if (fx> ord-cnt 1)
-                 (xa-air-v-push-err errs fn-name blk-name src
-                   (cat "Duplicate ord attribute on atomic op " opstr))
-                 errs))
-           (oa1 (xa-air-v-get-attr attrs "ord"))
-           (oa2 (if (null oa1) (xa-air-v-get-attr attrs "ordering") oa1))
-           (oa (if (and (null oa2) (equal opstr "l.fence") (pairp args)
-                        (or (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                            (eq (xa-air-v-op-tag (car args)) 'imm-str)))
-                 (cons t (xa-air-v-op-arg1 (car args)))
-                 oa2))
+    (if (and (pairp attrs) (fx> (xa-air-v-ord-attr-count attrs) 0))
+      (xa-air-v-push-err errs fn-name blk-name src "Ordering attributes are only valid on atomic ops and l.fence")
+      errs)
+    (let* ((ord-cnt (xa-air-v-ord-attr-count attrs))
+           (e0 (cond
+                 ((fx> ord-cnt 1)
+                  (xa-air-v-push-err errs fn-name blk-name src
+                    (cat "Duplicate ord attribute on atomic op " opstr)))
+                 ((and (equal opstr "l.fence") (pairp args) (fx> ord-cnt 0))
+                  (xa-air-v-push-err errs fn-name blk-name src
+                    "l.fence cannot mix a positional ordering and an ordering attribute"))
+                 (t errs)))
+           (oa (xa-air-v-explicit-ord opstr args attrs))
            (e1
              (cond
                ((null oa)
@@ -16553,6 +16597,7 @@
       (equal opstr "l.load.sc")
       (equal opstr "l.loadx")
       (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.store.rel")
       (equal opstr "l.store.sc")
       (equal opstr "l.storex")
@@ -16609,7 +16654,8 @@
                     e2 (xa-air-v-push-err e2 fn-name blk-name src "l.loadx base must be val or ptr"))))
          (if (and (not (null ity)) (xa-air-v-type-is-p ity "i64"))
            e3 (xa-air-v-push-err e3 fn-name blk-name src "l.loadx index must be i64"))))
-      ((or (equal opstr "l.store") (equal opstr "l.store.rel") (equal opstr "l.store.sc"))
+      ((or (equal opstr "l.store") (equal opstr "l.store.vol")
+           (equal opstr "l.store.rel") (equal opstr "l.store.sc"))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
               (rem (if has-ty (cdr args) args))
@@ -17425,6 +17471,9 @@
 (def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let ((opstr (str (xa-air-inst-op inst))))
     (cond
+      ((equal opstr "l.fence")
+       (if (null (xa-air-inst-dsts inst)) errs
+         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) "l.fence cannot have dsts")))
       ((xa-air-v-typing-mem-op-p opstr)
        (xa-air-v-check-inst-typing-mem inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-conv-op-p opstr)
@@ -17857,7 +17906,11 @@
                                 (xa-cat5 "Terminator arg count mismatch for " opstr ": got " (str nargs)
                                   (xa-cat5 ", expected [" (str min-a) ".." (str max-a) "]"))))))
                    eb)))
-           (e2a (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1))
+           (attrs (xa-air-term-attrs term))
+           (e1a (if (and (pairp attrs) (fx> (xa-air-v-ord-attr-count attrs) 0))
+                  (xa-air-v-push-err e1 fn-name blk-name src "Ordering attributes are not valid on terminators")
+                  e1))
+           (e2a (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1a))
            (e2 (if (and (not (xa-air-v-tailcall-op-p opstr))
                         (not (null (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))))
                  (xa-air-v-push-err e2a fn-name blk-name src
@@ -18454,7 +18507,6 @@
       (list nil (list (cdr pr)))
       (xa-air-verify-mod-opts (cdr pr) t))))
 
-
 ;;; xa_air_selftest.aln: AIR region and ownership dataflow checks and the M4a regression suite (Stage-0)
 
 ;;; ============================================================================
@@ -19030,6 +19082,7 @@
 ;; Lists low-level store/atomic opcodes that bypass the GC write barrier and require a young base for val stores.
 (def xa-air-v-wb-op-p (opstr)
   (or (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.storex")
       (equal opstr "l.store.rel")
       (equal opstr "l.store.sc")
@@ -19042,7 +19095,7 @@
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args)))
     (cond
-      ((or (equal opstr "l.store") (equal opstr "l.store.rel")
+      ((or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.store.rel")
            (equal opstr "l.store.sc") (equal opstr "l.xchg"))
        (if (and (pairp rem) (pairp (cdr (cdr rem)))) (list (nth 2 rem)) nil))
       ((equal opstr "l.cas")
@@ -19813,7 +19866,8 @@
                       u1)))
            (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u2 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
 
-        ((or (equal opstr "l.store") (equal opstr "l.store.rel") (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
+        ((or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.store.rel")
+             (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
          (let* ((mops (xa-air-v-mem-operands args))
                 (base-op (nth 1 mops))
                 (bnm (if (eq (xa-air-v-op-tag base-op) 'var) (xa-air-v-op-arg1 base-op) nil))
@@ -21086,6 +21140,24 @@
          (e8 (xa-air-m4a-check-pass-all ow-pos nil e7)))
     e8))
 
+;; Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant.
+(def xa-air-m4a-mmio-stage (errs)
+  (let* ((prefix "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()
+                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) ")
+         (suffix " (ret))))")
+         (good (list (list "volatile-store-and-fence"
+                       (cat prefix "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)" suffix))))
+         (bad (list (list "volatile-val-store-needs-wb" (cat prefix "(l.store.vol val dst (i 8) v)" suffix))
+                    (list "io-order-is-not-atomic-order" (cat prefix "(l.store.rel i64 p (i 0) n (ord io-rel))" suffix))
+                    (list "fence-has-no-result" (cat prefix "(= (u i64) (l.fence) (ord io-acq))" suffix))
+                    (list "mixed-fence-orders" (cat prefix "(l.fence io-acq (ord io-seq))" suffix))
+                    (list "fence-does-not-ignore-operand" (cat prefix "(l.fence (i 42) (ord io-seq))" suffix))
+                    (list "fence-must-name-order" (cat prefix "(l.fence n)" suffix))
+                    (list "volatile-store-has-no-order" (cat prefix "(l.store.vol i64 p (i 0) n (ord sc))" suffix))
+                    (list "io-order-cannot-hide" (cat prefix "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))" suffix))
+                    (list "term-has-no-order" (cat prefix "(ret (ord io-seq)))))")))))
+    (xa-air-m4a-check-reject-all bad nil (xa-air-m4a-check-pass-all good nil errs))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 (def xa-air-m4a-selftest ()
   (let* ((e0 (xa-air-m4a-check-tc-slots
@@ -21096,8 +21168,9 @@
                      (list "equal-depth" 440) (list "fmt-depth" 448) (list "errbuf" 65536)
                      (list "efw" 66560))
                nil))
-         (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0))))))))
-         (if (null e8) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e8)))))
+         (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
+         (e9 (xa-air-m4a-mmio-stage e8)))
+    (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))
 
 ;;; xa_air_lower.aln -- AST -> AIR-H state, signatures and guard emission
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
@@ -37029,15 +37102,15 @@
           nil))
       nil)))
 
-;; True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
-;; `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
+;; True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
 (def xa-air-h2l-vs-call-clobbers-p (ins)
   (let* ((op0 (xa-air-inst-op ins))
          (op (if (stringp op0) op0 (str op0))))
     (cond
       ((or (equal op "call") (equal op "call.clo") (equal op "call.u") (equal op "h.mv.call")
            (equal op "l.store") (equal op "l.storex") (equal op "l.store.rel")
-           (equal op "l.store.sc") (equal op "l.store.wb"))
+           (equal op "l.store.sc") (equal op "l.store.wb") (equal op "l.store.vol")
+           (equal op "l.load.vol") (equal op "l.fence"))
        t)
       ((equal op "call.rt")
        (let* ((args (xa-air-inst-args ins))
@@ -41031,12 +41104,46 @@
       (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (list 'imm-type mty) val) (cdr ad))))
         (xa-air-rt-emit0 "l.store" (list (list 'imm-type mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
 
-;; Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
-(def xa-air-rt-s-call-leaf (fnm vals st)
+;; Checks both the mapping base and the byte offset for natural alignment, then bounds.
+;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+(def xa-air-rt-s-mmio-checked (w len base idx val st)
+  (let* ((mask (cond ((= w 4) 3) ((= w 8) 7) (t (error "xa-air-rt: invalid MMIO width"))))
+         (native-p (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+                       (error "Alien-S: MMIO is not supported on wasm32") t))
+         (bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st))
+         (low (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits)))
+         (checks (cons (list "l.ne" (car (car low)) (list 'imm-i 0))
+                       (xa-air-rt-s-idx-specs "both" len idx w)))
+         (checks (if (and val (= w 4))
+                   (xa-append-fast checks (list (list "l.ugt" val (list 'imm-i 4294967295))))
+                   checks)))
+    (xa-air-rt-s-guarded checks (cdr low))))
+
+;; Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
+(def xa-air-rt-s-mmio-load (w vals st)
+  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals)))
+         (st1 (xa-air-rt-s-mmio-checked w (car (nth 1 vals)) (car (nth 2 vals)) idx nil st))
+         (ty (xa-air-rt-s-width-ty w))
+         (ld (xa-air-rt-emit1 "mv_" ty "l.load.vol" (list (list 'imm-type ty) ptr idx) st1)))
+    (if (= w 8) ld
+      (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (list 'imm-type "i64") (car (car ld))) (cdr ld)))))
+
+;; Issues a single volatile register write (never a read/modify/write) after validation.
+(def xa-air-rt-s-mmio-put (w vals st)
+  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals))) (val (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-mmio-checked w (car (nth 1 vals)) (car (nth 2 vals)) idx val st))
+         (ty (xa-air-rt-s-width-ty w))
+         (v (if (= w 8) (cons val st1)
+              (let ((tr (xa-air-rt-emit1 "cv_" ty "l.trunc" (list (list 'imm-type ty) val) st1)))
+                (cons (car (car tr)) (cdr tr))))))
+    (xa-air-rt-emit0 "l.store.vol" (list (list 'imm-type ty) ptr idx (car v)) (cdr v))))
+
+;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
+(def xa-air-rt-s-call-leaf (callee vals st)
   (let ((ops (xa-air-rt-collect-ops vals nil)))
     (xa-air-rt-emit1-attrs "sl_" "i64" "call.rt"
-      (cons (list 'imm-sym fnm) ops)
-      (list (list "nogc" t) (list "eff" 99)) st)))
+      (cons (list 'imm-sym (car callee)) ops)
+      (list (list "nogc" t) (list "eff" (if (cdr callee) 227 99))) st)))
 
 ;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 (def xa-air-rt-finish-expr-call (kind extra vals st)
@@ -41081,6 +41188,8 @@
     ((equal kind 's-load-w)
      (xa-air-rt-s-load-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((equal kind 's-mmio-load)
+     (xa-air-rt-s-mmio-load extra vals st))
     ((equal kind 's-call-leaf)
      (xa-air-rt-s-call-leaf extra vals st))
     ((equal kind 'load)
@@ -41191,6 +41300,8 @@
     ((equal kind 's-put-w)
      (xa-air-rt-s-put-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((equal kind 's-mmio-put)
+     (xa-air-rt-s-mmio-put extra vals st))
     ((equal kind 'store)
      (xa-air-rt-emit0 "l.store"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)))
@@ -41922,8 +42033,11 @@
     ((equal hd "xa-s-load-w")
      (xa-air-rt-eval-args 's-load-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) nil kstk st))
-    ((equal hd "xa-s-call-leaf")
-     (xa-air-rt-eval-args 's-call-leaf (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-mmio-load")
+     (xa-air-rt-eval-args 's-mmio-load (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
+     (xa-air-rt-eval-args 's-call-leaf
+       (cons (xa-air-rt-lbl-str (nth 1 form)) (equal hd "xa-s-call-leaf-sync")) (cdr (cdr form)) nil kstk st))
     ((equal hd "load")
      (let* ((mty (xa-air-rt-parse-ty (nth 1 form)))
             (fm (xa-air-rt-fold-mem mty (nth 2 form) (nth 3 form))))
@@ -42176,6 +42290,8 @@
     ((equal hd "xa-s-put-w")
      (xa-air-rt-eval-args 's-put-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-mmio-put")
+     (xa-air-rt-eval-args 's-mmio-put (nth 1 form) (cdr (cdr form)) t kstk st))
     (t (xa-air-rt-step-stmt-mem hd form kstk st))))
 
 ;; Lowers the store, atomic, fence, memory, syscall, trap, impl and SIMD statements of xa-air-rt-step-stmt;
@@ -43169,6 +43285,8 @@
                  (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
                  (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
             (cons 'i64 (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx))))
+         ((and (or (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)) (xa-air-rt-s-form-p x 3))
+          (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
          ((and (eq op 'sizeof) (xa-air-rt-s-form-p x 2))
           (cons 'i64 (nth 0 (xa-air-rt-s-lookup-struct (nth 1 x) env))))
          ((and (eq op 'offsetof) (xa-air-rt-s-form-p x 3))
@@ -43357,6 +43475,18 @@
             nil
             brk))))
 
+;; Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+(def xa-air-rt-s-mmio-form (x env fs write-p)
+  (let* ((op (car x))
+         (w (if (or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4 8))
+         (sl (if write-p (xa-air-rt-s-mut-slice (nth 1 x) env)
+               (xa-air-rt-s-slice (nth 1 x) env)))
+         (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+         (args (list w (car sl) (nth 1 sl) (nth 3 sl) idx)))
+    (if write-p
+      (cons 'xa-s-mmio-put (append args (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs))))
+      (cons 'xa-s-mmio-load args))))
+
 ;; Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 ;; of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
 (def xa-air-rt-s-stmt (x env fs brk)
@@ -43387,6 +43517,12 @@
                 (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
            (list (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val)
                  (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs) nil brk)))
+        ((and (or (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)) (fx= n 4))
+         (list (xa-air-rt-s-mmio-form x env fs t) fs nil brk))
+        ((and (fx= n 1) (xa-air-rt-in-list-p op '(fence-acq fence-rel fence-seq)))
+         (list (list 'fence (cond ((eq op 'fence-acq) 'io-acq)
+                                  ((eq op 'fence-rel) 'io-rel)
+                                  (t 'io-seq))) fs nil brk))
         ((and (eq op 'field-put!) (fx= n 6))
          (let* ((fld (xa-air-rt-s-lookup-field (nth 1 x) (nth 2 x) env))
                 (off (nth 0 fld))
@@ -43545,55 +43681,89 @@
               (cons (nth 1 sl) (cons (nth 3 sl) acc)))))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
 
-;; Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+;; Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 (def xa-air-rt-s-expand-call-leaf (callee args env fs)
   (let* ((cnm (xa-air-rt-s-name callee))
          (ftbl (xa-sb-get-val "xa-s-fns" env))
          (e (if (null ftbl) nil (xa-sb-get cnm ftbl))))
     (if (null e)
       (error (cat "Alien-S: unknown call-leaf callee " cnm))
-      (cons 'xa-s-call-leaf (cons cnm (xa-air-rt-s-call-args args (cdr e) env fs (map) nil))))))
+      (let* ((syncs (xa-sb-get-val "xa-s-syncs" env))
+             (op (if (eq (xa-sb-get-val cnm syncs) 'sync) 'xa-s-call-leaf-sync 'xa-s-call-leaf)))
+        (cons op (cons cnm (xa-air-rt-s-call-args args (cdr e) env fs (map) nil)))))))
 
-;; Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
-(def xa-air-rt-s-collect-calls (stk acc)
+;; Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+(def xa-air-rt-s-io-op-p (op)
+  (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq)
+      (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
+      (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)))
+
+;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
+(def xa-air-rt-s-push-inits (bindings stk)
+  (if (not (pairp bindings))
+    stk
+    (let ((b (car bindings)))
+      (xa-air-rt-s-push-inits (cdr bindings)
+        (if (and (pairp b) (xa-air-proper-list-p b) (fx= (xa-list-len b) 3))
+          (cons (nth 2 b) stk) stk)))))
+
+;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
+(def xa-air-rt-s-collect-deps (stk callees sync)
+  (if (null stk)
+    (cons callees sync)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (if (not (and (pairp x) (xa-air-proper-list-p x)))
+        (xa-air-rt-s-collect-deps rest callees sync)
+        (let ((op (car x)) (args (cdr x)))
+          (cond
+            ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
+             (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
+            ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
+             (let* ((nm (symbol-to-string (car args)))
+                    (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
+               (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) cs sync)))
+            (t
+             (let* ((tail (xa-append-fast args rest))
+                    (todo (if (pairp op) (cons op tail) tail)))
+               (xa-air-rt-s-collect-deps todo callees (or sync (xa-air-rt-s-io-op-p op)))))))))))
+
+;; Queries already-completed callees in dependency order to propagate synchronization transitively.
+(def xa-air-rt-s-sync-callee-p (callees state)
   (cond
-    ((null stk) acc)
-    ((not (pairp (car stk))) (xa-air-rt-s-collect-calls (cdr stk) acc))
-    ((and (xa-air-proper-list-p (car stk)) (fx>= (xa-list-len (car stk)) 2)
-          (eq (car (car stk)) 'call-leaf) (symbolp (nth 1 (car stk))))
-     (let* ((cnm (symbol-to-string (nth 1 (car stk))))
-            (acc1 (if (xa-air-rt-in-list-p cnm acc) acc (cons cnm acc))))
-       (xa-air-rt-s-collect-calls (xa-append-fast (cdr (cdr (car stk))) (cdr stk)) acc1)))
-    (t (xa-air-rt-s-collect-calls (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))))
+    ((null callees) nil)
+    ((eq (xa-sb-get-val (car callees) state) 'sync) t)
+    (t (xa-air-rt-s-sync-callee-p (cdr callees) state))))
 
-;; Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+;; Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
 (def xa-air-rt-s-dag-dfs (stk edges state)
   (if (null stk)
     state
     (let* ((top (car stk))
            (kind (car top))
-           (nm (cdr top)))
+           (nm (cdr top))
+           (mark (xa-sb-get-val nm state)))
       (cond
         ((eq kind 'done)
-         (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm 'black state)))
-        ((eq (xa-sb-get-val nm state) 'gray)
+         (let* ((dep (xa-sb-get-val nm edges))
+                (sync (and (pairp dep) (or (cdr dep) (xa-air-rt-s-sync-callee-p (car dep) state)))))
+           (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm (if sync 'sync 'nosync) state))))
+        ((eq mark 'gray)
          (error (cat "Alien-S: recursive call-leaf cycle involving " nm)))
-        ((eq (xa-sb-get-val nm state) 'black)
-         (xa-air-rt-s-dag-dfs (cdr stk) edges state))
+        ((not (null mark)) (xa-air-rt-s-dag-dfs (cdr stk) edges state))
         (t
-         (let ((callees (xa-sb-get-val nm edges)))
+         (let ((dep (xa-sb-get-val nm edges)))
            (xa-air-rt-s-dag-dfs
-             (xa-air-rt-s-push-visits callees (cons (cons 'done nm) (cdr stk)))
+             (xa-air-rt-s-push-visits (if (pairp dep) (car dep) nil) (cons (cons 'done nm) (cdr stk)))
              edges (xa-sb-put nm 'gray state))))))))
 
 ;; Pushes `(visit . callee)` entries onto the DFS worklist.
 (def xa-air-rt-s-push-visits (cs stk)
   (if (null cs) stk (xa-air-rt-s-push-visits (cdr cs) (cons (cons 'visit (car cs)) stk))))
 
-;; Checks every leaf in `names` for acyclicity in `edges`.
+;; Checks every leaf and returns the finalized name-to-sync-mark map.
 (def xa-air-rt-s-check-dag (names edges state)
   (if (null names)
-    t
+    state
     (xa-air-rt-s-check-dag (cdr names) edges
       (xa-air-rt-s-dag-dfs (list (cons 'visit (car names))) edges state))))
 
@@ -43613,13 +43783,13 @@
                 (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
                 (kinds (xa-air-rt-s-param-kinds (nth 2 f) nil 0))
                 (src (cdr (cdr (cdr (cdr (cdr f))))))
-                (cs (xa-air-rt-s-collect-calls src nil)))
+                (dep (xa-air-rt-s-collect-deps src nil nil)))
            (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm kinds ftbl)
-             (xa-sb-put nm cs edges) (cons f defs) (cons nm names))))
+             (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
         (t (error "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module"))))))
 
 ;; Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-(def xa-air-rt-s-expand-in (form stbl ftbl)
+(def xa-air-rt-s-expand-in (form stbl ftbl syncs)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (eq (car form) 'def) (xa-air-proper-list-p (nth 2 form))
                 (eq (nth 3 form) '->) (eq (nth 4 form) 'i64)))
@@ -43629,7 +43799,7 @@
            (src (cdr (cdr (cdr (cdr (cdr form))))))
            (env0 (xa-sb-put "xa-s-rel" (xa-air-rt-s-relevant src (xa-air-rt-s-slice-syms (nth 2 form) nil)) (nth 0 p)))
            (env1 (if (null stbl) env0 (xa-sb-put "xa-s-structs" stbl env0)))
-           (env (if (null ftbl) env1 (xa-sb-put "xa-s-fns" ftbl env1)))
+           (env (if (null ftbl) env1 (xa-sb-put "xa-s-syncs" syncs (xa-sb-put "xa-s-fns" ftbl env1))))
            (body (nth 0 (xa-air-rt-s-stmts src env nil 'none nil nil)))
            (ptrs (nth 2 p))
            (stmts (if (null ptrs) body (list (cons 'let (cons ptrs body))))))
@@ -43639,13 +43809,14 @@
 
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 (def xa-air-rt-s-expand (form)
-  (xa-air-rt-s-expand-in form nil nil))
+  (xa-air-rt-s-expand-in form nil nil nil))
 
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def xa-air-rt-s-expand-defs (defs stbl ftbl acc)
+(def xa-air-rt-s-expand-defs (defs stbl ftbl syncs acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl) acc))))
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs) acc))))
 
 ;; Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines.
 (def xa-air-rt-s-expand-mod (forms)
@@ -43655,8 +43826,8 @@
          (edges (nth 2 sc))
          (defs (nth 3 sc))
          (names (nth 4 sc))
-         (dag-ok (xa-air-rt-s-check-dag names edges (map))))
-    (xa-air-rt-s-expand-defs defs stbl ftbl nil)))
+         (syncs (xa-air-rt-s-check-dag names edges (map))))
+    (xa-air-rt-s-expand-defs defs stbl ftbl syncs nil)))
 
 ;;; xa_air_rt_core.aln -- Core Portable Runtime (M4a) Part 1: static data, I/O/error, GC, number and list routines
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-air-rt- namespace)
@@ -47791,7 +47962,8 @@
              ((or (equal hd "sdiv") (equal hd "udiv") (equal hd "srem") (equal hd "urem"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl
                 (cons "rt_div_zero" acc)))
-             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put"))
+             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put")
+                  (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
              ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
@@ -47802,7 +47974,7 @@
                   (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
                     acc
                     (cons "rt_prim_oob" acc)))))
-             ((equal hd "xa-s-call-leaf")
+             ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                   (if (stringp nm) (cons nm acc) acc))))
@@ -131535,7 +131707,7 @@ nF U2 ^ !nF0 xA8w
         (equal op "l.add.c") (equal op "l.sub.c")
         (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
         (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.loadx")
-        (equal op "l.store") (equal op "l.store.rel") (equal op "l.store.sc")
+        (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
         (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
         (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
         (equal op "v.fma") (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")
@@ -133965,7 +134137,7 @@ nF U2 ^ !nF0 xA8w
            (xa-be-x64-store-gpr dst-xloc t0)
            (xa-be-x64-emit (list 2 t0 5 tmp1))))))))
 
-;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol)
+;; Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
 (def xa-be-x64-load-i16-atomic (dst-xloc op-base op-off loc-map vmap fr data-map st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
          (need-save-rcx (not (fx= dg 1)))
@@ -134075,6 +134247,23 @@ nF U2 ^ !nF0 xA8w
   (->> st
     (xa-be-x64-emit (list 4 11 0))
     (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11))))
+
+;; Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+;; preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+(def xa-be-x64-emit-fence (ins args fr st)
+  (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
+    (cond
+      ((equal io-ord "io-acq") (xa-be-x64-emit (list 186 0) st))
+      ((equal io-ord "io-rel") (xa-be-x64-emit (list 186 1) st))
+      ((equal io-ord "io-seq") (xa-be-x64-emit (list 186 2) st))
+      (t
+       (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
+                    (if (null h) "sc" (str (cdr h))))))
+         (if (or (equal ord "sc") (equal ord "acqrel"))
+           (->> st
+             (xa-be-x64-emit (list 4 11 0))
+             (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11)))
+           st))))))
 
 ;; Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
 ;; trailing SC fence when sequential consistency is required.
@@ -134206,7 +134395,7 @@ nF U2 ^ !nF0 xA8w
       (xa-be-x64-emit-sc-fence fr st1)
       st1)))
 
-;; Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
+;; Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
 (def xa-be-x64-emit-store (args sc-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args))
@@ -138379,13 +138568,7 @@ nF U2 ^ !nF0 xA8w
             ((equal opstr "l.fcmp")
              (xa-be-x64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
             ((equal opstr "l.fence")
-             (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
-                          (if (null h) "sc" (str (cdr h))))))
-               (if (or (equal ord "sc") (equal ord "acqrel"))
-                 (->> st
-                   (xa-be-x64-emit (list 4 11 0))
-                   (xa-be-x64-emit (list 73 5 (xa-be-x64-fr-tmp2 fr) 11)))
-                 st)))
+             (xa-be-x64-emit-fence ins args fr st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 
@@ -138646,7 +138829,7 @@ nF U2 ^ !nF0 xA8w
 ;; `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 (def xa-be-x64-lower-inst-op-ls (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
           (cond
-            ((equal opstr "l.store")
+            ((or (equal opstr "l.store") (equal opstr "l.store.vol"))
              (xa-be-x64-emit-store args nil loc-map vmap fr data-map st))
             ((equal opstr "l.sub")
              (xa-be-x64-emit-alu-gpr 24 12 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
@@ -141301,8 +141484,14 @@ nF U2 ^ !nF0 xA8w
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 183) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..183 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 186) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182) (fx= op 184) (fx= op 185))
+         (cons (cat "opcode out of range 0..186 at #" (str idx)) errs))
+        ((fx= op 186)
+         (let ((kind (nth 1 ins)))
+           (if (and (pairp (cdr ins)) (null (cdr (cdr ins))) (numberp kind) (not (f64p kind))
+                    (>= kind 0) (<= kind 2))
+             errs
+             (cons (cat "invalid fence kind (0..2) at #" (str idx)) errs))))
         ((or (fx= op 177) (fx= op 178))
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs
@@ -142342,7 +142531,7 @@ nF U2 ^ !nF0 xA8w
       (cond
         ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
         ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
-        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75)) nil)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75) (fx= op 186)) nil)
         ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
         (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
 
@@ -143064,7 +143253,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-x64-lv-step (ins live lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((op (car ins)))
     (case op
-      ((0 51 75) live)
+      ((0 51 75 186) live)
       ((5 6)
        (let* ((tgt (nth 2 ins))
               (tbid (get lbl-to-bid tgt))
@@ -143167,7 +143356,7 @@ nF U2 ^ !nF0 xA8w
            (rem (cdr rev-body)))
       (case op
         ((5 6) (cons (fxor u (fxshl k 17)) rev-body))
-        ((0 51 75 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
+        ((0 51 75 186 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
           123 124 125 129 130 131 133 152 153 154 155 156 157 158 159 160 161 162 164 165
           166 167 168 169 170 172 173 174 175 176 179 180 181)
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
@@ -144320,7 +144509,7 @@ nF U2 ^ !nF0 xA8w
       (cond
         ((and (fx= op 7) (fx> k 0)) (cons (reverse acc) (nth 1 ins)))
         ((or (fx>= k 4) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 59) (fx= op 60) (fx= op 75))
+             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186))
          nil)
         (t (xa-be-x64-stub-body (cdr xs) (fx+ k 1) (cons ins acc)))))))
 
@@ -144813,7 +145002,7 @@ nF U2 ^ !nF0 xA8w
 ;; branch, call, return, pause, syscall, data or alignment directive.
 (def xa-be-x64-rot-plain-op-p (op)
   (case op
-    ((0 5 6 7 8 9 21 46 47 48 49 50 51 53 59 60 75) nil)
+    ((0 5 6 7 8 9 21 46 47 48 49 50 51 53 59 60 75 186) nil)
     (else t)))
 
 ;; Parse a loop-header test right after its label: 1..12 straight-line instructions, one `(5 cc E)` exit with an
@@ -145429,7 +145618,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-x64-rcs-def-mask (ins lbl-to-bid)
   (let ((op (car ins)))
     (case op
-      ((0 3 5 6 10 13 17 18 20 21 22 28 39 41 43 45 51 71 75 79 81 82 83 85 86 87 88 89 90 91
+      ((0 3 5 6 10 13 17 18 20 21 22 28 39 41 43 45 51 71 75 186 79 81 82 83 85 86 87 88 89 90 91
         92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118
         119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154
         155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181)
@@ -145514,7 +145703,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-x64-rcs-subst-ins (ins remap-m)
   (let ((op (car ins)))
     (case op
-      ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 82 83 85 86 87 88 89 90 91 94 99
+      ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 186 82 83 85 86 87 88 89 90 91 94 99
         100 101 102 103 104 105 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131 133
         150 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181)
        ins)
@@ -145599,7 +145788,7 @@ nF U2 ^ !nF0 xA8w
            ;; Also check ops outside sc-rw-mask (`0, 5, 6, 7, 8, 21, 51, 52, 54, 55, 57, 58, 63..68, 69, 75, 78, 137, 138, 139, 183`)
            (cond
              ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 52)
-                  (fx= op 54) (fx= op 55) (fx= op 68) (fx= op 75) (fx= op 82) (fx= op 83) (fx= op 85) (fx= op 86)
+                  (fx= op 54) (fx= op 55) (fx= op 68) (fx= op 75) (fx= op 186) (fx= op 82) (fx= op 83) (fx= op 85) (fx= op 86)
                   (fx= op 87) (fx= op 88) (fx= op 89) (fx= op 90) (fx= op 91) (fx= op 94) (fx= op 99) (fx= op 100)
                   (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118) (fx= op 119) (fx= op 152)
                   (fx= op 168) (fx= op 179) (fx= op 180) (fx= op 181))
@@ -146386,7 +146575,7 @@ nF U2 ^ !nF0 xA8w
       (cond
         ((fx= op 21) (cons (reverse (cons ins acc)) (cdr xs)))
         ((or (fx<= k 0) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-             (fx= op 9) (fx= op 59) (fx= op 60) (fx= op 75))
+             (fx= op 9) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186))
          nil)
         (t (xa-be-x64-scan-short-ret (cdr xs) (fx- k 1) (cons ins acc)))))))
 
@@ -146596,7 +146785,7 @@ nF U2 ^ !nF0 xA8w
         (let* ((ins (car xs))
                (op (car ins)))
           (cond
-            ((or (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60) (fx= op 75)
+            ((or (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186)
                  (and (fx= op 71) (or (fx= (nth 1 ins) 208) (fx= (nth 1 ins) 224)))
                  (and (fx= op 70) (fx= (nth 2 ins) 224)))
              nil)
@@ -150618,6 +150807,7 @@ nF U2 ^ !nF0 xA8w
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
+         (_mmio-check (xa-be-x64-mmio-selftest))
          (_nhr-harden-check (xa-be-x64-nhr-harden-selftest))
          (_word-abi-check (xa-word-abi-selftest))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
@@ -153779,6 +153969,98 @@ nF U2 ^ !nF0 xA8w
       t
       (error "x64 selftest: no-heap-regs hardening regression"))))
 
+;; Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
+(def xa-be-x64-mmio-selftest-src ()
+  "(air-module mmio_be_st
+     (func mmio_rw32 ((p ptr) (v i32)) -> (i64)
+       (attrs (effects read write sync) (caps))
+       (block entry ((p ptr) (v i32))
+         (l.store.vol (type i32) p (i 4) v)
+         (l.fence io-rel)
+         (= (r32 i32) (l.load.vol (type i32) p (i 0)))
+         (= (r64 i64) (l.zext (type i64) r32))
+         (l.fence (ord io-acq))
+         (ret r64)))
+     (func mmio_rw64 ((p ptr) (v0 i64) (v1 i64)) -> (i64)
+       (attrs (effects read write sync) (caps))
+       (block entry ((p ptr) (v0 i64) (v1 i64))
+         (l.store.vol (type i64) p (i 0) v0)
+         (l.store.vol (type i64) p (i 8) v1)
+         (l.fence (attr ordering \"io-seq\"))
+         (= (d0 i64) (l.load.vol (type i64) p (i 0)))
+         (= (d1 i64) (l.load.vol (type i64) p (i 0)))
+         (ret d1)))
+     (func mmio_pair64 ((p ptr)) -> (i64)
+       (attrs (effects read sync) (caps))
+       (block entry ((p ptr))
+         (= (a i64) (l.load.vol (type i64) p (i 0)))
+         (= (b i64) (l.load.vol (type i64) p (i 8)))
+         (= (s i64) (l.add a b))
+         (ret s)))
+     (func fence_legacy ((p ptr)) -> (i64)
+       (attrs (effects write sync) (caps))
+       (block entry ((p ptr))
+         (l.fence (ord sc))
+         (l.fence (ord acq))
+         (l.fence (ord rel))
+         (ret (i 0)))))")
+
+;; Count non-rbp x86-64 loads (`op 2`) or stores (`op 3`/`142`) in an IR list for MMIO preservation checks.
+(def- xa-be-x64-st-nonfp-mem-cnt (ir store-p n)
+  (if (null ir)
+    n
+    (let* ((ins (car ir)) (op (car ins))
+           (hit (if store-p
+                  (and (or (fx= op 3) (fx= op 142)) (not (fx= (nth 1 ins) 5)))
+                  (and (fx= op 2) (not (fx= (nth 2 ins) 5))))))
+      (xa-be-x64-st-nonfp-mem-cnt (cdr ir) store-p (if hit (fx+ n 1) n)))))
+
+;; Collect opcode-186 fence kinds in order from an x86-64 IR list.
+(def- xa-be-x64-st-fence-kinds (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (pairp (car ir)) (fx= (car (car ir)) 186))
+     (xa-be-x64-st-fence-kinds (cdr ir) (cons (nth 1 (car ir)) acc)))
+    (t (xa-be-x64-st-fence-kinds (cdr ir) acc))))
+
+;; Verify x86-64 lowering, peephole preservation, encoding, and sanity checks for volatile MMIO ops and op 186 fences.
+(def xa-be-x64-mmio-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-mmio-selftest-src)))
+         (full (if (car pr) (xa-be-x64-compile-mod (cdr pr) (map) (xa-cmod-new) nil) (xa-air-err "mmio parse")))
+         (fast (if (car pr) (xa-be-x64-compile-mod (cdr pr) (map) (xa-cmod-new) t) (xa-air-err "mmio parse")))
+         (fi (if (xa-air-err-p full) nil (nth 0 (cdr full))))
+         (ai (if (xa-air-err-p fast) nil (nth 0 (cdr fast))))
+         (rw32 (if (null fi) nil (nth 0 fi)))
+         (rw64 (if (null fi) nil (nth 1 fi)))
+         (rw64-p (if (null rw64) nil (xa-peephole-o2 rw64)))
+         (leg (if (null fi) nil (nth 3 fi))))
+    (if (and (not (xa-air-err-p full)) (not (xa-air-err-p fast))
+             (xa-be-x64-st-has-op-p rw32 136) (xa-be-x64-st-has-op-p rw32 135)
+             (not (xa-be-x64-st-has-op-p rw32 73))
+             (equal (xa-be-x64-st-fence-kinds rw32 nil) (list 1 0))
+             (equal (xa-be-x64-st-fence-kinds (nth 0 ai) nil) (list 1 0))
+             (equal (xa-be-x64-st-fence-kinds rw64 nil) (list 2))
+             (fx= (xa-be-x64-st-nonfp-mem-cnt rw64 t 0) 2)
+             (fx= (xa-be-x64-st-nonfp-mem-cnt rw64 nil 0) 2)
+             (fx= (xa-be-x64-st-nonfp-mem-cnt rw64-p nil 0) 2)
+             (xa-be-x64-st-has-op-p leg 73) (null (xa-be-x64-st-fence-kinds leg nil))
+             (fx= (xa-op-id "fence") 186)
+             (fx= (xa-inst-size '(186 0) 0) 3) (fx= (xa-inst-size-opts '(186 2) 0 t) 3)
+             (equal (xa-enc-inst-raw '(186 0) 0 (map) nil) (list (xa-pk3 15 174 232)))
+             (equal (xa-enc-inst-raw '(186 1) 0 (map) nil) (list (xa-pk3 15 174 248)))
+             (equal (xa-enc-inst-raw '(186 2) 0 (map) nil) (list (xa-pk3 15 174 240)))
+             (equal (xa-gas-inst '(186 0)) "  lfence\n")
+             (equal (xa-gas-inst '(186 1)) "  sfence\n")
+             (equal (xa-gas-inst '(186 2)) "  mfence\n")
+             (null (xa-be-x64-chk-one-inst '(186 0) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(186 1) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(186 2) 0 nil))
+             (not (null (xa-be-x64-chk-one-inst '(186 3) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(184 0 1) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(185 0 1) 0 nil))))
+      t
+      (error "x64 selftest: MMIO volatile load/store and op 186 fence regression"))))
+
 ;;; src/xa_be_x64_leaf.aln -- x86-64 AIR-L Backend Kit: TC-Free Leaf export-c Entry (section 9c: x86-64 Linux --lib Objects, direct register-only exports)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
@@ -155748,8 +156030,12 @@ nF U2 ^ !nF0 xA8w
     (stlr-b (xa-be-a64-dproc2-word 144702464 a1 a2 0))
     (ldaxr-b (xa-be-a64-dproc2-word 140508160 a1 a2 0))
     (stlxr-b (xa-be-a64-dproc2-word 134282240 a2 a3 a1))
+    (dmb-oshld 3573756351)
+    (dmb-osh 3573756863)
+    (dmb-ishld 3573758399)
     (dmb-ish 3573758911)
     (dsb-ish 3573758879)
+    (dsb-sy 3573759903)
     (isb 3573759967)
     (yield 3573751871)
     (clrex 3573759839)
@@ -158023,11 +158309,12 @@ nF U2 ^ !nF0 xA8w
           (t nil))))))
 
 ;; Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
-(def- xa-be-a64-peep-pair-at (xs)
+;; When `fp-only` is true (functions with volatile ops), pair only `x29` frame accesses so MMIO ops never merge.
+(def- xa-be-a64-peep-pair-at (xs fp-only)
   (let* ((i0 (car xs))
          (m0 (xa-be-a64-peep-mem-info i0))
          (r1 (cdr xs)))
-    (if (or (null m0) (null r1))
+    (if (or (null m0) (null r1) (and fp-only (not (fx= (nth 3 m0) 29))))
       nil
       (let* ((i1 (car r1))
              (r2 (cdr r1))
@@ -158041,24 +158328,28 @@ nF U2 ^ !nF0 xA8w
           (t nil))))))
 
 ;; Scan for the first pair so pair-free functions can retain their original list.
-(def- xa-be-a64-peep-has-pair-p (xs)
+(def- xa-be-a64-peep-has-pair-p (xs fp-only)
   (and (pairp xs) (pairp (cdr xs))
-       (or (xa-be-a64-peep-pair-at xs) (xa-be-a64-peep-has-pair-p (cdr xs)))))
+       (or (xa-be-a64-peep-pair-at xs fp-only) (xa-be-a64-peep-has-pair-p (cdr xs) fp-only))))
+
+;; Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
+(def xa-be-a64-peep-pair-ldst-ex (xs acc fp-only)
+  (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs fp-only)))
+    xs
+    (xa-be-a64-peep-pair-ldst-loop xs acc fp-only)))
 
 ;; Linear post-peephole X/D/Q pairing across up to two pure register ops.
 (def xa-be-a64-peep-pair-ldst (xs acc)
-  (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs)))
-    xs
-    (xa-be-a64-peep-pair-ldst-loop xs acc)))
+  (xa-be-a64-peep-pair-ldst-ex xs acc nil))
 
 ;; Emit each replacement in order and advance past its consumed instructions.
-(def- xa-be-a64-peep-pair-ldst-loop (xs acc)
+(def- xa-be-a64-peep-pair-ldst-loop (xs acc fp-only)
   (if (null xs)
     (reverse acc)
-    (let ((paired (xa-be-a64-peep-pair-at xs)))
+    (let ((paired (xa-be-a64-peep-pair-at xs fp-only)))
       (if (null paired)
-        (xa-be-a64-peep-pair-ldst-loop (cdr xs) (cons (car xs) acc))
-        (xa-be-a64-peep-pair-ldst-loop (car paired) (xa-rev-prepend (cdr paired) acc))))))
+        (xa-be-a64-peep-pair-ldst-loop (cdr xs) (cons (car xs) acc) fp-only)
+        (xa-be-a64-peep-pair-ldst-loop (car paired) (xa-rev-prepend (cdr paired) acc) fp-only)))))
 
 ;; Return true when opcode `op` defines a single GPR in operand slot 1.
 (def xa-be-a64-peep-single-gpr-def-p (op)
@@ -158277,7 +158568,7 @@ nF U2 ^ !nF0 xA8w
         stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq
         stp-off stp-pre stp-d-off stp-q-off
         bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-        dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau msr-tpidr
+        dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau msr-tpidr
         cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
@@ -158398,7 +158689,7 @@ nF U2 ^ !nF0 xA8w
           ldp-off ldp-post bl blr svc
           str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
           bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-          dmb-ish dsb-ish isb yield clrex dc-cvau ic-ivau
+          dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau
           cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
           tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
@@ -159852,7 +160143,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-ish dsb-ish isb yield clrex nop brk
+      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop brk
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
@@ -165905,7 +166196,7 @@ nF U2 ^ !nF0 xA8w
                 (xa-be-a64-emit-store-off wk t0 base-reg disp th)
                 (xa-be-a64-emit-load-off 'x t0 29 tmp1 17))))))))))
 
-;; Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+;; Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 (def xa-be-a64-emit-store (args atom-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args))
@@ -168732,7 +169023,7 @@ nF U2 ^ !nF0 xA8w
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (115 ;; 's': store*, sub*, sh*, sdiv/srem, sext, select, sym.addr, sys, spin-hint
      (cond
-       ((equal opstr "l.store")
+       ((or (equal opstr "l.store") (equal opstr "l.store.vol"))
         (xa-be-a64-emit-store args nil loc-map vmap fr data-map st))
        ((equal opstr "l.sub")
         (xa-be-a64-emit-alu-gpr 'sub-r 'sub d0-xloc (nth 0 args) (nth 1 args) d0-ty loc-map vmap fr data-map st))
@@ -169127,11 +169418,17 @@ nF U2 ^ !nF0 xA8w
        ((equal opstr "l.fcmp")
         (xa-be-a64-emit-fcmp d0-xloc args valtbl loc-map vmap fr data-map st))
        ((equal opstr "l.fence")
-        (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
-                     (if (null h) "sc" (str (cdr h))))))
-          (if (or (equal ord "sc") (equal ord "acqrel"))
-            (xa-be-a64-emit (list 'dmb-ish) st)
-            st)))
+        (let ((io-ord (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))))
+          (cond
+            ((equal io-ord "io-acq") (xa-be-a64-emit (list 'dmb-oshld) st))
+            ((equal io-ord "io-rel") (xa-be-a64-emit (list 'dmb-osh) st))
+            ((equal io-ord "io-seq") (xa-be-a64-emit (list 'dsb-sy) st))
+            (t
+             (let ((ord (let ((h (xa-air-v-get-attr (xa-air-inst-attrs ins) "ord")))
+                          (if (null h) "sc" (str (cdr h))))))
+               (if (or (equal ord "sc") (equal ord "acqrel"))
+                 (xa-be-a64-emit (list 'dmb-ish) st)
+                 st))))))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
     (122 ;; 'z': l.zext
      (if (equal opstr "l.zext")
@@ -171963,7 +172260,7 @@ nF U2 ^ !nF0 xA8w
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
-    ((ret nop dmb-ish dsb-ish isb yield clrex) errs)
+    ((ret nop dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
     ((svc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
@@ -172608,7 +172905,7 @@ nF U2 ^ !nF0 xA8w
 ;; Verify `op` is handled by `xa-be-a64-rcs-subst-ins` so remapping never misses a GPR operand.
 (def xa-be-a64-rcs-known-op-p (op)
   (case op
-    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-ish dsb-ish isb yield clrex
+    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
       movz movk movn mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
       add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
       add-r sub-r adds-r subs-r add-ext sub-ext
@@ -172924,7 +173221,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-a64-rcs-subst-ins (ins remap-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-ish dsb-ish isb yield clrex
+      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
@@ -173018,7 +173315,7 @@ nF U2 ^ !nF0 xA8w
 (def xa-be-a64-rcs-uses-fp-sp-lr-p (ins)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-ish dsb-ish isb yield clrex
+      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
@@ -175505,6 +175802,25 @@ nF U2 ^ !nF0 xA8w
          (xa-be-a64-peep-final-reloads-loop (cdr xs) safe-slot-min acc))
         (t (xa-be-a64-peep-final-reloads-loop (cdr xs) safe-slot-min (cons ins acc)))))))
 
+;; Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`).
+(def- xa-be-a64-blk-has-vol-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (xa-air-inst-op (xa-air-v-inst-at insts i))))
+       (or (eq op 'l.load.vol) (equal op "l.load.vol")
+           (eq op 'l.store.vol) (equal op "l.store.vol")))
+     t)
+    (t (xa-be-a64-blk-has-vol-p insts (fx+ i 1) n))))
+
+;; Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only.
+(def- xa-be-a64-fn-has-vol-p (blks i n)
+  (if (fx>= i n)
+    nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (if (xa-be-a64-blk-has-vol-p insts 0 (xa-air-v-ninsts insts))
+        t
+        (xa-be-a64-fn-has-vol-p blks (fx+ i 1) n)))))
+
 ;; MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 ;; their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
 ;; spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
@@ -175598,7 +175914,8 @@ nF U2 ^ !nF0 xA8w
              (sw-res (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em)))
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
-             (ir-pair (xa-be-a64-peep-pair-ldst ir-thr nil))
+             (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
+             (ir-pair (xa-be-a64-peep-pair-ldst-ex ir-thr nil has-vol))
              (ir-list (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
@@ -184026,6 +184343,7 @@ nF U2 ^ !nF0 xA8w
          (_pc-mixed-check (if (xa-be-a64-parcopy-mixed-selftest) t (error "a64 mixed GPR/FP parcopy selftest failed")))
          (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
          (_rotate-check (xa-be-a64-rotate-selftest))
+         (_mmio-check (xa-be-a64-mmio-selftest))
          (_r11-peep-fail (xa-be-a64-r11-peep-edge-selftest))
          (_r11-peep-check (if (null _r11-peep-fail) t (error (cat "a64 R11 peephole edge selftest failed: " _r11-peep-fail))))
          (_r6-check (if (xa-be-a64-r6-codegen-selftest) t (error "a64 R6 codegen selftest failed")))
@@ -184915,6 +185233,61 @@ nF U2 ^ !nF0 xA8w
              (= (xa-be-a64-inst-word (list 'ror-i64 17 16 32) 0 nil) 2479915537))
       t
       (error "a64 selftest: 64-bit rotate idiom (ror/EXTR) regression"))))
+
+;; Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list.
+(def- xa-be-a64-st-nonfp-mem-cnt (ir store-p n)
+  (if (null ir)
+    n
+    (let* ((ins (car ir)) (op (car ins))
+           (rn (if (and (pairp (cdr ins)) (pairp (cdr (cdr ins)))) (nth 2 ins) -1))
+           (hit (and (if store-p (or (eq op 'str-x) (eq op 'stur-x)) (or (eq op 'ldr-x) (eq op 'ldur-x)))
+                     (not (equal rn 29)) (not (equal rn 28)))))
+      (xa-be-a64-st-nonfp-mem-cnt (cdr ir) store-p (if hit (fx+ n 1) n)))))
+
+;; Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
+(def xa-be-a64-mmio-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-mmio-selftest-src)))
+         (full (if (car pr) (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t) (xa-air-err "mmio parse")))
+         (fast (if (car pr) (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) t t) (xa-air-err "mmio parse")))
+         (fi (if (xa-air-err-p full) nil (nth 0 (cdr full))))
+         (ai (if (xa-air-err-p fast) nil (nth 0 (cdr fast))))
+         (rw32 (if (null fi) nil (nth 0 fi)))
+         (rw64 (if (null fi) nil (nth 1 fi)))
+         (pair64 (if (null fi) nil (nth 2 fi)))
+         (leg (if (null fi) nil (nth 3 fi)))
+         (rw32-f (if (null ai) nil (nth 0 ai)))
+         (rw64-f (if (null ai) nil (nth 1 ai))))
+    (if (and (not (xa-air-err-p full)) (not (xa-air-err-p fast))
+             (or (xa-be-a64-ir-has-op-p rw32 'str-w) (xa-be-a64-ir-has-op-p rw32 'stur-w))
+             (or (xa-be-a64-ir-has-op-p rw32 'ldr-w) (xa-be-a64-ir-has-op-p rw32 'ldur-w))
+             (xa-be-a64-ir-has-op-p rw32 'dmb-osh) (xa-be-a64-ir-has-op-p rw32 'dmb-oshld)
+             (not (xa-be-a64-ir-has-op-p rw32 'dmb-ish)) (not (xa-be-a64-ir-has-op-p rw32 'dmb-ishld))
+             (not (xa-be-a64-ir-has-op-p rw32 'dsb-sy))
+             (xa-be-a64-ir-has-op-p rw32-f 'dmb-osh) (xa-be-a64-ir-has-op-p rw32-f 'dmb-oshld)
+             (not (xa-be-a64-ir-has-op-p rw32-f 'dmb-ish)) (not (xa-be-a64-ir-has-op-p rw32-f 'dmb-ishld))
+             (not (xa-be-a64-ir-has-op-p rw32-f 'dsb-sy))
+             (xa-be-a64-ir-has-op-p rw64 'dsb-sy) (xa-be-a64-ir-has-op-p rw64-f 'dsb-sy)
+             (not (xa-be-a64-ir-has-op-p rw64 'dmb-osh)) (not (xa-be-a64-ir-has-op-p rw64 'dmb-oshld))
+             (not (xa-be-a64-ir-has-op-p rw64 'dmb-ish)) (not (xa-be-a64-ir-has-op-p rw64 'dmb-ishld))
+             (not (xa-be-a64-ir-has-op-p rw64 'stp-off))
+             (fx= (xa-be-a64-st-nonfp-mem-cnt rw64 t 0) 2)
+             (fx= (xa-be-a64-st-nonfp-mem-cnt rw64 nil 0) 2)
+             (not (xa-be-a64-ir-has-op-p pair64 'ldp-off))
+             (fx= (xa-be-a64-st-nonfp-mem-cnt pair64 nil 0) 2)
+             (xa-be-a64-ir-has-op-p leg 'dmb-ish)
+             (not (xa-be-a64-ir-has-op-p leg 'dmb-osh)) (not (xa-be-a64-ir-has-op-p leg 'dmb-oshld))
+             (not (xa-be-a64-ir-has-op-p leg 'dmb-ishld)) (not (xa-be-a64-ir-has-op-p leg 'dsb-sy))
+             (xa-be-a64-rcs-known-op-p 'dmb-oshld) (xa-be-a64-rcs-known-op-p 'dmb-osh)
+             (null (xa-be-a64-chk-one-inst '(dmb-oshld) 0 nil))
+             (null (xa-be-a64-chk-one-inst '(dmb-osh) 0 nil))
+             (null (xa-be-a64-chk-one-inst '(dsb-sy) 0 nil))
+             (= (xa-be-a64-inst-word '(dmb-oshld) 0 nil) 3573756351)
+             (= (xa-be-a64-inst-word '(dmb-osh) 0 nil) 3573756863)
+             (= (xa-be-a64-inst-word '(dmb-ishld) 0 nil) 3573758399)
+             (= (xa-be-a64-inst-word '(dmb-ish) 0 nil) 3573758911)
+             (= (xa-be-a64-inst-word '(dsb-sy) 0 nil) 3573759903))
+      t
+      (error "a64 selftest: MMIO volatile load/store and hardware I/O fence regression"))))
 
 ;;; src/xa_be_wasm.aln -- Verified Post-H2L AIR-L to WebAssembly (wasm32-unknown-unknown / wasm32-wasi) Backend
 ;;;
@@ -188485,7 +188858,7 @@ nF U2 ^ !nF0 xA8w
       ("l.addr"
        (let ((r (xa-be-wasm-op (car args) 126 nil fx mc acc)))
          (cons (xa-be-wasm-set d0 126 fx (cons 131 (xa-obj-wasm-i64-const -8 (car r)))) (cdr r))))
-      (("l.load" "l.load.imm" "l.load.vol" "l.load.acq" "l.load.sc")
+      (("l.load" "l.load.imm" "l.load.acq" "l.load.sc")
        (xa-be-wasm-emit-load ins fx mc acc))
       (("l.store" "l.store.rel" "l.store.sc")
        (xa-be-wasm-emit-store ins fx mc acc))
@@ -188530,7 +188903,11 @@ nF U2 ^ !nF0 xA8w
       ("l.rotr32" (xa-be-wasm-emit-rotr32 ins fx mc acc))
       ("l.cycles" (xa-be-wasm-emit-nullary-call ins "rt_wasm_clock_ns" (xa-obj-wasm-i64-const 1 nil) fx mc acc))
       ("l.cpu.has" (cons (xa-be-wasm-set d0 126 fx (xa-obj-wasm-i64-const 0 acc)) mc))
-      (("l.fence" "l.spin-hint" "l.icache.flush" "v.zeroupper") (cons acc mc))
+      ("l.fence"
+       (if (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))
+         (error "unsupported on wasm32: native hardware I/O fence")
+         (cons acc mc)))
+      (("l.spin-hint" "l.icache.flush" "v.zeroupper") (cons acc mc))
       ("l.sys" (xa-be-wasm-emit-sys ins bi ii fx mc acc))
       (("call" "call.u" "call.rt") (xa-be-wasm-emit-call ins bi ii fx mc acc))
       (("call.clo" "h.mv.call") (xa-be-wasm-emit-call-clo ins bi ii fx mc acc))
@@ -188925,7 +189302,8 @@ nF U2 ^ !nF0 xA8w
       (equal op "call.ext") (equal op "call.ext.raw")
       (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper")
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
-           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn")))))
+           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
+           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")))))
 
 ;; Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 (def xa-be-wasm-fn-unsup (fn mc)
@@ -188959,6 +189337,8 @@ nF U2 ^ !nF0 xA8w
            (args (xa-air-inst-args ins))
            (m (cond
                 ((not (xa-be-wasm-op-supported-p op)) (cat "AIR-L op " op))
+                ((and (equal op "l.fence") (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins)))
+                 "native hardware I/O fence")
                 ((equal op "call.ext.raw") (cat "native-only call.ext.raw " (str (xa-air-v-op-arg1 (car args)))))
                 ((equal op "call.ext")
                  (let* ((s (str (xa-air-v-op-arg1 (car args))))

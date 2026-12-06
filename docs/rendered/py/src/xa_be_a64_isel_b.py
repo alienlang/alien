@@ -2627,7 +2627,7 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
         else:
             raise RuntimeError(("Unsupported AIR-L instruction in xa_be_a64: " + opstr))
     elif al_equal(__xar_case_k, 115):
-        if al_equal(opstr, "l.store"):
+        if (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.vol")):
             return xa_be_a64_emit_store(args, None, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.sub"):
             return xa_be_a64_emit_alu_gpr(
@@ -3232,14 +3232,22 @@ def xa_be_a64_lower_inst_op_g4(ins, st, opstr, args, dsts, data_map, loc_map, vm
         elif al_equal(opstr, "l.fcmp"):
             return xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.fence"):
-            ord = (
-                lambda h:
-                    ("sc" if (h is None) else str(tail(h)))
-            )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord"))
-            if (al_equal(ord, "sc") or al_equal(ord, "acqrel")):
-                return xa_be_a64_emit([sym("dmb-ish")], st)
+            io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))
+            if al_equal(io_ord, "io-acq"):
+                return xa_be_a64_emit([sym("dmb-oshld")], st)
+            elif al_equal(io_ord, "io-rel"):
+                return xa_be_a64_emit([sym("dmb-osh")], st)
+            elif al_equal(io_ord, "io-seq"):
+                return xa_be_a64_emit([sym("dsb-sy")], st)
             else:
-                return st
+                ord = (
+                    lambda h:
+                        ("sc" if (h is None) else str(tail(h)))
+                )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord"))
+                if (al_equal(ord, "sc") or al_equal(ord, "acqrel")):
+                    return xa_be_a64_emit([sym("dmb-ish")], st)
+                else:
+                    return st
         else:
             raise RuntimeError(("Unsupported AIR-L instruction in xa_be_a64: " + opstr))
     elif al_equal(__xar_case_k, 122):

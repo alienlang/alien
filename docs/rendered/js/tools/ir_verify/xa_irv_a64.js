@@ -996,7 +996,10 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
     case sym("ret"):
     case sym("nop"):
     case sym("dmb-ish"):
+    case sym("dmb-oshld"):
+    case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
     case sym("clrex"):
@@ -1346,7 +1349,10 @@ function xavA64GprWriteMask(ins) {
     case sym("ret"):
     case sym("nop"):
     case sym("dmb-ish"):
+    case sym("dmb-oshld"):
+    case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
     case sym("clrex"):
@@ -1580,7 +1586,10 @@ function xavA64GprValReadMask(ins) {
     case sym("ret"):
     case sym("nop"):
     case sym("dmb-ish"):
+    case sym("dmb-oshld"):
+    case sym("dmb-osh"):
     case sym("dsb-ish"):
+    case sym("dsb-sy"):
     case sym("isb"):
     case sym("yield"):
     case sym("clrex"):

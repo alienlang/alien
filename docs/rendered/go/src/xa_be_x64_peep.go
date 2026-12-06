@@ -1383,7 +1383,8 @@ func xaBeX64PeepFeedsFxGuardP(d int64, xs any, fuel int64) any {
 			(op == 8) ||
 			(op == 9) ||
 			(op == 21) ||
-			(op == 75)) {
+			(op == 75) ||
+			(op == 186)) {
 			return nil
 		} else if alTruthy(xaBeX64PeepOverwritesGprP(ins, d)) {
 			return nil

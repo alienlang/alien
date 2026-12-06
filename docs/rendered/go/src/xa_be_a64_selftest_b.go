@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 42 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1977,6 +1977,7 @@ func xaBeA64SelftestEncoderBitPatternSpot() any {
 	_pcMixedCheck := func() any { if alTruthy(xaBeA64ParcopyMixedSelftest()) { return true }; return func() any { panic("a64 mixed GPR/FP parcopy selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
 	_rotateCheck := xaBeA64RotateSelftest()
+	_mmioCheck := xaBeA64MmioSelftest()
 	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()
 	_r11PeepCheck := func() any { if (_r11PeepFail == nil) { return true }; return func() any { panic(alCat("a64 R11 peephole edge selftest failed: ", _r11PeepFail)) }() }()
 	_r6Check := func() any { if alTruthy(xaBeA64R6CodegenSelftest()) { return true }; return func() any { panic("a64 R6 codegen selftest failed") }() }()
@@ -4163,6 +4164,90 @@ func xaBeA64RotateSelftest() any {
 		return true
 	} else {
 		panic("a64 selftest: 64-bit rotate idiom (ror/EXTR) regression")
+	}
+}
+
+// Count non-x29/non-x28 64-bit loads (`ldr-x`/`ldur-x`) or stores (`str-x`/`stur-x`) in an AArch64 IR list.
+// local
+func xaBeA64StNonfpMemCnt(ir any, storeP any, n any) any {
+	if (ir == nil) {
+		return n
+	} else {
+		ins := alHead(ir)
+		op := alHead(ins)
+		rn := func() any { if (pairp(alTail(ins)) && pairp(alTail(alTail(ins)))) { return nth(2, ins) }; return -1 }()
+		hit := alAnd(
+			func() any { if alTruthy(storeP) { return (alEq(op, alSym("str-x")) || alEq(op, alSym("stur-x"))) }; return (alEq(op, alSym("ldr-x")) || alEq(op, alSym("ldur-x"))) }(),
+			func() any {
+				return ((!(alEqual(rn, 29))) && (!(alEqual(rn, 28))))
+			},
+		)
+		return xaBeA64StNonfpMemCnt(
+			alTail(ir),
+			storeP,
+			func() any { if alTruthy(hit) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
+func xaBeA64MmioSelftest() any {
+	pr := xaAirParseStr(xaBeX64MmioSelftestSrc())
+	full := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), nil, true) }; return xaAirErr("mmio parse") }()
+	fast := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), true, true) }; return xaAirErr("mmio parse") }()
+	fi := func() any { if alTruthy(xaAirErrP(full)) { return nil }; return nth(0, alTail(full)) }()
+	ai := func() any { if alTruthy(xaAirErrP(fast)) { return nil }; return nth(0, alTail(fast)) }()
+	rw32 := func() any { if (fi == nil) { return nil }; return nth(0, fi) }()
+	rw64 := func() any { if (fi == nil) { return nil }; return nth(1, fi) }()
+	pair64 := func() any { if (fi == nil) { return nil }; return nth(2, fi) }()
+	leg := func() any { if (fi == nil) { return nil }; return nth(3, fi) }()
+	rw32F := func() any { if (ai == nil) { return nil }; return nth(0, ai) }()
+	rw64F := func() any { if (ai == nil) { return nil }; return nth(1, ai) }()
+	if ((!alTruthy(xaAirErrP(full))) &&
+		(!alTruthy(xaAirErrP(fast))) &&
+		(alTruthy(xaBeA64IrHasOpP(rw32, alSym("str-w"))) ||
+			alTruthy(xaBeA64IrHasOpP(rw32, alSym("stur-w")))) &&
+		(alTruthy(xaBeA64IrHasOpP(rw32, alSym("ldr-w"))) ||
+			alTruthy(xaBeA64IrHasOpP(rw32, alSym("ldur-w")))) &&
+		alTruthy(xaBeA64IrHasOpP(rw32, alSym("dmb-osh"))) &&
+		alTruthy(xaBeA64IrHasOpP(rw32, alSym("dmb-oshld"))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32, alSym("dmb-ish"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32, alSym("dmb-ishld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32, alSym("dsb-sy"))))) &&
+		alTruthy(xaBeA64IrHasOpP(rw32F, alSym("dmb-osh"))) &&
+		alTruthy(xaBeA64IrHasOpP(rw32F, alSym("dmb-oshld"))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32F, alSym("dmb-ish"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32F, alSym("dmb-ishld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw32F, alSym("dsb-sy"))))) &&
+		alTruthy(xaBeA64IrHasOpP(rw64, alSym("dsb-sy"))) &&
+		alTruthy(xaBeA64IrHasOpP(rw64F, alSym("dsb-sy"))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw64, alSym("dmb-osh"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw64, alSym("dmb-oshld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw64, alSym("dmb-ish"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw64, alSym("dmb-ishld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(rw64, alSym("stp-off"))))) &&
+		(xaBeA64StNonfpMemCnt(rw64, true, 0) == 2) &&
+		(xaBeA64StNonfpMemCnt(rw64, nil, 0) == 2) &&
+		(!(alTruthy(xaBeA64IrHasOpP(pair64, alSym("ldp-off"))))) &&
+		(xaBeA64StNonfpMemCnt(pair64, nil, 0) == 2) &&
+		alTruthy(xaBeA64IrHasOpP(leg, alSym("dmb-ish"))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(leg, alSym("dmb-osh"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(leg, alSym("dmb-oshld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(leg, alSym("dmb-ishld"))))) &&
+		(!(alTruthy(xaBeA64IrHasOpP(leg, alSym("dsb-sy"))))) &&
+		alTruthy(xaBeA64RcsKnownOpP(alSym("dmb-oshld"))) &&
+		alTruthy(xaBeA64RcsKnownOpP(alSym("dmb-osh"))) &&
+		(xaBeA64ChkOneInst([]any{alSym("dmb-oshld")}, 0, nil) == nil) &&
+		(xaBeA64ChkOneInst([]any{alSym("dmb-osh")}, 0, nil) == nil) &&
+		(xaBeA64ChkOneInst([]any{alSym("dsb-sy")}, 0, nil) == nil) &&
+		(xaBeA64InstWord([]any{alSym("dmb-oshld")}, 0, nil) == 3573756351) &&
+		(xaBeA64InstWord([]any{alSym("dmb-osh")}, 0, nil) == 3573756863) &&
+		(xaBeA64InstWord([]any{alSym("dmb-ishld")}, 0, nil) == 3573758399) &&
+		(xaBeA64InstWord([]any{alSym("dmb-ish")}, 0, nil) == 3573758911) &&
+		(xaBeA64InstWord([]any{alSym("dsb-sy")}, 0, nil) == 3573759903)) {
+		return true
+	} else {
+		panic("a64 selftest: MMIO volatile load/store and hardware I/O fence regression")
 	}
 }
 

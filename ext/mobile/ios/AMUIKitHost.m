@@ -520,7 +520,11 @@ static BOOL chromeOwnsBackground(NSString *role) {
   return [role isEqualToString:@"chrome:nav"] ||
          [role isEqualToString:@"chrome:tabbar"] ||
          [role isEqualToString:@"chrome:glass_pill"] ||
-         [role isEqualToString:@"chrome:tab_active"];
+         [role isEqualToString:@"chrome:tab_active"] ||
+         [role isEqualToString:@"chrome:chip"] ||
+         [role isEqualToString:@"chrome:chip_active"] ||
+         [role isEqualToString:@"chrome:action_btn"] ||
+         [role isEqualToString:@"chrome:fab"];
 }
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
@@ -532,7 +536,19 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
     f.origin.y -= sa.top;
     f.size.height += sa.top;
   } else if ([n.chromeRole isEqualToString:@"chrome:tabbar"]) {
-    f.size.height += sa.bottom;
+    /* iOS 26 Liquid Glass floating capsule bar when tall enough, else full safe bottom chrome. */
+    if (f.size.width >= 200.0 && f.size.height >= 44.0) {
+      f = CGRectInset(f, 12.0, 4.0);
+      n.blurView.layer.cornerRadius = MIN(26.0, f.size.height * 0.5);
+      if (@available(iOS 13.0, *))
+        n.blurView.layer.cornerCurve = kCACornerCurveContinuous;
+      n.blurView.clipsToBounds = YES;
+      n.blurView.layer.borderWidth = 0.5;
+      n.blurView.layer.borderColor =
+          [[UIColor separatorColor] colorWithAlphaComponent:0.35].CGColor;
+    } else {
+      f.size.height += sa.bottom;
+    }
   }
   n.blurView.frame = f;
   if ([n.chromeRole isEqualToString:@"chrome:glass_pill"]) {
@@ -551,24 +567,35 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
       UIUserInterfaceStyle st = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
       vc.overrideUserInterfaceStyle = st;
       if (vc.view.window) vc.view.window.overrideUserInterfaceStyle = st;
-      vc.view.backgroundColor = color(n.lastBgRgba);
+      /* Native iOS grouped canvas: pure OLED black in dark, systemGroupedBackground in light. */
+      vc.view.backgroundColor = dark ? UIColor.blackColor : UIColor.systemGroupedBackgroundColor;
+      v.backgroundColor = vc.view.backgroundColor;
       [vc setNeedsStatusBarAppearanceUpdate];
     }
   } else if ([role isEqualToString:@"chrome:nav"] || [role isEqualToString:@"chrome:tabbar"]) {
     v.clipsToBounds = NO;
     v.backgroundColor = UIColor.clearColor;
     if (!n.blurView) {
-      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
+      UIBlurEffectStyle bs = [role isEqualToString:@"chrome:tabbar"]
+                                 ? UIBlurEffectStyleSystemMaterial
+                                 : UIBlurEffectStyleSystemChromeMaterial;
+      UIBlurEffect *fx = [UIBlurEffect effectWithStyle:bs];
       UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
       bv.userInteractionEnabled = NO;
       [v insertSubview:bv atIndex:0];
       n.blurView = bv;
     }
+    if ([role isEqualToString:@"chrome:tabbar"]) {
+      v.layer.shadowColor = UIColor.blackColor.CGColor;
+      v.layer.shadowOpacity = 0.14f;
+      v.layer.shadowRadius = 14.0;
+      v.layer.shadowOffset = CGSizeMake(0, 4);
+    }
     syncChromeLayout(vc, n);
   } else if ([role isEqualToString:@"chrome:glass_pill"]) {
     v.backgroundColor = UIColor.clearColor;
     v.layer.borderWidth = 0.5;
-    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+    v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.26].CGColor;
     if (!n.blurView) {
       UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
       UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:fx];
@@ -578,10 +605,49 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     }
     syncChromeLayout(vc, n);
   } else if ([role isEqualToString:@"chrome:tab_active"]) {
-    v.backgroundColor = UIColor.clearColor;
+    /* iOS 26 Liquid Glass active tab pill: subtle translucent Cupertino systemBlue glow. */
+    v.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
+    v.layer.cornerRadius = 18.0;
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+  } else if ([role isEqualToString:@"chrome:chip"]) {
+    v.backgroundColor = UIColor.secondarySystemFillColor;
+    v.layer.borderWidth = 0.5;
+    v.layer.borderColor = [[UIColor separatorColor] colorWithAlphaComponent:0.22].CGColor;
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+  } else if ([role isEqualToString:@"chrome:chip_active"]) {
+    v.backgroundColor = UIColor.systemBlueColor;
+    v.layer.borderWidth = 0.0;
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+  } else if ([role isEqualToString:@"chrome:action_btn"]) {
+    v.backgroundColor = UIColor.secondarySystemFillColor;
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
+  } else if ([role isEqualToString:@"chrome:fab"]) {
+    v.backgroundColor = UIColor.systemBlueColor;
+    v.layer.shadowColor = UIColor.systemBlueColor.CGColor;
+    v.layer.shadowOpacity = 0.30f;
+    v.layer.shadowRadius = 10.0;
+    v.layer.shadowOffset = CGSizeMake(0, 4);
+    if (@available(iOS 13.0, *))
+      v.layer.cornerCurve = kCACornerCurveContinuous;
   } else if ([role isEqualToString:@"chrome:card"]) {
     if (@available(iOS 13.0, *))
       v.layer.cornerCurve = kCACornerCurveContinuous;
+    BOOL dark = (vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
+    if (dark) {
+      v.layer.borderWidth = 0.5;
+      v.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
+      v.layer.shadowOpacity = 0.0f;
+    } else {
+      v.layer.borderWidth = 0.0;
+      v.layer.shadowColor = UIColor.blackColor.CGColor;
+      v.layer.shadowOpacity = 0.06f;
+      v.layer.shadowRadius = 10.0;
+      v.layer.shadowOffset = CGSizeMake(0, 3);
+    }
   } else if ([role isEqualToString:@"chrome:heart_burst"]) {
     v.layer.shadowColor = UIColor.blackColor.CGColor;
     v.layer.shadowOpacity = 0.42f;

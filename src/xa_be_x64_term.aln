@@ -2407,8 +2407,14 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 183) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..183 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 186) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182) (fx= op 184) (fx= op 185))
+         (cons (cat "opcode out of range 0..186 at #" (str idx)) errs))
+        ((fx= op 186)
+         (let ((kind (nth 1 ins)))
+           (if (and (pairp (cdr ins)) (null (cdr (cdr ins))) (numberp kind) (not (f64p kind))
+                    (>= kind 0) (<= kind 2))
+             errs
+             (cons (cat "invalid fence kind (0..2) at #" (str idx)) errs))))
         ((or (fx= op 177) (fx= op 178))
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs

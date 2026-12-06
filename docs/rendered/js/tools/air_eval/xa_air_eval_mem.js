@@ -965,24 +965,27 @@ function xaireOpTakesType0P(op) {
       (
         al_equal(op, "l.load.vol") ||
         (
-          al_equal(op, "l.store") ||
+          al_equal(op, "l.store.vol") ||
           (
-            al_equal(op, "l.loadx") ||
+            al_equal(op, "l.store") ||
             (
-              al_equal(op, "l.storex") ||
+              al_equal(op, "l.loadx") ||
               (
-                al_equal(op, "l.load.acq") ||
+                al_equal(op, "l.storex") ||
                 (
-                  al_equal(op, "l.load.sc") ||
+                  al_equal(op, "l.load.acq") ||
                   (
-                    al_equal(op, "l.store.rel") ||
+                    al_equal(op, "l.load.sc") ||
                     (
-                      al_equal(op, "l.store.sc") ||
+                      al_equal(op, "l.store.rel") ||
                       (
-                        al_equal(op, "l.cas") ||
+                        al_equal(op, "l.store.sc") ||
                         (
-                          al_equal(op, "l.xchg") ||
-                          (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                          al_equal(op, "l.cas") ||
+                          (
+                            al_equal(op, "l.xchg") ||
+                            (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                          )
                         )
                       )
                     )

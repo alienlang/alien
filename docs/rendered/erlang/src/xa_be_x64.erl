@@ -1728,6 +1728,7 @@ xa_be_x64_inst_may_use_tmp_p(Ins) ->
         (Op =:= "l.load.sc") orelse
         (Op =:= "l.loadx") orelse
         (Op =:= "l.store") orelse
+        (Op =:= "l.store.vol") orelse
         (Op =:= "l.store.rel") orelse
         (Op =:= "l.store.sc") orelse
         (Op =:= "l.storex") orelse
