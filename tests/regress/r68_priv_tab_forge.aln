@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A private function whose |...| name holds a newline and a tab cannot forge an entry of the privacy table: an unrelated
+;; macro emitting the symbol `x` still expands (42), and the module's own code still runs.
+(module r68tf
+  (export get)
+  (def- |z
+x	y| () 0)
+  (def get () (+ 1 (|z
+x	y|))))
+
+(defmacro twice (e) (list (quote let) (list (list (quote x) e)) (quote (+ x x))))
+
+(import r68tf)
+(def main () (list (twice 21) (r68tf/get)))
