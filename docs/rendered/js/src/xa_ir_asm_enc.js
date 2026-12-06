@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 228 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1973,6 +1973,15 @@ function xaEncMovdquXripDst(xmm, lbl, dst, vaddr, acc) {
 /** Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`). */
 function xaEncMovdquXripRaw(xmm, lbl, vaddr, lbls, acc) {
   return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc);
+}
+
+/** Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15). */
+function xaEncMovdquXripExt(xmm, acc) {
+  const x = xaChkReg16(xmm, "movdqu-xrip");
+  const hi = xaRegHi(x);
+  const mrm = xaModrm(0n, xaRegLo(x), 5n);
+  const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
+  return cons(xaPkU32(0n), cons(pfx, acc));
 }
 
 /** Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs. */

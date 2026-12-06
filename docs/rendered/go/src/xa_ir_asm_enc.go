@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1442,6 +1442,15 @@ func xaEncMovdquXripDst(xmm any, lbl any, dst any, vaddr any, acc any) any {
 // Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
 func xaEncMovdquXripRaw(xmm any, lbl any, vaddr any, lbls any, acc any) any {
 	return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
+}
+
+// Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+func xaEncMovdquXripExt(xmm any, acc any) any {
+	x := xaChkReg16(xmm, "movdqu-xrip")
+	hi := xaRegHi(x)
+	mrm := xaModrm(0, xaRegLo(x), 5)
+	pfx := func() any { if (hi == 1) { return xaPk5(243, 68, 15, 111, mrm) }; return xaPk4(243, 15, 111, mrm) }()
+	return alCons(xaPkU32(0), alCons(pfx, acc))
 }
 
 // Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.

@@ -136,6 +136,11 @@ func xaAirRtW1uFdMmapRoRoutine() any {
 			},
 			[]any{
 				alSym("if"),
+				[]any{alSym("u>"), alSym("fd"), 2147483647},
+				[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), -9, 3}}},
+			},
+			[]any{
+				alSym("if"),
 				[]any{
 					alSym("or"),
 					[]any{alSym("<="), alSym("mlen"), 0},
@@ -1500,6 +1505,7 @@ func xaAirRtW1uUringSubmitRoutine() any {
 		alSym("->"),
 		[]any{alSym("i64")},
 		[]any{alSym("attrs"), alSym("noguard")},
+		[]any{alSym("if"), []any{alSym("u>"), alSym("fd"), 2147483647}, []any{alSym("ret"), -9}},
 		[]any{
 			alSym("let"),
 			[]any{[]any{alSym("params"), alSym("ptr"), []any{alSym("alloca"), 120}}},

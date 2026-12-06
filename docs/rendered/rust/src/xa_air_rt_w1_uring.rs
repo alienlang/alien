@@ -104,6 +104,11 @@ pub fn xa_air_rt_w1u_fd_mmap_ro_routine() -> Val {
             ],
             vec![
                 sym("if"),
+                vec![sym("u>"), sym("fd"), 2147483647],
+                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -9, 3]]]
+            ],
+            vec![
+                sym("if"),
                 vec![
                     sym("or"),
                     vec![sym("<="), sym("mlen"), 0],
@@ -1251,6 +1256,7 @@ pub fn xa_air_rt_w1u_uring_submit_routine() -> Val {
         sym("->"),
         vec![sym("i64")],
         vec![sym("attrs"), sym("noguard")],
+        vec![sym("if"), vec![sym("u>"), sym("fd"), 2147483647], vec![sym("ret"), -9]],
         vec![
             sym("let"),
             vec![vec![sym("params"), sym("ptr"), vec![sym("alloca"), 120]]],
