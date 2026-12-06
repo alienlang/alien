@@ -1,12 +1,12 @@
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-mobile-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-mobile-icon.svg">
-    <img src="assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="44">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-touch-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-touch-icon.svg">
+    <img src="assets/alien-touch-icon.svg" alt="AlienTouch icon" width="44">
   </picture>
 </p>
 
-# Alien-Mobile: Cross-Platform Native Mobile UI & Core Engine (`exp.mobile`)
+# AlienTouch: Cross-Platform Native Mobile UI & Core Engine (`exp.mobile`)
 
 - **Status**: Approved v1.0 (Unanimously converged across Opus, Codex, and Neon in Round 68; 0 CRITICAL, 0 HIGH)
 - **Scope**: Opt-in Extension (`lib/exp/mobile/`, `ext/mobile/`, `tests/mobile/`, `examples/mobile/`, `bench/mobile/`, `docs/EXP-MOBILE.md`)
@@ -18,7 +18,7 @@
 
 Native iOS (Swift/SwiftUI/Xcode) and Android (Kotlin/Jetpack Compose/Gradle) apps suffer from high cold and incremental build latency and split UI codebases. Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves layout/shadow-tree work to C++ (Yoga/Fabric), yet application logic, VDOM element creation, reconciliation coordination, and JSI boundary crossings remain in JavaScript (non-JIT Hermes bytecode on iOS, GC-managed JS heaps).
 
-**Alien-Mobile (`exp.mobile`)** evaluates a **Frozen Thin Native Host + Dual-Mode Alien Engine** built from one checked pure-by-default S-expression app source:
+**AlienTouch (`exp.mobile`)** evaluates a **Frozen Thin Native Host + Dual-Mode Alien Engine** built from one checked pure-by-default S-expression app source:
 
 1. **Frozen Thin Native Hosts (iOS UIKit + Android View/JNI)**:
    - Native platform widgets own OS text rendering/IME, VoiceOver/TalkBack accessibility, native scroll inertia (`UIScrollView` / `AlienScrollView`), ViewController/Fragment presentation stacks, and prebuilt third-party SDKs. Host code compiles once unless native dependencies change.
@@ -102,7 +102,7 @@ Freeze ALL six wire/ABI specs plus positive and negative golden byte vectors in:
 
 All wire reads use explicit little-endian byte assembly (no struct casts), check `remaining >= needed` before advancing, require exact packet consumption (`pos == packet_len`), reject reserved non-zero flags/padding, reject decoded `i64` outside `I_MOB`, and validate UTF-8 strictly.
 
-### 3.1 `AMBP v1`: Alien Mobile Binary Patch Format (Core -> Host)
+### 3.1 `AMBP v1`: AlienTouch Binary Patch Format (Core -> Host)
 
 **Exact 20-Byte Header**:
 - `0..3`: `magic` = `"AMBP"` (`0x50424D41`)
@@ -358,9 +358,9 @@ All arms execute identical input traces, verify **per-frame output hashes** (not
 Five workloads: `flex-layout-500` (500-node nested feed cards x 200 updates), `tree-diff-1000` (1,000-node keyed LIS diff x 100 frames), `lazy-list-10k-scroll` (10,000-item fixed-height feed x 500 frames), `single-row-bump-10k` (single-row state update in a 10,000-item feed measuring O(1) incremental fast-path latency, inspired by `expo/exact`'s scaling suite), and `streaming-chat-60fps` (bounded recent-messages `VStack` inside `SCROLL_VIEW` x 300 frames).
 
 **Honest Arms**:
-- **Alien Mobile AOT (`aot_c11 -O2` + shared C11 layout/diff + mock host apply)**
-- **Alien Mobile Native (`build/alien -O2`, 100% pure Alien `layout.aln`/`reconcile.aln` + mock host apply)**
-- **Alien Mobile Dev VM (`am_vm` + `AMBC v1` + shared C11 layout/diff + mock host apply)**
+- **AlienTouch AOT (`aot_c11 -O2` + shared C11 layout/diff + mock host apply)**
+- **AlienTouch Native (`build/alien -O2`, 100% pure Alien `layout.aln`/`reconcile.aln` + mock host apply)**
+- **AlienTouch Dev VM (`am_vm` + `AMBC v1` + shared C11 layout/diff + mock host apply)**
 - **JS + Native C11 Boundary Proxy (Node V8 JIT + N-API C11 addon calling the exact same C11 layout/diff engine)**: Labeled honestly as a **JS-to-native boundary proxy modeled on RN Fabric's architecture** (not claiming to benchmark upstream Yoga/React).
 - **JS + Native C11 Boundary Proxy (`node --jitless`)**: Labeled transparently as a V8 `--jitless` sensitivity check (not claiming to be Hermes).
 - **Pure-JS VDOM + JS Flexbox Proxy (`node` V8 JIT and `--jitless`)**: Labeled "Pure-JS Proxy (not RN Fabric)", reported for reference only.
