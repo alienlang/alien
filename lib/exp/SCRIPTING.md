@@ -129,7 +129,7 @@ Options:
 
 ## Opt-In Scripting Modules (`lib/exp/`)
 
-These 8 scripting-focused modules are part of the broader **388-module** opt-in `lib/exp/` package tier (see [`lib/exp/README.md`](README.md) for the complete package catalog). Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name> :as <alias>)` (qualified) with `--lib-dir lib` (or automatically via `build/alien-run`):
+These 8 scripting-focused modules are part of the broader **390+-module** opt-in `lib/exp/` package tier (see [`lib/exp/README.md`](README.md) for the complete package catalog). Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name> :as <alias>)` (qualified) with `--lib-dir lib` (or automatically via `build/alien-run`):
 
 | Module | File | Capabilities (max across exports) | Actual Exports & Role |
 |---|---|---|---|

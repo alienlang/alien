@@ -150,6 +150,15 @@
           -1
           (parse-hex-cp-loop txt (fx+ i 1) n (fx+ (fx* acc 16) d))))))
 
+  ;; Parses a decimal string into a non-negative integer (allowing leading zeros), or -1 if invalid or oversized.
+  (def- parse-dec-cp-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte txt i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 1114111))
+          -1
+          (parse-dec-cp-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
+
   ;; Decodes an XML entity starting at '&' (index i), enforcing XML 1.0 Char and lowercase &#x rules.
   (def- decode-xml-entity (txt i n)
     (let ((semi (bytes-find-byte txt (fx+ i 1) 59)))
@@ -166,11 +175,7 @@
             ((and (fx>= (len body) 2) (fx= (byte body 0) 35))
              (let ((cp (if (and (fx>= (len body) 3) (fx= (byte body 1) 120))
                          (parse-hex-cp-loop body 2 (len body) 0)
-                         (let ((num-s (sub body 1 (len body))))
-                           (if (s/digits-p num-s)
-                             (let ((v (string-to-number num-s)))
-                               (if (<= v 1114111) v -1))
-                             -1)))))
+                         (parse-dec-cp-loop body 1 (len body) 0))))
                (if (and (fx>= cp 0) (xml-valid-cp-p cp))
                  (cons 'ok (cons (encode-utf8-cp cp) nxt))
                  (cons 'err (cat "invalid XML numeric character reference at offset " (str i))))))
@@ -615,6 +620,55 @@
                                 (f64->str vw) "," (f64->str vh) ")")))
                (t (validate-svg-rects (cdr rects) name vx vy vw vh)))))))))
 
+  ;; Decodes one XML/HTML entity at '&' offset i in txt[0..n), returning (decoded . next-i) or nil.
+  (def- svg-decode-entity-at (txt i n)
+    (let ((semi (bytes-find-byte txt (fx+ i 1) 59)))
+      (if (fx<= semi (fx+ i 1))
+        nil
+        (let* ((b0 (fx+ i 1))
+               (blen (fx- semi b0))
+               (nxt (fx+ semi 1)))
+          (cond
+            ((and (fx>= blen 2) (fx= (byte txt b0) 35))
+             (let* ((c1 (byte txt (fx+ b0 1)))
+                    (is-hex (or (fx= c1 120) (fx= c1 88)))
+                    (cp (if is-hex
+                          (if (fx>= blen 3) (parse-hex-cp-loop txt (fx+ b0 2) semi 0) -1)
+                          (parse-dec-cp-loop txt (fx+ b0 1) semi 0))))
+               (if (and (fx>= cp 0) (xml-valid-cp-p cp))
+                 (cons (encode-utf8-cp cp) nxt)
+                 nil)))
+            ((fx<= blen 5)
+             (let ((lbody (ascii-lower-str (sub txt b0 semi))))
+               (cond
+                 ((equal lbody "mdash") (cons (u-mdash) nxt))
+                 ((equal lbody "amp") (cons "&" nxt))
+                 ((equal lbody "lt") (cons "<" nxt))
+                 ((equal lbody "gt") (cons ">" nxt))
+                 ((equal lbody "quot") (cons "\"" nxt))
+                 ((equal lbody "apos") (cons "'" nxt))
+                 (t nil))))
+            (t nil))))))
+
+  ;; Decodes numeric and standard entities across raw SVG text via SIMD '&' jumping.
+  (def- svg-decode-all-entities-loop (txt i n seg acc)
+    (let ((amp (if (fx< i n) (bytes-find-byte txt i 38) -1)))
+      (if (fx< amp 0)
+        (if (fx= seg 0)
+          txt
+          (bytes-concat (reverse (if (fx< seg n) (cons (sub txt seg n) acc) acc))))
+        (let ((dec (svg-decode-entity-at txt amp n)))
+          (if (null dec)
+            (svg-decode-all-entities-loop txt (fx+ amp 1) n seg acc)
+            (let ((acc2 (if (fx> amp seg) (cons (sub txt seg amp) acc) acc)))
+              (svg-decode-all-entities-loop txt (cdr dec) n (cdr dec) (cons (car dec) acc2))))))))
+
+  ;; Returns SVG text with all numeric entities and &mdash;/XML entities decoded across elements and attributes.
+  (def- svg-decode-all-entities (svg-text)
+    (if (fx< (bytes-find-byte svg-text 0 38) 0)
+      svg-text
+      (svg-decode-all-entities-loop svg-text 0 (len svg-text) 0 nil)))
+
   ;; Tests whether any decoded <text> element contains needle.
   (def- texts-contain-p (texts needle)
     (cond
@@ -622,12 +676,12 @@
       ((s/contains (at (car texts) 1) needle) t)
       (t (texts-contain-p (cdr texts) needle))))
 
-  ;; Rejects literal UTF-8 or entity-encoded em dashes (U+2014) anywhere in generated SVGs.
-  (def- svg-has-mdash-p (svg-text texts)
+  ;; Rejects literal UTF-8 or entity-encoded em dashes (U+2014) across raw SVG, attributes, titles, comments, and text nodes.
+  (def- svg-has-mdash-p (svg-text decoded-svg texts)
     (let ((md (u-mdash)))
       (or (s/contains svg-text md)
-          (svg-ci-contains svg-text "&#8212;")
-          (svg-ci-contains svg-text "&#x2014;")
+          (s/contains decoded-svg md)
+          (svg-ci-contains svg-text "&mdash;")
           (texts-contain-p texts md))))
 
   ;; Tests whether hay[pos..pos+nlen) matches lowercase needle ASCII case-insensitively.
@@ -655,17 +709,108 @@
            pos
            (svg-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
 
-  ;; Tests whether hay contains lowercase needle (ASCII case-insensitive).
-  (def- svg-ci-contains (hay needle)
+  ;; Finds the first ASCII case-insensitive match of lowercase needle in hay at or after start, or -1.
+  (def- svg-ci-find-from (hay start needle)
     (let ((nlen (len needle))
           (hlen (len hay)))
       (cond
-        ((fx= nlen 0) t)
-        ((fx> nlen hlen) nil)
+        ((fx= nlen 0) start)
+        ((fx> (fx+ start nlen) hlen) -1)
         (t
          (let* ((b0 (byte needle 0))
                 (b0u (if (and (fx>= b0 97) (fx<= b0 122)) (fx- b0 32) b0)))
-           (fx>= (svg-ci-find-loop hay 0 (fx- hlen nlen) needle nlen b0 b0u) 0))))))
+           (svg-ci-find-loop hay start (fx- hlen nlen) needle nlen b0 b0u))))))
+
+  ;; Tests whether hay contains lowercase needle (ASCII case-insensitive).
+  (def- svg-ci-contains (hay needle)
+    (fx>= (svg-ci-find-from hay 0 needle) 0))
+
+  ;; Tests whether byte b terminates a path or URL token around a /home/ segment.
+  (def- svg-home-delim-byte-p (b)
+    (or (fx<= b 32)
+        (fx= b 34) (fx= b 39) (fx= b 96)
+        (fx= b 40) (fx= b 41) (fx= b 91) (fx= b 93)
+        (fx= b 60) (fx= b 62)
+        (fx= b 44) (fx= b 59) (fx= b 124) (fx= b 92)))
+
+  ;; Scans an angle-bracketed placeholder like <user> starting after '<', returning offset after '>' or stop index.
+  (def- svg-home-angle-end (hay j n)
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (cond
+          ((fx= b 62) (fx+ j 1))
+          ((or (fx= b 47) (svg-home-delim-byte-p b)) j)
+          (t (svg-home-angle-end hay (fx+ j 1) n))))))
+
+  ;; Scans the path segment immediately after /home/ until '/', whitespace, or a delimiter.
+  (def- svg-home-seg-end (hay j n)
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (if (or (fx= b 47) (svg-home-delim-byte-p b))
+          j
+          (svg-home-seg-end hay (fx+ j 1) n)))))
+
+  ;; Walks backward from index i to find the start of the enclosing non-delimiter token.
+  (def- svg-url-tok-start (hay i)
+    (cond
+      ((fx< i 0) 0)
+      ((svg-home-delim-byte-p (byte hay i)) (fx+ i 1))
+      (t (svg-url-tok-start hay (fx- i 1)))))
+
+  ;; Returns t when /home/ at hit sits inside a non-file:// URL token (such as http:// or https://).
+  (def- svg-preceded-by-http-url-p (hay hit)
+    (let* ((ts (svg-url-tok-start hay (fx- hit 1)))
+           (pfx (ascii-lower-str (sub hay ts hit))))
+      (and (fx>= (string-find pfx "://" 0) 0)
+           (not (s/contains pfx "file://")))))
+
+  ;; Matches generic placeholder or web-route segments allowed under /home/<seg>/<subpath>.
+  (def- svg-home-placeholder-p (lseg)
+    (or (equal lseg "<user>")
+        (equal lseg "<name>")
+        (equal lseg "{user}")
+        (equal lseg "user")
+        (equal lseg "alice")
+        (equal lseg "bob")
+        (equal lseg "ubuntu")
+        (equal lseg "runner")
+        (equal lseg "app")
+        (equal lseg "workspace")
+        (equal lseg "docs")
+        (equal lseg "feed")
+        (equal lseg "page")
+        (equal lseg "index")))
+
+  ;; Inspects every case-insensitive /home/ occurrence in hay[pos..n) for local developer home-path leaks.
+  (def- svg-has-local-home-leak-loop (hay pos n)
+    (let ((hit (svg-ci-find-from hay pos "/home/")))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 6)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (if (fx= (byte hay s0) 60)
+                         (svg-home-angle-end hay (fx+ s0 1) n)
+                         (svg-home-seg-end hay s0 n)))
+                   (lseg (if (fx> s1 s0) (ascii-lower-str (sub hay s0 s1)) "")))
+              (cond
+                ((fx<= s1 s0) (svg-has-local-home-leak-loop hay s0 n))
+                ((equal lseg "yariv") t)
+                ((svg-preceded-by-http-url-p hay hit)
+                 (svg-has-local-home-leak-loop hay s0 n))
+                ((and (fx< s1 n)
+                      (fx= (byte hay s1) 47)
+                      (fx< (fx+ s1 1) n)
+                      (not (svg-home-delim-byte-p (byte hay (fx+ s1 1))))
+                      (not (svg-home-placeholder-p lseg)))
+                 t)
+                (t (svg-has-local-home-leak-loop hay s0 n)))))))))
+
+  ;; Returns t when hay contains a leaked local /home/ path (always /home/yariv, or non-URL non-placeholder /home/<user>/<subpath>).
+  (def- svg-has-local-home-leak-p (hay)
+    (svg-has-local-home-leak-loop hay 0 (len hay)))
 
   ;; Tests whether any decoded <text> element contains lowercase needle case-insensitively.
   (def- texts-ci-contain-p (texts needle)
@@ -674,20 +819,36 @@
       ((svg-ci-contains (at (car texts) 1) needle) t)
       (t (texts-ci-contain-p (cdr texts) needle))))
 
-  ;; Returns the first forbidden OSS IP token found in raw SVG or decoded text nodes, or nil.
-  (def- svg-find-ip-loop (svg-text texts toks)
+  ;; Tests whether any decoded <text> element triggers the structured local /home/ leak guard.
+  (def- texts-have-home-leak-p (texts)
+    (cond
+      ((null texts) nil)
+      ((svg-has-local-home-leak-p (at (car texts) 1)) t)
+      (t (texts-have-home-leak-p (cdr texts)))))
+
+  ;; Returns the first forbidden OSS IP token found in raw SVG, entity-decoded SVG, or decoded text nodes, or nil.
+  (def- svg-find-ip-loop (svg-text decoded-svg texts toks)
     (if (null toks)
       nil
       (let ((tok (car toks)))
-        (if (or (svg-ci-contains svg-text tok) (texts-ci-contain-p texts tok))
+        (if (or (svg-ci-contains svg-text tok)
+                (svg-ci-contains decoded-svg tok)
+                (texts-ci-contain-p texts tok))
           tok
-          (svg-find-ip-loop svg-text texts (cdr toks))))))
+          (svg-find-ip-loop svg-text decoded-svg texts (cdr toks))))))
 
-  ;; Checks generated SVG content and decoded text nodes for internal OSS IP tokens.
-  (def- svg-find-oss-ip-token (svg-text texts)
-    (svg-find-ip-loop svg-text texts
-      (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
-            "fwdproxy" "/home/" "agent:yariv.")))
+  ;; Checks generated SVG content, entity-decoded full SVG, and decoded text nodes for internal OSS IP tokens.
+  (def- svg-find-oss-ip-token (svg-text decoded-svg texts)
+    (let ((hit (svg-find-ip-loop svg-text decoded-svg texts
+                 (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
+                       "fwdproxy" "agent:yariv." "+meta"))))
+      (cond
+        ((not (null hit)) hit)
+        ((or (svg-has-local-home-leak-p svg-text)
+             (svg-has-local-home-leak-p decoded-svg)
+             (texts-have-home-leak-p texts))
+         "/home/")
+        (t nil))))
 
   ;; Validates SVG XML 1.0 well-formedness, viewBox/size, forbidden tokens, and text/rect bounds.
   (def validate-svg (svg-text name)
@@ -705,11 +866,12 @@
                    (rattrs (at doc 1))
                    (texts (at doc 2))
                    (rects (at doc 3))
-                   (bad-ip (svg-find-oss-ip-token svg-text texts)))
+                   (decoded-svg (svg-decode-all-entities svg-text))
+                   (bad-ip (svg-find-oss-ip-token svg-text decoded-svg texts)))
               (cond
                 ((not (equal (xml-local-name root-tag) "svg"))
                  (cons 'err (cat name ": root element is not <svg>")))
-                ((svg-has-mdash-p svg-text texts)
+                ((svg-has-mdash-p svg-text decoded-svg texts)
                  (cons 'err (cat name ": contains forbidden em-dash (U+2014)")))
                 ((not (null bad-ip))
                  (cons 'err (cat name ": contains forbidden internal token '" bad-ip "'")))
