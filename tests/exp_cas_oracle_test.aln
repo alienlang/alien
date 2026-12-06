@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; tests/exp_cas_oracle_test.aln -- Live Python decimal / fractions differential oracle for exp.decimal,
 ;;; exp.rational and exp.cas.
 ;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/exp_cas_oracle_test.aln --run main [-- N]
