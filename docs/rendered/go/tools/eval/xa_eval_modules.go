@@ -3244,12 +3244,11 @@ func xaeMresFormNames(hn any, f any, nm any) any {
 	}
 }
 
-// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+// Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`).
 func xaeMresPutAll(names any, acc any) any {
 	if (names == nil) {
 		return acc
-	} else if (((alLen(alHead(names)) >= 8) && alEqual(alSub(alHead(names), 0, 8), "__xa_mh_")) ||
-		(stringFind(alHead(names), "\n", 0) >= 0)) {
+	} else if ((alLen(alHead(names)) >= 8) && alEqual(alSub(alHead(names), 0, 8), "__xa_mh_")) {
 		return xaeMresPutAll(alTail(names), acc)
 	} else {
 		return xaeMresPutAll(alTail(names), alPut(acc, alHead(names), true))

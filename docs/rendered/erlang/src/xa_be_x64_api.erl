@@ -5219,7 +5219,8 @@ xa_be_x64_compile_jit(Forms, Symalist, Jitvbase) ->
 %% compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 %% budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
 %% `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
-%% user macros reach (`xa-umac-scratch-shake`).
+%% user macros reach (`xa-umac-scratch-shake`), and when its helpers shadow builtins its generated code calls them by
+%% their `__xa_b_` aliases (`xa-umac-shield-forms`).
 % !caps: !io
 xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Forms = xa_norm_vec_lits(Forms0),
@@ -5255,8 +5256,13 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
         false -> xa_sbx_check_depth(Expanded)
     end,
     _Nstd = xa_sb_check_no_std_redef(Expanded),
-    Stdforms = xa_prep_std_forms(Expanded),
-    Pforms = xa_append_fast(Stdforms, Expanded),
+    Snames = xa_prep_shadow_names(Expanded, nil),
+    Uforms = case (al_truthy(Mscratch) andalso (not (Snames =:= nil orelse Snames =:= []))) of
+        true -> xa_umac_shield_forms(Expanded, Snames);
+        false -> Expanded
+    end,
+    Stdforms = xa_prep_std_forms_sn(Snames),
+    Pforms = xa_append_fast(Stdforms, Uforms),
     Cspec = xa_sandbox_caps_spec(Caps),
     Cf = xa_cflags_with_tc(
         [nil, Cspec, true],
@@ -5268,7 +5274,7 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(Pforms, Mod0)),
     Mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(Mod1), true)),
     Mod1s = case al_truthy(Mscratch) of
-        true -> xa_umac_scratch_shake(Mod1u, Expanded, Stdforms);
+        true -> xa_umac_scratch_shake(Mod1u, Uforms, Stdforms);
         false -> xa_shake_mod(Mod1u, nil)
     end,
     Mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(Mod1s, true)),

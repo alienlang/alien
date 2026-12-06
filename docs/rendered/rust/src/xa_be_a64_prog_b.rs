@@ -1447,7 +1447,8 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 
 /// Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
 /// Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64); the defmacro
-/// expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`).
+/// expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`) and
+/// calls shadowed builtins from its generated code by their `__xa_b_` aliases (`xa-umac-shield-forms`).
 // !caps: !io
 pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
@@ -1466,8 +1467,14 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let expanded = xa_expand_macros_lim(mforms, (if al_truthy(&(mscratch)) { 0 } else { 20000 }));
     let _dchk2 = (if al_truthy(&(mscratch)) { true } else { xa_sbx_check_depth(expanded) });
     let _nstd = xa_sb_check_no_std_redef(expanded);
-    let stdforms = xa_prep_std_forms(expanded);
-    let pforms = xa_append_fast(stdforms, expanded);
+    let snames = xa_prep_shadow_names(expanded, None);
+    let uforms = if (al_truthy(&(mscratch)) && (!snames.is_none())) {
+        xa_umac_shield_forms(expanded, snames)
+    } else {
+        expanded
+    };
+    let stdforms = xa_prep_std_forms_sn(snames);
+    let pforms = xa_append_fast(stdforms, uforms);
     let cspec = xa_sandbox_caps_spec(caps);
     let cf = xa_cflags_with_tc(
         vec![None, cspec, true],
@@ -1479,7 +1486,7 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
     let mod1s = if al_truthy(&(mscratch)) {
-        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+        xa_umac_scratch_shake(mod1u, uforms, stdforms)
     } else {
         xa_shake_mod(mod1u, None)
     };

@@ -691,8 +691,7 @@ xa_xao_run_base_waves(Forms, BaseMset, StartId, PassNum, AllowPre, Left) ->
                         Authcounts,
                         PreMset,
                         nil,
-                        xa_umac_mres_table(Forms, Ready, PreMset),
-                        xa_umac_tbl_fast_p(Helpers)
+                        xa_umac_mres_table(Forms, Ready, PreMset)
                     ),
                     MacFns = al_car(CrMacs),
                     Forms2 = case al_truthy(Hasauth) of
