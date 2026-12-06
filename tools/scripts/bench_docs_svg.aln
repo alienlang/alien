@@ -994,7 +994,7 @@
                    (emit-two-panel-badge p1 panel-y panel-w panel-h "9.6" (cat "Alien source: " p1-badge) acc3)))
            (acc5 (emit-panel-frame p2 panel-y panel-w panel-h
                    "Compiled Binary / Bytecode (KB / MB)"
-                   "Alien emits fully static 0-libc ELF64 binaries" acc4))
+                   (cat "Alien emits fully static 0-libc ELF64 binaries " (u-mdot) " Linear scale") acc4))
            (bvals (lfilter-map (lambda (r) (let ((b (at r 1))) (if (pos-int-p b) (f64 b) nil))) bin-rows))
            (acc6 (emit-bin-size-rows bin-rows 0 p2 panel-y panel-w
                    (if (null bvals) 1.0 (list-max-f64 bvals)) acc5))
@@ -1344,89 +1344,87 @@
                      "10.4" fw col-t "10.0" fw col-t 5.5 10.0 "2.5" acc)))
         (emit-ml-decode-rows (cdr rows) (fx+ idx 1) px py panel-w vmax acc2))))
 
-  ;; Emits normalized single-bar rows starting at ry0 inside Panel 2 of the Alien-ML inference chart onto acc.
-  (def- emit-ml-inf-rows (rows idx px ry0 panel-w acc)
+  ;; Emits single-bar rows scaled linearly against vmax starting at ry0 inside Panel 2 of the Alien-ML inference chart.
+  (def- emit-ml-inf-rows (rows idx px ry0 panel-w vmax acc)
     (if (null rows)
       acc
       (let* ((r (car rows))
-             (frac (at r 2))
+             (val (at r 2))
              (bold (at r 4))
              (ry (f64+ ry0 (f64* (f64 idx) 26.0)))
              (bw-max (f64- panel-w 28.0))
-             (fill-w (if (and (not (null frac)) (f64-finite-p frac) (f64> frac 0.0))
-                       (exact-bar-width (f64* frac bw-max) bw-max)
+             (fill-w (if (and (pos-f64-p val) (pos-f64-p vmax))
+                       (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max)
                        nil))
              (fw (if bold "700" "600"))
              (acc2 (emit-track-bar px panel-w ry (at r 0) (at r 1) fill-w (at r 3)
                      "10.0" fw (if bold (text-primary) (text-secondary))
                      "9.8" fw (if bold (arm-color "alien_pure") (text-primary))
                      5.0 8.5 "2.5" acc)))
-        (emit-ml-inf-rows (cdr rows) (fx+ idx 1) px ry0 panel-w acc2))))
+        (emit-ml-inf-rows (cdr rows) (fx+ idx 1) px ry0 panel-w vmax acc2))))
 
-  ;; Computes a safe normalized fraction num/den clamped to [0.0, 1.0], or nil when invalid.
-  (def- ml-safe-frac (num den)
-    (if (and (pos-f64-p num) (pos-f64-p den))
-      (let ((r (f64/ num den)))
-        (if (f64-finite-p r) (f64-max 0.0 (f64-min 1.0 r)) nil))
-      nil))
+  ;; Emits paired (baseline, measured) latency rows scaled linearly to max(baseline, measured) without clamping.
+  (def- emit-ml-inf-paired-rows (rows idx px ry0 panel-w acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (bv (at r 2))
+             (mv (at r 3))
+             (mcol (at r 4))
+             (bold (at r 5))
+             (rmax (conc-max-pos (list bv mv)))
+             (ry (f64+ ry0 (f64* (f64 idx) 30.5)))
+             (bx (f64+ px 14.0))
+             (bw-max (f64- panel-w 28.0))
+             (ty1 (f64+ ry 4.0))
+             (ty2 (f64+ ry 11.0))
+             (fw (if bold "700" "600"))
+             (acc1 (push-lines
+                     (list
+                       (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 ry)) ("font-size" "10.0")
+                                         ("font-weight" fw) ("fill" (if bold (text-primary) (text-secondary))))
+                         (xesc (at r 0)))
+                       (svg-elem "text" (("x" (fmt1 (f64+ bx bw-max))) ("y" (fmt1 ry)) ("text-anchor" "end")
+                                         ("font-size" "9.8") ("font-weight" fw)
+                                         ("fill" (if bold (arm-color "alien_pure") (text-primary))))
+                         (xesc (at r 1)))
+                       (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 bw-max))
+                                  ("height" "5.5") ("rx" "2.2") ("fill" (grid-color)))
+                       (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 bw-max))
+                                  ("height" "5.5") ("rx" "2.2") ("fill" (grid-color))))
+                     acc))
+             (acc2 (if (and (pos-f64-p bv) (pos-f64-p rmax))
+                     (let ((bw (exact-bar-width (f64* (f64/ bv rmax) bw-max) bw-max)))
+                       (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 bw))
+                                        ("height" "5.5") ("rx" "2.2") ("fill" (arm-color "c_o2")))
+                             acc1))
+                     acc1))
+             (acc3 (if (and (pos-f64-p mv) (pos-f64-p rmax))
+                     (let ((mw (exact-bar-width (f64* (f64/ mv rmax) bw-max) bw-max)))
+                       (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 mw))
+                                        ("height" "5.5") ("rx" "2.2") ("fill" mcol))
+                             acc2))
+                     acc2)))
+        (emit-ml-inf-paired-rows (cdr rows) (fx+ idx 1) px ry0 panel-w acc3))))
 
-  ;; Appends parenthetical detail strings to lead without exceeding max-chars so badge text always fits its pill.
-  (def- ml-fit-badge-details-loop (lead details max-chars chosen)
-    (if (null details)
-      (if (null chosen)
-        lead
-        (cat lead " (" (string-join (reverse chosen) ", ") ")"))
-      (let* ((next-chosen (cons (car details) chosen))
-             (cand (cat lead " (" (string-join (reverse next-chosen) ", ") ")")))
-        (if (fx<= (utf8-char-len cand) max-chars)
-          (ml-fit-badge-details-loop lead (cdr details) max-chars next-chosen)
-          (ml-fit-badge-details-loop lead nil max-chars chosen)))))
-
-  ;; Tallies Panel 1 paired wins, losses, ties, and highlight tags using the conc-beats-p threshold.
-  (def- ml-p1-tally-loop (specs total wins losses ties clear-rev par-rev tie-rev)
-    (if (null specs)
-      (vec total wins losses ties (reverse clear-rev) (reverse par-rev) (reverse tie-rev))
-      (let* ((sp (car specs))
-             (sname (at sp 0))
-             (al (at sp 1))
-             (pt (at sp 2)))
-        (if (and (pos-f64-p al) (pos-f64-p pt))
-          (cond
-            ((conc-beats-p pt al)
-             (let ((r (f64/ pt al)))
-               (if (f64-ge r 1.05)
-                 (ml-p1-tally-loop (cdr specs) (fx+ total 1) (fx+ wins 1) losses ties
-                   (cons (cat sname " " (ml-fmt-x2 r)) clear-rev) par-rev tie-rev)
-                 (ml-p1-tally-loop (cdr specs) (fx+ total 1) (fx+ wins 1) losses ties
-                   clear-rev (cons (cat sname " parity") par-rev) tie-rev))))
-            ((conc-beats-p al pt)
-             (ml-p1-tally-loop (cdr specs) (fx+ total 1) wins (fx+ losses 1) ties
-               clear-rev par-rev tie-rev))
-            (t
-             (ml-p1-tally-loop (cdr specs) (fx+ total 1) wins losses (fx+ ties 1)
-               clear-rev par-rev (cons (cat sname " parity") tie-rev))))
-          (ml-p1-tally-loop (cdr specs) total wins losses ties clear-rev par-rev tie-rev)))))
-
-  ;; Builds the factual dynamic badge (positive . text) for Panel 1, or nil when no paired workloads exist.
-  (def- build-ml-p1-badge (specs)
-    (let* ((res (ml-p1-tally-loop specs 0 0 0 0 nil nil nil))
+  ;; Builds the factual dynamic badge (positive . text) for Panel 1 showing win count and 2-decimal speedup range.
+  (def- build-ml-p1-badge (pairs)
+    (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
            (wins (at res 1))
            (losses (at res 2))
            (ties (at res 3))
-           (clear-w (at res 4))
-           (par-w (at res 5))
-           (exact-t (at res 6))
-           (details (append clear-w (append par-w exact-t))))
+           (win-pairs (at res 4)))
       (cond
         ((fx= total 0) nil)
         ((fx> wins 0)
-         (cons t (ml-fit-badge-details-loop (cat "Alien faster on " (str wins) " of " (str total)) details 60 nil)))
+         (let ((rstr (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (cons t (cat "Alien faster on " (str wins) " of " (str total) " (" rstr ")"))))
         ((fx> ties 0)
-         (cons nil (ml-fit-badge-details-loop (cat "Parity on " (str ties) " of " (str total)) exact-t 60 nil)))
+         (cons nil (cat "Parity on " (str ties) " of " (str total))))
         (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
 
-  ;; Builds the factual badge (positive . text) for Panel 2 using fmt-pct-better (round-half-to-even).
+  ;; Builds the factual badge (positive . text) for Panel 2, omitting percentages once all speedups exceed 99% (100x).
   (def- build-ml-p2-badge (pairs)
     (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
            (total (at res 0))
@@ -1439,18 +1437,19 @@
         ((fx> wins 0)
          (let* ((ratios (ml-pairs-ratios win-pairs))
                 (rstr (ml-fmt-ratio-range ratios))
-                (pstr (ml-fmt-pct-range win-pairs)))
+                (above-99 (f64-ge (list-min-f64 ratios) 100.0))
+                (pstr (if above-99 "" (ml-fmt-pct-range win-pairs))))
            (if (fx= wins total)
              (cons t (if (fx> (len pstr) 0)
                        (cat pstr " faster plan compile (" rstr ")")
-                       (cat "Faster plan compile (" rstr ")")))
+                       (cat rstr " faster plan compile")))
              (cons t (cat "Alien faster on " (str wins) " of " (str total) " ("
                           (if (fx> (len pstr) 0) (cat pstr ", " rstr) rstr) ")")))))
         ((fx> ties 0)
          (cons nil (cat "Parity on " (str ties) " of " (str total))))
         (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
 
-  ;; Builds the data-derived Panel 3 badge comparing Q4_G32 decode throughput and weight size against FP32.
+  ;; Builds the data-derived Panel 3 badge comparing Q4_G32 decode throughput and weight size against FP32 (neutral below 100%).
   (def- build-ml-p3-badge (tps-q4 tps-fp32 b-q4 b-fp32)
     (if (and (pos-f64-p tps-q4) (pos-f64-p tps-fp32))
       (let* ((pct-raw (f64* (f64/ tps-q4 tps-fp32) 100.0))
@@ -1462,7 +1461,7 @@
                        (cat " at " (ml-fmt-x (f64/ (int->finite-f64 b-fp32) (int->finite-f64 b-q4)))
                             " smaller weights")
                        "")))
-            (cons t (cat "Q4_G32" verb (str keep) "% of FP32 decode speed" wt)))))
+            (cons (>= keep 100) (cat "Q4_G32" verb (str keep) "% of FP32 decode speed" wt)))))
       nil))
 
   ;; Formats a quantized decode row string "<tok/s>" with optional "(<N>%)" retention vs FP32.
@@ -1493,10 +1492,10 @@
             (cat kbs " (" (fmt1 cx) "x)")
             kbs)))))
 
-  ;; Builds the JSON-grounded subtitle line for bench-ml.svg without fabricating absent metadata fields.
-  (def- build-ml-svg-subtitle (cpu threads iters zero-leaks has-any mdot-sep)
+  ;; Builds the JSON-grounded subtitle line for ML charts from host, count label, and leak status.
+  (def- build-ml-svg-subtitle (lead cpu threads count-part zero-leaks has-any unavail-msg mdot-sep)
     (if (not has-any)
-      "ML benchmark data unavailable (run bench/ml to populate)"
+      unavail-msg
       (let* ((host-part
                (cond
                  ((and (fx> (len cpu) 0) (not (null threads))) (cat cpu " (" (str threads) " threads)"))
@@ -1504,12 +1503,19 @@
                  ((not (null threads)) (cat (str threads) " threads"))
                  (t nil)))
              (parts (keep-some
-                      (list host-part
-                            (if (not (null iters)) (cat "Median of " (str iters) " runs") nil)
-                            (if zero-leaks "0 leaked handles" nil)))))
+                      (list lead host-part count-part (if zero-leaks "0 leaked handles" nil)))))
         (if (null parts)
           "Alien-ML CPU benchmarks"
           (string-join parts mdot-sep)))))
+
+  ;; Formats a paired latency change label "base -> meas ms (Xx)" or partial fallback when one side is missing.
+  (def- ml-inf-pair-str (base meas)
+    (cond
+      ((and (pos-f64-p base) (pos-f64-p meas))
+       (cat (fmt2 base) " -> " (fmt2 meas) " ms (" (ml-fmt-x2 (f64/ base meas)) ")"))
+      ((pos-f64-p base) (cat (fmt2 base) " -> n/a"))
+      ((pos-f64-p meas) (cat "n/a -> " (fmt2 meas) " ms"))
+      (t "n/a")))
 
   ;; Emits Chart 8 Panel 1 (Quantized Decode by Mode) and its comparison badge.
   (def- emit-ml-panel3-decode (p1 y1 panel-w panel-h mdot-sep tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc)
@@ -1532,35 +1538,30 @@
       (if (null p3-badge) acc1
         (emit-ml-panel-badge p1 y1 panel-w panel-h "9.0" (cdr p3-badge) (car p3-badge) acc1))))
 
-  ;; Emits Chart 8 Panel 2 (Quantized Weights, Prefix Cache & CoW Fork) and its badge.
+  ;; Emits Chart 8 Panel 2 (Quantized Weights, Prefix Cache & CoW Fork) with proportional unclamped scales.
   (def- emit-ml-panel4-inf (p2 y1 panel-w panel-h mdot-sep m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4 rc-cold rc-warm fk-indep fk-fork acc)
     (let* ((fp32-f (if (pos-int-p b-fp32) (int->finite-f64 b-fp32) nil))
            (q8-f (if (pos-int-p b-q8) (int->finite-f64 b-q8) nil))
            (vnni-f (if (pos-int-p b-vnni) (int->finite-f64 b-vnni) nil))
            (q4-f (if (pos-int-p b-q4) (int->finite-f64 b-q4) nil))
+           (wt-max (conc-max-pos (list fp32-f q8-f vnni-f q4-f)))
            (q4-smaller (and (pos-int-p b-q4) (pos-int-p b-fp32) (< b-q4 b-fp32)))
            (rc-win (conc-beats-p rc-cold rc-warm))
-           (rc-str (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm))
-                     (cat (fmt2 rc-cold) " -> " (fmt2 rc-warm) " ms (" (ml-fmt-x2 (f64/ rc-cold rc-warm)) ")")
-                     "n/a"))
+           (rc-slow (conc-beats-p rc-warm rc-cold))
            (fk-win (conc-beats-p fk-indep fk-fork))
-           (fk-str (if (and (pos-f64-p fk-indep) (pos-f64-p fk-fork))
-                     (cat (fmt2 fk-indep) " -> " (fmt2 fk-fork) " ms (" (ml-fmt-x2 (f64/ fk-indep fk-fork)) ")")
-                     "n/a"))
+           (fk-slow (conc-beats-p fk-fork fk-indep))
            (wt-rows (list
-                      (vec "FP32 Weights" (ml-quant-val-str m-fp32 b-fp32)
-                           (if (pos-f64-p fp32-f) 1.0 nil) (arm-color "c_o2") nil)
-                      (vec "Q8_0 Weights" (ml-quant-val-str m-q8 b-fp32)
-                           (ml-safe-frac q8-f fp32-f) (arm-color "ml_q8") nil)
-                      (vec "Q8_VNNI Weights" (ml-quant-val-str m-vnni b-fp32)
-                           (ml-safe-frac vnni-f fp32-f) (arm-color "ml_q8") nil)
-                      (vec "Q4_G32 Weights" (ml-quant-val-str m-q4 b-fp32)
-                           (ml-safe-frac q4-f fp32-f) (arm-color "ml_q4") q4-smaller)))
+                      (vec "FP32 Weights" (ml-quant-val-str m-fp32 b-fp32) fp32-f (arm-color "c_o2") nil)
+                      (vec "Q8_0 Weights" (ml-quant-val-str m-q8 b-fp32) q8-f (arm-color "ml_q8") nil)
+                      (vec "Q8_VNNI Weights" (ml-quant-val-str m-vnni b-fp32) vnni-f (arm-color "ml_q8") nil)
+                      (vec "Q4_G32 Weights" (ml-quant-val-str m-q4 b-fp32) q4-f (arm-color "ml_q4") q4-smaller)))
            (lat-rows (list
-                       (vec "Radix Cache TTFT" rc-str (ml-safe-frac rc-warm rc-cold)
-                            (if rc-win (arm-color "alien_pure") (arm-color "c_o2")) rc-win)
-                       (vec "CoW Fork Rollouts" fk-str (ml-safe-frac fk-fork fk-indep)
-                            (if fk-win (arm-color "alien_pure") (arm-color "c_o2")) fk-win)))
+                       (vec "Radix Cache TTFT" (ml-inf-pair-str rc-cold rc-warm) rc-cold rc-warm
+                            (cond (rc-win (arm-color "alien_pure")) (rc-slow (arm-color "ml_pytorch")) (t (arm-color "c_o2")))
+                            rc-win)
+                       (vec "CoW Fork Rollouts" (ml-inf-pair-str fk-indep fk-fork) fk-indep fk-fork
+                            (cond (fk-win (arm-color "alien_pure")) (fk-slow (arm-color "ml_pytorch")) (t (arm-color "c_o2")))
+                            fk-win)))
            (q4-part (if (and (pos-f64-p fp32-f) (pos-f64-p q4-f) (conc-beats-p fp32-f q4-f))
                       (let ((pq (fmt-pct-better q4-f fp32-f)))
                         (if (null pq) nil (cat pq " smaller Q4 weights (" (ml-fmt-x (f64/ fp32-f q4-f)) ")")))
@@ -1575,14 +1576,14 @@
                       nil))
            (p4-parts (keep-some (list q4-part rc-part fk-part)))
            (p4-badge (if (null p4-parts) nil (string-join p4-parts mdot-sep)))
-           (acc1 (emit-ml-inf-rows wt-rows 0 p2 (f64+ y1 56.0) panel-w
+           (acc1 (emit-ml-inf-rows wt-rows 0 p2 (f64+ y1 56.0) panel-w wt-max
                    (emit-panel-frame p2 y1 panel-w panel-h
                      "Quantized Weights, Prefix Cache & CoW Fork"
                      (cat "% of FP32 / uncached baseline" mdot-sep "Linear" mdot-sep "Lower is better")
                      acc)))
            (acc2 (emit-scale-group-sep p2 panel-w (f64+ y1 155.5) (f64+ y1 166.0)
-                   "Latency (% of uncached / indep)" acc1))
-           (acc3 (emit-ml-inf-rows lat-rows 0 p2 (f64+ y1 180.0) panel-w acc2)))
+                   "Latency (% of uncached / independent runs)" acc1))
+           (acc3 (emit-ml-inf-paired-rows lat-rows 0 p2 (f64+ y1 180.0) panel-w acc2)))
       (if (null p4-badge) acc3
         (emit-two-panel-badge p2 y1 panel-w panel-h "9.0" p4-badge acc3))))
 
@@ -1606,12 +1607,14 @@
              (pt-ver (get-ml-meta-str ml "pytorch_version" ""))
              (commit (get-ml-meta-str ml "alien_commit" ""))
              (zero-leaks (ml-zero-leaks-p ml))
-             (has-any (or (pos-f64-p al-gemm) (pos-f64-p al-gemm-b) (pos-f64-p al-fuse-e)
-                          (pos-f64-p al-fuse-f) (pos-f64-p al-kv) (pos-f64-p al-step)
-                          (pos-f64-p al-c1) (pos-f64-p al-cm) (pos-f64-p al-fc)
-                          (pos-f64-p pt-gemm) (pos-f64-p pt-step) (pos-f64-p pt-c1)))
+             (all-vals (list al-gemm pt-gemm al-gemm-b pt-gemm-b al-fuse-e pt-fuse-e
+                             al-fuse-f pt-fuse-f al-kv pt-kv al-step pt-step
+                             al-c1 pt-c1 al-cm pt-cm al-fc pt-fc))
+             (has-any (not (null (conc-max-pos all-vals))))
              (mdot-sep (cat " " (u-mdot) " "))
-             (sub-txt (build-ml-svg-subtitle cpu threads iters zero-leaks has-any mdot-sep))
+             (count-part (if (not (null iters)) (cat "Median of " (str iters) " runs") nil))
+             (sub-txt (build-ml-svg-subtitle nil cpu threads count-part zero-leaks has-any
+                        "ML benchmark data unavailable (run bench/ml to populate)" mdot-sep))
              (title "Alien-ML vs. PyTorch (CPU)")
              (desc "Two-panel linear-scale benchmark comparing Alien-ML against PyTorch on core op/training latency and graph plan compile time (lower is better).")
              (legend-arms (list
@@ -1635,17 +1638,17 @@
                                  (vec "GPT-2 KV decode (ms/tok)" al-kv pt-kv)))
                           (vec "Own scale (training step)"
                                (list (vec "MiniGPT train step (ms/step)" al-step pt-step)))))
-             (p1-specs (list
-                         (vec "GEMM" al-gemm pt-gemm)
-                         (vec "GEMM b8" al-gemm-b pt-gemm-b)
-                         (vec "eager block" al-fuse-e pt-fuse-e)
-                         (vec "fused block" al-fuse-f pt-fuse-f)
-                         (vec "KV decode" al-kv pt-kv)
-                         (vec "train step" al-step pt-step)))
+             (p1-pairs (list
+                         (cons al-gemm pt-gemm)
+                         (cons al-gemm-b pt-gemm-b)
+                         (cons al-fuse-e pt-fuse-e)
+                         (cons al-fuse-f pt-fuse-f)
+                         (cons al-kv pt-kv)
+                         (cons al-step pt-step)))
              (acc4 (emit-ml-paired-panel p1 y1 panel-w panel-h
                      "Core Ops & Training Latency (ms)"
                      (cat "Linear scale" mdot-sep "Train step on own scale" mdot-sep "Lower is better")
-                     p1-groups 56.0 31.5 5.5 9.5 11.5 16.0 ml-fmt-ms (build-ml-p1-badge p1-specs) acc3))
+                     p1-groups 56.0 31.5 5.5 9.5 11.5 16.0 ml-fmt-ms (build-ml-p1-badge p1-pairs) acc3))
              (p2-groups (list
                           (vec nil
                                (list
@@ -1667,10 +1670,10 @@
   ;; Builds Chart 8: Single-row Alien-ML quantized inference settings chart (Alien-only, no PyTorch comparison).
   (def build-svg-ml-inference (ml)
     (let* ((w 820)
-           (h 386)
+           (h 390)
            (cpu (get-ml-meta-str ml "host_cpu" ""))
            (threads (get-ml-meta-int-opt ml "threads"))
-           (iters (get-ml-meta-int-opt ml "iters"))
+           (trials (get-ml-inf-trials ml))
            (commit (get-ml-meta-str ml "alien_commit" ""))
            (zero-leaks (ml-zero-leaks-p ml))
            (exact-parity (ml-exact-parity-p ml))
@@ -1690,25 +1693,25 @@
            (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
            (fk-indep (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
            (fk-fork (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
-           (has-any (or (pos-f64-p tps-fp32) (pos-f64-p tps-q8) (pos-f64-p tps-vnni) (pos-f64-p tps-q4)
-                        (pos-int-p b-fp32) (pos-f64-p rc-cold) (pos-f64-p fk-indep)))
+           (has-any (or (not (null (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4
+                                                       rc-cold rc-warm fk-indep fk-fork))))
+                        (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
            (mdot-sep (cat " " (u-mdot) " "))
-           (sub-meta (build-ml-svg-subtitle cpu threads iters zero-leaks has-any mdot-sep))
-           (sub-txt (if has-any
-                      (cat "Alien-ML config options" mdot-sep sub-meta)
-                      "ML inference data unavailable (run bench/ml with --with-infer to populate)"))
+           (count-part (if (not (null trials)) (cat "Median of " (str trials) " trials/mode") nil))
+           (sub-txt (build-ml-svg-subtitle "Alien-ML config options" cpu threads count-part zero-leaks has-any
+                      "ML inference data unavailable (run bench/ml with --with-infer to populate)" mdot-sep))
            (title "Alien-ML Quantized Inference (Alien-Only Settings, No PyTorch)")
            (desc "Two-panel comparison of Alien-ML quantized decode throughput by mode and weight size, radix prefix cache TTFT, and CoW fork latency relative to FP32 and uncached baselines (Alien-only settings, no PyTorch comparison).")
            (legend-arms (list
-                          (vec "c_o2" "FP32 Baseline")
+                          (vec "c_o2" "FP32 / Uncached Baseline")
                           (vec "ml_q8" "Q8 Quantized")
                           (vec "ml_q4" "Q4_G32 Quantized")
                           (vec "alien_pure" "KV Cache / CoW Fork")))
            (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "10.5"))
-           (acc2 (emit-legend-loop legend-arms (list 118 118 144 160) 22.0 65.0 "10.2" acc1))
+           (acc2 (emit-legend-loop legend-arms (list 166 114 140 160) 22.0 65.0 "10.2" acc1))
            (acc3 (svg-divider w "76" acc2))
            (panel-w 382.0)
-           (panel-h 266.0)
+           (panel-h 270.0)
            (p1 22.0)
            (p2 416.0)
            (y1 86.0)
@@ -1718,7 +1721,7 @@
                    m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4
                    rc-cold rc-warm fk-indep fk-fork acc4))
            (commit-tag (if (fx> (len commit) 0) (cat " (" commit ")") ""))
-           (foot (svg-elem "text" (("x" "22") ("y" "372.0") ("font-size" "9.8") ("fill" (text-muted)))
+           (foot (svg-elem "text" (("x" "22") ("y" "376.0") ("font-size" "9.8") ("fill" (text-muted)))
                    "Source: bench/ml/results.json" (xesc commit-tag)
                    (if exact-parity (cat mdot-sep "Exact speculative-decode parity verified") "")
                    (if zero-leaks (cat mdot-sep "0 leaked handles") ""))))
