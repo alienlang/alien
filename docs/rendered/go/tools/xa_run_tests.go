@@ -2813,6 +2813,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/verify/run_verify.aln",
 		"bench/pdf/pdf_report.aln",
 		"bench/pdf/run_pdf_bench.aln",
+		"bench/linalg_fft/alien_arm.aln",
+		"bench/linalg_fft/run_bench.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -2947,6 +2949,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_pdf_hostile_test.aln",
 		"tests/exp_pdf_oracle_test.aln",
 		"tests/exp_pdf_scale_test.aln",
+		"tests/exp_fft_test.aln",
+		"tests/exp_linalg_test.aln",
+		"tests/exp_linalg_fft_oracle_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3560,6 +3565,22 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-pdf-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pdf"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-fft-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"fft"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-linalg-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"linalg"}),
 			envS,
 			wd,
 			nil,

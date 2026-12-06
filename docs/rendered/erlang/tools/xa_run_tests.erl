@@ -2728,7 +2728,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/verify/audit_verif.aln",
         "bench/verify/run_verify.aln",
         "bench/pdf/pdf_report.aln",
-        "bench/pdf/run_pdf_bench.aln"
+        "bench/pdf/run_pdf_bench.aln",
+        "bench/linalg_fft/alien_arm.aln",
+        "bench/linalg_fft/run_bench.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2862,7 +2864,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_pdf_test.aln",
         "tests/exp_pdf_hostile_test.aln",
         "tests/exp_pdf_oracle_test.aln",
-        "tests/exp_pdf_scale_test.aln"
+        "tests/exp_pdf_scale_test.aln",
+        "tests/exp_fft_test.aln",
+        "tests/exp_linalg_test.aln",
+        "tests/exp_linalg_fft_oracle_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3464,6 +3469,22 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-pdf-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pdf"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-fft-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fft"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-linalg-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["linalg"]),
             EnvS,
             Wd,
             nil

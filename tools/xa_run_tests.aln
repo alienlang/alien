@@ -1741,7 +1741,9 @@
                          "bench/verify/opt_law_obligations.aln"
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"
-                         "bench/pdf/pdf_report.aln" "bench/pdf/run_pdf_bench.aln"))
+                         "bench/pdf/pdf_report.aln" "bench/pdf/run_pdf_bench.aln"
+                         "bench/linalg_fft/alien_arm.aln"
+                         "bench/linalg_fft/run_bench.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1789,7 +1791,8 @@
                         "tests/exp_git_test.aln" "tests/exp_git_scale_test.aln" "tests/exp_git_oracle_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
                         "tests/exp_arrow_ipc_oracle_test.aln" "tests/exp_arrow_ipc_scale_test.aln" "tests/exp_arrow_ipc_regress_test.aln"
-                        "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln")))
+                        "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln"
+                        "tests/exp_fft_test.aln" "tests/exp_linalg_test.aln" "tests/exp_linalg_fft_oracle_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1970,7 +1973,9 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "git")) env-s wd nil)
     (xrt-cmd-job "exp-flatbuffers-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "flatbuffers")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
-    (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)))
+    (xrt-cmd-job "exp-pdf-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "pdf")) env-s wd nil)
+    (xrt-cmd-job "exp-fft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fft")) env-s wd nil)
+    (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
