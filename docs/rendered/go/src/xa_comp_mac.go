@@ -1852,6 +1852,8 @@ func xaBuiltinInfoI(name any) any {
 		return []any{2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"}
 	} else if alEqual(name, "i64-vec-hash-sum") {
 		return []any{4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"}
+	} else if alEqual(name, "i64-vec-ntt") {
+		return []any{4, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"}
 	} else {
 		return xaBuiltinInfoI32(name)
 	}
@@ -4339,7 +4341,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 2) && alEqual(hname, "ffi-read-i64-vec")) ||
 				(alEqual(argc, 3) &&
 					alTruthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
-				(alEqual(argc, 4) && alEqual(hname, "i32-vec-hist"))) {
+				(alEqual(argc, 4) && alTruthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt")))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
