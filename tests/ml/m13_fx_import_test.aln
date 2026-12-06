@@ -3,15 +3,16 @@
 ;;; Pure unit tests cover malformed JSON, duplicate keys/ids, cycles, forward
 ;;; and missing references, bad shapes and weight extents, unsupported ops,
 ;;; weight-id path traversal, NaN/Inf weights, and GEMM_EPI fusion with a
-;;; safe-fanout rule. The E2E section exports four fixtures with PyTorch
-;;; 2.15 (ALIEN_SERVE_BENCH_PYTHON) and runs them on the prebuilt CPU
-;;; daemon build/alien-ml-rt (or ALIEN_FX_TEST_DAEMON); it prints [SKIP] when Python, torch, or the
-;;; exporter is absent, so the unit tests run with zero Python dependency.
+;;; safe-fanout rule. The E2E section exports fixtures with PyTorch
+;;; (ALIEN_SERVE_BENCH_PYTHON) and runs them on the prebuilt CPU daemon.
+;;; A missing optional dependency prints [SKIP] for E2E without preventing
+;;; the Python-free unit tests.
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien --lib-dir lib --file tests/ml/m13_fx_import_test.aln --run main
 
 (import exp.str :as strx)
+(import exp.sjson :as j)
 (import exp.sh :as sh)
 (import exp.ml.bin_codec :as bc)
 (import exp.ml.runtime :as rt)
@@ -614,29 +615,29 @@
   (let ((_ (write-file (sh/path-join dir "golden.safetensors") raw)))
     (assert-ok "load golden blobs" (fx/fx-load-data dir "golden"))))
 
-;; Verifies the strict 1e-5 fx-verify gate, including boundary behaviour.
+;; Wraps 2x2 FP32 test values in a safetensors file for fixture input or golden data.
+(def- fixture-f32 ((id str) (vals (list f64))) -> str
+  (make-st (cat "{" (st-entry id "F32" (list 2 2) 0 16) "}") (f32-bytes vals)))
+
+;; Checks fx-verify tolerance, malformed tensors and output tuple validation.
 (def- test-verify-gate! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((dir (sh/path-join tmpdir "fx-verify-dir"))
          (_mk (sh/mkdir-p dir))
          (plan (assert-ok "verify plan compiles" (fx/fx-compile (linear-graph) (valid-weights))))
-         (golden (load-golden! dir
-                               (make-st (cat "{" (st-entry "y" "F32" (list 2 2) 0 16) "}")
-                                        (f32-bytes (list 1.0 2.0 3.0 4.0)))))
+         (golden (load-golden! dir (fixture-f32 "y" (list 1.0 2.0 3.0 4.0))))
          (exact (f32-bytes (list 1.0 2.0 3.0 4.0)))
-         (within (f32-bytes (list 1.000005 2.0 3.0 4.0)))
-         (above (f32-bytes (list 1.00002 2.0 3.0 4.0)))
-         (below (f32-bytes (list 0.99998 2.0 3.0 4.0)))
+         (within (f32-bytes (list 1.000015 2.0 3.0 4.0)))
          (nan-out (f32-bits (list 2143289344 1073741824 1077936128 1082130432))))
     (assert-ok "exact output verifies" (fx/fx-verify plan (list exact) golden))
-    (assert-ok "5e-6 output verifies" (fx/fx-verify plan (list within) golden))
-    (assert-err "2e-5 output rejected" (fx/fx-verify plan (list above) golden))
-    (assert-err "-2e-5 output rejected" (fx/fx-verify plan (list below) golden))
+    (assert-ok "1.5e-5 output error within elementwise and L2 tolerances" (fx/fx-verify plan (list within) golden))
     (assert-err "NaN output rejected" (fx/fx-verify plan (list nan-out) golden))
     (assert-err "empty output list rejected" (fx/fx-verify plan nil golden))
-    (let ((small (f32-bytes (list 0.0001 0.0001 0.0001 0.0001))))
-      (assert-err "absolute tolerance alone does not pass"
-                  (fx/fx-verify plan (list (f32-bytes (list 0.000105 0.0001 0.0001 0.0001)))
-                                (load-golden! dir (make-st (cat "{" (st-entry "y" "F32" (list 2 2) 0 16) "}") small)))))
+    (assert-err "elementwise pass does not override relative L2 failure"
+                (fx/fx-verify plan (list (f32-bytes (list 0.000105 0.0001 0.0001 0.0001)))
+                              (load-golden! dir (fixture-f32 "y" (list 0.0001 0.0001 0.0001 0.0001)))))
+    (assert-ok "zero reference uses absolute tolerance"
+               (fx/fx-verify plan (list (f32-bytes (list 0.000005 0.0 0.0 0.0)))
+                             (load-golden! dir (fixture-f32 "y" (list 0.0 0.0 0.0 0.0)))))
     (assert-err "extra output rejected" (fx/fx-verify plan (list exact exact) golden))
     (assert-err "short output rejected"
                 (fx/fx-verify plan (list (f32-bytes (list 1.0 2.0))) golden))
@@ -653,8 +654,42 @@
                                             (make-st (cat "{" (st-entry "y" "I64" (list 2 2) 0 32) "}")
                                                      (bytes-concat (list (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
                                                                          (bytes-u32 2) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)))))))
-    (print "  [OK] fx-verify strict 1e-5 gate checks")
+    (print "  [OK] fx-verify tolerances and payload checks")
     t))
+
+;; Separates large-magnitude rounding from gain errors and offset-masked pattern errors.
+(def- test-verify-scale! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmpdir "fx-verify-scale"))
+         (_mk (sh/mkdir-p dir))
+         (plan (assert-ok "scale plan compiles" (fx/fx-compile (linear-graph) (valid-weights))))
+         (large (load-golden! dir (fixture-f32 "y" (list 1000.0 -950.0 1200.0 -1.5))))
+         (offset (load-golden! dir (fixture-f32 "y" (list 999.999 1000.001 999.999 1000.001))))
+         (constant (load-golden! dir (fixture-f32 "y" (list 1000.0 1000.0 1000.0 1000.0)))))
+    (assert-ok "FP32 rounding at |y| ~ 1e3 passes"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.0002 -949.9998 1200.0002 -1.5001))) large))
+    (assert-err "1e-3 relative gain error rejected even with perfect Pearson correlation"
+                (fx/fx-verify plan (list (f32-bytes (list 1001.0 -950.95 1201.2 -1.5015))) large))
+    (assert-err "large reference values do not hide an outlier at a small element"
+                (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.5002))) large))
+    (assert-err "common offset cannot hide reversed centered signal"
+                (fx/fx-verify plan (list (f32-bytes (list 1000.001 999.999 1000.001 999.999))) offset))
+    (assert-err "common offset cannot hide unrelated centered signal"
+                (fx/fx-verify plan (list (f32-bytes (list 999.999 999.999 1000.001 1000.001))) offset))
+    (assert-ok "constant reference skips undefined correlation"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.001 999.999 1000.001 999.999))) constant))
+    (print "  [OK] large FP32 values, relative perturbations, and centered correlation")
+    t))
+
+;; Real bundle directories work with a slash; a symlink must not work with either spelling.
+(def- test-bundle-symlink! ((tmpdir str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (let ((ln (sh/sys-which "ln")) (link (sh/path-join tmpdir "fx-load-link")))
+    (assert-ok "fx-load real directory with trailing slash" (fx/fx-load (cat dir "/")))
+    (if (null ln)
+      (progn (print "[SKIP] bundle symlink check: ln not found") t)
+      (let ((r (sh/exec-cmd (list ln "-s" dir link) "")))
+        (assert-eq "create bundle directory symlink" 0 (at r 0))
+        (assert-err "symlinked bundle directory rejected" (fx/fx-load link))
+        (assert-err "symlinked bundle directory with trailing slashes rejected" (fx/fx-load (cat link "//")))))))
 
 ;; Verifies fx-load round-trips a directory and bad load inputs fail cleanly.
 (def- test-load! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -665,6 +700,10 @@
          (loaded (assert-ok "fx-load round-trips directory" (fx/fx-load dir)))
          (direct (assert-ok "direct compile for comparison" (fx/fx-compile (linear-graph) (valid-weights)))))
     (assert-eq "fx-load lines match fx-compile lines" (fx/fx-lines direct) (fx/fx-lines loaded))
+    (assert-eq "artifact records SHA-256 of original safetensors bytes"
+               (strx/bytes-to-hex (sha256 (valid-weights)))
+               (get (assert-ok "artifact JSON decodes" (j/decode (fx/fx-artifact loaded))) "weights_sha256"))
+    (test-bundle-symlink! tmpdir dir)
     (assert-err "fx-load missing directory rejected" (fx/fx-load (sh/path-join tmpdir "no-such-dir")))
     (assert-err "fx-load empty directory rejected" (fx/fx-load tmpdir))
     (assert-err "fx-load-data bad kind rejected" (fx/fx-load-data dir "bogus"))
@@ -714,6 +753,66 @@
          (r (sh/exec-timeout 120 nil (list py "-B" "-c" code) "")))
     (assert-true (cat "exporter rejects unsupported variants: " (at r 2)) (fx= (at r 0) 0))
     (print "  [OK] exporter rejects non-unit alpha, rounding_mode and padding_idx")
+    t))
+
+;; Probes re-export, late staging failure, and refusal to replace symlinked bundle members.
+(def- test-export-publication! ((py str) (tmpdir str)) -> bool (!io !exec !fs-ro)
+  (let* ((code (cat "import json, sys, torch\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, 'tools/scripts')\n"
+                    "import export_fx_graph as e\n"
+                    "root = Path(sys.argv[1]); out = root / 'fx-write'; target = root / 'target'\n"
+                    "target.write_bytes(b'untouched')\n"
+                    "t = {'x': torch.ones(2)}\n"
+                    "e.write_package({'version': 0}, t, t, t, out)\n"
+                    "e.write_package({'version': 1}, t, t, t, out)\n"
+                    "snapshot = {p.name: p.read_bytes() for p in out.iterdir()}\n"
+                    "assert json.loads(snapshot['fx_graph.json'])['version'] == 1\n"
+                    "try: e.write_package({'version': 2}, {}, {}, {'bad': torch.tensor([float('nan')])}, out)\n"
+                    "except ValueError as ex: assert 'non-finite' in str(ex)\n"
+                    "else: raise AssertionError('invalid golden accepted')\n"
+                    "assert {p.name: p.read_bytes() for p in out.iterdir()} == snapshot\n"
+                    "for name, raw in snapshot.items():\n"
+                    "    p = out / name; p.unlink()\n"
+                    "    dest = root / 'missing' if name == 'fx_graph.json' else target\n"
+                    "    p.symlink_to(dest)\n"
+                    "    try: e.write_package({'version': 2}, {}, {}, {}, out)\n"
+                    "    except ValueError as ex: assert 'non-regular bundle member' in str(ex)\n"
+                    "    else: raise AssertionError('symlink accepted: ' + name)\n"
+                    "    assert p.is_symlink() and p.readlink() == dest\n"
+                    "    assert {q.name: q.read_bytes() for q in out.iterdir() if q != p} == {k: v for k, v in snapshot.items() if k != name}\n"
+                    "    p.unlink(); p.write_bytes(raw)\n"
+                    "assert target.read_bytes() == b'untouched' and not (root / 'missing').exists()\n"))
+         (r (sh/exec-timeout 120 nil (list py "-B" "-c" code tmpdir) "")))
+    (assert-eq (cat "exporter atomic staging and symlink refusal: " (at r 2)) 0 (at r 0))
+    (print "  [OK] exporter stages all members and rejects existing symlinks")
+    t))
+
+;; Exercises the CLI's verify-before-publish and stale default recipe cleanup paths.
+(def- test-cli-verification! ((runner str) (daemon str) (tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmpdir "fx-cli"))
+         (dst (sh/path-join dir "fx_plan.json"))
+         (gold (sh/path-join dir "golden.safetensors"))
+         (argv (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln" "--daemon" daemon "--verify"))
+         (vals (list 1000.0 -950.0 1200.0 -1100.0)))
+    (sh/mkdir-p dir)
+    (write-file (sh/path-join dir "fx_graph.json") (linear-graph))
+    (write-file (sh/path-join dir "weights.safetensors") (valid-weights))
+    (write-file (sh/path-join dir "inputs.safetensors") (fixture-f32 "x" vals))
+    (write-file gold (fixture-f32 "y" vals))
+    (let ((r (sh/exec-timeout 120 nil (append argv (list dir)) "")))
+      (assert-eq (cat "verified CLI publishes recipe: " (at r 2)) 0 (at r 0))
+      (assert-true "successful run writes default recipe" (sh/file-p dst)))
+    (write-file gold (fixture-f32 "y" (list 1001.0 -950.95 1201.2 -1101.1)))
+    (let* ((custom (sh/path-join tmpdir "custom-plan.json"))
+           (_ (write-file custom "preserve custom output\n"))
+           (r (sh/exec-timeout 120 nil (append argv (list "--out" custom (cat dir "/"))) "")))
+      (assert-eq "failed verification returns 1" 1 (at r 0))
+      (assert-true (cat "failed verification reports parity: " (at r 2))
+                   (strx/contains (at r 2) "golden parity failed for y"))
+      (assert-true "failed verification removes stale default recipe" (null (sys-lstat dst)))
+      (assert-eq "failed verification leaves custom recipe untouched" "preserve custom output\n" (read-file custom)))
+    (print "  [OK] CLI removes stale default recipe on failed parity")
     t))
 
 ;; Returns the active_handles count from rt-info, or -1 when unavailable.
@@ -783,31 +882,49 @@
               (progn
                 (assert-ok (cat "fx-close (" kind ")") close-res)
                 (assert-eq (cat "active_handles==0 after fx-close (" kind ")") 0 handles)
-                (print (cat "  [OK] E2E fixture " kind (if trace " (FX fallback)" "") ": parity <= 1e-5, active_handles=0"))
+                (print (cat "  [OK] E2E fixture " kind (if trace " (FX fallback)" "") ": golden parity, active_handles=0"))
                 t))))))))
 
-;; Exports and verifies the four fixtures and targeted trace-fallback variants.
+;; Reuses the daemon built earlier in the M13 chain, or a prebuilt standalone daemon.
+(def- daemon-bin () -> str (!fs-ro !exec)
+  (let ((fx-bin (sh/getenv "ALIEN_FX_TEST_DAEMON"))
+        (m13-bin (sh/getenv "ALIEN_M13_RT_BIN"))
+        (built "ext/ml/build/alien-ml-rt"))
+    (cond (fx-bin fx-bin)
+          ((and m13-bin (not (equal m13-bin ""))) m13-bin)
+          ((sh/exec-p built) built)
+          (t "build/alien-ml-rt"))))
+
+;; Exports and verifies fixtures and trace fallbacks; nil means the E2E suite was skipped.
 (def- test-e2e! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((py (python-bin)) (daemon (sh/getenv-or "ALIEN_FX_TEST_DAEMON" "build/alien-ml-rt")))
+  (let ((py (python-bin)) (daemon (daemon-bin)))
     (cond
       ((equal py "")
-       (print "[SKIP] E2E fixtures: configured Python interpreter or python3 not found")
-       t)
+       (print "[SKIP] M13 FX import E2E: configured Python interpreter or python3 not found")
+       nil)
       ((not (sh/file-p "tools/scripts/export_fx_graph.py"))
-       (print "[SKIP] E2E fixtures: tools/scripts/export_fx_graph.py not found")
-       t)
+       (print "[SKIP] M13 FX import E2E: tools/scripts/export_fx_graph.py not found")
+       nil)
       ((not (sh/exec-p daemon))
-       (print (cat "[SKIP] E2E fixtures: " daemon " not found or not executable"))
-       t)
+       (print (cat "[SKIP] M13 FX import E2E: " daemon " not found or not executable"))
+       nil)
+      ((not (sh/sys-which "timeout"))
+       (print "[SKIP] M13 FX import E2E: timeout not found")
+       nil)
       ((not (torch-available-p py))
-       (print "[SKIP] E2E fixtures: Python/torch unavailable for the configured interpreter")
-       t)
+       (print "[SKIP] M13 FX import E2E: Python/torch unavailable for the configured interpreter")
+       nil)
       (t
        (test-export-rejections! py)
+       (test-export-publication! py tmpdir)
+       (if (sh/exec-p "build/alien-run")
+         (test-cli-verification! "build/alien-run" daemon tmpdir)
+         (print "[SKIP] FX CLI verification: build/alien-run not found"))
        (e2e-one! "swish" tmpdir py daemon nil)
        (e2e-one! "dense" tmpdir py daemon nil)
        (e2e-one! "sparse" tmpdir py daemon nil)
        (e2e-one! "dot" tmpdir py daemon nil)
+       (e2e-one! "large_linear" tmpdir py daemon nil)
        (e2e-one! "swish" tmpdir py daemon t)
        (e2e-one! "sparse" tmpdir py daemon t)
        (e2e-one! "dot" tmpdir py daemon t)
@@ -831,9 +948,9 @@
   (test-valid-plans!)
   (test-fusion!)
   (test-verify-gate! tmpdir)
+  (test-verify-scale! tmpdir)
   (test-load! tmpdir)
-  (test-e2e! tmpdir)
-  (print "=== M13 FX Import: checks completed ===")
+  (if (test-e2e! tmpdir) (print "M13_FX_IMPORT_ALL_PASSED"))
   0)
 
 ;; Removes fixtures and intermediate files even on an assertion failure.
