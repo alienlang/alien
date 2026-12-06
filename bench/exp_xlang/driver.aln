@@ -5,6 +5,7 @@
 (import exp.deflate :as zip)
 (import exp.csv :as csv)
 (import exp.uri :as uri)
+(import exp.unicode :as uc)
 (import result :as r)
 
 ;; Library failures must never produce a checksum.
@@ -59,6 +60,17 @@
              (url (require-ok (uri/uri-resolve (sub s i sep) (sub s (+ sep 1) end)))))
         (url-lines s (+ end 1) (strbuf-push-byte! (strbuf-push-str! out url) 10)))))
 
+;; Append one byte per grapheme cluster (its length in bytes; every fixture cluster is shorter than 256 bytes).
+(def- cluster-lengths ((bounds (list i64)) (out !strbuf)) -> str
+  (if (or (null bounds) (null (cdr bounds))) (strbuf-to-str out)
+      (cluster-lengths (cdr bounds) (strbuf-push-byte! out (- (cadr bounds) (car bounds))))))
+
+;; Time the cluster count; the untimed verification also checks every boundary through the cluster lengths.
+(def- graphemes ((input str) (verify bool)) -> str
+  (let ((count (cat (str (require-ok (uc/grapheme-count input))) "\n")))
+    (if verify (cluster-lengths (require-ok (uc/grapheme-bounds input)) (strbuf-push-str! (strbuf-new (len input)) count))
+        count)))
+
 ;; Return the payload plus the compressed size (0 for non-deflate workloads).
 (def- execute ((work str) (s str) (verify bool)) -> (pair str i64)
   (cond ((equal work "json") (cons (json-roundtrip s) 0))
@@ -68,6 +80,11 @@
         ((equal work "base64") (cons (base64-roundtrip s) 0))
         ((equal work "csv") (cons (csv-parse s verify) 0))
         ((equal work "url") (cons (url-lines s 0 (strbuf-new (len s))) 0))
+        ((or (equal work "nfc") (equal work "nfc-from-nfd")) (cons (require-ok (uc/nfc s)) 0))
+        ((equal work "nfd") (cons (require-ok (uc/nfd s)) 0))
+        ((equal work "casefold") (cons (require-ok (uc/case-fold s)) 0))
+        ((equal work "upper") (cons (require-ok (uc/to-upper s)) 0))
+        ((equal work "graphemes") (cons (graphemes s verify) 0))
         ((equal work "deflate")
          (let ((packed (zip/deflate-compress-level s 1)))
            (cons (require-ok (zip/deflate-decompress packed)) (len packed))))
