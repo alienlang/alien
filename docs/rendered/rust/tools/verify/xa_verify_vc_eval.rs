@@ -841,6 +841,8 @@ pub fn xan_vc_narrow_nonnull_ests(cond_e: Val, polarity: Val, ests: Val) -> Val 
             } else {
                 xan_vc_narrow_var_pred_in_ests(head(args), hd, polarity, ests, None)
             }
+        } else if ((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) && (n == 2) && (!env0.contains_key(hd))) {
+            xan_t12_narrow_sym_eq_ests(head(args), head(tail(args)), polarity, ests, None)
         } else {
             ests
         }

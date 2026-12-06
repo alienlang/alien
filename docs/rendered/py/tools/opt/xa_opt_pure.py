@@ -979,10 +979,9 @@ def xao_refine_preds_p(ps) -> bool:
         return None
 
 # A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
-# qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
-# shadow only the declaration whose own target is being read right now, which `visiting` carries: in
-# `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
-# refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+# qualified name, a builtin type name or a declared nominal `struct`/`data` name would make the form an ordinary
+# applied type instead. Type aliases are per-declaration and do not block binders in other aliases, so
+# `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly.
 # local
 def xao_refine_binder_p(b, cur_al, visiting) -> bool:
     return (
@@ -1004,7 +1003,10 @@ def xao_refine_binder_p(b, cur_al, visiting) -> bool:
                                                 al_bool((cur_al is None)) or
                                                 (
                                                     al_bool((not (s in cur_al))) or
-                                                    (al_bool((not (visiting is None))) and al_bool((s in visiting)))
+                                                    (
+                                                        al_bool((not al_eq(al_at(cur_al.get(s), 0), sym("nominal")))) or
+                                                        (al_bool((not (visiting is None))) and al_bool((s in visiting)))
+                                                    )
                                                 )
                                             )
                                         )

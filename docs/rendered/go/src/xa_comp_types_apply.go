@@ -341,7 +341,11 @@ func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{6}, kstk))
 	} else if alTruthy(xaGtypOrP(t0)) {
 		ms := nth(1, t0)
-		return xaGtypEraseUvsetEval(alHead(ms), uvset, alCons([]any{9, nil, alTail(ms)}, kstk))
+		return xaGtypEraseUvsetEval(
+			alHead(ms),
+			uvset,
+			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, t0)}, kstk),
+		)
 	} else if alEqual(alHead(t0), "u") {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{3, nth(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "vn") {
@@ -409,10 +413,11 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			rest := nth(2, fr)
+			inf := nth(3, fr)
 			if (rest == nil) {
-				return xaGtypEraseUvsetCont(xaGtypMkOr(reverse(ndone)), uvset, rem)
+				return xaGtypEraseUvsetCont(xaGtypMkOrK(reverse(ndone), inf), uvset, rem)
 			} else {
-				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest)}, rem))
+				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest), inf}, rem))
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypEraseUvsetCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)

@@ -3327,9 +3327,10 @@ xa_norm_opt_type_in(Inner, Stbl, Isstypes, Tpset, AllowAlltp) ->
             end
     end.
 
-%% Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+%% Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
+%% (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
 xa_norm_or_desc_p(C) ->
-    ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'or')).
+    ((is_list(C) andalso C =/= []) andalso ((al_car(C) =:= 'or') orelse (al_car(C) =:= 'or-inf'))).
 
 %% Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 %% union containing it degrades to the unguarded `0` descriptor.
@@ -3600,9 +3601,9 @@ xa_typ_name(Typ) ->
         end
     end.
 
-%% Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+%% Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
 xa_typ_desc_name(Typ) ->
-    case (al_car(Typ) =:= 'or') of
+    case ((al_car(Typ) =:= 'or') orelse (al_car(Typ) =:= 'or-inf')) of
         true -> ("(or" ++ (xa_typ_name_join(al_cdr(Typ), "") ++ ")"));
         false -> case (al_car(Typ) =:= opt) of
             true -> ("(? " ++ (xa_typ_name(al_cdr(Typ)) ++ ")"));
