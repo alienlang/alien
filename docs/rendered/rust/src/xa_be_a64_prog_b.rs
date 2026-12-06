@@ -1350,7 +1350,7 @@ pub fn xa_be_a64_emit_jit(code_forms: Val, data_forms: Val, ext_tbl: Val, jitvba
     let r1 = xa_be_a64_encode_loop(wcode, 0, jitvbase, tbl2, None);
     let padlen = (dataoff - codeend);
     let r2 = xa_push_zeros_raw(padlen, r1);
-    let r3 = xa_be_a64_encode_loop(data_forms2, 0, datavaddr, tbl2, r2);
+    let r3 = xa_be_a64_encode_loop_ex(data_forms2, 0, datavaddr, tbl2, None, r2);
     let chunks = reverse(r3);
     let totbytes = (dataoff + datasz);
     vec![totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
@@ -1671,8 +1671,11 @@ pub fn xa_be_a64_enc_data_xao_loop(forms: Val, pos: Val, chs: Val, defs: Val, re
         if __xar_case_k == sym("lbl") {
             let nm = nth(1, form);
             xa_be_a64_enc_data_xao_loop(rem, pos, chs, (if stringp(nm) { cons(cons(nm, pos), defs) } else { defs }), rel64s)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(
+                pos,
+                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+            );
             xa_be_a64_enc_data_xao_loop(rem, (pos + pad), xa_push_zeros_raw(pad, chs), defs, rel64s)
         } else if __xar_case_k == sym("zeros") {
             let cnt = nth(1, form);

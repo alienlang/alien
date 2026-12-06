@@ -3083,10 +3083,11 @@ func xaCheckEncSizesLoop(insts any, pos any, codeend any, tbl any, idx any) any 
 // Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 func xaCheckEncSizes(codeinsts any) any {
 	ninsts := xaNormInsts(codeinsts)
-	rel := xaRelaxCodeChunk(ninsts, 176, 4194304, nil)
+	codeoff := xaElfCodeOff()
+	rel := xaRelaxCodeChunk(ninsts, codeoff, 4194304, nil)
 	codeend := alHead(rel)
 	tbl1 := nth(1, rel)
 	rcode := nth(2, rel)
-	return xaCheckEncSizesLoop(rcode, 176, codeend, tbl1, 0)
+	return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0)
 }
 

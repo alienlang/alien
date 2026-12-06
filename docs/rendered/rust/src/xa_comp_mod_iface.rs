@@ -2909,10 +2909,11 @@ pub fn xa_check_enc_sizes_loop(insts: Val, pos: Val, codeend: Val, tbl: Val, idx
 /// Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 pub fn xa_check_enc_sizes(codeinsts: Val) -> Val {
     let ninsts = xa_norm_insts(codeinsts);
-    let rel = xa_relax_code_chunk(ninsts, 176, 4194304, None);
+    let codeoff = xa_elf_code_off();
+    let rel = xa_relax_code_chunk(ninsts, codeoff, 4194304, None);
     let codeend = head(rel);
     let tbl1 = nth(1, rel);
     let rcode = nth(2, rel);
-    xa_check_enc_sizes_loop(rcode, 176, codeend, tbl1, 0)
+    xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
 }
 

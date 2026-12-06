@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2307,11 +2307,22 @@ func xaBeA64DataFormP(op any) any {
 	return (alEq(op, alSym("lbl")) ||
 		alEq(op, alSym("align8")) ||
 		alEq(op, alSym("align16")) ||
+		alEq(op, alSym("align32")) ||
 		alEq(op, alSym("u64")) ||
 		alEq(op, alSym("u64-lbl")) ||
 		alEq(op, alSym("addr")) ||
 		alEq(op, alSym("bytes")) ||
 		alEq(op, alSym("zeros")))
+}
+
+// Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
+// local
+func xaBeA64PushNopsEnc(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaBeA64PushNopsEnc(alWrap((n - 1)), alCons(xaPkU32(3573751839), acc))
+	}
 }
 
 // Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
@@ -2339,6 +2350,8 @@ func xaBeA64FormSize(form any, pos any) any {
 		return xaBeA64AlignPad(pos, 8)
 	case alSym("align16"):
 		return xaBeA64AlignPad(pos, 16)
+	case alSym("align32"):
+		return xaBeA64AlignPad(pos, 32)
 	case alSym("u64"), alSym("u64-lbl"), alSym("addr"):
 		return 8
 	case alSym("bytes"):
@@ -2368,8 +2381,19 @@ func xaBeA64LayoutLoop(forms any, pos any, vbase any, pending any, lbls any) any
 		switch __xar_case_k {
 		case alSym("lbl"):
 			return xaBeA64LayoutLoop(alTail(forms), pos, vbase, alCons(alHead(alTail(form)), pending), lbls)
-		case alSym("align8"), alSym("align16"):
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		case alSym("align8"), alSym("align16"), alSym("align32"):
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			return xaBeA64LayoutLoop(alTail(forms), alWrap((pos + pad)), vbase, pending, lbls)
 		case alSym("u64"), alSym("u64-lbl"), alSym("addr"), alSym("bytes"), alSym("zeros"):
 			sz := xaBeA64FormSize(form, pos)
@@ -2499,8 +2523,9 @@ func xaBeA64LayoutCodeFixpoint(forms any, startPos any, vbase any) any {
 	}
 }
 
-// Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks.
-func xaBeA64EncodeLoop(forms any, pos any, vbase any, lbls any, acc any) any {
+// Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+func xaBeA64EncodeLoopEx(forms any, pos any, vbase any, lbls any, codeP any, acc any) any {
 	if (forms == nil) {
 		return acc
 	} else {
@@ -2509,78 +2534,116 @@ func xaBeA64EncodeLoop(forms any, pos any, vbase any, lbls any, acc any) any {
 		__xar_case_k := op
 		switch __xar_case_k {
 		case alSym("lbl"):
-			return xaBeA64EncodeLoop(alTail(forms), pos, vbase, lbls, acc)
-		case alSym("align8"), alSym("align16"):
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
-			return xaBeA64EncodeLoop(alTail(forms), (pos + pad), vbase, lbls, xaPushZerosRaw(pad, acc))
+			return xaBeA64EncodeLoopEx(alTail(forms), pos, vbase, lbls, codeP, acc)
+		case alSym("align8"), alSym("align16"), alSym("align32"):
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
+			return xaBeA64EncodeLoopEx(
+				alTail(forms),
+				(pos + pad),
+				vbase,
+				lbls,
+				codeP,
+				func() any { if (alTruthy(codeP) && alEq(op, alSym("align32")) && ((pad & 3) == 0)) { return xaBeA64PushNopsEnc(alShr(pad, 2), acc) }; return xaPushZerosRaw(pad, acc) }(),
+			)
 		case alSym("zeros"):
 			cnt := nth(1, form)
 			if (cnt > 0) {
-				return xaBeA64EncodeLoop(alTail(forms), (pos + cnt), vbase, lbls, xaPushZerosRaw(cnt, acc))
+				return xaBeA64EncodeLoopEx(alTail(forms), (pos + cnt), vbase, lbls, codeP, xaPushZerosRaw(cnt, acc))
 			} else {
-				return xaBeA64EncodeLoop(alTail(forms), pos, vbase, lbls, acc)
+				return xaBeA64EncodeLoopEx(alTail(forms), pos, vbase, lbls, codeP, acc)
 			}
 		case alSym("bytes"):
 			s := nth(1, form)
-			return xaBeA64EncodeLoop(alTail(forms), (pos + alLen(s)), vbase, lbls, xaPushAsciiRaw(s, acc))
+			return xaBeA64EncodeLoopEx(alTail(forms), (pos + alLen(s)), vbase, lbls, codeP, xaPushAsciiRaw(s, acc))
 		case alSym("u64"):
-			return xaBeA64EncodeLoop(alTail(forms), (pos + 8), vbase, lbls, xaPushU64Raw(nth(1, form), acc))
-		case alSym("u64-lbl"), alSym("addr"):
-			tgt := xaBeA64LookupLbl(nth(1, form), lbls, nil)
-			addend := func() any { if (xaListLen(form) >= 3) { return nth(2, form) }; return 0 }()
-			return xaBeA64EncodeLoop(alTail(forms), (pos + 8), vbase, lbls, xaPushU64Raw((tgt + addend), acc))
-		case alSym("adr-lbl"):
-			ws := xaBeA64AdrpWords(nth(1, form), nth(2, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
+				xaPushU64Raw(nth(1, form), acc),
+			)
+		case alSym("u64-lbl"), alSym("addr"):
+			tgt := xaBeA64LookupLbl(nth(1, form), lbls, nil)
+			addend := func() any { if (xaListLen(form) >= 3) { return nth(2, form) }; return 0 }()
+			return xaBeA64EncodeLoopEx(
+				alTail(forms),
+				(pos + 8),
+				vbase,
+				lbls,
+				codeP,
+				xaPushU64Raw((tgt + addend), acc),
+			)
+		case alSym("adr-lbl"):
+			ws := xaBeA64AdrpWords(nth(1, form), nth(2, form), (vbase + pos), lbls)
+			return xaBeA64EncodeLoopEx(
+				alTail(forms),
+				(pos + 8),
+				vbase,
+				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("adr-lbl-add"):
 			ws := xaBeA64AdrpAddWords(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("adr-ldr-x"):
 			ws := xaBeA64AdrpLdrWords(nth(1, form), nth(2, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("adr-str-x"):
 			ws := xaBeA64AdrpStrWords(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("bcond-far"):
 			ws := xaBeA64BcondFarWords(nth(1, form), nth(2, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("cbz-far"), alSym("cbnz-far"):
 			ws := xaBeA64CbzFarWords(alEq(op, alSym("cbnz-far")), nth(1, form), nth(2, form), (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		case alSym("tbz-far"), alSym("tbnz-far"):
@@ -2592,18 +2655,24 @@ func xaBeA64EncodeLoop(forms any, pos any, vbase any, lbls any, acc any) any {
 				(vbase + pos),
 				lbls,
 			)
-			return xaBeA64EncodeLoop(
+			return xaBeA64EncodeLoopEx(
 				alTail(forms),
 				(pos + 8),
 				vbase,
 				lbls,
+				codeP,
 				alCons(xaPkU32(alTail(ws)), alCons(xaPkU32(alHead(ws)), acc)),
 			)
 		default:
 			w := xaBeA64InstWord(form, (vbase + pos), lbls)
-			return xaBeA64EncodeLoop(alTail(forms), (pos + 4), vbase, lbls, alCons(xaPkU32(w), acc))
+			return xaBeA64EncodeLoopEx(alTail(forms), (pos + 4), vbase, lbls, codeP, alCons(xaPkU32(w), acc))
 		}
 	}
+}
+
+// Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
+func xaBeA64EncodeLoop(forms any, pos any, vbase any, lbls any, acc any) any {
+	return xaBeA64EncodeLoopEx(forms, pos, vbase, lbls, true, acc)
 }
 
 // Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
@@ -2645,11 +2714,11 @@ func xaBeA64DataSegLayout(codeEnd int64, vbase int64) any {
 }
 
 // Two-segment static Linux AArch64 ELF64 writer:
-// Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+// Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 // Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	vbase := 4194304
-	codeOff := 176
+	codeOff := xaElfCodeOff()
 	cinfo := xaBeA64LayoutCodeFixpoint(codeForms, codeOff, vbase)
 	codeEnd := nth(0, cinfo)
 	tbl1 := nth(1, cinfo)
@@ -2668,10 +2737,11 @@ func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	r0 := xaBeA64PushEhdr(entry, 2, nil)
 	r1 := xaBeA64PushPhdr(5, 0, vbase, codeEnd, codeEnd, 65536, r0)
 	r2 := xaBeA64PushPhdr(6, dataOff, dataVaddr, dataSz, dmemsz, 65536, r1)
-	r3 := xaBeA64EncodeLoop(wcode, codeOff, vbase, tbl3, r2)
+	r2p := xaPushZerosRaw(xaElfHdrPad(codeOff, 176), r2)
+	r3 := xaBeA64EncodeLoop(wcode, codeOff, vbase, tbl3, r2p)
 	gap := (dataOff - codeEnd)
 	r4 := xaPushZerosRaw(gap, r3)
-	r5 := xaBeA64EncodeLoop(dataForms, 0, dataVaddr, tbl3, r4)
+	r5 := xaBeA64EncodeLoopEx(dataForms, 0, dataVaddr, tbl3, nil, r4)
 	totBytes := (dataOff + dataSz)
 	return alCons(totBytes, reverse(r5))
 }
@@ -2880,13 +2950,24 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 			switch __xar_case_k {
 			case alSym("lbl"):
 				return xaBeA64ObjEncodeCodeLoop(alTail(forms), pos, oenv, bytesAcc, trelsAcc, extSt)
-			case alSym("align8"), alSym("align16"):
-				pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+			case alSym("align8"), alSym("align16"), alSym("align32"):
+				pad := xaBeA64AlignPad(
+					pos,
+					func() any {
+						if alEq(op, alSym("align32")) {
+							return 32
+						} else if alEq(op, alSym("align16")) {
+							return 16
+						} else {
+							return 8
+						}
+					}(),
+				)
 				return xaBeA64ObjEncodeCodeLoop(
 					alTail(forms),
 					alWrap((pos + pad)),
 					oenv,
-					xaPushZerosRaw(pad, bytesAcc),
+					func() any { if (alEq(op, alSym("align32")) && ((pad & 3) == 0)) { return xaBeA64PushNopsEnc(alShr(pad, 2), bytesAcc) }; return xaPushZerosRaw(pad, bytesAcc) }(),
 					trelsAcc,
 					extSt,
 				)
@@ -3125,8 +3206,19 @@ func xaBeA64ObjEncodeData(forms any, pos any, textLbls any, dataLbls any, bssLbl
 				bytesAcc,
 				drelsAcc,
 			)
-		case alSym("align8"), alSym("align16"):
-			pad := xaBeA64AlignPad(pos, func() any { if alEq(op, alSym("align16")) { return 16 }; return 8 }())
+		case alSym("align8"), alSym("align16"), alSym("align32"):
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
 			return xaBeA64ObjEncodeData(
 				alTail(forms),
 				alWrap((pos + pad)),

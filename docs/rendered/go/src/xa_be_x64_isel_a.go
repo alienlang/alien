@@ -760,7 +760,22 @@ func xaBeX64EmitAluGpr(rrOp any, riOp any, dstXloc any, opA0 any, opB0 any, dty 
 			)
 		},
 	)
-	if ((rrOp == 24) &&
+	if ((rrOp == 26) &&
+		alTruthy(xaBeX64W64P(dty)) &&
+		alEq(xaAirVOpTag(opB), alSym("imm-i")) &&
+		alEqual(xaAirVOpArg1(opB), 4294967295)) {
+		rD := func() any { if (dg >= 0) { return dg }; return 11 }()
+		if (ag >= 0) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{56, rD, ag}, __th_1)
+			return xaBeX64StoreGpr(dstXloc, rD, __th_2)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(opA, rD, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_3 := xaBeX64Emit([]any{56, rD, rD}, __th_2)
+			return xaBeX64StoreGpr(dstXloc, rD, __th_3)
+		}
+	} else if ((rrOp == 24) &&
 		alEq(xaAirVOpTag(opA), alSym("imm-i")) &&
 		alEqual(xaAirVOpArg1(opA), 0) &&
 		alTruthy(bVarP)) {

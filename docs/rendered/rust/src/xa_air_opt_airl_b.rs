@@ -4238,7 +4238,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 /// (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(fn0));
+    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_l_kind_guard_fold(fn0)));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);

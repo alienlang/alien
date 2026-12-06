@@ -4560,10 +4560,16 @@ func xaBeX64LowerInstOpLt(ins any, ipos any, airFn any, ctx any, st any, opstr a
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
 		rD := func() any { if (xaBeX64OpGprId(d0Xloc) >= 0) { return xaBeX64OpGprId(d0Xloc) }; return 11 }()
-		__th_1 := st
-		__th_2 := xaBeX64LoadOpGpr(srcOp, rD, locMap, vmap, fr, nil, dataMap, __th_1)
-		__th_3 := xaBeX64WrapRegWidth(rD, alStr(d0Ty), true, __th_2)
-		return xaBeX64StoreGpr(d0Xloc, rD, __th_3)
+		if alEq(xaAirVOpTag(srcOp), alSym("imm-i")) {
+			__th_1 := st
+			__th_2 := xaBeX64Emit([]any{4, rD, xaBeX64FoldTruncImm(xaAirVOpArg1(srcOp), alStr(d0Ty))}, __th_1)
+			return xaBeX64StoreGpr(d0Xloc, rD, __th_2)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(srcOp, rD, locMap, vmap, fr, nil, dataMap, __th_1)
+			__th_3 := xaBeX64WrapRegWidth(rD, alStr(d0Ty), true, __th_2)
+			return xaBeX64StoreGpr(d0Xloc, rD, __th_3)
+		}
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
 	}

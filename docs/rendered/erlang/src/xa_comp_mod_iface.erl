@@ -3062,11 +3062,12 @@ xa_check_enc_sizes_loop(Insts, Pos, Codeend, Tbl, Idx) ->
 %% Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence.
 xa_check_enc_sizes(Codeinsts) ->
     Ninsts = xa_norm_insts(Codeinsts),
-    Rel = xa_relax_code_chunk(Ninsts, 176, 4194304, nil),
+    Codeoff = xa_elf_code_off(),
+    Rel = xa_relax_code_chunk(Ninsts, Codeoff, 4194304, nil),
     Codeend = al_car(Rel),
     Tbl1 = al_nth(1, Rel),
     Rcode = al_nth(2, Rel),
-    xa_check_enc_sizes_loop(Rcode, 176, Codeend, Tbl1, 0).
+    xa_check_enc_sizes_loop(Rcode, Codeoff, Codeend, Tbl1, 0).
 
 %% Alien semantics helpers
 

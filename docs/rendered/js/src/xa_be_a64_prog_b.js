@@ -1395,7 +1395,7 @@ function xaBeA64EmitJit(codeForms, dataForms, extTbl, jitvbase) {
   const r1 = xaBeA64EncodeLoop(wcode, 0n, jitvbase, tbl2, null);
   const padlen = (dataoff - codeend);
   const r2 = xaPushZerosRaw(padlen, r1);
-  const r3 = xaBeA64EncodeLoop(dataForms2, 0n, datavaddr, tbl2, r2);
+  const r3 = xaBeA64EncodeLoopEx(dataForms2, 0n, datavaddr, tbl2, null, r2);
   const chunks = reverse(r3);
   const totbytes = (dataoff + datasz);
   return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks];
@@ -1713,8 +1713,9 @@ function xaBeA64EncDataXaoLoop(forms, pos, chs, defs, rel64s) {
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align16")) ? 16n : 8n));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
         return xaBeA64EncDataXaoLoop(rem, (pos + pad), xaPushZerosRaw(pad, chs), defs, rel64s);
       }
       case sym("zeros"):

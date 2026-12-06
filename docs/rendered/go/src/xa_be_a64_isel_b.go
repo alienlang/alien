@@ -4043,18 +4043,35 @@ func xaBeA64LowerInstOpG6(st any, opstr any, args any, dsts any, dataMap any, lo
 		} else if alEqual(opstr, "l.cvt.f64.f32") {
 			return xaBeA64EmitFcvt(alSym("fcvt-ds"), "f32", d0Xloc, alHead(args), locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "l.ctz") {
+			a0 := alHead(args)
 			rD := func() any { if (xaBeA64OpGprId(d0Xloc) >= 0) { return xaBeA64OpGprId(d0Xloc) }; return 16 }()
-			__th_1 := st
-			__th_2 := xaBeA64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("rbit"), rD, rD}, __th_2)
-			__th_4 := xaBeA64Emit([]any{alSym("clz"), rD, rD}, __th_3)
-			return xaBeA64StoreGpr(d0Xloc, rD, __th_4)
+			ag := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(a0), locMap, vmap, fr)) }; return -1 }()
+			if (ag >= 0) {
+				__th_1 := st
+				__th_2 := xaBeA64Emit([]any{alSym("rbit"), rD, ag}, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("clz"), rD, rD}, __th_2)
+				return xaBeA64StoreGpr(d0Xloc, rD, __th_3)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeA64LoadOpGpr(a0, rD, locMap, vmap, fr, nil, dataMap, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("rbit"), rD, rD}, __th_2)
+				__th_4 := xaBeA64Emit([]any{alSym("clz"), rD, rD}, __th_3)
+				return xaBeA64StoreGpr(d0Xloc, rD, __th_4)
+			}
 		} else if alEqual(opstr, "l.clz") {
+			a0 := alHead(args)
 			rD := func() any { if (xaBeA64OpGprId(d0Xloc) >= 0) { return xaBeA64OpGprId(d0Xloc) }; return 16 }()
-			__th_1 := st
-			__th_2 := xaBeA64LoadOpGpr(alHead(args), rD, locMap, vmap, fr, nil, dataMap, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("clz"), rD, rD}, __th_2)
-			return xaBeA64StoreGpr(d0Xloc, rD, __th_3)
+			ag := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(a0), locMap, vmap, fr)) }; return -1 }()
+			if (ag >= 0) {
+				__th_1 := st
+				__th_2 := xaBeA64Emit([]any{alSym("clz"), rD, ag}, __th_1)
+				return xaBeA64StoreGpr(d0Xloc, rD, __th_2)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeA64LoadOpGpr(a0, rD, locMap, vmap, fr, nil, dataMap, __th_1)
+				__th_3 := xaBeA64Emit([]any{alSym("clz"), rD, rD}, __th_2)
+				return xaBeA64StoreGpr(d0Xloc, rD, __th_3)
+			}
 		} else if alEqual(opstr, "l.cycles") {
 			rD := func() any { if (xaBeA64OpGprId(d0Xloc) >= 0) { return xaBeA64OpGprId(d0Xloc) }; return 16 }()
 			__th_1 := st

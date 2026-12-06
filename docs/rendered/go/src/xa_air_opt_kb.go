@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2061,10 +2061,31 @@ func xaAirOptKbTagTestP(insts []any, i int64, v any) any {
 		(xaAirVOpArg1(b) <= 7))
 }
 
+// Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+// local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
+func xaAirOptKbDefAv(v any, valtbl any, blocks any) any {
+	d := xaAirOptKbDefOf(v, valtbl, blocks)
+	if (d == nil) {
+		return nil
+	} else {
+		op := alHead(d)
+		args := xaAirInstArgs(alTail(d))
+		if (alEqual(op, "l.and") ||
+			alEqual(op, "l.shr") ||
+			alEqual(op, "l.sar") ||
+			alEqual(op, "l.zext") ||
+			alEqual(op, "l.sext")) {
+			return xaAirOptKbXfer(op, args, map[any]any{}, map[any]any{}, map[any]any{}, valtbl)
+		} else {
+			return nil
+		}
+	}
+}
+
 // True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
-// (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
-// decides, so the walk will fold it.
-func xaAirOptKbCmpDecidedP(opstr any, insts []any, i int64, valtbl any) any {
+// (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+// already decides, so the walk will fold it.
+func xaAirOptKbCmpDecidedP(opstr any, insts []any, i int64, valtbl any, blocks any) any {
 	args := xaAirInstArgs(alVecRef(insts, i))
 	return alAnd(
 		pairp(args),
@@ -2085,7 +2106,8 @@ func xaAirOptKbCmpDecidedP(opstr any, insts []any, i int64, valtbl any) any {
 								return nil
 							}
 						}()
-						av := func() any { if ((v == nil) || alTruthy(xaAirOptKbTagTestP(insts, i, v))) { return nil }; return xaAirOptKbNearAv(insts, i, v, valtbl, 6) }()
+						av0 := func() any { if ((v == nil) || alTruthy(xaAirOptKbTagTestP(insts, i, v))) { return nil }; return xaAirOptKbNearAv(insts, i, v, valtbl, 6) }()
+						av := func() any { if ((!(av0 == nil)) || (v == nil)) { return av0 }; return xaAirOptKbDefAv(v, valtbl, blocks) }()
 						k := func() any { if (av == nil) { return nil }; return xaAirOptKbOpnd(func() any { if alTruthy(immB) { return b }; return a }(), map[any]any{}) }()
 						return ((!(av == nil)) &&
 							(!(func() any { if alTruthy(immB) { return xaAirOptKbCmp(opstr, av, k) }; return xaAirOptKbCmp(opstr, k, av) }() == nil)))
@@ -2135,7 +2157,7 @@ func xaAirOptKbScanInsts(insts []any, i int64, n int64, valtbl any, blocks any, 
 					alTruthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
 					alTruthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
 				(alTruthy(xaAirOptKbCmpOpP(opstr, c2)) &&
-					alTruthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl))))) {
+					alTruthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks))))) {
 			return xaAirOptKbScanInsts(insts, alWrap((i + 1)), n, valtbl, blocks, (flags | 1))
 		} else {
 			return xaAirOptKbScanInsts(insts, alWrap((i + 1)), n, valtbl, blocks, flags)

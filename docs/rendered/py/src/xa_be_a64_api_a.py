@@ -723,7 +723,8 @@ def xa_be_a64_rcs_blk_live_out(succ_lbls, exit_live, ft_p, next_bid, lbl_m, lin_
         elif al_truthy(xa_be_a64_peep_noreturn_trap_p(l)):
             return (m0 | 469762049)
         elif ((not (call_use_m is None)) and (l in call_use_m)):
-            return (m0 | ((536346624 | call_use_m.get(l)) & (536870911 ^ cs_mask)))
+            v = call_use_m.get(l)
+            return (m0 | ((536346624 | (head(v) if pairp(v) else v)) & (536870911 ^ cs_mask)))
         else:
             return (m0 | (536870911 & (536870911 ^ cs_mask)))
 

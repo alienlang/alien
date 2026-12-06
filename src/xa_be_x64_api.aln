@@ -1311,8 +1311,9 @@
          (ir-gcd (xa-be-x64-gcd (xa-be-x64-trim-frame ir-rcs fr) fr cmod1 (nth 2 st3) gcd-cold-m))
          (ccw-res (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3)))
          (sw-res (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res)))
-         (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep)))))
-    (cons (xa-dws-x64-label (xa-be-x64-guard-sink (xa-be-x64-drop-dead-blks (car fx-res) nil) (cdr fx-res)) dbg-m fn-lbl)
+         (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep))))
+         (ir-clean (xa-be-x64-compact-raw-frame (xa-be-x64-drop-dead-blks (car fx-res) nil) air-l-fn fr noguard-p has-fp-get)))
+    (cons (xa-dws-x64-label (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl)
           (xa-dws-x64-reset (cdr fx-res)))))
 
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

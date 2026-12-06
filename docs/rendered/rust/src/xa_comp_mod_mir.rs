@@ -100,10 +100,10 @@ pub fn xa_dump_air_lean_core(forms: Val, o2: Val) -> Val {
     let code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None);
     let sets = xa_air_lean_label_sets(code, HashMap::new(), HashMap::new());
     let seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None);
-    let rel = xa_relax_code_chunk(code, 176, 4194304, seed);
+    let rel = xa_relax_code_chunk(code, xa_elf_code_off(), 4194304, seed);
     let tbl = nth(1, rel);
     let __th_1 = None;
-    let __th_2 = xa_lean_collect_ir_raw(nth(2, rel), 176, 4194304, tbl, __th_1);
+    let __th_2 = xa_lean_collect_ir_raw(nth(2, rel), xa_elf_code_off(), 4194304, tbl, __th_1);
     let __th_3 = reverse(__th_2);
     xa_lean_format_live_ir(__th_3)
 }
