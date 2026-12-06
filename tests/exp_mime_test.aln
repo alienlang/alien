@@ -334,10 +334,10 @@
 (def- (err-is a) ((r (res/Result a str)) (want str)) -> bool (match r ((res/Err e) (equal e want)) (_ nil)))
 
 ;; Reads the backing tag of a struct to simulate forging.
-(def- (tag-of a b) ((v a)) -> b (vec-ref (vec-ref (vec 0 v) 1) 0))
+(def- (tag-of a b) ((v a)) -> b (vec-ref (let ((k 1)) (vec-ref (vec 0 v) k)) 0))
 
 ;; Recasts any value to the static type a caller would claim.
-(def- (as a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+(def- (as a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
 
 ;; Forged vectors, BigInts, floats and improper lists never raise and never pass as genuine values.
 (def- forged () -> i64

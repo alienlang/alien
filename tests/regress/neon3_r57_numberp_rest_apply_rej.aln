@@ -1,0 +1,77 @@
+;; regress: modes=o1,noa64
+;; Neon-3 R57 MED-2 & LOW-1 negative regressions in both `--strict-types` and gradual mode:
+;; - MED-2 (NP01..NP06, NQ01..NQ03, NQ07, NQ08): `numberp` refines rigid type parameters to `int` (not `i64`), so
+;;   fixnum ops (`fx+`, `fxand`, `fxshr`, `fx<`, `fx=`, `i64-vec-set`) and `i64` params/returns/struct fields reject.
+;; - LOW-1 (AP27, AP27b, AR08, AR10): `apply` of a `&rest` function or lambda to a mixed literal `(list ...)` packs
+;;   positionally before typechecking so mismatched fixed or rest-tail `(pid str)` arguments reject.
+
+;; 15 rejection programs covering MED-2 (1..11) and LOW-1 (12..15), tested in both strict and gradual mode.
+(def- r57-rej-srcs ()
+  (list
+    ;; 1. NP01: numberp rigid -> fx+
+    "(def (bump a) ((x a)) -> i64 (if (numberp x) (fx+ x 8) 0))\n(def main () -> i64 0)\n"
+    ;; 2. NP02: numberp rigid -> def- i64 param
+    "(def- addone ((n i64)) -> i64 (fx+ n 1))\n(def (bump a) ((x a)) -> i64 (if (numberp x) (addone x) 0))\n(def main () -> i64 0)\n"
+    ;; 3. NP03: numberp rigid -> (list (fx+ x 16))
+    "(def (forge a) ((x a)) -> (list i64) (if (numberp x) (list (fx+ x 16)) (list 0)))\n(def main () -> i64 0)\n"
+    ;; 4. NP04: numberp rigid -> fxand
+    "(def (low a) ((x a)) -> i64 (if (numberp x) (fxand x 7) -1))\n(def main () -> i64 0)\n"
+    ;; 5. NP05: numberp rigid -> fxshr
+    "(def (addr a) ((x a)) -> i64 (if (numberp x) (fxshr x 3) -1))\n(def main () -> i64 0)\n"
+    ;; 6. NP06: numberp rigid -> i64 return
+    "(def (as-fix a) ((x a)) -> i64 (if (numberp x) x 0))\n(def main () -> i64 0)\n"
+    ;; 7. NQ01: numberp rigid -> fx<
+    "(def (neg? a) ((x a)) -> bool (if (numberp x) (fx< x 0) nil))\n(def main () -> i64 0)\n"
+    ;; 8. NQ02: numberp rigid -> fx=
+    "(def (eq5? a) ((x a)) -> bool (if (numberp x) (fx= x 5) nil))\n(def main () -> i64 0)\n"
+    ;; 9. NQ03: numberp rigid -> i64-vec-set
+    "(def (put1 a) ((x a)) -> i64 (if (numberp x) (i64-vec-ref (i64-vec-set (i64-vec-make 4 0) 0 x) 0) 0))\n(def main () -> i64 0)\n"
+    ;; 10. NQ07: numberp rigid -> i64 struct field
+    "(struct Cnt (n i64))\n(def (mk a) ((x a)) -> Cnt (if (numberp x) (make-Cnt x) (make-Cnt 0)))\n(def main () -> i64 0)\n"
+    ;; 11. NQ08: two numberp rigids -> fx=
+    "(def (same? a) ((x a) (y a)) -> bool (if (and (numberp x) (numberp y)) (fx= x y) nil))\n(def main () -> i64 0)\n"
+    ;; 12. AP27: apply &rest callee to mixed literal list with wrong fixed (pid str)
+    "(def- sendr ((p (pid i64)) &rest (xs (list i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (apply sendr (list q 1 2)))\n(def main () -> i64 0)\n"
+    ;; 13. AP27b: apply &rest callee to mixed literal list with wrong rest-tail (pid str)
+    "(def- sendr2 ((n i64) &rest (ps (list (pid i64)))) -> i64 !actors (progn (send (car ps) 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (apply sendr2 (list 1 q)))\n(def main () -> i64 0)\n"
+    ;; 14. AR08: apply &rest typed lambda to mixed literal list with wrong fixed (pid str)
+    "(def- go ((q (pid str))) -> i64 !actors (apply (lambda ((p (pid i64)) &rest (xs (list i64))) -> i64 (progn (send p 42) 0)) (list q 1 2)))\n(def main () -> i64 0)\n"
+    ;; 15. AR10: apply &rest callee to mixed literal list with multi-elem wrong rest-tail (pid str)
+    "(def- sendr2 ((n i64) &rest (ps (list (pid i64)))) -> i64 !actors (progn (send (car ps) 42) 0))\n(def- go ((q (pid str))) -> i64 !actors (apply sendr2 (list 1 q q)))\n(def main () -> i64 0)\n"))
+
+;; Extract `Type error in <fn>: ` message body or `ok` when compilation succeeds.
+(def- r57-verdict (out)
+  (let ((i (string-find out "Type error in " 0)))
+    (if (fx< i 0)
+      (if (fx< (string-find out "rror" 0) 0) "ok" "other-error")
+      (let* ((c (string-find out ": " i))
+             (nl (string-find out "\n" i)))
+        (sub out (fx+ c 2) (if (fx< nl 0) (len out) nl))))))
+
+;; Compile one program in strict (`strict-p` = `t`) or gradual (`nil`) mode, returning its diagnostic or `ok`.
+(def- r57-run-one (src p b strict-p) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (args (if strict-p
+                 (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" p "--out-elf" b)
+                 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                       "--aln-file-arg" p "--out-elf" b)))
+         (r (sys-exec args ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (r57-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Collect `(strict-verdict . gradual-verdict)` for every negative program in order.
+(def- r57-rej-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((base (cat "/tmp/alien_neon3_r57_rej_" ts "_" (str i)))
+           (sv (r57-run-one (car srcs) (cat base "_s.aln") (cat base "_s.bin") t))
+           (gv (r57-run-one (car srcs) (cat base "_g.aln") (cat base "_g.bin") nil)))
+      (r57-rej-loop (cdr srcs) (fx+ i 1) ts (cons (cons sv gv) acc)))))
+
+;; Verify all 15 MED-2 and LOW-1 negative shapes reject with matching diagnostics in both strict and gradual mode.
+(def main () (!io !fs !exec)
+  (r57-rej-loop (r57-rej-srcs) 0 (str (sys-time-ns)) nil))

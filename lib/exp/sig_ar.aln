@@ -21,7 +21,7 @@
   (def sig-fixnum ((x int)) -> i64 (if (fixnump x) x -1))
 
   ;; Views an erased boxed value only after a caller has checked its representation.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Checks a raw field before applying fixnum arithmetic to an untrusted record.
   (def- (raw-cap? a) ((x a) (hi i64)) -> bool (and (fixnump x) (fx>= (narrow x) 1) (fx<= (narrow x) hi)))

@@ -69,11 +69,9 @@
                (let ((dyn5 (cdr ur2))) (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
                (cons (list "u" tinit tret) dyn4)))))))))
 
-;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-;; `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
-;; `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-;; effectful callback extracted from a container still demands its capability instead of escaping unchecked;
-;; its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
+;; Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
+;; `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
+;; `xa-gtyp-eval-apply-like`.
 (def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "map-fold") (equal argc 3))
@@ -83,13 +81,10 @@
        (xa-gtyp-call-fn-type "funcall" (car arg_vals) (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) env state dyn)))
     ((and (equal hn "apply") (equal argc 2) (not (null (xa-gtyp-apply-vec-elem args_orig arg_vals env state (car dyn)))))
      (cons (list "g" "vec" (list (car (xa-gtyp-apply-vec-elem args_orig arg_vals env state (car dyn))))) dyn))
-    ((and (equal hn "apply") (pairp arg_vals)
-          (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-            (and (pairp ft0) (equal (car ft0) "fn"))))
-     (let* ((ft (xa-gtyp-deref (car arg_vals) (car dyn)))
-            (_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t))
-            (dyn1 (xa-gtyp-chk-apply-claims (cdr arg_vals) (if (pairp args_orig) (cdr args_orig) nil) (nth 1 ft) env state dyn)))
-       (xa-gtyp-call-fn-type "apply" ft (nth 1 ft) nil env state dyn1)))
+    ((and (equal hn "apply") (pairp arg_vals))
+     (xa-gtyp-eval-apply-like "apply" args_orig arg_vals env state dyn))
+    ((and (equal hn "spawn") (equal argc 2) (vec-ref state 10) (pairp arg_vals))
+     (xa-gtyp-eval-apply-like "spawn" args_orig arg_vals env state dyn))
     ((and (or (equal hn "pmap-vec") (equal hn "pmap")) (equal argc 2))
      (let* ((ctor (if (equal hn "pmap-vec") "vec" "list"))
             (gid (cdr dyn))
@@ -99,6 +94,7 @@
             (cexp (list "g" ctor (list ua)))
             (dyn1 (xa-gtyp-ho-het-chk hn (nth 1 arg_vals) state (cons (car dyn) (+ gid 2))))
             (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list fexp cexp) state dyn1))
+            (_pe (xa-gtyp-strict-pid-chk-erasure hn arg_vals (list fexp cexp) state dyn2))
             (_sl (xa-gtyp-chk-strict-lam-args args_orig (list fexp cexp) state dyn2))
             (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals (list fexp cexp) env state dyn2))
             (_wp (xa-gtyp-chk-worker-pure hn (car arg_vals) state dyn3))
@@ -148,6 +144,7 @@
                          (xa-gtyp-fmt-eval txs (car dyn1) nil))))))))
             (exps (list fexp cexp uacc xexp))
             (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals exps state dyn1))
+            (_pe (xa-gtyp-strict-pid-chk-erasure hn arg_vals exps state dyn2))
             (_sl (xa-gtyp-chk-strict-lam-args args_orig exps state dyn2))
             (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals exps env state dyn2))
             (_wp (xa-gtyp-chk-workers-pure hn (list (nth 0 arg_vals) (nth 1 arg_vals)) state dyn3))
@@ -601,7 +598,8 @@
            (dyn1 (cons (car dyn) (cdr fr)))
            (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
            (iptypes (if (null fneff) iptypes0 (xa-gtyp-inst-eff-ptypes iptypes0 fneff nil)))
-           (dyn2a (cdr (xa-gtyp-arg-pairs-fit av iptypes dyn1 0)))
+           (dyn2a (xa-gtyp-strict-pid-fix hn av iptypes state (cdr (xa-gtyp-arg-pairs-fit av iptypes dyn1 0))))
+           (_pe (xa-gtyp-strict-pid-chk-erasure hn av iptypes state dyn2a))
            (dyn2 (xa-gtyp-eff-tp-note-ref hn (xa-gtyp-tmap-names tmap1) tmap1 state dyn2a))
            (emap (if (null fneff) nil
                    (xa-gtyp-bind-ret-only hn rawps fneff st0
@@ -781,6 +779,7 @@
                                 (xa-gtyp-lit-args args_orig arg_vals iptypes env state dyn nil)
                                 (cons arg_vals dyn)))
                           (dyn2a (xa-gtyp-chk-arg-pairs hn (car la) iptypes state (cdr la)))
+                          (_pe (xa-gtyp-strict-pid-chk-erasure hn (car la) iptypes state dyn2a))
                           (_sl (if (vec-ref state 10)
                                  (xa-gtyp-chk-strict-lam-args args_orig iptypes state dyn2a)
                                  t)))
@@ -819,10 +818,12 @@
          (dyn1 (cond
                  ((xa-gtyp-gen-pred-call-p hn argc state) dyn)
                  ((and hasf (fx= argc par) (or (null fnent) (null (at fnent 4))))
-                  (let ((la (if (or (null fnent) (at fnent 3))
-                              (xa-gtyp-lit-args args_orig arg_vals ptypes env state dyn nil)
-                              (cons arg_vals dyn))))
-                    (xa-gtyp-chk-arg-pairs hn (car la) ptypes state (cdr la))))
+                  (let* ((la (if (or (null fnent) (at fnent 3))
+                               (xa-gtyp-lit-args args_orig arg_vals ptypes env state dyn nil)
+                               (cons arg_vals dyn)))
+                         (dn (xa-gtyp-chk-arg-pairs hn (car la) ptypes state (cdr la)))
+                         (_pe (xa-gtyp-strict-pid-chk-erasure hn (car la) ptypes state dn)))
+                    dn))
                  ((or (null hasf) (fx= argc par))
                   (xa-gtyp-chk-any-args hn arg_vals state dyn))
                  (t dyn))))
@@ -876,6 +877,7 @@
 ;; concrete fn-type return.
 (def- xa-gtyp-apcv-gen-check (hn args_orig arg_vals env state dyn argc rawps rawret fhit fneff tmap1 iptypes0 iptypes la grhit curfn ft2 st0 isinf grtbl)
   (let* ((dyn2a (xa-gtyp-chk-arg-pairs hn (car la) iptypes state (cdr la)))
+         (_pe (xa-gtyp-strict-pid-chk-erasure hn (car la) iptypes state dyn2a))
          (_sl (xa-gtyp-chk-strict-lam-args args_orig iptypes state dyn2a))
          (dyn2b (xa-gtyp-refine-lambda-args hn args_orig arg_vals iptypes env state dyn2a))
          (dyn2 (xa-gtyp-eff-tp-note-ref hn (xa-gtyp-tmap-names tmap1) tmap1 state dyn2b))
@@ -1177,7 +1179,9 @@
 ;; Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
 ;; carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 ;; value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-;; own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+;; own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
+;; directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
+;; parameters bind a fresh opaque rigid type instead of `any`.
 (def xa-gtyp-eval-mfld (rhs spec env kstk state dyn)
   (let* ((vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
          (acc (str (car spec)))
@@ -1186,10 +1190,18 @@
          (vt (if (null av) nil (xa-gtyp-deref (cdr av) (car dyn))))
          (adt-p (or (and (stringp vt) (equal vt (cat "struct:" tname)))
                   (and (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) tname))))
-         (shad (not (null (xa-avl-get acc (car env))))))
-    (if (or shad (null vs))
-      (xa-gtyp-cont nil env kstk state dyn)
-      (xa-gtyp-apply-call acc (list vs) (list (if adt-p vt nil)) env kstk state dyn))))
+         (shad (not (null (xa-avl-get acc (car env)))))
+         (strict-p (vec-ref state 10)))
+    (cond
+      ((and strict-p (pairp vt) (equal (car vt) "tp"))
+       (xa-gtyp-eval rhs env kstk state dyn))
+      ((and strict-p (not (null vt)) (or (not adt-p) shad)
+            (or (xa-gtyp-type-has-typed-pid-p vt (car dyn)) (xa-gtyp-type-has-tp-p vt (car dyn))))
+       (let ((gid (cdr dyn)))
+         (xa-gtyp-cont (list "tp" (cons nil (cat "#mf:" (str gid)))) env kstk state (cons (car dyn) (+ gid 1)))))
+      ((or shad (null vs))
+       (xa-gtyp-cont nil env kstk state dyn))
+      (t (xa-gtyp-apply-call acc (list vs) (list (if adt-p vt nil)) env kstk state dyn)))))
 
 ;; Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 ;; preserving parameter static types across contract snapshot wrappers.

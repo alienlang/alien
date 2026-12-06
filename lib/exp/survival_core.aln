@@ -26,15 +26,18 @@
   ;; Validates raw shape and fields before projections, even for reader-created vectors.
   (def- (valid-limits? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 3) (equal (at x 0) '__struct_exp.survival_core/survivallimits)
-         (fixnump (at x 1)) (fixnump (at x 2))
-         (fx>= (at x 1) 1) (fx<= (at x 1) 33554432)
-         (fx>= (at x 2) 1) (fx<= (at x 2) 256)))
+         (let ((lanes (at x 1)) (iters (at x 2)))
+           (and (fixnump lanes) (fixnump iters)
+                (fx>= lanes 1) (fx<= lanes 33554432)
+                (fx>= iters 1) (fx<= iters 256)))))
 
   ;; Gives the checked lane ceiling, or zero for any malformed policy.
-  (def (limits-cap a) ((x a)) -> i64 (if (and (vecp x) (valid-limits? x)) (at x 1) 0))
+  (def (limits-cap a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 1))) (if (fixnump v) v 0)) 0))
 
   ;; Gives the checked iteration ceiling before a fixed-work fit allocates scratch space.
-  (def (limits-iterations a) ((x a)) -> i64 (if (and (vecp x) (valid-limits? x)) (at x 2) 0))
+  (def (limits-iterations a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 2))) (if (fixnump v) v 0)) 0))
 
   ;; Bounds the packed derivative slab and cubic solve before allocating either.
   (def (fit-budget? a) ((p int) (limits a)) -> bool
@@ -252,7 +255,7 @@
     (let ((p (f64-vec-len start)))
       (if (and (vecp limits) (fit-budget? p limits) (num/finite-vector? start))
         (let ((initial (funcall eval start)))
-          (match (iterate eval start initial p (at limits 2) allow-damp)
+          (match (iterate eval start initial p (limits-iterations limits) allow-damp)
             ((r/Err err) (r/Err err))
             ((r/Ok v) (r/Ok (cons v (diagonal-scale initial p (fx+ p 1) 0 0.0))))))
         (r/Err "survival: invalid fit budget or initial parameters"))))
@@ -323,5 +326,5 @@
   (def (fixed-newton a) ((eval (fn (f64-vec) f64-vec)) (start f64-vec) (sweeps int) (limits a)) -> (r/Result f64-vec str)
     (let ((p (f64-vec-len start)))
       (if (and (vecp limits) (fit-budget? p limits) (fixnump sweeps) (fx>= sweeps 1)
-               (fx<= sweeps (at limits 2)) (num/finite-vector? start))
+               (fx<= sweeps (limits-iterations limits)) (num/finite-vector? start))
         (fixed-loop eval start p sweeps) (r/Err "survival: invalid fixed Newton input")))))
