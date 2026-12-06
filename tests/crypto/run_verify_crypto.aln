@@ -13,13 +13,18 @@
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
 ;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
-;;;      with automatic `--qemu` discovery, plus any newly added tests/crypto/*_test.aln).
+;;;      with automatic `--qemu` discovery, `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch,
+;;;      `ALIEN_NO_HW_AEAD=1`, -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at
+;;;      -O1/-O2 with live OpenSSL / ssh-keygen interop, plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
 ;;;   5. All 5 OpenSSL 3.5+ differential fuzzers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
 ;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`,
 ;;;      fail-closed).
+;;;   7. Post-quantum ACR TLS / QUIC suites (`tests/acr/t63_acr_tls_aes256_mldsa_pq.aln`,
+;;;      `tests/acr/t64_acr_quic_pq_hw_aead.aln`) via `build/alien --acr --strict-types` at -O1 and -O2 on x86-64 and
+;;;      at -O2 on AArch64 under qemu-aarch64 ([SKIP] without it).
 ;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
 ;;; --lean-only runs step 1 only (zero python3; used by `make verify` / `make verify-crypto-lean`).
 
@@ -226,6 +231,18 @@
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "AES_CT_TEST PASS")
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "AES_CT_TEST PASS")
            (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "AES_CT_TEST PASS"))))
+      ((equal name "hw_aead_v2_test.aln")
+       (let* ((qemu (sh/find-qemu-aarch64))
+              (drv "tests/crypto/hw_aead_v2_driver.aln")
+              (argv (if (null qemu)
+                      (list runner "--lib-dir" "lib" drv)
+                      (list runner "--lib-dir" "lib" drv "--" "--qemu" qemu))))
+         (step g (cat f " via " drv " (HW, ALIEN_NO_HW_AEAD=1, qemu-aarch64)") argv "PASS hw_aead_v2_test")))
+      ((equal name "pqc_x509_ssh_test.aln")
+       (let ((base (list "--strict-types" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "PQC_X509_SSH_OK")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "PQC_X509_SSH_OK"))))
       ((equal name "csprng_secret_test.aln")
        (let* ((qemu (sh/find-qemu-aarch64))
               (argv (if (null qemu)
@@ -309,6 +326,37 @@
            (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
            "CT_TAINT_TESTS_PASSED")))))
 
+;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
+(def- acr-pq-fixtures () -> (list str)
+  (list "t63_acr_tls_aes256_mldsa_pq" "t64_acr_quic_pq_hw_aead"))
+
+;; Step 7 body for one fixture: x86-64 -O1 and -O2, then AArch64 -O2 under qemu-aarch64 (or a [SKIP]).
+(def- acr-pq-fixture ((g Gate) (alien str) (qemu (? str)) (name str)) -> Gate (!io !exec)
+  (let* ((f (cat "tests/acr/" name ".aln"))
+         (marker (cat "PASS " name))
+         (base (list "--acr" "--strict-types" "--lib-dir" "lib" "--acr-workers" "4" "--file" f))
+         (pre (list "/usr/bin/timeout" "900" alien))
+         (g2 (->> g
+               (step-into (cat f " --acr -O1") (append pre (cons "-O1" base)) marker)
+               (step-into (cat f " --acr -O2") (append pre (cons "-O2" base)) marker))))
+    (if (null qemu)
+      (skip g2 (cat "[SKIP] " f " [aarch64]: qemu-aarch64 not found"))
+      (step g2 (cat f " --acr -O2 [aarch64, qemu-aarch64]")
+        (append (list "/usr/bin/env" (cat "QEMU_AARCH64=" qemu) "/usr/bin/timeout" "1800" alien "--target" "aarch64-linux" "-O2")
+                base)
+        marker))))
+
+;; Step 7: post-quantum ACR TLS 1.3 (AES-256-GCM, ML-DSA, default X25519MLKEM768) and QUIC (HW AEAD, hybrid) suites.
+(def- step-acr-pq ((g Gate) (alien str) (names (list str))) -> Gate (!io !fs-ro !exec)
+  (cond
+    ((null names) g)
+    ((not (sh/file-p (cat "tests/acr/" (car names) ".aln")))
+     (verdict g nil (cat "ACR PQ suite: tests/acr/" (car names) ".aln is missing")))
+    (t (step-acr-pq (acr-pq-fixture g alien (sh/find-qemu-aarch64) (car names)) alien (cdr names)))))
+
+;; Gate-last wrapper for step-acr-pq over every fixture.
+(def- step-acr-pq-into ((alien str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-acr-pq g alien (acr-pq-fixtures)))
+
 ;; Prints each line indented by two spaces.
 (def- print-lines ((lines (list str))) -> bool !io
   (if (null lines) t (progn (print (cat "  " (car lines))) (print-lines (cdr lines)))))
@@ -327,7 +375,7 @@
       ((fx> nskip 0) (print "VERIFY_CRYPTO_OK_WITH_SKIPS (skipped checks above are NOT verified)") 0)
       (t (print "VERIFY_CRYPTO_OK") 0))))
 
-;; Entry point: runs step 1 (--lean-only) or all six steps from the repo root and returns the gate exit code.
+;; Entry point: runs step 1 (--lean-only) or all seven steps from the repo root and returns the gate exit code.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
@@ -350,6 +398,7 @@
             (step-dudect-into alien)
             (step-fuzz)
             (step-ct-into alien irv)
+            (step-acr-pq-into alien)
             (finish-into strict)))))))
 
 ;; Gate-last wrapper for step-extra.

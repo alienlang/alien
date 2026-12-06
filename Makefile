@@ -881,15 +881,18 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
-#   1. All 14 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA and AES/Poly1305 extraction checks
-#      (FAILS without lean).
-#   2. `tests/run_exp_pkg_test.aln crypto` (12 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
-#      SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
-#   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf).
+#   1. All 18 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
+#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA, Scalar25519/ML-KEM
+#      (`check-crypto-extraction.aln --check`) and AES/Poly1305 (`check-aes-poly-extraction.aln --check`) drift
+#      checks (FAILS without lean).
+#   2. `tests/run_exp_pkg_test.aln crypto` (13 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
+#      SLH-DSA/HPKE, JWKS, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
+#   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
+#      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
-#   5. All 4 OpenSSL 3.5+ differential fuzzers (`tests/crypto/*openssl*.py`, PYTHON3 default /usr/bin/python3).
+#   5. All 5 OpenSSL 3.5+ differential fuzzers (`tests/crypto/*openssl*.py`, PYTHON3 default /usr/bin/python3).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`).
+#   7. PQ ACR TLS / QUIC suites (t63_acr_tls_aes256_mldsa_pq, t64_acr_quic_pq_hw_aead; x86-64 + qemu-aarch64).
 # Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
 verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln
