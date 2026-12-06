@@ -88,7 +88,7 @@ Audit every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` and replace wit
    - `rt_pal_thread_spawn_tc` allocates a tiny 32-byte start-packet `{entry_fn, arg, tc, flags}`, configures `pthread_attr_t` with 8 MiB stack (`_pthread_attr_init` + `_pthread_attr_setstacksize`), calls `_pthread_create(out_tid_ptr, &attr, rt_pal_pthread_trampoline, pkt)`, and destroys `attr`.
    - `rt_pal_pthread_trampoline(pkt)` (C-ABI `no-tc` routine): saves callee-saved `x19..x28`, extracts `{entry_fn, arg, tc, flags}`, frees `pkt`, sets `x28 = tc`, initializes **`x27 = [tc+16]` (`hp`)** and **`x26 = [tc+24]` (`hl`)** (matching `src/xa_air_rt_w2_par.aln:638-643`, where `[tc+0]` is TC base and `[tc+8]` is thread ID!), `[tc+504] = rt_pal_stack_limit_raw()`, establishes a hard-terminated `[x29]=0, [x29-8]=0` frame, binds `pthread_setspecific(rt_lib_tls_key, tc)` when in `--lib` mode (matching Alien's actual per-thread isolated TC model — `rt_w2p_alloc_thread_tc`/`rt_w2p_dead_push` and `rt_lib_attach_tc`), calls `entry_fn(arg)`, clears TLS binding on exit if set, restores `x19..x28`, and returns `NULL`!
    - Migrates **100% of thread launches** across the runtime: `src/xa_air_rt_w2_par.aln` AND **all 7 ACR `rt_clone_thread` call sites**:
-     - `src/xa_acr_reactor.aln`: lines **628** (reactor entry), **2673** (second reactor/worker), **3051** (node connect loop), **3149** (node accept loop), **3256** (`rt_acr_peer_watch_loop`).
+     - `src/xa_acr_reactor_core.aln`: `rt_acr_reactor_ensure` (fallback reactor threads); `src/xa_acr_reactor_node.aln`: `rt_acr_ctrl_ensure` (control worker), `rt_acr_node_accept_loop` (node connection loop), `rt_acr_node_listen` (node accept loop), `rt_acr_node_connect` (`rt_acr_peer_watch_loop`).
      - `src/xa_acr_runtime.aln`: line **1278** (`rt_acr_worker_entry` scheduler workers).
      - `src/xa_acr_dirty_io_pool.aln`: `rt_acr_dio_spawn_worker` (dirty I/O worker creation).
 6. **macOS-Only Subprocess (`rt_pal_spawn_exec`) & JIT (`rt_pal_jit_alloc`, `rt_pal_jit_write_protect`)**:
@@ -105,7 +105,7 @@ Audit every `-PAL_ENOSYS` / Apple branch in `src/xa_air_rt*.aln` and replace wit
      - Non-persistent fd (`persist == 0`): `flags = EV_ADD | EV_ONESHOT (0x0011)`, `udata = fd + 1`.
      - `EVFILT_READ (-1)` for read interest, `EVFILT_WRITE (-2)` for write interest.
    - Poll loop: `_kevent(kqfd, 0, 0, ev_buf, 64, &ts)` decoding 32-byte Darwin `struct kevent` (`ident@0:u64`, `filter@8:i16`, `flags@10:u16`, `fflags@12:u32`, `data@16:i64`, `udata@24:u64`).
-   - All **7** ACR `rt_clone_thread` calls (`src/xa_acr_reactor.aln:{628,2673,3051,3149,3256}`, `src/xa_acr_runtime.aln:1278`, `src/xa_acr_dirty_io_pool.aln:1989`) dispatch through `rt_pal_thread_spawn_tc` on Apple targets (skipping Linux manual `mmap` stack allocation so pthreads owns and reclaims the 8 MiB stack cleanly).
+   - All **7** ACR `rt_clone_thread` calls (`src/xa_acr_reactor_core.aln` and `src/xa_acr_reactor_node.aln` (5 sites), `src/xa_acr_runtime.aln:1278`, `src/xa_acr_dirty_io_pool.aln:1989`) dispatch through `rt_pal_thread_spawn_tc` on Apple targets (skipping Linux manual `mmap` stack allocation so pthreads owns and reclaims the 8 MiB stack cleanly).
    - Socket constants (`F_SETFL`, `O_NONBLOCK=0x0004`, `SOL_SOCKET=0xffff`, `SO_REUSEADDR=0x0004`, `SO_ERROR=0x1007`) and Darwin `sockaddr_in`/`sockaddr_un` (`sin_len`/`sun_len` byte 0, family byte 1) dispatched via `(impl (apple ...) (linux-kernel ...))`.
 
 ### 2.3 GitHub Actions Multi-Target CI Workflow (`.github/workflows/multi-target.yml`)
