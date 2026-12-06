@@ -159,6 +159,68 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
+### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
+
+Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, median with `[min, max]` interval overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), commit `0b7d1a09`) against PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
+
+- **Overall 60-cell scorecard**: **53 Alien wins / 7 ties / 0 PyTorch wins** (flipped from pre-campaign `17 / 14 / 29`).
+- **By phase**: Decode **35 / 1 / 0**, Prefill **18 / 6 / 0**.
+- **By precision**: `W8A16` **15 / 0 / 0** (clean sweep), `W4A16` **15 / 0 / 0** (clean sweep), `BF16` **13 / 2 / 0**, strict IEEE `FP32` **10 / 5 / 0**.
+- **Correctness & memory**: **7/7** numerical parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`, all non-tie top-1 exact, `active_handles == 0` across all 3 runs).
+
+| Model & Precision | Prefill `S=128` (ms) | Prefill `S=512` (ms) | Decode `B=1` (ms/tok) | Decode `B=8` (ms/step) | Decode `B=32` (ms/step) |
+|---|---:|---:|---:|---:|---:|
+| **Llama-3 1B `BF16`** | 2.89 vs 3.13 (1.08x tie) | **6.06** vs 7.13 (**1.18x**) | **2.07** vs 2.66 (**1.28x**) | **2.62** vs 2.82 (**1.08x**) | **2.69** vs 3.19 (**1.19x**) |
+| **Llama-3 1B `W8A16`** | **4.70** vs 8.83 (**1.88x**) | **11.06** vs 12.42 (**1.12x**) | **1.71** vs 2.31 (**1.35x**) | **1.95** vs 2.37 (**1.21x**) | **2.71** vs 3.36 (**1.24x**) |
+| **Llama-3 1B `W4A16`** | **4.75** vs 14.80 (**3.12x**) | **15.30** vs 55.97 (**3.66x**) | **1.38** vs 1.64 (**1.19x**) | **2.05** vs 2.50 (**1.22x**) | **2.77** vs 6.10 (**2.20x**) |
+| **Llama-3 1B `FP32`** | 18.05 vs 18.16 (1.01x tie) | **60.74** vs 62.73 (**1.03x**) | **3.87** vs 4.36 (**1.13x**) | **6.41** vs 7.94 (**1.24x**) | **7.22** vs 10.49 (**1.45x**) |
+| **Llama-3 3B `BF16`** | **6.63** vs 7.32 (**1.10x**) | **15.14** vs 15.76 (**1.04x**) | **4.86** vs 5.77 (**1.19x**) | **5.85** vs 6.27 (**1.07x**) | **6.06** vs 6.95 (**1.15x**) |
+| **Llama-3 3B `W8A16`** | **10.62** vs 20.22 (**1.90x**) | **25.98** vs 30.35 (**1.17x**) | **3.56** vs 4.66 (**1.31x**) | **3.92** vs 4.93 (**1.26x**) | **5.74** vs 6.89 (**1.20x**) |
+| **Llama-3 3B `W4A16`** | **11.06** vs 41.19 (**3.72x**) | **39.24** vs 159.17 (**4.06x**) | **2.69** vs 3.32 (**1.23x**) | **3.99** vs 5.76 (**1.45x**) | **5.95** vs 12.51 (**2.10x**) |
+| **Llama-3 3B `FP32`** | 46.60 vs 47.70 (1.02x tie) | 175.19 vs 173.77 (0.99x tie) | **9.17** vs 10.08 (**1.10x**) | **15.51** vs 16.88 (**1.09x**) | **17.36** vs 23.21 (**1.34x**) |
+| **Llama-3 8B `BF16`** | **13.80** vs 15.53 (**1.12x**) | **33.52** vs 34.62 (**1.03x**) | **10.04** vs 11.24 (**1.12x**) | 11.05 vs 11.00 (0.99x tie) | **12.04** vs 13.31 (**1.10x**) |
+| **Llama-3 8B `W8A16`** | **22.11** vs 48.29 (**2.18x**) | **59.83** vs 69.20 (**1.16x**) | **6.43** vs 8.62 (**1.34x**) | **7.45** vs 8.88 (**1.19x**) | **10.09** vs 11.21 (**1.11x**) |
+| **Llama-3 8B `W4A16`** | **24.66** vs 99.94 (**4.05x**) | **93.22** vs 389.82 (**4.18x**) | **4.88** vs 6.02 (**1.24x**) | **7.05** vs 10.16 (**1.44x**) | **10.60** vs 27.63 (**2.61x**) |
+| **Llama-3 8B `FP32`** | 111.61 vs 110.92 (0.99x tie) | 420.89 vs 417.41 (0.99x tie) | **19.92** vs 20.67 (**1.04x**) | **32.67** vs 35.29 (**1.08x**) | **37.07** vs 45.75 (**1.23x**) |
+
+*All 7 ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band. Single-GPU A100 training optimization and BF16 parity remain in progress ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)): PyTorch `torch.compile(mode="max-autotune-no-cudagraphs")` currently leads 4/8 cells (`gpt-f32` `0.94x`, `gpt-bf16` `0.87x`, `350m-b4` `0.89x`, `350m-b8` `0.85x`), and no single-GPU A100 training wins are claimed here.*
+
+### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
+
+Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets; raw JSON: [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)).
+
+- **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
+- **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
+
+| Preset | `BF16` B=1 TTFT / TPOT (Alien vs strongest PT arm) | `Q8_VNNI` B=1 TTFT / TPOT (Alien vs PT `int8_onednn_head`) | `Q4_G32` B=1 TTFT / TPOT | `B=4` Continuous Batch `BF16` / `INT8` (tok/s, Alien vs PT best) |
+|---|---|---|---|---|
+| **1B 8T** | **36.24 / 20.05 ms** vs 66.45 oneDNN (**1.83x**) / 22.58 oneDNN (**1.13x**) | **32.31 / 21.27 ms** vs 48.20 / 24.04 ms | **31.04 / 16.88 ms** (59.2 tok/s) | **179.1** vs 92.8 (**1.93x**) / **181.4** vs 136.9 (**1.33x**) |
+| **1B 16T** | **26.05 / 17.45 ms** vs 41.96 compile (**1.61x**) / 18.71 eager (**1.07x**) | **25.78 / 17.62 ms** vs 36.25 / 18.34 ms | **21.32 / 14.29 ms** (70.0 tok/s) | **242.0** vs 123.8 (**1.95x**) / **244.3** vs 182.6 (**1.34x**) |
+| **3B 8T** | **89.84 / 38.18 ms** vs 165.22 compile (**1.84x**) / 55.29 oneDNN (**1.45x**) | **64.28 / 30.60 ms** vs 100.60 / 43.33 ms | **67.98 / 33.12 ms** (30.2 tok/s) | **71.1** vs 38.9 (**1.83x**) / **110.6** vs 77.3 (**1.43x**) |
+| **3B 16T** | **58.62 / 35.89 ms** vs 98.67 compile (**1.68x**) / 41.96 eager (**1.17x**) | **48.23 / 29.65 ms** vs 78.77 / 36.82 ms | **42.44 / 22.43 ms** (44.6 tok/s) | **97.6** vs 56.2 (**1.74x**) / **125.5** vs 97.9 (**1.28x**) |
+
+*Honest accounting of the 4 remaining losses out of 144 cells: (1) `3B 8T B=1 q8_0` (FP32-activation) TTFT (`167.48` vs `139.94 ms` PyTorch `int8`, `+19.7%`), where Alien `q8_vnni` runs `64.28 ms` (**2.18x** faster than PyTorch `int8` and **1.57x** faster than `int8_onednn_head`); (2) `3B 16T B=1 fp32` TPOT (`83.46` vs `81.39 ms` `fp32_onednn`, `+2.5%`); (3) `3B 16T` continuous-batch `B=1 fp32` step (`76.36` vs `72.17 ms`, `+5.8%`); and (4) `1B 16T` continuous-batch `B=1 fp32` step (`32.57` vs `28.87 ms`, `+12.8%` step latency / `-11.3%` throughput). Note: `q8_0` is scored against same-precision PyTorch `int8`.*
+
+### 5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
+
+Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.17.0a0` with CUDA Graphs + `symm_mem` `one_shot_all_reduce` + matched `NCCL_P2P_LEVEL`, `active_handles == 0`; raw JSON: [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json)).
+
+| Workload | Configuration | **Alien-ML** | PyTorch (`2.17.0a0`) | Speedup | Notes |
+|---|---|---:|---:|---:|---|
+| **W=2 BF16 AllReduce (P2P IPC)** | `4 KB` / `16 KB` | **17.79** / **21.73 us** | 22.51 / 29.64 us (`symm_mem`) | **1.27x** / **1.36x** | **3.71x** / **3.64x** vs PyTorch NCCL (`65.92` / `79.05 us`) |
+| **W=2 BF16 AllReduce (P2P IPC)** | `64 KB` / `256 KB` | **42.22** / **109.10 us** | 53.90 / 126.95 us (`symm_mem`) | **1.28x** / **1.16x** | **2.33x** / **1.36x** vs PyTorch NCCL (`98.44` / `147.85 us`) |
+| **W=4 BF16 AllReduce (SHM DDIO)** | `4 KB` / `16 KB` | **37.68** / **47.81 us** | 43.45 / 152.67 us (`symm_mem`) | **1.15x** / **3.19x** | **8.59x** / **7.17x** vs PyTorch NCCL (`323.80` / `342.58 us`) |
+| **W=4 BF16 AllReduce (SHM DDIO)** | `64 KB` / `256 KB` | **84.55** / **219.66 us** | 580.27 / 644.79 us (NCCL) | **6.86x** / **2.94x** | Zero-copy Host-SHM DDIO `<= 512 KB` |
+| **Llama-3 8B `TP2` (`BF16`)** | `B=1` / `B=8` / `B=32` | **8.85** / **10.22** / **15.36 ms** | 9.72 / 12.32 / 17.94 ms | **1.10x** / **1.21x** / **1.17x** | Prefill `S=128`/`S=512`: **1.14x** / **1.07x** (`30.24` / `104.01 ms`) |
+| **Llama-3 8B `TP4` (`BF16`)** | `B=1` / `B=8` / `B=32` | **7.11** / **10.01** / **19.01 ms** | 10.72 / 37.04 / 43.18 ms | **1.51x** / **3.70x** / **2.27x** | Prefill `S=128`/`S=512`: **1.08x** / **1.05x** (`60.44` / `128.96 ms`) |
+| **Overlapped `DP4` FSDP (16L 1B)** | `B=2/GPU`, `S=512` (4,096 tok) | **1,081.08 ms** (3,788.8 tok/s) | 1,086.01 ms (3,771.6 tok/s) | **1.005x** | Full-math fwd+bwd parity (`1.2e-6` layer-15 grad sumsq rel diff) |
+| **DLPack CPU: Reward Scoring** | `[32,2048] x [2048,2048]^T` (`q8_vnni`) | **0.233 ms** | 0.386 ms (`qint8`) / 1.917 ms (`fp32`) | **1.66x** / **8.23x** | 0 copies, pointer-verified, `8` threads |
+| **DLPack CPU: Batched TBE Prep** | `T=28, V=16384, D=64, B=256, L=20` | **0.309 ms** (`fp32`) / **0.341 ms** (`int8`) | 0.364 ms (fused `embedding_bag`) | **1.18x** / **1.07x** | `0.0` max abs diff (`fp32`), `0.0056` rel err (`int8`) |
+| **DLPack CPU: ANN Top-K** | `N=50000, D=128, Q=32, K=10` | **1.778 ms** (Flat) / **0.672 ms** (HNSW) | 2.702 ms (PyTorch exact) | **1.52x** / **4.02x** | `0.0` score diff (Flat), `0.9875` recall@10 (HNSW) |
+| **DLPack CPU: RMSNorm+SwiGLU** | `[256,2048]` fused `BATCH_INLINE` | **0.215 ms** | 0.464 ms (`compile`) / 0.649 ms (eager) | **2.16x** / **3.01x** | `2e-6` max abs diff, `0` leaked handles |
+
+*Honest note on large NCCL buffers (`> 512 KB`, i.e., `1 MB`, `16 MB`, `64 MB`): both Alien and PyTorch dispatch to NCCL and track closely (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 out of 18 cells), with PyTorch holding a `<4%` edge on several large NCCL sizes (`11/18` cells; largest delta: `W=4` `1 MB` ReduceScatter at `606.93` vs `584.49 us`, `0.963x`, and `W=4` `1 MB`/`16 MB`/`64 MB` AllReduce at `0.978x-0.984x`).*
+
 ### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
