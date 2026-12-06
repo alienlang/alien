@@ -6,7 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 
 /**
  * Returns static data forms for uring/mmap error strings.
- * The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+ * The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
  */
 function xaAirRtW1uData() {
   return [
