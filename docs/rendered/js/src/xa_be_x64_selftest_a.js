@@ -1949,6 +1949,7 @@ function xaBeX64Selftest() {
   const _peepSextCheck = xaBeX64PeepSextSelftest();
   const _peepCtzCheck = xaBeX64PeepCtzSelftest();
   const _rotateCheck = xaBeX64RotateSelftest();
+  const _nhrHardenCheck = xaBeX64NhrHardenSelftest();
   const _wordAbiCheck = xaWordAbiSelftest();
   const abiVec = xaBeX64RtAbi("rt_b_vec");
   const abiCons = xaBeX64RtAbi("rt_b_cons");

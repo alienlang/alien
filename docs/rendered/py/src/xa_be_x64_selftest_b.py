@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 43 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2111,4 +2111,54 @@ def xa_be_x64_rotate_selftest():
         return True
     else:
         raise RuntimeError("x64 selftest: 64-bit rotate idiom (ror r64) regression")
+
+# Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+# local
+def xa_be_x64_st_nhr_ins(op, callee):
+    return xa_air_mk_inst(
+        None,
+        op,
+        (None if (callee is None) else [[sym("imm-sym"), callee]]),
+        None,
+        None,
+        None
+    )
+
+# Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+# local
+def xa_be_x64_st_nhr_fn(name, insts):
+    return xa_air_mk_fn(
+        name,
+        None,
+        None,
+        None,
+        None,
+        [xa_air_mk_blk(None, None, None, insts, xa_air_mk_term(sym("ret"), None, None, None), None)],
+        None,
+        None,
+        None,
+        None
+    )
+
+# Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+def xa_be_x64_nhr_harden_selftest():
+    fn_pure = xa_be_x64_st_nhr_fn("nhr_pure", None)
+    fn_okcall = xa_be_x64_st_nhr_fn("nhr_okcall", [xa_be_x64_st_nhr_ins(sym("call"), "nhr_pure")])
+    fn_sbuf = xa_be_x64_st_nhr_fn("nhr_sbuf", [xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_w1d_strbuf_writable")])
+    fn_eq = xa_be_x64_st_nhr_fn("nhr_eq", [xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_equal")])
+    fn_map = xa_be_x64_st_nhr_fn("nhr_map", [xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_map_get")])
+    fn_ar = xa_be_x64_st_nhr_fn("nhr_ar", [xa_be_x64_st_nhr_ins(sym("l.arena.enter"), None)])
+    fn_badcall = xa_be_x64_st_nhr_fn("nhr_badcall", [xa_be_x64_st_nhr_ins(sym("call"), "nhr_eq")])
+    m = xa_be_x64_compute_nhr_fns([fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall])
+    if (al_truthy(m) and
+        ("nhr_pure" in m) and
+        ("nhr_okcall" in m) and
+        (not ("nhr_sbuf" in m)) and
+        (not ("nhr_eq" in m)) and
+        (not ("nhr_map" in m)) and
+        (not ("nhr_ar" in m)) and
+        (not ("nhr_badcall" in m))):
+        return True
+    else:
+        raise RuntimeError("x64 selftest: no-heap-regs hardening regression")
 
