@@ -443,10 +443,17 @@
        (equal (string-downcase (str (car f))) "impl")
        (pairp (cdr f)) (pairp (car (cdr f)))))
 
-;; Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
-;; whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+;; Test whether an impl declaration is parameterized, by the shared Wave-T15 rule (design 2.2): `(impl X Y ...)` is
+;; parameterized iff Y is a proper list headed by a symbol that is neither a def-family head nor a keyword, so
+;; `(impl ((a Ord)) (Ord (list a)) ...)` and `(impl (a) (Seq (list a)) ...)` are parameterized while
+;; `(impl (Seq str) (:type Elem i64) ...)` and `(impl (T i64) (def- ...))` are concrete.
 (def xac-impl-constrained-p ((f any)) -> bool
-  (and (xac-is-impl-form-p f) (pairp (car (car (cdr f))))))
+  (and (xac-is-impl-form-p f) (pairp (cdr f)) (pairp (cddr f))
+       (let ((y (car (cddr f))))
+         (and (pairp y) (symbolp (car y)) (not (null (car y))) (fx>= (xac-proper-list-len-loop y 0) 1)
+              (let ((h (string-downcase (str (car y)))))
+                (not (or (equal h "def") (equal h "defun") (equal h "def-") (equal h "defun-local")
+                         (and (fx> (len h) 0) (fx= (at h 0) 58)))))))))
 
 ;; Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
 ;; for any other form.
@@ -1915,7 +1922,7 @@
       (let* ((tmp-opt (xac-path-join tmp-dir "opt.aln"))
              (snap-opt (xac-path-join tmp-dir "opt_snap.aln"))
              (want-stats (get opts "opt-stats"))
-             (cmd (list opt-bin "--file" src-path "--out" tmp-opt "--stats"))
+             (cmd (list opt-bin "--file" src-path "--out" tmp-opt "--stats" "--equiv-orig"))
              (ex (sys-exec cmd ""))
              (rc (nth 0 ex))
              (out (nth 1 ex))
