@@ -1835,7 +1835,15 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
     RawArgs = xa_air_inst_args(Ins),
     DefVids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(Ins), Vmap, nil),
     Attrs = xa_air_inst_attrs(Ins),
-    CallP = xa_air_v_any_call_op_p(Opstr),
+    InNursP = case al_truthy(X64P) of
+        true ->
+            ((Opstr =:= "call.rt") andalso
+                (xa_air_v_callee_name(RawArgs) =:= "rt_w1d_in_nursery") andalso
+                (xa_list_len(RawArgs) =:= 2) andalso
+                (xa_list_len(DefVids) =:= 1));
+        false -> nil
+    end,
+    CallP = case (not al_truthy(InNursP)) of true -> xa_air_v_any_call_op_p(Opstr); false -> nil end,
     ExtCallP = (Opstr =:= "call.ext"),
     ExtRawP = (Opstr =:= "call.ext.raw"),
     CloCallP = ((Opstr =:= "call.clo") orelse (Opstr =:= "h.mv.call")),
@@ -1871,7 +1879,11 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
                     end
             end
     end,
-    FlagDefP = xa_air_ra_bridge_is_flag_def_op_p(Opstr),
+    FlagDefP = case InNursP of
+        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+        _ ->
+            xa_air_ra_bridge_is_flag_def_op_p(Opstr)
+    end,
     FlagUseP = (Opstr =:= "l.select"),
     F0 = case al_truthy(SafepointP) of
         true -> 1;
@@ -1922,13 +1934,16 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
             al_truthy(SafepointP) orelse
             al_truthy(ArenaEnterP)) of
             true -> xa_air_ra_tgt_all_caller(Target);
-            false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
-                true -> ["rax", "rcx", "r11"];
-                false -> case al_truthy(SysP) of
-                    true -> xa_air_ra_tgt_scratch(Target);
-                    false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
-                        true -> ["rax", "rdx"];
-                        false -> nil
+            false -> case al_truthy(InNursP) of
+                true -> ["r10"];
+                false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
+                    true -> ["rax", "rcx", "r11"];
+                    false -> case al_truthy(SysP) of
+                        true -> xa_air_ra_tgt_scratch(Target);
+                        false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
+                            true -> ["rax", "rdx"];
+                            false -> nil
+                        end
                     end
                 end
             end

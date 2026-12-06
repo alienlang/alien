@@ -1633,6 +1633,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_verify.aln",
     "src/xa_air_selftest.aln",
     "src/xa_air_lower.aln",
+    "src/xa_air_lower_tvec.aln",
     "src/xa_ffi_abi.aln",
     "src/xa_air_rt.aln",
     "src/xa_air_rt_expand.aln",

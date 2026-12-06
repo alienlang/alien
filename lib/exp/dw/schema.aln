@@ -47,7 +47,7 @@
     dw-u56-from-le8 dw-sbbf-make-table dw-sbbf-table-sha256-hex
     dw-sbbf-hash-i64 dw-sbbf-hash-i32 dw-sbbf-hash-bool dw-sbbf-hash-f64
     dw-sbbf-hash-f32 dw-sbbf-hash-bytes dw-sbbf-hash-val dw-sbbf-block dw-sbbf-lane
-    dw-query-hash-i64 dw-query-hash-str dw-query-hash-f64
+    dw-query-hash-i64 dw-fast-hash-i64 dw-query-hash-str dw-query-hash-f64
     dw-make-f64-vec dw-make-f64-vec-mut dw-pvec-from-list dw-pvec-to-list)
 
   (import result :as res)
@@ -1051,6 +1051,16 @@
            (h5 (fxxor h4 (i64-vec-ref tbl (fx+ 1280 (fxand (fxshr k 40) 255)))))
            (h6 (fxxor h5 (i64-vec-ref tbl (fx+ 1536 (fxand (fxshr k 48) 255))))))
       (fxxor h6 (i64-vec-ref tbl (fx+ 1792 (fxand (fxshr k 56) 255))))))
+
+  ;; Fast overflow-free 3-limb multiplicative hash over all 61 fixnum bits for internal open-addressed HTs.
+  ;; Max sum: (2^28-1)*265443579 + (2^28-1)*224682251 + 31*32664899 < 2^57.1 < 2^60 - 1 (always fixnum).
+  (def dw-fast-hash-i64 ((seed i64) (x i64)) -> i64
+    (let* ((k (fxxor x seed))
+           (lo (fxand k 268435455))
+           (hi (fxand (fxshr k 28) 268435455))
+           (top (fxand (fxshr k 56) 31))
+           (m (fx+ (fx+ (fx* lo 265443579) (fx* hi 224682251)) (fx* top 32664899))))
+      (fxxor m (fxshr m 21))))
 
   ;; Per-query keyed u56 hash for string/byte slice s[off..off+slen) (slice-relative pos!).
   (def dw-query-hash-str ((tbl i64-vec) (seed i64) (s str) (off i64) (slen i64)) -> i64

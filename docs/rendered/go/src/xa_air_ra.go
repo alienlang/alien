@@ -1962,7 +1962,16 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 	rawArgs := xaAirInstArgs(ins)
 	defVids := xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil)
 	attrs := xaAirInstAttrs(ins)
-	callP := xaAirVAnyCallOpP(opstr)
+	inNursP := alAnd(
+		x64P,
+		func() any {
+			return (alEqual(opstr, "call.rt") &&
+				alEqual(xaAirVCalleeName(rawArgs), "rt_w1d_in_nursery") &&
+				(xaListLen(rawArgs) == 2) &&
+				(xaListLen(defVids) == 1))
+		},
+	)
+	callP := alAnd((!alTruthy(inNursP)), func() any { return xaAirVAnyCallOpP(opstr) })
 	extCallP := alEqual(opstr, "call.ext")
 	extRawP := alEqual(opstr, "call.ext.raw")
 	cloCallP := (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call"))
@@ -1998,7 +2007,7 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 			)
 		},
 	)
-	flagDefP := xaAirRaBridgeIsFlagDefOpP(opstr)
+	flagDefP := alOr(inNursP, func() any { return xaAirRaBridgeIsFlagDefOpP(opstr) })
 	flagUseP := alEqual(opstr, "l.select")
 	f0 := func() any { if alTruthy(safepointP) { return 1 }; return 0 }()
 	f1 := func() any { if alTruthy(callP) { return (f0 | 2) }; return f0 }()
@@ -2023,6 +2032,8 @@ func xaAirRaBridgeInst(ins any, vmap any, vrepM any, target any) any {
 			return append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target))
 		} else if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
 			return xaAirRaTgtAllCaller(target)
+		} else if alTruthy(inNursP) {
+			return []any{"r10"}
 		} else if (alTruthy(x64P) && alTruthy(sysP)) {
 			return []any{"rax", "rcx", "r11"}
 		} else if alTruthy(sysP) {

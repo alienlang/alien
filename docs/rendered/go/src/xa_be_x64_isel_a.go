@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2107,6 +2107,12 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 				__th_2,
 			)
 		}
+	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+		alTruthy(vVarP) &&
+		(xaBeX64OpXmmId(vXloc) >= 0)) {
+		__th_1 := st
+		__th_2 := xaBeX64EmitIdxAddrClean(11, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1)
+		return xaBeX64StoreToMem(mty, 11, 0, opVal, nil, locMap, vmap, fr, dataMap, __th_2)
 	} else {
 		areg := xaBeX64PickGprTemp(func() any { if (vg >= 0) { return []any{vg} }; return nil }())
 		tmp0 := xaBeX64FrTmp0(fr)
@@ -3350,12 +3356,45 @@ func xaBeX64EmitCallClo(dsts any, args any, locMap any, vmap any, fr any, valtbl
 }
 
 // Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
+// Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
+// `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
+// `obj <u r13` (pinned heap limit == nursery-end) using only clean TC slots
+// (`xav-tc-clean-p`) and scratch regs r10/r11 (zero call, zero XMM/GPR spills).
+// local
+func xaBeX64EmitInNursery(d0 any, opObj any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dloc := xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)
+	dg := xaBeX64OpGprId(dloc)
+	rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+	lnoR := xaBeX64NewLbl(".Linn_", st)
+	lno := alHead(lnoR)
+	ldnR := xaBeX64NewLbl(".Lind_", alTail(lnoR))
+	ldn := alHead(ldnR)
+	__th_1 := alTail(ldnR)
+	__th_2 := xaBeX64LoadOpGpr(opObj, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+	__th_3 := xaBeX64Emit([]any{70, 10, 16}, __th_2)
+	__th_4 := xaBeX64Emit([]any{22, 11, 10}, __th_3)
+	__th_5 := xaBeX64Emit([]any{5, "b", lno}, __th_4)
+	__th_6 := xaBeX64Emit([]any{70, 10, 65488}, __th_5)
+	__th_7 := xaBeX64Emit([]any{22, 11, 10}, __th_6)
+	__th_8 := xaBeX64Emit([]any{5, "b", lno}, __th_7)
+	__th_9 := xaBeX64Emit([]any{22, 11, 13}, __th_8)
+	__th_10 := xaBeX64Emit([]any{5, "ae", lno}, __th_9)
+	__th_11 := xaBeX64Emit([]any{4, rd, 1}, __th_10)
+	__th_12 := xaBeX64Emit([]any{7, ldn}, __th_11)
+	__th_13 := xaBeX64Emit([]any{0, lno}, __th_12)
+	__th_14 := xaBeX64Emit([]any{4, rd, 0}, __th_13)
+	__th_15 := xaBeX64Emit([]any{0, ldn}, __th_14)
+	return xaBeX64StoreGpr(dloc, rd, __th_15)
+}
+
 func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl any, dataMap any, st any) any {
 	rtName := xaAirVCalleeName(args)
 	cargs := alTail(args)
 	varP := xaBeX64RtVariadicP(rtName)
 	st0 := func() any { if (xaListLen(dsts) > 1) { return xaBeX64Emit([]any{150, 224, 0}, st) }; return st }()
-	if alTruthy(varP) {
+	if (alEqual(rtName, "rt_w1d_in_nursery") && (xaListLen(cargs) == 1) && (xaListLen(dsts) == 1)) {
+		return xaBeX64EmitInNursery(alHead(dsts), alHead(cargs), locMap, vmap, fr, dataMap, st0)
+	} else if alTruthy(varP) {
 		argc := xaListLen(cargs)
 		st1 := xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)
 		__th_1 := func() any {
