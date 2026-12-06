@@ -32,17 +32,26 @@
              (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
         (rgba-buf src (fx+ i 1) n (strbuf-push-u32! out pixel)))))
 
+  ;; Combines the deferred subtract-green inverse with RGBA output instead of materializing another raster.
+  (def- rgba-green-buf ((src i32-vec) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str out)
+      (let* ((v (i32-vec-ref src i)) (g (fxand (fxshr v 8) 255))
+             (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
+             (pixel (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
+        (rgba-green-buf src (fx+ i 1) n (strbuf-push-u32! out pixel)))))
+
   ;; Validates the VP8L signature, version and decoded raster size before reading transforms.
   (def- decode-chunk ((s str) (start i64) (end i64) (lim c/CodecLimits)) -> (res/Result img/Image str)
     (let* ((head (c/u32le s (fx+ start 1))) (w (fx+ 1 (fxand head 16383)))
            (height (fx+ 1 (fxand (fxshr head 14) 16383))) (n (c/raster-bytes w height lim)))
       (if (or (not (fx= (byte s start) 47)) (not (fx= (fxshr head 29) 0)) (fx< n 0))
         (res/Err "webp: invalid VP8L header or dimensions exceed limits")
-        (match (tr/decode-transforms (h/make-bitinput s (fxshl end 3)) (fxshl (fx+ start 5) 3)
+        (match (tr/decode-transforms-for-rgba (h/make-bitinput s (fxshl end 3)) (fxshl (fx+ start 5) 3)
                                      w height (c/codeclimits-max-blocks lim))
           ((res/Err e) (res/Err e))
           ((res/Ok pixels)
-           (let ((raw (rgba-buf pixels 0 (fxshr n 2) (strbuf-new n))))
+           (let ((raw (if (cdr pixels) (rgba-green-buf (car pixels) 0 (fxshr n 2) (strbuf-new n))
+                        (rgba-buf (car pixels) 0 (fxshr n 2) (strbuf-new n)))))
              (img/image-make w height 4 8 (u8-vec-copy-str (u8-vec-make n 0) 0 raw))))))))
 
   ;; Decodes static lossless WebP with caller limits (returns straight-alpha RGBA8).
