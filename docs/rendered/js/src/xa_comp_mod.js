@@ -1412,23 +1412,13 @@ function xaFilterExportNames(names, eset, acc) {
   }
 }
 
-/**
- * Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
- * leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
- * template instances, never names a host or sandbox may resolve.
- */
+/** Determine the list of externally visible exported function names (explicit exports, or all non-private functions). */
 function xaExportNamesFor(mod) {
   const exps = xaCmodXcmexports(mod);
-  const names = (
-    (al_bool((exps === null)) === null)
-      ? xaFilterExportNames(xaCmodXcmfunord(mod), xaBuildNameSet(exps, null), null)
-      : xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null)
-  );
-  const tgx = xaTgxMarked(mod);
-  if ((tgx === null)) {
-    return names;
+  if ((al_bool((exps === null)) === null)) {
+    return xaFilterExportNames(xaCmodXcmfunord(mod), xaBuildNameSet(exps, null), null);
   } else {
-    return xaTgxDropNames(names, xaTgxUnion(tgx, null), null);
+    return xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null);
   }
 }
 

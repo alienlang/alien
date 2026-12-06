@@ -1688,15 +1688,15 @@
                                              (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)")
                                              (print "[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))
                                            (print "[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")))
-                                    (r16err (or (xal-st-r16-xao-checks c qemu) (xal-st-xif-t14-cross-unit c qemu))))
+                                    (r16err (xal-st-r16-xao-checks c qemu)))
                                (cond
                                  (r16err r16err)
                                  ((equal qemu "")
                                   (progn
-                                    (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)")
-                                    (print "[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found")
+                                    (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR run, aarch64-linux built)")
+                                    (print "[SKIP] XIF/XAO cross-unit imports/privacy/effects (aarch64-linux run): qemu-aarch64 not found")
                                     nil))
-                                 (t (progn (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)") nil)))))))))
+                                 (t (progn (print "[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs and malformed input checks (x86-64 AIR + aarch64-linux)") nil)))))))))
                     (t (progn (print "[SKIP] XIF integration: build/alien-compiler not found; pass --compiler") nil)))))
         (if ierr
           (values nil ierr)

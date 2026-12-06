@@ -1027,6 +1027,8 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
     case Op of
         'v-fmla' -> xa_be_a64_dproc2_word((237030400 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-fcmeq' -> xa_be_a64_dproc2_word((237036544 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-cmgt' -> xa_be_a64_dproc2_word((236991488 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
+        'v-fcmgt' -> xa_be_a64_dproc2_word((782296064 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-orr' -> xa_be_a64_dproc2_word(
             (245373952 bor case A1 of
                 b8 -> 0;
@@ -1082,6 +1084,15 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'ldclral-w' -> xa_be_a64_dproc2_word(3101691904, A2, A3, A1);
         'fmsub-d' -> xa_be_a64_dproc3_word(524320768, A1, A2, A3, A4);
         'fmsub-s' -> xa_be_a64_dproc3_word(520126464, A1, A2, A3, A4);
+        crc32cb -> xa_be_a64_dproc2_word(448811008, A1, A2, A3);
+        crc32ch -> xa_be_a64_dproc2_word(448812032, A1, A2, A3);
+        crc32cw -> xa_be_a64_dproc2_word(448813056, A1, A2, A3);
+        crc32cx -> xa_be_a64_dproc2_word(2596297728, A1, A2, A3);
+        'v-rev32' -> xa_be_a64_dproc2_word(1847592960, A1, A2, 0);
+        'v-sha256h' -> xa_be_a64_dproc2_word(1577074688, A1, A2, A3);
+        'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
+        'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);
+        'v-sha256su1' -> xa_be_a64_dproc2_word(1577082880, A1, A2, A3);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1895,19 +1895,12 @@ def xa_tr_own_ks(ks, ctx, acc):
 # Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 # abstract check copy per template, and every reachable monomorphized instance, appended in order.
 def xa_tr_pass_b(forms, ctx0):
-    return xa_tr_pass_b_x(forms, None, ctx0)
-
-# Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
-# table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
-# defining unit checked them), and only the instances reached from this unit's code are emitted.
-def xa_tr_pass_b_x(forms, extra, ctx0):
-    ctx = xa_tr_collect_sigs((forms if (extra is None) else xa_append_fast(forms, extra)), xa_tr_collect_dmetas(forms, ctx0))
+    ctx = xa_tr_collect_sigs(forms, xa_tr_collect_dmetas(forms, ctx0))
     _col = xa_tr_chk_collisions(xa_avl_keys_stk([ctx], None), ctx)
     r = xa_tr_rw_top(forms, ctx, [None, None, 0], None)
     d = xa_tr_drain(nth(1, r), ctx, None)
     seen = nth(0, tail(d))
-    out = xa_append_fast(nth(0, r), head(d))
-    return xa_tr_auth_mod((out if (extra is None) else xa_append_fast(out, xa_tgx_chk_stubs(out, extra, ctx))), ctx, xa_tr_spec_owner_ks(xa_avl_keys_stk([seen], None), seen, None))
+    return xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)), ctx, xa_tr_spec_owner_ks(xa_avl_keys_stk([seen], None), seen, None))
 
 # Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
 def xa_mac_seed_struct_meta(f, stbl):
@@ -2048,47 +2041,24 @@ def xa_mac_seed_metas(ms, stbl, alltp):
 # Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 # incremental `.xao` builds.
 def xa_expand_macros_seeded(forms0, ifm):
-    return head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None))
-
-# Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
-# (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-# the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-def xa_expand_macros_seeded_x(forms0, ifm, tgen, privmap, plan_p):
-    if ((ifm is None) and (tgen is None)):
-        return xa_tgx_expand_plain(forms0, privmap, plan_p)
+    if (ifm is None):
+        return xa_expand_macros(forms0)
     elif ((xa_mac_top_needs_p(forms0) is None) and
         (xa_ta_has_alias_p(forms0, ifm) is None) and
         (xa_tr_needs_p(forms0) is None) and
-        (xa_tr_ifm_needs_p(ifm) is None) and
-        (tgen is None)):
-        return cons(forms0, None)
+        (xa_tr_ifm_needs_p(ifm) is None)):
+        return forms0
     else:
-        pre = xa_expand_seeded_pre_b(forms0, ifm, al_bool((not (tgen is None))))
-        res0 = head(pre)
-        pa = tail(pre)
-        lk = (tail(xa_tgx_plan(res0, privmap)) if (al_truthy(plan_p) and al_truthy(pa)) else None)
-        imp = (None if (pa is None) else xa_tgx_inject(res0, ifm, tgen))
-        return cons(
-            xa_mod_enforce_privs_opts((res0 if (pa is None) else xa_tr_pass_b_x(res0, imp, tail(pa))), None),
-            lk
-        )
-
-# Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
-# `force` runs the trait passes even for a unit whose own forms and interface metas need none.
-def xa_expand_seeded_pre_b(forms0, ifm, force_2):
-    _pre = xa_mod_chk_privs_pre(forms0)
-    need = (
-        force_2
-        if al_truthy(force_2)
-        else al_or(xa_tr_needs_p(forms0), lambda: xa_tr_ifm_needs_p(ifm))
-    )
-    pa = (xa_tr_pass_a(forms0, xa_tr_seed_ctx(ifm, None)) if al_truthy(need) else None)
-    forms = xa_expand_type_aliases_if((head(pa) if al_truthy(need) else forms0), ifm)
-    seed = xa_mac_seed_metas(ifm, None, None)
-    alltp = (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__all_tparams", seed))
-    st1 = xa_mac_collect_hdrs(forms, seed, alltp)
-    stbl = xa_mac_collect_bodies(forms, st1)
-    return cons(xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None), pa)
+        _pre = xa_mod_chk_privs_pre(forms0)
+        need = al_or(xa_tr_needs_p(forms0), lambda: xa_tr_ifm_needs_p(ifm))
+        pa = (xa_tr_pass_a(forms0, xa_tr_seed_ctx(ifm, None)) if al_truthy(need) else None)
+        forms = xa_expand_type_aliases_if((head(pa) if al_truthy(need) else forms0), ifm)
+        seed = xa_mac_seed_metas(ifm, None, None)
+        alltp = (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__all_tparams", seed))
+        st1 = xa_mac_collect_hdrs(forms, seed, alltp)
+        stbl = xa_mac_collect_bodies(forms, st1)
+        res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None)
+        return xa_mod_enforce_privs_opts((xa_tr_pass_b(res0, tail(pa)) if al_truthy(need) else res0), None)
 
 # Reserved stdlib names: a program may define xa-std-* only when it carries the
 # complete genuine stdlib itself (the compiler compiling its own sources).

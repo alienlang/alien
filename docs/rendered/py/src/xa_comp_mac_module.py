@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2948,12 +2948,6 @@ def xa_ta_xif_expand_d(forms, ifm):
 # Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 # enforces privacy.
 def xa_expand_macros_body(forms00, nodelim):
-    return xa_expand_macros_post_b(xa_expand_macros_pre_b(forms00, nodelim), nodelim)
-
-# Whole-program expansion up to (not including) trait Pass B: `(res0 pa stbl)`, with `pa` the Pass A result
-# `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
-# point where every constrained generic is still a template written in fully expanded, module-qualified code.
-def xa_expand_macros_pre_b(forms00, nodelim):
     forms0 = xa_ref_desugar(forms00)
     _pre = xa_mod_chk_privs_pre(forms0)
     need = xa_tr_needs_p(forms0)
@@ -2962,14 +2956,8 @@ def xa_expand_macros_pre_b(forms00, nodelim):
     stbl0 = xa_mac_collect_structs(forms, None)
     stbl = (xa_avl_put("__sbx_nodelim", nodelim, stbl0) if (nodelim > 0) else stbl0)
     res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None)
-    return [res0, pa, stbl]
-
-# Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.
-def xa_expand_macros_post_b(pre, nodelim):
-    res0 = nth(0, pre)
-    pa = nth(1, pre)
-    res = (res0 if (pa is None) else xa_tr_pass_b(res0, tail(pa)))
-    _chk = (xa_mac_sbx_chk(res, nth(2, pre)) if (nodelim > 0) else True)
+    res = (xa_tr_pass_b(res0, tail(pa)) if al_truthy(need) else res0)
+    _chk = (xa_mac_sbx_chk(res, stbl) if (nodelim > 0) else True)
     return xa_mod_enforce_privs_opts(res, None)
 
 # Bounded macro-expansion entry point that skips the pass only when `xa-mac-top-needs-p` finds no expandable forms

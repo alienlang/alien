@@ -904,7 +904,7 @@ def xa_compile_xao7_air_x64_xme(forms, objid, extforms):
     return xa_compile_xao_air_x64_core_fmt(forms, objid, head(u), None, tail(u), True, True)
 
 # The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
-# !caps: (!jit !try)
+# !caps: !jit
 def xa_xao_iface_with_xme(forms0, extforms):
     _shape = (
         True
@@ -917,7 +917,7 @@ def xa_xao_iface_with_xme(forms0, extforms):
     return xa_xao_iface_core(forms0, ifm, xa_xif_pick_dbase_pins(items, None), al_bool((ifm is None)), True)
 
 # The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-# !caps: (!jit !try)
+# !caps: !jit
 def xa_xao_iface_xme(forms0):
     return xa_xao_iface_core(forms0, None, None, True, True)
 
