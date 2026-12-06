@@ -43,6 +43,7 @@ xao_pure_op_p(Sym) ->
         cons -> true;
         list -> true;
         vec -> true;
+        'vec-make' -> true;
         car -> true;
         cdr -> true;
         len -> true;
@@ -64,6 +65,7 @@ xao_pure_op_p(Sym) ->
         'f64<' -> true;
         'f64>' -> true;
         'f64=' -> true;
+        'f64-vec-make' -> true;
         'f32-vec-make' -> true;
         'f32-vec-from-list' -> true;
         'f32-vecp' -> true;
@@ -993,10 +995,9 @@ xao_refine_preds_p(Ps) ->
     end.
 
 %% A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
-%% qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
-%% shadow only the declaration whose own target is being read right now, which `visiting` carries: in
-%% `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
-%% refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+%% qualified name, a builtin type name or a declared nominal `struct`/`data` name would make the form an ordinary
+%% applied type instead. Type aliases are per-declaration and do not block binders in other aliases, so
+%% `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly.
 % local
 % -spec xao_refine_binder_p(any(), any(), any()) -> boolean().
 xao_refine_binder_p(B, CurAl, Visiting) ->
@@ -1015,6 +1016,7 @@ xao_refine_binder_p(B, CurAl, Visiting) ->
                                     (not al_truthy(xao_builtin_type_ctor_p(S))) andalso
                                     ((CurAl =:= nil orelse CurAl =:= []) orelse
                                         (not maps:is_key(S, CurAl)) orelse
+                                        (not (al_at(maps:get(S, CurAl, nil), 0) =:= nominal)) orelse
                                         ((not (Visiting =:= nil orelse Visiting =:= [])) andalso maps:is_key(S, Visiting))))
                             end;
                         false -> nil
