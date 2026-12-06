@@ -1809,7 +1809,13 @@ export function xaAirRaBridgeIsX642addrP(opstr: unknown): unknown {
                                 al_equal(opstr, "h.fx.xor") ||
                                 (
                                   al_equal(opstr, "l.fadd") ||
-                                  (al_equal(opstr, "l.fsub") || (al_equal(opstr, "l.fmul") || al_equal(opstr, "l.fdiv")))
+                                  (
+                                    al_equal(opstr, "l.fsub") ||
+                                    (
+                                      al_equal(opstr, "l.fmul") ||
+                                      (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
+                                    )
+                                  )
                                 )
                               )
                             )

@@ -774,7 +774,7 @@ pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
 /// True if `ins` reads NZCV flags.
 pub fn xa_be_a64_ccsw_reads_flags_p(ins: Val) -> Val {
     let __xar_case_k = head(ins);
-    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") {
+    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("fcsel-d") {
         true
     } else {
         None

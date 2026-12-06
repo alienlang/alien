@@ -1713,10 +1713,16 @@ pub fn xct_float_op_p(op: String) -> bool {
                             (
                                 (op == "l.fmsub") ||
                                 (
-                                    (op == "l.fcmp") ||
+                                    (op == "l.fmin") ||
                                     (
-                                        (op == "l.cvt.i64.f64") ||
-                                        ((op == "l.cvt.f64.i64") || ((op == "l.cvt.f32.f64") || (op == "l.cvt.f64.f32")))
+                                        (op == "l.fmax") ||
+                                        (
+                                            (op == "l.fcmp") ||
+                                            (
+                                                (op == "l.cvt.i64.f64") ||
+                                                ((op == "l.cvt.f64.i64") || ((op == "l.cvt.f32.f64") || (op == "l.cvt.f64.f32")))
+                                            )
+                                        )
                                     )
                                 )
                             )

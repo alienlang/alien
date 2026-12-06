@@ -1413,6 +1413,8 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["l.fsqrt", 1, 1, None],
         vec!["l.fma", 3, 3, None],
         vec!["l.fmsub", 3, 3, None],
+        vec!["l.fmin", 2, 2, None],
+        vec!["l.fmax", 2, 2, None],
         vec!["l.fcmp", 2, 3, None],
         vec!["l.fence", 0, 1, None],
         vec!["l.fp.get", 0, 0, true],
@@ -2813,6 +2815,8 @@ pub fn xav_air_l_misc_typing_err(dsts: XaiStrPairList, op: String, args: Val, va
         (op == "l.fma") ||
         (op == "l.fmsub")) {
         al_or(xav_air_dst1_err(dsts, "float", op), || xav_air_opnds_in_err(args, d0, val_ty, op, 0))
+    } else if ((op == "l.fmin") || (op == "l.fmax")) {
+        al_or(xav_air_dst1_err(dsts, "f64", op), || xav_air_opnds_in_err(args, "f64", val_ty, op, 0))
     } else if (op == "l.cvt.i64.f64") {
         al_or(xav_air_dst1_err(dsts, "i64", op), || xav_air_opnds_in_err(args, "f64", val_ty, op, 0))
     } else if (op == "l.cvt.f64.i64") {

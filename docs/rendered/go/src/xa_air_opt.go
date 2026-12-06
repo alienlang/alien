@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -131,6 +131,7 @@ func alStr(x any) string {
 		return ""
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -2695,6 +2696,398 @@ func xaAirOptDceFn(fn any) any {
 		return fn
 	} else {
 		return xaAirOptRebuildFn(fn, alHead(dr))
+	}
+}
+
+// Canonical ordered strict predicate of an `l.fcmp` operand list, "olt" or "ogt" (aliases included), else nil.
+func xaAirOptLFmmPred(args any) any {
+	p := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
+	if (alEqual(p, "olt") || alEqual(p, "lt") || alEqual(p, "<")) {
+		return "olt"
+	} else if (alEqual(p, "ogt") || alEqual(p, "gt") || alEqual(p, ">")) {
+		return "ogt"
+	} else {
+		return nil
+	}
+}
+
+// The `l.fcmp` instruction of `insts` that defines `c` (scanning back from index `i`), or nil.
+func xaAirOptLFmmDef(insts any, i int64, c any) any {
+	if (i < 0) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		if (pairp(ds) && alEqual(alStr(alHead(alHead(ds))), alStr(c))) {
+			if alEqual(alStr(xaAirInstOp(ins)), "l.fcmp") {
+				return ins
+			} else {
+				return nil
+			}
+		} else {
+			return xaAirOptLFmmDef(insts, alWrap((i - 1)), c)
+		}
+	}
+}
+
+// Index of the only position where operand lists `xs` and `ys` (equal length) differ, else -1.
+func xaAirOptLFmmDiff(xs any, ys any, i int64, k int64) int64 {
+	if ((xs == nil) && (ys == nil)) {
+		return k
+	} else if ((xs == nil) || (ys == nil)) {
+		return -1
+	} else if alEqual(alHead(xs), alHead(ys)) {
+		return xaAirOptLFmmDiff(alTail(xs), alTail(ys), alWrap((i + 1)), k)
+	} else if (k >= 0) {
+		return -1
+	} else {
+		return xaAirOptLFmmDiff(alTail(xs), alTail(ys), alWrap((i + 1)), i)
+	}
+}
+
+// `(op p q)` computing what a `br` on `l.fcmp pred x y` passes (`tv` when true, `fv` when false), or nil.
+func xaAirOptLFmmSel(pred any, x any, y any, tv any, fv any) any {
+	if (alEqual(tv, x) && alEqual(fv, y)) {
+		return []any{func() any { if alEqual(pred, "olt") { return "l.fmin" }; return "l.fmax" }(), x, y}
+	} else if (alEqual(tv, y) && alEqual(fv, x)) {
+		return []any{func() any { if alEqual(pred, "olt") { return "l.fmax" }; return "l.fmin" }(), y, x}
+	} else {
+		return nil
+	}
+}
+
+// Copy of operand list `xs` with position `k` replaced by `op`.
+func xaAirOptLFmmPut(xs any, k int64, op any, i int64, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptLFmmPut(
+			alTail(xs),
+			k,
+			op,
+			alWrap((i + 1)),
+			alCons(func() any { if (i == k) { return op }; return alHead(xs) }(), acc),
+		)
+	}
+}
+
+// `(args k1 k2)` locating the one differing operand of two operand lists: top-level position k1 (k2 = -1), or
+// position k2 inside the `blk-ref` both lists hold at k1 (same target). Nil unless exactly one operand differs.
+func xaAirOptLFmmPath(xs any, ys any) any {
+	k1 := xaAirOptLFmmDiff(xs, ys, 0, -1)
+	if (k1 < 0) {
+		return nil
+	} else {
+		a := nth(k1, xs)
+		b := nth(k1, ys)
+		if (alEq(xaAirVOpTag(a), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(b), alSym("blk-ref")) &&
+			alEqual(xaAirVOpArg1(a), xaAirVOpArg1(b))) {
+			k2 := xaAirOptLFmmDiff(xaAirVOpArg2(a), xaAirVOpArg2(b), 0, -1)
+			if (k2 < 0) {
+				return nil
+			} else {
+				return []any{xs, k1, k2}
+			}
+		} else {
+			return []any{xs, k1, -1}
+		}
+	}
+}
+
+// The operand at path `p` (xa-air-opt-l-fmm-path) of operand list `xs`.
+func xaAirOptLFmmAt(xs any, p any) any {
+	if (nth(2, p) < 0) {
+		return nth(nth(1, p), xs)
+	} else {
+		return nth(nth(2, p), xaAirVOpArg2(nth(nth(1, p), xs)))
+	}
+}
+
+// Operand list `xs` with the operand at path `p` replaced by `op`.
+func xaAirOptLFmmSet(xs any, p any, op any) any {
+	k1 := nth(1, p)
+	k2 := nth(2, p)
+	if (k2 < 0) {
+		return xaAirOptLFmmPut(xs, k1, op, 0, nil)
+	} else {
+		r := nth(k1, xs)
+		return xaAirOptLFmmPut(
+			xs,
+			k1,
+			[]any{alSym("blk-ref"), xaAirVOpArg1(r), xaAirOptLFmmPut(xaAirVOpArg2(r), k2, op, 0, nil)},
+			0,
+			nil,
+		)
+	}
+}
+
+// The empty, parameterless and attribute-free block the argument-free target `r` names, or nil.
+func xaAirOptLFmmArm(r any, blocks any, blkidx any) any {
+	bi := func() any { if (xaAirVOpArg2(r) == nil) { return alGet(blkidx, xaAirVOpArg1(r)) }; return nil }()
+	if (bi == nil) {
+		return nil
+	} else {
+		b := alVecRef(blocks, bi)
+		if ((xaAirBlkParams(b) == nil) &&
+			(alLen(xaAirBlkInsts(b)) == 0) &&
+			(xaAirBlkAttrs(b) == nil) &&
+			(!(xaAirBlkTerm(b) == nil))) {
+			return b
+		} else {
+			return nil
+		}
+	}
+}
+
+// `(term-op attrs src t-args f-args path)` of the select a `br` with targets `r1` / `r2` performs (see the section
+// comment), or nil: one block J reached with different arguments, or two empty arms with matching terminators.
+func xaAirOptLFmmShape(r1 any, r2 any, term any, blocks any, blkidx any) any {
+	if alEqual(xaAirVOpArg1(r1), xaAirVOpArg1(r2)) {
+		p := xaAirOptLFmmPath([]any{r1}, []any{r2})
+		if (p == nil) {
+			return nil
+		} else {
+			return []any{"jump", nil, xaAirTermSrc(term), []any{r1}, []any{r2}, p}
+		}
+	} else {
+		b1 := xaAirOptLFmmArm(r1, blocks, blkidx)
+		b2 := func() any { if (b1 == nil) { return nil }; return xaAirOptLFmmArm(r2, blocks, blkidx) }()
+		t1 := func() any { if (b2 == nil) { return nil }; return xaAirBlkTerm(b1) }()
+		t2 := func() any { if (b2 == nil) { return nil }; return xaAirBlkTerm(b2) }()
+		op := func() any { if (b2 == nil) { return "" }; return alStr(xaAirTermOp(t1)) }()
+		if ((!(b2 == nil)) &&
+			alEqual(op, alStr(xaAirTermOp(t2))) &&
+			(alEqual(op, "ret") ||
+				alEqual(op, "jump") ||
+				alEqual(op, "tailcall") ||
+				alEqual(op, "tailcall.u")) &&
+			alEqual(xaAirTermAttrs(t1), xaAirTermAttrs(t2))) {
+			p := xaAirOptLFmmPath(xaAirTermArgs(t1), xaAirTermArgs(t2))
+			if (p == nil) {
+				return nil
+			} else {
+				return []any{op, xaAirTermAttrs(t1), xaAirTermSrc(t1), xaAirTermArgs(t1), xaAirTermArgs(t2), p}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Name of the block parameter receiving the selected value at path `p` of operand list `xs` (the parameter of the
+// `blk-ref` target at the inner position), or nil when the value leaves through a `ret` / `tailcall` operand.
+func xaAirOptLFmmDest(xs any, p any, blocks any, blkidx any) any {
+	if (nth(2, p) < 0) {
+		return nil
+	} else {
+		bi := alGet(blkidx, xaAirVOpArg1(nth(nth(1, p), xs)))
+		if (bi == nil) {
+			return nil
+		} else {
+			return xaAirVParamName(nth(nth(2, p), xaAirBlkParams(alVecRef(blocks, bi))))
+		}
+	}
+}
+
+// Pushes onto `acc` the names of the parameters of `tparams` that edge arguments `as` pass `(var n)` to.
+func xaAirOptLFmmFlowArgs(as any, tparams any, n any, acc any) any {
+	if ((!pairp(as)) || (!pairp(tparams))) {
+		return acc
+	} else {
+		return xaAirOptLFmmFlowArgs(
+			alTail(as),
+			alTail(tparams),
+			n,
+			func() any { if (alEq(xaAirVOpTag(alHead(as)), alSym("var")) && alEqual(xaAirVOpArg1(alHead(as)), n)) { return alCons(xaAirVParamName(alHead(tparams)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Pushes onto `acc` the parameters that the `blk-ref` operands among `ops` pass `(var n)` to.
+func xaAirOptLFmmFlowRefs(ops any, n any, blocks any, blkidx any, acc any) any {
+	if (!pairp(ops)) {
+		return acc
+	} else {
+		o := alHead(ops)
+		bi := func() any { if alEq(xaAirVOpTag(o), alSym("blk-ref")) { return alGet(blkidx, xaAirVOpArg1(o)) }; return nil }()
+		return xaAirOptLFmmFlowRefs(
+			alTail(ops),
+			n,
+			blocks,
+			blkidx,
+			func() any { if (bi == nil) { return acc }; return xaAirOptLFmmFlowArgs(xaAirVOpArg2(o), xaAirBlkParams(alVecRef(blocks, bi)), n, acc) }(),
+		)
+	}
+}
+
+// Pushes onto `acc` every block parameter some terminator of blocks b..nb-1 passes `(var n)` to.
+func xaAirOptLFmmFlows(blocks any, b int64, nb int64, n any, blkidx any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		tm := xaAirBlkTerm(alVecRef(blocks, b))
+		return xaAirOptLFmmFlows(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			n,
+			blkidx,
+			func() any { if (tm == nil) { return acc }; return xaAirOptLFmmFlowRefs(xaAirTermArgs(tm), n, blocks, blkidx, acc) }(),
+		)
+	}
+}
+
+// True when a name of worklist `wl` reaches, through block-parameter edges, operand name `xn` or `yn`: the select is
+// a loop-carried reduction. A walk past `fuel` names counts as one (keeping the branch is always correct).
+func xaAirOptLFmmCarriedP(wl any, seen any, blocks any, blkidx any, xn any, yn any, fuel int64) any {
+	if (wl == nil) {
+		return nil
+	} else if alHas(seen, alHead(wl)) {
+		return xaAirOptLFmmCarriedP(alTail(wl), seen, blocks, blkidx, xn, yn, fuel)
+	} else if (alEqual(alHead(wl), xn) || alEqual(alHead(wl), yn) || (fuel <= 0)) {
+		return true
+	} else {
+		return xaAirOptLFmmCarriedP(
+			xaAirOptLFmmFlows(blocks, 0, alLen(blocks), alHead(wl), blkidx, alTail(wl)),
+			alPut(seen, alHead(wl), true),
+			blocks,
+			blkidx,
+			xn,
+			yn,
+			alWrap((fuel - 1)),
+		)
+	}
+}
+
+// `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil.
+func xaAirOptLFmmMatch(blk any, blocks any, blkidx any, valtbl any) any {
+	term := xaAirBlkTerm(blk)
+	targs := func() any { if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) { return xaAirTermArgs(term) }; return nil }()
+	shp := func() any {
+		if (pairp(targs) &&
+			(xaListLen(targs) == 3) &&
+			alEq(xaAirVOpTag(nth(0, targs)), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref"))) {
+			return xaAirOptLFmmShape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+		} else {
+			return nil
+		}
+	}()
+	insts := xaAirBlkInsts(blk)
+	ci := func() any { if (shp == nil) { return nil }; return xaAirOptLFmmDef(insts, alWrap((alLen(insts) - 1)), xaAirVOpArg1(nth(0, targs))) }()
+	cargs := func() any { if (ci == nil) { return nil }; return xaAirInstArgs(ci) }()
+	pred := func() any { if ((ci == nil) || (!(xaListLen(cargs) == 3))) { return nil }; return xaAirOptLFmmPred(cargs) }()
+	tv := func() any { if (pred == nil) { return nil }; return xaAirOptLFmmAt(nth(3, shp), nth(5, shp)) }()
+	fv := func() any { if (pred == nil) { return nil }; return xaAirOptLFmmAt(nth(4, shp), nth(5, shp)) }()
+	if ((!(pred == nil)) &&
+		alEq(xaAirVOpTag(tv), alSym("var")) &&
+		alEq(xaAirVOpTag(fv), alSym("var")) &&
+		alTruthy(xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) &&
+		alTruthy(xaAirVTypeIsP(xaAirVOpType(fv, valtbl), "f64"))) {
+		sel := xaAirOptLFmmSel(pred, nth(1, cargs), nth(2, cargs), tv, fv)
+		dst := func() any { if (sel == nil) { return nil }; return xaAirOptLFmmDest(nth(3, shp), nth(5, shp), blocks, blkidx) }()
+		if (sel == nil) {
+			return nil
+		} else if ((!(dst == nil)) &&
+			alTruthy(xaAirOptLFmmCarriedP(
+				[]any{dst},
+				map[any]any{},
+				blocks,
+				blkidx,
+				xaAirVOpArg1(nth(1, cargs)),
+				xaAirVOpArg1(nth(2, cargs)),
+				64,
+			))) {
+			return nil
+		} else {
+			return []any{sel, shp, ci}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Block `blk` rewritten for match `m` (xa-air-opt-l-fmm-match): the select appended as `(= (nm f64) (op p q))` and
+// the `br` replaced by the arms' common terminator taking `nm` at the differing operand.
+func xaAirOptLFmmRewrite(blk any, m any, nm any) any {
+	sel := nth(0, m)
+	shp := nth(1, m)
+	insts := xaAirBlkInsts(blk)
+	si := xaAirMkInst(
+		[]any{[]any{nm, "f64"}},
+		nth(0, sel),
+		[]any{nth(1, sel), nth(2, sel)},
+		nil,
+		xaAirInstSrc(nth(2, m)),
+		nil,
+	)
+	return xaAirMkBlk(
+		xaAirBlkId(blk),
+		xaAirBlkName(blk),
+		xaAirBlkParams(blk),
+		xaAirOptLicmVecAppend(insts, 0, alLen(insts), []any{si}, nil),
+		xaAirMkTerm(
+			nth(0, shp),
+			xaAirOptLFmmSet(nth(3, shp), nth(5, shp), []any{alSym("var"), nm}),
+			nth(2, shp),
+			nth(1, shp),
+		),
+		xaAirBlkAttrs(blk),
+	)
+}
+
+// First `(name . n)` with name `fmm_<n>` (n counting up) unused by the value table and the block index.
+func xaAirOptLFmmFresh(n int64, valtbl any, blkidx any) any {
+	nm := alCat("fmm_", alStr(n))
+	if ((!(alGet(valtbl, nm) == nil)) || (!(alGet(blkidx, nm) == nil))) {
+		return xaAirOptLFmmFresh(alWrap((n + 1)), valtbl, blkidx)
+	} else {
+		return alCons(nm, n)
+	}
+}
+
+// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+func xaAirOptLFmmScan(blocks any, b int64, nb int64, valtbl any, blkidx any, n int64, acc any, changed any) any {
+	if (b >= nb) {
+		return alCons(reverse(acc), changed)
+	} else {
+		blk := alVecRef(blocks, b)
+		m := xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl)
+		if (m == nil) {
+			return xaAirOptLFmmScan(blocks, alWrap((b + 1)), nb, valtbl, blkidx, n, alCons(blk, acc), changed)
+		} else {
+			nr := xaAirOptLFmmFresh(n, valtbl, blkidx)
+			return xaAirOptLFmmScan(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				valtbl,
+				blkidx,
+				alWrap((alTail(nr) + 1)),
+				alCons(xaAirOptLFmmRewrite(blk, m, alHead(nr)), acc),
+				true,
+			)
+		}
+	}
+}
+
+// Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
+// xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to
+// two arms the block replicates), so block ids stay valid. Arms left without a predecessor are pruned, and DCE drops
+// each `l.fcmp` the `br` was its only use of.
+func xaAirOptLFminmaxFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	if (alLen(blocks) <= 1) {
+		return fn
+	} else {
+		r := xaAirOptLFmmScan(blocks, 0, alLen(blocks), xaAirFnValtbl(fn), xaAirFnBlkidx(fn), 0, nil, nil)
+		if (alTail(r) == nil) {
+			return fn
+		} else {
+			return xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFnBi(fn, xaAirListToVec(alHead(r)), xaAirFnBlkidx(fn))))
+		}
 	}
 }
 
