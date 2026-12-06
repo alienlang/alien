@@ -155,6 +155,17 @@ function xaAcrReactorTcpReadRoutines() {
               ]
             ],
             [
+              sym("let"),
+              [
+                [
+                  sym("u"),
+                  sym("val"),
+                  [sym("call"), "rt_acr_upb_read", sym("th"), sym("fd"), sym("max_b"), sym("tmo_ms")]
+                ]
+              ],
+              [sym("if"), [sym("!="), [sym("val->i64"), sym("u")], 0n], [sym("ret"), sym("u")]]
+            ],
+            [
               sym("let*"),
               [
                 [sym("buf"), sym("i64"), 0n],

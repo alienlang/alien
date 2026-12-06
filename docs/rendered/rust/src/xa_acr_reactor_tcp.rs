@@ -171,6 +171,17 @@ pub fn xa_acr_reactor_tcp_read_routines() -> Val {
                             ]
                         ],
                         vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("u"),
+                                    sym("val"),
+                                    vec![sym("call"), "rt_acr_upb_read", sym("th"), sym("fd"), sym("max_b"), sym("tmo_ms")]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("!="), vec![sym("val->i64"), sym("u")], 0], vec![sym("ret"), sym("u")]]
+                        ],
+                        vec![
                             sym("let*"),
                             vec![
                                 vec![sym("buf"), sym("i64"), 0],
