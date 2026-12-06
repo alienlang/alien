@@ -448,7 +448,14 @@
       (res/result-and-then (st/db-txn-put tx (mig/MVC-TBL-JOB-DLQ) dlq)
         (lambda ((t2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-del t2 (mig/MVC-TBL-JOBS) jid)))))
 
-  ;; O(log N) per-queue composite index lookup for the next due pending or expired running job.
+  ;; Millisecond at which a claimable row became actionable: run-at for a due pending job (col 8), or
+  ;; lease-until + 1 for an expired running job (col 9), clamped like the composite index keys.
+  (def- job-actionable-ms ((row dbt/DbRow) (col i64) (bump i64)) -> i64
+    (let ((v (val-i64 (at (dbt/dbrow-vals row) col)))) (fx+ (if (fx< v 0) 0 v) bump)))
+
+  ;; O(log N) per-queue composite index lookups for the earliest due pending job and the earliest expired lease.
+  ;; Serve whichever became actionable first, so an abandoned lease is reclaimed (or dead-lettered) in order
+  ;; instead of starving behind a continuous backlog of later-due pending work.
   (def- find-actionable-job ((snap st/DbSnap) (queue str) (now-ms i64)) -> (? dbt/DbRow)
     (if (or (fx= (len queue) 0) (fx>= (bytes-find-byte queue 0 124) 0))
       nil
@@ -456,14 +463,16 @@
              (due-rows (if (fx>= now-ms 0)
                          (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_due"
                            lo (dbt/DbText (job-q-key queue now-ms)) 1)
+                         nil))
+             (exp-rows (if (fx> now-ms 0)
+                         (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_exp"
+                           lo (dbt/DbText (job-q-key queue (fx- now-ms 1))) 1)
                          nil)))
         (cond
-          ((not (null due-rows)) (car due-rows))
-          ((fx> now-ms 0)
-           (let ((exp-rows (st/db-index-range snap (mig/MVC-TBL-JOBS) "_mvc_jobs_q_exp"
-                             lo (dbt/DbText (job-q-key queue (fx- now-ms 1))) 1)))
-             (if (null exp-rows) nil (car exp-rows))))
-          (t nil)))))
+          ((null exp-rows) (if (null due-rows) nil (car due-rows)))
+          ((null due-rows) (car exp-rows))
+          ((fx< (job-actionable-ms (car due-rows) 8 0) (job-actionable-ms (car exp-rows) 9 1)) (car due-rows))
+          (t (car exp-rows))))))
 
   ;; Claim next actionable job inside tx, archiving any exhausted expired jobs to DLQ atomically.
   (def- claim-next-loop ((tx st/DbTxn) (queue str) (now-ms i64) (lease-ms i64) (dlq i64))
