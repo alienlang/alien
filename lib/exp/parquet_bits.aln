@@ -1,0 +1,155 @@
+;;; Parquet bit packing: the RLE/bit-packed hybrid (levels, dictionary indices, booleans), the deprecated MSB-first
+;;; BIT_PACKED level encoding, and a hybrid encoder for the writer. Decoders fill a caller-owned unique vector in
+;;; place; because every legal value is nonnegative, a failure is reported by writing -1 into the first target slot.
+(module exp.parquet_bits
+  (import result :as r)
+  (import exp.columnar_wire :as w)
+  (export width little-n bits-at hybrid-into legacy-into hybrid hybrid-encode max-run-values)
+
+  ;; The largest value count a single decode may produce (the Parquet i32 page count ceiling).
+  (def max-run-values () -> i64 2147483647)
+
+  ;; Counts the bits needed for a nonnegative upper bound.
+  (def width ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ 1 (width (fxshr n 1)))))
+
+  ;; Loads k <= 7 little-endian bytes whose extent the caller has checked, one byte at a time (8 bytes could exceed
+  ;; the 61-bit fixnum range; callers pass at most 5).
+  (def little-n ((s str) (p i64) (k i64)) -> i64
+    (little-loop s p k 0 0))
+
+  ;; Accumulates little-endian bytes from the most significant end down.
+  (def- little-loop ((s str) (p i64) (k i64) (i i64) (acc i64)) -> i64
+    (if (fx= i k) acc (little-loop s p k (fx+ i 1) (fxor acc (fxshl (byte s (fx+ p i)) (fx* i 8))))))
+
+  ;; Reads a w-bit (w <= 32) LSB-first field at bit offset b of the run starting at q. A 4-byte load is used when it
+  ;; stays inside the string; only the bytes covering the field are read otherwise.
+  (def bits-at ((s str) (q i64) (b i64) (wd i64) (mask i64)) -> i64
+    (let* ((pos (fx+ q (fxshr b 3))) (sh (fxand b 7)) (need (fx+ sh wd)))
+      (cond
+        ((fx= wd 0) 0)
+        ((fx<= (fx+ pos 4) (len s))
+         (let ((lo (bytes-u32-at s pos)))
+           (if (fx<= need 32) (fxand (fxshr lo sh) mask)
+             (fxand (fxshr (fxor lo (fxshl (byte s (fx+ pos 4)) 32)) sh) mask))))
+        (t (fxand (fxshr (little-n s pos (fxshr (fx+ need 7) 3)) sh) mask)))))
+
+  ;; Marks a failed decode in the first target slot.
+  (def- fail ((out !i64-vec) (first i64)) -> !i64-vec (i64-vec-set out first -1))
+
+  ;; Fills a bounded RLE run without allocating scalars or new vectors.
+  (def- fill ((out !i64-vec) (i i64) (stop i64) (v i64)) -> !i64-vec
+    (if (fx= i stop) out (fill (i64-vec-set out i v) (fx+ i 1) stop v)))
+
+  ;; Unpacks the used prefix of a bit-packed run, failing on the first value above mx.
+  (def- unpack ((s str) (q i64) (wd i64) (mask i64) (mx i64) (b i64) (i i64) (stop i64) (out !i64-vec) (first i64))
+    -> !i64-vec
+    (if (fx= i stop) out
+      (let ((x (bits-at s q b wd mask)))
+        (if (fx> x mx) (fail out first)
+          (unpack s q wd mask mx (fx+ b wd) (fx+ i 1) stop (i64-vec-set out i x) first)))))
+
+  ;; Turns input runs into exactly the requested number of values; a run longer than needed is truncated, a run of
+  ;; zero values is malformed (it could never make progress).
+  (def- runs ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (out !i64-vec) (i i64) (stop i64) (first i64))
+    -> !i64-vec
+    (if (fx= i stop) out
+      (bind ((q i64) (h i64)) (w/read-u32-var s p end)
+        (let ((k (fxshr h 1)) (left (fx- stop i)))
+          (cond
+            ((or (fx< q 0) (fx= k 0)) (fail out first))
+            ((fx= (fxand h 1) 1)
+             (let* ((bytes (fx* k wd)) (items (fx* k 8)) (take (if (fx> items left) left items)))
+               (if (fx> bytes (fx- end q)) (fail out first)
+                 (let (((v !i64-vec) (unpack s q wd mask mx 0 i (fx+ i take) out first)))
+                   (if (fx< (i64-vec-ref v first) 0) v
+                     (runs s (fx+ q bytes) end wd mask mx v (fx+ i take) stop first))))))
+            (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
+                 (if (fx> z (fx- end q)) (fail out first)
+                   (let ((v (little-n s q z)))
+                     (if (fx> v mx) (fail out first)
+                       (runs s (fx+ q z) end wd mask mx (fill out i (fx+ i take) v) (fx+ i take) stop first)))))))))))
+
+  ;; Decodes count hybrid values of bit width wd (0..32), each at most mx, into out[o, o + count). The caller
+  ;; detects failure as out[o] < 0; an invalid extent or count also fails when the target slot exists.
+  (def hybrid-into ((s str) (p i64) (end i64) (wd i64) (mx i64) (count i64) (out !i64-vec) (o i64)) -> !i64-vec
+    (cond
+      ((or (fx<= count 0) (fx< o 0) (fx> count (fx- (len out) o))) out)
+      ((not (and (w/fits? p 0 end) (fx<= end (len s)) (fx>= wd 0) (fx<= wd 32) (fx>= mx 0)))
+       (fail out o))
+      (t (runs s p end wd (fx- (fxshl 1 wd) 1) mx out o (fx+ o count) o))))
+
+  ;; Reads one value of the deprecated MSB-first BIT_PACKED encoding.
+  (def- msb ((s str) (start i64) (b i64) (k i64) (v i64)) -> i64
+    (if (fx= k 0) v
+      (let ((x (byte s (fx+ start (fxshr b 3)))))
+        (msb s start (fx+ b 1) (fx- k 1) (fxor (fxshl v 1) (fxand (fxshr x (fx- 7 (fxand b 7))) 1))))))
+
+  ;; Unpacks deprecated levels, failing on impossible level values.
+  (def- old-loop ((s str) (p i64) (k i64) (mx i64) (i i64) (stop i64) (b i64) (out !i64-vec) (first i64)) -> !i64-vec
+    (if (fx= i stop) out
+      (let ((x (msb s p b k 0)))
+        (if (fx> x mx) (fail out first)
+          (old-loop s p k mx (fx+ i 1) stop (fx+ b k) (i64-vec-set out i x) first)))))
+
+  ;; Decodes count legacy BIT_PACKED levels (no length prefix, MSB-first) bounded by mx into out[o, o + count).
+  (def legacy-into ((s str) (p i64) (end i64) (mx i64) (count i64) (out !i64-vec) (o i64)) -> !i64-vec
+    (let ((k (width mx)))
+      (cond
+        ((or (fx<= count 0) (fx< o 0) (fx> count (fx- (len out) o))) out)
+        ((not (and (fx>= mx 1) (fx<= k 32) (fx<= end (len s))
+                   (w/fits? p (fxshr (fx+ 7 (fx* count k)) 3) end)))
+         (fail out o))
+        (t (old-loop s p k mx o (fx+ o count) 0 out o)))))
+
+  ;; Decodes a standalone hybrid stream into a fresh vector, for callers that want a Result.
+  (def hybrid ((s str) (p i64) (end i64) (wd i64) (mx i64) (count i64)) -> (r/Result i64-vec str)
+    (cond
+      ((or (fx< count 0) (fx> count 16777216)) (r/Err "parquet: invalid RLE count"))
+      ((fx= count 0) (r/Ok (i64-vec-make 0 0)))
+      (t (let ((v (hybrid-into s p end wd mx count (i64-vec-make count 0) 0)))
+           (if (fx< (i64-vec-ref v 0) 0) (r/Err "parquet: malformed RLE/bit-packed data") (r/Ok v))))))
+
+  ;; Counts how many equal values start at i (at most cap).
+  (def- run-length ((v i64-vec) (i i64) (n i64) (x i64) (k i64) (cap i64)) -> i64
+    (if (or (fx= (fx+ i k) n) (fx= k cap) (not (fx= (i64-vec-ref v (fx+ i k)) x))) k
+      (run-length v i n x (fx+ k 1) cap)))
+
+  ;; Packs one group of 8 values (zero padded past n) LSB-first into wd bytes.
+  (def- pack-group ((v i64-vec) (i i64) (n i64) (wd i64) (j i64) (acc int) (b !strbuf)) -> !strbuf
+    (if (fx= j 8) (emit-bytes acc wd b)
+      (let ((x (if (fx< (fx+ i j) n) (i64-vec-ref v (fx+ i j)) 0)))
+        (pack-group v i n wd (fx+ j 1) (+ acc (* x (expt2 (fx* j wd)))) b))))
+
+  ;; Exact power of two for the packer, which may exceed the fixnum range for wide groups.
+  (def- expt2 ((k i64)) -> int (if (fx< k 60) (fxshl 1 k) (* (fxshl 1 59) (expt2 (fx- k 59)))))
+
+  ;; Emits the low k bytes of a nonnegative exact integer, least significant first.
+  (def- emit-bytes ((x int) (k i64) (b !strbuf)) -> !strbuf
+    (if (fx= k 0) b (emit-bytes (/ x 256) (fx- k 1) (strbuf-push-byte! b (mod x 256)))))
+
+  ;; Emits literal groups for values [i, stop) as one bit-packed run (stop - i is a multiple of 8 or reaches n).
+  (def- literal-run ((v i64-vec) (i i64) (stop i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
+    (let ((groups (fxshr (fx+ (fx- stop i) 7) 3)))
+      (literal-groups v i n wd groups (strbuf-push-str! b (w/uvar (fxor (fxshl groups 1) 1))))))
+
+  ;; Writes the requested number of bit-packed groups.
+  (def- literal-groups ((v i64-vec) (i i64) (n i64) (wd i64) (g i64) (b !strbuf)) -> !strbuf
+    (if (fx= g 0) b (literal-groups v (fx+ i 8) n wd (fx- g 1) (pack-group v i n wd 0 0 b))))
+
+  ;; Greedy hybrid encoder: runs of at least 8 equal values become RLE runs, everything else is bit-packed in
+  ;; groups of 8. A bit-packed run only ends at a multiple of 8 values or at the end of the input.
+  (def- encode-loop ((v i64-vec) (i i64) (lit i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
+    (cond
+      ((fx= i n) (if (fx< lit i) (literal-run v lit n n wd b) b))
+      (t (let ((k (run-length v i n (i64-vec-ref v i) 1 1048576)))
+           (if (and (fx>= k 8) (fx= (fxand (fx- i lit) 7) 0))
+             (let (((b2 !strbuf) (if (fx< lit i) (literal-run v lit i n wd b) b)))
+               (encode-loop v (fx+ i k) (fx+ i k) n wd
+                            (emit-bytes (i64-vec-ref v i) (fxshr (fx+ wd 7) 3)
+                                        (strbuf-push-str! b2 (w/uvar (fxshl k 1))))))
+             (encode-loop v (fx+ i 1) lit n wd b))))))
+
+  ;; Encodes nonnegative values below 2^wd as an RLE/bit-packed hybrid stream without a length prefix.
+  (def hybrid-encode ((v i64-vec) (wd i64)) -> str
+    (strbuf-to-str (encode-loop v 0 0 (len v) wd (strbuf-new (fx+ 16 (fxshr (fx* (len v) (fx+ wd 1)) 3)))))))
