@@ -1,0 +1,66 @@
+#!/usr/bin/env alien-run
+;;; Build the isolated x86-64 benchmark guest and embed it in a standalone Linux VMM.
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Compile and link within scratch so the assembler resolves only scratch-local incbin paths.
+(def- run ((work str) (argv (list str)) (input (? str))) -> str (!fs-ro !exec)
+  (let* ((timeout (sh/sys-which "timeout"))
+         (vars (list (cons "TMPDIR" work) (cons "ALIEN_NO_MACRO_CACHE" "1")))
+         (r (if timeout (sh/exec-in-dir work vars (append (list timeout "-k" "2" "120") argv) input)
+              (vec 127 "" "timeout not found"))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat "KVM build command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Preserve guest ABI invariants: no host runtime, TLS, red zone or vector state is available.
+(def- guest-flags () -> (list str)
+  '("-m64" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pie" "-fno-unwind-tables"
+    "-fno-asynchronous-unwind-tables" "-fno-jump-tables" "-fcf-protection=none" "-mno-red-zone"
+    "-mgeneral-regs-only" "-Wall" "-Wextra" "-Werror"))
+
+;; Reuse S1 and the existing privileged AIR verification pipeline before guest text generation.
+(def- emitter ((work str) (compiler str) (src str)) -> nil (!fs-ro !fs !exec)
+  (let ((combined (bytes-concat
+                    (list (read-file "src/xa_compiler_all.aln") "\n"
+                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                          (read-file (cat src "/kvm_leaves.aln")) "\n"))))
+    (write-file (cat work "/kvm_emit.aln") combined)
+    (run work (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "kvm_emit.aln" "--out-elf" "kvm_emit") nil)
+    (if (not (equal (run work (list (cat work "/kvm_emit") "--call" "xa-k4-emit-leaves" "--args" "()") nil) "\"ok\""))
+      (error "verified Typed Alien-S leaf emission did not return success"))
+    nil))
+
+;; Link a freestanding guest with the generated leaves and no unresolved/orphan sections.
+(def- guest ((work str) (src str) (gcc str) (ld str) (objcopy str)) -> nil (!fs-ro !exec)
+  (let ((flags (cons gcc (guest-flags))))
+    (run work (append flags (list "-c" (cat src "/kvm_guest.S") "-o" "kvm_guest_start.o")) nil)
+    (run work (append flags (list "-c" (cat src "/kvm_guest.c") "-o" "kvm_guest_c.o")) nil)
+    (run work (append flags '("-c" "kvm_leaves.S" "-o" "kvm_leaves.o")) nil)
+    (run work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T" (cat src "/kvm_guest.ld")
+                    "-o" "kvm_guest.elf" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o") nil)
+    (run work (list objcopy "-O" "binary" "kvm_guest.elf" "kvm_guest.bin") nil)
+    nil))
+
+;; Bundle guest bytes with the host process so samples do not require extra input files or libraries.
+(def- host ((work str) (src str) (gcc str)) -> nil (!fs-ro !fs !exec)
+  (write-file (cat work "/kvm_embedded_guest.S")
+    (cat ".section .rodata.kvm_guest,\"a\",@progbits\n.balign 16\n"
+         ".globl k4_guest_start, k4_guest_end\nk4_guest_start:\n.incbin \"kvm_guest.bin\"\nk4_guest_end:\n"
+         ".section .note.GNU-stack,\"\",@progbits\n"))
+  (run work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" (cat src "/kvm_host.c")
+                  "kvm_embedded_guest.S" "-o" "kvm-density") nil)
+  nil)
+
+;; Honor missing prerequisite skips, but fail on compiler or linker errors with present tools.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv))) (work (if args (car args) ""))
+         (gcc (sh/which "gcc")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy"))
+         (compiler (sh/realpath-existing "./build/alien-compiler"))
+         (src (sh/realpath-existing "bench/alien_os/density")))
+    (cond ((not (and (fx= (length args) 1) (s/starts-with work "/") (not (equal work "/")) (sh/dir-p work)))
+           (print-err "usage from repo root: kvm_build.aln ABS_SCRATCH_WORKDIR") 2)
+          ((not (and gcc ld objcopy src compiler (sh/exec-p compiler)))
+           (print-err "[SKIP] KVM build: gcc, ld, objcopy or prebuilt alien-compiler not found") 2)
+          (t (emitter work compiler src) (guest work src gcc ld objcopy) (host work src gcc) 0))))
