@@ -1,0 +1,114 @@
+;; regress: modes=o1,noa64
+;; rev sol2-r61 MED-2 positive and live controls, `--strict-types` only (the harness cannot pass the flag, so this
+;; driver builds each program with `./build/alien-compiler --strict-types` or `./build/alien --strict-types`). Typed
+;; sends through every generic shape `sol2_r62_strict_pid_generic_rej` rejects still compile: the instantiated type
+;; variable keeps the `(pid i64)` protocol whichever argument comes first, `(self)` alone stays lifecycle-only, and one
+;; protocol reached through two typed pids is accepted. A live program sends to itself through generic functions,
+;; struct constructors and updaters, an ADT constructor and a pair argument, and runs at -O1 and -O2; the audit's
+;; runtime demo (a `str` delivered to a `(pid i64)` actor through `make-two`) is rejected before it can run, while the
+;; same source still builds in gradual (non-strict) mode.
+
+;; Well-typed programs compiled one per process; every one must compile.
+(def- pid-gen-ok-srcs ()
+  (list
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def ok ((p (pid i64)) (c bool)) -> i64 !actors (progn (send (pick c (self) p) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def ok ((p (pid i64)) (c bool)) -> i64 !actors (progn (send (pick c p (self)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (choose a) ((xs (list a)) (y a)) -> a y)\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (choose (list (self)) p) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (or-else a) ((x (? a)) (y a)) -> a (if (null x) y y))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (or-else (self) p) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (sel a b) ((x a) (y b) (z a)) -> a z)\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (sel (self) \"k\" p) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (fst2 a) ((x (pair a a))) -> a (car x))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (fst2 (cons (self) p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(struct (Two a) (l a) (r a))\n(def ok ((p (pid i64))) -> i64 !actors (let ((b (make-two (self) p))) (progn (send (two-l b) 5) 0)))\n(def main () -> i64 0)\n"
+    "(struct (Box a) (val a))\n(def ok ((p (pid i64))) -> i64 !actors (let ((b (box-with-val (make-box (self)) p))) (progn (send (box-val b) 5) 0)))\n(def main () -> i64 0)\n"
+    "(data (Duo a) (Du (x a) (y a)))\n(def ok ((p (pid i64))) -> i64 !actors (match (Du (self) p) ((Du u v) (progn (send v 5) 0))))\n(def main () -> i64 0)\n"
+    "(def (pick3 a) ((x a) (y a) (z a)) -> a z)\n(def ok ((p (pid i64)) (q (pid i64))) -> i64 !actors (progn (send (pick3 (self) p q) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def ok ((c bool)) -> i64 !actors (progn (send (pick c (self) (self)) \"anything\") 0))\n(def main () -> i64 0)\n"
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def ok ((c bool)) -> i64 (pick c 1 2))\n(def main () -> i64 0)\n"))
+
+;; Live program: five sends of 1..5 to the running actor through generic instantiations that mix `(self)` with a
+;; `(pid i64)` handle; the actor sums what it receives and prints the total.
+(def- pid-gen-live-src () -> str
+  (string-join
+    (list
+      "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))"
+      "(struct (Two a) (l a) (r a))"
+      "(struct (Box a) (val a))"
+      "(data (Duo a) (Du (x a) (y a)))"
+      "(def (fst2 a) ((x (pair a a))) -> a (car x))"
+      "(def- collect ((k i64) (acc i64)) -> i64 !actors"
+      "  (if (fx= k 0) acc (let ((m (recv))) (collect (fx- k 1) (fx+ acc (if (numberp m) m 1000))))))"
+      "(def- sends ((p (pid i64)) (c bool)) -> i64 !actors"
+      "  (progn (send (pick c (self) p) 1) (send (two-r (make-two (self) p)) 2)"
+      "    (send (box-val (box-with-val (make-box (self)) p)) 3) (match (Du (self) p) ((Du u v) (send v 4)))"
+      "    (send (fst2 (cons (self) p)) 5) 0))"
+      "(def main () -> i64 (!io !actors)"
+      "  (let* ((me (self)) (_s (sends me nil)) (total (collect 5 0)))"
+      "    (progn (print (cat \"STRICT_PID_GENERIC_LIVE total=\" (str total))) (if (fx= total 15) 0 1))))")
+    "\n"))
+
+;; The audit's runtime demo: under gradual typing `make-two` erased the `(pid i64)` protocol, so a `str` reached the
+;; worker, which printed `worker got: not-an-i64`.
+(def- pid-gen-demo-src () -> str
+  (string-join
+    (list
+      "(struct (Two a) (l a) (r a))"
+      "(def worker () -> i64 (!io !actors) (let ((m (recv))) (progn (print (cat \"worker got: \" (str m))) (if (stringp m) 1 0))))"
+      "(def go ((p (pid i64))) -> i64 !actors (let ((b (make-two (self) p))) (progn (send (two-r b) \"not-an-i64\") 0)))"
+      "(def main () -> i64 (!io !actors) (let* ((w (spawn worker nil)) (_m (monitor w)) (r (go w)) (d (recv))) (progn (print (cat \"sent; down=\" (str d))) r)))")
+    "\n"))
+
+;; Compiles one program under `--strict-types`: `ok`, or the first line of the compiler's error output.
+(def- pid-gen-ok-run (src p b) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (r (sys-exec (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" p "--out-elf" b)
+                      ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (let* ((out (cat (cadr r) (nth 2 r)))
+             (nl (string-find out "\n" 0)))
+        (sub out 0 (if (fx< nl 0) (len out) nl))))))
+
+;; Compiles every well-typed program in order, each from its own temp file.
+(def- pid-gen-ok-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let ((base (cat "/tmp/alien_sol2_r62_pid_gen_ok_" ts "_" (str i))))
+      (pid-gen-ok-loop (cdr srcs) (fx+ i 1) ts
+        (cons (pid-gen-ok-run (car srcs) (cat base ".aln") (cat base ".bin")) acc)))))
+
+;; `t` when `path` builds with `--strict-types` and the `extra` flags, runs, and prints the live total of 15.
+(def- pid-gen-live-p ((path str) (extra (list str))) -> bool !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path "--strict-types") (append extra (list "--run" "main")))
+             "")))
+    (and (fx= (car r) 0) (fx>= (string-find (cadr r) "STRICT_PID_GENERIC_LIVE total=15" 0) 0))))
+
+;; `t` when the demo is rejected under `--strict-types` with the send diagnostic and never runs.
+(def- pid-gen-demo-rejected-p ((path str)) -> bool !exec
+  (let* ((r (sys-exec (list "./build/alien" "--file" path "--strict-types" "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r))))
+    (and (not (fx= (car r) 0))
+         (fx>= (string-find out "argument to send expected i64, got str" 0) 0)
+         (fx< (string-find out "worker got" 0) 0))))
+
+;; `t` when the demo still builds without `--strict-types` (gradual bare-pid interop is unchanged).
+(def- pid-gen-demo-gradual-p ((path str) (bin str)) -> bool (!fs !exec)
+  (let ((r (sys-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" path
+                           "--out-elf" bin)
+             "")))
+    (progn (if (fx= (car r) 0) (sys-unlink bin) nil) (fx= (car r) 0))))
+
+;; Collects the compile verdicts, then the live runs at -O1 and -O2 and the demo checks.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (live (cat "/tmp/alien_sol2_r62_pid_gen_live_" ts ".aln"))
+         (demo (cat "/tmp/alien_sol2_r62_pid_gen_demo_" ts ".aln"))
+         (_wl (write-file live (pid-gen-live-src)))
+         (_wd (write-file demo (pid-gen-demo-src)))
+         (verdicts (pid-gen-ok-loop (pid-gen-ok-srcs) 0 ts nil))
+         (res (list (pid-gen-live-p live nil) (pid-gen-live-p live (list "-O2")) (pid-gen-demo-rejected-p demo)
+                    (pid-gen-demo-gradual-p demo (cat demo ".bin"))))
+         (_ul (sys-unlink live))
+         (_ud (sys-unlink demo)))
+    (append verdicts res)))

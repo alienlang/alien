@@ -751,10 +751,14 @@
         (map ':status status ':headers hdrs ':body body))))
 
   ;; Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut.
+  ;; Uses explicit non-constant-index vector erasure at this intentional legacy `!dyn` adapter boundary so `HttpReq`
+  ;; (which carries optional typed TLS gate pids) passes through unchanged under `--strict-types`.
   (def- (wrap-legacy-handler h) ((handler h)) -> (fn (HttpReq) HttpHandlerOut) !dyn
     (let ((fn0 (if (fx= 0 1) 'handler handler)))
       (lambda ((req HttpReq)) -> HttpHandlerOut
-        (let ((res (funcall fn0 req)))
+        (let* ((k__ 1)
+               (req0 (vec-ref (vec 0 req) k__))
+               (res (funcall fn0 req0)))
           (if (not (mapp res))
             (acr-http-text 500 "Invalid Handler Response")
             (normalize-handler-map res))))))

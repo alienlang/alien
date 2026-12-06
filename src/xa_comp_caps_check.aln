@@ -1785,6 +1785,10 @@
          (tl (car (cdr sp)))
          (proper (xa-rstl-tail-proper-p tl rmap)))
     (cond
+      ((and proper (pairp tl) (symbolp (car tl))
+            (not (equal (string-downcase (str (car tl))) "quote"))
+            (>= (+ n (xa-list-len (cdr tl))) k))
+       (xa-rstl-mk-call shape (xa-append-fast lead (cdr tl)) k))
       ((< n k) (xa-rstl-apply-narrow shape lead (- k n) tl proper))
       (proper (xa-rstl-apply-wide shape lead k tl))
       (t
@@ -2254,9 +2258,12 @@
 (def xa-num-exact-err (fname hn)
   (error (cat "Type error in " (cat fname (cat ": operands of " (cat hn " must be all exact integers or all f64"))))))
 
-;; Exactness class of a generic-pass builtin call's already-inferred argument types.
+;; Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+;; parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
 (def xa-gtyp-num-fold (args subst acc)
-  (if (null args) acc (xa-gtyp-num-fold (cdr args) subst (xa-num-exact-join acc (xa-gtyp-deref (car args) subst)))))
+  (if (null args) acc
+    (let ((t0 (xa-gtyp-deref (car args) subst)))
+      (xa-gtyp-num-fold (cdr args) subst (xa-num-exact-join acc (or (xa-gtyp-tp-ref-kind t0) t0))))))
 
 ;; Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
 ;; check (`=` keeps its gradual argument contract and is held only to exactness).

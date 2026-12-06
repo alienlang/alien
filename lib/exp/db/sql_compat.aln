@@ -995,8 +995,8 @@
   ;; Evaluates the closed CHECK AST subset sql_render renders (column refs, = != < <= > >= + -, and, or, not, and the
   ;; literals sr/check-literal admits: 61-bit integers, finite f64s, strings, t and nil) over one row; DbNull is SQL
   ;; unknown, Err names an unsupported form or literal (a BigInt is an Err, never an i64 guard trap).
-  ;; The node arrives in a 1-slot vector box bx (as in exp.db.sql_render): vecp narrows the rigid parameter to a
-  ;; vector whose slot stays a dynamically typed parsed S-exp under --strict-types.
+  ;; The node arrives in a 1-slot vector box bx (as in exp.db.sql_render); each pairp-checked cdr is bound and
+  ;; re-tested so walking a dynamically parsed S-exp type-checks under --strict-types.
   (def- (chk-eval n) ((bx n) (cols (list dbt/ColDef)) (vs (vec dbt/DbVal))) -> (res/Result dbt/DbVal str)
     (if (not (and (vecp bx) (fx= (vec-len bx) 1)))
       (res/Err "malformed CHECK expression AST")
@@ -1004,18 +1004,30 @@
         (cond
           ((and (symbolp e) (not (eq e t))) (chk-col-ref (string-downcase (str e)) cols vs 0))
           ((not (pairp e)) (sr/check-literal e))
-          ((and (pairp e) (symbolp (car e)) (eq (car e) 'not) (pairp (cdr e)) (null (cdr (cdr e))))
-           (match (chk-eval (vec (car (cdr e))) cols vs)
-             ((res/Err m) (res/Err m))
-             ((res/Ok v) (chk-logic 'not v v))))
-          ((and (pairp e) (symbolp (car e)) (pairp (cdr e)) (pairp (cdr (cdr e))) (null (cdr (cdr (cdr e)))))
-           (match (chk-eval (vec (car (cdr e))) cols vs)
-             ((res/Err m) (res/Err m))
-             ((res/Ok a)
-              (match (chk-eval (vec (car (cdr (cdr e)))) cols vs)
-                ((res/Err m) (res/Err m))
-                ((res/Ok b) (chk-binop (car e) a b))))))
-          (t (res/Err "unsupported CHECK expression form"))))))
+          (t
+           (let ((op (car e))
+                 (args (cdr e)))
+             (if (and (symbolp op) (pairp args))
+               (let ((a1 (car args))
+                     (r1 (cdr args)))
+                 (cond
+                   ((and (eq op 'not) (null r1))
+                    (match (chk-eval (vec a1) cols vs)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok v) (chk-logic 'not v v))))
+                   ((pairp r1)
+                    (let ((a2 (car r1))
+                          (r2 (cdr r1)))
+                      (if (null r2)
+                        (match (chk-eval (vec a1) cols vs)
+                          ((res/Err m) (res/Err m))
+                          ((res/Ok a)
+                           (match (chk-eval (vec a2) cols vs)
+                             ((res/Err m) (res/Err m))
+                             ((res/Ok b) (chk-binop op a b)))))
+                        (res/Err "unsupported CHECK expression form"))))
+                   (t (res/Err "unsupported CHECK expression form"))))
+               (res/Err "unsupported CHECK expression form"))))))))
 
   ;; Enforces every column CHECK string of cols on one SQL-written row: unknown passes, false or an
   ;; unparsable/unsupported constraint fails closed with DbErrConstraint, as exp.sql cannot enforce CHECK itself.

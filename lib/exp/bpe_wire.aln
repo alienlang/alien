@@ -55,7 +55,7 @@
       (rank-lines s 0 l p (m/bpelimits-entries l) (m/bpelimits-table l) nil)))
 
   ;; Narrows only values already verified by a tag predicate in a JSON accessor.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k__ 1)) (vec-ref (vec 0 x) k__)))
 
   ;; Treats absent optional metadata the same as a JSON null.
   (def- (absent? jv) ((x jv)) -> bool (or (null x) (json/json-null-p x)))
