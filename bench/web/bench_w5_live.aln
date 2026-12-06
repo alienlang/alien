@@ -1,0 +1,290 @@
+;;; bench/web/bench_w5_live.aln -- W5 live-view fan-out benchmark (AlienWeb ACR).
+;;; Disclosure: no live-diff-table exists in lib/exp/web/live.aln or live_acr.aln, so this
+;;; bench uses a local one-cell before/after diff: each commit changes only cell-0 from
+;;; "v-<tx-1>" to "v-<tx>", rendered as one PatchSetText op and encoded with the real
+;;; live-patch-encode-json. Each delivered patch is verified in the subscriber against an
+;;; independently built expected JSON string and monotonic tx order. Each subscriber
+;;; times its own verified delivery from the producer's monotonic start timestamp.
+;;; The CdcBroker caps subscribers at 1024 per broker, so subscribers are sharded at 1024
+;;; (5 shards for 5000); the Go bench partitions identically. Compile with:
+;;; build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w5_live.aln --out-elf ...
+;;; Usage: bench_w5_live -- <subscribers> <commits>; emits exactly one summary line.
+
+(import result :as res)
+(import acr_net :as net)
+(import exp.web.live :as live)
+(import exp.web.live_acr :as lacr)
+(import exp.web.types :as wt)
+
+;; Subscriber-to-aggregator messages: ready, per-commit ack, or verification failure.
+(data BenchAck
+  (AckReady (sid i64))
+  (AckTx (sid i64) (tx i64))
+  (AckBad (sid i64) (why str)))
+
+;; Aggregator/subscriber-to-main messages: shard ready, shard commit done, failure, or digest.
+(data BenchDone
+  (DoneReady (shard i64))
+  (DoneTx (tx i64))
+  (DoneBad (sid i64) (why str))
+  (DoneDigest (sid i64) (hex str) (us (list i64))))
+
+;; Keep subscriber timing batches separate so quantiles need no copying or flattening.
+(struct Samples
+  (digests (map i64 str))
+  (timings (list (list i64))))
+
+;; Lowercase hex digit code for one nibble.
+(def- hex-nibble ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Encode every byte of s as two lowercase hex digits into sb.
+(def- hex-encode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (hex-encode-loop s (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (hex-nibble (fxand (fxshr b 4) 15)))
+                           (hex-nibble (fxand b 15)))))))
+
+;; Encode an arbitrary byte string (such as a sha256 digest) as lowercase hexadecimal.
+(def- hex-encode ((s str)) -> str
+  (hex-encode-loop s 0 (len s) (strbuf-new (fx* 2 (len s)))))
+
+;; Parse the first non-negative decimal integer in s[i..n), or -1 when none is present.
+(def- parse-first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (char-code-at s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t (parse-first-int s (fx+ i 1) n 0 nil))))))
+
+;; Read peak RSS (VmHWM, KiB) from /proc/self/status, or -1 when unavailable.
+(def- read-vmhwm-kb () -> i64 (!io !fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (eq (at tr 0) 'ok))
+      -1
+      (let* ((txt (at tr 1))
+             (i (string-find txt "VmHWM:" 0)))
+        (if (fx< i 0) -1 (parse-first-int txt (fx+ i 6) (len txt) 0 nil))))))
+
+;; Diff the subscriber's one-cell state, then verify the resulting wire patch.
+(def- verify-patch ((tx i64) (before str) (val str)) -> (res/Result str str)
+  (let* ((ops (if (equal before val) nil (list (live/PatchSetText "cell-0" val))))
+         (patch (live/make-livepatch (fx- tx 1) tx ops))
+         (expected (cat "{\"exp\":" (str (fx- tx 1)) ",\"rev\":" (str tx)
+                        ",\"ops\":[{\"op\":\"text\",\"id\":\"cell-0\",\"v\":\"" val "\"}]}")))
+    (match (live/live-patch-encode-json patch)
+      ((res/Err e) (res/Err e))
+      ((res/Ok enc) (if (equal enc expected) (res/Ok enc) (res/Err "patch encoding mismatch"))))))
+
+;; Subscriber loop: verify every batch (monotonic tx, one cell, patch, digest input), ack each commit.
+(def- sub-loop ((sid i64) (shard i64) (agg (pid BenchAck)) (mainp (pid BenchDone))
+                (total i64) (last i64) (before str) (patches (list str)) (us (list i64))) -> bool (!io !actors)
+  (recv-match
+    ((lacr/CdcBatch b)
+     (let* ((tx (lacr/dbcommitbatch-tx b))
+            (rows (lacr/dbcommitbatch-rows b))
+            (sample (if (null rows) "" (car rows)))
+            (val (if (fx>= (len sample) 8) (sub sample 8 (len sample)) "")))
+       (cond
+         ((or (not (fx= (lacr/dbcommitbatch-shard b) shard))
+              (not (fx= (lacr/dbcommitbatch-prev-tx b) last))
+              (not (fx= tx (fx+ last 1)))
+              (null rows) (not (null (cdr rows)))
+              (not (equal val (cat "v-" (str tx)))))
+          (progn (send agg (AckBad sid "bad batch sequence or row")) nil))
+         (t (match (verify-patch tx before val)
+              ((res/Err why) (progn (send agg (AckBad sid why)) nil))
+              ((res/Ok enc)
+               (let* ((delta (fx- (net/acr-monotonic-ns) (bytes-u64-at sample 0)))
+                      (us1 (cons (fx/ delta 1000) us))
+                      (p1 (cons enc patches)))
+                 (send agg (AckTx sid tx))
+                 (if (fx= tx total)
+                   (progn (send mainp (DoneDigest sid (hex-encode (sha256 (bytes-concat (reverse p1)))) us1)) t)
+                   (sub-loop sid shard agg mainp total tx val p1 us1)))))))))
+    ((lacr/CdcGap sh ls tgt)
+     (progn (send agg (AckBad sid (cat "gap shard=" (str sh) " last=" (str ls) " target=" (str tgt)))) nil))))
+
+;; Subscribe one live-view subscriber to its shard broker, then run its verify loop.
+(def- sub-actor ((sid i64) (shard i64) (brk (pid lacr/CdcCmd)) (agg (pid BenchAck))
+                 (mainp (pid BenchDone)) (total i64)) -> bool (!io !actors)
+  (let* (((me (pid lacr/CdcEvent)) (self))
+         (ok (lacr/cdc-subscribe brk sid me 1024)))
+    (if ok
+      (progn (send agg (AckReady sid)) (sub-loop sid shard agg mainp total 0 "v-0" nil nil))
+      (progn (send agg (AckBad sid "subscribe rejected")) nil))))
+
+;; Shard aggregator: count ready subscribers, then count per-commit acks and report shard completion.
+(def- agg-loop ((shard i64) (size i64) (ready i64) (cur i64) (cnt i64) (mainp (pid BenchDone))) -> bool !actors
+  (recv-match
+    ((AckReady sid)
+     (let ((r1 (fx+ ready 1)))
+       (if (fx>= r1 size)
+         (progn (send mainp (DoneReady shard)) (agg-loop shard size r1 cur cnt mainp))
+         (agg-loop shard size r1 cur cnt mainp))))
+    ((AckTx sid tx)
+     (cond
+       ((not (fx= tx cur))
+        (progn (send mainp (DoneBad sid "agg: out-of-order commit")) nil))
+       (t (let ((c1 (fx+ cnt 1)))
+            (if (fx>= c1 size)
+              (progn (send mainp (DoneTx tx)) (agg-loop shard size ready (fx+ cur 1) 0 mainp))
+              (agg-loop shard size ready cur c1 mainp))))))
+    ((AckBad sid why)
+     (progn (send mainp (DoneBad sid why)) nil))))
+
+;; Partition subscriptions at the real broker's 1024-subscriber cap.
+(def- broker-count ((n i64)) -> i64
+  (if (fx<= n 1024) 1 (fx+ (fx/ (fx- n 1) 1024) 1)))
+
+;; Wait until every shard reports ready, failing on any subscriber error or timeout.
+(def- wait-ready ((remaining i64)) -> bool !actors
+  (if (fx<= remaining 0)
+    t
+    (recv-match
+      ((DoneReady _) (wait-ready (fx- remaining 1)))
+      ((DoneBad sid why) (error (cat "w5: subscriber " (str sid) " failed: " why)))
+      ((:after 30000) (error "w5: ready timeout")))))
+
+;; Wait until every shard reports commit tx done, failing on any error or timeout.
+(def- wait-tx ((remaining i64) (tx i64)) -> bool !actors
+  (if (fx<= remaining 0)
+    t
+    (recv-match
+      ((DoneTx got) :when (fx= got tx) (wait-tx (fx- remaining 1) tx))
+      ((DoneBad sid why) (error (cat "w5: subscriber " (str sid) " failed: " why)))
+      ((:after 30000) (error (cat "w5: commit " (str tx) " timeout"))))))
+
+;; Bound in-flight work to one commit and carry timing metadata before the row bytes.
+(def- run-commits ((brokers (list (pid lacr/CdcCmd))) (nshards i64) (tx i64) (total i64)) -> bool (!io !actors)
+  (if (fx> tx total)
+    t
+    (let ((row (cat (bytes-u64 (net/acr-monotonic-ns)) "v-" (str tx))))
+      (publish-all brokers tx 0 row)
+      (wait-tx nshards tx)
+      (run-commits brokers nshards (fx+ tx 1) total))))
+
+;; Deliver the same single-row commit to every shard's subscriber partition.
+(def- publish-all ((brokers (list (pid lacr/CdcCmd))) (tx i64) (shard i64) (row str)) -> bool !actors
+  (if (null brokers)
+    t
+    (progn
+      (lacr/cdc-publish-commit (car brokers)
+        (lacr/make-dbcommitbatch shard tx (fx- tx 1) (list row)))
+      (publish-all (cdr brokers) tx (fx+ shard 1) row))))
+
+;; Count the timings in one subscriber's batch at or below a candidate quantile.
+(def- count-le ((xs (list i64)) (x i64) (n i64)) -> i64
+  (if (null xs) n (count-le (cdr xs) x (if (fx<= (car xs) x) (fx+ n 1) n))))
+
+;; Accumulate the empirical cumulative count across all subscribers.
+(def- count-all-le ((xs (list (list i64))) (x i64) (n i64)) -> i64
+  (if (null xs) n (count-all-le (cdr xs) x (count-le (car xs) x n))))
+
+;; Find the exact nearest-rank percentile in whole microseconds without sorting.
+(def- quantile-us ((xs (list (list i64))) (rank i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fx/ (fx+ lo hi) 2)))
+      (if (fx>= (count-all-le xs mid 0) rank)
+        (quantile-us xs rank lo mid)
+        (quantile-us xs rank (fx+ mid 1) hi)))))
+
+;; Require one complete result from each distinct subscriber ID.
+(def- collect-samples ((remaining i64) (n i64) (commits i64) (digests (map i64 str))
+                       (timings (list (list i64)))) -> Samples !actors
+  (if (fx= remaining 0)
+    (make-samples digests timings)
+    (recv-match
+      ((DoneDigest sid hex us)
+       (if (or (fx< sid 1) (fx> sid n) (has digests sid) (not (fx= (len us) commits)))
+         (error "w5: duplicate or incomplete subscriber result")
+         (collect-samples (fx- remaining 1) n commits (put digests sid hex) (cons us timings))))
+      ((DoneBad sid why) (error (cat "w5: subscriber " (str sid) " failed: " why)))
+      ((:after 30000) (error "w5: digest timeout")))))
+
+;; Hash per-subscriber digests in subscriber-ID order for cross-arm comparison.
+(def- checksum ((digests (map i64 str)) (sid i64) (parts (list str))) -> str
+  (if (fx= sid 0)
+    (hex-encode (sha256 (bytes-concat parts)))
+    (let ((h (get digests sid)))
+      (if (null h) (error "w5: missing subscriber digest") (checksum digests (fx- sid 1) (cons h parts))))))
+
+;; Spawn subscribers for one shard; sids are global (shard*1024 + local + 1).
+(def- spawn-shard-subs ((shard i64) (local i64) (size i64) (brk (pid lacr/CdcCmd))
+                        (agg (pid BenchAck)) (mainp (pid BenchDone)) (total i64)) -> bool (!io !actors)
+  (if (fx>= local size)
+    t
+    (let ((sid (fx+ (fx+ (fx* shard 1024) local) 1)))
+      (progn
+        (spawn (lambda () (sub-actor sid shard brk agg mainp total)) nil)
+        (spawn-shard-subs shard (fx+ local 1) size brk agg mainp total)))))
+
+;; Spawn every subscriber across shards, in shard order.
+(def- spawn-all-subs ((shard i64) (nshards i64) (n i64) (brokers (list (pid lacr/CdcCmd)))
+                      (aggs (list (pid BenchAck))) (mainp (pid BenchDone)) (total i64)) -> bool (!io !actors)
+  (if (fx>= shard nshards)
+    t
+    (let* ((base (fx* shard 1024))
+           (size (if (fx< (fx- n base) 1024) (fx- n base) 1024))
+           (brk (nth shard brokers))
+           (agg (nth shard aggs)))
+      (progn
+        (spawn-shard-subs shard 0 size brk agg mainp total)
+        (spawn-all-subs (fx+ shard 1) nshards n brokers aggs mainp total)))))
+
+;; CLI entrypoint: bench_w5_live -- <subscribers> <commits>, one summary line on stdout.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (let* ((args (cli-args))
+         (n0 (if (pairp args) (wt/parse-nonneg-i64-strict (car args)) nil))
+         (c0 (if (and (pairp args) (pairp (cdr args))) (wt/parse-nonneg-i64-strict (car (cdr args))) nil)))
+    (if (or (not (fx= (len args) 2)) (null n0) (null c0) (fx<= n0 0) (fx> n0 5000) (fx<= c0 0) (fx> c0 256))
+      (progn (print-err "usage: bench_w5_live -- <subscribers:1..5000> <commits:1..256>") 1)
+      (let* ((n n0)
+             (commits c0)
+             (nshards (broker-count n))
+             ((mainp (pid BenchDone)) (self))
+             (brokers (build-brokers nshards nil))
+             (aggs (build-aggs nshards n mainp nil))
+             (_subs (spawn-all-subs 0 nshards n brokers aggs mainp commits))
+             (_ready (wait-ready nshards))
+             (t-start (net/acr-monotonic-ns))
+             (_commits (run-commits brokers nshards 1 commits))
+             (elapsed (fx- (net/acr-monotonic-ns) t-start))
+             (samples (collect-samples n n commits (map) nil))
+             (digest (checksum (samples-digests samples) n nil))
+             (total (fx* n commits))
+             (us (samples-timings samples))
+             (upper (fx/ elapsed 1000))
+             (p50 (quantile-us us (fx/ (fx+ (fx* total 50) 99) 100) 0 upper))
+             (p99 (quantile-us us (fx/ (fx+ (fx* total 99) 99) 100) 0 upper))
+             (rss (read-vmhwm-kb)))
+        (if (or (fx<= elapsed 0) (fx<= rss 0))
+          (error "w5: clock or peak RSS unavailable")
+          (progn
+            (print (cat "total=" (str total) " rps=" (str (fx/ (fx* total 1000000000) elapsed))
+                        " p50_us=" (str p50) " p99_us=" (str p99)
+                        " rss_kib=" (str rss) " checksum=" digest))
+            0))))))
+
+;; Build shard brokers in shard order.
+(def- build-brokers ((nshards i64) (acc (list (pid lacr/CdcCmd)))) -> (list (pid lacr/CdcCmd)) (!actors !try)
+  (if (fx<= nshards 0)
+    acc
+    (build-brokers (fx- nshards 1) (cons (lacr/cdc-broker-start) acc))))
+
+;; Build shard aggregators in shard order, each counting only its own shard size.
+(def- build-aggs ((nshards i64) (n i64) (mainp (pid BenchDone)) (acc (list (pid BenchAck)))) -> (list (pid BenchAck)) !actors
+  (if (fx<= nshards 0)
+    acc
+    (let* ((shard (fx- nshards 1))
+           (base (fx* shard 1024))
+           (rem (fx- n base))
+           (size (if (fx< rem 1024) rem 1024))
+           ((agg (pid BenchAck)) (spawn (lambda () (agg-loop shard size 0 1 0 mainp)) nil)))
+      (build-aggs (fx- nshards 1) n mainp (cons agg acc)))))
