@@ -471,7 +471,8 @@
                (_ (fd-close fd)))
           (fx>= src 0)))))
 
-  ;; Atomically persist (term, voted-for, snap-idx, snap-term, applied-idx) to <dir>/raft_meta.bin.
+  ;; Atomically persist (term, voted-for, snap-idx, snap-term, applied-idx) to <dir>/raft_meta.bin. Returns t only once
+  ;; the rename (whose OS failures sys-rename reports as nil, not a raise) and the directory fsync both succeeded.
   (def- save-raft-meta ((dir str) (tm i64) (vf i64) (sidx i64) (stm i64) (aidx i64)) -> bool (!fs !try)
     (let* ((body (bytes-concat (list "RMET" (enc-i61-raw tm) (enc-i61-raw vf)
                                      (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx))))
@@ -481,7 +482,7 @@
       (if (not (write-file-fdatasync tmp bs))
         nil
         (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
-          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok))
+          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok) (vec-ref rn 1))
             (fx>= (fd-fsync-dir dir) 0)
             nil)))))
 
@@ -520,7 +521,8 @@
              (fr (bytes-concat (list (enc-be-u32 (len pay)) pay (dbt/enc-u32 (dbt/crc32c pay))))))
         (encode-log-frames (cdr es) (cons fr acc)))))
 
-  ;; Rewrite <dir>/raft_log.bin atomically from retained map entries [from..to].
+  ;; Rewrite <dir>/raft_log.bin atomically from retained map entries [from..to]; t only after a successful rename and
+  ;; directory fsync (a failed rename is a nil sys-rename result).
   (def- rewrite-log-file ((dir str) (lg (map i64 RaftLogRec)) (from i64) (to i64)) -> bool (!fs !try)
     (let* ((es (collect-log-range lg from to nil))
            (buf (encode-log-frames es nil))
@@ -529,7 +531,7 @@
       (if (not (write-file-fdatasync tmp buf))
         nil
         (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
-          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok))
+          (if (and (vecp rn) (eq (vec-ref rn 0) 'ok) (vec-ref rn 1))
             (fx>= (fd-fsync-dir dir) 0)
             nil)))))
 
