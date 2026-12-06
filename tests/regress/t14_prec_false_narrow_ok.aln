@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; T14-6: false-branch singleton narrowing subtracts the tested symbol for `(eq x 'get)`, `(eq 'get x)`,
+;; `(equal x 'get)`, `(not (eq x 'get))`, and `cond` chains so inner `case` forms are statically exhaustive.
+(type M3 (or 'get 'post 'put))
+(type M2 (or 'get 'post))
+
+(def f-eq ((x M3)) -> i64
+  (if (eq x 'get) 0 (case x ((post) 2) ((put) 3))))
+
+(def f-rev ((x M3)) -> i64
+  (if (eq 'get x) 0 (case x ((post) 2) ((put) 3))))
+
+(def f-equal ((x M3)) -> i64
+  (if (equal x 'get) 0 (case x ((post) 2) ((put) 3))))
+
+(def f-not ((x M3)) -> i64
+  (if (not (eq x 'get)) (case x ((post) 2) ((put) 3)) 0))
+
+(def f-cond ((x M3)) -> i64
+  (cond
+    ((eq x 'get) 1)
+    ((eq x 'post) 2)
+    (t (case x ((put) 3)))))
+
+(def f-one ((x M2)) -> i64
+  (if (eq x 'get) 10 (case x ((post) 20))))
+
+(def main () -> (list i64)
+  (list (f-eq 'get) (f-eq 'post) (f-eq 'put)
+        (f-rev 'put) (f-equal 'post) (f-not 'put)
+        (f-cond 'get) (f-cond 'post) (f-cond 'put)
+        (f-one 'get) (f-one 'post)))

@@ -1,0 +1,93 @@
+;;; Linear inverse BWT and stable radix-doubling forward BWT for Bzip2.
+(module exp.bzip2_bwt
+  (export inverse forward Bwt bwt-data bwt-orig)
+
+  ;; Forward transform payload and the index of the unrotated input.
+  (struct Bwt (data str) (orig i64))
+
+  ;; Counts occurrences of byte symbols for the stable bucket scatter.
+  (def- byte-count ((s str) (p i64) (n i64) (count !i32-vec)) -> !i32-vec
+    (if (fx= p n) count
+      (let ((b (byte s p)))
+        (byte-count s (fx+ p 1) n (i32-vec-set count b (fx+ 1 (at count b)))))))
+
+  ;; Converts counts to first offsets in the sorted column.
+  (def- prefix ((i i64) (n i64) (sum i64) (count !i32-vec)) -> !i32-vec
+    (if (fx= i n) count
+      (let ((next (fx+ sum (at count i))))
+        (prefix (fx+ i 1) n next (i32-vec-set count i sum)))))
+
+  ;; Ties are stable: the kth appearance in the last column matches the kth in the first.
+  (def- scatter-bytes ((s str) (p i64) (n i64) (heads !i32-vec) (order !i32-vec)) -> i32-vec
+    (if (fx= p n) order
+      (let* ((b (byte s p)) (start (at heads b)))
+        (scatter-bytes s (fx+ p 1) n (i32-vec-set heads b (fx+ start 1)) (i32-vec-set order start p)))))
+
+  ;; The same scatter initializes forward ordering and the inverse LF permutation.
+  (def- byte-order ((s str) (n i64)) -> i32-vec
+    (let (((heads !i32-vec) (prefix 0 256 0 (byte-count s 0 n (i32-vec-make 256 0)))))
+      (scatter-bytes s 0 n heads (i32-vec-make n 0))))
+
+  ;; Walks the LF permutation for exactly one block, including periodic rotations.
+  (def- walk ((s str) (lf i32-vec) (j i64) (left i64) (out !strbuf)) -> str
+    (if (fx= left 0) (strbuf-to-str out)
+      (let ((k (at lf j)))
+        (walk s lf k (fx- left 1) (strbuf-push-byte! out (byte s k))))))
+
+  ;; Inverts a checked nonempty block in linear time and one packed LF vector.
+  (def inverse ((s str) (orig i64)) -> str
+    (let ((n (len s))) (walk s (byte-order s n) orig n (strbuf-new n))))
+
+  ;; Assigns byte ranks; holes in the initial alphabet are harmless.
+  (def- initial-ranks ((s str) (i i64) (n i64) (ranks !i32-vec)) -> i32-vec
+    (if (fx= i n) ranks
+      (initial-ranks s (fx+ i 1) n (i32-vec-set ranks i (byte s i)))))
+
+  ;; Histogram of the first half of each doubled rank pair.
+  (def- rank-count ((rank i32-vec) (i i64) (n i64) (count !i32-vec)) -> !i32-vec
+    (if (fx= i n) count
+      (let ((r (at rank i)))
+        (rank-count rank (fx+ i 1) n (i32-vec-set count r (fx+ 1 (at count r)))))))
+
+  ;; Shifting the already sorted rotations presents them in second-half order for a stable first-half sort.
+  (def- scatter-ranks ((rank i32-vec) (order i32-vec) (w i64) (i i64) (n i64) (count !i32-vec) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out
+      (let* ((head (fx- (at order i) w)) (p (if (fx< head 0) (fx+ head n) head))
+             (r (at rank p)) (j (at count r)))
+        (scatter-ranks rank order w (fx+ i 1) n (i32-vec-set count r (fx+ j 1)) (i32-vec-set out j p)))))
+
+  ;; Ranks the next half at a checked circular offset.
+  (def- second-rank ((rank i32-vec) (p i64) (w i64) (n i64)) -> i64
+    (let ((j (fx+ p w))) (at rank (if (fx>= j n) (fx- j n) j))))
+
+  ;; Reclassifies adjacent sorted pairs; stores the number of distinct ranks in the last lane.
+  (def- rerank ((order i32-vec) (old i32-vec) (w i64) (i i64) (n i64)
+                (first i64) (second i64) (r i64) (rank !i32-vec)) -> i32-vec
+    (if (fx= i n) (i32-vec-set rank n (fx+ r 1))
+      (let* ((p (at order i)) (a (at old p)) (b (second-rank old p w n))
+             (nr (if (and (fx= a first) (fx= b second)) r (fx+ r 1))))
+        (rerank order old w (fx+ i 1) n a b nr (i32-vec-set rank p nr)))))
+
+  ;; Serializes the byte preceding each sorted rotation and remembers the primary row.
+  (def- column ((s str) (order i32-vec) (i i64) (n i64) (orig i64) (out !strbuf)) -> Bwt
+    (if (fx= i n) (make-bwt (strbuf-to-str out) orig)
+      (let ((p (at order i)))
+        (column s order (fx+ i 1) n (if (fx= p 0) i orig)
+                (strbuf-push-byte! out (byte s (if (fx= p 0) (fx- n 1) (fx- p 1))))))))
+
+  ;; Doubles the sorted prefix until every rotation is distinguishable or fully covered.
+  (def- rounds ((s str) (n i64) (w i64) (classes i64) (order i32-vec) (rank i32-vec)) -> Bwt
+    (if (or (fx>= w n) (and (fx> w 1) (fx= classes n)))
+      (column s order 0 n 0 (strbuf-new n))
+      (let* (((count !i32-vec) (prefix 0 classes 0 (rank-count rank 0 n (i32-vec-make classes 0))))
+             (next (scatter-ranks rank order w 0 n count (i32-vec-make n 0)))
+             (new-rank (rerank next rank w 0 n -1 -1 -1 (i32-vec-make (fx+ n 1) 0)))
+             (distinct (at new-rank n)))
+        ;; If doubling caused no split, equivalent rows also have equivalent successors at distance w.
+        (if (and (fx> w 1) (fx= distinct classes)) (column s next 0 n 0 (strbuf-new n))
+          (rounds s n (fxshl w 1) distinct next new-rank)))))
+
+  ;; Sorts cyclic rotations in O(n log n), including all-equal or periodic blocks.
+  (def forward ((s str)) -> Bwt
+    (let ((n (len s)))
+      (rounds s n 1 256 (byte-order s n) (initial-ranks s 0 n (i32-vec-make n 0))))))
