@@ -1,0 +1,261 @@
+;;; tests/dw/dw_r87_multimodal_regress_test.aln -- Round-87 Wave 5C multimodal regressions: causal backward ASOF joins
+;;; over the full signed 64-bit timestamp range (nanosecond epochs, fixnum-boundary straddles, exp.tsdb int64 extremes)
+;;; checked against a brute-force reference, hybrid-table id/ts range validation and the category rollup order.
+;;; Pure: runs with --strict-types --caps none; main returns its marker.
+(import result :as res)
+(import exp.dw.schema :as s)
+(import exp.dw.multimodal :as mm)
+(import exp.search :as srch)
+(import exp.tsdb :as tsdb)
+(import exp.tsdb_index :as tix)
+
+;; ---------------------------------------------------------------------------
+;; Deterministic generators
+;; ---------------------------------------------------------------------------
+
+;; MINSTD step (state in [1, 2^31 - 2]; the product stays far below the 61-bit fixnum range).
+(def- lcg ((x i64)) -> i64
+  (fxmod (fx* x 48271) 2147483647))
+
+;; Sorted timestamps: n values from base, each step adding (state mod (k + 1)) * scale; k = 0 repeats a value and
+;; strict adds 1 so exp.tsdb accepts the series. Returns [final-state values].
+(def- gen-ts ((st i64) (n i64) (cur int) (k i64) (scale int) (strict bool) (acc (list int))) -> (tuple i64 (list int))
+  (if (fx<= n 0)
+    (vec st (reverse acc))
+    (let* ((st2 (lcg st))
+           (step (* (fxmod st2 (fx+ k 1)) scale))
+           (nxt (+ cur (if strict (+ step 1) step))))
+      (gen-ts st2 (fx- n 1) nxt k scale strict (cons cur acc)))))
+
+;; Quote values 0.5 * (index + 1), exact in f64 so reference sums compare bit-exactly.
+(def- gen-vals ((i i64) (n i64) (acc (list f64))) -> f64-vec
+  (if (fx>= i n) (f64-vec-from-list (reverse acc)) (gen-vals (fx+ i 1) n (cons (f64* 0.5 (f64 (fx+ i 1))) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Brute-force reference ASOF
+;; ---------------------------------------------------------------------------
+
+;; Greatest j in [j, m) with q[j] <= et by a full scan (best when none).
+(def- ref-last-le ((q i64-vec) (j i64) (m i64) (et int) (best i64)) -> i64
+  (if (fx>= j m) best (ref-last-le q (fx+ j 1) m et (if (<= (i64-vec-ref q j) et) j best))))
+
+;; Matching quote index for event et under tol (< 0 unbounded), or -1.
+(def- ref-hit ((q i64-vec) (et int) (tol i64)) -> i64
+  (let ((j (ref-last-le q 0 (i64-vec-len q) et -1)))
+    (if (and (fx>= j 0) (or (fx< tol 0) (<= (- et (i64-vec-ref q j)) tol))) j -1)))
+
+;; Checks every event of an ASOF result against the reference; raises with label on the first mismatch.
+(def- check-join-rows ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (ar mm/DwAsofResult) (i i64) (cnt i64))
+                      -> bool
+  (if (fx>= i (i64-vec-len ev))
+    (if (fx= cnt (mm/dwasofresult-match-cnt ar)) t (error (cat label ": match count " (str cnt))))
+    (let* ((h (ref-hit q (i64-vec-ref ev i) tol))
+           (mt (u8-vec-ref (mm/dwasofresult-matched ar) i))
+           (ok (if (fx>= h 0)
+                 (and (fx= mt 1) (= (i64-vec-ref (mm/dwasofresult-q-ts ar) i) (i64-vec-ref q h))
+                      (f64= (f64-vec-ref (mm/dwasofresult-q-val ar) i) (f64-vec-ref qv h)))
+                 (and (fx= mt 0) (= (i64-vec-ref (mm/dwasofresult-q-ts ar) i) 0)))))
+      (if ok
+        (check-join-rows label ev q qv tol ar (fx+ i 1) (if (fx>= h 0) (fx+ cnt 1) cnt))
+        (error (cat label ": event " (str i) " ts " (str (i64-vec-ref ev i)) " ref quote " (str h)))))))
+
+;; Reference (count . sum) over events ev[i..hi), summed in event order like the library.
+(def- ref-agg ((ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (i i64) (hi i64) (cnt i64) (sum f64)) -> (pair i64 f64)
+  (if (fx>= i hi)
+    (cons cnt sum)
+    (let ((h (ref-hit q (i64-vec-ref ev i) tol)))
+      (ref-agg ev q qv tol (fx+ i 1) hi (if (fx>= h 0) (fx+ cnt 1) cnt) (if (fx>= h 0) (f64+ sum (f64-vec-ref qv h)) sum)))))
+
+;; Checks dw-tsdb-asof-agg-range on slices [lo, hi) for lo in {0, n/3} and hi in {n/2, n} against the reference.
+(def- check-agg-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64)) -> bool
+  (let ((n (i64-vec-len ev)))
+    (fold-slices label ev q qv tol (list (cons 0 n) (cons 0 (fx/ n 2)) (cons (fx/ n 3) n) (cons (fx/ n 3) (fx/ n 2))))))
+
+;; Folds check-agg-slices over the slice list.
+(def- fold-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (sl (list (pair i64 i64)))) -> bool
+  (if (null sl)
+    t
+    (let* ((lo (car (car sl))) (hi (cdr (car sl)))
+           (want (ref-agg ev q qv tol lo hi 0 0.0)))
+      (match (mm/dw-tsdb-asof-agg-range ev q qv lo hi tol)
+        ((res/Err e) (error (cat label ": agg-range Err " (s/dw-err-msg e))))
+        ((res/Ok got)
+         (if (and (fx= (car got) (car want)) (f64= (cdr got) (cdr want)))
+           (fold-slices label ev q qv tol (cdr sl))
+           (error (cat label ": agg-range [" (str lo) "," (str hi) ") got " (str (car got)) " want " (str (car want))))))))))
+
+;; One differential case: join-vecs rows and agg-range slices for every tolerance in tols.
+(def- check-case ((label str) (ev i64-vec) (q i64-vec) (tols (list i64))) -> bool
+  (if (null tols)
+    t
+    (let* ((qv (gen-vals 0 (i64-vec-len q) nil))
+           (tol (car tols))
+           (lab (cat label " tol=" (str tol))))
+      (match (mm/dw-tsdb-asof-join-vecs ev q qv tol)
+        ((res/Err e) (error (cat lab ": join-vecs Err " (s/dw-err-msg e))))
+        ((res/Ok ar)
+         (and (check-join-rows lab ev q qv tol ar 0 0)
+              (check-agg-slices lab ev q qv tol)
+              (check-case label ev q (cdr tols))))))))
+
+;; ---------------------------------------------------------------------------
+;; Suites
+;; ---------------------------------------------------------------------------
+
+;; Base timestamps that place values on, across and far beyond the 61-bit fixnum boundaries.
+(def- regimes () -> (list (pair str int))
+  (list (cons "small" -40)
+        (cons "fixmax-straddle" (- 1152921504606846975 30))
+        (cons "fixmin-straddle" (- -1152921504606846976 30))
+        (cons "ns-epoch" 1796562450000000000)
+        (cons "i64max-edge" (- 9223372036854775807 400))
+        (cons "i64min-edge" -9223372036854775798)))
+
+;; Differential sweep: for each regime, several seeds of sorted events and quotes with duplicates.
+(def- asof-sweep ((rs (list (pair str int))) (seed i64)) -> bool
+  (if (null rs)
+    t
+    (let* ((name (car (car rs))) (base (cdr (car rs)))
+           (gq (gen-ts seed 37 base 3 1 nil nil))
+           (ge (gen-ts (at gq 0) 41 (- base 5) 4 1 nil nil))
+           (q (i64-vec-from-list (at gq 1)))
+           (ev (i64-vec-from-list (at ge 1)))
+           (tols (list -1 0 1 3 7 1152921504606846975)))
+      (and (check-case (cat name " seed " (str seed)) ev q tols)
+           (if (fx< seed 7) (asof-sweep rs (fx+ seed 3)) (asof-sweep (cdr rs) 1))))))
+
+;; Wide sweep: values spread across the whole int64 range in 2^56 strides.
+(def- asof-wide ((seed i64)) -> bool
+  (if (fx> seed 9)
+    t
+    (let* ((gq (gen-ts seed 40 -9223372036854775800 3 72057594037927936 nil nil))
+           (ge (gen-ts (at gq 0) 40 -9223372036854775808 3 72057594037927936 nil nil)))
+      (and (check-case (cat "wide seed " (str seed)) (i64-vec-from-list (at ge 1)) (i64-vec-from-list (at gq 1))
+             (list -1 0 72057594037927936 1152921504606846975))
+           (asof-wide (fx+ seed 4))))))
+
+;; exp.tsdb holding quotes at ts; Err raises.
+(def- tsdb-of ((ts i64-vec)) -> tsdb/Tsdb
+  (match (mm/dw-tsdb-ingest-cols (tsdb/tsdb-new) (list (cons "__name__" "q")) ts (gen-vals 0 (i64-vec-len ts) nil))
+    ((res/Ok d) d) ((res/Err e) (error (cat "ingest: " (s/dw-err-msg e))))))
+
+;; dw-tsdb-asof-join-backward against the reference: the range lower bound must cover quotes below -2^60.
+(def- tsdb-backward-case ((label str) (ev i64-vec) (q i64-vec) (tols (list i64))) -> bool
+  (if (null tols)
+    t
+    (let ((db (tsdb-of q)) (ms (list (tix/matcher-eq "__name__" "q"))) (tol (car tols)))
+      (match (mm/dw-tsdb-asof-join-backward db ms ev tol)
+        ((res/Err e) (error (cat label ": backward Err " (s/dw-err-msg e))))
+        ((res/Ok ar)
+         (and (check-join-rows (cat label " tol=" (str tol)) ev q (gen-vals 0 (i64-vec-len q) nil) tol ar 0 0)
+              (tsdb-backward-case label ev q (cdr tols))))))))
+
+;; TSDB bridge: nanosecond epochs, old quotes below the fixnum range, and the regimes with strictly increasing quotes.
+(def- tsdb-suite ((rs (list (pair str int)))) -> bool
+  (if (null rs)
+    (let ((old (i64-vec-from-list (list -2305843009213693952 -100))))
+      (and (tsdb-backward-case "below-fixmin" (i64-vec-from-list (list -2305843009213693950 -200 -50)) old
+             (list -1 0 2 99 1152921504606846975))
+           (tsdb-backward-case "ns-epoch" (i64-vec-from-list (list 1796562450000000000 1796562450000000100))
+             (i64-vec-from-list (list 1796562449999999950 1796562450000000050)) (list -1 0 60))))
+    (let* ((base (cdr (car rs)))
+           (gq (gen-ts 5 23 base 3 1 t nil))
+           (ge (gen-ts (at gq 0) 29 (- base 6) 4 1 nil nil)))
+      (and (tsdb-backward-case (cat "tsdb " (car (car rs))) (i64-vec-from-list (at ge 1)) (i64-vec-from-list (at gq 1))
+             (list -1 0 2 1152921504606846975))
+           (tsdb-suite (cdr rs))))))
+
+;; Match count of an ASOF result, or -1 for an Err.
+(def- asof-cnt ((r (res/Result mm/DwAsofResult s/DwErr))) -> i64
+  (match r ((res/Ok ar) (mm/dwasofresult-match-cnt ar)) ((res/Err _) -1)))
+
+;; Empty event or quote sides and series without samples in range: zero matches, never an Err or a raise.
+(def- empty-suite () -> bool
+  (let* ((e (i64-vec-from-list nil)) (ev (i64-vec-from-list (list 5 9))) (q (i64-vec-from-list (list 1 2)))
+         (qv (gen-vals 0 2 nil)) (nov (gen-vals 0 0 nil))
+         (ms (list (tix/matcher-eq "__name__" "q"))) (none (list (tix/matcher-eq "__name__" "absent")))
+         (late (tsdb-of (i64-vec-from-list (list 100 200)))))
+    (and (if (fx= (asof-cnt (mm/dw-tsdb-asof-join-vecs e q qv 3)) 0) t (error "empty events"))
+         (match (mm/dw-tsdb-asof-join-vecs ev e nov -1)
+           ((res/Ok ar) (if (and (fx= (mm/dwasofresult-match-cnt ar) 0) (fx= (u8-vec-len (mm/dwasofresult-matched ar)) 2)) t
+                          (error "empty quotes")))
+           ((res/Err _) (error "empty quotes Err")))
+         (match (mm/dw-tsdb-asof-agg-range ev q qv 1 1 3) ((res/Ok pr) (fx= (car pr) 0)) ((res/Err _) (error "empty slice")))
+         (match (mm/dw-tsdb-asof-agg-range ev e nov 0 2 -1) ((res/Ok pr) (fx= (car pr) 0)) ((res/Err _) (error "no quotes")))
+         (if (fx= (asof-cnt (mm/dw-tsdb-asof-join-backward (tsdb-of q) ms e 3)) 0) t (error "backward empty events"))
+         (if (fx= (asof-cnt (mm/dw-tsdb-asof-join-backward (tsdb-of q) none ev 3)) 0) t (error "backward no series"))
+         (if (fx= (asof-cnt (mm/dw-tsdb-asof-join-backward late ms ev -1)) 0) t (error "backward quotes after events")))))
+
+;; Builds a hybrid table of n docs whose ids, categories and ts come from the given vectors.
+(def- hybrid-of ((ids i64-vec) (cats i32-vec) (ts i64-vec)) -> (res/Result mm/DwHybridTable s/DwErr)
+  (let ((n (i64-vec-len ids)))
+    (mm/dw-hybrid-table-build (docs-of 0 n nil) (embs-of 0 n nil) ids cats (prices-of 0 n nil) ts)))
+
+;; n documents sharing the token "alpha".
+(def- docs-of ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc)) (docs-of (fx+ i 1) n (cons (cat "alpha doc" (str i)) acc))))
+
+;; n distinct finite 4-dim embeddings.
+(def- embs-of ((i i64) (n i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (embs-of (fx+ i 1) n (cons (f32-vec-from-list (list (f64 (fxmod i 7)) (f64 (fxmod i 5)) 1.0 (f64 i))) acc))))
+
+;; Prices 1.0 * (i + 1).
+(def- prices-of ((i i64) (n i64) (acc (list f64))) -> f64-vec
+  (if (fx>= i n) (f64-vec-from-list (reverse acc)) (prices-of (fx+ i 1) n (cons (f64 (fx+ i 1)) acc))))
+
+;; True when the category rollup is strictly ascending and covers cnt rows.
+(def- aggs-ascending-p ((xs (list mm/DwHybridCatAgg)) (prev i64) (cnt i64) (want i64)) -> bool
+  (if (null xs)
+    (fx= cnt want)
+    (let ((c (mm/dwhybridcatagg-cat (car xs))))
+      (and (fx> c prev) (aggs-ascending-p (cdr xs) c (fx+ cnt (mm/dwhybridcatagg-cnt (car xs))) want)))))
+
+;; Hybrid table: out-of-range ids/ts fail at build (not at query time) and the rollup stays ordered.
+(def- hybrid-suite () -> bool
+  (let* ((cats3 (i32-vec-from-list (list 1 2 3)))
+         (big-id (hybrid-of (i64-vec-from-list (list 1 1152921504606846976 3)) cats3 (i64-vec-from-list (list 1 2 3))))
+         (ns-ts (hybrid-of (i64-vec-from-list (list 1 2 3)) cats3
+                  (i64-vec-from-list (list 1796562450000000000 1796562450000000001 1796562450000000002))))
+         (neg-ts (hybrid-of (i64-vec-from-list (list 1 2 3)) cats3 (i64-vec-from-list (list 0 -1152921504606846977 5))))
+         (edge (hybrid-of (i64-vec-from-list (list -1152921504606846976 1152921504606846975 0)) cats3
+                 (i64-vec-from-list (list -1152921504606846976 1152921504606846975 0))))
+         (opts (srch/default-hybrid-opts))
+         (qv (f32-vec-from-list (list 1.0 1.0 1.0 1.0)))
+         (edge-ok (match edge
+                    ((res/Err e) (error (cat "edge build: " (s/dw-err-msg e))))
+                    ((res/Ok ht)
+                     (match (mm/dw-hybrid-query-structured ht "alpha" qv 3 0 10 0.0 100.0
+                              -1152921504606846976 1152921504606846975 opts)
+                       ((res/Err e) (error (cat "edge query: " (s/dw-err-msg e))))
+                       ((res/Ok rows) (fx= (length rows) 3))))))
+         (n 60)
+         (roll (hybrid-of (i64-vec-from-list (iota-list 0 n nil))
+                 (i32-vec-from-list (desc-cats 0 n nil)) (i64-vec-from-list (iota-list 0 n nil))))
+         (roll-ok (match roll
+                    ((res/Err e) (error (cat "roll build: " (s/dw-err-msg e))))
+                    ((res/Ok ht)
+                     (match (mm/dw-hybrid-agg-by-cat ht "alpha" qv n -1000 1000 0.0 1000.0 0 n
+                              (srch/hybridopts-with-candidate-k opts n))
+                       ((res/Err e) (error (cat "roll agg: " (s/dw-err-msg e))))
+                       ((res/Ok aggs) (and (fx= (length aggs) n) (aggs-ascending-p aggs -1000000 0 n))))))))
+    (and (if (res/err-p big-id) t (error "id 2^60 must be rejected at build"))
+         (if (res/err-p ns-ts) t (error "nanosecond ts must be rejected at build"))
+         (if (res/err-p neg-ts) t (error "ts below -2^60 must be rejected at build"))
+         (if edge-ok t (error "fixnum-edge ids/ts must round-trip"))
+         (if roll-ok t (error "category rollup must be ascending and complete")))))
+
+;; 0 .. n-1.
+(def- iota-list ((i i64) (n i64) (acc (list int))) -> (list int)
+  (if (fx>= i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
+
+;; Distinct categories in descending order, crossing zero: 3 * (n - 1 - i) - 50.
+(def- desc-cats ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (desc-cats (fx+ i 1) n (cons (fx- (fx* 3 (fx- (fx- n 1) i)) 50) acc))))
+
+;; Runs every group; any failure raises with its label.
+(def main () -> str
+  (if (and (asof-sweep (regimes) 1) (asof-wide 1) (tsdb-suite (regimes)) (empty-suite) (hybrid-suite))
+    "DW_R87_OK ALL_TESTS_PASSED"
+    "FAIL dw r87"))
