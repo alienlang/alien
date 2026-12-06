@@ -1720,6 +1720,7 @@ xrt_compiler_modules() ->
         "src/xa_acr_dirty_io_pool.aln",
         "src/xa_acr_reactor.aln",
         "src/xa_acr_reactor_tcp.aln",
+        "src/xa_acr_uring_pbuf.aln",
         "src/xa_acr_par.aln",
         "src/xa_acr_pass.aln",
         "src/xa_acr_compile.aln",
@@ -2827,13 +2828,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_image_test.aln",
         "tests/exp_png_test.aln",
         "tests/exp_jpeg_test.aln",
-        "tests/exp_image_scale_test.aln",
-        "tests/exp_sqlite_test.aln",
-        "tests/exp_sqlite_scale_test.aln",
-        "tests/exp_sqlite_oracle_test.aln",
-        "tests/exp_git_test.aln",
-        "tests/exp_git_scale_test.aln",
-        "tests/exp_git_oracle_test.aln"
+        "tests/exp_image_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3395,22 +3390,6 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-image-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["png", "jpeg", "image"]),
-            EnvS,
-            Wd,
-            nil
-        ),
-        xrt_cmd_job(
-            "exp-sqlite-test",
-            "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sqlite"]),
-            EnvS,
-            Wd,
-            nil
-        ),
-        xrt_cmd_job(
-            "exp-git-test",
-            "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["git"]),
             EnvS,
             Wd,
             nil

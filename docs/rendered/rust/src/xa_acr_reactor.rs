@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -211,26 +211,35 @@ pub fn xa_acr_reactor_data_labels() -> Val {
 
 /// Append uring-only state after the existing runtime data to preserve hot epoll offsets.
 pub fn xa_acr_uring_data_ir() -> Val {
-    reverse(xa_asm(None, label("acr_uring_eexist"), quad_data(0)))
+    xa_acr_upb_uring_data_ir()
 }
 
 /// Declare the trailing uring-only data for manifest validation.
 pub fn xa_acr_uring_data_labels() -> Val {
-    vec!["acr_uring_eexist"]
+    vec!["acr_uring_eexist", "acr_uring_pbuf_on"]
+}
+
+/// Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
+// local
+fn xa_acr_uring_drop_tail(rev: Val, rtail: Val) -> Val {
+    if rtail.is_none() {
+        rev
+    } else if (pairp(rev) && (head(rev) == head(rtail))) {
+        xa_acr_uring_drop_tail(tail(rev), tail(rtail))
+    } else {
+        None
+    }
 }
 
 /// Split the uring-only suffix from the normalized manifest so emitters can place it
 /// after user data without shifting any pre-existing .data symbol.
 pub fn xa_acr_uring_split_data(xs: Val) -> Val {
-    let rev = reverse(xs);
     let tail_ir = xa_norm_insts(xa_acr_uring_data_ir());
-    if (pairp(rev) &&
-        pairp(tail(rev)) &&
-        (head(rev) == head(tail(tail_ir))) &&
-        (head(tail(rev)) == head(tail_ir))) {
-        cons(reverse(tail(tail(rev))), cons(vec![xa_op_id("align8")], tail_ir))
-    } else {
+    let head_2 = xa_acr_uring_drop_tail(reverse(xs), reverse(tail_ir));
+    if head_2.is_none() {
         panic!("{}", "acr-compile: missing uring data suffix");
+    } else {
+        cons(reverse(head_2), cons(vec![xa_op_id("align8")], tail_ir))
     }
 }
 
@@ -490,63 +499,11 @@ fn xa_acr_reactor_data_forms() -> Val {
 /// +192/+200/+208 ADD/MORE/forget counters, +216 retirement requested, +224 queue tail block,
 /// +232 enabled, +240 setup flags, +248 foreign forgets, +256 undrained cancels, +264 live kernel polls,
 /// +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
-/// +312 close drain requested, +384 first queue block.
+/// +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
+/// +384 first queue block (229 entries, ending at +4064).
 // local
 fn xa_acr_reactor_uring_routines() -> Val {
     vec![
-        vec![
-            sym("routine"),
-            "rt_acr_uring_dispose",
-            vec![vec![sym("r"), sym("i64")]],
-            sym("->"),
-            None,
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let"),
-                vec![
-                    vec![sym("sq"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 8]],
-                    vec![sym("cq"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 16]],
-                    vec![sym("es"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 24]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("!="), sym("es"), 0],
-                    vec![
-                        sym("sys-void"),
-                        sym("munmap"),
-                        sym("es"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 48]
-                    ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("and"), vec![sym("!="), sym("cq"), 0], vec![sym("!="), sym("cq"), sym("sq")]],
-                    vec![
-                        sym("sys-void"),
-                        sym("munmap"),
-                        sym("cq"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 40]
-                    ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("!="), sym("sq"), 0],
-                    vec![
-                        sym("sys-void"),
-                        sym("munmap"),
-                        sym("sq"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 32]
-                    ]
-                ],
-                vec![
-                    sym("sys-void"),
-                    sym("close"),
-                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 0]
-                ],
-                vec![sym("call-void"), "rt_acr_uring_clear_queue", sym("r")],
-                vec![sym("sys-void"), sym("munmap"), sym("r"), 4096]
-            ]
-        ],
         vec![
             sym("routine"),
             "rt_acr_uring_open",
@@ -1259,7 +1216,7 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     ],
                     vec![sym("!="), vec![sym("call"), "rt_acr_uring_probe_mode", 12800], 0]
                 ],
-                vec![sym("ret"), 12801]
+                vec![sym("tailcall"), "rt_acr_upb_choose"]
             ],
             vec![
                 sym("if"),
@@ -1444,7 +1401,36 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     vec![sym("!="), sym("n"), 0],
                     vec![
                         sym("let"),
-                        vec![vec![sym("rc"), sym("i64"), vec![sym("call"), "rt_acr_uring_enter", sym("r"), sym("n"), 0, 1, 0, 0]]],
+                        vec![
+                            vec![
+                                sym("rc"),
+                                sym("i64"),
+                                vec![
+                                    sym("call"),
+                                    "rt_acr_uring_enter",
+                                    sym("r"),
+                                    sym("n"),
+                                    0,
+                                    vec![
+                                        sym("if"),
+                                        vec![sym(">"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 256], 0],
+                                        1,
+                                        0
+                                    ],
+                                    0,
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("rc"), -16],
+                            vec![
+                                sym("set!"),
+                                sym("rc"),
+                                vec![sym("call"), "rt_acr_uring_enter", sym("r"), sym("n"), 0, 1, 0, 0]
+                            ]
+                        ],
                         vec![
                             sym("if"),
                             vec![sym("and"), vec![sym("<"), sym("rc"), 0], vec![sym("!="), sym("rc"), -4]],
@@ -1511,7 +1497,7 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     vec![
                         sym("=="),
                         sym("n"),
-                        vec![sym("if"), vec![sym("=="), sym("b"), vec![sym("+"), sym("r"), 384]], 231, 255]
+                        vec![sym("if"), vec![sym("=="), sym("b"), vec![sym("+"), sym("r"), 384]], 229, 255]
                     ],
                     vec![
                         sym("let"),
@@ -1636,51 +1622,70 @@ fn xa_acr_reactor_uring_routines() -> Val {
                                         vec![sym("ret"), 0]
                                     ],
                                     vec![
-                                        sym("let*"),
-                                        vec![
-                                            vec![sym("fd"), sym("i64"), vec![sym("-"), vec![sym("and"), sym("id"), 131071], 1]],
-                                            vec![sym("sp"), sym("i64"), vec![sym("+"), sym("tbl"), vec![sym("shl"), sym("fd"), 6]]]
-                                        ],
+                                        sym("if"),
+                                        vec![sym("!="), vec![sym("and"), sym("id"), 4611686018427387904], 0],
                                         vec![
                                             sym("if"),
                                             vec![
-                                                sym("and"),
+                                                sym("=="),
                                                 vec![
-                                                    sym("=="),
-                                                    vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 255],
-                                                    sym("owner")
+                                                    sym("call"),
+                                                    "rt_acr_upb_sqe_locked",
+                                                    sym("r"),
+                                                    sym("id"),
+                                                    vec![sym("load"), sym("i64"), sym("entry"), 8]
                                                 ],
-                                                vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24], sym("id")]
+                                                0
+                                            ],
+                                            vec![sym("ret"), 0]
+                                        ],
+                                        vec![
+                                            sym("let*"),
+                                            vec![
+                                                vec![sym("fd"), sym("i64"), vec![sym("-"), vec![sym("and"), sym("id"), 131071], 1]],
+                                                vec![sym("sp"), sym("i64"), vec![sym("+"), sym("tbl"), vec![sym("shl"), sym("fd"), 6]]]
                                             ],
                                             vec![
-                                                sym("let"),
+                                                sym("if"),
                                                 vec![
-                                                    vec![
-                                                        sym("arg"),
-                                                        sym("i64"),
-                                                        vec![
-                                                            sym("or"),
-                                                            vec![sym("shl"), vec![sym("or"), 8219, vec![sym("load"), sym("i64"), sym("entry"), 8]], 32],
-                                                            1
-                                                        ]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("if"),
+                                                    sym("and"),
                                                     vec![
                                                         sym("=="),
-                                                        vec![sym("call"), "rt_acr_uring_put_locked", sym("r"), 6, sym("fd"), sym("arg"), sym("id")],
-                                                        0
+                                                        vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 255],
+                                                        sym("owner")
                                                     ],
-                                                    vec![sym("ret"), 0]
+                                                    vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24], sym("id")]
                                                 ],
-                                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 48, 1],
                                                 vec![
-                                                    sym("store"),
-                                                    sym("i64"),
-                                                    vec![sym("i64->ptr"), sym("r")],
-                                                    264,
-                                                    vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 264], 1]
+                                                    sym("let"),
+                                                    vec![
+                                                        vec![
+                                                            sym("arg"),
+                                                            sym("i64"),
+                                                            vec![
+                                                                sym("or"),
+                                                                vec![sym("shl"), vec![sym("or"), 8219, vec![sym("load"), sym("i64"), sym("entry"), 8]], 32],
+                                                                1
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    vec![
+                                                        sym("if"),
+                                                        vec![
+                                                            sym("=="),
+                                                            vec![sym("call"), "rt_acr_uring_put_locked", sym("r"), 6, sym("fd"), sym("arg"), sym("id")],
+                                                            0
+                                                        ],
+                                                        vec![sym("ret"), 0]
+                                                    ],
+                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 48, 1],
+                                                    vec![
+                                                        sym("store"),
+                                                        sym("i64"),
+                                                        vec![sym("i64->ptr"), sym("r")],
+                                                        264,
+                                                        vec![sym("+"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 264], 1]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -1867,12 +1872,30 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     sym("let"),
                     vec![
                         vec![sym("id"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24]],
-                        vec![sym("armed"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 48]]
+                        vec![sym("armed"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 48]],
+                        vec![
+                            sym("q"),
+                            sym("i64"),
+                            vec![sym("call"), "rt_acr_upb_forget_locked", sym("sb"), sym("r"), sym("fd")]
+                        ]
                     ],
+                    vec![sym("if"), vec![sym("=="), sym("q"), 2], vec![sym("ret"), 1]],
                     vec![
                         sym("if"),
                         vec![sym("=="), sym("id"), 0],
-                        vec![sym("ret"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216]]
+                        vec![
+                            sym("progn"),
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("=="), sym("q"), 1],
+                                    vec![sym("=="), vec![sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")], 0]
+                                ],
+                                vec![sym("ret"), 1]
+                            ],
+                            vec![sym("ret"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216]]
+                        ]
                     ],
                     vec![sym("call-void"), "rt_acr_uring_unwatch_locked", sym("r"), sym("sp")],
                     vec![
@@ -1913,6 +1936,16 @@ fn xa_acr_reactor_uring_routines() -> Val {
                                 ]
                             ]
                         ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("=="), sym("q"), 1],
+                            vec![sym("=="), sym("armed"), 0],
+                            vec![sym("=="), vec![sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")], 0]
+                        ],
+                        vec![sym("ret"), 1]
                     ],
                     vec![sym("ret"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216]]
                 ]
@@ -1971,7 +2004,7 @@ fn xa_acr_reactor_uring_routines() -> Val {
                 ],
                 vec![
                     sym("if"),
-                    vec![sym(">="), sym("gen"), 70368744177664],
+                    vec![sym(">="), sym("gen"), 17592186044416],
                     vec![
                         sym("progn"),
                         vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216, 1],
@@ -2205,6 +2238,11 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     ],
                     vec![sym("set!"), sym("sp"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 40]]
                 ],
+                vec![
+                    sym("set!"),
+                    sym("wake"),
+                    vec![sym("call"), "rt_acr_upb_retire_locked", sym("sb"), sym("r"), sym("wake")]
+                ],
                 vec![sym("call-void"), "rt_acr_uring_dispose", sym("r")],
                 vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 48, 0],
                 vec![
@@ -2382,6 +2420,28 @@ fn xa_acr_reactor_uring_routines() -> Val {
                                         sym("if"),
                                         vec![sym("and"), vec![sym("<"), sym("rev"), 0], vec![sym("!="), sym("rev"), -2]],
                                         vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216, 1]
+                                    ]
+                                ],
+                                vec![sym("continue")]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), sym("id"), 4611686018427387904], 0],
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("set!"),
+                                    sym("wake"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_acr_upb_cqe_locked",
+                                        sym("sb"),
+                                        sym("r"),
+                                        sym("id"),
+                                        sym("rev"),
+                                        vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("p"), 12]],
+                                        sym("wake")
                                     ]
                                 ],
                                 vec![sym("continue")]
@@ -3099,12 +3159,39 @@ fn xa_acr_reactor_uring_routines() -> Val {
                             vec![
                                 sym("if"),
                                 vec![
-                                    sym("or"),
-                                    vec![sym("!="), sym("queued"), 0],
-                                    vec![sym("!="), sym("bridge"), 1],
-                                    vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 312], 0]
+                                    sym("and"),
+                                    vec![
+                                        sym("or"),
+                                        vec![sym("!="), sym("queued"), 0],
+                                        vec![sym("!="), sym("bridge"), 1],
+                                        vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 312], 0]
+                                    ],
+                                    vec![sym("!="), vec![sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")], 0],
+                                    vec![sym("!="), vec![sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0]
                                 ],
-                                vec![sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")]
+                                vec![
+                                    sym("progn"),
+                                    vec![
+                                        sym("set!"),
+                                        sym("wake"),
+                                        vec![sym("call"), "rt_acr_uring_harvest_locked", sym("sb"), sym("r"), sym("wake")]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 176], 2],
+                                        vec![sym("set!"), sym("may_wait"), 0]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 392], 0],
+                                        vec![sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 392], 0],
+                                        vec![sym("set!"), sym("may_wait"), 0]
+                                    ]
+                                ]
                             ]
                         ]
                     ],
@@ -3153,10 +3240,15 @@ fn xa_acr_reactor_uring_routines() -> Val {
                             sym("or"),
                             vec![sym("=="), sym("own"), 0],
                             vec![sym("!="), sym("pass"), 0],
-                            vec![sym("!="), sym("wake"), 0]
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("wake"), 0],
+                                vec![sym("=="), vec![sym("call"), "rt_acr_uring_needs_enter", sym("r")], 0]
+                            ]
                         ],
                         vec![sym("ret"), sym("wake")]
                     ],
+                    vec![sym("if"), vec![sym("!="), sym("wake"), 0], vec![sym("set!"), sym("may_wait"), 0]],
                     vec![
                         sym("if"),
                         vec![sym("=="), vec![sym("call"), "rt_acr_uring_cq_ready", sym("r")], 0],
@@ -3174,44 +3266,6 @@ fn xa_acr_reactor_uring_routines() -> Val {
                     vec![sym("set!"), sym("pass"), 1]
                 ],
                 vec![sym("ret"), sym("wake")]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_acr_uring_cancel_locked",
-            vec![vec![sym("sb"), sym("i64")], vec![sym("w"), sym("i64")], vec![sym("res"), sym("i64")]],
-            sym("->"),
-            None,
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let"),
-                vec![vec![sym("id"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 104]]],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 48, sym("res")],
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), sym("w")],
-                    104,
-                    vec![sym("xor"), sym("id"), -1]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym(">"), sym("id"), 0],
-                    vec![
-                        sym("let"),
-                        vec![vec![sym("r"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 40]]],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 72, 7],
-                        vec![
-                            sym("store"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), sym("w")],
-                            0,
-                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 144]
-                        ],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 144, sym("w")],
-                        vec![sym("call-void"), "rt_acr_uring_queue_locked", sym("sb"), sym("w")]
-                    ]
-                ]
             ]
         ],
         vec![
@@ -3535,7 +3589,11 @@ fn xa_acr_reactor_uring_routines() -> Val {
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 112], 1],
+                            vec![
+                                sym("!="),
+                                vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("w")], 112], 1],
+                                0
+                            ],
                             vec![sym("call-void"), "rt_acr_uring_cancel_locked", sym("sb"), sym("w"), 0],
                             vec![
                                 sym("let"),
@@ -4827,7 +4885,7 @@ fn xa_acr_reactor_core_routines() -> Val {
             vec![sym("call-void"), "rt_w1s_chk_cap", 1],
             vec![
                 sym("let"),
-                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_w1s_now_ns"]]],
+                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
                 vec![
                     sym("if"),
                     vec![
@@ -5063,6 +5121,11 @@ fn xa_acr_reactor_core_routines() -> Val {
                         ],
                         0
                     ],
+                    vec![sym("ret"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("call"), "rt_acr_upb_pinned", sym("sp"), sym("fd")], 0],
                     vec![sym("ret"), 0]
                 ],
                 vec![
@@ -7280,7 +7343,11 @@ fn xa_acr_reactor_core_routines() -> Val {
                                             vec![sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
                                             vec![
                                                 sym("if"),
-                                                vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 1],
+                                                vec![
+                                                    sym("!="),
+                                                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 1],
+                                                    0
+                                                ],
                                                 vec![sym("call-void"), "rt_acr_uring_cancel_locked", sym("sp"), sym("cur"), -9],
                                                 vec![
                                                     sym("progn"),
@@ -7540,7 +7607,8 @@ fn xa_acr_reactor_core_routines() -> Val {
                                                                 vec![
                                                                     sym("and"),
                                                                     vec![sym("=="), sym("off"), 40],
-                                                                    vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 8], 0]
+                                                                    vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 8], 0],
+                                                                    vec![sym("=="), vec![sym("call"), "rt_acr_upb_pinned", sym("sh"), sym("fd")], 0]
                                                                 ],
                                                                 vec![
                                                                     sym("set!"),
@@ -7555,9 +7623,17 @@ fn xa_acr_reactor_core_routines() -> Val {
                                                             ]
                                                         ]
                                                     ],
-                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, sym("res")],
-                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wh2")],
-                                                    vec![sym("set!"), sym("wh2"), sym("cur")]
+                                                    vec![
+                                                        sym("if"),
+                                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 3],
+                                                        vec![sym("call-void"), "rt_acr_upb_cancel_locked", sym("sh"), sym("cur"), sym("res")],
+                                                        vec![
+                                                            sym("progn"),
+                                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 48, sym("res")],
+                                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 0, sym("wh2")],
+                                                            vec![sym("set!"), sym("wh2"), sym("cur")]
+                                                        ]
+                                                    ]
                                                 ]
                                             ],
                                             vec![sym("set!"), sym("cur"), sym("nxt")]
@@ -7676,7 +7752,11 @@ fn xa_acr_reactor_core_routines() -> Val {
                                     ],
                                     vec![
                                         sym("if"),
-                                        vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 1],
+                                        vec![
+                                            sym("!="),
+                                            vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 112], 1],
+                                            0
+                                        ],
                                         vec![sym("call-void"), "rt_acr_uring_cancel_locked", sym("sp"), sym("cur"), -9],
                                         vec![
                                             sym("progn"),
@@ -11854,6 +11934,7 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 0, sym("gen")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 16, 0],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 24, sym("kind")],
+                                        vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                         vec![
                                             sym("store-rel"),
                                             sym("i64"),
@@ -12251,6 +12332,7 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                                                         sym("ok"),
                                                         vec![
                                                             sym("progn"),
+                                                            vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("ep")],
                                                             vec![sym("set!"), sym("cfd"), vec![sym("-"), vec![sym("and"), sym("st2"), 131071], 1]],
                                                             vec![sym("set!"), sym("done"), 1]
                                                         ]
@@ -13220,6 +13302,17 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                     ],
                     vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("ret"), vec![None]]],
                     vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("u"),
+                                sym("val"),
+                                vec![sym("call"), "rt_acr_upb_write", sym("th"), sym("fd"), sym("data_str"), sym("tmo_ms")]
+                            ]
+                        ],
+                        vec![sym("if"), vec![sym("!="), vec![sym("val->i64"), sym("u")], -8], vec![sym("ret"), sym("u")]]
+                    ],
+                    vec![
                         sym("while"),
                         vec![sym("<"), sym("off"), sym("slen")],
                         vec![
@@ -13494,7 +13587,7 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                             vec![sym("=="), sym("op"), 5],
                             vec![
                                 sym("ret"),
-                                vec![sym("fix-word"), vec![sym("shl"), vec![sym("call"), "rt_acr_uring_test_stat", sym("a")], 3]]
+                                vec![sym("fix-word"), vec![sym("shl"), vec![sym("call"), "rt_acr_upb_test_stat", sym("a")], 3]]
                             ]
                         ],
                         vec![
@@ -14027,207 +14120,6 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                     vec![sym("set!"), sym("ok"), 0]
                 ],
                 vec![sym("ret"), vec![sym("if"), vec![sym("!="), sym("ok"), 0], sym("tot"), -1]]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_acr_tcp_splice_impl",
-            vec![
-                vec![sym("th"), sym("i64")],
-                vec![sym("fd"), sym("i64")],
-                vec![sym("sh"), sym("i64")],
-                vec![sym("sfd"), sym("i64")],
-                vec![sym("cnt"), sym("i64")],
-                vec![sym("tmo_ms"), sym("i64")]
-            ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("pfds"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 8]]],
-                    vec![sym("deadline"), sym("i64"), vec![sym("call"), "rt_acr_xfer_deadline", sym("tmo_ms")]],
-                    vec![sym("act"), sym("i64"), vec![sym("call"), "rt_acr_current_actor"]],
-                    vec![sym("prc"), sym("i64"), vec![sym("sys"), sym("pipe2"), sym("pfds"), 526336]]
-                ],
-                vec![sym("if"), vec![sym("<"), sym("prc"), 0], vec![sym("ret"), -1]],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("pr"),
-                            sym("i64"),
-                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pfds")], 0]]
-                        ],
-                        vec![
-                            sym("pw"),
-                            sym("i64"),
-                            vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("pfds")], 4]]
-                        ],
-                        vec![sym("tot"), sym("i64"), 0],
-                        vec![sym("since"), sym("i64"), 0],
-                        vec![sym("inpipe"), sym("i64"), 0],
-                        vec![sym("eof"), sym("i64"), 0],
-                        vec![sym("ok"), sym("i64"), 1]
-                    ],
-                    vec![
-                        sym("while"),
-                        vec![sym("!="), sym("ok"), 0],
-                        vec![
-                            sym("if"),
-                            vec![sym("=="), vec![sym("call"), "rt_acr_xfer_live", sym("act"), sym("deadline")], 0],
-                            vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
-                        ],
-                        vec![sym("if"), vec![sym(">="), sym("since"), 65536], vec![sym("set!"), sym("since"), 0]],
-                        vec![
-                            sym("if"),
-                            vec![sym("=="), sym("inpipe"), 0],
-                            vec![
-                                sym("progn"),
-                                vec![
-                                    sym("if"),
-                                    vec![
-                                        sym("or"),
-                                        vec![sym("!="), sym("eof"), 0],
-                                        vec![sym("and"), vec![sym(">="), sym("cnt"), 0], vec![sym(">="), sym("tot"), sym("cnt")]]
-                                    ],
-                                    vec![sym("break")]
-                                ],
-                                vec![
-                                    sym("let"),
-                                    vec![
-                                        vec![
-                                            sym("want"),
-                                            sym("i64"),
-                                            vec![
-                                                sym("if"),
-                                                vec![
-                                                    sym("or"),
-                                                    vec![sym("<"), sym("cnt"), 0],
-                                                    vec![sym(">"), vec![sym("-"), sym("cnt"), sym("tot")], 65536]
-                                                ],
-                                                65536,
-                                                vec![sym("-"), sym("cnt"), sym("tot")]
-                                            ]
-                                        ]
-                                    ],
-                                    vec![
-                                        sym("let"),
-                                        vec![
-                                            vec![
-                                                sym("rc"),
-                                                sym("i64"),
-                                                vec![sym("call"), "rt_acr_sys_splice", sym("sfd"), 0, sym("pw"), 0, sym("want"), 3]
-                                            ]
-                                        ],
-                                        vec![sym("if"), vec![sym("=="), sym("rc"), -4], vec![sym("continue")]],
-                                        vec![
-                                            sym("if"),
-                                            vec![sym("=="), sym("rc"), -11],
-                                            vec![
-                                                sym("progn"),
-                                                vec![
-                                                    sym("if"),
-                                                    vec![sym("=="), sym("tmo_ms"), 0],
-                                                    vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
-                                                ],
-                                                vec![
-                                                    sym("let-mv"),
-                                                    vec![vec![sym("wr"), sym("i64")], vec![sym("d2"), sym("i64")]],
-                                                    vec![
-                                                        sym("call"),
-                                                        "rt_acr_reactor_wait_op",
-                                                        sym("sfd"),
-                                                        1,
-                                                        sym("deadline"),
-                                                        sym("tmo_ms"),
-                                                        vec![sym("+"), sym("sh"), 1],
-                                                        vec![sym("+"), sym("th"), 1]
-                                                    ],
-                                                    vec![sym("set!"), sym("deadline"), sym("d2")],
-                                                    vec![sym("if"), vec![sym("<="), sym("wr"), 0], vec![sym("set!"), sym("ok"), 0]]
-                                                ],
-                                                vec![sym("continue")]
-                                            ]
-                                        ],
-                                        vec![
-                                            sym("if"),
-                                            vec![sym("=="), sym("rc"), 0],
-                                            vec![
-                                                sym("if"),
-                                                vec![
-                                                    sym("or"),
-                                                    vec![sym("=="), vec![sym("call"), "rt_acr_tcp_fd_live_p", sym("sh")], 0],
-                                                    vec![sym("=="), vec![sym("call"), "rt_acr_tcp_fd_live_p", sym("th")], 0]
-                                                ],
-                                                vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]],
-                                                vec![sym("progn"), vec![sym("set!"), sym("eof"), 1], vec![sym("continue")]]
-                                            ]
-                                        ],
-                                        vec![
-                                            sym("if"),
-                                            vec![sym("<"), sym("rc"), 0],
-                                            vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
-                                        ],
-                                        vec![sym("set!"), sym("inpipe"), sym("rc")]
-                                    ]
-                                ]
-                            ],
-                            vec![
-                                sym("let"),
-                                vec![
-                                    vec![
-                                        sym("rc"),
-                                        sym("i64"),
-                                        vec![sym("call"), "rt_acr_sys_splice", sym("pr"), 0, sym("fd"), 0, sym("inpipe"), 3]
-                                    ]
-                                ],
-                                vec![sym("if"), vec![sym("=="), sym("rc"), -4], vec![sym("continue")]],
-                                vec![
-                                    sym("if"),
-                                    vec![sym("=="), sym("rc"), -11],
-                                    vec![
-                                        sym("progn"),
-                                        vec![
-                                            sym("if"),
-                                            vec![sym("=="), sym("tmo_ms"), 0],
-                                            vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
-                                        ],
-                                        vec![
-                                            sym("let-mv"),
-                                            vec![vec![sym("wr"), sym("i64")], vec![sym("d2"), sym("i64")]],
-                                            vec![
-                                                sym("call"),
-                                                "rt_acr_reactor_wait_op",
-                                                sym("fd"),
-                                                4,
-                                                sym("deadline"),
-                                                sym("tmo_ms"),
-                                                vec![sym("+"), sym("th"), 1],
-                                                vec![sym("+"), sym("sh"), 1]
-                                            ],
-                                            vec![sym("set!"), sym("deadline"), sym("d2")],
-                                            vec![sym("if"), vec![sym("<="), sym("wr"), 0], vec![sym("set!"), sym("ok"), 0]]
-                                        ],
-                                        vec![sym("continue")]
-                                    ]
-                                ],
-                                vec![
-                                    sym("if"),
-                                    vec![sym("<="), sym("rc"), 0],
-                                    vec![sym("progn"), vec![sym("set!"), sym("ok"), 0], vec![sym("break")]]
-                                ],
-                                vec![sym("set!"), sym("inpipe"), vec![sym("-"), sym("inpipe"), sym("rc")]],
-                                vec![sym("set!"), sym("since"), vec![sym("+"), sym("since"), sym("rc")]],
-                                vec![sym("set!"), sym("tot"), vec![sym("+"), sym("tot"), sym("rc")]]
-                            ]
-                        ]
-                    ],
-                    vec![sym("sys-void"), sym("close"), sym("pr")],
-                    vec![sym("sys-void"), sym("close"), sym("pw")],
-                    vec![sym("ret"), vec![sym("if"), vec![sym("!="), sym("ok"), 0], sym("tot"), -1]]
-                ]
             ]
         ],
         vec![
@@ -21004,195 +20896,197 @@ pub fn xa_acr_reactor_forms() -> Val {
         xa_acr_reactor_tcp_read_routines(),
         xa_acr_reactor_v6_udp_routines(),
         xa_acr_reactor_node_data_forms(),
-        xa_acr_reactor_node_routines()
+        xa_acr_reactor_node_routines(),
+        xa_acr_upb_routines()
     ])
 }
 
 /// Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms.
 pub fn xa_acr_reactor_expected_sigs() -> Val {
-    vec![
-        vec!["rt_acr_uring_probe_multi", None, vec!["i64"]],
-        vec!["rt_acr_uring_choose_mode", None, vec!["i64"]],
-        vec!["rt_acr_uring_probe_mode", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_enable_locked", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_clear_queue", vec!["i64"], None],
-        vec!["rt_acr_uring_enqueue_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_submit_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_drain_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_close_sync", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_await_ack", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_local_p", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_kick", vec!["i64"], None],
-        vec!["rt_acr_reactor_evfd_drain", vec!["i64"], None],
-        vec!["rt_acr_uring_put_locked", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_pending", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_flush_locked", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_unwatch_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_forget_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_cancel_token_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_watch_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_refresh_locked", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_writer_left_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_migrate_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_retire", vec!["i64"], None],
-        vec!["rt_acr_uring_harvest_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_bridge_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_cq_ready", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_needs_enter", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_uring_wait", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_spin", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_peer_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_inline_poll", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_cache_edge_locked", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_dispose", vec!["i64"], None],
-        vec!["rt_acr_uring_open", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_init_shards", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_queue_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_cancel_locked", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_cancel_slot", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_cancel_done", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_sqe", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_uring_find_locked", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_token_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_expire_locked", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_reactor_dispatch_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
+    xa_append_fast(
+        xa_acr_upb_expected_sigs(),
         vec![
-            "rt_acr_uring_stage_locked",
-            vec!["i64", "i64", "i64", "i64", "i64"],
-            vec!["i64", "i64", "i64"]
-        ],
-        vec!["rt_acr_uring_fail", vec!["i64", "i64"], None],
-        vec!["rt_acr_uring_entry", vec!["i64"], None],
-        vec!["rt_acr_uring_shards", None, vec!["i64"]],
-        vec!["rt_acr_uring_test_stat", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_shard_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_default_shard", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_timeout_ns", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_publish_wait", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_fdsh_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_lock_home", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_rehome", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_lock_route", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_pack_ev", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_fdwt_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_heap_place", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_heap_up", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_heap_down", vec!["i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_heap_push", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_heap_remove", vec!["i64", "i64"], None],
-        vec!["rt_acr_reactor_poll_shard_ex", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_poll_shard", vec!["i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_steal_poll_peers", vec!["i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_peer_stalled", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_link_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_reactor_unlink_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_reactor_fd_iter", vec!["i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_reactor_rearm_or_del_locked", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_fdst_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_fd_et_locked", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wake_list", vec!["i64"], None],
-        vec!["rt_acr_reactor_del_fd", vec!["i64", "i64"], None],
-        vec!["rt_acr_reactor_cancel_where", vec!["i64", "i64", "i64"], None],
-        vec!["rt_acr_reactor_cancel_key", vec!["i64"], None],
-        vec!["rt_acr_reactor_cancel_key_fd", vec!["i64", "i64"], None],
-        vec!["rt_acr_reactor_cancel_actor", vec!["i64"], None],
-        vec!["rt_acr_reactor_expire", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_dispatch", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_entry", vec!["i64"], None],
-        vec!["rt_acr_reactor_ensure", None, None],
-        vec!["rt_acr_reactor_wait_fd_key", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_fd_dl", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_op", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_reactor_epoll_link_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_fd_tok", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_fd_rel", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_fdep_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_publish_stream", vec!["i64"], vec!["val"]],
-        vec!["rt_acr_tcp_fd_publish_kind", vec!["i64", "i64"], vec!["val"]],
-        vec!["rt_acr_reactor_wait_park", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_reactor_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_epoll_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_ux_lstat", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_unix_listen", vec!["val"], vec!["val"]],
-        vec!["rt_acr_unix_connect", vec!["val"], vec!["val"]],
-        vec!["rt_acr_unix_accept", vec!["val"], vec!["val"]],
-        vec!["rt_acr_ux_read_line_impl", vec!["val", "i64", "i64"], vec!["val"]],
-        vec!["rt_acr_unix_read_line", vec!["val"], vec!["val"]],
-        vec!["rt_acr_unix_read_line_bounded", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_ux_write_impl", vec!["val", "val", "i64"], vec!["val"]],
-        vec!["rt_acr_unix_write", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_unix_write_bounded", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_unix_close", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp_fd_lock_ptr", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_publish", vec!["i64"], vec!["val"]],
-        vec!["rt_acr_tcp_fd_slot_locked", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_live_p", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_get", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_take", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_fd_put", vec!["i64"], None],
-        vec!["rt_acr_net_wait_dl", vec!["i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_connect_wait", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_monotonic_ns", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp_listen_publish", vec!["i64", "i64"], vec!["val"]],
-        vec!["rt_acr_tcp_listen", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp_listen_reuseport", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp_accept", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_connect", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_read", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_read_stk", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_read_core", vec!["val", "val", "val", "i64"], vec!["val"]],
-        vec!["rt_acr_tcp_rbuf", None, vec!["i64"]],
-        vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_xfer_live", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_xfer_deadline", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_xfer", vec!["val", "val", "val", "i64"], vec!["val"]],
-        vec!["rt_acr_tcp_file_open", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_tcp_sendfile_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_tcp_splice_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_uring_probe", None, vec!["i64"]],
-        vec!["rt_acr_tcp_close", vec!["val"], vec!["val"]],
-        vec!["rt_acr_parse_ipv6", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_fmt_ipv4", vec!["i64"], vec!["val"]],
-        vec!["rt_acr_fmt_ipv6", vec!["i64"], vec!["val"]],
-        vec!["rt_acr_tcp6_listen", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp6_listen_reuseport", vec!["val"], vec!["val"]],
-        vec!["rt_acr_tcp6_connect", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_udp_bind", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_udp_send_to", vec!["val", "val", "val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_udp_recv_from", vec!["val", "val", "val"], vec!["val"]],
-        vec!["rt_acr_udp_close", vec!["val"], vec!["val"]],
-        vec!["rt_acr_node_backoff", vec!["i64"], None],
-        vec!["rt_acr_node_lock_peer", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_wait_dl", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_xfer", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
-        vec!["rt_acr_node_client_hs", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_node_dial", vec!["i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_peer_get", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_node_drop_fd_locked", vec!["i64", "i64"], None],
-        vec!["rt_acr_node_write_frame", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_send_remote", vec!["i64", "i64", "val"], vec!["val"]],
-        vec!["rt_acr_node_send_mon_req", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_read_exact_dl", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_ctrl_write_exact", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_ctrl_alloc", None, vec!["i64"]],
-        vec!["rt_acr_ctrl_free", vec!["i64"], None],
-        vec!["rt_acr_ctrl_worker_entry", vec!["i64"], None],
-        vec!["rt_acr_ctrl_ensure", None, None],
-        vec!["rt_acr_ctrl_submit", vec!["i64"], vec!["i64"]],
-        vec!["rt_acr_node_send_down_async", vec!["i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_node_send_demon_async", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
-        vec!["rt_acr_peer_watch_read_hdr", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_peer_watch_loop", vec!["i64"], None],
-        vec!["rt_acr_node_read_hdr", vec!["i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_node_conn_loop", vec!["i64"], None],
-        vec!["rt_acr_node_accept_loop", vec!["i64"], None],
-        vec!["rt_acr_node_listen", vec!["val", "val"], vec!["val"]],
-        vec!["rt_acr_node_connect", vec!["val", "val", "val"], vec!["val"]]
-    ]
+            vec!["rt_acr_uring_probe_multi", None, vec!["i64"]],
+            vec!["rt_acr_uring_choose_mode", None, vec!["i64"]],
+            vec!["rt_acr_uring_probe_mode", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_enable_locked", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_clear_queue", vec!["i64"], None],
+            vec!["rt_acr_uring_enqueue_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_submit_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_drain_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_close_sync", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_await_ack", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_local_p", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_kick", vec!["i64"], None],
+            vec!["rt_acr_reactor_evfd_drain", vec!["i64"], None],
+            vec!["rt_acr_uring_put_locked", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_pending", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_flush_locked", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_unwatch_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_forget_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_cancel_token_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_watch_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_refresh_locked", vec!["i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_writer_left_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_migrate_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_retire", vec!["i64"], None],
+            vec!["rt_acr_uring_harvest_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_bridge_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_cq_ready", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_needs_enter", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_uring_wait", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_spin", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_peer_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_inline_poll", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_cache_edge_locked", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_open", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_init_shards", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_queue_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_cancel_locked", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_cancel_slot", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_cancel_done", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_sqe", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_uring_find_locked", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_token_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_expire_locked", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_reactor_dispatch_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
+            vec![
+                "rt_acr_uring_stage_locked",
+                vec!["i64", "i64", "i64", "i64", "i64"],
+                vec!["i64", "i64", "i64"]
+            ],
+            vec!["rt_acr_uring_fail", vec!["i64", "i64"], None],
+            vec!["rt_acr_uring_entry", vec!["i64"], None],
+            vec!["rt_acr_uring_shards", None, vec!["i64"]],
+            vec!["rt_acr_uring_test_stat", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_shard_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_default_shard", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_timeout_ns", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_publish_wait", vec!["i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_fdsh_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_lock_home", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_rehome", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_lock_route", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_pack_ev", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_fdwt_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_heap_place", vec!["i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_heap_up", vec!["i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_heap_down", vec!["i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_heap_push", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_heap_remove", vec!["i64", "i64"], None],
+            vec!["rt_acr_reactor_poll_shard_ex", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_poll_shard", vec!["i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_steal_poll_peers", vec!["i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_peer_stalled", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_link_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_reactor_unlink_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_reactor_fd_iter", vec!["i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_reactor_rearm_or_del_locked", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_fdst_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_fd_et_locked", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wake_list", vec!["i64"], None],
+            vec!["rt_acr_reactor_del_fd", vec!["i64", "i64"], None],
+            vec!["rt_acr_reactor_cancel_where", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_reactor_cancel_key", vec!["i64"], None],
+            vec!["rt_acr_reactor_cancel_key_fd", vec!["i64", "i64"], None],
+            vec!["rt_acr_reactor_cancel_actor", vec!["i64"], None],
+            vec!["rt_acr_reactor_expire", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_dispatch", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_entry", vec!["i64"], None],
+            vec!["rt_acr_reactor_ensure", None, None],
+            vec!["rt_acr_reactor_wait_fd_key", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_fd_dl", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_op", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_reactor_epoll_link_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_fd_tok", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_fd_rel", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_fdep_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_publish_stream", vec!["i64"], vec!["val"]],
+            vec!["rt_acr_tcp_fd_publish_kind", vec!["i64", "i64"], vec!["val"]],
+            vec!["rt_acr_reactor_wait_park", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_reactor_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_epoll_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_ux_lstat", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_unix_listen", vec!["val"], vec!["val"]],
+            vec!["rt_acr_unix_connect", vec!["val"], vec!["val"]],
+            vec!["rt_acr_unix_accept", vec!["val"], vec!["val"]],
+            vec!["rt_acr_ux_read_line_impl", vec!["val", "i64", "i64"], vec!["val"]],
+            vec!["rt_acr_unix_read_line", vec!["val"], vec!["val"]],
+            vec!["rt_acr_unix_read_line_bounded", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_ux_write_impl", vec!["val", "val", "i64"], vec!["val"]],
+            vec!["rt_acr_unix_write", vec!["val", "val"], vec!["val"]],
+            vec!["rt_acr_unix_write_bounded", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_unix_close", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp_fd_lock_ptr", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_publish", vec!["i64"], vec!["val"]],
+            vec!["rt_acr_tcp_fd_slot_locked", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_live_p", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_get", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_take", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_fd_put", vec!["i64"], None],
+            vec!["rt_acr_net_wait_dl", vec!["i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_connect_wait", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_monotonic_ns", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp_listen_publish", vec!["i64", "i64"], vec!["val"]],
+            vec!["rt_acr_tcp_listen", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp_listen_reuseport", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp_accept", vec!["val", "val"], vec!["val"]],
+            vec!["rt_acr_tcp_connect", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_tcp_read", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_tcp_read_stk", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_tcp_read_core", vec!["val", "val", "val", "i64"], vec!["val"]],
+            vec!["rt_acr_tcp_rbuf", None, vec!["i64"]],
+            vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_xfer_live", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_xfer_deadline", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_tcp_xfer", vec!["val", "val", "val", "i64"], vec!["val"]],
+            vec!["rt_acr_tcp_file_open", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_tcp_sendfile_impl", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_uring_probe", None, vec!["i64"]],
+            vec!["rt_acr_tcp_close", vec!["val"], vec!["val"]],
+            vec!["rt_acr_parse_ipv6", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_fmt_ipv4", vec!["i64"], vec!["val"]],
+            vec!["rt_acr_fmt_ipv6", vec!["i64"], vec!["val"]],
+            vec!["rt_acr_tcp6_listen", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp6_listen_reuseport", vec!["val"], vec!["val"]],
+            vec!["rt_acr_tcp6_connect", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_udp_bind", vec!["val", "val"], vec!["val"]],
+            vec!["rt_acr_udp_send_to", vec!["val", "val", "val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_udp_recv_from", vec!["val", "val", "val"], vec!["val"]],
+            vec!["rt_acr_udp_close", vec!["val"], vec!["val"]],
+            vec!["rt_acr_node_backoff", vec!["i64"], None],
+            vec!["rt_acr_node_lock_peer", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_wait_dl", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_xfer", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
+            vec!["rt_acr_node_client_hs", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_node_dial", vec!["i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_peer_get", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_node_drop_fd_locked", vec!["i64", "i64"], None],
+            vec!["rt_acr_node_write_frame", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_send_remote", vec!["i64", "i64", "val"], vec!["val"]],
+            vec!["rt_acr_node_send_mon_req", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_read_exact_dl", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_ctrl_write_exact", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_ctrl_alloc", None, vec!["i64"]],
+            vec!["rt_acr_ctrl_free", vec!["i64"], None],
+            vec!["rt_acr_ctrl_worker_entry", vec!["i64"], None],
+            vec!["rt_acr_ctrl_ensure", None, None],
+            vec!["rt_acr_ctrl_submit", vec!["i64"], vec!["i64"]],
+            vec!["rt_acr_node_send_down_async", vec!["i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_node_send_demon_async", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
+            vec!["rt_acr_peer_watch_read_hdr", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_peer_watch_loop", vec!["i64"], None],
+            vec!["rt_acr_node_read_hdr", vec!["i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_node_conn_loop", vec!["i64"], None],
+            vec!["rt_acr_node_accept_loop", vec!["i64"], None],
+            vec!["rt_acr_node_listen", vec!["val", "val"], vec!["val"]],
+            vec!["rt_acr_node_connect", vec!["val", "val", "val"], vec!["val"]]
+        ]
+    )
 }
 
 /// Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings.
@@ -21308,13 +21202,14 @@ fn xa_acr_reactor_rt_dep_sigs(sigs: Val) -> Val {
     let __th_20 = xa_sb_put("rt_w2p_tcl_reserve", vec!["i64"], __th_19);
     let __th_21 = xa_sb_put("rt_w2p_cpend_claim", vec!["i64"], __th_20);
     let __th_22 = xa_sb_put("rt_acr_parse_env_u64", vec!["i64"], __th_21);
-    let __th_23 = xa_sb_put("rt_acr_parse_sim_seed", vec!["i64"], __th_22);
-    let __th_24 = xa_sb_put("rt_acr_claim_worker_wake_ex", vec!["i64"], __th_23);
-    let __th_25 = xa_sb_put("rt_acr_signal_worker", None, __th_24);
-    let __th_26 = xa_sb_put("rt_acr_signal_sleeping_peer", None, __th_25);
-    let __th_27 = xa_sb_put("rt_acr_wake_batch_on_worker", vec!["i64"], __th_26);
-    let __th_28 = xa_sb_put("rt_acr_dio_stat_fd", vec!["i64"], __th_27);
-    xa_sb_put("rt_acr_dio_detach_cstr", vec!["i64", "i64"], __th_28)
+    let __th_23 = xa_sb_put("rt_acr_now_ns", vec!["i64"], __th_22);
+    let __th_24 = xa_sb_put("rt_acr_parse_sim_seed", vec!["i64"], __th_23);
+    let __th_25 = xa_sb_put("rt_acr_claim_worker_wake_ex", vec!["i64"], __th_24);
+    let __th_26 = xa_sb_put("rt_acr_signal_worker", None, __th_25);
+    let __th_27 = xa_sb_put("rt_acr_signal_sleeping_peer", None, __th_26);
+    let __th_28 = xa_sb_put("rt_acr_wake_batch_on_worker", vec!["i64"], __th_27);
+    let __th_29 = xa_sb_put("rt_acr_dio_stat_fd", vec!["i64"], __th_28);
+    xa_sb_put("rt_acr_dio_detach_cstr", vec!["i64", "i64"], __th_29)
 }
 
 /// Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,

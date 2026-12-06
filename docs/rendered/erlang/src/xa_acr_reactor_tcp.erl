@@ -86,6 +86,11 @@ xa_acr_reactor_tcp_read_routines() ->
                             [progn, ['call-void', "rt_acr_tcp_fd_put", th], [ret, [data, "acr_d_reactor_empty"]]]
                         ],
                         [
+                            'let',
+                            [[u, val, [call, "rt_acr_upb_read", th, fd, max_b, tmo_ms]]],
+                            ['if', ['!=', ['val->i64', u], 0], [ret, u]]
+                        ],
+                        [
                             'let*',
                             [
                                 [buf, i64, 0],

@@ -11,6 +11,10 @@
 ;;;     an --acr --lib host thread) runs it on a 4 KiB buffer in its own frame
 ;;;     (rt_acr_tcp_read_stk). No actor keeps a receive buffer resident while it
 ;;;     is parked, and reads up to 64 KiB on workers map nothing.
+;;;   - rt_acr_tcp_read_core first offers the read to rt_acr_upb_read
+;;;     (src/xa_acr_uring_pbuf.aln), which serves it from a multishot RECV stash or
+;;;     a retired ring's spill on io_uring completion rings and otherwise falls
+;;;     through to the receive loop with the handle reference still held.
 ;;;   - The lazily reserved regions (acr_tcp_rbufs) are released by
 ;;;     rt_acr_lib_free_reactor when an --acr --lib library shuts down.
 ;;; ============================================================================
@@ -65,6 +69,7 @@
             (if (< fd 0) (ret (nil)))
             (if (== max_b 0)
               (progn (call-void "rt_acr_tcp_fd_put" th) (ret (data "acr_d_reactor_empty"))))
+            (let ((u val (call "rt_acr_upb_read" th fd max_b tmo_ms))) (if (!= (val->i64 u) 0) (ret u)))
             (let* ((buf i64 0)
                    (mcap i64 0)
                    (deadline i64 -1)
