@@ -1265,6 +1265,7 @@ xa_acr_lib_free_routines() ->
                     [[tab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]]],
                     ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
                 ],
+                ['call-void', "rt_acr_msg_pool_drain"],
                 [tailcall, "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -1311,6 +1312,7 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_ptr"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_msg_cap"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 0],

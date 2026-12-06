@@ -685,10 +685,13 @@
                       (record-skip t113 "t_r16_acr_madvise_inward [aarch64 no binfmt_misc]: build/alien CLI not found")))
               (t115 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-nobinfmt t114 acr-comp alien-cli qemu "t_r28_acr_idle_reclaim" 180 verbose)
-                      (record-skip t114 "t_r28_acr_idle_reclaim [aarch64 no binfmt_misc]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t115 0))
-                     " FAIL=" (str (at t115 1)) " SKIP=" (str (at t115 2)) " ==="))
-         (if (fx= (at t115 1) 0) 0 1))))))
+                      (record-skip t114 "t_r28_acr_idle_reclaim [aarch64 no binfmt_misc]: build/alien CLI not found")))
+              (t116 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t115 acr-comp alien-cli qemu "t_w9d_cblk_msg_leak" "4" 180 verbose)
+                      (record-skip t115 "t_w9d_cblk_msg_leak [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t116 0))
+                     " FAIL=" (str (at t116 1)) " SKIP=" (str (at t116 2)) " ==="))
+         (if (fx= (at t116 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
