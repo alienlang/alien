@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 73 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -452,7 +452,7 @@ def xa_macho_decode_pcrel(w, pos):
     if (al_num_eq(op6, 335544320) or al_num_eq(op6, 2483027968)):
         tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))))
         return cons(sym("b26"), cons(tgt, al_bool(al_num_eq(op6, 2483027968))))
-    elif (al_num_eq((w & 4278190096), 1409286144) or
+    elif (al_num_eq((w & 4278190080), 1409286144) or
         al_num_eq((w & 2113929216), 872415232) or
         al_num_eq((w & 989855744), 402653184)):
         return cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4)))))
@@ -550,10 +550,25 @@ def xa_macho_resolve_b26(b26s, roots, c2r, off_sym, patches_acc, rels_acc):
             w0 = (2483027968 if al_truthy(is_bl) else 335544320)
             return xa_macho_resolve_b26(tail(b26s), r1, c2r, off_sym, cons(cons(pos, w0), patches_acc), cons(cons(pos, xa_macho_reloc_word1(sidx, 1, 2, 1, 2)), rels_acc))
 
+# Return true if any text-section symbol definition has a non-4-byte-aligned offset.
+def xa_macho_has_unaligned_text_p(defs):
+    if (defs is None):
+        return None
+    elif (al_eq(xa_obj_sym_sec(head(defs)), sym("text")) and
+        (not al_num_eq((xa_obj_sym_off(head(defs)) & 3), 0))):
+        return True
+    else:
+        return xa_macho_has_unaligned_text_p(tail(defs))
+
 # Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+# Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 def xa_macho_analyze_text(text_str, text_sz, locals, globals, trelocs):
     if (text_sz <= 0):
         return [None, {}, {}, None]
+    elif ((not al_num_eq((text_sz & 3), 0)) or
+        al_truthy(xa_macho_has_unaligned_text_p(locals)) or
+        al_truthy(xa_macho_has_unaligned_text_p(globals))):
+        return [[0], map_put({}, 0, True), {}, None]
     else:
         c0 = xa_macho_collect_text_cands(locals, text_sz, xa_macho_collect_text_cands(globals, text_sz, [0]))
         cands = xa_macho_sort_ints_asc(c0)

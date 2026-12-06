@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -652,7 +652,7 @@ func xaMachoDecodePcrel(w any, pos any) any {
 	if ((op6 == 335544320) || (op6 == 2483027968)) {
 		tgt := alWrap((pos + alWrap((xaMachoSext((w & 67108863), 33554432, 67108864) * 4))))
 		return alCons(alSym("b26"), alCons(tgt, (op6 == 2483027968)))
-	} else if (((w & 4278190096) == 1409286144) ||
+	} else if (((w & 4278190080) == 1409286144) ||
 		((w & 2113929216) == 872415232) ||
 		((w & 989855744) == 402653184)) {
 		return alCons(alSym("fix"), alWrap((pos + alWrap((xaMachoSext((alShr(w, 5) & 524287), 262144, 524288) * 4)))))
@@ -863,10 +863,26 @@ func xaMachoResolveB26(b26s any, roots any, c2r any, offSym any, patchesAcc any,
 	}
 }
 
+// Return true if any text-section symbol definition has a non-4-byte-aligned offset.
+func xaMachoHasUnalignedTextP(defs any) any {
+	if (defs == nil) {
+		return nil
+	} else if (alEq(xaObjSymSec(alHead(defs)), alSym("text")) && (!((xaObjSymOff(alHead(defs)) & 3) == 0))) {
+		return true
+	} else {
+		return xaMachoHasUnalignedTextP(alTail(defs))
+	}
+}
+
 // Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 func xaMachoAnalyzeText(textStr any, textSz any, locals any, globals any, trelocs any) any {
 	if (textSz <= 0) {
 		return []any{nil, map[any]any{}, map[any]any{}, nil}
+	} else if ((!((textSz & 3) == 0)) ||
+		alTruthy(xaMachoHasUnalignedTextP(locals)) ||
+		alTruthy(xaMachoHasUnalignedTextP(globals))) {
+		return []any{[]any{0}, alPut(map[any]any{}, 0, true), map[any]any{}, nil}
 	} else {
 		c0 := xaMachoCollectTextCands(locals, textSz, xaMachoCollectTextCands(globals, textSz, []any{0}))
 		cands := xaMachoSortIntsAsc(c0)
