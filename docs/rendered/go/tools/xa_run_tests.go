@@ -2860,6 +2860,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/vision/run.aln",
 		"bench/pathfind/driver.aln",
 		"bench/pathfind/run.aln",
+		"bench/cas/run.aln",
+		"bench/cas/bench_cas.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3066,6 +3068,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_vision_oracle_test.aln",
 		"tests/exp_pathfind_test.aln",
 		"tests/exp_pathfind_hostile_test.aln",
+		"tests/exp_cas_test.aln",
+		"tests/exp_cas_hostile_test.aln",
+		"tests/exp_cas_oracle_test.aln",
+		"tests/exp_cas_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3911,6 +3917,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-pathfind-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pathfind"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-cas-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cas"}),
 			envS,
 			wd,
 			nil,

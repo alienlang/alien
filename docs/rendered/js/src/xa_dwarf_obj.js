@@ -680,7 +680,7 @@ function xaDwoAddChecked(b, hs, dbg, a64) {
     xaDwLamOwners(xaDwoSymNames(syms, null), new Map()),
     al_at(sc, 0n),
     al_at(sc, 1n),
-    xaDwScanRtSources(rsrcs, 1n, new Map()),
+    xaDwScanRtSources(rsrcs, 1n, new Map(), a64),
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), al_len(text), ctx, null), al_at(sc, 2n));
