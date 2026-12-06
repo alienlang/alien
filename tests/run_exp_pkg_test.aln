@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|gif|automata] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -198,6 +198,13 @@
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen).
 ;;;   automata  strict pure suffix array, FM-index, Aho-Corasick, and trie/Levenshtein oracles across
 ;;;         all modes and AArch64; 50,000 wire mutation trials at -O2 and GC64K.
+;;;   raft     exp.raft, exp.raft_log and exp.raft_sim pure Sans-IO Raft consensus engine and deterministic chaos
+;;;         simulator: zero-caps strict compile checks of every lib/exp/raft*.aln module, the Figure-8, Pre-Vote,
+;;;         InstallSnapshot, ReadIndex, membership-change, TimeoutNow and 2,048-run Jepsen chaos campaign suite
+;;;         (--strict-types --caps none, golden digest pinning every mode and AArch64 -O2 under qemu-aarch64), the
+;;;         hostile wire/state fuzz suite (--caps io,fs-ro,try: crafted frames plus 80,000 mutants across all modes
+;;;         and 20,000 mutants on AArch64 -O2 under qemu-aarch64, 0 raises, < 50 ms each, bounded RSS), and the
+;;;         bench/raft C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2801,8 +2808,9 @@
          (t66 (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65))
          (t67 (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66))
          (t68 (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67) t67))
-         (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68)))
-    (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69) t69)))
+         (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68))
+         (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69) t69)))
+    (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -2999,13 +3007,58 @@
             nil "ALL_TESTS_PASSED" t1)
           t1)))))
 
+;; Section raft: zero-caps strict compile checks of all three raft modules, the pure unit/Figure-8/2,048-run Jepsen
+;; chaos suite across all modes and AArch64, the 80,000-mutant hostile wire/state suite across all modes plus 20,000
+;; mutants on AArch64, and the bench/raft C baseline under ASan/LSan/UBSan.
+(def run-raft ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-pdf-compiles repo-dir alien tmp-dir (list "raft_log" "raft" "raft_sim"))
+    (run-modes repo-dir alien "exp_raft Figure-8 + 2,048 Jepsen chaos runs --strict-types --caps none" "tests/exp_raft_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_raft" "tests/exp_raft_test.aln")
+    (run-modes repo-dir alien "exp_raft_hostile crafted + 80,000 wire/state mutants (no raise, < 50 ms)" "tests/exp_raft_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-raft-hostile-a64 repo-dir alien tmp-dir)
+    (run-raft-c-sanitizer repo-dir tmp-dir)))
+
+;; Runs the bench/raft C baseline under ASan, LSan and UBSan; [SKIP] when no compiler links a sanitizer build.
+(def run-raft-c-sanitizer ((repo-dir str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC") (sh/which "clang.par")
+                                (sh/which "clang") (sh/which "cc") (sh/which "gcc")) tmp-dir)))
+    (if (null cc)
+      (progn (print "[SKIP] bench/raft C baseline under ASan/LSan/UBSan: no compiler links -fsanitize=address,undefined") tally)
+      (let* ((bin (sh/path-join tmp-dir "raft_c_san"))
+             (env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1"))))
+        (->> tally
+          (run-marker-check repo-dir
+            "bench/raft C baseline build with -fsanitize=address,undefined"
+            (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fsanitize=address,undefined"
+                  "-fno-sanitize-recover=undefined" "-o" bin "bench/raft/raft_c.c")
+            nil nil)
+          (run-marker-check repo-dir "bench/raft C baseline 100k commit under ASan/LSan/UBSan"
+            (list bin "commit100k" "100000" "1") env
+            "log_sha256=b033871bd1c7a5026865c4d455472148e96905da6ef08896455e18ec01bed03c"))))))
+
+;; Runs the raft hostile wire/state suite on aarch64-linux -O2 under qemu-aarch64 with 20,000 mutants.
+(def run-raft-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_raft_hostile_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_raft_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_raft_hostile build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+                        "--file" "tests/exp_raft_hostile_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_raft_hostile 20,000 mutants aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "main" "--" "20000") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
   (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata"))
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3077,7 +3130,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

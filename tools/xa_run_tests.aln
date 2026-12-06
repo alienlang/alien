@@ -1752,7 +1752,8 @@
                          "bench/search/hnsw_alien.aln"
                          "bench/raster/scene.aln" "bench/raster/run.aln"
                          "bench/gif_webp/run.aln"
-                         "bench/gif_webp/alien_arm.aln"))
+                         "bench/gif_webp/alien_arm.aln"
+                         "bench/raft/run.aln" "bench/raft/driver.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1816,7 +1817,8 @@
                         "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln"
                         "tests/exp_x509_regress_test.aln"
                         "tests/exp_gif_webp_test.aln" "tests/exp_gif_webp_hostile_test.aln"
-                        "tests/exp_gif_oracle_test.aln")))
+                        "tests/exp_gif_oracle_test.aln"
+                        "tests/exp_raft_test.aln" "tests/exp_raft_hostile_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -2015,7 +2017,8 @@
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
-    (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)))
+    (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
+    (xrt-cmd-job "exp-raft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raft")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
