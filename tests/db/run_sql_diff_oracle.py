@@ -3,7 +3,7 @@
 
 Seeds the exact same multi-table schema (users, orders, items) into Python's
 built-in sqlite3 engine, invokes tests/db/sql_diff_oracle_test.aln --run dump_oracle,
-and compares all 270 randomized SQL query results row-for-row against SQLite3.
+and compares all 600 SQL query results row-for-row against SQLite3.
 """
 
 import os
@@ -172,8 +172,8 @@ def main() -> int:
     print(f"Running AlienDB vs SQLite3 ({sqlite3.sqlite_version}) differential oracle...")
     stdout = run_aliendb_dump(repo_root)
     queries = parse_dump(stdout)
-    if len(queries) < 250:
-        print(f"[FAIL] expected >= 250 queries from dump_oracle, got {len(queries)}")
+    if len(queries) < 600:
+        print(f"[FAIL] expected >= 600 queries from dump_oracle, got {len(queries)}")
         return 1
 
     conn = seed_sqlite()
