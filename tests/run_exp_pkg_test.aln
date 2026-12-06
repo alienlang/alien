@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone] ...
 ;;;   (default: all)
+;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
@@ -2628,46 +2629,99 @@
     (run-modes repo-dir alien "exp_geom3d 51,200 malformed inputs" "tests/exp_geom3d_edge_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (list (quote o2) (quote o2gc)))))
 
-;; Runs a compiled pure ANN oracle binary under a deadline and hashes its stdout transcript.
-(def- ann-hash ((repo-dir str) (argv (list str))) -> str !exec
+;; Runs a compiled pure numerical oracle binary under a deadline and hashes its stdout transcript.
+(def- oracle-hash ((repo-dir str) (argv (list str))) -> str !exec
   (let ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "180") argv) "")))
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ALL_TESTS_PASSED"))
       (let ((h (sh/exec-cmd (list "sha256sum") (at r 1))))
         (if (fx= (at h 0) 0) (s/trim (at h 1)) ""))
       "")))
 
-;; Compiles tests/exp_ann_test.aln with strict zero-capability flags into bin.
-(def- ann-build ((repo-dir str) (alien str) (flags (list str)) (bin str)) -> bool !exec
+;; Compiles a named numerical oracle with strict zero-capability flags into bin.
+(def- oracle-build ((repo-dir str) (alien str) (suite str) (flags (list str)) (bin str)) -> bool !exec
   (let ((r (sh/exec-in-dir repo-dir nil (append (cons alien flags)
-             (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_ann_test.aln" "--bin" bin)) "")))
+             (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" (cat "tests/" suite "_test.aln") "--bin" bin)) "")))
     (fx= (at r 0) 0)))
 
 ;; Verifies exact SHA-256 parity across -O1, -O2, -O2 GC64K, and AArch64 -O2 under qemu-aarch64.
-(def- ann-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- oracle-parity ((repo-dir str) (alien str) (tmp-dir str) (suite str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (cond
-    ((null (sh/which "sha256sum")) (progn (print "[SKIP] exp_ann SHA-256 parity: sha256sum not found") tally))
-    ((null (sh/which "timeout")) (progn (print "[SKIP] exp_ann SHA-256 parity: timeout not found") tally))
+    ((null (sh/which "sha256sum")) (progn (print (cat "[SKIP] " suite " SHA-256 parity: sha256sum not found")) tally))
+    ((null (sh/which "timeout")) (progn (print (cat "[SKIP] " suite " SHA-256 parity: timeout not found")) tally))
     (t
-     (let* ((o1 (sh/path-join tmp-dir "ann_o1"))
-            (o2 (sh/path-join tmp-dir "ann_o2"))
-            (arm (sh/path-join tmp-dir "ann_a64"))
+     (let* ((o1 (sh/path-join tmp-dir (cat suite "_o1")))
+            (o2 (sh/path-join tmp-dir (cat suite "_o2")))
+            (arm (sh/path-join tmp-dir (cat suite "_a64")))
             (qemu (sh/find-qemu-aarch64))
-            (d1 (if (ann-build repo-dir alien (list "-O1") o1)
-                  (ann-hash repo-dir (list o1 "--call" "main")) ""))
-            (built (ann-build repo-dir alien (list "-O2") o2))
-            (d2 (if built (ann-hash repo-dir (list o2 "--call" "main")) ""))
-            (dg (if built (ann-hash repo-dir (list o2 "--gc-size" "65536" "--call" "main")) ""))
+            (d1 (if (oracle-build repo-dir alien suite (list "-O1") o1)
+                  (oracle-hash repo-dir (list o1 "--call" "main")) ""))
+            (built (oracle-build repo-dir alien suite (list "-O2") o2))
+            (d2 (if built (oracle-hash repo-dir (list o2 "--call" "main")) ""))
+            (dg (if built (oracle-hash repo-dir (list o2 "--gc-size" "65536" "--call" "main")) ""))
             (da
               (cond
                 ((null qemu) d1)
-                ((ann-build repo-dir alien (list "-O2" "--target" "aarch64-linux") arm)
-                 (ann-hash repo-dir (list qemu arm "--call" "main")))
+                ((oracle-build repo-dir alien suite (list "-O2" "--target" "aarch64-linux") arm)
+                 (oracle-hash repo-dir (list qemu arm "--call" "main")))
                 (t ""))))
-       (if (null qemu) (print "[SKIP] exp_ann SHA-256 AArch64: qemu-aarch64 not found") nil)
+       (if (null qemu) (print (cat "[SKIP] " suite " SHA-256 AArch64: qemu-aarch64 not found")) nil)
        (if (and (not (equal d1 "")) (equal d1 d2) (equal d1 dg) (equal d1 da))
-         (progn (print (cat "[PASS] exp_ann SHA-256 parity " d1)) (cons (fx+ (car tally) 1) (cdr tally)))
-         (progn (print (cat "[FAIL] exp_ann SHA-256 parity: " d1 " | " d2 " | " dg " | " da))
+         (progn (print (cat "[PASS] " suite " SHA-256 parity " d1)) (cons (fx+ (car tally) 1) (cdr tally)))
+         (progn (print (cat "[FAIL] " suite " SHA-256 parity: " d1 " | " d2 " | " dg " | " da))
            (cons (car tally) (fx+ (cdr tally) 1))))))))
+
+;; Runs bounded malformed-input trials with a deadline, heap cap and optional peak RSS gate.
+(def- cone-edge-bounds ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "cone-edge")) (timer (sh/find-gnu-time))
+         (marker "CONE_EDGE_OK 51200_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED") (rss (not (null timer)))
+         (limits (mem-limits 16777216 1073741824 (if rss 65536 0)))
+         (cmd (if rss (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin))))
+    (if (not rss) (print "[SKIP] exp_cone edge peak RSS: GNU time not found") nil)
+    (if (oracle-build repo-dir alien "exp_cone_edge" (list "-O2") bin)
+      (->> tally
+        (run-peak-live-case cmd "exp_cone edge bounds -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_cone edge bounds -O2 GC64K" "main" marker limits))
+      (progn (print "[FAIL] exp_cone edge bounds -O2 build") (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Runs the allocation oracle on AArch64 using a fresh process and the same budget as native.
+(def- cone-ldl-a64 ((repo-dir str) (alien str) (dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join dir "cone_ldl_a64")))
+    (cond
+      ((null qemu) (progn (print "[SKIP] exp_cone LDL allocation AArch64: qemu-aarch64 not found") tally))
+      ((oracle-build repo-dir alien "exp_cone_review" (list "-O2" "--target" "aarch64-linux") bin)
+       ;; The AArch64 runtime exposes cumulative ALLOC_BYTES, not the x86 peak-live counter.
+       (let* ((res (sh/exec-timeout 120 nil (list qemu bin "--gc-stats" "--call" "ldl-400") ""))
+              (out (cat (at res 1) (at res 2))) (n (stat-figure out "ALLOC_BYTES=")))
+         (if (and (fx= (at res 0) 0) (s/contains out "CONE_LDL_400_OK") (fx> n 0) (fx<= n 16777216))
+           (progn (print (cat "[PASS] exp_cone LDL allocation AArch64: ALLOC_BYTES=" (str n)))
+             (cons (fx+ (car tally) 1) (cdr tally)))
+           (progn (print (cat "[FAIL] exp_cone LDL allocation AArch64: " out))
+             (cons (car tally) (fx+ (cdr tally) 1))))))
+      (t (progn (print "[FAIL] exp_cone LDL allocation AArch64 build") (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Exercises scale-sensitive certificates and guards against a dense matrix copy per pivot.
+(def- cone-review-gates ((repo-dir str) (alien str) (dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((file "tests/exp_cone_review_test.aln") (strict (list "--strict-types" "--caps" "none"))
+        (mark "CONE_REVIEW_REGRESSIONS_OK ALL_TESTS_PASSED"))
+    (->> tally
+      (run-modes repo-dir alien "exp_cone scale/border review regressions" file strict mark (all-modes))
+      (run-a64-cases repo-dir alien dir "exp_cone_review" file (list "main") mark)
+      (run-peak-live-cases-rt repo-dir alien dir "exp_cone LDL allocation" file strict (list "ldl-400")
+        "CONE_LDL_400_OK" (mem-limits 16777216 16777216 0) (all-modes))
+      (cone-ldl-a64 repo-dir alien dir))))
+
+;; Runs strict dense cone compiles, original-coordinate certificates, and hostile shape/control cases.
+(def- run-cone ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "cone_linalg" "cone_socp" "cone"))
+    (run-modes repo-dir alien "exp_cone analytical LP/QP/SOCP and certificate oracles" "tests/exp_cone_test.aln"
+      (list "--strict-types" "--caps" "none") "CONE_ORACLES_OK" (all-modes))
+    (oracle-parity repo-dir alien tmp-dir "exp_cone")
+    (run-modes repo-dir alien "exp_cone 51,200 hostile/wide-integer trials" "tests/exp_cone_edge_test.aln"
+      (list "--strict-types" "--caps" "none") "CONE_EDGE_OK 51200_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))
+    (cone-edge-bounds repo-dir alien tmp-dir)
+    (cone-review-gates repo-dir alien tmp-dir)))
 
 ;; Section ann: zero-caps strict compiles of exp.{ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, and 60,000 hostile fuzz trials.
 (def- run-ann ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -2688,7 +2742,7 @@
       "not exported")
     (run-modes repo-dir alien "exp_ann exact, HNSW, PQ, IVF-PQ, H3/M4 conditioning oracles" "tests/exp_ann_test.aln"
       (list "--strict-types" "--caps" "none") "ANN_ORACLES_OK" (all-modes))
-    (ann-parity repo-dir alien tmp-dir)
+    (oracle-parity repo-dir alien tmp-dir "exp_ann")
     (run-modes repo-dir alien "exp_ann H2/M5 regressions & 60,000 hostile/wide-int fuzz trials" "tests/exp_ann_edge_test.aln"
       (list "--strict-types" "--caps" "none") "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))))
 
@@ -4328,10 +4382,9 @@
          (t57del (if (or all-p (equal section "delaunay")) (run-delaunay repo-dir alien tmp-dir t57b) t57b))
          (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57del) t57del))
          (t57ddg (if (or all-p (equal section "ddg")) (run-ddg repo-dir alien tmp-dir t57c) t57c))
-         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57ddg) t57ddg))
-
-         (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57c) t57c))
-         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57d) t57d))
+         (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57ddg) t57ddg))
+         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57cone) t57cone))
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir t58) t58))
          (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58a) t58a))
          (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58b) t58b))
@@ -4686,6 +4739,9 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "physics3d" "timeseries"
+
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam"))
 
 ;; True iff every section argument in xs is a recognized section name.
@@ -4758,7 +4814,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
