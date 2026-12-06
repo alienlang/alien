@@ -350,7 +350,7 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "f8b5d5339021eb8962170c35a77fe8102a76656408486e524bfdffc7f9bba556")
         (tuple "am_reconcile.c" "6123af6a0bf726afa3adbf142a51e1ec3af651803501025b11478e44b7acad72")
-        (tuple "am_vm.c" "66a3100e5127517719e02b092fa4d4c993f3086e50138bc9a5751dc6edcacfeb")
+        (tuple "am_vm.c" "663f8b4cd0f0c9fc04d99a2109daa399f2f015016ac1cb8015fddae893463d5d")
         (tuple "am_codec.c" "34b95d3445ed99fe71a42946ee5d4d7c987519f41adf58c9995e2cc9473f5f7c")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.

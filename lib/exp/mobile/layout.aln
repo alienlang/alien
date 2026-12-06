@@ -33,9 +33,9 @@
           LayoutCtx make-layoutctx layoutctx-p
           layoutctx-display-scale-q4 layoutctx-is-full-reset
           layoutctx-measure-fn layoutctx-render-row-fn
-          layoutctx-list-states layoutctx-scroll-states
+          layoutctx-list-states layoutctx-scroll-states layoutctx-profile
           default-measure-text make-default-layout-ctx
-          layout-tree pres-root-h-q4)
+          layout-tree vnode-profile-err pres-root-h-q4)
 
   ;; ---------------------------------------------------------------------------
   ;; Layout output and context structs
@@ -96,14 +96,16 @@
     (list-window (res/Option ListWindowInfo))
     (scroll-info (res/Option ScrollViewInfo)))
 
-  ;; Layout execution context with scale, measurement callback, and scroll state tables.
+  ;; Layout execution context with scale, measurement callback, scroll state tables, and the wire profile whose
+  ;; am_rt_mk_vnode rules admit every laid-out tree and lazy row.
   (struct LayoutCtx
     (display-scale-q4 i64)
     (is-full-reset bool)
     (measure-fn (fn (str i64 i64 i64 i64) (pair i64 i64)))
     (render-row-fn (res/Option (fn (i64 i64) (res/Result ui/VNode i64))))
     (list-states (list ListScrollState))
-    (scroll-states (list ScrollViewState)))
+    (scroll-states (list ScrollViewState))
+    (profile i64))
 
   ;; Width basis and natural text metrics, computed once per node.
   (struct WidthPlan
@@ -153,10 +155,11 @@
                (h (p/am-clamp-i64 (* lines line-h) 0 (p/AM-Q4-COORD-MAX))))
           (cons w h)))))
 
-  ;; Build a default LayoutCtx at display-scale-q4 using the monospace text measurer.
+  ;; Build a default AM_PROFILE_LEGACY_V1 LayoutCtx at display-scale-q4 using the monospace text measurer.
   (def make-default-layout-ctx ((display-scale-q4 i64) (is-full-reset bool)
                                 (render-row-fn (res/Option (fn (i64 i64) (res/Result ui/VNode i64))))) -> LayoutCtx
-    (make-layoutctx display-scale-q4 is-full-reset default-measure-text render-row-fn nil nil))
+    (make-layoutctx display-scale-q4 is-full-reset default-measure-text render-row-fn nil nil
+                    (p/AM-PROFILE-LEGACY-V1)))
 
   ;; ---------------------------------------------------------------------------
   ;; Scroll state lookup helpers
@@ -214,7 +217,7 @@
                   (ui/vnode-get-i32 n (p/AM-PROP-FONT-SIZE-Q4)) w)))
 
   ;; ---------------------------------------------------------------------------
-  ;; VNode admission: the am_vm.c am_rt_mk_vnode shape rules the typed VNode model can still violate
+  ;; VNode admission: am_rt_mk_str and am_rt_mk_vnode, in the order the view builds the tree
   ;; ---------------------------------------------------------------------------
 
   ;; True iff a scalar prop with id pid occurs in ps.
@@ -274,33 +277,26 @@
                                (< (ui/scrollspec-jump-seq sp) 0)
                                (> (ui/scrollspec-jump-seq sp) 4294967295)))))))
 
-  ;; True iff every string prop is UTF-8: am_rt_mk_str rejects a bad string before am_rt_mk_vnode sees its node,
-  ;; so a node holding one is left for the later AM_ERR_UTF8 check.
-  (def- props-utf8? ((ps (list ui/PropStr))) -> bool
-    (or (null ps) (and (cod/utf8-valid? (ui/propstr-val (car ps))) (props-utf8? (cdr ps)))))
+  ;; True iff n breaks an am_rt_mk_vnode shape rule: children on a non-container kind or more than AM_MAX_CHILDREN
+  ;; of them, over 64 props or 16 binds (handler-0 binds included), a repeated prop id or live bind kind, an
+  ;; app-set core-managed TEXT_REV or SCROLL_CONTENT_H (layout injects the extent itself), or a bad spec.
+  (def- vnode-shape-bad-slow? ((n ui/VNode)) -> bool
+    (let ((cs (ui/vnode-children n))
+          (pi (ui/vnode-props-i32 n))
+          (ps (ui/vnode-props-str n))
+          (bs (ui/vnode-binds n)))
+      (or (and (not (null cs))
+               (or (not (container-kind? (ui/vnode-kind n))) (> (len cs) (p/AM-MAX-CHILDREN))))
+          (> (+ (len pi) (len ps)) 64)
+          (> (len bs) 16)
+          (has-prop-i32? pi (p/AM-PROP-TEXT-REV))
+          (has-prop-i32? pi (p/AM-PROP-SCROLL-CONTENT-H))
+          (vnode-dups? pi ps bs)
+          (spec-bad? n))))
 
-  ;; INVALID when n breaks an am_rt_mk_vnode shape rule, else 0: children on a non-container kind or more than
-  ;; AM_MAX_CHILDREN of them, over 64 props or 16 binds (handler-0 binds included), a repeated prop id or live bind
-  ;; kind, an app-set core-managed TEXT_REV or SCROLL_CONTENT_H (layout injects the extent itself), or a bad spec.
-  (def- vnode-admit-slow ((n ui/VNode)) -> i64
-    (let* ((cs (ui/vnode-children n))
-           (pi (ui/vnode-props-i32 n))
-           (ps (ui/vnode-props-str n))
-           (bs (ui/vnode-binds n))
-           (bad (or (and (not (null cs))
-                         (or (not (container-kind? (ui/vnode-kind n))) (> (len cs) (p/AM-MAX-CHILDREN))))
-                    (> (+ (len pi) (len ps)) 64)
-                    (> (len bs) 16)
-                    (has-prop-i32? pi (p/AM-PROP-TEXT-REV))
-                    (has-prop-i32? pi (p/AM-PROP-SCROLL-CONTENT-H))
-                    (vnode-dups? pi ps bs)
-                    (spec-bad? n))))
-      (if (and bad (props-utf8? ps)) (p/AM-ERR-INVALID) 0)))
-
-  ;; vnode-admit-slow's verdict, skipping it for the common node with a well-formed spec (or none), at most one
-  ;; scalar prop (not a core-managed one), one string prop and one bind, and children only on a container kind within
-  ;; AM_MAX_CHILDREN.
-  (def- vnode-admit-err ((n ui/VNode)) -> i64
+  ;; vnode-shape-bad-slow?'s verdict, skipping its list scans for the common node: at most one scalar prop (not a
+  ;; core-managed one), one string prop and one bind, and children only on a container kind within AM_MAX_CHILDREN.
+  (def- vnode-shape-bad? ((n ui/VNode)) -> bool
     (let ((pi (ui/vnode-props-i32 n))
           (ps (ui/vnode-props-str n))
           (bs (ui/vnode-binds n))
@@ -311,17 +307,147 @@
                    (and (null (cdr pi))
                         (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-TEXT-REV)))
                         (not (= (ui/propi32-prop-id (car pi)) (p/AM-PROP-SCROLL-CONTENT-H)))))
-               (or (null cs) (and (container-kind? (ui/vnode-kind n)) (<= (len cs) (p/AM-MAX-CHILDREN))))
-               (not (spec-bad? n)))
-        0
-        (vnode-admit-slow n))))
+               (or (null cs) (and (container-kind? (ui/vnode-kind n)) (<= (len cs) (p/AM-MAX-CHILDREN)))))
+        (spec-bad? n)
+        (vnode-shape-bad-slow? n))))
+
+  ;; True iff a scalar prop is admitted on view kind as am_rt_mk_vnode admits it: never the core-managed
+  ;; TEXT_REV, SCROLL_CONTENT_H only as the extent layout injects on a SCROLL_VIEW, FIELD_ID only as a nonzero
+  ;; TEXT_FIELD id; the value fits the i32 (or raw u32 color/field) range and passes am-prop-i32-valid-p.
+  (def- vnode-prop-i32-ok? ((profile i64) (kind i64) (pid i64) (val i64)) -> bool
+    (let ((raw-u32 (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA))
+                       (= pid (p/AM-PROP-BORDER-RGBA)) (= pid (p/AM-PROP-FIELD-ID)))))
+      (and (p/am-profile-prop-i32-p profile pid)
+           (not (= pid (p/AM-PROP-TEXT-REV)))
+           (or (not (= pid (p/AM-PROP-SCROLL-CONTENT-H))) (= kind (p/AM-VIEW-SCROLL-VIEW)))
+           (or (not (= pid (p/AM-PROP-FIELD-ID))) (and (= kind (p/AM-VIEW-TEXT-FIELD)) (not (= val 0))))
+           (>= val -2147483648)
+           (<= val (if raw-u32 4294967295 2147483647))
+           (p/am-prop-i32-valid-p pid (if (> val 2147483647) (- val 4294967296) val)))))
+
+  ;; Return AM_ERR_INVALID for the first scalar prop am_rt_mk_vnode would reject on view kind, else 0.
+  (def- vnode-props-i32-err ((profile i64) (kind i64) (ps (list ui/PropI32))) -> i64
+    (cond
+      ((null ps) 0)
+      ((vnode-prop-i32-ok? profile kind (ui/propi32-prop-id (car ps)) (ui/propi32-val (car ps)))
+       (vnode-props-i32-err profile kind (cdr ps)))
+      (t (p/AM-ERR-INVALID))))
+
+  ;; Return AM_ERR_UTF8 if any string prop is not UTF-8, else 0: am_rt_mk_str rejects such a string when
+  ;; it is created, before am_rt_mk_vnode checks the node or lay_fill reaches OOM / DUP_KEY guards.
+  (def- vnode-props-utf8-err ((ps (list ui/PropStr))) -> i64
+    (cond
+      ((null ps) 0)
+      ((cod/utf8-valid? (ui/propstr-val (car ps))) (vnode-props-utf8-err (cdr ps)))
+      (t (p/AM-ERR-UTF8))))
+
+  ;; Validate one (already UTF-8 checked) string prop: profile membership, the 65,535 B cap, and the
+  ;; AM_VIEW_NATIVE-only NATIVE_KIND grammar and NATIVE_CONFIG (8,192 B, no NUL) rules; returns 0 or an error.
+  (def- vnode-prop-str-err ((profile i64) (kind i64) (pid i64) (s str)) -> i64
+    (let ((native (= kind (p/AM-VIEW-NATIVE))))
+      (cond
+        ((or (not (p/am-profile-prop-str-p profile pid)) (> (len s) 65535)) (p/AM-ERR-INVALID))
+        ((= pid (p/AM-PROP-NATIVE-KIND))
+         (if (and native (cod/ascii-id-valid? s (p/AM-NATIVE-KIND-MAX-BYTES))) 0 (p/AM-ERR-INVALID)))
+        ((not (= pid (p/AM-PROP-NATIVE-CONFIG))) 0)
+        ((or (not native) (> (len s) (p/AM-NATIVE-CONFIG-MAX-BYTES)) (cod/bytes-have-nul? s))
+         (p/AM-ERR-INVALID))
+        (t 0))))
+
+  ;; Return the first string-prop error on a node of view kind, else 0.
+  (def- vnode-props-str-err ((profile i64) (kind i64) (ps (list ui/PropStr))) -> i64
+    (if (null ps)
+      0
+      (let ((e (vnode-prop-str-err profile kind (ui/propstr-prop-id (car ps)) (ui/propstr-val (car ps)))))
+        (if (= e 0) (vnode-props-str-err profile kind (cdr ps)) e))))
+
+  ;; Return AM_ERR_INVALID for the first binding outside the profile's bindability matrix
+  ;; for view kind (or with a handler id outside u32), else 0.
+  (def- vnode-binds-err ((profile i64) (kind i64) (bs (list ui/EventBind))) -> i64
+    (cond
+      ((null bs) 0)
+      ((and (p/am-profile-event-bindable-p profile kind (ui/eventbind-ev-kind (car bs)))
+            (>= (ui/eventbind-handler-id (car bs)) 0)
+            (<= (ui/eventbind-handler-id (car bs)) 4294967295))
+       (vnode-binds-err profile kind (cdr bs)))
+      (t (p/AM-ERR-INVALID))))
+
+  ;; am_rt_mk_vnode's profile rules for one node with UTF-8 strings: view kind, props, the mandatory nonzero
+  ;; TEXT_FIELD FIELD_ID and NATIVE_KIND, and binds; returns AM_ERR_INVALID or 0.
+  (def- vnode-profile-rules-err ((profile i64) (vn ui/VNode)) -> i64
+    (let* ((kind (ui/vnode-kind vn))
+           (e1 (if (p/am-profile-view-admitted-p profile kind)
+                 (vnode-props-i32-err profile kind (ui/vnode-props-i32 vn))
+                 (p/AM-ERR-INVALID)))
+           (e2 (if (= e1 0) (vnode-props-str-err profile kind (ui/vnode-props-str vn)) e1)))
+      (cond
+        ((not (= e2 0)) e2)
+        ((and (= kind (p/AM-VIEW-TEXT-FIELD))
+              (= (ui/vnode-get-i32 vn (p/AM-PROP-FIELD-ID)) 0))
+         (p/AM-ERR-INVALID))
+        ((and (= kind (p/AM-VIEW-NATIVE))
+              (= (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-KIND))) 0))
+         (p/AM-ERR-INVALID))
+        (t (vnode-binds-err profile kind (ui/vnode-binds vn))))))
+
+  ;; Admit one VNode the way am_rt_mk_str and am_rt_mk_vnode do (string UTF-8 first, then the profile rules); the
+  ;; reconcile kernel re-checks every laid-out node with it, where SCROLL_CONTENT_H is layout's injected extent.
+  (def vnode-profile-err ((profile i64) (vn ui/VNode)) -> i64
+    (let ((e0 (vnode-props-utf8-err (ui/vnode-props-str vn))))
+      (if (= e0 0) (vnode-profile-rules-err profile vn) e0)))
+
+  ;; The first error building n alone under profile, else 0: a non-UTF-8 string prop first (am_rt_mk_str runs
+  ;; before the node's constructor), then AM_ERR_INVALID for any shape or profile rule of am_rt_mk_vnode.
+  (def- node-admit-err ((profile i64) (n ui/VNode)) -> i64
+    (cond
+      ((not (= (vnode-props-utf8-err (ui/vnode-props-str n)) 0)) (p/AM-ERR-UTF8))
+      ((vnode-shape-bad? n) (p/AM-ERR-INVALID))
+      (t (vnode-profile-rules-err profile n))))
+
+  ;; First construction error of the subtrees still pending in frames, in the order the view builds them (each child
+  ;; subtree in order, then the node's strings and constructor), else 0. A frame holds the children still to build
+  ;; and their parent; this heap stack walks any depth, as the view builds a tree before am_layout_run bounds it.
+  (def- admit-frames ((profile i64) (frames (list (pair (list ui/VNode) ui/VNode)))) -> i64
+    (if (null frames)
+      0
+      (let ((pending (car (car frames)))
+            (parent (cdr (car frames))))
+        (if (null pending)
+          (let ((e (node-admit-err profile parent)))
+            (if (= e 0) (admit-frames profile (cdr frames)) e))
+          (let ((c (car pending))
+                (rest (cons (cons (cdr pending) parent) (cdr frames))))
+            (if (null (ui/vnode-children c))
+              (let ((e (node-admit-err profile c)))
+                (if (= e 0) (admit-frames profile rest) e))
+              (admit-frames profile (cons (cons (ui/vnode-children c) c) rest))))))))
+
+  ;; First construction error among the subtrees cs, in order, at depth (see admit-subtree; a leaf is just its own
+  ;; node), else 0.
+  (def- admit-kids ((profile i64) (cs (list ui/VNode)) (depth i64)) -> i64
+    (if (null cs)
+      0
+      (let* ((c (car cs))
+             (e (if (null (ui/vnode-children c)) (node-admit-err profile c) (admit-subtree profile c depth))))
+        (if (= e 0) (admit-kids profile (cdr cs) depth) e))))
+
+  ;; First construction error building n's subtree (its children's subtrees in order, then n itself), else 0. The
+  ;; native recursion stops at depth 64, below which admit-frames walks the rest without allocating per shallow node.
+  (def- admit-subtree ((profile i64) (n ui/VNode) (depth i64)) -> i64
+    (if (>= depth 64)
+      (admit-frames profile (list (cons (ui/vnode-children n) n)))
+      (let ((e (admit-kids profile (ui/vnode-children n) (+ depth 1))))
+        (if (= e 0) (node-admit-err profile n) e))))
+
+  ;; First am_rt_mk_str / am_rt_mk_vnode error building root's whole tree under profile, else 0.
+  (def- tree-admit-err ((profile i64) (root ui/VNode)) -> i64
+    (if (null (ui/vnode-children root)) (node-admit-err profile root) (admit-subtree profile root 0)))
 
   ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A LAZY_LIST at or
   ;; below a materialized lazy row (in-row) is INVALID, as in am_layout.c lay_fill, so rows never nest lists.
-  ;; Each node is first admitted like am_rt_mk_vnode (vnode-admit-err), before its subtree is planned.
+  ;; Every node was already admitted (tree-admit-err) before its tree reached layout.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
-      ((not (= (vnode-admit-err n) 0)) (res/Err (p/AM-ERR-INVALID)))
       ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
       ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
                        (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
@@ -895,31 +1021,54 @@
                (res/Ok (make-layoutnode vnode2 (make-frame x y w h) lcs
                                         (res/None) (res/Some sinfo))))))))))
 
-  ;; Materialize and lay out LazyList rows in [idx, end-idx) with window-relative y_q4.
+  ;; True iff a node of ns or below is a LAZY_LIST or AM_VIEW_NATIVE, which lay_fill rejects inside a lazy row.
+  (def- nodes-hold-list? ((ns (list ui/VNode))) -> bool
+    (cond
+      ((null ns) nil)
+      ((or (= (ui/vnode-kind (car ns)) (p/AM-VIEW-LAZY-LIST)) (= (ui/vnode-kind (car ns)) (p/AM-VIEW-NATIVE))) t)
+      ((null (ui/vnode-children (car ns))) (nodes-hold-list? (cdr ns)))
+      (t (nodes-hold-list? (append (ui/vnode-children (car ns)) (cdr ns))))))
+
+  ;; nodes-hold-list? for the single tree rooted at n.
+  (def- node-holds-list? ((n ui/VNode)) -> bool
+    (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST)) (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))
+        (nodes-hold-list? (ui/vnode-children n))))
+
+  ;; Render, admit and lay out LazyList rows [idx, end-idx) in order, row idx keyed by its index at window-relative
+  ;; y_q4. lay_lists builds and fills every row before lay_rows lays any out, so a row's render or construction
+  ;; error (tree-admit-err) or nested LAZY_LIST / AM_VIEW_NATIVE (INVALID) outranks an earlier row's layout error:
+  ;; the first layout error (lerr) only stops laying out later rows, which are still rendered and admitted.
   (def- materialize-lazy-rows ((list-id i64) (first-idx i64) (idx i64) (end-idx i64)
                                (row-w i64) (item-h-q4 i64)
                                (rfn (fn (i64 i64) (res/Result ui/VNode i64)))
-                               (ctx LayoutCtx) (depth i64)
+                               (ctx LayoutCtx) (depth i64) (lerr i64)
                                (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
     (if (>= idx end-idx)
-      (res/Ok (reverse acc))
+      (if (= lerr 0) (res/Ok (reverse acc)) (res/Err lerr))
       (match (rfn list-id idx)
         ((res/Err e) (res/Err e))
         ((res/Ok raw-row)
-         (let* ((row-node (ui/make-vnode (ui/vnode-kind raw-row) idx
-                                         (ui/vnode-style raw-row)
-                                         (ui/vnode-props-i32 raw-row)
-                                         (ui/vnode-props-str raw-row)
-                                         (ui/vnode-binds raw-row)
-                                         (ui/vnode-children raw-row)
-                                         (ui/vnode-lazy-spec raw-row)
-                                         (ui/vnode-scroll-spec raw-row)))
-                (rel-y (* (- idx first-idx) item-h-q4)))
-           (match (layout-node row-node 0 rel-y row-w item-h-q4 ctx (+ depth 1) t)
-             ((res/Err e) (res/Err e))
-             ((res/Ok lrow)
-              (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx
-                                     row-w item-h-q4 rfn ctx depth (cons lrow acc)))))))))
+         (let ((e (tree-admit-err (layoutctx-profile ctx) raw-row)))
+           (cond
+             ((not (= e 0)) (res/Err e))
+             ((node-holds-list? raw-row) (res/Err (p/AM-ERR-INVALID)))
+             ((not (= lerr 0))
+              (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth lerr acc))
+             (t
+              (let ((row-node (ui/make-vnode (ui/vnode-kind raw-row) idx
+                                             (ui/vnode-style raw-row)
+                                             (ui/vnode-props-i32 raw-row)
+                                             (ui/vnode-props-str raw-row)
+                                             (ui/vnode-binds raw-row)
+                                             (ui/vnode-children raw-row)
+                                             (ui/vnode-lazy-spec raw-row)
+                                             (ui/vnode-scroll-spec raw-row))))
+                (match (layout-node row-node 0 (* (- idx first-idx) item-h-q4) row-w item-h-q4 ctx (+ depth 1) t)
+                  ((res/Err le)
+                   (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth le acc))
+                  ((res/Ok lrow)
+                   (materialize-lazy-rows list-id first-idx (+ idx 1) end-idx row-w item-h-q4 rfn ctx depth 0
+                                          (cons lrow acc))))))))))))
 
   ;; Lay out a virtualized LAZY_LIST (list_id in 1..2^32-1, as am_vm.c checks) with offset-independent worst-vis
   ;; check and windowing.
@@ -989,7 +1138,7 @@
                      (match (layoutctx-render-row-fn ctx)
                        ((res/None) (res/Err (p/AM-ERR-NO-ROW-RENDERER)))
                        ((res/Some rfn)
-                        (match (materialize-lazy-rows lid fi fi ei w item-h rfn ctx depth nil)
+                        (match (materialize-lazy-rows lid fi fi ei w item-h rfn ctx depth 0 nil)
                           ((res/Err e) (res/Err e))
                           ((res/Ok rows)
                            (res/Ok (make-layoutnode node (make-frame x y w h) rows
@@ -1053,10 +1202,14 @@
       (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       vp-h-q4))
 
-  ;; Roots fill the host viewport. Explicit dimensions and constraints apply to children.
+  ;; Roots fill the host viewport; explicit dimensions and constraints apply to children. The view builds the
+  ;; whole tree before am_layout_run sees it, so root's tree is first admitted under the ctx profile in that order
+  ;; (tree-admit-err), as is each lazy row when it is rendered: no layout error can mask a construction error.
   (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
-    (let ((scale (layoutctx-display-scale-q4 ctx)))
-      (if (or (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
+    (let ((scale (layoutctx-display-scale-q4 ctx))
+          (profile (layoutctx-profile ctx)))
+      (if (or (not (p/am-profile-valid-p profile)) (< scale (p/AM-SCALE-Q4-MIN)) (> scale (p/AM-SCALE-Q4-MAX))
               (< vp-w-q4 0) (< vp-h-q4 0))
         (res/Err (p/AM-ERR-INVALID))
-        (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0 nil)))))
+        (let ((e (tree-admit-err profile root)))
+          (if (= e 0) (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0 nil) (res/Err e)))))))
