@@ -1588,7 +1588,8 @@ func xaMacTopNeedsP(forms any) any {
 					alTruthy(xaMacHasMatchLoop(nth(4, sig))) ||
 					alTruthy(nth(2, sig)) ||
 					alTruthy(xaMacParamsNeedP(nth(2, f))) ||
-					alTruthy(xaMacRetNeedsP(alHead(sig), nth(1, sig)))) {
+					alTruthy(xaMacRetNeedsP(alHead(sig), nth(1, sig))) ||
+					alTruthy(xaRefNeedsP([]any{f}))) {
 					return true
 				} else {
 					return xaMacTopNeedsP(alTail(forms))

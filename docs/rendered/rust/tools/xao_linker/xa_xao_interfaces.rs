@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 246 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1890,7 +1890,15 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                             )
                                         )
                                     } else if (h == "__xa_type_meta") {
-                                        if ((xal_list_len(f) == 5) || ((xal_list_len(f) == 6) && al_eq(nth(5, f), true))) {
+                                        if al_truthy(&(if (xal_list_len(f) == 5) {
+                                                true
+                                            } else {
+                                                if (xal_list_len(f) == 6) {
+                                                    (if al_eq(nth(5, f), true) { true } else { xal_xif_ref_mark_p(nth(5, f)) })
+                                                } else {
+                                                    None
+                                                }
+                                            })) {
                                             if stringp(nth(1, f)) {
                                                 if ((nth(1, f)).len() > 0) {
                                                     if numberp(nth(2, f)) {
@@ -2120,6 +2128,231 @@ pub fn xal_xif_hdr_tparam_list_p(xs: Val) -> bool {
         true
     } else if (pairp(xs) && al_truthy(&(xal_xif_hdr_tparam_p(head(xs))))) {
         xal_xif_hdr_tparam_list_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// True when the worklist holds no symbol in the reserved `__xa_` namespace, no improper tail, and at most 4096
+/// nodes: a serialized refinement predicate may only name user code and builtins (float and vector literals are data).
+// local
+fn xal_xif_mark_clean_p(stk: Vec<Val>, n: i64) -> bool {
+    if stk.is_none() {
+        true
+    } else if (n > 4096) {
+        None
+    } else if pairp(head(stk)) {
+        if al_truthy(&(xal_xif_proper_list_p(head(stk)))) {
+            xal_xif_mark_clean_p(append(head(stk), tail(stk)), al_wrap((n + 1)))
+        } else {
+            None
+        }
+    } else if (symbolp(head(stk)) &&
+        (!head(stk).is_none()) &&
+        al_truthy(&({
+            let s = string_downcase(head(stk).to_string());
+            (
+                (s.len() >= 5) &&
+                ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
+            )
+        }))) {
+        None
+    } else {
+        xal_xif_mark_clean_p(tail(stk), al_wrap((n + 1)))
+    }
+}
+
+/// True for a refinement binder symbol, exactly as the compiler's `xa-ref-binder-sym-p`: not nil, `t`, `_`, a keyword,
+/// a `!` effect token or a module-qualified `a/b` name (the reserved `__xa_` space is rejected by the clean check).
+// local
+fn xal_xif_binder_p(b: Val) -> bool {
+    if symbolp(b) {
+        if (!b.is_none()) {
+            if (!(al_eq(b, true))) {
+                {
+                    let s = string_downcase(b.to_string());
+                    (
+                        (s.len() > 0) &&
+                        (
+                            (!(al_at(s, 0) == 58)) &&
+                            (
+                                (!(al_at(s, 0) == 33)) &&
+                                ((!(s == "t")) && ((!(s == "nil")) && ((!(s == "_")) && (string_find(s, "/", 0) < 0))))
+                            )
+                        )
+                    )
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every element of `ps` is a call-shaped predicate `(head ...)` with a symbol head.
+// local
+fn xal_xif_preds_p(ps: Val) -> bool {
+    if ps.is_none() {
+        true
+    } else if (pairp(ps) && pairp(head(ps)) && symbolp(head(head(ps))) && (!head(head(ps)).is_none())) {
+        xal_xif_preds_p(tail(ps))
+    } else {
+        None
+    }
+}
+
+/// True when every chain level is `(binder pred ...)` with at least one predicate.
+// local
+fn xal_xif_levels_p(lvs: Val) -> bool {
+    if lvs.is_none() {
+        true
+    } else if (pairp(lvs) &&
+        pairp(head(lvs)) &&
+        al_truthy(&(xal_xif_binder_p(head(head(lvs))))) &&
+        pairp(tail(head(lvs))) &&
+        al_truthy(&(xal_xif_preds_p(tail(head(lvs)))))) {
+        xal_xif_levels_p(tail(lvs))
+    } else {
+        None
+    }
+}
+
+/// Head of a container type node of a `(ctr T)` mark (`list`, `vec`, `vector`, `pvec`, `map`), or "".
+// local
+fn xal_xif_ctr_head(x: Val) -> String {
+    if (pairp(x) && symbolp(head(x)) && (!head(x).is_none())) {
+        let h = string_downcase(head(x).to_string());
+        let n = xal_list_len(x);
+        if ((n == 2) && ((h == "list") || (h == "vec") || (h == "vector") || (h == "pvec"))) {
+            h
+        } else if ((n == 3) &&
+            ((h == "vec") || (h == "vector")) &&
+            (symbolp(nth(2, x)) || (numberp(nth(2, x)) && (!(f64p(nth(2, x))))))) {
+            h
+        } else if ((n == 3) && (h == "map")) {
+            h
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// True for a record type node `(record item ...)`.
+// local
+fn xal_xif_rec_p(x: Val) -> bool {
+    (pairp(x) && (symbolp(head(x)) && (string_downcase(head(x).to_string()) == "record")))
+}
+
+/// True for a nullable type node `(? T)`.
+// local
+fn xal_xif_opt_p(x: Val) -> bool {
+    (pairp(x) && (symbolp(head(x)) && ((head(x).to_string() == "?") && (xal_list_len(x) == 2))))
+}
+
+/// True for the top of a `(ctr T)` mark: a container, a nullable container or alias name `(? Name)`, or a record.
+// local
+fn xal_xif_ctr_top_p(x: Val) -> bool {
+    let t0 = (if al_truthy(&(xal_xif_opt_p(x))) { nth(1, x) } else { x });
+    al_or(
+        xal_xif_rec_p(t0),
+        || if (!(xal_xif_ctr_head(t0) == "")) {
+            true
+        } else {
+            if al_truthy(&(xal_xif_opt_p(x))) {
+                (symbolp(t0) && ((!t0.is_none()) && (!(al_eq(t0, true)))))
+            } else {
+                None
+            }
+        }
+    )
+}
+
+/// Field types of a record's items `(:k T)` / `(:k :opt T)` pushed onto `stk`; `&open` and its row stay out.
+// local
+fn xal_xif_rec_items(items: Val, stk: Vec<Val>) -> Vec<Val> {
+    if (!pairp(items)) {
+        stk
+    } else if (pairp(head(items)) && (xal_list_len(head(items)) >= 2)) {
+        xal_xif_rec_items(tail(items), cons(head(reverse(head(items))), stk))
+    } else {
+        xal_xif_rec_items(tail(items), stk)
+    }
+}
+
+/// Validates every type node of a `(ctr T)` mark: names, length indices, containers, `(? T)`, record forms, and
+/// inline refinement specs `(Base binder pred ...)` with a valid binder and call-shaped predicates.
+// local
+fn xal_xif_ctr_types_p(stk: Vec<Val>, n: i64) -> bool {
+    if stk.is_none() {
+        true
+    } else if (n > 4096) {
+        None
+    } else if (symbolp(head(stk)) || (numberp(head(stk)) && (!f64p(head(stk))))) {
+        xal_xif_ctr_types_p(tail(stk), al_wrap((n + 1)))
+    } else if (!(pairp(head(stk)) && al_truthy(&(xal_xif_proper_list_p(head(stk)))))) {
+        None
+    } else if (!(xal_xif_ctr_head(head(stk)) == "")) {
+        xal_xif_ctr_types_p(append(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+    } else if al_truthy(&(xal_xif_opt_p(head(stk)))) {
+        xal_xif_ctr_types_p(cons(nth(1, head(stk)), tail(stk)), al_wrap((n + 1)))
+    } else if al_truthy(&(xal_xif_rec_p(head(stk)))) {
+        xal_xif_ctr_types_p(xal_xif_rec_items(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+    } else if ((xal_list_len(head(stk)) >= 3) &&
+        symbolp(head(head(stk))) &&
+        al_truthy(&(xal_xif_binder_p(nth(1, head(stk))))) &&
+        al_truthy(&(xal_xif_preds_p(tail(tail(head(stk))))))) {
+        xal_xif_ctr_types_p(tail(stk), al_wrap((n + 1)))
+    } else {
+        None
+    }
+}
+
+/// Strict check of slot 5 of a `__xa_type_meta` record: `(refine (binder pred ...) ...)`, the base-first chain
+/// levels of a refined alias, or `(ctr T)`, the raw container, nullable container or record target of an alias that
+/// carries a refinement inside.
+// local
+fn xal_xif_ref_mark_p(m: Val) -> bool {
+    if pairp(m) {
+        if al_truthy(&(xal_xif_proper_list_p(m))) {
+            if symbolp(head(m)) {
+                if pairp(tail(m)) {
+                    if al_truthy(&(xal_xif_mark_clean_p(vec![m], 0))) {
+                        {
+                            let h = string_downcase(head(m).to_string());
+                            if (h == "refine") {
+                                xal_xif_levels_p(tail(m))
+                            } else if (h == "ctr") {
+                                if tail(tail(m)).is_none() {
+                                    if al_truthy(&(xal_xif_ctr_top_p(nth(1, m)))) {
+                                        xal_xif_ctr_types_p(vec![nth(1, m)], 0)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -4398,8 +4631,8 @@ pub fn xal_xif_names_bin(names: XalStrlist, acc: XalStrlist) -> String {
 
 /// Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 /// the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-/// names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-/// declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+/// names those units publish plus every name a pulled Wave-T14 template mentions or a pulled refinement mark calls
+/// (Wave-T18D), and the externs its link lists declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 /// helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 /// those names are added here or the direct dispatch would reach an undeclared symbol.
 pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> Vec<Val> {
@@ -4426,15 +4659,56 @@ pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
         xal_tgen_bin_names(pbin, 0, pbin.len(), HashMap::new())
     );
     let mods = al_at(tg, 0);
-    let snames2 = xal_sort_str_list(map_keys(al_at(tg, 1)));
+    let mk = xal_xif_mark_sig_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), HashMap::new());
+    let snames2 = xal_sort_str_list(map_keys(xal_xif_union_keys(map_keys(mk), al_at(tg, 1))));
     let impls = xal_sort_str_list(map_keys(xal_xif_impl_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), HashMap::new())));
-    let xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, al_at(tg, 2))));
+    let xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, xal_xif_union_keys(map_keys(mk), al_at(tg, 2)))));
     vec![
         mods,
         (if impls.is_none() { snames2 } else { xal_sort_str_list(append(impls, snames2)) }),
         (if xnames.is_none() { "" } else { xal_xif_names_bin(xnames, None) }),
         xal_tgen_link_map(al_at(tg, 3), HashMap::new())
     ]
+}
+
+/// Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
+/// `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring
+/// unit also receives that helper's stub.
+pub fn xal_xif_mark_sig_names(metas: XalStrlist, smap: XalVecmap, acc: XalStrset) -> XalStrset {
+    if metas.is_none() {
+        acc
+    } else {
+        xal_xif_mark_sig_names(tail(metas), smap, if al_truthy(&(string_eq_at(head(metas), 0, "(__xa_type_meta"))) {
+            {
+                let r = try_parse_lisp(head(metas));
+                if (al_eq(al_at(r, 0), sym("ok")) &&
+                    pairp(al_at(r, 1)) &&
+                    pairp(head(al_at(r, 1))) &&
+                    (xal_list_len(head(al_at(r, 1))) == 6) &&
+                    pairp(nth(5, head(al_at(r, 1))))) {
+                    xal_xif_mark_syms(vec![nth(5, head(al_at(r, 1)))], smap, acc, 0)
+                } else {
+                    acc
+                }
+            }
+        } else {
+            acc
+        })
+    }
+}
+
+/// Worklist worker of `xal-xif-mark-sig-names` over one mark's nodes (bounded by the mark node budget).
+// local
+fn xal_xif_mark_syms(stk: Vec<Val>, smap: XalVecmap, acc: XalStrset, n: i64) -> XalStrset {
+    if (stk.is_none() || (n > 4096)) {
+        acc
+    } else if pairp(head(stk)) {
+        xal_xif_mark_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), smap, acc, al_wrap((n + 1)))
+    } else if (symbolp(head(stk)) && (!head(stk).is_none()) && smap.contains_key(head(stk).to_string())) {
+        xal_xif_mark_syms(tail(stk), smap, map_put(acc, head(stk).to_string(), true), al_wrap((n + 1)))
+    } else {
+        xal_xif_mark_syms(tail(stk), smap, acc, al_wrap((n + 1)))
+    }
 }
 
 /// A name set holding a list's names and a set's keys.

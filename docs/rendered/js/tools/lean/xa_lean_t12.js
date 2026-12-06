@@ -1675,7 +1675,13 @@ function xalT14AfterPatP(p) {
 function xalT14CheckUnextracted(parsed, topOther, defuns, tenv, crefs) {
   const ctors = xalT14UnionNames(xalT14ProofCtorNames(tenv, defuns), crefs);
   const fns = xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, new Map()));
-  const names = xalT14WithWrites(xalT14UnionNames(ctors, fns), ctors);
+  const u0 = xalT14UnionNames(ctors, fns);
+  const names0 = xalT14WithWrites(u0, ctors);
+  const names = (
+    al_truthy(xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)))
+      ? mapPut(mapPut(mapPut(names0, sym("vec-set"), true), sym("put"), true), sym("map-put"), true)
+      : names0
+  );
   if ((al_len(names) === 0n)) {
     return cons(true, null);
   } else {
@@ -1685,7 +1691,7 @@ function xalT14CheckUnextracted(parsed, topOther, defuns, tenv, crefs) {
     } else {
       return cons(
         null,
-        ("Lean verify error: a top-level expression or effectful function uses '" + al_str(hit) + "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition" + " the Lean model assumes; move the code into a typed pure function so it is proved")
+        ("Lean verify error: a top-level expression or effectful function uses '" + al_str(hit) + "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition" + " the Lean model assumes; move the code into a typed pure function so it is proved")
       );
     }
   }
@@ -1711,7 +1717,12 @@ function xalT14WithWrites(names, ctors) {
 /** @param {readonly unknown[]} defuns @param {unknown} tsigs @param {unknown} tenv @returns {[boolean, unknown]} */
 function xalT14CheckUntypedCtors(defuns, tsigs, tenv) {
   const ctors = xalT14ProofCtorNames(tenv, defuns);
-  const names = xalT14WithWrites(ctors, ctors);
+  const names0 = xalT14WithWrites(ctors, ctors);
+  const names = (
+    al_truthy(xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)))
+      ? mapPut(mapPut(mapPut(names0, sym("vec-set"), true), sym("put"), true), sym("map-put"), true)
+      : names0
+  );
   if ((al_len(names) === 0n)) {
     return xalT14CheckTypedProofSigs(defuns, tsigs, tenv);
   } else {

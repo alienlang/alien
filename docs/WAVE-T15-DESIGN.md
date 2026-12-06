@@ -993,6 +993,8 @@ parameterized-impl predicate rule of Section 2.2.
 | `alien-test` / `alien-runner` / `xa_run_tests.aln` / self-test | Module lists (Section 7.2), Phase 0 size lint with the N-ary `xat-sl-impl-hdr`, regress cases (Section 8). | Same. |
 | `alien-run` | Compiler only. | Compiler only. |
 
+Wave-T18D update: the refined-record-field and open-record (`&open`) fail-closed rows above for `alien-verify` and `alien-lean` are lifted on declared keys: refined record fields are proved at every boundary (`aIsRecRef_<h>` in Lean), and open records support `get`, `get-or`, `has`, `put` and optional-key `del` without a key-count conjunct. `map-keys`, `map-vals`, `len`, dynamic keys, undeclared keys and refined records nested inside other types remain fail-closed (see [Verification & Security](verification-and-security.md#1-contracts--inline-refinements)).
+
 **R-list** (record diagnostics every tool with a static checker must produce, so regress cases can list `eval`):
 malformed field, non-keyword key, duplicate key, unknown key on a rigid closed record with a literal key, wrong
 literal value type on `put` or in a checked literal, missing required key in a checked literal, delete of a

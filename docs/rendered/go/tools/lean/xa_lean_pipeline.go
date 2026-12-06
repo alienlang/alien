@@ -1377,19 +1377,29 @@ func xalTranslateProgramOpts(forms0 any, modName any, usePre any) any {
 func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) any {
 	return xalLetOkOr(
 		xalFailMv4,
-		(_internal(func() any { if alTruthy(xalHasSymLoop([]any{forms0}, alSym("__xat_match_field"))) { return alCons(nil, "Type error: reserved ADT field marker") }; return alCons(true, nil) }()))(
+		(_internal(
+			func() any {
+				if alTruthy(xalHasSymLoop([]any{forms0}, alSym("__xat_match_field"))) {
+					return alCons(nil, "Type error: reserved ADT field marker")
+				} else if (!(xalT15FindSym([]any{forms0}, "__xal_t18_") == nil)) {
+					return alCons(nil, "Reserved extractor name is not allowed in source: __xal_t18_")
+				} else {
+					return alCons(true, nil)
+				}
+			}(),
+		))(
 			nforms(func() any { if alTruthy(xalMnormNeededP(forms0, nil)) { return xalMnormEval(forms0, nil) }; return alCons(true, forms0) }()),
 			_pc(xalT9cPrecheckRaw(nforms)),
 			mforms(xalExpandModules(nforms)),
 			t15(xalT15Desugar(mforms)),
-			tforms(xalT9cDesugar(alHead(t15))),
+			tforms(xalT9cDesugar(alAt(t15, 0))),
 			forms1(xalExpandThreadForms(tforms)),
 			forms(func() any { if (roots == nil) { return alCons(true, forms1) }; return xalRootsPrune(forms1, roots) }()),
 			pinfo(xalVerifyPurityAndParse(forms)),
 		),
 		func() any {
 			parsed := alTail(pinfo)
-			defuns, tdecls, laws, defMap, tenv, topOther := xalCollectParsedLoop(
+			defuns, tdecls, laws, defMap, tenv0, topOther := xalCollectParsedLoop(
 			parsed,
 			nil,
 			nil,
@@ -1401,6 +1411,7 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 			map[any]any{},
 			map[any]any{},
 		)
+			tenv := xalTenvWithRmap(tenv0, alAt(t15, 2))
 			vres := func() any {
 				// with-arena
 				return xalTranslateValidate(tdecls, defuns, laws, topOther, tenv)
@@ -1412,7 +1423,7 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 				if (alHead(t14) == nil) {
 					return alValues(nil, alTail(t14), 0, 0)
 				} else {
-					r := xalTranslateEmitOpts(modName, defuns, alTail(vres), laws, defMap, tenv, usePre, alTail(t15))
+					r := xalTranslateEmitOpts(modName, defuns, alTail(vres), laws, defMap, tenv, usePre, alAt(t15, 1))
 					return alValues(alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3))
 				}
 			}

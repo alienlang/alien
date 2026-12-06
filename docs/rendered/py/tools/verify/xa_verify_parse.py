@@ -1562,6 +1562,8 @@ def xan_pure_builtin_p(op):
         return True
     elif al_equal(__xar_case_k, sym("vec")):
         return True
+    elif al_equal(__xar_case_k, sym("vec-make")):
+        return True
     elif al_equal(__xar_case_k, sym("vec-ref")):
         return True
     elif al_equal(__xar_case_k, sym("vec-set")):

@@ -3396,13 +3396,14 @@ func xaStrictCheckBodyLoop(stk any, st0 any, fn any) any {
 	}
 }
 
-// Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`.
+// Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+// reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
 func xaStrictCheckTypedBinders(bs any, st0 any, fn any, what any) any {
 	if (pairp(bs) == nil) {
 		return true
 	} else {
 		b := alHead(bs)
-		if (pairp(b) && pairp(alTail(b))) {
+		if (pairp(b) && pairp(alTail(b)) && (!(alEq(alHead(b), alSym("__xa_re"))))) {
 			_ok := xaStrictCheckRawTypeLoop([]any{nth(1, b)}, st0, fn, alCat(what, alCat(" ", alStr(alHead(b)))))
 			return xaStrictCheckTypedBinders(alTail(bs), st0, fn, what)
 		} else {

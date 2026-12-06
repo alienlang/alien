@@ -1623,6 +1623,8 @@ pub fn xan_pure_builtin_p(op: Val) -> Val {
         true
     } else if __xar_case_k == sym("vec") {
         true
+    } else if __xar_case_k == sym("vec-make") {
+        true
     } else if __xar_case_k == sym("vec-ref") {
         true
     } else if __xar_case_k == sym("vec-set") {

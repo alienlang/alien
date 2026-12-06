@@ -1181,7 +1181,7 @@
                               (fx= (fxmod (fx- (nth 2 f) 1000) 64) 0)))
                         ((equal h "__xa_type_meta")
                          (and (or (fx= (xal-list-len f) 5)
-                                  (and (fx= (xal-list-len f) 6) (eq (nth 5 f) t)))
+                                  (and (fx= (xal-list-len f) 6) (or (eq (nth 5 f) t) (xal-xif-ref-mark-p (nth 5 f)))))
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
                               (numberp (nth 2 f)) (not (f64p (nth 2 f))) (>= (nth 2 f) 0)
                               (xal-xif-str-list-p (nth 3 f))
@@ -1245,6 +1245,108 @@
     ((and (pairp xs) (xal-xif-hdr-tparam-p (car xs)))
      (xal-xif-hdr-tparam-list-p (cdr xs)))
     (t nil)))
+
+;; True when the worklist holds no symbol in the reserved `__xa_` namespace, no improper tail, and at most 4096
+;; nodes: a serialized refinement predicate may only name user code and builtins (float and vector literals are data).
+(def- xal-xif-mark-clean-p ((stk list) (n i64)) -> bool
+  (cond
+    ((null stk) t)
+    ((fx> n 4096) nil)
+    ((pairp (car stk))
+     (if (xal-xif-proper-list-p (car stk))
+       (xal-xif-mark-clean-p (append (car stk) (cdr stk)) (fx+ n 1))
+       nil))
+    ((and (symbolp (car stk)) (not (null (car stk)))
+       (let ((s (string-downcase (str (car stk))))) (and (fx>= (len s) 5) (equal (sub s 0 5) "__xa_"))))
+     nil)
+    (t (xal-xif-mark-clean-p (cdr stk) (fx+ n 1)))))
+
+;; True for a refinement binder symbol, exactly as the compiler's `xa-ref-binder-sym-p`: not nil, `t`, `_`, a keyword,
+;; a `!` effect token or a module-qualified `a/b` name (the reserved `__xa_` space is rejected by the clean check).
+(def- xal-xif-binder-p (b) -> bool
+  (and (symbolp b) (not (null b)) (not (eq b t))
+    (let ((s (string-downcase (str b))))
+      (and (fx> (len s) 0) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 33)) (not (equal s "t")) (not (equal s "nil"))
+        (not (equal s "_")) (fx< (string-find s "/" 0) 0)))))
+
+;; True when every element of `ps` is a call-shaped predicate `(head ...)` with a symbol head.
+(def- xal-xif-preds-p (ps) -> bool
+  (cond
+    ((null ps) t)
+    ((and (pairp ps) (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps)))))
+     (xal-xif-preds-p (cdr ps)))
+    (t nil)))
+
+;; True when every chain level is `(binder pred ...)` with at least one predicate.
+(def- xal-xif-levels-p (lvs) -> bool
+  (cond
+    ((null lvs) t)
+    ((and (pairp lvs) (pairp (car lvs)) (xal-xif-binder-p (car (car lvs))) (pairp (cdr (car lvs)))
+       (xal-xif-preds-p (cdr (car lvs))))
+     (xal-xif-levels-p (cdr lvs)))
+    (t nil)))
+
+;; Head of a container type node of a `(ctr T)` mark (`list`, `vec`, `vector`, `pvec`, `map`), or "".
+(def- xal-xif-ctr-head (x) -> str
+  (if (and (pairp x) (symbolp (car x)) (not (null (car x))))
+    (let ((h (string-downcase (str (car x))))
+          (n (xal-list-len x)))
+      (cond
+        ((and (fx= n 2) (or (equal h "list") (equal h "vec") (equal h "vector") (equal h "pvec"))) h)
+        ((and (fx= n 3) (or (equal h "vec") (equal h "vector")) (or (symbolp (nth 2 x)) (and (numberp (nth 2 x)) (not (f64p (nth 2 x)))))) h)
+        ((and (fx= n 3) (equal h "map")) h)
+        (t "")))
+    ""))
+
+;; True for a record type node `(record item ...)`.
+(def- xal-xif-rec-p (x) -> bool
+  (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "record")))
+
+;; True for a nullable type node `(? T)`.
+(def- xal-xif-opt-p (x) -> bool
+  (and (pairp x) (symbolp (car x)) (equal (str (car x)) "?") (fx= (xal-list-len x) 2)))
+
+;; True for the top of a `(ctr T)` mark: a container, a nullable container or alias name `(? Name)`, or a record.
+(def- xal-xif-ctr-top-p (x) -> bool
+  (let ((t0 (if (xal-xif-opt-p x) (nth 1 x) x)))
+    (or (xal-xif-rec-p t0) (not (equal (xal-xif-ctr-head t0) ""))
+      (and (xal-xif-opt-p x) (symbolp t0) (not (null t0)) (not (eq t0 t))))))
+
+;; Field types of a record's items `(:k T)` / `(:k :opt T)` pushed onto `stk`; `&open` and its row stay out.
+(def- xal-xif-rec-items ((items any) (stk list)) -> list
+  (cond
+    ((not (pairp items)) stk)
+    ((and (pairp (car items)) (fx>= (xal-list-len (car items)) 2))
+     (xal-xif-rec-items (cdr items) (cons (car (reverse (car items))) stk)))
+    (t (xal-xif-rec-items (cdr items) stk))))
+
+;; Validates every type node of a `(ctr T)` mark: names, length indices, containers, `(? T)`, record forms, and
+;; inline refinement specs `(Base binder pred ...)` with a valid binder and call-shaped predicates.
+(def- xal-xif-ctr-types-p ((stk list) (n i64)) -> bool
+  (cond
+    ((null stk) t)
+    ((fx> n 4096) nil)
+    ((or (symbolp (car stk)) (and (numberp (car stk)) (not (f64p (car stk))))) (xal-xif-ctr-types-p (cdr stk) (fx+ n 1)))
+    ((not (and (pairp (car stk)) (xal-xif-proper-list-p (car stk)))) nil)
+    ((not (equal (xal-xif-ctr-head (car stk)) "")) (xal-xif-ctr-types-p (append (cdr (car stk)) (cdr stk)) (fx+ n 1)))
+    ((xal-xif-opt-p (car stk)) (xal-xif-ctr-types-p (cons (nth 1 (car stk)) (cdr stk)) (fx+ n 1)))
+    ((xal-xif-rec-p (car stk)) (xal-xif-ctr-types-p (xal-xif-rec-items (cdr (car stk)) (cdr stk)) (fx+ n 1)))
+    ((and (fx>= (xal-list-len (car stk)) 3) (symbolp (car (car stk))) (xal-xif-binder-p (nth 1 (car stk)))
+       (xal-xif-preds-p (cdr (cdr (car stk)))))
+     (xal-xif-ctr-types-p (cdr stk) (fx+ n 1)))
+    (t nil)))
+
+;; Strict check of slot 5 of a `__xa_type_meta` record: `(refine (binder pred ...) ...)`, the base-first chain
+;; levels of a refined alias, or `(ctr T)`, the raw container, nullable container or record target of an alias that
+;; carries a refinement inside.
+(def- xal-xif-ref-mark-p (m) -> bool
+  (and (pairp m) (xal-xif-proper-list-p m) (symbolp (car m)) (pairp (cdr m))
+    (xal-xif-mark-clean-p (list m) 0)
+    (let ((h (string-downcase (str (car m)))))
+      (cond
+        ((equal h "refine") (xal-xif-levels-p (cdr m)))
+        ((equal h "ctr") (and (null (cdr (cdr m))) (xal-xif-ctr-top-p (nth 1 m)) (xal-xif-ctr-types-p (list (nth 1 m)) 0)))
+        (t nil)))))
 
 ;; Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
 (def xal-xif-proper-list-p (xs) -> bool
@@ -2726,8 +2828,8 @@
 
 ;; Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 ;; the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-;; names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-;; declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+;; names those units publish plus every name a pulled Wave-T14 template mentions or a pulled refinement mark calls
+;; (Wave-T18D), and the externs its link lists declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 ;; helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 ;; those names are added here or the direct dispatch would reach an undeclared symbol.
 (def xal-xif-mods-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> vec
@@ -2740,15 +2842,40 @@
          (tg (xal-tgen-extend self ictx (xal-xif-meta-closure seed self ictx (at r2 0)) (at r2 1) (map) 0
                (xal-tgen-bin-names pbin 0 (len pbin) (map))))
          (mods (at tg 0))
-         (snames2 (xal-sort-str-list (map-keys (at tg 1))))
+         (mk (xal-xif-mark-sig-names (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil) (at ictx 2) (map)))
+         (snames2 (xal-sort-str-list (map-keys (xal-xif-union-keys (map-keys mk) (at tg 1)))))
          (impls (xal-sort-str-list
                   (map-keys (xal-xif-impl-names
                               (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)
                               (at ictx 2) (map)))))
-         (xnames (xal-sort-str-list (map-keys (xal-xif-union-keys impls (at tg 2))))))
+         (xnames (xal-sort-str-list (map-keys (xal-xif-union-keys impls (xal-xif-union-keys (map-keys mk) (at tg 2)))))))
     (vec mods (if (null impls) snames2 (xal-sort-str-list (append impls snames2)))
       (if (null xnames) "" (xal-xif-names-bin xnames nil))
       (xal-tgen-link-map (at tg 3) (map)))))
+
+;; Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
+;; `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring
+;; unit also receives that helper's stub.
+(def xal-xif-mark-sig-names ((metas xal-StrList) (smap xal-VecMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null metas)
+    acc
+    (xal-xif-mark-sig-names (cdr metas) smap
+      (if (string-eq-at (car metas) 0 "(__xa_type_meta")
+        (let ((r (try-parse-lisp (car metas))))
+          (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1))) (fx= (xal-list-len (car (at r 1))) 6)
+                (pairp (nth 5 (car (at r 1)))))
+            (xal-xif-mark-syms (list (nth 5 (car (at r 1)))) smap acc 0)
+            acc))
+        acc))))
+
+;; Worklist worker of `xal-xif-mark-sig-names` over one mark's nodes (bounded by the mark node budget).
+(def- xal-xif-mark-syms ((stk list) (smap xal-VecMap) (acc xal-StrSet) (n i64)) -> xal-StrSet
+  (cond
+    ((or (null stk) (fx> n 4096)) acc)
+    ((pairp (car stk)) (xal-xif-mark-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) smap acc (fx+ n 1)))
+    ((and (symbolp (car stk)) (not (null (car stk))) (has smap (str (car stk))))
+     (xal-xif-mark-syms (cdr stk) smap (put acc (str (car stk)) t) (fx+ n 1)))
+    (t (xal-xif-mark-syms (cdr stk) smap acc (fx+ n 1)))))
 
 ;; A name set holding a list's names and a set's keys.
 (def xal-xif-union-keys ((xs xal-StrList) (set xal-StrSet)) -> xal-StrSet

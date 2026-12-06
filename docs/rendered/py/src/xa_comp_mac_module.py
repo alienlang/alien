@@ -2208,7 +2208,15 @@ def xa_ta_valid_meta_p(m):
                     if symbolp(head(m))
                     else None
                 )
-                if (al_equal(xa_list_len(m), 5) or (al_equal(xa_list_len(m), 6) and al_eq(nth(5, m), True)))
+                if al_truthy((
+                    True
+                    if al_equal(xa_list_len(m), 5)
+                    else (
+                        (True if al_eq(nth(5, m), True) else xa_ref_mark_shape_p(nth(5, m)))
+                        if al_equal(xa_list_len(m), 6)
+                        else None
+                    )
+                ))
                 else None
             )
             if al_truthy(xa_proper_list_p(m))
@@ -2231,7 +2239,7 @@ def xa_ta_seed_metas(ifm, sdmap, tamap):
             else:
                 nm = string_downcase(nth(1, m))
                 ent = (
-                    [nth(2, m), nth(3, m), nth(4, m), True]
+                    [nth(2, m), nth(3, m), nth(4, m), nth(5, m)]
                     if al_equal(xa_list_len(m), 6)
                     else [nth(2, m), nth(3, m), nth(4, m)]
                 )
@@ -2922,7 +2930,7 @@ def xa_expand_type_aliases_if(forms, ifm):
 # Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
 # after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 def xa_expand_type_aliases_lim(forms, ifm, nodelim):
-    return xa_ta_expand_lim_d(xa_ref_desugar(forms), ifm, nodelim)
+    return xa_ta_expand_lim_d(xa_ref_desugar_if(forms, ifm), ifm, nodelim)
 
 # Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
 def xa_ta_expand_lim_d(forms, ifm, nodelim):
@@ -2940,20 +2948,21 @@ def xa_ta_expand_lim_d(forms, ifm, nodelim):
         tmetas = xa_ta_validate_all(order, sdmap, dst0, tamap, True, tlim, xa_ta_total_lim(nodelim), None)
         return xa_append_fast(tmetas, xa_ta_rw_top_loop(forms, sdmap, dst1, tamap, tlim, None))
 
-# Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
-# serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
-# expanding the name here would hand this unit the bare base type and silently drop the contract the
-# declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
-# named at the use site instead of compiling into an unchecked value.
+# Fails closed when a type alias seeded from ANOTHER compilation unit carries the legacy bare `t` refinement
+# marker in slot 5 of its `__xa_type_meta` record (an interface that names a refined alias without serializing
+# its predicate). A `(refine ...)` / `(ctr ...)` mark carries the predicate itself; the refinement pass seeded with
+# the same metas (`xa-ref-desugar-if`) has validated it and lowered every use, so expansion proceeds.
 def xa_ta_chk_foreign_refined(low, ent):
-    if (pairp(ent) and al_equal(xa_list_len(ent), 4) and (not (nth(3, ent) is None))):
+    if (pairp(ent) and
+        al_equal(xa_list_len(ent), 4) and
+        (not (nth(3, ent) is None)) and
+        (xa_ref_mark_shape_p(nth(3, ent)) is None)):
         raise RuntimeError(("Type error: refined type alias " + (low + " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")))
     else:
         return True
 
-# Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
-# sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
-# bare base type.
+# Appends to each `__xa_type_meta` whose alias name has a refinement mark in `names` (`xa-ref-export-marks`) that
+# mark as slot 5, so a sibling unit importing the alias keeps its predicate instead of reading the bare base type.
 def xa_ta_mark_refined_metas(metas, names, acc):
     if (metas is None):
         return reverse(acc)
@@ -2961,12 +2970,12 @@ def xa_ta_mark_refined_metas(metas, names, acc):
         m = head(metas)
         return xa_ta_mark_refined_metas(tail(metas), names, cons(
             (
-                xa_append_fast(m, [True])
+                xa_append_fast(m, [xa_sb_get_val(string_downcase(nth(1, m)), names)])
                 if (pairp(m) and
                     al_truthy(xa_proper_list_p(m)) and
                     al_equal(xa_list_len(m), 5) and
                     stringp(nth(1, m)) and
-                    (not (xa_sb_has_p(string_downcase(nth(1, m)), names) is None)))
+                    (not (xa_sb_get_val(string_downcase(nth(1, m)), names) is None)))
                 else m
             ),
             acc
@@ -2975,7 +2984,7 @@ def xa_ta_mark_refined_metas(metas, names, acc):
 # The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 # or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 def xa_ta_own_metas(forms0, ifm):
-    return xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar(forms0), ifm), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
+    return xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar_if(forms0, ifm), ifm), xa_ref_export_marks(forms0, ifm), None)
 
 # Desugared worker of `xa-ta-own-metas`.
 def xa_ta_own_metas_d(forms, ifm):
@@ -2990,13 +2999,10 @@ def xa_ta_own_metas_d(forms, ifm):
 
 # `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 # take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
-# each refined one carrying the marker that makes a sibling's use of it fail closed.
+# each refined one carrying its serialized refinement mark.
 def xa_ta_xif_expand_if(forms0, ifm):
-    r = xa_ta_xif_expand_d(xa_ref_desugar(forms0), ifm)
-    return cons(
-        head(r),
-        xa_ta_mark_refined_metas(tail(r), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
-    )
+    r = xa_ta_xif_expand_d(xa_ref_desugar_if(forms0, ifm), ifm)
+    return cons(head(r), xa_ta_mark_refined_metas(tail(r), xa_ref_export_marks(forms0, ifm), None))
 
 # Desugared worker of `xa-ta-xif-expand-if`.
 def xa_ta_xif_expand_d(forms, ifm):

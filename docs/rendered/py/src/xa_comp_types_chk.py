@@ -2338,13 +2338,14 @@ def xa_strict_check_body_loop(stk, st0, fn):
                 else:
                     return xa_strict_check_body_loop(xa_rev_prepend(args, rem), st0, fn)
 
-# Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`.
+# Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+# reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
 def xa_strict_check_typed_binders(bs, st0, fn, what):
     if (pairp(bs) is None):
         return True
     else:
         b = head(bs)
-        if (pairp(b) and pairp(tail(b))):
+        if (pairp(b) and pairp(tail(b)) and (not al_eq(head(b), sym("__xa_re")))):
             _ok = xa_strict_check_raw_type_loop([nth(1, b)], st0, fn, (what + (" " + str(head(b)))))
             return xa_strict_check_typed_binders(tail(bs), st0, fn, what)
         else:

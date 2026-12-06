@@ -1378,6 +1378,8 @@ function xaRecStripRef(typ, tnames, tpset) {
 function xaRecStripRefCore(typ, tnames, tpset) {
   if (al_truthy(xaRecTypeP(typ))) {
     return cons(head(typ), xaRecStripRefItems(tail(typ), tnames, tpset, null));
+  } else if ((!(xaRefCtrParts(typ, tnames) === null))) {
+    return xaRefCtrStrip(typ, tnames, tpset);
   } else if (al_equal(xaRefSpecKind(typ, tnames, tpset), 2n)) {
     return head(typ);
   } else {

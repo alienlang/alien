@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 334 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 332 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -186,7 +186,7 @@ def xan_t15_field_refine(ty, refs, aliases, depth: int):
     if (depth > 32):
         return None
     elif (symbolp(ty) and (not (ty is None)) and (string_downcase(str(ty)) in aliases)):
-        r = xan_t15_refine_shape(aliases.get(string_downcase(str(ty))))
+        r = xan_t18_rec_follow_refine(ty, aliases, 0)
         if (r is None):
             return None
         else:
@@ -267,10 +267,7 @@ def xan_t15_nested_t12_p(ty, aliases, top: bool, depth: int) -> bool:
     elif (symbolp(ty) and (not (ty is None))):
         return (
             al_bool((not al_truthy(top))) and
-            (
-                al_bool((string_downcase(str(ty)) in aliases)) and
-                al_bool((not (xan_t15_refine_shape(aliases.get(string_downcase(str(ty)))) is None)))
-            )
+            al_bool((not (xan_t18_rec_follow_refine(ty, aliases, 0) is None)))
         )
     elif (not (pairp(ty) and al_truthy(xan_proper_list_p(ty)))):
         return None
@@ -641,7 +638,13 @@ def xan_t15_rw_types(e, rc):
 # Struct declaration of one record shape: a value field per key and a presence flag per optional key.
 # local
 def xan_t15_struct_decl(ri):
-    return cons(sym("struct"), cons(string_to_symbol(al_at(ri, 0)), xan_t15_struct_fields(al_at(ri, 2), None)))
+    return cons(
+        sym("struct"),
+        cons(
+            string_to_symbol(al_at(ri, 0)),
+            xan_t18_rec_open_struct_fields(ri, xan_t15_struct_fields(al_at(ri, 2), None))
+        )
+    )
 
 # Field list of xan-t15-struct-decl.
 # local
@@ -984,7 +987,17 @@ def xan_t15_rw_tails(xs, wenv, want, all_tails: bool, acc, ks):
         return [True, reverse(acc), xan_t15_join_kinds(ks)]
     else:
         tail_p = (all_tails if al_truthy(all_tails) else al_bool((tail(xs) is None)))
-        r = xan_t15_rw_expr(head(xs), wenv, (want if al_truthy(tail_p) else None))
+        r0 = xan_t15_rw_expr(head(xs), wenv, (want if al_truthy(tail_p) else None))
+        co = (
+            xan_t18_rec_coerce_open(al_at(r0, 1), al_at(r0, 2), want, al_at(wenv, 1))
+            if (al_truthy(tail_p) and
+                al_truthy(al_at(r0, 0)) and
+                stringp(want) and
+                stringp(al_at(r0, 2)) and
+                (not al_equal(al_at(r0, 2), want)))
+            else None
+        )
+        r = (r0 if (co is None) else co)
         if (al_at(r, 0) is None):
             return r
         elif ((not al_truthy(tail_p)) and stringp(al_at(r, 2))):
@@ -1053,15 +1066,23 @@ def xan_t15_bind_one(b, wenv, init_r):
     typed = pairp(head(b))
     nm = (head(head(b)) if al_truthy(typed) else head(b))
     want = (xan_t15_ty_rec(head(tail(head(b))), al_at(wenv, 1)) if al_truthy(typed) else None)
-    k = al_at(init_r, 2)
-    if al_eq(k, sym("mixed")):
+    co = (
+        xan_t18_rec_coerce_open(al_at(init_r, 1), al_at(init_r, 2), want, al_at(wenv, 1))
+        if (stringp(want) and stringp(al_at(init_r, 2)) and (not al_equal(want, al_at(init_r, 2))))
+        else None
+    )
+    ir = (init_r if (co is None) else co)
+    k = al_at(ir, 2)
+    if (al_at(ir, 0) is None):
+        return ir
+    elif al_eq(k, sym("mixed")):
         return xan_t15_bad("Unmodelled record operation: record value with an ambiguous shape")
     elif (stringp(want) and (not al_equal(want, k))):
         return xan_t15_bad(("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it" + " through a typed function parameter"))
     elif (al_truthy(typed) and stringp(k) and (not al_equal(want, k))):
         return xan_t15_bad(("Unmodelled record operation: record bound to " + str(nm) + " at another type"))
     else:
-        return xan_t15_ok([head(b), al_at(init_r, 1)], (k if stringp(k) else (sym("clo") if al_eq(k, sym("clo")) else sym("none"))))
+        return xan_t15_ok([head(b), al_at(ir, 1)], (k if stringp(k) else (sym("clo") if al_eq(k, sym("clo")) else sym("none"))))
 
 # Rewrite let/let* bindings: `seq` threads the environment through the initializers (let*), otherwise every
 # initializer sees the outer environment. Returns `(vec ok binds vars)`.
@@ -1164,7 +1185,16 @@ def xan_t15_rw_call_args(as_, pts, wenv, f, i: int, acc):
         return [True, reverse(acc), None]
     else:
         want = xan_t15_ty_rec(head(pts), al_at(wenv, 1))
-        r = xan_t15_rw_expr(head(as_), wenv, want)
+        r0 = xan_t15_rw_expr(head(as_), wenv, want)
+        co = (
+            xan_t18_rec_coerce_open(al_at(r0, 1), al_at(r0, 2), want, al_at(wenv, 1))
+            if (al_truthy(al_at(r0, 0)) and
+                stringp(want) and
+                stringp(al_at(r0, 2)) and
+                (not al_equal(al_at(r0, 2), want)))
+            else None
+        )
+        r = (r0 if (co is None) else co)
         k = al_at(r, 2)
         if (al_at(r, 0) is None):
             return r
@@ -1194,7 +1224,14 @@ def xan_t15_lit_loop(xs, ri, wenv, i: int, binds, got, seen: dict[str, bool]):
         elif ((f is None) and al_truthy(al_at(ri, 1))):
             return xan_t15_bad(("Type error: closed record does not accept key " + k))
         elif (f is None):
-            return xan_t15_bad(("Unmodelled record operation: undeclared key " + k + " in an open record literal"))
+            r = xan_t15_rw_expr(head(tail(xs)), wenv, None)
+            tmp = string_to_symbol(("__xan_m" + str(i)))
+            if (al_at(r, 0) is None):
+                return r
+            elif al_truthy(xan_t15_reck_p(al_at(r, 2))):
+                return xan_t15_bad(("Unmodelled record operation: record value in extra key " + k))
+            else:
+                return xan_t15_lit_loop(tail(tail(xs)), ri, wenv, al_wrap((i + 1)), cons([tmp, al_at(r, 1)], binds), got, map_put(seen, k, True))
         else:
             want = xan_t15_ty_rec(al_at(f, 2), al_at(wenv, 1))
             r = xan_t15_rw_expr(head(tail(xs)), wenv, want)
@@ -1213,7 +1250,14 @@ def xan_t15_lit_finish(ri, binds, got):
     if stringp(args):
         return xan_t15_bad(("Type error: record is missing required key " + args))
     else:
-        return xan_t15_ok([sym("let*"), binds, cons(string_to_symbol(("make-" + string_downcase(al_at(ri, 0)))), args)], al_at(ri, 0))
+        return xan_t15_ok([
+            sym("let*"),
+            binds,
+            cons(
+                string_to_symbol(("make-" + string_downcase(al_at(ri, 0)))),
+                xan_t18_rec_open_lit_args(ri, args)
+            )
+        ], al_at(ri, 0))
 
 # Constructor arguments in struct field order: a required key's temporary, an optional key's temporary and `t`
 # when present or `nil nil` when absent; the first missing required key is returned as a string instead.
@@ -1585,26 +1629,7 @@ def xan_t15_merge_args(fs, ri, rj, acc):
 # record, its predicates over the field read, guarded by the presence flag for an optional key.
 # local
 def xan_t15_ref_clauses(head_2, ri, subj, acc):
-    return xan_t15_ref_clauses_loop(al_at(ri, 2), head_2, ri, subj, acc)
-
-# Loop of xan-t15-ref-clauses.
-# local
-def xan_t15_ref_clauses_loop(fs, head_2, ri, subj, acc):
-    if (fs is None):
-        return acc
-    else:
-        f = head(fs)
-        return xan_t15_ref_clauses_loop(tail(fs), head_2, ri, subj, xan_t15_ref_preds(al_at(f, 5), head_2, ri, f, subj, acc))
-
-# One contract clause per predicate of one field.
-# local
-def xan_t15_ref_preds(ps, head_2, ri, f, subj, acc):
-    if (ps is None):
-        return acc
-    else:
-        p = xan_t15_subst_sym(head(ps), sym("__xan_fld"), [xan_t15_kacc(ri, f), subj])
-        g = (p if al_truthy(al_at(f, 1)) else [sym("or"), [sym("not"), [xan_t15_hacc(ri, f), subj]], p])
-        return xan_t15_ref_preds(tail(ps), head_2, ri, f, subj, cons([head_2, g], acc))
+    return xan_t18_rec_ref_clauses(head_2, ri, subj, acc)
 
 # `requires` clauses for every record parameter with refined fields.
 # local

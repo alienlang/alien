@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T18D: an inline refinement written directly on a `lambda` binder, on a refined alias (`(x Port (> x 1023))`)
+;; or on a plain base (`(x i64 (> x 0))`), passes the pre-macro shape check and lowers to the lambda's always-on
+;; entry check, conjoined with the alias predicate. It holds without `--check-contracts`, like every lambda guard.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+
+;; The value, or the error message, of one thunk.
+(def try1 (f) !try
+  (let ((r (xa-try f)))
+    (at r 1)))
+
+;; Applies the refined lambdas to accepted and rejected arguments.
+(def main () -> (list any) !try
+  (let ((hi (lambda ((x Port (> x 1023))) (+ x 1)))
+        (pos (lambda ((x i64 (> x 0)) (y i64)) (+ x y))))
+    (list (try1 (lambda () (funcall hi 8080)))
+      (try1 (lambda () (funcall hi 80)))
+      (try1 (lambda () (funcall hi 70000)))
+      (try1 (lambda () (funcall pos 1 2)))
+      (try1 (lambda () (funcall pos 0 2))))))

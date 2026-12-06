@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 44 fns, 0 structs | 10 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2]).
@@ -434,7 +434,11 @@ xal_run_self_test_sigs() ->
                                                                     case xal_run_self_test_t14_tgen() of
                                                                         AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                                                                         _ ->
-                                                                            xal_run_self_test_t15()
+                                                                            case xal_run_self_test_t15() of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    xal_st_ref_marks()
+                                                                            end
                                                                     end
                                                             end
                                                     end
@@ -443,6 +447,63 @@ xal_run_self_test_sigs() ->
                             end
                     end
             end
+    end.
+
+%% Wave-T18D: slot 5 of `__xa_type_meta` carries a refined alias's predicate (`(refine (b pred ...) ...)`) or a refined
+%% container alias's raw target (`(ctr T)`); the linker accepts exactly those shapes and the legacy `t` marker, and
+%% rejects reserved `__xa_` names, bad binders, non-call predicates, improper lists and non-container targets.
+% local
+% -spec xal_st_ref_marks() -> string() | nil.
+xal_st_ref_marks() ->
+    Ok = [
+        "(__xa_type_meta \"port\" 0 nil i64 (refine (p (and (>= p 1) (<= p 65535)))))",
+        "(__xa_type_meta \"privport\" 0 nil port (refine (q (<= q 1023))))",
+        "(__xa_type_meta \"ports\" 0 nil (vec i64) (ctr (vec Port)))",
+        "(__xa_type_meta \"pm\" 0 nil (map str i64) (ctr (map str Port)))",
+        "(__xa_type_meta \"legacy\" 0 nil i64 t)",
+        "(__xa_type_meta \"optport\" 0 nil (? i64) (ctr (? Port)))",
+        "(__xa_type_meta \"rr\" 0 nil (record (:p i64)) (ctr (record (:p Port) (:q :opt (i64 q (> q 0))))))",
+        "(__xa_type_meta \"p4\" 0 nil (vec i64 4) (ctr (vec Port 4)))",
+        "(__xa_type_meta \"pos\" 0 nil (vec i64) (ctr (vec (i64 p (> p 0)))))",
+        "(__xa_type_meta \"posf\" 0 nil f64 (refine (x (> x 0.0))))"
+    ],
+    Bad = [
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p (__xa_contract_fail \"x\"))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (__xa_re (> __xa_re 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (:k (> 1 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p 5)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (p (> p . 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr (fn (i64) i64)))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr (vec Port) extra))",
+        "(__xa_type_meta \"p\" 0 nil i64 (assume (p (> p 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 nil)",
+        "(__xa_type_meta \"p\" 0 nil (vec i64) (ctr (vec (i64 p 123))))",
+        "(__xa_type_meta \"p\" 0 nil (vec i64) (ctr (vec (i64 _ (> 1 0)))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (_ (> 1 0))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (refine (a/b (> a/b 0))))",
+        "(__xa_type_meta \"p\" 0 nil (? i64) (ctr (? (__xa_x))))",
+        "(__xa_type_meta \"p\" 0 nil i64 (ctr Port))"
+    ],
+    case (not al_truthy(xal_st_all_valid_meta_p(Ok))) of
+        true -> "Self-test failed: XIF1 rejected a well-formed refinement mark in __xa_type_meta";
+        false -> case al_truthy(xal_st_any_valid_meta_p(Bad)) of
+            true -> "Self-test failed: XIF1 accepted a malformed refinement mark in __xa_type_meta";
+            false -> nil
+        end
+    end.
+
+%% True when every metadata text of a list passes `xal-xif-valid-meta-p`.
+% local
+% -spec xal_st_all_valid_meta_p(xal_strlist()) -> boolean().
+xal_st_all_valid_meta_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case al_truthy(xal_xif_valid_meta_p(al_car(Ms))) of
+            true -> xal_st_all_valid_meta_p(al_cdr(Ms));
+            false -> nil
+        end
     end.
 
 %% Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected

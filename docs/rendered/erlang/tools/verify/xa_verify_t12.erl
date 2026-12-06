@@ -1542,7 +1542,11 @@ xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowTop) ->
                     case (not al_null(xan_t12_opt_type_refine_in(Ty, NormAmap, TpSet))) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet)
+                            case xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xan_t18_ref_container_app_p(Ty, NormAmap, TpSet)
+                            end
                     end
             end;
         false -> nil
@@ -1582,12 +1586,14 @@ xan_t12_expand_data_args(Args, NormAmap, TpSet, Acc) ->
 %% arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
 xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowTop) ->
     case (al_truthy(AllowTop) andalso al_truthy(xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet))) of
-        true ->
-            xan_let_ok(
-                (eargs(xan_t12_expand_data_args(al_cdr(Ty), NormAmap, TpSet, nil)))(),
-                [true | al_cons(al_car(Ty), eargs)]
-            );
-        false -> xan_expand_type(Ty, NormAmap, TpSet)
+        true -> xan_let_ok(
+            (eargs(xan_t12_expand_data_args(al_cdr(Ty), NormAmap, TpSet, nil)))(),
+            [true | al_cons(al_car(Ty), eargs)]
+        );
+        false -> case (al_truthy(AllowTop) andalso al_truthy(xan_t18_ref_container_app_p(Ty, NormAmap, TpSet))) of
+            true -> xan_t18_expand_container_type(Ty, NormAmap, TpSet);
+            false -> xan_expand_type(Ty, NormAmap, TpSet)
+        end
     end.
 
 %% Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
@@ -2670,7 +2676,9 @@ xan_t14_kind_inv_in_p(Stk, InvSet) ->
         true -> nil;
         false ->
             K = xan_strip_utd(al_car(Stk)),
-            case (al_truthy(xan_t12_ref_k_p(K)) orelse al_truthy(xan_t12_symset_k_p(K))) of
+            case (al_truthy(xan_t12_ref_k_p(K)) orelse
+                al_truthy(xan_t12_symset_k_p(K)) orelse
+                al_truthy(xan_t18_ref_container_kind_p(K))) of
                 true -> true;
                 false -> case (not ((is_list(K) andalso K =/= []) andalso al_truthy(xan_proper_list_p(K)))) of
                     true -> xan_t14_kind_inv_in_p(al_cdr(Stk), InvSet);
@@ -2691,17 +2699,20 @@ xan_t14_slot_inv_p(K, InvSet) ->
     Kk = xan_strip_utd(K),
     case (not (is_list(Kk) andalso Kk =/= [])) of
         true -> nil;
-        false -> case (((al_car(Kk) =:= struct) orelse (al_car(Kk) =:= data)) andalso al_pairp(al_cdr(Kk))) of
-            true -> case maps:is_key(al_car(al_cdr(Kk)), InvSet) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xan_t14_kind_inv_in_p(al_cdr(al_cdr(Kk)), InvSet)
-            end;
-            false -> case (al_car(Kk) =:= opt) of
-                true -> xan_t14_slot_inv_p(al_cdr(Kk), InvSet);
-                false -> case ((al_car(Kk) =:= union) orelse (al_car(Kk) =:= tuple)) of
-                    true -> xan_t14_slots_inv_p(al_cdr(Kk), InvSet);
-                    false -> nil
+        false -> case al_truthy(xan_t18_ref_container_kind_p(Kk)) of
+            true -> true;
+            false -> case (((al_car(Kk) =:= struct) orelse (al_car(Kk) =:= data)) andalso al_pairp(al_cdr(Kk))) of
+                true -> case maps:is_key(al_car(al_cdr(Kk)), InvSet) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xan_t14_kind_inv_in_p(al_cdr(al_cdr(Kk)), InvSet)
+                end;
+                false -> case (al_car(Kk) =:= opt) of
+                    true -> xan_t14_slot_inv_p(al_cdr(Kk), InvSet);
+                    false -> case ((al_car(Kk) =:= union) orelse (al_car(Kk) =:= tuple)) of
+                        true -> xan_t14_slots_inv_p(al_cdr(Kk), InvSet);
+                        false -> nil
+                    end
                 end
             end
         end

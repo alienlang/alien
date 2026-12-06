@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -87,7 +87,7 @@ def xal_ta_expand_type_budget(ty, taenv, subst, active, depth, budget):
         n = xal_proper_list_len(args)
         s = xal_unbang_type_str(hd)
         b1 = al_wrap((budget - 1))
-        if al_eq(hd, sym("quote")):
+        if (al_eq(hd, sym("quote")) or al_truthy(xal_t18_ctr_type_p(ty))):
             return cons(True, cons(ty, b1))
         elif al_truthy(xal_t14_ref_type_p(ty)):
             return xal_let_ok(
@@ -810,7 +810,7 @@ def xal_verify_purity_with_parsed(parsed, tmap, fn_tmap, allowed, effects, vmap)
                 )
             else:
                 fname = str(al_at(drec, 0))
-                bnd0 = xal_pure_add_syms(al_at(drec, 1), {})
+                bnd0 = xal_t18_pure_add_typed_params(al_at(drec, 1), al_at(drec, 3), {})
                 ens_bnd = map_put(bnd0, sym("result"), True)
                 stk0 = xal_pure_push(reverse(al_at(drec, 2)), bnd0, None)
                 stk1 = xal_pure_push(reverse(al_at(drec, 8)), bnd0, stk0)
@@ -3092,7 +3092,8 @@ def xal_emit_prelude_parts() -> list[tuple[str, str]]:
         cons("Equality", xal_emit_prelude_list_operations()),
         cons("Text", xal_emit_prelude_strings()),
         cons("", (xal_emit_prelude_bytes() + xal_emit_prelude_indexed_containers())),
-        cons("Text", xal_emit_prelude_printing())
+        cons("Text", xal_emit_prelude_printing()),
+        cons("", xal_emit_prelude_t18())
     ]
 
 # Emit the full prelude in its original declaration order for ordinary extraction.
@@ -3139,7 +3140,8 @@ def xal_emit_prelude_exports():
             "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign ",
             "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail ",
             "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym ",
-            xal_emit_prelude_bytes_exports()
+            xal_emit_prelude_bytes_exports(),
+            xal_emit_prelude_t18_exports()
         ]
     )
 
@@ -3192,6 +3194,27 @@ def xal_tenv_sop(tenv):
         return None
     else:
         return al_at(tenv, 3)
+
+# Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+def xal_tenv_rmap(tenv):
+    if ((not (tenv is None)) and (al_len(tenv) >= 6)):
+        return al_at(tenv, 5)
+    else:
+        return None
+
+# Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+def xal_tenv_with_rmap(tenv, rmap):
+    if (tenv is None):
+        return None
+    else:
+        return [
+            al_at(tenv, 0),
+            al_at(tenv, 1),
+            al_at(tenv, 2),
+            al_at(tenv, 3),
+            (al_at(tenv, 4) if (al_len(tenv) >= 5) else None),
+            rmap
+        ]
 
 # Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.
 def xal_emit_datum_list(xs, acc):

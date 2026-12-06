@@ -2593,7 +2593,15 @@ export function xaTaValidMetaP(m: unknown): unknown {
       ? (
         al_truthy(xaProperListP(m))
           ? (
-            (al_equal(xaListLen(m), 5n) || (al_equal(xaListLen(m), 6n) && al_eq(nth(5n, m), true)))
+            al_truthy((
+              al_equal(xaListLen(m), 5n)
+                ? true
+                : (
+                  al_equal(xaListLen(m), 6n)
+                    ? (al_eq(nth(5n, m), true) ? true : xaRefMarkShapeP(nth(5n, m)))
+                    : null
+                )
+            ))
               ? (
                 symbolp(head(m))
                   ? (
@@ -2660,7 +2668,7 @@ export function xaTaSeedMetas(ifm: unknown, sdmap: unknown, tamap: unknown): unk
         const nm = stringDowncase(nth(1n, m));
         const ent = (
           al_equal(xaListLen(m), 6n)
-            ? [nth(2n, m), nth(3n, m), nth(4n, m), true]
+            ? [nth(2n, m), nth(3n, m), nth(4n, m), nth(5n, m)]
             : [nth(2n, m), nth(3n, m), nth(4n, m)]
         );
         const prev = xaAvlGet(nm, tamap);
@@ -3492,7 +3500,7 @@ export function xaExpandTypeAliasesIf(forms: unknown, ifm: unknown): unknown {
  * after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
  */
 export function xaExpandTypeAliasesLim(forms: unknown, ifm: unknown, nodelim: unknown): unknown {
-  return xaTaExpandLimD(xaRefDesugar(forms), ifm, nodelim);
+  return xaTaExpandLimD(xaRefDesugarIf(forms, ifm), ifm, nodelim);
 }
 
 /** Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases. */
@@ -3514,14 +3522,16 @@ export function xaTaExpandLimD(forms: unknown, ifm: unknown, nodelim: unknown): 
 }
 
 /**
- * Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
- * serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
- * expanding the name here would hand this unit the bare base type and silently drop the contract the
- * declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
- * named at the use site instead of compiling into an unchecked value.
+ * Fails closed when a type alias seeded from ANOTHER compilation unit carries the legacy bare `t` refinement
+ * marker in slot 5 of its `__xa_type_meta` record (an interface that names a refined alias without serializing
+ * its predicate). A `(refine ...)` / `(ctr ...)` mark carries the predicate itself; the refinement pass seeded with
+ * the same metas (`xa-ref-desugar-if`) has validated it and lowered every use, so expansion proceeds.
  */
 export function xaTaChkForeignRefined(low: unknown, ent: unknown): unknown {
-  if ((pairp(ent) && al_equal(xaListLen(ent), 4n) && (!(nth(3n, ent) === null)))) {
+  if ((pairp(ent) &&
+    al_equal(xaListLen(ent), 4n) &&
+    (!(nth(3n, ent) === null)) &&
+    (xaRefMarkShapeP(nth(3n, ent)) === null))) {
     throw new Error(("Type error: refined type alias " + (low + " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
   } else {
     return true;
@@ -3529,9 +3539,8 @@ export function xaTaChkForeignRefined(low: unknown, ent: unknown): unknown {
 }
 
 /**
- * Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
- * sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
- * bare base type.
+ * Appends to each `__xa_type_meta` whose alias name has a refinement mark in `names` (`xa-ref-export-marks`) that
+ * mark as slot 5, so a sibling unit importing the alias keeps its predicate instead of reading the bare base type.
  */
 export function xaTaMarkRefinedMetas(metas: unknown, names: unknown, acc: unknown): unknown {
   if ((metas === null)) {
@@ -3544,8 +3553,8 @@ export function xaTaMarkRefinedMetas(metas: unknown, names: unknown, acc: unknow
           al_truthy(xaProperListP(m)) &&
           al_equal(xaListLen(m), 5n) &&
           stringp(nth(1n, m)) &&
-          (!(xaSbHasP(stringDowncase(nth(1n, m)), names) === null)))
-          ? xaAppendFast(m, [true])
+          (!(xaSbGetVal(stringDowncase(nth(1n, m)), names) === null)))
+          ? xaAppendFast(m, [xaSbGetVal(stringDowncase(nth(1n, m)), names)])
           : m
       ),
       acc
@@ -3558,7 +3567,7 @@ export function xaTaMarkRefinedMetas(metas: unknown, names: unknown, acc: unknow
  * or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
  */
 export function xaTaOwnMetas(forms0: unknown, ifm: unknown): unknown {
-  return xaTaMarkRefinedMetas(xaTaOwnMetasD(xaRefDesugar(forms0), ifm), xaStrListToAvl(xaRefRefinedNames(forms0), null), null);
+  return xaTaMarkRefinedMetas(xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm), xaRefExportMarks(forms0, ifm), null);
 }
 
 /** Desugared worker of `xa-ta-own-metas`. */
@@ -3577,11 +3586,11 @@ export function xaTaOwnMetasD(forms: unknown, ifm: unknown): unknown {
 /**
  * `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
  * take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
- * each refined one carrying the marker that makes a sibling's use of it fail closed.
+ * each refined one carrying its serialized refinement mark.
  */
 export function xaTaXifExpandIf(forms0: unknown, ifm: unknown): unknown {
-  const r = xaTaXifExpandD(xaRefDesugar(forms0), ifm);
-  return cons(head(r), xaTaMarkRefinedMetas(tail(r), xaStrListToAvl(xaRefRefinedNames(forms0), null), null));
+  const r = xaTaXifExpandD(xaRefDesugarIf(forms0, ifm), ifm);
+  return cons(head(r), xaTaMarkRefinedMetas(tail(r), xaRefExportMarks(forms0, ifm), null));
 }
 
 /** Desugared worker of `xa-ta-xif-expand-if`. */
