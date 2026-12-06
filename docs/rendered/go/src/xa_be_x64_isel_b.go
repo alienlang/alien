@@ -3919,7 +3919,11 @@ func xaBeX64LowerInstOpLc(ins any, ipos any, airFn any, ctx any, st any, opstr a
 		ldnR := xaBeX64NewLbl(".Lctzd_", alTail(lzeroR))
 		ldn := alHead(ldnR)
 		st0 := func() any { if (srcR == ag) { return alTail(ldnR) }; return xaBeX64LoadOpGpr(opA, 11, locMap, vmap, fr, nil, dataMap, alTail(ldnR)) }()
-		if ((!(rD == 11)) && (!(srcR == 11))) {
+		if alTruthy(xaBeX64NzCtzP(ctx, d0)) {
+			__th_1 := func() any { if (rD == srcR) { return st0 }; return xaBeX64Emit([]any{163, rD, rD}, st0) }()
+			__th_2 := xaBeX64Emit([]any{189, rD, srcR}, __th_1)
+			return xaBeX64StoreGpr(d0Xloc, rD, __th_2)
+		} else if ((!(rD == 11)) && (!(srcR == 11))) {
 			__th_1 := st0
 			__th_2 := xaBeX64Emit([]any{4, 11, 64}, __th_1)
 			__th_3 := xaBeX64Emit([]any{78, rD, srcR}, __th_2)

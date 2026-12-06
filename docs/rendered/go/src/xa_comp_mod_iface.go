@@ -2724,13 +2724,24 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 	switch __xar_case_k {
 	case 0, 21, 46, 48, 49, 50, 51, 52, 53, 54, 55, 68, 75, 103, 104, 105:
 		return acc
+	case 191:
+		if ((alTail(ins) == nil) ||
+			((alTail(alTail(ins)) == nil) &&
+				numberp(nth(1, ins)) &&
+				(!(f64p(nth(1, ins)))) &&
+				(nth(1, ins) >= 0) &&
+				(nth(1, ins) <= 31))) {
+			return acc
+		} else {
+			return xaLeanPushInvalid(191, acc)
+		}
 	case 47:
 		if (!(alTruthy(xaSbHasP(nth(1, ins), tbl)))) {
 			return xaLeanPushInvalid(47, acc)
 		} else {
 			return acc
 		}
-	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 78, 189, 139, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 99, 100, 101, 102, 116, 117, 118, 119, 132, 133, 152, 153, 154, 156, 158, 159, 160, 163, 168:
 		return xaLeanPushRegreg(op, nth(1, ins), nth(2, ins), acc)
 	case 2, 14, 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143:
 		return xaLeanPushRegmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -2778,6 +2789,16 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 		return xaLeanPushSib(44, nth(1, ins), nth(2, ins), nth(3, ins), 3, xaIdxDisp(ins), acc)
 	case 45:
 		return xaLeanPushSib(45, nth(3, ins), nth(1, ins), nth(2, ins), 3, xaIdxDisp(ins), acc)
+	case 187:
+		return xaLeanPushSib(187, nth(1, ins), nth(2, ins), nth(3, ins), 0, xaIdxDisp(ins), acc)
+	case 188:
+		return xaLeanPushSib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
+	case 190:
+		if alTruthy(xaBeX64RmwAluP(nth(5, ins))) {
+			return xaLeanPushSib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
+		} else {
+			return xaLeanPushInvalid(190, acc)
+		}
 	case 71:
 		return xaLeanPushAluimm(71, nth(2, ins), nth(1, ins), acc)
 	case 76, 145:
@@ -2828,7 +2849,10 @@ func xaLeanCollectRtVexLoop(insts any, pos any, vbase any, tbl any, acc any) any
 		if (((op >= 106) && (op <= 135)) ||
 			(op == 142) ||
 			((op >= 151) && (op <= 163)) ||
-			((op >= 40) && (op <= 45))) {
+			((op >= 40) && (op <= 45)) ||
+			(op == 187) ||
+			(op == 188) ||
+			(op == 190)) {
 			va := alWrap((vbase + pos))
 			nacc := xaLeanInstChecks(ins, va, tbl, acc)
 			return xaLeanCollectRtVexLoop(alTail(insts), alWrap((pos + sz)), vbase, tbl, nacc)

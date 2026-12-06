@@ -760,9 +760,18 @@ export function xaDwsDbgLabelP(ins: unknown): unknown {
   );
 }
 
-/** True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label). */
+/**
+ * True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+ * may follow an entry align16/align32).
+ */
 export function xaDwsIrMarkedP(insts: unknown): unknown {
-  return (pairp(insts) ? (pairp(tail(insts)) ? xaDwsDbgLabelP(head(tail(insts))) : null) : null);
+  if ((pairp(insts) &&
+    pairp(head(insts)) &&
+    (al_equal(head(insts), [51n]) || al_equal(head(insts), [191n])))) {
+    return xaDwsIrMarkedP(tail(insts));
+  } else {
+    return (pairp(insts) ? (pairp(tail(insts)) ? xaDwsDbgLabelP(head(tail(insts))) : null) : null);
+  }
 }
 
 /**

@@ -50,7 +50,7 @@
 (def xa-be-x64-lv-step (ins live lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((op (car ins)))
     (case op
-      ((0 51 75 186) live)
+      ((0 51 191 75 186) live)
       ((5 6)
        (let* ((tgt (nth 2 ins))
               (tbid (get lbl-to-bid tgt))
@@ -110,14 +110,14 @@
        (fxor live (fxshl 1 (cadr ins))))
       (37
        (fxor live (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))))
-      ((40 42 44 120 148)
+      ((40 42 44 187 120 148)
        (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins))))
          (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
-      ((41 43 45)
+      ((41 43 45 188 190)
        (fxor live (fxor (fxshl 1 (cadr ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
       (52 (fxor (fxand live (fxxor 131071 4)) 1))
       ((54 55) (fxor live 194))
-      ((56 77 78 139)
+      ((56 77 78 189 139)
        (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
       ((57 58 67)
        (fxor live (fxor 2 (fxshl 1 (cadr ins)))))
@@ -153,7 +153,7 @@
            (rem (cdr rev-body)))
       (case op
         ((5 6) (cons (fxor u (fxshl k 17)) rev-body))
-        ((0 51 75 186 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
+        ((0 51 191 75 186 150 82 83 85 86 87 88 89 90 94 99 100 101 102 105 108 109 110 112 113 116 117 118 119
           123 124 125 129 130 131 133 152 153 154 155 156 157 158 159 160 161 162 164 165
           166 167 168 169 170 172 173 174 175 176 179 180 181)
          (xa-be-x64-lv-body-ud rem u k call-arity-m))
@@ -170,7 +170,7 @@
            (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
            (fxor k 69575)
            call-arity-m))
-        ((1 2 14 38 56 77 78 135 139 143)
+        ((1 2 14 38 56 77 78 189 135 139 143)
          (let ((db (fxshl 1 (cadr ins))))
            (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m)))
         ((3 39 136 144 72 73)
@@ -217,12 +217,12 @@
          (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m))
         (37
          (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m))
-        ((40 42 44 120 148)
+        ((40 42 44 187 120 148)
          (let ((db (fxshl 1 (cadr ins))))
            (xa-be-x64-lv-body-ud rem
              (fxor (fxand u (fxxor 131071 db)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
              (fxor k db) call-arity-m)))
-        ((41 43 45)
+        ((41 43 45 188 190)
          (xa-be-x64-lv-body-ud rem
            (fxor u (fxor (fxshl 1 (cadr ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
            k call-arity-m))
@@ -448,14 +448,14 @@
        (if (fx= (nth 2 ins) r) (list 145 (nth 1 ins) dst (nth 3 ins)) nil))
       (148
        (if (fx= (nth 1 ins) r) (list 148 dst (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins)) nil))
-      ((40 42 44 120)
+      ((40 42 44 187 120)
        (if (fx= (nth 1 ins) r)
          (let ((t4 (cdr (cdr (cdr (cdr ins))))))
            (if (pairp t4) (list op dst (nth 2 ins) (nth 3 ins) (car t4)) (list op dst (nth 2 ins) (nth 3 ins))))
          nil))
       (163
        (if (and (not flag-free-only-p) (fx= (nth 1 ins) r) (fx= (nth 2 ins) r)) (list 163 dst dst) nil))
-      ((69 78 139)
+      ((69 78 189 139)
        (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list op dst (nth 2 ins)) nil))
       (77
        (if (and (not flag-free-only-p) (fx= (nth 1 ins) r)) (list 77 dst (nth 2 ins) (nth 3 ins)) nil))
@@ -480,7 +480,7 @@
   (case (car ins)
     ((1 2 14 38 56 135 143) (fxshl 1 (nth 2 ins)))
     (145 (fxshl 1 (nth 3 ins)))
-    ((40 42 44 120 148) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
+    ((40 42 44 187 120 148) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
     (else 0)))
 
 ;; Fold `(14 r base disp)` into a directly following memory op `ins1` whose base is `r` (when `r` is dead after `ins1`,
@@ -500,7 +500,7 @@
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (list op1 base sum (nth 3 ins1))
            nil)))
-      ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 120))
+      ((and (or (fx= op1 40) (fx= op1 42) (fx= op1 44) (fx= op1 187) (fx= op1 120))
             (fx= (nth 2 ins1) r) (not (fx= (nth 3 ins1) r))
             (xa-be-x64-sib-regs-ok-p base (nth 3 ins1)))
        (let* ((t4 (cdr (cdr (cdr (cdr ins1)))))
@@ -509,7 +509,7 @@
          (if (and (xa-be-x64-i32-fits sum) (not (and (fx= base 5) (fx< sum 0))))
            (if (fx= sum 0) (list op1 (nth 1 ins1) base (nth 3 ins1)) (list op1 (nth 1 ins1) base (nth 3 ins1) sum))
            nil)))
-      ((and (or (fx= op1 41) (fx= op1 43) (fx= op1 45))
+      ((and (or (fx= op1 41) (fx= op1 43) (fx= op1 45) (fx= op1 188))
             (fx= (nth 1 ins1) r) (not (fx= (nth 2 ins1) r)) (not (fx= (nth 3 ins1) r))
             (xa-be-x64-sib-regs-ok-p base (nth 2 ins1)))
        (let* ((t4 (cdr (cdr (cdr (cdr ins1)))))
@@ -596,12 +596,12 @@
        (if (and (fx= (nth 1 ins) 5) (fx<= (nth 2 ins) (fx+ off 7)) (fx>= (nth 2 ins) (fx- off 7)))
          -1
          (fxshl 1 (nth 1 ins))))
-      ((40 42 44 120) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      ((40 42 44 187 120) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
       (148
        (if (and (fx= (nth 2 ins) 5) (fx< (nth 5 ins) 0))
          -1
          (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
-      ((41 43 45)
+      ((41 43 45 188 190)
        (if (fx= (nth 1 ins) 5)
          -1
          (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
@@ -740,7 +740,7 @@
 ;; Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 (def- xa-be-x64-lv-straight-rw-mask (ins)
   (case (car ins)
-    ((1 2 14 22 23 24 25 26 27 28 37 38 56 69 77 78 135 139 143 163)
+    ((1 2 14 22 23 24 25 26 27 28 37 38 56 69 77 78 189 135 139 143 163)
      (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
     ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 96 98 107 115 122 128 132 137 183 138 141 142 151)
      (fxshl 1 (nth 1 ins)))
@@ -748,7 +748,7 @@
      (fxshl 1 (nth 2 ins)))
     ((3 39 136 144)
      (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))))
-    ((40 41 42 43 44 45 120 148)
+    ((40 41 42 43 44 187 45 188 190 120 148)
      (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
     ((76 145)
      (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
@@ -1134,7 +1134,7 @@
          (if (fx= (nth 3 o0) r) s (nth 3 o0)))
        nil))
     (142 (if (fx= (nth 1 o0) r) (list 142 s (nth 2 o0) (nth 3 o0)) nil))
-    ((23 24 25 26 27 37 56 69 78 139)
+    ((23 24 25 26 27 37 56 69 78 189 139)
      (if (and (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r)))
        (list o0-op (nth 1 o0) s)
        nil))
@@ -1306,7 +1306,7 @@
       (cond
         ((and (fx= op 7) (fx> k 0)) (cons (reverse acc) (nth 1 ins)))
         ((or (fx>= k 4) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
-             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186))
+             (fx= op 9) (fx= op 21) (fx= op 51) (fx= op 191) (fx= op 59) (fx= op 60) (fx= op 75) (fx= op 186))
          nil)
         (t (xa-be-x64-stub-body (cdr xs) (fx+ k 1) (cons ins acc)))))))
 
@@ -1402,7 +1402,7 @@
              (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m)
              (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m) dead tramps)))
         ((21 60 75) (xa-be-x64-ddb-index rest t all-m addr-m dead tramps))
-        (51 (xa-be-x64-ddb-index rest after-term all-m addr-m dead tramps))
+        ((51 191) (xa-be-x64-ddb-index rest after-term all-m addr-m dead tramps))
         (else (xa-be-x64-ddb-index rest nil all-m addr-m dead tramps))))))
 
 ;; xa-be-x64-ddb-index with each referenced fixnum label of `lo..hi` marked in slot `l - lo` of `sb` (filled in place)
@@ -1440,7 +1440,7 @@
              (xa-be-x64-ddb-index-bs rest term-p all-m (i64-vec-set sb (fx- l lo) 1) lo hi addr-m1 dead tramps)
              (xa-be-x64-ddb-index-bs rest term-p (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) sb lo hi addr-m1 dead tramps))))
         ((21 60 75) (xa-be-x64-ddb-index-bs rest t all-m sb lo hi addr-m dead tramps))
-        (51 (xa-be-x64-ddb-index-bs rest after-term all-m sb lo hi addr-m dead tramps))
+        ((51 191) (xa-be-x64-ddb-index-bs rest after-term all-m sb lo hi addr-m dead tramps))
         (else (xa-be-x64-ddb-index-bs rest nil all-m sb lo hi addr-m dead tramps))))))
 
 ;; Marks the fixnum labels of `ks` within `lo..hi` in `sb` (the jump-table seed labels of xa-be-x64-ddb-index-bs).
@@ -1525,8 +1525,8 @@
          (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach))))
     ((and (fx< (fx+ i 1) nb) (has reach (fx+ i 1))
           (let ((b (vec-ref blks i)))
-            (and (null (at b 1)) (equal (at b 2) '((51))))))
-     (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach (cons (list 51) acc)))
+            (and (null (at b 1)) (or (equal (at b 2) '((51))) (equal (at b 2) '((191)))))))
+     (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach (cons (car (at (vec-ref blks i) 2)) acc)))
     (t (xa-be-x64-ddb-emit blks (fx+ i 1) nb reach acc))))
 
 ;; Exclude address-taken trampoline labels and caller-supplied roots from threading.
@@ -1677,9 +1677,9 @@
          (if (and (fx= (nth 2 ins) 5) (fx< (if (fx= op 14) (nth 3 ins) (nth 5 ins)) 0))
            'bail
            (xa-be-x64-dss-scan (cdr xs) used-m)))
-        ((40 42 44 120)
+        ((40 42 44 187 120)
          (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
-        ((41 43 45 72 73 74)
+        ((41 43 45 188 190 72 73 74)
          (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
         (else (xa-be-x64-dss-scan (cdr xs) used-m))))))
 
@@ -1740,7 +1740,7 @@
            (op (car ins)))
       (cond
         ((fx= op 7) (xa-be-x64-ll-prescan (cdr xs) n a16 (put jm (nth 1 ins) t)))
-        ((fx= op 51) (xa-be-x64-ll-prescan (cdr xs) n t jm))
+        ((or (fx= op 51) (fx= op 191)) (xa-be-x64-ll-prescan (cdr xs) n t jm))
         ((and (fx= op 14) (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))
          (xa-be-x64-ll-prescan (cdr xs) (fx- n 1) a16 jm))
         (t (xa-be-x64-ll-prescan (cdr xs) n a16 jm))))))
@@ -1763,7 +1763,7 @@
          (xa-be-x64-lea-cse r1 ref
            (if (or (has ref (nth 1 ins)) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil lm)
            (cons ins acc)))
-        ((case op ((5 6 10 13 22 28 51 91) t) (else nil))
+        ((case op ((5 6 10 13 22 28 51 191 91) t) (else nil))
          (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
         ((fx= op 14)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
@@ -1774,7 +1774,7 @@
              ((or (fx= d b) (fx= b 4) (fx= b 5) (fx= d 4) (fx= d 5))
               (xa-be-x64-lea-cse r1 ref (xa-be-x64-lcse-kill lm d nil) (cons ins acc)))
              (t (xa-be-x64-lea-cse r1 ref (cons (cons d (cons b disp)) (xa-be-x64-lcse-kill lm d nil)) (cons ins acc))))))
-        ((case op ((39 41 43 45 71 96 98 107 115 122 128 136 142 144 150 151) t) (else nil))
+        ((case op ((39 41 43 45 188 190 71 96 98 107 115 122 128 136 142 144 150 151) t) (else nil))
          (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
         ((or (xa-be-x64-peep-single-gpr-def-p op) (fx= op 163))
          (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 1 ins) nil)) (cons ins acc)))
@@ -1799,7 +1799,7 @@
 ;; branch, call, return, pause, syscall, data or alignment directive.
 (def xa-be-x64-rot-plain-op-p (op)
   (case op
-    ((0 5 6 7 8 9 21 46 47 48 49 50 51 53 59 60 75 186) nil)
+    ((0 5 6 7 8 9 21 46 47 48 49 50 51 191 53 59 60 75 186) nil)
     (else t)))
 
 ;; Parse a loop-header test right after its label: 1..12 straight-line instructions, one `(5 cc E)` exit with an

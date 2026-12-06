@@ -8938,6 +8938,46 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![1, 0, 7],
             vec![186, 1, 2],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-cmp-alu",
+            "xfn_p1c_687",
+            0,
+            true,
+            vec![0, "xfn_p1c_687"],
+            vec![1, 0, 7],
+            vec![190, 7, 0, 1, 0, 22],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-rsp-index",
+            "xfn_p1c_688",
+            0,
+            true,
+            vec![0, "xfn_p1c_688"],
+            vec![1, 0, 7],
+            vec![190, 7, 4, 1, 0, 26],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-tzcnt-arity",
+            "xfn_p1c_689",
+            0,
+            true,
+            vec![0, "xfn_p1c_689"],
+            vec![1, 0, 7],
+            vec![189, 0],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-p1c-rmw-float-alu",
+            "xfn_p1c_690",
+            0,
+            true,
+            vec![0, "xfn_p1c_690"],
+            vec![1, 0, 7],
+            vec![190, 7, 0, 1, 0, 23.5],
+            vec![21]
         )
     ]
 }

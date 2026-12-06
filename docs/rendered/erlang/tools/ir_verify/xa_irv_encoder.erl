@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 10 effectful]
 -module(alien_mod).
--export([xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_int_range/3, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_print_lines/1, xav_write_n22_reg/1, xav_write_r3_reg/1, xav_write_tailfall_reg/1]).
+-export([xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_int_range/3, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_gen_align32_shifts_loop/2, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_print_lines/1, xav_write_n22_reg/1, xav_write_r3_reg/1, xav_write_tailfall_reg/1]).
 
 %% Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 %% Escape quotes, backslashes, and newlines when serializing IR string operands.
@@ -142,10 +142,16 @@ xav_gen_sib_for_base(Base, Idxs, Acc) ->
             _Th11 = al_cons([44, 13, Base, Idx], _Th10),
             _Th12 = al_cons([45, Base, Idx, 2], _Th11),
             _Th13 = al_cons([45, Base, Idx, 15], _Th12),
-            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th13)
+            _Th14 = al_cons([187, 0, Base, Idx], _Th13),
+            _Th15 = al_cons([187, 13, Base, Idx], _Th14),
+            _Th16 = al_cons([188, Base, Idx, 2], _Th15),
+            _Th17 = al_cons([188, Base, Idx, 15], _Th16),
+            _Th18 = al_cons([190, Base, Idx, 3, 0, 26], _Th17),
+            _Th19 = al_cons([190, Base, Idx, 14, 0, 23], _Th18),
+            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th19)
     end.
 
-%% Sweep all SIB indexed load/store opcodes (40..45) across tricky bases and non-rsp indices.
+%% Sweep all SIB indexed load/store opcodes (40..45, 187, 188) across tricky bases and non-rsp indices.
 % -spec xav_gen_sib_all(xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_sib_all(Bases, Idxs, Acc) ->
     case (Bases =:= nil orelse Bases =:= []) of
@@ -279,6 +285,18 @@ xav_gen_align16_shifts_loop(K, Acc) ->
 xav_gen_align16_shifts(Acc) ->
     xav_gen_align16_shifts_loop(1, al_cons([51], Acc)).
 
+%% Exercise all 31 32-byte alignment residues of align32 (191), covering pads of 1..31 bytes.
+% -spec xav_gen_align32_shifts_loop(integer(), list()) -> list().
+xav_gen_align32_shifts_loop(K, Acc) ->
+    case (K > 31) of
+        true -> Acc;
+        false ->
+            _Th1 = Acc,
+            _Th2 = xav_push_rax_n(K, _Th1),
+            _Th3 = al_cons([191], _Th2),
+            xav_gen_align32_shifts_loop(al_wrap((K + 1)), _Th3)
+    end.
+
 %% Cross product helpers for the R5 opcodes 140..150 and indexed-with-displacement forms:
 %% (xav-gen-cross op (list vals1 vals2 ...) acc) conses (op v1 v2 ...) for every combination.
 %% Extend every accumulated operand prefix tuple with each candidate value for Cartesian test generation.
@@ -346,30 +364,33 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th13 = xav_gen_cross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th12),
     _Th14 = xav_gen_cross(44, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th13),
     _Th15 = xav_gen_cross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th14),
-    _Th16 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th15),
-    _Th17 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th16),
-    _Th18 = xav_gen_rr_ops(
+    _Th16 = xav_gen_cross(187, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th15),
+    _Th17 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th16),
+    _Th18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids, [23, 24, 25, 26, 27]], _Th17),
+    _Th19 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th18),
+    _Th20 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th19),
+    _Th21 = xav_gen_rr_ops(
         [152, 153, 154, 156, 158, 159, 160, 179, 181],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th17
+        _Th20
     ),
-    _Th19 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th18),
-    _Th20 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th19),
-    _Th21 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th20),
-    _Th22 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th21),
-    _Th23 = xav_gen_cross(163, [Regs16, Regs16], _Th22),
-    _Th24 = xav_gen_rr_ops(
+    _Th22 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th21),
+    _Th23 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th22),
+    _Th24 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th23),
+    _Th25 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th24),
+    _Th26 = xav_gen_cross(163, [Regs16, Regs16], _Th25),
+    _Th27 = xav_gen_rr_ops(
         [164, 165, 166, 167, 168, 169, 170, 173],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th23
+        _Th26
     ),
-    _Th25 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th24),
-    _Th26 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th25),
-    _Th27 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th26),
-    _Th28 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th27),
-    _Th29 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th28),
-    _Th30 = xav_gen_cross(177, [Regs16], _Th29),
-    xav_gen_cross(178, [Regs16], _Th30).
+    _Th28 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th27),
+    _Th29 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th28),
+    _Th30 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th29),
+    _Th31 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th30),
+    _Th32 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th31),
+    _Th33 = xav_gen_cross(177, [Regs16], _Th32),
+    xav_gen_cross(178, [Regs16], _Th33).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -456,11 +477,12 @@ xav_build_enc_code_ir() ->
     ),
     A_27 = xav_gen_sib_all([0, 4, 5, 12, 13], TrickyIdxs, A_26),
     A_28 = xav_gen_align16_shifts(A_27),
-    A_29 = xav_push_insts(A_28, (52)(), (53)(), (54)(), (55)()),
-    A_30 = xav_gen_rr_pairs(56, RrPairs, A_29),
-    A_31 = xav_push_insts(A_30, (59)(0), (59)(11), (59)(15), (60)(2), (60)(11), (60)(12)),
-    A_32 = xav_push_insts(
-        A_31,
+    A_29 = xav_gen_align32_shifts_loop(1, al_cons([191], A_28)),
+    A_30 = xav_push_insts(A_29, (52)(), (53)(), (54)(), (55)()),
+    A_31 = xav_gen_rr_pairs(56, RrPairs, A_30),
+    A_32 = xav_push_insts(A_31, (59)(0), (59)(11), (59)(15), (60)(2), (60)(11), (60)(12)),
+    A_33 = xav_push_insts(
+        A_32,
         (61)(0),
         (61)(12),
         (62)(3),
@@ -474,10 +496,10 @@ xav_build_enc_code_ir() ->
         (66)(7),
         (66)(15)
     ),
-    A_33 = xav_push_insts(A_32, (68)(), (75)()),
-    A_34 = xav_gen_rr_ops([69, 78, 139], RrPairs, A_33),
-    A_35 = xav_push_insts(
-        A_34,
+    A_34 = xav_push_insts(A_33, (68)(), (75)()),
+    A_35 = xav_gen_rr_ops([69, 78, 139, 189], RrPairs, A_34),
+    A_36 = xav_push_insts(
+        A_35,
         (70)(0, 0),
         (70)(9, 224),
         (70)(15, 65496),
@@ -485,8 +507,8 @@ xav_build_enc_code_ir() ->
         (71)(216, 9),
         (71)(65496, 15)
     ),
-    A_36 = xav_push_insts(
-        A_35,
+    A_37 = xav_push_insts(
+        A_36,
         (72)(3, 0, 0),
         (72)(4, 8, 12),
         (72)(13, 0, 15),
@@ -497,57 +519,57 @@ xav_build_enc_code_ir() ->
         (74)(12, 128, 15),
         (74)(13, 0, 8)
     ),
-    A_37 = xav_gen_cmov_all(Ccs, A_36),
-    A_38 = xav_push_insts(A_37, (77)(0, 3, 8), (77)(8, 15, -128), (77)(12, 13, 100000)),
-    A_39 = xav_gen_rr_ops([79, 80, 84, 92, 93], XPairs, A_38),
-    A_40 = xav_gen_sse_mem(81, Xregs, MBases, MDisps, A_39),
-    A_41 = xav_gen_rr_ops([82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102], XPairs, A_40),
-    A_42 = xav_gen_sse_mem(95, Xregs, MBases, MDisps, A_41),
-    A_43 = xav_gen_sse_mem(96, Xregs, MBases, MDisps, A_42),
-    A_44 = xav_gen_sse_mem(97, Xregs, MBases, MDisps, A_43),
-    A_45 = xav_gen_sse_mem(98, Xregs, MBases, MDisps, A_44),
-    A_46 = xav_push_insts(A_45, (103)(), (104)(), (105)()),
-    A_47 = xav_gen_sse_mem(106, Xregs, MBases, MDisps, A_46),
-    A_48 = xav_gen_sse_mem(107, Xregs, MBases, MDisps, A_47),
-    A_49 = xav_push_insts(A_48, (108)(0, 7, 8), (108)(8, 12, 15), (108)(15, 0, 12)),
-    A_50 = xav_push_insts(A_49, (109)(0, 7, 8), (109)(12, 15, 0), (109)(8, 8, 15)),
-    A_51 = xav_push_insts(A_50, (110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0)),
-    A_52 = xav_gen_sse_mem(111, Xregs, MBases, MDisps, A_51),
-    A_53 = xav_push_insts(A_52, (112)(0, 7, 0), (112)(0, 7, 1), (112)(8, 15, 0), (112)(15, 12, 1)),
-    A_54 = xav_push_insts(A_53, (113)(0, 0, 0), (113)(8, 12, 15), (113)(15, 15, 15)),
-    A_55 = xav_gen_sse_mem(114, Xregs, MBases, MDisps, A_54),
-    A_56 = xav_gen_sse_mem(115, Xregs, MBases, MDisps, A_55),
-    A_57 = xav_gen_rr_ops([116, 117, 118, 119, 132, 133], XPairs, A_56),
-    A_58 = xav_push_insts(A_57, (132)(4, 0), (132)(5, 8), (132)(13, 15)),
-    A_59 = xav_push_insts(
-        A_58,
+    A_38 = xav_gen_cmov_all(Ccs, A_37),
+    A_39 = xav_push_insts(A_38, (77)(0, 3, 8), (77)(8, 15, -128), (77)(12, 13, 100000)),
+    A_40 = xav_gen_rr_ops([79, 80, 84, 92, 93], XPairs, A_39),
+    A_41 = xav_gen_sse_mem(81, Xregs, MBases, MDisps, A_40),
+    A_42 = xav_gen_rr_ops([82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102], XPairs, A_41),
+    A_43 = xav_gen_sse_mem(95, Xregs, MBases, MDisps, A_42),
+    A_44 = xav_gen_sse_mem(96, Xregs, MBases, MDisps, A_43),
+    A_45 = xav_gen_sse_mem(97, Xregs, MBases, MDisps, A_44),
+    A_46 = xav_gen_sse_mem(98, Xregs, MBases, MDisps, A_45),
+    A_47 = xav_push_insts(A_46, (103)(), (104)(), (105)()),
+    A_48 = xav_gen_sse_mem(106, Xregs, MBases, MDisps, A_47),
+    A_49 = xav_gen_sse_mem(107, Xregs, MBases, MDisps, A_48),
+    A_50 = xav_push_insts(A_49, (108)(0, 7, 8), (108)(8, 12, 15), (108)(15, 0, 12)),
+    A_51 = xav_push_insts(A_50, (109)(0, 7, 8), (109)(12, 15, 0), (109)(8, 8, 15)),
+    A_52 = xav_push_insts(A_51, (110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0)),
+    A_53 = xav_gen_sse_mem(111, Xregs, MBases, MDisps, A_52),
+    A_54 = xav_push_insts(A_53, (112)(0, 7, 0), (112)(0, 7, 1), (112)(8, 15, 0), (112)(15, 12, 1)),
+    A_55 = xav_push_insts(A_54, (113)(0, 0, 0), (113)(8, 12, 15), (113)(15, 15, 15)),
+    A_56 = xav_gen_sse_mem(114, Xregs, MBases, MDisps, A_55),
+    A_57 = xav_gen_sse_mem(115, Xregs, MBases, MDisps, A_56),
+    A_58 = xav_gen_rr_ops([116, 117, 118, 119, 132, 133], XPairs, A_57),
+    A_59 = xav_push_insts(A_58, (132)(4, 0), (132)(5, 8), (132)(13, 15)),
+    A_60 = xav_push_insts(
+        A_59,
         (120)(0, 0, 1),
         (120)(15, 4, 5),
         (120)(8, 5, 12),
         (120)(12, 12, 13),
         (120)(14, 13, 15)
     ),
-    A_60 = xav_gen_sse_mem(121, Xregs, MBases, MDisps, A_59),
-    A_61 = xav_gen_sse_mem(134, Xregs, MBases, MDisps, A_60),
-    A_62 = xav_gen_sse_mem(135, Xregs, MBases, MDisps, A_61),
-    A_63 = xav_gen_sse_mem(136, Xregs, MBases, MDisps, A_62),
-    A_64 = xav_gen_aluri_ops([137], [0, 1, 3, 8, 12, 15], [0, 1, 7, 13, 16, 31], A_63),
-    A_65 = xav_gen_aluri_ops([183], xav_int_range(0, 16, nil), xav_int_range(1, 64, nil), A_64),
-    A_66 = xav_push_insts(A_65, (186)(0), (186)(1), (186)(2)),
-    A_67 = xav_push_insts(A_66, (138)(0), (138)(1), (138)(3), (138)(7), (138)(8), (138)(12), (138)(15)),
-    A_68 = xav_gen_sse_mem(122, Xregs, MBases, MDisps, A_67),
-    A_69 = xav_push_insts(A_68, (123)(0, 7, 8), (123)(8, 12, 15), (123)(15, 0, 12)),
-    A_70 = xav_push_insts(A_69, (124)(0, 7, 8), (124)(12, 15, 0), (124)(8, 8, 15)),
-    A_71 = xav_push_insts(A_70, (125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0)),
-    A_72 = xav_gen_sse_mem(126, Xregs, MBases, MDisps, A_71),
-    A_73 = xav_gen_sse_mem(127, Xregs, MBases, MDisps, A_72),
-    A_74 = xav_gen_sse_mem(128, Xregs, MBases, MDisps, A_73),
-    A_75 = xav_push_insts(A_74, (129)(0, 7, 8), (129)(8, 12, 15), (129)(15, 0, 12)),
-    A_76 = xav_push_insts(A_75, (130)(0, 7, 8), (130)(12, 15, 0), (130)(8, 8, 15)),
-    A_77 = xav_push_insts(A_76, (131)(0, 7, 8), (131)(8, 12, 15), (131)(15, 8, 0)),
-    A_78 = xav_gen_r5_ops(Ccs, A_77),
-    A_79 = xav_push_insts(A_78, (21)(), (0)(".Lfar")),
-    lists:reverse(A_79).
+    A_61 = xav_gen_sse_mem(121, Xregs, MBases, MDisps, A_60),
+    A_62 = xav_gen_sse_mem(134, Xregs, MBases, MDisps, A_61),
+    A_63 = xav_gen_sse_mem(135, Xregs, MBases, MDisps, A_62),
+    A_64 = xav_gen_sse_mem(136, Xregs, MBases, MDisps, A_63),
+    A_65 = xav_gen_aluri_ops([137], [0, 1, 3, 8, 12, 15], [0, 1, 7, 13, 16, 31], A_64),
+    A_66 = xav_gen_aluri_ops([183], xav_int_range(0, 16, nil), xav_int_range(1, 64, nil), A_65),
+    A_67 = xav_push_insts(A_66, (186)(0), (186)(1), (186)(2)),
+    A_68 = xav_push_insts(A_67, (138)(0), (138)(1), (138)(3), (138)(7), (138)(8), (138)(12), (138)(15)),
+    A_69 = xav_gen_sse_mem(122, Xregs, MBases, MDisps, A_68),
+    A_70 = xav_push_insts(A_69, (123)(0, 7, 8), (123)(8, 12, 15), (123)(15, 0, 12)),
+    A_71 = xav_push_insts(A_70, (124)(0, 7, 8), (124)(12, 15, 0), (124)(8, 8, 15)),
+    A_72 = xav_push_insts(A_71, (125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0)),
+    A_73 = xav_gen_sse_mem(126, Xregs, MBases, MDisps, A_72),
+    A_74 = xav_gen_sse_mem(127, Xregs, MBases, MDisps, A_73),
+    A_75 = xav_gen_sse_mem(128, Xregs, MBases, MDisps, A_74),
+    A_76 = xav_push_insts(A_75, (129)(0, 7, 8), (129)(8, 12, 15), (129)(15, 0, 12)),
+    A_77 = xav_push_insts(A_76, (130)(0, 7, 8), (130)(12, 15, 0), (130)(8, 8, 15)),
+    A_78 = xav_push_insts(A_77, (131)(0, 7, 8), (131)(8, 12, 15), (131)(15, 8, 0)),
+    A_79 = xav_gen_r5_ops(Ccs, A_78),
+    A_80 = xav_push_insts(A_79, (21)(), (0)(".Lfar")),
+    lists:reverse(A_80).
 
 %% Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).
 % -spec xav_build_enc_all114_ir() -> list().

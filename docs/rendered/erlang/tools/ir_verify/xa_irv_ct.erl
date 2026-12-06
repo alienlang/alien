@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 104 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 105 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/3, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/7, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/6]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/3, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/7, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_level_missing/3, xcb_viol_lines/1, xcb_run_dump/6, xcb_run_file/6]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -892,7 +892,7 @@ xcb_step_unary(C, St, Ins, Idx) ->
     xct_s(A_2),
     nil
 ), 0, nil};
-                                false -> case ((Op =:= 78) orelse (Op =:= 139)) of
+                                false -> case ((Op =:= 78) orelse (Op =:= 189) orelse (Op =:= 139)) of
                                     true -> A_3 = xcb_reg(St, al_nth(2, Ins)),
                                     Old = xcb_reg(St, al_nth(1, Ins)),
                                     R_1 = case (xct_ko(A_3) =:= 0) of
@@ -960,7 +960,7 @@ xcb_step_mem(C, St, Ins, Idx) ->
                         true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 1, nil);
                         false -> case (Op =:= 42) of
                             true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 4, nil);
-                            false -> case (Op =:= 44) of
+                            false -> case ((Op =:= 44) orelse (Op =:= 187)) of
                                 true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 8, nil);
                                 false -> case (Op =:= 120) of
                                     true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 4, true);
@@ -998,7 +998,7 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                         4,
                                                                         xcb_reg(St, al_nth(3, Ins))
                                                                     );
-                                                                    false -> case (Op =:= 45) of
+                                                                    false -> case ((Op =:= 45) orelse (Op =:= 188)) of
                                                                         true -> xcb_st(
                                                                             C,
                                                                             St,
@@ -1020,7 +1020,10 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                                 xcb_xmm_store_w(Op),
                                                                                 xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
                                                                             );
-                                                                            false -> xcb_step_stack(C, St, Ins, Idx)
+                                                                            false -> case (Op =:= 190) of
+                                                                                true -> xcb_step_rmw(C, St, Ins, Idx);
+                                                                                false -> xcb_step_stack(C, St, Ins, Idx)
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -1038,6 +1041,30 @@ xcb_step_mem(C, St, Ins, Idx) ->
                 end
             end
         end
+    end.
+
+%% `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
+%% add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
+% -spec xcb_step_rmw(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_rmw(C, St, Ins, Idx) ->
+    case (not (al_truthy(fixnump(al_nth(5, Ins))) andalso
+        (al_nth(5, Ins) >= 23) andalso
+        (al_nth(5, Ins) =< 27))) of
+        true ->
+            {values, xct_viol(
+    C,
+    (xcb_where(C, Idx) ++ ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)")
+), St, 3, nil};
+        false ->
+            {values, C2, Av} = xcb_load(C, St, al_nth(1, Ins), al_nth(2, Ins), al_nth(4, Ins), 8, nil, Idx),
+            B = xcb_reg(St, al_nth(3, Ins)),
+            {values, R, Src} = xcb_alu(al_nth(5, Ins), Av, B),
+            {values, C3, St3} = xcb_store(C2, St, al_nth(1, Ins), al_nth(2, Ins), al_nth(4, Ins), 8, R, Idx),
+            {values, C3, xcb_set_flags(
+    St3,
+    case xct_s(Av) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
+    Src
+), 0, nil}
     end.
 
 %% Byte width of an XMM/YMM load opcode, or nil when op is not one.
@@ -1710,7 +1737,7 @@ xcb_step(C, St, Ins, Idx) ->
                                         true -> xcb_step_mov(C, St, Ins, Idx);
                                         false -> case al_truthy(xav_list_any_p(
                                             fun(X_2) -> (X_2 =:= Op) end,
-                                            [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 137, 138, 139]
+                                            [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
                                         )) of
                                             true -> xcb_step_unary(C, St, Ins, Idx);
                                             false -> case al_truthy(xav_list_any_p(
@@ -1728,7 +1755,10 @@ xcb_step(C, St, Ins, Idx) ->
                                                     42,
                                                     43,
                                                     44,
+                                                    187,
                                                     45,
+                                                    188,
+                                                    190,
                                                     81,
                                                     95,
                                                     96,
@@ -1764,7 +1794,7 @@ xcb_step(C, St, Ins, Idx) ->
                                                             true -> xcb_step_call(C, St, Ins, Idx);
                                                             false -> case al_truthy(xav_list_any_p(fun(X_5) -> (X_5 =:= Op) end, [7, 8, 21, 59, 60])) of
                                                                 true -> xcb_step_jmp(C, St, Ins, Idx);
-                                                                false -> case ((Op =:= 75) orelse (Op =:= 105)) of
+                                                                false -> case ((Op =:= 75) orelse (Op =:= 105) orelse (Op =:= 51) orelse (Op =:= 191)) of
                                                                     true -> {values, C, St, 0, nil};
                                                                     false -> case al_truthy(xcb_simd_op_p(Op)) of
                                                                         true -> xcb_step_simd(C, St, Ins, Idx);

@@ -1534,6 +1534,21 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 			__th_3 := xaBeX64WrapRegWidth(rd, "i8", true, __th_2)
 			return xaBeX64StoreGpr(dstXloc, rd, __th_3)
 		}
+	} else if (alTruthy(xaBeX64W64P(mty)) &&
+		(alTruthy(xaBeX64SibRegsOkP(bg, og)) || alTruthy(xaBeX64SibRegsOkP(og, bg)))) {
+		swapBo := (!(alTruthy(xaBeX64SibRegsOkP(bg, og))))
+		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+		__th_1 := st
+		__th_2 := xaBeX64Emit(
+			[]any{
+				187,
+				rd,
+				func() any { if alTruthy(swapBo) { return og }; return bg }(),
+				func() any { if alTruthy(swapBo) { return bg }; return og }(),
+			},
+			__th_1,
+		)
+		return xaBeX64StoreGpr(dstXloc, rd, __th_2)
 	} else {
 		useT0 := ((dg < 0) && (!(alEqual(mty, "f64"))) && (!(alEqual(mty, "f32"))))
 		areg := func() any { if alTruthy(useT0) { return xaBeX64PickGprTemp(nil) }; return 11 }()
@@ -1809,6 +1824,19 @@ func xaBeX64EmitStore(args any, scP any, locMap any, vmap any, fr any, dataMap a
 			return xaBeX64Emit([]any{41, sb, si, 11}, __th_2)
 		}
 	} else if ((!alTruthy(scP)) &&
+		alTruthy(xaBeX64W64P(mty)) &&
+		(alTruthy(xaBeX64SibRegsOkP(bg, og)) || alTruthy(xaBeX64SibRegsOkP(og, bg)))) {
+		swapBo := (!(alTruthy(xaBeX64SibRegsOkP(bg, og))))
+		sb := func() any { if alTruthy(swapBo) { return og }; return bg }()
+		si := func() any { if alTruthy(swapBo) { return bg }; return og }()
+		if (vg >= 0) {
+			return xaBeX64Emit([]any{188, sb, si, vg}, st)
+		} else {
+			__th_1 := st
+			__th_2 := xaBeX64LoadOpGpr(opVal, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+			return xaBeX64Emit([]any{188, sb, si, 11}, __th_2)
+		}
+	} else if ((!alTruthy(scP)) &&
 		(!(alEqual(mty, "b1"))) &&
 		((vg >= 0) ||
 			(alTruthy(xaBeX64W64P(mty)) && (!(xaBeX64ConstI32IfOk(opVal, nil, dataMap) == nil))))) {
@@ -1929,9 +1957,9 @@ func xaBeX64ImmScale(opSc any) any {
 	}
 }
 
-// Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and rsp/r12 index).
+// Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and an rsp index).
 func xaBeX64SibRegsOkP(bg any, ig any) any {
-	return ((bg >= 0) && (!(bg == 11)) && (ig >= 0) && (!(ig == 11)) && (!((ig & 7) == 4)))
+	return ((bg >= 0) && (!(bg == 11)) && (ig >= 0) && (!(ig == 11)) && (!(ig == 4)))
 }
 
 // Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
@@ -2013,6 +2041,23 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 		__th_1 := st0
 		__th_2 := xaBeX64Emit(
 			func() any { if (dispVal == 0) { return []any{44, rd, sibB, sibI} }; return []any{44, rd, sibB, sibI, dispVal} }(),
+			__th_1,
+		)
+		return xaBeX64StoreGpr(dstXloc, rd, __th_2)
+	} else if (alTruthy(sibOk) && (scVal == 1) && alTruthy(xaBeX64W64P(mty))) {
+		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+		st0 := func() any {
+			if alTruthy(sibLoadIdx) {
+				return xaBeX64LoadOpGpr(opIdx, 11, locMap, vmap, fr, nil, dataMap, st)
+			} else if alTruthy(sibLoadBase) {
+				return xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, dataMap, st)
+			} else {
+				return st
+			}
+		}()
+		__th_1 := st0
+		__th_2 := xaBeX64Emit(
+			func() any { if (dispVal == 0) { return []any{187, rd, sibB, sibI} }; return []any{187, rd, sibB, sibI, dispVal} }(),
 			__th_1,
 		)
 		return xaBeX64StoreGpr(dstXloc, rd, __th_2)
@@ -2180,6 +2225,8 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 			(scVal == 8) &&
 			(alEqual(mty, "i64") || alEqual(mty, "val") || alEqual(mty, "ptr"))) {
 			return 45
+		} else if (alTruthy(sibOk) && (scVal == 1) && alTruthy(xaBeX64W64P(mty))) {
+			return 188
 		} else if (alTruthy(sibOk) && (scVal == 4) && alEqual(mty, "i32")) {
 			return 43
 		} else if (alTruthy(sibOk) && (scVal == 1) && alEqual(mty, "i8")) {
