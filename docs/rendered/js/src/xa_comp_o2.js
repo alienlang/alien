@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3682,6 +3682,128 @@ function xaTrImplAnyMeta(f, hdr) {
     return xaTrImplMeta(f, stringDowncase(al_str(head(hdr))), xaTrTyname(nth(1n, hdr)), null);
   } else {
     return null;
+  }
+}
+
+/**
+ * Pass A fact a 1-argument numeric predicate yields about its argument along one branch: the proved scalar when it
+ * holds (`numberp` proves `int` for a `num` local only), else `"!f64"` / `"!int"` for a failed `f64p` / `integerp`
+ * or `numberp`, which split a `num` local exactly as they split `(or int f64)`; nil for every other builtin.
+ */
+function xaTypScalarPredFact(name, truth) {
+  if (al_truthy(truth)) {
+    if (al_equal(name, "numberp")) {
+      return "#int";
+    } else {
+      return xaTypScalarPredTarget(name);
+    }
+  } else if (al_equal(name, "f64p")) {
+    return "!f64";
+  } else if ((al_equal(name, "integerp") || al_equal(name, "numberp"))) {
+    return "!int";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Refined Pass A descriptor of a local under one predicate fact. The `num` facts of `xa-typ-scalar-pred-fact` only
+ * ever narrow a `num` / `(? num)` local and leave any other type unchanged (never dead); the rest are proved scalars.
+ */
+function xaTypPredRefineFact(tp, tgt) {
+  if (al_equal(tgt, "!f64")) {
+    if (al_equal(tp, "num")) {
+      return "int";
+    } else if (al_equal(tp, "opt:num")) {
+      return "opt:int";
+    } else {
+      return tp;
+    }
+  } else if (al_equal(tgt, "!int")) {
+    if (al_equal(tp, "num")) {
+      return "f64";
+    } else if (al_equal(tp, "opt:num")) {
+      return "opt:f64";
+    } else {
+      return tp;
+    }
+  } else if (al_equal(tgt, "#int")) {
+    if ((al_equal(tp, "num") || al_equal(tp, "opt:num"))) {
+      return "int";
+    } else {
+      return tp;
+    }
+  } else {
+    return xaTypPredRefineOne(tp, tgt);
+  }
+}
+
+/**
+ * Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
+ * denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
+ * exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
+ * their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
+ */
+function xaGtypNarrowPredNum(bn, cur0, truth) {
+  const cur = xaGtypNarrowCanon(cur0, null);
+  const isopt = (pairp(cur) && al_equal(head(cur), "?"));
+  const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
+  if (((!(al_equal(inner, "num"))) || (xaGtypNarrowPredBnP(bn) === null))) {
+    return xaGtypNarrowPredType(bn, cur, truth);
+  } else if ((truth === null)) {
+    return xaGtypNarrowOrPred(bn, ["int", "f64"], isopt, null);
+  } else if (al_equal(bn, "numberp")) {
+    return cons(true, "int");
+  } else {
+    return xaGtypNarrowPredType(bn, cur, truth);
+  }
+}
+
+/**
+ * Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
+ * nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
+ */
+function xaGtypNarrowCanon(cur, opt) {
+  if ((pairp(cur) && al_equal(head(cur), "?") && pairp(tail(cur)))) {
+    return xaGtypNarrowCanon(nth(1n, cur), true);
+  } else if ((al_equal(cur, 0n) || al_equal(cur, "any"))) {
+    return null;
+  } else if (al_truthy(opt)) {
+    return xaGtypMkOpt(cur);
+  } else {
+    return cur;
+  }
+}
+
+/**
+ * Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
+ * `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
+ * the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+ */
+function xaGtypF64pKind(tp0, subst) {
+  const tp = xaGtypDeref(tp0, subst);
+  const isopt = (pairp(tp) && al_equal(head(tp), "?"));
+  const in_ = (al_truthy(isopt) ? xaGtypDeref(nth(1n, tp), subst) : tp);
+  if ((al_truthy(isopt) && pairp(in_) && al_equal(head(in_), "?"))) {
+    return xaGtypF64pKind(in_, subst);
+  } else if (((in_ === null) ||
+    al_equal(in_, 0n) ||
+    al_truthy(xaStrIn(in_, "f64", "float", "any", "__err__", "num")))) {
+    return sym("f64");
+  } else if ((pairp(in_) && al_equal(head(in_), "uv"))) {
+    if (al_truthy(isopt)) {
+      return sym("f64");
+    } else {
+      return sym("keep");
+    }
+  } else if (pairp(in_)) {
+    if (al_truthy(xaStrIn(head(in_), "g", "fn", "h", "values"))) {
+      return sym("dead");
+    } else {
+      return sym("keep");
+    }
+  } else {
+    return sym("dead");
   }
 }
 

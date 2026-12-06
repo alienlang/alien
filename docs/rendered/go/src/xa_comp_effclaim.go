@@ -233,15 +233,26 @@ func xaGtypJoinAnyClaim(d1 any, d2 any, subst any) any {
 	}
 }
 
-// Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
-// under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
-func xaGtypOrRefineMem(bn any, m any) any {
-	if (alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
+// Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
+// `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
+// `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+func xaGtypOrRefineMem(bn any, m any, truth any) any {
+	if (alTruthy(truth) && alEqual(bn, "fixnump") && (alEqual(m, "int") || alEqual(m, "num"))) {
 		return "i64"
-	} else if (alEqual(bn, "integerp") && alEqual(m, "num")) {
-		return "int"
-	} else if (alEqual(bn, "f64p") && alEqual(m, "num")) {
-		return "f64"
+	} else if (!(alEqual(m, "num"))) {
+		return m
+	} else if alEqual(bn, "f64p") {
+		if alTruthy(truth) {
+			return "f64"
+		} else {
+			return "int"
+		}
+	} else if (alEqual(bn, "integerp") || alEqual(bn, "numberp")) {
+		if alTruthy(truth) {
+			return "int"
+		} else {
+			return "f64"
+		}
 	} else {
 		return m
 	}

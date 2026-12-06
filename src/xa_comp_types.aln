@@ -99,7 +99,7 @@
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
-                    (tgt (if (and truth (symbolp (car args))) (xa-typ-scalar-pred-target name) nil)))
+                    (tgt (if (symbolp (car args)) (xa-typ-scalar-pred-fact name truth) nil)))
                (cond
                  ((not (or isnot tgt)) (xa-typ-f64-test-vars rem env funs mset acc))
                  ((and (not (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs)))
@@ -117,7 +117,7 @@
 
 ;; Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 ;; or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-;; `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+;; `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 ;; A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 ;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 (def xa-typ-pred-refine-one (tp tgt)
@@ -130,14 +130,14 @@
        "f64"))
     ((equal tgt "int")
      (cond
-       ((equal tp 1) 1)
+       ((or (equal tp 1) (equal tp "opt:i64")) 1)
        ((or (null tp) (equal tp 0)) "int")
        ((null (stringp tp)) "int")
        ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") "int")
        (t 'dead)))
     (t
      (cond
-       ((equal tp 1) 1)
+       ((or (equal tp 1) (equal tp "opt:i64")) 1)
        ((or (null tp) (equal tp 0)) 1)
        ((null (stringp tp)) 1)
        ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") 1)
@@ -150,7 +150,7 @@
     (cons t env)
     (let* ((vn (car (car vars)))
            (tgt (cdr (car vars)))
-           (nt (xa-typ-pred-refine-one (xa-sb-get-val vn env) tgt)))
+           (nt (xa-typ-pred-refine-fact (xa-sb-get-val vn env) tgt)))
       (if (eq nt 'dead)
         nil
         (xa-typ-f64-refine (cdr vars) (xa-avl-put vn nt env))))))
@@ -224,31 +224,17 @@
        (cdr ptypes)
        (xa-avl-put (str (car params)) (car ptypes) env)))))
 
-;; Refines dynamic locals without replacing type parameters or unresolved unification variables.
+;; Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+;; one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 (def xa-gtyp-f64-refine (vars env subst)
   (if (null vars)
     (cons t env)
     (let* ((vn (car (car vars)))
-           (tgt (cdr (car vars)))
-           (tp (xa-gtyp-deref (xa-sb-get-val vn (car env)) subst)))
+           (k (if (equal (cdr (car vars)) "f64") (xa-gtyp-f64p-kind (xa-sb-get-val vn (car env)) subst) 'keep)))
       (cond
-        ;; `integerp` / `fixnump` facts are applied by the richer `xa-gtyp-narrow-pred-type` path.
-        ((not (equal tgt "f64")) (xa-gtyp-f64-refine (cdr vars) env subst))
-        ((and (pairp tp) (equal (car tp) "?"))
-         (let ((in (xa-gtyp-deref (nth 1 tp) subst)))
-           (cond
-             ((and (pairp in) (equal (car in) "tp"))
-              (xa-gtyp-f64-refine (cdr vars) env subst))
-             ((or (null in) (equal in "f64") (equal in "float") (and (pairp in) (equal (car in) "uv")))
-              (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
-             (t nil))))
-        ((pairp tp)
-         (if (or (equal (car tp) "g") (equal (car tp) "fn") (equal (car tp) "h") (equal (car tp) "values"))
-           nil
-           (xa-gtyp-f64-refine (cdr vars) env subst)))
-        ((or (null tp) (equal tp 0) (xa-str-in tp "f64" "float" "any" "__err__" "num"))
-         (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
-        (t nil)))))
+        ((eq k 'dead) nil)
+        ((eq k 'f64) (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
+        (t (xa-gtyp-f64-refine (cdr vars) env subst))))))
 
 ;; Tests whether a `match`-generated boxed or raw struct predicate is statically guaranteed true because `v` already holds non-nullable `struct:<name>`.
 (def xa-gtyp-struct-match-always-true-p (test env state subst)
