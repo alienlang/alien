@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 89 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 81 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -73,7 +73,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_field25519
 
@@ -569,177 +569,6 @@ function acr_tls_crypto__edTableEntry(tbl, digit, secret) {
     edTableCoord(tbl, m, digit, 10n),
     edTableCoord(tbl, m, digit, 15n)
   ];
-}
-
-/**
- * Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
- * string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
- * five radix-2^51 limbs of seven little-endian bytes (105 bytes per entry, 26,880 bytes in all).
- */
-// macro
-function acr_tls_crypto__edCombTableLit() {
-  const p = 57896044618658097711785492504343953926634992332820282019728792003956564819949n;
-  const pow = ((self, b, e, acc) => {
-    if ((e === 0n)) {
-      return acc;
-    } else {
-      return self(self, al_mod((b * b), p), al_div(e, 2n), ((al_mod(e, 2n) === 1n) ? al_mod((acc * b), p) : acc));
-    }
-  });
-  const inv = ((x) => {
-    return pow(pow, al_mod(x, p), (p - 2n), 1n);
-  });
-  const d = al_mod((-121665n * inv(121666n)), p);
-  const add = ((a, b) => {
-    const x1 = head(a);
-    const y1 = tail(a);
-    const x2 = head(b);
-    const y2 = tail(b);
-    const k = al_mod((d * x1 * x2 * y1 * y2), p);
-    const q = inv(((1n + k) * (1n - k)));
-    return cons(
-      al_mod((((x1 * y2) + (y1 * x2)) * (1n - k) * q), p),
-      al_mod((((y1 * y2) + (x1 * x2)) * (1n + k) * q), p)
-    );
-  });
-  const limbs = ((self, v, i, acc) => {
-    if ((i === 5n)) {
-      return acc;
-    } else {
-      const r = 2251799813685248n;
-      return self(self, al_div(v, r), (i + 1n), cons(al_sub((bytesU64(al_mod(v, r))), 0n, 7n), acc));
-    }
-  });
-  const niels = ((pt, acc) => {
-    const x = head(pt);
-    const y = tail(pt);
-    return limbs(limbs, al_mod((2n * d * x * y), p), 0n, limbs(limbs, al_mod((y - x), p), 0n, limbs(limbs, al_mod((y + x), p), 0n, acc)));
-  });
-  const dbl = ((self, pt, n) => {
-    if ((n === 0n)) {
-      return pt;
-    } else {
-      return self(self, add(pt, pt), (n - 1n));
-    }
-  });
-  const entries = ((self, base, cur, k, acc) => {
-    const acc_2 = niels(cur, acc);
-    if ((k === 8n)) {
-      return cons(dbl(dbl, cur, 5n), acc_2);
-    } else {
-      return self(self, base, add(cur, base), (k + 1n), acc_2);
-    }
-  });
-  const tables = ((self, base, j, acc) => {
-    if ((j === 32n)) {
-      return acc;
-    } else {
-      const r = entries(entries, base, base, 1n, acc);
-      return self(self, head(r), (j + 1n), tail(r));
-    }
-  });
-  const b = cons(
-    15112221349535400772501151409588531511454012693041857206046113283949847762202n,
-    46316835694926478169428394003475163141307993866256225615783033603165251855960n
-  );
-  return bytesConcat(reverse(tables(tables, b, 0n, null)));
-}
-
-/** The comb table above as a static constant string. */
-// local
-/** @returns {string} */
-function acr_tls_crypto__edCombTable() {
-  return acr_tls_crypto__edCombTableLit();
-}
-
-/**
- * Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
- * arithmetic carries only, so no step branches on a secret nibble.
- */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} carry @param {bigint[]} e @returns {bigint[]} */
-function acr_tls_crypto__edCombRecode(s, i, carry, e) {
-  if ((i === 64n)) {
-    return e;
-  } else {
-    const v = al_wrap((((al_at(s, (i >> 1n)) >> (al_wrap(((i & 1n) << 2n)) & 63n)) & 15n) + carry));
-    const c = ((i === 63n) ? 0n : (al_wrap((v + 8n)) >> 4n));
-    const e_2 = mapPut(e, i, al_wrap((v - al_wrap((c << 4n)))));
-    return acr_tls_crypto__edCombRecode(s, al_wrap((i + 1n)), c, e_2);
-  }
-}
-
-/**
- * Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
- * scalar, so the range check never depends on secret data.
- */
-/** @param {string} s @returns {bigint[]} */
-function acr_tls_crypto__edCombDigits(s) {
-  if (((!(al_len(s) === 32n)) || (al_at(s, 31n) >= 128n))) {
-    throw new Error("Ed25519 comb scalar must be below 2^255");
-  } else {
-    return acr_tls_crypto__edCombRecode(s, 0n, 0n, new Array(al_idx(64n)).fill(0n));
-  }
-}
-
-/** All-ones when a equals b (both in 0..15), else zero, without a branch. */
-// local
-/** @param {bigint} a @param {bigint} b @returns {bigint} */
-function acr_tls_crypto__ctEqMask(a, b) {
-  return al_wrap((0n - ((al_wrap(((a ^ b) - 1n)) >> 8n) & 1n)));
-}
-
-/** One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read. */
-// local
-/** @param {string} tbl @param {bigint} off @param {bigint[]} m @returns {bigint} */
-function acr_tls_crypto__edCombLimb(tbl, off, m) {
-  return ((((al_vec_ref(m, 1n) & bytesU56At(tbl, off)) | (al_vec_ref(m, 2n) & bytesU56At(tbl, al_wrap((off + 105n))))) | ((al_vec_ref(m, 3n) & bytesU56At(tbl, al_wrap((off + 210n)))) | (al_vec_ref(m, 4n) & bytesU56At(tbl, al_wrap((off + 315n)))))) | (((al_vec_ref(m, 5n) & bytesU56At(tbl, al_wrap((off + 420n)))) | (al_vec_ref(m, 6n) & bytesU56At(tbl, al_wrap((off + 525n))))) | ((al_vec_ref(m, 7n) & bytesU56At(tbl, al_wrap((off + 630n)))) | (al_vec_ref(m, 8n) & bytesU56At(tbl, al_wrap((off + 735n)))))));
-}
-
-/** Read the five limbs of a coordinate and include the identity limb under mask m[0]. */
-// local
-/** @param {string} tbl @param {bigint} off @param {bigint[]} m @param {bigint} one @returns {Field} */
-function acr_tls_crypto__edCombCoord(tbl, off, m, one) {
-  return makeField(
-    (acr_tls_crypto__edCombLimb(tbl, off, m) | (one & al_vec_ref(m, 0n))),
-    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 7n)), m),
-    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 14n)), m),
-    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 21n)), m),
-    acr_tls_crypto__edCombLimb(tbl, al_wrap((off + 28n)), m)
-  );
-}
-
-/** Masks selecting entry |digit| (0 meaning the identity) of a comb row. */
-// local
-/** @param {bigint} a @param {bigint[]} m @param {bigint} j @returns {bigint[]} */
-function acr_tls_crypto__edCombMasks(a, m, j) {
-  if ((j === 9n)) {
-    return m;
-  } else {
-    const m_2 = mapPut(m, j, acr_tls_crypto__ctEqMask(a, j));
-    return acr_tls_crypto__edCombMasks(a, m_2, al_wrap((j + 1n)));
-  }
-}
-
-/**
- * Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
- * with a full masked scan of the row; the caller applies the sign with masked selection.
- */
-/** @param {bigint} row @param {bigint} digit @returns {[readonly Field[], bigint]} */
-function acr_tls_crypto__edCombEntry(row, digit) {
-  const neg = ((al_wrap((digit + 16n)) >> 4n) ^ 1n);
-  const a = al_wrap((digit - al_wrap((al_wrap((2n * neg)) * digit))));
-  const m = acr_tls_crypto__edCombMasks(a, new Array(al_idx(9n)).fill(0n), 0n);
-  const tbl = acr_tls_crypto__edCombTable();
-  const base = al_wrap((row * 840n));
-  return cons(
-    [
-      acr_tls_crypto__edCombCoord(tbl, base, m, 1n),
-      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 35n)), m, 1n),
-      acr_tls_crypto__edCombCoord(tbl, al_wrap((base + 70n)), m, 0n)
-    ],
-    neg
-  );
 }
 
 /** Expand Ed25519 secret: returns (cons scalar prefix). */

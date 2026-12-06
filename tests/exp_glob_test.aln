@@ -653,6 +653,28 @@
     ((null (cdr xs)) (car xs))
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
+;; Tests the leading '**/' segment-start matcher (a middle of '**/' then '*', fixed tokens with single-segment stars,
+;; or fixed tokens before a final '**'), including spans with more than eight '/' that still take the NFA.
+(def- test-globstar-segment-starts ((fails (list str))) -> (list str)
+  (let ((deep (cat (rep "d/" 12) "test_x.py")))
+    (->> fails
+      (ck-glob "gs any middle matches a deep path" "src/**/*.aln" "src/a/b/c/mod.aln" t)
+      (ck-glob "gs any middle matches no directories" "src/**/*.aln" "src/mod.aln" t)
+      (ck-glob "gs any middle keeps the suffix check" "src/**/*.aln" "src/a/mod.py" nil)
+      (ck-glob "gs segment start after a slash" "**/test_*.py" "a/b/test_x.py" t)
+      (ck-glob "gs segment start at the beginning" "**/test_*.py" "test_x.py" t)
+      (ck-glob "gs never starts mid-segment" "**/test_*.py" "a/btest_x.py" nil)
+      (ck-glob "gs single-segment star stops at a slash" "**/test_*.py" "test_a/b.py" nil)
+      (ck-glob "gs fixed prefix before a final globstar" "**/node_modules/**" "a/node_modules/x/y.js" t)
+      (ck-glob "gs final globstar after a top-level match" "**/node_modules/**" "node_modules/x" t)
+      (ck-glob "gs fixed prefix needs a segment start" "**/node_modules/**" "a/xnode_modules/x" nil)
+      (ck-glob "gs slash inside the rest" "**/.github/workflows/*.yml" "r/.github/workflows/ci.yml" t)
+      (ck-glob "gs slash inside the rest rejects a deeper file" "**/.github/workflows/*.yml" ".github/workflows/a/ci.yml" nil)
+      (ck-glob "gs many slashes still match through the NFA" "**/test_*.py" deep t)
+      (ck-glob "gs many slashes still reject through the NFA" "**/test_*.py" (cat (rep "d/" 12) "xtest_x.py") nil)
+      (ck-glob-opts "gs case-insensitive segment start" "**/TEST_*.PY" "a/test_x.py"
+                    (g/make-globopts 4096 4096 256 64 t t) t))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -664,7 +686,8 @@
                  (test-redos-correctness)
                  (test-gitignore)
                  (test-audit-regressions)
-                 (test-dotdot-normalization))))
+                 (test-dotdot-normalization)
+                 (test-globstar-segment-starts))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "exp_glob_test failed:\n" (join-fails (reverse fails)))))))

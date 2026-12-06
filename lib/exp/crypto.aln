@@ -1196,12 +1196,6 @@
   ;; Extended twisted Edwards curve point (X : Y : Z : T) with x = X/Z, y = Y/Z, xy = T/Z.
   (struct EdPoint (x Field) (y Field) (z Field) (t Field))
 
-  ;; Ed25519 base point B in extended coordinates.
-  (def- ed-base () -> EdPoint
-    (let ((bx (ed-bx))
-          (by (ed-by)))
-      (make-edpoint bx by (fp-small 1) (fp-mul bx by))))
-
   ;; Ed25519 neutral element (0 : 1 : 1 : 0).
   (def- ed-identity () -> EdPoint
     (make-edpoint (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
@@ -1225,8 +1219,9 @@
            (hv (fp-add b a)))
       (make-edpoint (fp-mul e f) (fp-mul g hv) (fp-mul f g) (fp-mul e hv))))
 
-  ;; Extended twisted Edwards point doubling for a = -1 (RFC 8032 Section 5.1.4).
-  (def- ed-double ((p EdPoint)) -> EdPoint
+  ;; Extended twisted Edwards point doubling for a = -1 (RFC 8032 Section 5.1.4). Doubling never reads T, so when the
+  ;; next step is another doubling want-t skips its product and leaves a placeholder that is never read.
+  (def- ed-double-t ((p EdPoint) (want-t bool)) -> EdPoint
     (let* ((x (edpoint-x p)) (y (edpoint-y p)) (z (edpoint-z p))
            (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z))
            (c (fp-add z2 z2))
@@ -1235,46 +1230,79 @@
            (g (fp-add d b))
            (f (fp-sub g c))
            (h (fp-sub d b)))
-      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
+      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (if want-t (fp-mul e h) e))))
 
-  ;; Store the four 5-limb coordinates in one slot of a flat 320-limb table.
-  (def- ed-table-store ((tbl (!i64-vec 320)) (pt EdPoint) (base i64)) -> (!i64-vec 320)
-    (let* (((tbl (!i64-vec 320)) (ed-table-store-field tbl (edpoint-x pt) base))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (edpoint-y pt) (fx+ base 5)))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (edpoint-z pt) (fx+ base 10))))
-      (ed-table-store-field tbl (edpoint-t pt) (fx+ base 15))))
+  ;; Full extended doubling, T included.
+  (def- ed-double ((p EdPoint)) -> EdPoint (ed-double-t p t))
 
-  ;; Fill slots [2]P..[15]P of the radix-16 point table.
-  (def- ed-table-fill ((tbl (!i64-vec 320)) (p EdPoint) (prev EdPoint) (j i64)) -> (i64-vec 320)
+  ;; Store one point of the variable-base table in cached form (Y+X, Y-X, 2Z, 2dT), so each addition saves a product.
+  (def- ed-cached-store ((tbl (!i64-vec 320)) (pt EdPoint) (base i64)) -> (!i64-vec 320)
+    (let* ((x (edpoint-x pt)) (y (edpoint-y pt)) (z (edpoint-z pt))
+           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-add y x) base))
+           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-sub y x) (fx+ base 5)))
+           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (fp-add z z) (fx+ base 10))))
+      (ed-table-store-field tbl (fp-mul (ed-d2) (edpoint-t pt)) (fx+ base 15))))
+
+  ;; Fill slots [2]P..[15]P of the radix-16 cached table.
+  (def- ed-cached-fill ((tbl (!i64-vec 320)) (p EdPoint) (prev EdPoint) (j i64)) -> (i64-vec 320)
     (if (fx= j 16)
       tbl
       (let* ((cur (if (fx= j 2) (ed-double p) (ed-add prev p)))
-             ((tbl (!i64-vec 320)) (ed-table-store tbl cur (fx* j 20))))
-        (ed-table-fill tbl p cur (fx+ j 1)))))
+             ((tbl (!i64-vec 320)) (ed-cached-store tbl cur (fx* j 20))))
+        (ed-cached-fill tbl p cur (fx+ j 1)))))
 
-  ;; Precompute [0]P..[15]P in a flat 320-limb table for fixed-window scalar multiplication.
-  (def- ed-table ((p EdPoint)) -> (i64-vec 320)
-    (let* (((tbl (!i64-vec 320)) (ed-table-store (i64-vec-make 320 0) (ed-identity) 0))
-           ((tbl (!i64-vec 320)) (ed-table-store tbl p 20)))
-      (ed-table-fill tbl p p 2)))
+  ;; Precompute [0]P..[15]P in cached form in a flat 320-limb table for the public-scalar window walk.
+  (def- ed-cached-table ((p EdPoint)) -> (i64-vec 320)
+    (let* (((tbl (!i64-vec 320)) (ed-cached-store (i64-vec-make 320 0) (ed-identity) 0))
+           ((tbl (!i64-vec 320)) (ed-cached-store tbl p 20)))
+      (ed-cached-fill tbl p p 2)))
 
-  ;; Read [digit]P; the secret path scans every table entry regardless of digit.
-  (def- ed-table-entry ((tbl (i64-vec 320)) (digit i64) (secret bool)) -> EdPoint
-    (let ((m (ed-table-masks digit secret)))
-      (make-edpoint (ed-table-coord tbl m digit 0) (ed-table-coord tbl m digit 5)
-                    (ed-table-coord tbl m digit 10) (ed-table-coord tbl m digit 15))))
+  ;; Add the cached entry [digit]P (a public digit, read by direct index) to an extended point in eight products, or
+  ;; seven without T when the next step doubles; the placeholder T is never read.
+  (def- ed-add-cached ((p EdPoint) (tbl (i64-vec 320)) (digit i64) (want-t bool)) -> EdPoint
+    (let* ((qp (ed-table-coord tbl nil digit 0)) (qm (ed-table-coord tbl nil digit 5))
+           (qz (ed-table-coord tbl nil digit 10)) (qt (ed-table-coord tbl nil digit 15))
+           (x1 (edpoint-x p)) (y1 (edpoint-y p))
+           (a (fp-mul (fp-sub y1 x1) qm)) (b (fp-mul (fp-add y1 x1) qp))
+           (c (fp-mul (edpoint-t p) qt)) (d (fp-mul (edpoint-z p) qz))
+           (e (fp-sub b a)) (f (fp-sub d c)) (g (fp-add d c)) (h (fp-add b a)))
+      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (if want-t (fp-mul e h) e))))
 
-  ;; Walk 64 nibbles from top to bottom with four doublings and one complete addition per nibble.
-  (def- ed-window-loop ((scalar str) (tbl (i64-vec 320)) (secret bool) (w i64) (acc EdPoint)) -> EdPoint
+  ;; Walk the 64 nibbles of a public scalar from the top: four doublings and one cached addition per nibble. Only an
+  ;; addition reads T, so three doublings per nibble and every addition but the last skip that product.
+  (def- ed-vartime-loop ((scalar str) (tbl (i64-vec 320)) (w i64) (acc EdPoint)) -> EdPoint
     (if (fx< w 0)
       acc
       (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
-             (acc (ed-double (ed-double (ed-double (ed-double acc))))))
-        (ed-window-loop scalar tbl secret (fx- w 1) (ed-add acc (ed-table-entry tbl d secret))))))
+             (acc (ed-double-t (ed-double-t (ed-double-t (ed-double-t acc nil) nil) nil) t)))
+        (ed-vartime-loop scalar tbl (fx- w 1) (ed-add-cached acc tbl d (fx= w 0))))))
 
-  ;; Multiply a precomputed point table by a 32-byte little-endian scalar.
-  (def- ed-scalarmult ((scalar str) (tbl (i64-vec 320)) (secret bool)) -> EdPoint
-    (ed-window-loop scalar tbl secret 63 (ed-identity)))
+  ;; [k]P for a public 32-byte little-endian scalar k (variable time: verification inputs only).
+  (def- ed-scalarmult-vartime ((scalar str) (p EdPoint)) -> EdPoint
+    (ed-vartime-loop scalar (ed-cached-table p) 63 (ed-identity)))
+
+  ;; Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+  ;; swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+  (def- ed-comb-madd ((p EdPoint) (entry (pair (list Field) i64))) -> EdPoint
+    (let* ((n (car entry)) (neg (cdr entry)) (ypx (nth 0 n)) (ymx (nth 1 n)) (t2d (nth 2 n))
+           (qp (fp-select ypx ymx neg)) (qm (fp-select ymx ypx neg)) (qt (fp-select t2d (fp-sub (fp-small 0) t2d) neg))
+           (x1 (edpoint-x p)) (y1 (edpoint-y p)) (z1 (edpoint-z p))
+           (a (fp-mul (fp-sub y1 x1) qm)) (b (fp-mul (fp-add y1 x1) qp)) (c (fp-mul (edpoint-t p) qt))
+           (dd (fp-add z1 z1)) (e (fp-sub b a)) (f (fp-sub dd c)) (g (fp-add dd c)) (h (fp-add b a)))
+      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
+
+  ;; Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+  (def- ed-comb-loop ((e (i64-vec 64)) (i i64) (acc EdPoint)) -> EdPoint
+    (if (fx> i 63)
+      acc
+      (ed-comb-loop e (fx+ i 2) (ed-comb-madd acc (ed-comb-entry (fxshr i 1) (i64-vec-ref e i))))))
+
+  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the compile-time comb: the odd digits, four doublings,
+  ;; then the even digits (64 masked row scans and mixed additions, no secret-dependent branch or index).
+  (def- ed-scalarmult-base ((s str)) -> EdPoint
+    (let* ((e (ed-comb-digits s))
+           (odd (ed-comb-loop e 1 (ed-identity))))
+      (ed-comb-loop e 0 (ed-double (ed-double (ed-double (ed-double odd)))))))
 
   ;; Encode an extended Ed25519 point to its canonical 32-byte RFC 8032 representation.
   (def- ed-encode-point ((pt EdPoint)) -> str
@@ -1385,7 +1413,7 @@
     (if (not (fx= (len seed) 32))
       (res/Err "crypto: ed25519 seed must be 32 bytes")
       (let* ((exp (ed-expand-seed seed))
-             (pub (ed-encode-point (ed-scalarmult (car exp) (ed-table (ed-base)) t))))
+             (pub (ed-encode-point (ed-scalarmult-base (car exp)))))
         (res/Ok pub))))
 
   ;; Produce a deterministic 64-byte RFC 8032 Ed25519 signature over msg using a 32-byte seed.
@@ -1395,10 +1423,9 @@
       (let* ((exp (ed-expand-seed seed))
              (a (car exp))
              (prefix (cdr exp))
-             (btbl (ed-table (ed-base)))
-             (pub (ed-encode-point (ed-scalarmult a btbl t)))
+             (pub (ed-encode-point (ed-scalarmult-base a)))
              (r-sc (ed-reduce64 (sha512 (cat prefix msg))))
-             (r-enc (ed-encode-point (ed-scalarmult r-sc btbl t)))
+             (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
              (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg))))
              (s-sc (ed-scalar-muladd r-sc k-sc a)))
         (res/Ok (cat r-enc s-sc)))))
@@ -1416,6 +1443,6 @@
             (if (or (null r-pt) (null a-pt) (ed-small-order-p r-pt) (ed-small-order-p a-pt))
               nil
               (let* ((k-sc (ed-reduce64 (sha512 (cat r-bytes public-key msg))))
-                     (sb (ed-scalarmult s-bytes (ed-table (ed-base)) nil))
-                     (ka (ed-scalarmult k-sc (ed-table a-pt) nil)))
+                     (sb (ed-scalarmult-base s-bytes))
+                     (ka (ed-scalarmult-vartime k-sc a-pt)))
                 (ed-point-eq sb (ed-add r-pt ka))))))))))

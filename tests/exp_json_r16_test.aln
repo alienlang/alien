@@ -1,0 +1,106 @@
+;;; tests/exp_json_r16_test.aln -- Round-16 exp.json / exp.sjson writer and range-parser regressions
+;;;
+;;; Covers the review findings on the single-builder writer, its sibling shape hints and parse-range:
+;;;   H1. Output past the 64 MiB result limit fails early with the size error (or, for try-stringify-at-depth, the
+;;;       first depth or digit error) instead of growing the builder to the runtime's 256 MiB cap ("Index out of
+;;;       bounds"): one string escaping sixfold, thousands of short strings, keyed rows and JSON Lines.
+;;;   H2. Shape hints are bounded, so a shared (DAG) first element of depth 25 costs nothing before an early error.
+;;;   M1. parse-range never scans whitespace at or past its end, even inside arrays (50k windows before a 4 MB space
+;;;       tail finish in well under a second).
+;;; Run with --caps io,try: xa-try observes the raised errors and sys-time-ns times M1.
+
+(import exp.json :as json)
+(import exp.sjson :as sjson)
+
+;; Raises a descriptive error unless expected equals actual.
+(def- assert-equal (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; The message thunk raises, or "no error" when it returns.
+(def- raised ((thunk (fn () any))) -> any !try
+  (let ((r (xa-try thunk)))
+    (if (equal (at r 0) 'ok) "no error" (at r 1))))
+
+;; depth single-element vectors around 0.
+(def- nest ((depth i64)) -> any
+  (if (fx<= depth 0) 0 (vec (nest (fx- depth 1)))))
+
+;; A depth-level binary DAG of maps whose two members share one child (2^depth paths, depth + 1 nodes).
+(def- dag ((depth i64)) -> any
+  (if (fx<= depth 0) 1 (let ((sub (dag (fx- depth 1)))) (put (put (map) "x" sub) "y" sub))))
+
+;; A list of n references to x.
+(def- copies ((x any) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (copies x (fx- n 1) (cons x acc))))
+
+;; The size error every writer raises past the 64 MiB limit.
+(def- size-error () -> str "String length limit exceeded (limit 67108864 bytes)\n")
+
+;; The depth error try-stringify-at-depth returns once a too-deep value follows.
+(def- depth-result () -> any (cons nil "exp.json/stringify: nesting depth exceeds 128"))
+
+;; H1: every path that can push the builder past the limit fails early with the original errors.
+(def- test-size-limit () !try
+  (let* ((big (rep (bytes-byte 1) 12000000))
+         (huge (rep (bytes-byte 1) 45000000))
+         (s60 (rep "a" 60000))
+         (shorts (copies s60 4600 nil))
+         (rows (copies (put (put (map) "k" s60) "n" 1) 1200 nil)))
+    (assert-equal "one string escaping past 256 MiB raises the size error" (size-error)
+                  (raised (lambda () (json/stringify huge))))
+    (assert-equal "one string escaping past 256 MiB reports the later depth error" (depth-result)
+                  (json/try-stringify-at-depth (vec huge (nest 130)) 0))
+    (assert-equal "sixfold escapes raise the size error" (size-error) (raised (lambda () (json/stringify (vec big big big big)))))
+    (assert-equal "short strings raise the size error" (size-error) (raised (lambda () (json/stringify (apply vec shorts)))))
+    (assert-equal "short strings report the later depth error" (depth-result)
+                  (json/try-stringify-at-depth (apply vec (append shorts (list (nest 130)))) 0))
+    (assert-equal "keyed rows raise the size error" (size-error) (raised (lambda () (json/stringify (apply vec rows)))))
+    (assert-equal "keyed rows report the later depth error" (depth-result)
+                  (json/try-stringify-at-depth (apply vec (append rows (list (nest 130)))) 0))
+    (assert-equal "a huge escaped key raises the size error" (size-error)
+                  (raised (lambda () (json/stringify (vec (put (map) big 1) (put (map) big 2) (put (map) big 3) (put (map) big 4))))))
+    (assert-equal "JSON Lines raise the size error" (size-error)
+                  (raised (lambda () (json/stringify-lines (list "x" big big big big)))))))
+
+;; H2: hints over a shared DAG stay bounded, so the early errors arrive at once.
+(def- test-shape-budget () !try
+  (let ((d (dag 25)))
+    (assert-equal "exp.json depth error before a DAG" (depth-result)
+                  (json/try-stringify-at-depth (vec (put (put (map) "a" (nest 130)) "b" d) 1) 0))
+    (assert-equal "exp.sjson list error before a DAG" "exp.sjson/encode: lists are not JSON values (use vec for arrays)"
+                  (raised (lambda () (sjson/encode (vec (put (put (map) "a" (cons 1 2)) "b" d) 1)))))))
+
+;; Calls parse-range n times on one window and returns the last result.
+(def- range-loop ((s str) (a i64) (b i64) (n i64) (last any)) -> any
+  (if (fx<= n 0) last (range-loop s a b (fx- n 1) (json/parse-range s a b))))
+
+;; M1: whitespace after a window is never scanned, at top level or inside an array.
+(def- test-range-bounded () !io
+  (let* ((tail (rep " " 4000000))
+         (top (cat "1" tail))
+         (arr (cat "[1" tail "]"))
+         (t0 (sys-time-ns))
+         (r1 (range-loop top 0 1 50000 nil))
+         (r2 (range-loop arr 0 2 50000 nil))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-equal "bounded top-level window" (json/parse "1") r1)
+    (assert-equal "bounded array window" (json/parse "[1") r2)
+    (if (fx< ms 1000) t (error (cat "ASSERTION FAILED: 100k bounded parse-range calls took " (str ms) " ms")))))
+
+;; Runs every regression and returns the success marker.
+(def main () (!io !try)
+  (progn
+    (test-size-limit)
+    (test-shape-budget)
+    (test-range-bounded)
+    "ALL_TESTS_PASSED"))
