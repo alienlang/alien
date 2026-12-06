@@ -59,14 +59,15 @@
 (def- ab-paths ((dir str) (order (list str)) (acc (list str))) -> (list str)
   (if (null order) (reverse (cons "" acc)) (ab-paths dir (cdr order) (cons (cat dir (cat "/" (car order))) acc))))
 
-;; Largest number of feature-marker lines in any interface file of the cache (via grep -c over the .xif files).
-(def- ab-max-markers ((cache str)) -> i64 !exec
+;; Feature-marker statistics of the cache's interface files, `10 * most-markers-in-one-file + files-with-a-marker`:
+;; 12..19 means no file repeats the marker and at least units A and B (both features) carry one.
+(def- ab-markers ((cache str)) -> i64 !exec
   (let ((r (sys-exec (list "/bin/sh" "-c"
-                       (cat "printf %s \"$(for f in " (cat cache "/xif_*.xif; do grep -c '(__xa_xif_feat \"t15\")' \"$f\"; done | sort -n | tail -1)\"")))
+                       (cat "m=0; n=0; for f in " (cat cache "/xif_*.xif; do c=$(grep -c '(__xa_xif_feat \"t15\")' \"$f\"); [ \"$c\" -gt \"$m\" ] && m=$c; [ \"$c\" -gt 0 ] && n=$((n+1)); done; printf %s $((m*10+n))")))
              "")))
     (string-to-number (cadr r))))
 
-;; Builds and runs one manifest order in a fresh directory, returning `(output . max-markers)`.
+;; Builds and runs one manifest order in a fresh directory, returning `(output . marker-stats)`.
 (def- ab-run ((tag str) (wide bool) (order (list str))) -> (pair str i64) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t15_ab_xao_" (cat tag (str (sys-time-ns)))))
          (_md (ab-mkpriv dir))
@@ -79,7 +80,7 @@
          (_mc (ab-mkpriv cache))
          (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
          (out (cat (cadr r) (nth 2 r)))
-         (mk (if wide (ab-max-markers cache) 1))
+         (mk (if wide (ab-markers cache) 12))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     (cons out mk)))
 
@@ -91,6 +92,7 @@
          (bad2 (ab-run "ncba" nil (list "c.aln" "b.aln" "a.aln")))
          (want "(\"abc\" 0 8080 \"42\" 42)")
          (diag "closed record does not accept key :v"))
-    (list (ab-has (car ok1) want) (ab-has (car ok2) want) (not (ab-has (car ok1) "rror"))
-          (fx= (cdr ok1) 1) (fx= (cdr ok2) 1)
+    (list (ab-has (car ok1) want) (ab-has (car ok2) want)
+          (and (not (ab-has (car ok1) "rror")) (not (ab-has (car ok2) "rror")))
+          (and (fx>= (cdr ok1) 12) (fx< (cdr ok1) 20)) (and (fx>= (cdr ok2) 12) (fx< (cdr ok2) 20))
           (ab-has (car bad1) diag) (ab-has (car bad2) diag))))

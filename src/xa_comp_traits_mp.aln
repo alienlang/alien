@@ -1844,11 +1844,6 @@
   (let ((trec (xa-trmp-trec tlow ctx)))
     (if (and trec (xa-trmp-mp-trec-p trec)) (xa-trmp-meta2-trait tlow trec) (xa-tr-trait-meta tlow ctx))))
 
-;; Feature marker a unit whose interface carries meta2 records publishes (`M (__xa_xif_feat "t15")`), so an
-;; older linker rejects the interface as unknown metadata instead of misreading it.
-(def xa-trmp-feat-marker (metas)
-  (if (xa-trmp-has-meta2-p metas) (list (list '__xa_xif_feat "t15")) nil))
-
 ;; Tests whether a metadata list carries a meta2 record.
 (def xa-trmp-has-meta2-p (ms)
   (cond
