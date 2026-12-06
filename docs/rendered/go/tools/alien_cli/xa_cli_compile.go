@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 61 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -406,8 +406,6 @@ func xacDebugInfoErr(opts XacOpts) any {
 		return nil
 	} else if (alTruthy(xacNonX64TargetP(opts)) && (!alTruthy(xacA64TargetP(opts)))) {
 		return alCat("-g is not supported for --target ", alGet(opts, "target"), " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
-	} else if alTruthy(alGet(opts, "acr")) {
-		return "-g is not supported with --acr yet"
 	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
 		return "-g is not supported with --xao-cache or --auto-xao yet"
 	} else {
@@ -521,20 +519,23 @@ func xacStrLtP(a string, b string, i int64) bool {
 
 // Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
 // shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
-// and `xa_stdlib_embed.aln` (the embedded standard library functions).
-func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
+// and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
+// sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
+func xacDebugRtNames(names any, acrP bool, acc XacStrlist) XacStrlist {
 	if (names == nil) {
 		return acc
 	} else {
 		n := alHead(names)
 		return xacDebugRtNames(
 			alTail(names),
+			acrP,
 			func() any {
 				if (stringp(n) &&
 					alTruthy(xacStrEndsWithP(n, ".aln")) &&
 					(alEqual(n, "xa_comp_mod.aln") ||
 						alTruthy(xacStartsWithP(n, "xa_comp_mod_")) ||
 						alEqual(n, "xa_stdlib_embed.aln") ||
+						(alTruthy(acrP) && alTruthy(xacStartsWithP(n, "xa_acr_")) && (!(alEqual(n, "xa_acr_pass.aln")))) ||
 						(alTruthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0) < 0)))) {
 					return xacStrInsert(n, acc)
 				} else {
@@ -548,7 +549,7 @@ func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
 // Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
 // `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
 // !caps: (!fs-ro !try)
-func xacDebugRtSources(cwd string, compiler string) any {
+func xacDebugRtSources(cwd string, compiler string, acrP bool) any {
 	root := xacDirname(xacDirname(xacCallerPath(cwd, compiler)))
 	src := xacPathJoin(root, "src")
 	r := xaTry(
@@ -557,7 +558,7 @@ func xacDebugRtSources(cwd string, compiler string) any {
 		},
 	)
 	if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
-		return alCons(root, xacAbsPaths(src, xacDebugRtNames(alAt(r, 1), nil), nil))
+		return alCons(root, xacAbsPaths(src, xacDebugRtNames(alAt(r, 1), acrP, nil), nil))
 	} else {
 		return []any{nil}
 	}
@@ -587,7 +588,7 @@ func xacDebugParts(opts XacOpts, compiler string) []any {
 		alOr(xacOrigLabel(opts, "file"), func() any { return alOr(man, func() any { return "" }) }),
 	)
 	prog := func() any { if alTruthy(man) { return xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) }; return alCons(entry, xacDebugImportPaths(opts, cwd, entry)) }()
-	rt := xacDebugRtSources(cwd, compiler)
+	rt := xacDebugRtSources(cwd, compiler, (!(alGet(opts, "acr") == nil)))
 	return []any{cwd, prog, alTail(rt), xacDebugMaps(alGet(opts, "debug-prefix-map-rev"), nil), alHead(rt)}
 }
 
@@ -651,6 +652,22 @@ func xacDebugPushEach(flag string, paths XacStrlist, acc XacStrlist) XacStrlist 
 	}
 }
 
+// True when an `--acr` ELF build needs the ACR options entry (`xa-acr-compile-elf-opts` / `-a64-elf-opts`): a `--caps`
+// other than `all`, `--check-contracts`, or `-g`; any other build keeps its byte-identical packed ACR entry.
+func xacAcrOptsEntryP(opts XacOpts) bool {
+	caps := alGet(opts, "caps")
+	return (((!(caps == nil)) && (!(alEqual(caps, "all")))) ||
+		(!(alGet(opts, "check-contracts") == nil)) ||
+		(!(alGet(opts, "debug-spec") == nil)))
+}
+
+// Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
+// `xac-debug-spec` source description or nil.
+func xacAcrOptsArgs(opts XacOpts) string {
+	spec := alGet(opts, "debug-spec")
+	return alCat("(", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "acr-coop")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return "t " }; return "nil " }(), xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), func() any { if (spec == nil) { return "nil" }; return spec }(), ")")
+}
+
 // Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 // the `*-full-prof` entry with the flag argument list.
 // !caps: !exec
@@ -710,7 +727,20 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 					}
 				}()
 				entry := func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return xacAcrRtQosEntry(base) }; return base }()
-				return append([]any{compiler, "--call", entry}, inFlags, tail)
+				if alTruthy(xacAcrOptsEntryP(opts)) {
+					return append(
+						[]any{
+							compiler,
+							"--call",
+							func() any { if alTruthy(isA64) { return "xa-acr-compile-a64-elf-opts" }; return "xa-acr-compile-elf-opts" }(),
+						},
+						inFlags,
+						[]any{"--args", xacAcrOptsArgs(opts)},
+						tail,
+					)
+				} else {
+					return append([]any{compiler, "--call", entry}, inFlags, tail)
+				}
 			} else if alTruthy(alGet(opts, "debug-spec")) {
 				return append(
 					[]any{

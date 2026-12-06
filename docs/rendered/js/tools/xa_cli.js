@@ -932,6 +932,14 @@ function xacAcrConflictErr(opts) {
       "compile",
       ("--acr on " + opts.get("target") + " does not support --strict-types or --no-typecheck")
     );
+  } else if ((al_truthy(xacAcrObjTargetP(opts)) &&
+    (al_truthy(opts.get("check-contracts")) ||
+      al_truthy(opts.get("debug-info")) ||
+      ((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "all"))))))) {
+    return cons(
+      "compile",
+      ("--acr on " + al_or(opts.get("target"), () => "x86-64-linux") + " does not support --caps (other than all), --check-contracts or -g")
+    );
   } else if (((!al_truthy(xacAcrObjTargetP(opts))) && (!al_truthy(xacElfExeTargetP(opts))))) {
     return cons(
       "compile",
@@ -968,13 +976,6 @@ function xacAcrConflictErr(opts) {
     (!(opts.get("setup-git-diff") === null)) ||
     al_truthy(opts.get("reader-self-test")))) {
     return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
-  } else if (((!(opts.get("caps") === null)) && (!(al_equal(opts.get("caps"), "all"))))) {
-    return cons(
-      "compile",
-      ("--acr does not support --caps " + opts.get("caps") + " (ACR builds are not capability-restricted; omit --caps or use --caps all)")
-    );
-  } else if (al_truthy(opts.get("check-contracts"))) {
-    return cons("compile", "--acr does not support --check-contracts");
   } else if ((!(opts.get("trace") === null))) {
     return cons("compile", "--acr does not support --trace");
   } else if (al_truthy(opts.get("profile"))) {
