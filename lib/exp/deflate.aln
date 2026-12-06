@@ -15,7 +15,7 @@
 (module exp.deflate
   (export crc32 crc32-update adler32 adler32-update default-max-out-bytes
           DeflateCtx deflate-fixed-ctx
-          deflate-decompress deflate-decompress-limit deflate-compress deflate-compress-level
+          deflate-decompress deflate-decompress-limit deflate-decompress-at-limit deflate-compress deflate-compress-level
           zlib-decompress zlib-decompress-limit zlib-decompress-at-limit zlib-decompress-at-ctx
           zlib-compress zlib-compress-level
           gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
@@ -669,6 +669,14 @@
     (match (inflate-at src 0 (clamp-limit max-out))
       ((InfFail m) (res/Err m))
       ((InfDone o e _) (if (fx= e (len src)) (res/Ok o) (res/Err "deflate: trailing data after end of stream")))))
+
+  ;; Decompresses the raw DEFLATE stream that starts at src[start] (output capped as in deflate-decompress-limit);
+  ;; returns the bytes and the offset just past the final block, so a caller can accept trailing bytes in one pass.
+  (def deflate-decompress-at-limit ((src str) (start i64) (max-out i64)) -> (res/Result (pair str i64) str)
+    (if (or (fx< start 0) (fx> start (len src))) (res/Err (eof-msg))
+      (match (inflate-at src start (clamp-limit max-out))
+        ((InfFail m) (res/Err m))
+        ((InfDone o e _) (res/Ok (cons o e))))))
 
   ;; Decompresses a raw DEFLATE stream with the default 16 MiB output cap.
   (def deflate-decompress ((src str)) -> (res/Result str str)

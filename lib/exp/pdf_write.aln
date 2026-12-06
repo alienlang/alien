@@ -48,11 +48,13 @@
 
   ;; Writer state: options, metadata, finished pages (reversed), the open page (size, content chunks reversed,
   ;; annotations, byte count), used fonts, images, opacity states, outline items, current font and size, per-font
-  ;; widths, running output size, sticky error ("" when none) and layout state (margins, cursor y, leading).
+  ;; widths, running output size, sticky error ("" when none), layout state (margins, cursor y, leading) and the
+  ;; finished-page and image counts.
   (struct Writer (compress bool) (level i64) (lim po/Limits) (info (list (pair str str))) (pages (list PageOut))
                  (pw f64) (ph f64) (open bool) (ops (list str)) (annots (list Annot)) (fonts (list i64))
                  (images (list Img)) (gstates (list (pair f64 f64))) (marks (list Mark)) (font i64) (size f64)
-                 (widths (vec i64-vec)) (total i64) (err str) (ml f64) (mr f64) (mt f64) (mb f64) (y f64) (leading f64))
+                 (widths (vec i64-vec)) (total i64) (err str) (ml f64) (mr f64) (mt f64) (mb f64) (y f64) (leading f64)
+                 (npages i64) (nimages i64))
 
   ;; Builds the per-font width tables (WinAnsi codes, built-in codes for Symbol and ZapfDingbats).
   (def- all-widths () -> (vec i64-vec) (apply vec (aw-loop 13 nil)))
@@ -64,8 +66,9 @@
 
   ;; A writer with Flate compression on (level 6), the given limits, 72 pt margins and Helvetica 12.
   (def new-writer-with ((lim po/Limits)) -> Writer
-    (make-writer t 6 lim (list (cons "Producer" "Alien exp.pdf")) nil 612.0 792.0 nil nil nil nil nil nil nil 4 12.0 (all-widths) 0 ""
-                 72.0 72.0 72.0 72.0 720.0 14.4))
+    (make-writer t 6 lim (list (cons "Producer" "Alien exp.pdf")) nil 612.0 792.0 nil nil nil nil nil nil nil 4 12.0 (all-widths)
+                 (info-size "Producer" "Alien exp.pdf") ""
+                 72.0 72.0 72.0 72.0 720.0 14.4 0 0))
 
   ;; A writer with the default limits.
   (def new-writer () -> Writer (new-writer-with (po/default-limits)))
@@ -74,7 +77,7 @@
   (def writer-error ((w Writer)) -> str (writer-err w))
 
   ;; Number of pages, the open one included.
-  (def writer-page-count ((w Writer)) -> i64 (fx+ (len (writer-pages w)) (if (writer-open w) 1 0)))
+  (def writer-page-count ((w Writer)) -> i64 (fx+ (writer-npages w) (if (writer-open w) 1 0)))
 
   ;; Current page width.
   (def writer-page-width ((w Writer)) -> f64 (writer-pw w))
@@ -97,6 +100,39 @@
   ;; Records the first error; later builders become no-ops.
   (def fail ((msg str) (w Writer)) -> Writer (if (fx> (len (writer-err w)) 0) w (writer-with-err w msg)))
 
+  ;; The output cap in effect: the limit, but never above the 64 MiB a single string can hold minus 64 KiB, so a
+  ;; caller-raised limit ends in the sticky error instead of a raise. Every large part of the output (page content,
+  ;; image data, Info, bookmark and link strings, opacity states) is counted in the running size as it is added, and
+  ;; shown text and dash patterns are measured before they are built, so no string built from them (a content chunk,
+  ;; stream framing, a Flate-compressed copy, the resource dictionary) can reach the string limit.
+  (def- out-cap ((w Writer)) -> i64 (let ((m (po/limits-max-output (writer-lim w)))) (if (fx< m 67043328) m 67043328)))
+
+  ;; Adds n bytes to the running output size, or records the output limit error when they do not fit.
+  (def- reserve ((n i64) (w Writer)) -> Writer
+    (if (fx> (fx+ (writer-total w) n) (out-cap w)) (fail "pdf: output exceeds limit" w) (writer-with-total w (fx+ (writer-total w) n))))
+
+  ;; Exact length of (po/escape-literal (pe/encode-text-string s)), computed without building either string.
+  (def- text-lit-len ((s str)) -> i64
+    (if (pe/text-string-utf16? s) (u16-lit-len s 0 (fx+ 2 (unit-len 65279))) (doc-lit-len s 0 2)))
+
+  ;; Sums the escaped PDFDocEncoding bytes of s from i.
+  (def- doc-lit-len ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (bind ((cp i64) (j i64)) (pe/utf8-next s i) (doc-lit-len s j (fx+ acc (po/literal-byte-len (pe/pdfdoc-of-cp cp)))))))
+
+  ;; Sums the escaped UTF-16BE bytes of s from i (a surrogate pair above U+FFFF).
+  (def- u16-lit-len ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (bind ((cp i64) (j i64)) (pe/utf8-next s i)
+        (u16-lit-len s j (fx+ acc (if (fx>= cp 65536)
+                                    (let ((v (fx- cp 65536))) (fx+ (unit-len (fx+ 55296 (fxshr v 10))) (unit-len (fx+ 56320 (fxand v 1023)))))
+                                    (unit-len cp)))))))
+
+  ;; Escaped length of the two bytes of one UTF-16 code unit.
+  (def- unit-len ((u i64)) -> i64 (fx+ (po/literal-byte-len (fxshr u 8)) (po/literal-byte-len (fxand u 255))))
+
+  ;; Output bytes one Info entry adds: " /Key (value)", the name counted at its longest escaped form.
+  (def- info-size ((key str) (val str)) -> i64 (fx+ (fx+ 3 (fx* 3 (len key))) (text-lit-len val)))
+
   ;; True when the writer can accept more content.
   (def- ok? ((w Writer)) -> bool (fx= (len (writer-err w)) 0))
 
@@ -108,9 +144,17 @@
   (def set-compress ((on bool) (level i64) (w Writer)) -> Writer
     (writer-with-level (writer-with-compress w on) (if (fx< level 0) 0 (if (fx> level 9) 9 level))))
 
-  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text.
+  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text;
+  ;; an entry that would not fit the output limit records the limit error.
   (def set-info ((key str) (val str) (w Writer)) -> Writer
-    (writer-with-info w (cons (cons key val) (info-del (writer-info w) key nil))))
+    (if (not (ok? w)) w
+      (let* ((old (info-find (writer-info w) key)) (freed (if (null old) 0 (info-size key old)))
+             (w1 (reserve (info-size key val) (writer-with-total w (fx- (writer-total w) freed)))))
+        (if (ok? w1) (writer-with-info w1 (cons (cons key val) (info-del (writer-info w) key nil))) (fail (writer-err w1) w)))))
+
+  ;; The value of an Info key, or nil.
+  (def- info-find ((xs (list (pair str str))) (key str)) -> (? str)
+    (cond ((null xs) nil) ((equal (car (car xs)) key) (cdr (car xs))) (t (info-find (cdr xs) key))))
 
   ;; Removes an Info key.
   (def- info-del ((xs (list (pair str str))) (key str) (acc (list (pair str str)))) -> (list (pair str str))
@@ -121,28 +165,31 @@
     (cond
       ((not (ok? w)) w)
       ((not (writer-open w)) (emit s (add-page (writer-pw w) (writer-ph w) w)))
-      ((fx> (fx+ (writer-total w) (len s)) (po/limits-max-output (writer-lim w))) (fail "pdf: output exceeds limit" w))
+      ((fx> (fx+ (writer-total w) (len s)) (out-cap w)) (fail "pdf: output exceeds limit" w))
       (t (writer-with-total (writer-with-ops w (cons s (writer-ops w))) (fx+ (writer-total w) (len s))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pages
   ;; ---------------------------------------------------------------------------
 
-  ;; Finishes the open page (content joined, Flate-compressed when enabled).
+  ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size
+  ;; plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
   (def end-page ((w Writer)) -> Writer
     (if (not (writer-open w)) w
       (let* ((raw (bytes-concat (reverse (writer-ops w))))
              (enc (if (writer-compress w) (pf/flate-encode raw (writer-level w)) raw))
-             (pg (make-pageout (writer-pw w) (writer-ph w) enc (writer-compress w) (reverse (writer-annots w)))))
-        (writer-with-total (writer-with-annots (writer-with-ops (writer-with-open (writer-with-pages w (cons pg (writer-pages w))) nil) nil) nil)
-                           (fx+ (fx- (writer-total w) (len raw)) (fx+ (len enc) 200))))))
+             (pg (make-pageout (writer-pw w) (writer-ph w) enc (writer-compress w) (reverse (writer-annots w))))
+             (total (fx+ (fx- (writer-total w) (len raw)) (fx+ (len enc) 200)))
+             (w2 (writer-with-total (writer-with-annots (writer-with-ops (writer-with-open (writer-with-npages (writer-with-pages w (cons pg (writer-pages w))) (fx+ (writer-npages w) 1)) nil) nil) nil)
+                                    total)))
+        (if (fx> total (out-cap w)) (fail "pdf: output exceeds limit" w2) w2))))
 
   ;; Opens a new page of the given size (points), finishing the open one; the layout cursor moves to the top margin.
   (def add-page ((pw f64) (ph f64) (w Writer)) -> Writer
     (let ((w1 (end-page w)))
       (cond
         ((not (ok? w1)) w1)
-        ((fx>= (len (writer-pages w1)) (po/limits-max-pages (writer-lim w1))) (fail "pdf: too many pages" w1))
+        ((fx>= (writer-npages w1) (po/limits-max-pages (writer-lim w1))) (fail "pdf: too many pages" w1))
         ((or (not (f64> pw 0.0)) (not (f64> ph 0.0)) (f64> pw 14400.0) (f64> ph 14400.0)) (fail "pdf: invalid page size" w1))
         (t (writer-with-y (writer-with-open (writer-with-ph (writer-with-pw w1 pw) ph) t) (f64- ph (writer-mt w1)))))))
 
@@ -184,22 +231,39 @@
   (def- use-font ((i i64) (w Writer)) -> Writer
     (if (not (null (member i (writer-fonts w)))) w (writer-with-fonts w (cons i (writer-fonts w)))))
 
+  ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they
+  ;; build; a failed writer is returned as it is.
+  (def- opened ((w Writer)) -> Writer (if (or (writer-open w) (not (ok? w))) w (add-page (writer-pw w) (writer-ph w) w)))
+
+  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most
+  ;; strings at once, and only those between them are measured exactly with po/literal-len.
+  (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
+    (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
+      (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len s) room)))))
+
+  ;; Emits pre, the escaped literal of enc and post as one chunk in the current font (opening a default page first).
+  ;; The exact size is checked before the escaped copy is built, so text past the cap records the limit error.
+  (def- show-lit ((pre str) (enc str) (post str) (w0 Writer)) -> Writer
+    (let ((w (opened w0)))
+      (cond ((not (ok? w)) w)
+            ((not (lit-fits? (fx+ (len pre) (len post)) enc w)) (fail "pdf: output exceeds limit" w))
+            (t (emit (cat pre (po/escape-literal enc) post) (use-font (writer-font w) w))))))
+
   ;; Shows already-encoded bytes at (x, y) with the current font.
   (def text-raw ((x f64) (y f64) (enc str) (w Writer)) -> Writer
-    (let ((f (writer-font w)))
-      (emit (cat "BT /F" (str (fx+ f 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real x) " " (po/fmt-real y) " Td "
-                 (po/escape-literal enc) " Tj ET\n")
-            (use-font f w))))
+    (if (not (ok? w)) w
+      (show-lit (cat "BT /F" (str (fx+ (writer-font w) 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real x) " " (po/fmt-real y) " Td ")
+                enc " Tj ET\n" w)))
 
   ;; Shows already-encoded bytes at (x, y) with word spacing tw (Tw, reset to 0 afterwards), for justified lines.
   (def text-spaced ((x f64) (y f64) (enc str) (tw f64) (w Writer)) -> Writer
-    (let ((f (writer-font w)))
-      (emit (cat "BT /F" (str (fx+ f 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real tw) " Tw " (po/fmt-real x) " " (po/fmt-real y)
-                 " Td " (po/escape-literal enc) " Tj 0 Tw ET\n")
-            (use-font f w))))
+    (if (not (ok? w)) w
+      (show-lit (cat "BT /F" (str (fx+ (writer-font w) 1)) " " (po/fmt-real (writer-size w)) " Tf " (po/fmt-real tw) " Tw " (po/fmt-real x) " "
+                     (po/fmt-real y) " Td ")
+                enc " Tj 0 Tw ET\n" w)))
 
   ;; Shows UTF-8 text at (x, y) (baseline origin) with the current font and size.
-  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (text-raw x y (winansi (writer-font w) s) w))
+  (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (not (ok? w)) w (text-raw x y (winansi (writer-font w) s) w)))
 
   ;; ---------------------------------------------------------------------------
   ;; Graphics state and paths
@@ -225,9 +289,17 @@
   ;; Line width in points.
   (def set-line-width ((lw f64) (w Writer)) -> Writer (emit (cat (po/fmt-real lw) " w\n") w))
 
-  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines.
-  (def set-dash ((pat (list f64)) (phase f64) (w Writer)) -> Writer
-    (emit (cat "[" (string-join (dash-strs pat nil) " ") "] " (po/fmt-real phase) " d\n") w))
+  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap
+  ;; records the limit error before its text is joined.
+  (def set-dash ((pat (list f64)) (phase f64) (w0 Writer)) -> Writer
+    (let* ((w (opened w0)) (room (fx- (out-cap w) (writer-total w))))
+      (cond ((not (ok? w)) w)
+            ((fx> (dash-len pat 0 room) room) (fail "pdf: output exceeds limit" w))
+            (t (emit (cat "[" (string-join (dash-strs pat nil) " ") "] " (po/fmt-real phase) " d\n") w)))))
+
+  ;; Bytes of the formatted dash lengths with one separator each, counted until they pass room.
+  (def- dash-len ((xs (list f64)) (acc i64) (room i64)) -> i64
+    (if (or (null xs) (fx> acc room)) acc (dash-len (cdr xs) (fx+ acc (fx+ (len (po/fmt-real (car xs))) 1)) room)))
 
   ;; Formats dash lengths.
   (def- dash-strs ((xs (list f64)) (acc (list str))) -> (list str)
@@ -246,12 +318,15 @@
   (def- gs-index ((xs (list (pair f64 f64))) (fa f64) (sa f64) (i i64)) -> i64
     (cond ((null xs) -1) ((and (f64= (car (car xs)) fa) (f64= (cdr (car xs)) sa)) i) (t (gs-index (cdr xs) fa sa (fx+ i 1)))))
 
-  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA.
-  (def set-opacity ((fa f64) (sa f64) (w Writer)) -> Writer
-    (let* ((f (if (f64= fa fa) (unit fa) 1.0)) (s (if (f64= sa sa) (unit sa) 1.0)) (xs (reverse (writer-gstates w))) (k (gs-index xs f s 0))
-           (w2 (if (fx< k 0) (writer-with-gstates w (cons (cons f s) (writer-gstates w))) w))
-           (idx (if (fx< k 0) (len xs) k)))
-      (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))
+  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts
+  ;; its resource entry in the running output size.
+  (def set-opacity ((fa f64) (sa f64) (w0 Writer)) -> Writer
+    (let ((w (opened w0)))
+      (if (not (ok? w)) w
+        (let* ((f (if (f64= fa fa) (unit fa) 1.0)) (s (if (f64= sa sa) (unit sa) 1.0)) (xs (reverse (writer-gstates w))) (k (gs-index xs f s 0))
+               (idx (if (fx< k 0) (len xs) k))
+               (w2 (if (fx< k 0) (reserve (len (gs-entry (fx+ idx 1) f s)) (writer-with-gstates w (cons (cons f s) (writer-gstates w)))) w)))
+          (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))))
 
   ;; Saves the graphics state (q).
   (def save-state ((w Writer)) -> Writer (emit "q\n" w))
@@ -355,11 +430,12 @@
   (def- add-img ((img Img) (w Writer)) -> Writer
     (let ((sz (fx+ (fx+ (len (img-data img)) (len (img-smask img))) 300)))
       (cond ((not (ok? w)) w)
-            ((fx> (fx+ (writer-total w) sz) (po/limits-max-output (writer-lim w))) (fail "pdf: output exceeds limit" w))
-            (t (writer-with-total (writer-with-images w (cons img (writer-images w))) (fx+ (writer-total w) sz))))))
+            ((fx> (fx+ (writer-total w) sz) (out-cap w)) (fail "pdf: output exceeds limit" w))
+            (t (writer-with-nimages (writer-with-total (writer-with-images w (cons img (writer-images w))) (fx+ (writer-total w) sz))
+                                    (fx+ (writer-nimages w) 1))))))
 
   ;; The resource name the next image will get.
-  (def- next-img-name ((w Writer)) -> str (cat "Im" (str (fx+ (len (writer-images w)) 1))))
+  (def- next-img-name ((w Writer)) -> str (cat "Im" (str (fx+ (writer-nimages w) 1))))
 
   ;; Encodes image samples with Flate when compression is on.
   (def- enc-samples ((data str) (w Writer)) -> str (if (writer-compress w) (pf/flate-encode data (writer-level w)) data))
@@ -380,6 +456,7 @@
         ((or (fx< iw 1) (fx< ih 1) (fx> iw 65535) (fx> ih 65535)) (values nm (fail "pdf: invalid image size" w)))
         ((not (fx= (len data) (fx* (fx* iw ih) comps))) (values nm (fail "pdf: image data length does not match its size" w)))
         ((and (fx> (len alpha) 0) (not (fx= (len alpha) (fx* iw ih)))) (values nm (fail "pdf: alpha plane length does not match the image" w)))
+        ((fx> (fx+ (writer-total w) (fx+ (fx+ (len data) (len alpha)) 300)) (out-cap w)) (values nm (fail "pdf: output exceeds limit" w)))
         (t (values nm (add-img (make-img nm iw ih cs 8 (if (writer-compress w) "FlateDecode" "") (enc-samples data w)
                                          (if (fx> (len alpha) 0) (enc-samples alpha w) "") "")
                                w))))))
@@ -433,11 +510,21 @@
   ;; Draws an image by resource name scaled to (dw, dh) with its lower-left corner at (x, y); a name no image was
   ;; added under records an error.
   (def draw-image ((name str) (x f64) (y f64) (dw f64) (dh f64) (w Writer)) -> Writer
-    (if (not (image-known? (writer-images w) name)) (fail "pdf: unknown image name" w)
+    (if (not (image-known? name (writer-nimages w))) (fail "pdf: unknown image name" w)
       (emit (cat "q " (po/fmt-real dw) " 0 0 " (po/fmt-real dh) " " (po/fmt-real x) " " (po/fmt-real y) " cm " (po/escape-name name) " Do Q\n") w)))
 
-  ;; True when an image of that resource name was added.
-  (def- image-known? ((xs (list Img)) (name str)) -> bool (and (not (null xs)) (or (equal (img-name (car xs)) name) (image-known? (cdr xs) name))))
+  ;; True when an image of that resource name was added: images are named Im1 .. Im<k> in order, so the name must be
+  ;; "Im" and a canonical decimal in 1..k (no list walk per draw).
+  (def- image-known? ((name str) (k i64)) -> bool
+    (let ((n (len name)))
+      (and (fx> n 2) (fx< n 21) (string-eq-at name 0 "Im") (not (fx= (byte name 2) 48))
+           (let ((v (img-index name 2 n 0))) (and (fx>= v 1) (fx<= v k))))))
+
+  ;; Decimal value of name[i, n), or -1 when a byte is not a digit.
+  (def- img-index ((name str) (i i64) (n i64) (acc i64)) -> i64
+    (cond ((fx>= i n) acc)
+          ((and (fx>= (byte name i) 48) (fx<= (byte name i) 57)) (img-index name (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte name i) 48))))
+          (t -1)))
 
   ;; ---------------------------------------------------------------------------
   ;; Links and bookmarks
@@ -448,18 +535,21 @@
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
       (cond ((not (ok? w1)) w1)
             ((fx= (len uri) 0) (fail "pdf: empty link URI" w1))
-            (t (writer-with-annots w1 (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (writer-annots w1)))))))
+            (t (let ((w2 (reserve (fx+ (po/literal-len uri) 200) w1)))
+                 (if (ok? w2) (writer-with-annots w2 (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (writer-annots w2))) w2))))))
 
   ;; Adds an internal link to a page index (top coordinate top) over the rectangle on the open page.
   (def link-page ((x f64) (y f64) (lw f64) (lh f64) (page i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
-      (if (not (ok? w1)) w1 (writer-with-annots w1 (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (writer-annots w1))))))
+      (if (not (ok? w1)) w1
+        (let ((w2 (reserve 200 w1))) (if (ok? w2) (writer-with-annots w2 (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (writer-annots w2))) w2)))))
 
   ;; Adds an outline (bookmark) entry at a nesting level pointing at the open page's top coordinate top.
   (def bookmark ((title str) (level i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (if (writer-open w) w (add-page (writer-pw w) (writer-ph w) w))))
       (if (not (ok? w1)) w1
-        (writer-with-marks w1 (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w1) 1) top) (writer-marks w1))))))
+        (let ((w2 (reserve (fx+ (text-lit-len title) 200) w1)))
+          (if (ok? w2) (writer-with-marks w2 (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (writer-marks w2))) w2)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Assembly
@@ -525,9 +615,11 @@
 
   ;; "/GSk << ... >>" opacity entries.
   (def- gs-entries ((gs (list (pair f64 f64))) (k i64) (acc (list str))) -> (list str)
-    (if (null gs) (reverse acc)
-      (gs-entries (cdr gs) (fx+ k 1)
-                  (cons (cat " /GS" (str k) " << /Type /ExtGState /ca " (po/fmt-real (car (car gs))) " /CA " (po/fmt-real (cdr (car gs))) " >>") acc))))
+    (if (null gs) (reverse acc) (gs-entries (cdr gs) (fx+ k 1) (cons (gs-entry k (car (car gs)) (cdr (car gs))) acc))))
+
+  ;; One opacity state of the resource dictionary (set-opacity counts its size when the state is added).
+  (def- gs-entry ((k i64) (fa f64) (sa f64)) -> str
+    (cat " /GS" (str k) " << /Type /ExtGState /ca " (po/fmt-real fa) " /CA " (po/fmt-real sa) " >>"))
 
   ;; A standard-font dictionary (no /Encoding for Symbol and ZapfDingbats).
   (def- font-body ((i i64)) -> str
@@ -544,10 +636,10 @@
         (list (obj num (stream-body (cat base "/ColorSpace /" (img-cs img) " " filt "/SMask " (str (fx+ num 1)) " 0 R ") (img-data img)))
               (obj (fx+ num 1) (stream-body (cat base "/ColorSpace /DeviceGray " filt) (img-smask img)))))))
 
-  ;; All image objects.
+  ;; All image objects (acc collects them newest first, so assembly stays linear in the number of images).
   (def- imgs-objs ((lo Layout) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len (layout-imgs lo))) acc
-      (imgs-objs lo (fx+ i 1) (append acc (img-objs (at (layout-imgs lo) i) (at (layout-img0 lo) i))))))
+    (if (fx>= i (len (layout-imgs lo))) (reverse acc)
+      (imgs-objs lo (fx+ i 1) (append (reverse (img-objs (at (layout-imgs lo) i) (at (layout-img0 lo) i))) acc))))
 
   ;; Parent index of every outline item (levels clamped so each is at most one deeper than the previous).
   (def- mark-parents ((ms (vec Mark)) (i i64) (stack (list (pair i64 i64))) (acc (list i64)) (lvl i64)) -> (vec i64)
@@ -560,50 +652,53 @@
   (def- pop-to ((st (list (pair i64 i64))) (lv i64)) -> (list (pair i64 i64))
     (if (and (not (null st)) (fx>= (car (car st)) lv)) (pop-to (cdr st) lv) st))
 
-  ;; Index of the previous (or next, when dir is 1) sibling of item i, or -1.
-  (def- sibling ((par (vec i64)) (i i64) (dir i64)) -> i64
-    (sib-loop par (at par i) (fx+ i dir) dir))
+  ;; Outline links of items in pre-order, computed in two linear passes over the parent vector: first and last child
+  ;; (slot n stands for the outline root), previous and next sibling (-1 when none) and the descendant count.
+  (struct OTree (first i64-vec) (last i64-vec) (prev i64-vec) (next i64-vec) (desc i64-vec))
 
-  ;; Scans for an item with the same parent, stopping at the parent itself.
-  (def- sib-loop ((par (vec i64)) (p i64) (j i64) (dir i64)) -> i64
-    (cond ((or (fx< j 0) (fx>= j (len par)) (fx= j p)) -1) ((fx= (at par j) p) j) (t (sib-loop par p (fx+ j dir) dir))))
+  ;; Links item j and the items after it under their parents (a parent's children appear in order after it).
+  (def- link-items ((par (vec i64)) (j i64) (first !i64-vec) (last !i64-vec) (prev !i64-vec) (next !i64-vec)) -> OTree
+    (if (fx>= j (len par)) (make-otree first last prev next (count-desc par 0 nil (i64-vec-make (len par) 0)))
+      (let* ((p (if (fx< (at par j) 0) (len par) (at par j))) (before (i64-vec-ref last p))
+             ((pv !i64-vec) (i64-vec-set prev j before))
+             ((nx !i64-vec) (if (fx>= before 0) (i64-vec-set next before j) next))
+             ((fs !i64-vec) (if (fx< (i64-vec-ref first p) 0) (i64-vec-set first p j) first)))
+        (link-items par (fx+ j 1) fs (i64-vec-set last p j) pv nx))))
 
-  ;; First (dir 1) or last (dir -1) child of item p (-1 for the root), or -1.
-  (def- child ((par (vec i64)) (p i64) (dir i64)) -> i64
-    (child-loop par p (if (fx= dir 1) 0 (fx- (len par) 1)) dir))
+  ;; Descendant counts: item j closes every open item that is not its parent (their subtrees end before j).
+  (def- count-desc ((par (vec i64)) (j i64) (open (list i64)) (desc !i64-vec)) -> !i64-vec
+    (cond
+      ((and (not (null open)) (or (fx>= j (len par)) (not (fx= (car open) (at par j)))))
+       (count-desc par j (cdr open) (i64-vec-set desc (car open) (fx- (fx- j (car open)) 1))))
+      ((fx>= j (len par)) desc)
+      (t (count-desc par (fx+ j 1) (cons j open) desc))))
 
-  ;; Scans for a child of p.
-  (def- child-loop ((par (vec i64)) (p i64) (j i64) (dir i64)) -> i64
-    (cond ((or (fx< j 0) (fx>= j (len par))) -1) ((fx= (at par j) p) j) (t (child-loop par p (fx+ j dir) dir))))
-
-  ;; Number of descendants of item p.
-  (def- descendants ((par (vec i64)) (p i64) (j i64) (acc i64)) -> i64
-    (if (fx>= j (len par)) acc (descendants par p (fx+ j 1) (if (ancestor? par p (at par j)) (fx+ acc 1) acc))))
-
-  ;; True when p is q or an ancestor of q.
-  (def- ancestor? ((par (vec i64)) (p i64) (q i64)) -> bool
-    (cond ((fx= q p) t) ((fx< q 0) nil) (t (ancestor? par p (at par q)))))
+  ;; The outline tree of a parent vector.
+  (def- outline-tree ((par (vec i64))) -> OTree
+    (let ((n (len par)))
+      (link-items par 0 (i64-vec-make (fx+ n 1) -1) (i64-vec-make (fx+ n 1) -1) (i64-vec-make n -1) (i64-vec-make n -1))))
 
   ;; The outline objects: the root, then one per item.
   (def- outline-objs ((lo Layout) (pnums (vec i64))) -> (list str)
     (let* ((ms (layout-marks lo)) (n (len ms)) (root (layout-mark0 lo)) (par (mark-parents ms 0 nil nil -1)))
       (if (fx= n 0) nil
-        (cons (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (child par -1 1))) " 0 R /Last " (str (fx+ (fx+ root 1) (child par -1 -1)))
-                             " 0 R /Count " (str n) " >>"))
-              (mark-objs lo pnums par root 0 nil)))))
+        (let ((tr (outline-tree par)))
+          (cons (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (at (otree-first tr) n))) " 0 R /Last "
+                               (str (fx+ (fx+ root 1) (at (otree-last tr) n))) " 0 R /Count " (str n) " >>"))
+                (mark-objs lo pnums par tr root 0 nil))))))
 
   ;; One object per outline item.
-  (def- mark-objs ((lo Layout) (pnums (vec i64)) (par (vec i64)) (root i64) (i i64) (acc (list str))) -> (list str)
+  (def- mark-objs ((lo Layout) (pnums (vec i64)) (par (vec i64)) (tr OTree) (root i64) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len par)) (reverse acc)
       (let* ((m (at (layout-marks lo) i)) (ref (lambda ((k i64)) -> str (cat (str (fx+ (fx+ root 1) k)) " 0 R")))
-             (prev (sibling par i -1)) (next (sibling par i 1)) (first (child par i 1)) (last (child par i -1))
+             (prev (at (otree-prev tr) i)) (next (at (otree-next tr) i)) (first (at (otree-first tr) i)) (last (at (otree-last tr) i))
              (pg (if (and (fx>= (mark-page m) 0) (fx< (mark-page m) (len pnums))) (mark-page m) 0)))
-        (mark-objs lo pnums par root (fx+ i 1)
+        (mark-objs lo pnums par tr root (fx+ i 1)
                    (cons (obj (fx+ (fx+ root 1) i)
                               (cat "<< /Title " (po/escape-literal (pe/encode-text-string (mark-title m)))
                                    " /Parent " (if (fx< (at par i) 0) (cat (str root) " 0 R") (funcall ref (at par i)))
                                    (if (fx>= prev 0) (cat " /Prev " (funcall ref prev)) "") (if (fx>= next 0) (cat " /Next " (funcall ref next)) "")
-                                   (if (fx>= first 0) (cat " /First " (funcall ref first) " /Last " (funcall ref last) " /Count " (str (descendants par i 0 0))) "")
+                                   (if (fx>= first 0) (cat " /First " (funcall ref first) " /Last " (funcall ref last) " /Count " (str (at (otree-desc tr) i))) "")
                                    " /Dest [" (str (at pnums pg)) " 0 R /XYZ 0 " (po/fmt-real (mark-top m)) " null] >>"))
                          acc)))))
 
@@ -632,10 +727,10 @@
         (annot-objs (cdr xs) (fx+ num 1) pnums
                     (cons (obj num (cat "<< /Type /Annot /Subtype /Link /Rect " rect " /Border [0 0 0]" target " >>")) acc)))))
 
-  ;; All page objects in order.
+  ;; All page objects in order (acc collects them newest first, so assembly stays linear in the number of pages).
   (def- pages-objs ((lo Layout) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len (layout-pages lo))) acc
-      (pages-objs lo (fx+ i 1) (append acc (page-objs (at (layout-pages lo) i) (at (layout-page0 lo) i) (layout-page0 lo))))))
+    (if (fx>= i (len (layout-pages lo))) (reverse acc)
+      (pages-objs lo (fx+ i 1) (append (reverse (page-objs (at (layout-pages lo) i) (at (layout-page0 lo) i) (layout-page0 lo))) acc))))
 
   ;; Byte offsets of the objects given the header length.
   (def- offsets ((objs (list str)) (pos i64) (acc (list i64))) -> (list i64)
@@ -677,7 +772,7 @@
                  (header (cat "%PDF-1.7\n%" (bytes-byte 226) (bytes-byte 227) (bytes-byte 207) (bytes-byte 211) "\n"))
                  (body-len (total-len objs (len header)))
                  (est (fx+ body-len (fx+ (fx* 20 size) 256))))
-            (if (fx> est (po/limits-max-output (writer-lim w))) (r/Err "pdf: output exceeds limit")
+            (if (fx> est (out-cap w)) (r/Err "pdf: output exceeds limit")
               (let* ((offs (offsets objs (len header) nil))
                      (id (sub (po/hex-encode (sha256 (cat (str body-len) (string-join (map-first objs 64 nil) "")))) 1 33)))
                 (r/Ok (bytes-concat (append (cons header objs) (list (tail offs size body-len id))))))))))))
