@@ -1727,6 +1727,8 @@
         nil "main" "M13_CR6_WARP_LAYERNORM_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr6_bulk_dma_test" "tests/ml/m13_cr6_bulk_dma_test.aln"
         nil "main" "CR6 bulk DMA passed:" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_bp_bug11_recsys_test" "tests/ml/m13_bp_bug11_recsys_test.aln"
+        nil "main" "[PASS] m13_bp_bug11_recsys_test" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
