@@ -2220,8 +2220,9 @@
                                (and (fx= c0 104) (xa-air-ra-bridge-is-h-gc-op-p opstr))))
               (f0 (if safepoint-p 1 0))
               (f1 (if call-p (fxor f0 2) f0))
-              (f2 (if in-nurs-p (fxor f1 4) f1))
-              (f4 (if arena-enter-p (fxor f2 16) f2))
+              ;; The inline nursery/ownership probe materializes a 0/1 result and only clobbers RFLAGS (its branch-fused
+              ;; form belongs to the `br`), so it defines no flags (bit 4) and lists "flags" among its clobbers below.
+              (f4 (if arena-enter-p (fxor f1 16) f1))
               (f5 (if arena-exit-p (fxor f4 32) f4))
               (f6 (if catch-enter-p (fxor f5 64) f5))
               (flags (if catch-exit-p (fxor f6 128) f6))
@@ -2229,7 +2230,7 @@
                 (cond
                   (ext-call-p (append all-caller-clobs (xa-air-ra-tgt-root target)))
                   ((or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs)
-                  (in-nurs-p (list "r10"))
+                  (in-nurs-p (list "r10" "flags"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
