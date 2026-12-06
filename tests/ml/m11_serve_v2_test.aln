@@ -2709,12 +2709,26 @@
       (print "  [OK] Gate 13b: Legacy per-table FP32 PLAN_RUN matches reference logits on CPU")
       t)))
 
+;; Binary requests and responses narrow f64 lanes to f32 with nearest-even rounding.
+(def- test-wire-rounding! () -> bool
+  (let* ((req (assert-ok "parse wire rounding fixture"
+                         (rs/parse-predict-request "{\"dense\":[0.1,-0.1],\"sparse\":[[]]}" 2 1)))
+         (body (rs/encode-predict-binary req 2 1))
+         (reply (rs/encode-predict-response-binary (list -0.1 -1.0e-46) (list 0.1 1.0e-45) 1 2 0)))
+    (assert-eq "binary dense +0.1 nearest f32" 1036831949 (bytes-u32-at body 20))
+    (assert-eq "binary dense -0.1 nearest f32" 3184315597 (bytes-u32-at body 24))
+    (assert-eq "binary logit nearest f32" 3184315597 (bytes-u32-at reply 32))
+    (assert-eq "binary negative underflow preserves sign" 2147483648 (bytes-u32-at reply 36))
+    (assert-eq "binary probability nearest f32" 1036831949 (bytes-u32-at reply 40))
+    (assert-eq "binary probability rounds to a subnormal" 1 (bytes-u32-at reply 44))))
+
 ;; Runs all M11 RecSys Serving v2.5 verification gates and prints M11_SERVE_V2_ALL_PASSED.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (print "=== M11 RecSys Serving v2.5 Test Suite ===")
   (let* ((tmpdir (sh/mktemp-dir "m11-serve-v2"))
          (res (xa-try
                 (lambda ()
+                  (test-wire-rounding!)
                   (test-gate1-pure! tmpdir)
                   (test-gate1b-plans!)
                   (let* ((rt-bin (resolve-test-rt-bin! tmpdir))

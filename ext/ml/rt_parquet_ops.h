@@ -557,8 +557,26 @@ static bool pq_chunk(PqCursor *c, const PqColumn *col, PqChunk *m) {
 
 typedef struct {
     int64_t kind, raw, compressed, n, enc, def, rep, rows, nulls;
-    bool v1, v2, dict, compress_values;
+    uint32_t crc;
+    bool has_crc, v1, v2, dict, compress_values;
 } PqPage;
+
+/* Parquet uses CRC-32/IEEE (not CRC32C) over the stored page body. */
+static uint32_t pq_crc32(PqSpan body) {
+    static const uint32_t table[16] = {
+        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu,
+    };
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < body.n; ++i) {
+        crc ^= body.p[i];
+        crc = (crc >> 4) ^ table[crc & 15u];
+        crc = (crc >> 4) ^ table[crc & 15u];
+    }
+    return ~crc;
+}
 static void pq_page_inner(PqCursor *c, PqPage *p, int kind) {
     int id = 0;
     for (unsigned t; (t = pq_field(c, &id));) {
@@ -577,13 +595,18 @@ static void pq_page_inner(PqCursor *c, PqPage *p, int kind) {
     }
 }
 static bool pq_page(PqCursor *c, PqPage *p) {
-    *p = (PqPage){-1, -1, -1, -1, -1, -1, -1, -1, -1, false, false, false, true};
+    *p = (PqPage){.kind = -1, .raw = -1, .compressed = -1, .n = -1, .enc = -1,
+                  .def = -1, .rep = -1, .rows = -1, .nulls = -1, .compress_values = true};
     int id = 0;
     for (unsigned t; (t = pq_field(c, &id));) {
         if (id >= 1 && id <= 3) {
             p->kind = id == 1 ? pq_int(c, t, PT_I32) : p->kind;
             if (id == 2) p->raw = pq_int(c, t, PT_I32);
             if (id == 3) p->compressed = pq_int(c, t, PT_I32);
+        } else if (id == 4) {
+            if (p->has_crc) return false;
+            p->crc = (uint32_t)pq_int(c, t, PT_I32);
+            p->has_crc = true;
         } else if (id == 5 || id == 7 || id == 8) {
             if (t != PT_STRUCT || p->v1 || p->v2 || p->dict) return false;
             p->v1 = id == 5; p->v2 = id == 8; p->dict = id == 7;
@@ -812,6 +835,7 @@ static PqStatus pq_load_page(PqReader *r, size_t at, size_t limit, PqPage *p, Pq
         if (s != PQ_OK) return s;
     }
     *body = (PqSpan){bytes.p + head, size - head};
+    if (p->has_crc && pq_crc32(*body) != p->crc) return PQ_INVALID;
     *next = at + size;
     return PQ_OK;
 }

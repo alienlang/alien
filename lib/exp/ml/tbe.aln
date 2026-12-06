@@ -6,6 +6,7 @@
 
 (module exp.ml.tbe
   (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
   (import exp.ml.tensor :as ten)
   (export TbeTableSpec make-tbetablespec tbetablespec-p
           tbetablespec-name tbetablespec-num-embeddings
@@ -179,17 +180,25 @@
       ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs)))
       (t nil)))
 
-  ;; Computes one f32-rounded row's (min scale-f64 scale-f32) like TBE_QUANT_PACK: the range and
-  ;; scale in f64 (finite for any finite f32 extremes), the stored scale rounded to f32. Raises, as the
-  ;; packer refuses, on a non-finite weight.
+  ;; Mirrors the native scale adjustment when an f32-rounded scale would decode the top code to infinity.
+  (def- finite-row-scale ((scale f64) (qmax f64) (mn f64)) -> f64
+    (let* ((prod (f64* scale qmax))
+           (rounded (if (f64> prod 3.4028234663852886e38) prod (num/f32-round prod))))
+      (if (f64< (f64+ rounded mn) 3.4028235677973366e38)
+        scale
+        (finite-row-scale (bc/bits-to-f32 (fx- (bc/f32-rounded-to-bits scale) 1)) qmax mn))))
+
+  ;; Computes the native packer's bias, f64 coding scale and finite f32 storage scale, rejecting non-finite weights.
   (def- quant-row-params ((row (list f64)) (qmax f64) (who str)) -> (list f64)
     (if (not (all-finite-p row))
       (error (cat who ": non-finite weight"))
       (let* ((mm (row-minmax-loop (cdr row) (car row) (car row)))
              (mn (car mm))
-             (rng (f64- (cdr mm) mn))
-             (scale (if (f64> rng 0.0) (f64/ rng qmax) 0.0)))
-        (list mn scale (num/f32-round scale)))))
+             (mx (cdr mm))
+             (rng (f64- mx mn))
+             (scale (if (f64> rng 0.0) (f64/ rng qmax) 0.0))
+             (stored (num/f32-round scale)))
+        (list mn scale (if (f64> mx 1.7014117331926443e38) (finite-row-scale stored qmax mn) stored)))))
 
   ;; Emulates TBE_QUANT_PACK's code floor((x - min) / scale + 0.5) in f64, clamped to [0, qmax], and 0
   ;; for every element of a row whose stored f32 scale is zero.
