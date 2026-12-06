@@ -641,6 +641,7 @@
          (footer "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
          (many (cat "age-encryption.org/v1\n" (bytes-concat (repeat-text 17 stanza nil)) footer))
          (normal (cat "age-encryption.org/v1\n" stanza footer))
+         (full-line (cat "age-encryption.org/v1\n-> unknown\n" (rep-byte 65 64) "\n"))
          (m-rec (ok-str (b32/bech32m-encode-bytes "age" (age/ageidentity-public-key id))))
          (lim (age/age-limits 65536 1024 1 16384 67108864)))
     (->> tl
@@ -653,6 +654,12 @@
       (ckb "age stanza type does not consume an argument slot" (res/ok-p (age/age-parse-header-limits normal lim)))
       (ckerr "age zero body budget rejects an X25519 stanza body" "max-stanza-body-bytes"
         (age/age-parse-header-limits normal (age/age-limits 65536 1 1 0 67108864)))
+      (ck "age full body line followed by empty terminator decodes to 48 bytes" (rep-byte 0 48)
+        (match (age/age-parse-header (cat full-line "\n" footer))
+          ((res/Ok hdr) (age/agestanza-body (car (age/ageheader-stanzas hdr))))
+          ((res/Err e) (cat "ERR:" e))))
+      (ckerr "age full body line without empty terminator is rejected" "invalid base64 in stanza body"
+        (age/age-parse-header (cat full-line footer)))
       (ckerr "age Bech32m is not accepted" "encoding mismatch" (age/age-parse-recipient m-rec))
       (ckerr "age MAC rejects non-zero unused bits" "invalid header MAC base64"
         (age/age-parse-header (flip-byte normal (fx- (len normal) 2) 3)))
