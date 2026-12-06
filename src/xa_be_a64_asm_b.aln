@@ -858,7 +858,7 @@
             (is-lsl (and (eq op 'ubfm) (fx>= immr 1) (fx= imms (fx- immr 1))))
             (lsl-k (if is-lsl (fx- 64 immr) 0))
             (retgt (xa-be-a64-peep-try-retarget ins r1))
-            (sh-alu (if (and (null retgt) (pairp r1)) (xa-be-a64-peep-fold-shift-alu ins (car r1)) nil)))
+            (sh-alu (if (and (null retgt) (pairp r1)) (xa-be-a64-peep-fold-shift-alu-ex ins (car r1) (cdr r1)) nil)))
        (cond
          ((not (null retgt))
           (xa-be-a64-peep-run-r6 (cons retgt (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
@@ -1060,8 +1060,8 @@
     ((bcond-far cbz-far cbnz-far tbz-far tbnz-far)
      (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldr-rd ldr-rs ldr-rq
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmov-dd fmov-dx scvtf-dx
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fcvt-ds fcvt-sd fmov-ss fmov-sx
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcvt-ds fcvt-sd fmov-ss fmov-sx
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
@@ -1382,8 +1382,8 @@
   (let ((op (car ins)))
     (case op
       ((lbl b b-far bcond bcond-far ret dmb-ish dsb-ish isb yield clrex nop brk
-        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fcmp-d fmov-dd
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fcmp-s fmov-ss fcvt-ds fcvt-sd
+        fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
+        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
         v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
@@ -1412,6 +1412,14 @@
         stlxr-x stlxr-w stlxr-h stlxr-b)
        (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
          (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+      ((casal-x casal-w casal-h casal-b)
+       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
+               (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+         (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+      ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+        ldsetal-x ldsetal-w ldclral-x ldclral-w)
+       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
+         (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
       ((madd msub)
        (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins))
                (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))

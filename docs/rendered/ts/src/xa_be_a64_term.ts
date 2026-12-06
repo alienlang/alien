@@ -3398,6 +3398,22 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("fsub-s"):
       case sym("fmul-s"):
       case sym("fdiv-s"):
+      case sym("casal-x"):
+      case sym("casal-w"):
+      case sym("casal-h"):
+      case sym("casal-b"):
+      case sym("ldaddal-x"):
+      case sym("ldaddal-w"):
+      case sym("ldaddal-h"):
+      case sym("ldaddal-b"):
+      case sym("swpal-x"):
+      case sym("swpal-w"):
+      case sym("swpal-h"):
+      case sym("swpal-b"):
+      case sym("ldsetal-x"):
+      case sym("ldsetal-w"):
+      case sym("ldclral-x"):
+      case sym("ldclral-w"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -3455,6 +3471,8 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("madd"):
       case sym("fmadd-d"):
       case sym("fmadd-s"):
+      case sym("fmsub-d"):
+      case sym("fmsub-s"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&

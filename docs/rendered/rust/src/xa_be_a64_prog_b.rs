@@ -981,7 +981,10 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, lmod: Val, extra_roots: Val) -> Val {
 /// honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
-    let cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true);
+    let cmod0 = xa_be_a64_cmod_with_lse(
+        xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
+        xa_be_a64_cli_lse_p()
+    );
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -1963,23 +1966,33 @@ pub fn xa_be_a64_tramp_sa_tc_onto(c_sym: Val, fail_lbl: Val, acc: Val) -> Val {
     cons(vec![sym("lbl"), ok_lbl], __th_14)
 }
 
-/// Clear the TC's pending error and release-decrement the aggregate only on
-/// its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
-pub fn xa_be_a64_tramp_clear_err_onto(lib_p: Val, done: Val, retry: Val, acc: Val) -> Val {
+/// Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+/// Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
+pub fn xa_be_a64_tramp_clear_err_onto(lib_p: Val, lse_p: Val, done: Val, retry: Val, acc: Val) -> Val {
     if (!al_truthy(&(lib_p))) {
         xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, acc)
     } else {
-        let __th_1 = acc;
-        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_1);
-        let __th_3 = cons(vec![sym("cbz"), 16, done], __th_2);
-        let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_3);
-        let __th_5 = cons(vec![sym("adr-lbl"), 17, "rt_lib_err_active"], __th_4);
-        let __th_6 = cons(vec![sym("lbl"), retry], __th_5);
-        let __th_7 = cons(vec![sym("ldaxr-x"), 16, 17], __th_6);
-        let __th_8 = cons(vec![sym("sub-i"), 16, 16, 1], __th_7);
-        let __th_9 = cons(vec![sym("stlxr-x"), 9, 16, 17], __th_8);
-        let __th_10 = cons(vec![sym("cbnz"), 9, retry], __th_9);
-        cons(vec![sym("lbl"), done], __th_10)
+        let a0 = {
+            let __th_1 = acc;
+            let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_1);
+            let __th_3 = cons(vec![sym("cbz"), 16, done], __th_2);
+            let __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_3);
+            cons(vec![sym("adr-lbl"), 17, "rt_lib_err_active"], __th_4)
+        };
+        if al_truthy(&(lse_p)) {
+            let __th_1 = a0;
+            let __th_2 = cons(vec![sym("movn"), 16, 0, 0], __th_1);
+            let __th_3 = cons(vec![sym("ldaddal-x"), 16, 31, 17], __th_2);
+            cons(vec![sym("lbl"), done], __th_3)
+        } else {
+            let __th_1 = a0;
+            let __th_2 = cons(vec![sym("lbl"), retry], __th_1);
+            let __th_3 = cons(vec![sym("ldaxr-x"), 16, 17], __th_2);
+            let __th_4 = cons(vec![sym("sub-i"), 16, 16, 1], __th_3);
+            let __th_5 = cons(vec![sym("stlxr-x"), 9, 16, 17], __th_4);
+            let __th_6 = cons(vec![sym("cbnz"), 9, retry], __th_5);
+            cons(vec![sym("lbl"), done], __th_6)
+        }
     }
 }
 
@@ -2028,7 +2041,7 @@ pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_t
     let a7 = {
         let __th_1 = a6;
         let __th_2 = xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_1);
-        let __th_3 = xa_be_a64_tramp_clear_err_onto(lib_p, concat(".Ltramp_clre_", c_sym), concat(".Ltramp_retre_", c_sym), __th_2);
+        let __th_3 = xa_be_a64_tramp_clear_err_onto(lib_p, (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None }), concat(".Ltramp_clre_", c_sym), concat(".Ltramp_retre_", c_sym), __th_2);
         let __th_4 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_3);
         let __th_5 = cons(vec![sym("add-i"), 16, 16, 1], __th_4);
         xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_5)
@@ -2093,7 +2106,7 @@ pub fn xa_be_a64_emit_c_tramp_core(c_sym: Val, alien_fn: Val, params: Val, ret_t
         let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_1);
         let __th_3 = cons(vec![sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
         let __th_4 = xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_3);
-        let __th_5 = xa_be_a64_tramp_clear_err_onto(lib_p, concat(".Ltramp_clrx_", c_sym), concat(".Ltramp_retrx_", c_sym), __th_4);
+        let __th_5 = xa_be_a64_tramp_clear_err_onto(lib_p, (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None }), concat(".Ltramp_clrx_", c_sym), concat(".Ltramp_retrx_", c_sym), __th_4);
         let __th_6 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_5);
         let __th_7 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_6);
         let __th_8 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_7);

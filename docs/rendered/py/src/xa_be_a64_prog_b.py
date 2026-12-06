@@ -1002,7 +1002,10 @@ def xa_be_a64_elf_rt_plan(uses_jit_p, lmod, extra_roots):
 # honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 # !caps: (!jit !io !try)
 def xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
-    cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True)
+    cmod0 = xa_be_a64_cmod_with_lse(
+        xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True),
+        xa_be_a64_cli_lse_p()
+    )
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
@@ -1917,23 +1920,38 @@ def xa_be_a64_tramp_sa_tc_onto(c_sym, fail_lbl, acc):
     __th_14 = cons([sym("bcond"), "lo", fail_lbl], __th_13)
     return cons([sym("lbl"), ok_lbl], __th_14)
 
-# Clear the TC's pending error and release-decrement the aggregate only on
-# its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
-def xa_be_a64_tramp_clear_err_onto(lib_p, done, retry, acc):
+# Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+# Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
+def xa_be_a64_tramp_clear_err_onto(lib_p, lse_p, done, retry, acc):
     if (not al_truthy(lib_p)):
         return xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, acc)
     else:
-        __th_1 = acc
-        __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_1)
-        __th_3 = cons([sym("cbz"), 16, done], __th_2)
-        __th_4 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_3)
-        __th_5 = cons([sym("adr-lbl"), 17, "rt_lib_err_active"], __th_4)
-        __th_6 = cons([sym("lbl"), retry], __th_5)
-        __th_7 = cons([sym("ldaxr-x"), 16, 17], __th_6)
-        __th_8 = cons([sym("sub-i"), 16, 16, 1], __th_7)
-        __th_9 = cons([sym("stlxr-x"), 9, 16, 17], __th_8)
-        __th_10 = cons([sym("cbnz"), 9, retry], __th_9)
-        return cons([sym("lbl"), done], __th_10)
+        a0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        cons([sym("adr-lbl"), 17, "rt_lib_err_active"], __th_4)
+                                )(xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70048, 17, __th_3))
+                        )(cons([sym("cbz"), 16, done], __th_2))
+                )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70048, 17, __th_1))
+        )(acc)
+        if al_truthy(lse_p):
+            __th_1 = a0
+            __th_2 = cons([sym("movn"), 16, 0, 0], __th_1)
+            __th_3 = cons([sym("ldaddal-x"), 16, 31, 17], __th_2)
+            return cons([sym("lbl"), done], __th_3)
+        else:
+            __th_1 = a0
+            __th_2 = cons([sym("lbl"), retry], __th_1)
+            __th_3 = cons([sym("ldaxr-x"), 16, 17], __th_2)
+            __th_4 = cons([sym("sub-i"), 16, 16, 1], __th_3)
+            __th_5 = cons([sym("stlxr-x"), 9, 16, 17], __th_4)
+            __th_6 = cons([sym("cbnz"), 9, retry], __th_5)
+            return cons([sym("lbl"), done], __th_6)
 
 # Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
 # Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
@@ -1996,7 +2014,7 @@ def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc
                                             xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_5)
                                     )(cons([sym("add-i"), 16, 16, 1], __th_4))
                             )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_3))
-                    )(xa_be_a64_tramp_clear_err_onto(lib_p, (".Ltramp_clre_" + c_sym), (".Ltramp_retre_" + c_sym), __th_2))
+                    )(xa_be_a64_tramp_clear_err_onto(lib_p, (xa_tgt_apple_p(tgt_desc) if (not (tgt_desc is None)) else None), (".Ltramp_clre_" + c_sym), (".Ltramp_retre_" + c_sym), __th_2))
             )(xa_be_a64_tramp_save_tc_loop(tc_specs, base, __th_1))
     )(a6)
     a8 = (
@@ -2160,7 +2178,7 @@ def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc
                                                             )(xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_7))
                                                     )(xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_6))
                                             )(xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_5))
-                                    )(xa_be_a64_tramp_clear_err_onto(lib_p, (".Ltramp_clrx_" + c_sym), (".Ltramp_retrx_" + c_sym), __th_4))
+                                    )(xa_be_a64_tramp_clear_err_onto(lib_p, (xa_tgt_apple_p(tgt_desc) if (not (tgt_desc is None)) else None), (".Ltramp_clrx_" + c_sym), (".Ltramp_retrx_" + c_sym), __th_4))
                             )(xa_be_a64_tramp_restore_tc_loop(tc_specs, base, __th_3))
                     )(cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2))
             )(xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, al_wrap((base + 400)), 17, __th_1))

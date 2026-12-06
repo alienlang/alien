@@ -1813,6 +1813,7 @@ export function xacPrintHelp(): bigint {
   print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
   print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)");
+  print("  --a64-lse                 Enable ARMv8.1-A LSE atomics on Linux/Android AArch64 (auto-ON on Apple Silicon)");
   print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
   print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
   print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
@@ -2586,6 +2587,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacParseArgsLoop(rest, mapPut(opts, "no-actor-fastpath", true));
     } else if (al_equal(a, "--target")) {
       return xacTakeTarget(rest, opts);
+    } else if (al_equal(a, "--a64-lse")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "a64-lse", true));
     } else if ((al_equal(a, "--bin") || al_equal(a, "--out-elf"))) {
       return xacTakeStr(a, rest, opts, "bin");
     } else if (al_equal(a, "--out-obj")) {
@@ -4655,7 +4658,12 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
         ? ["--out-elf", binPath, "--gc-size", gcszS]
         : ["--out-elf", binPath]
     );
-    const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
+    const tail1 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
+    const tail_2 = (
+      (al_truthy(isA64) && al_truthy(opts.get("a64-lse")))
+        ? append(tail1, ["--", "--a64-lse"])
+        : tail1
+    );
     const cmd = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
       const coop = opts.get("acr-coop");
       const o2 = opts.get("o2");
@@ -5024,11 +5032,12 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
   const r8 = (al_truthy(opts.get("no-typecheck")) ? cons("--no-typecheck", r7) : (al_truthy(opts.get("strict-types")) ? cons("--strict-types", r7) : r7));
   const r9 = cons((al_truthy(opts.get("no-shake")) ? "--no-shake" : "--shake"), r8);
   const r10 = xacPushOptFlag(r9, "--check-contracts", opts.get("check-contracts"));
+  const r10a = xacPushOptFlag(r10, "--a64-lse", al_bool((!(opts.get("a64-lse") === null))));
   const man = opts.get("manifest");
   const r11 = (
     (!(man === null))
-      ? xacPushOptKv(r10, "--aln-manifest", man)
-      : xacPushOptKv(r10, "--file", opts.get("file"))
+      ? xacPushOptKv(r10a, "--aln-manifest", man)
+      : xacPushOptKv(r10a, "--file", opts.get("file"))
   );
   return reverse(r11);
 }
@@ -14275,7 +14284,12 @@ export function xaCliMain(): bigint {
   } else if ((args === null)) {
     return xacErr("no arguments given (use --help for usage)");
   } else {
-    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts0.get("args")))), (() => {
+    return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts00(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(opts00.get("args")))), (() => {
+      const opts0 = (
+        ((opts00.get("a64-lse") === null) && al_equal(xacGetenv("ALIEN_A64_LSE"), "1"))
+          ? mapPut(opts00, "a64-lse", true)
+          : opts00
+      );
       const sourceOutputErr = xacSourceOutputConflictErr(opts0);
       const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
         (opts0.get("verify") === null) &&
