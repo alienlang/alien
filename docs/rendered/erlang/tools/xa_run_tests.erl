@@ -2826,7 +2826,9 @@ xrt_fmt_check_bench_files() ->
         "bench/control/alien_arm.aln",
         "bench/control/run.aln",
         "bench/wavelet/alien_arm.aln",
-        "bench/wavelet/run.aln"
+        "bench/wavelet/run.aln",
+        "bench/nurbs/alien_arm.aln",
+        "bench/nurbs/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -3108,7 +3110,10 @@ xrt_fmt_check_test_files() ->
         "tests/exp_control_test.aln",
         "tests/exp_control_edge_test.aln",
         "tests/exp_wavelet_test.aln",
-        "tests/exp_wavelet_edge_test.aln"
+        "tests/exp_wavelet_edge_test.aln",
+        "tests/exp_nurbs_test.aln",
+        "tests/exp_nurbs_edge_test.aln",
+        "tests/exp_nurbs_review_test.aln"
     ].
 
 %% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).

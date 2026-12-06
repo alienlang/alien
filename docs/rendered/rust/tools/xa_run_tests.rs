@@ -2724,7 +2724,9 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/control/alien_arm.aln",
         "bench/control/run.aln",
         "bench/wavelet/alien_arm.aln",
-        "bench/wavelet/run.aln"
+        "bench/wavelet/run.aln",
+        "bench/nurbs/alien_arm.aln",
+        "bench/nurbs/run.aln"
     ]
 }
 
@@ -3007,7 +3009,10 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_control_test.aln",
         "tests/exp_control_edge_test.aln",
         "tests/exp_wavelet_test.aln",
-        "tests/exp_wavelet_edge_test.aln"
+        "tests/exp_wavelet_edge_test.aln",
+        "tests/exp_nurbs_test.aln",
+        "tests/exp_nurbs_edge_test.aln",
+        "tests/exp_nurbs_review_test.aln"
     ]
 }
 

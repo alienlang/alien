@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs] ...
 ;;;   (default: all)
+;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
@@ -4420,10 +4421,38 @@
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_sparse_direct_edge" "tests/exp_sparse_direct_edge_test.aln"
         "SPARSE_DIRECT_EDGE_OK trials=52000"))))
 
+;; Check strict module builds, deterministic analytical output, and both memory-bounded validation modes.
+(def- run-nurbs ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "nurbs_basis" "nurbs_curve" "nurbs_surface"))
+    (run-reject-check repo-dir alien tmp-dir "nurbs-opaque-limits.aln" "exp.nurbs_limits raw constructor is private"
+      "(import exp.nurbs_basis :as b)\n(def main () (b/make-nurbslimits 33554433 2))\n" "not exported")
+    (run-reject-check repo-dir alien tmp-dir "nurbs-opaque-axis.aln" "exp.nurbs_axis raw constructor is private"
+      "(import exp.nurbs_basis :as b)\n(def main () (b/make-nurbsaxis 2 7 (f64-vec-make 0 0.0) (b/nurbs-default-limits)))\n" "not exported")
+    (transcript-parity repo-dir alien tmp-dir "exp_nurbs" "tests/exp_nurbs_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_nurbs_review" "tests/exp_nurbs_review_test.aln")
+    (run-nurbs-edge repo-dir alien tmp-dir)))
+
+;; Check a pure edge binary under the same timeout and heap checks in each runtime mode.
+(def- run-nurbs-edge ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "nurbs-edge")) (timer (sh/find-gnu-time))
+         (marker "NURBS_EDGE_OK 64000 trials (48000 Err, 16000 finite pairs), zero raises")
+         (limits (mem-limits 16777216 134217728 (if (null timer) 0 65536)))
+         (cmd (if (null timer) (list bin)
+                (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin))))
+    (if (null timer) (print "[SKIP] NURBS peak RSS: GNU time not found") nil)
+    (if (transcript-build repo-dir alien (list "-O2") "tests/exp_nurbs_edge_test.aln" bin)
+      (->> tally
+        (run-peak-live-case cmd "exp_nurbs 64,000 trials -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_nurbs 64,000 trials -O2 GC64K" "main" marker limits))
+      (progn (print "[FAIL] exp_nurbs edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (ctrl (if (or all-p (equal section "control")) (run-control repo-dir alien tmp-dir t0) t0))
+         (nurbs (if (or all-p (equal section "nurbs")) (run-nurbs repo-dir alien tmp-dir t0) t0))
+         (ctrl (if (or all-p (equal section "control")) (run-control repo-dir alien tmp-dir nurbs) nurbs))
          (sde (if (or all-p (equal section "sparse_direct")) (run-sparse-direct repo-dir alien tmp-dir ctrl) ctrl))
          (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir sde) sde))
          (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir spice) spice))
@@ -4844,7 +4873,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "cfd" "control" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "all" "pkg" "fs" "pure" "cfd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
