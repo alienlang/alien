@@ -141,7 +141,12 @@
                 ((t/XErr ec) (make-numagg 0.0 0 0.0 0.0 ec nv))
                 (_ (scan-row-num ctx sidx sh cells (fx+ i 1) n r2 c1 c2 sum cnt mn mx nv))))))))))
 
-  ;; Fold all arguments (scalars and ranges) into one NumAgg for SUM/AVERAGE/MIN/MAX.
+  ;; A single-cell reference as the 1x1 range Excel treats it as in SUM/AVERAGE/MIN/MAX/COUNT/COUNTA/AND/OR arguments:
+  ;; like any reference, its text, logical and numeric-text values are skipped instead of coerced.
+  (def- ref-as-range ((rf p/FRef)) -> p/FExpr
+    (p/FRangeExpr (p/fref-sheet rf) (p/fref-row rf) (p/fref-col rf) (p/fref-row rf) (p/fref-col rf)))
+
+  ;; Fold all arguments (scalars, references and ranges) into one NumAgg for SUM/AVERAGE/MIN/MAX.
   (def- fold-num-args ((ctx lk/EvalCtx) (args (list p/FExpr)) (a NumAgg) (srem i64)) -> (pair NumAgg i64)
     (cond
       ((or (not (null (numagg-err a))) (fx< srem 0) (fx< (numagg-vrem a) 0) (null args)) (cons a srem))
@@ -164,6 +169,7 @@
                      (fold-num-args ctx (cdr args)
                        (scan-row-num ctx sidx sheet cells st (len cells) r2 c1 c2
                                      (numagg-sum a) (numagg-cnt a) (numagg-mn a) (numagg-mx a) (numagg-vrem a)) srem))))))
+           ((p/FRefExpr rf) (fold-num-args ctx (cons (ref-as-range rf) (cdr args)) a srem))
            ((p/FEmptyArg) (fold-num-args ctx (cdr args) a srem))
            (expr
             (bind (v sr1 vr1) (xlsx-eval-ast ctx expr srem (numagg-vrem a))
@@ -222,7 +228,7 @@
                        (hit (if is-a (not (t/xempty-p v)) (range-val-is-num? v))))
                   (scan-row-cnt ctx sidx sh cells (fx+ i 1) n r2 c1 c2 is-a (if hit (fx+ acc 1) acc) (fx- vrem 1)))))))))
 
-  ;; Evaluate COUNT (is-a=nil) or COUNTA (is-a=t) across scalars and ranges with sparse indexing and budgets.
+  ;; Evaluate COUNT (is-a=nil) or COUNTA (is-a=t) across scalars, references and ranges with sparse indexing and budgets.
   (def- eval-count-fn ((ctx lk/EvalCtx) (args (list p/FExpr)) (is-a bool) (acc i64) (srem i64) (vrem i64))
     -> (values t/XlsxCellVal i64 i64)
     (cond
@@ -244,6 +250,7 @@
                           (st (t/xlsx-sheet-lower-bound sheet r1 c1)))
                      (bind (na nv) (scan-row-cnt ctx sidx sheet cells st (len cells) r2 c1 c2 is-a acc vrem)
                        (eval-count-fn ctx (cdr args) is-a na srem nv)))))))
+           ((p/FRefExpr rf) (eval-count-fn ctx (cons (ref-as-range rf) (cdr args)) is-a acc srem vrem))
            ((p/FEmptyArg) (eval-count-fn ctx (cdr args) is-a acc srem vrem))
            (expr
             (bind (v sr1 vr1) (xlsx-eval-ast ctx expr srem vrem)
@@ -292,7 +299,7 @@
                        (a2 (fold-range-log (lk/cell-live-val ctx sidx cell) is-and a1)))
                   (scan-col-log ctx sidx ccells (fx+ i 1) n r1 r2 c2 is-and a2))))))))
 
-  ;; Fold all arguments of AND / OR.
+  ;; Fold all arguments of AND / OR (references and ranges skip text and empty cells; direct text arguments are errors).
   (def- fold-log-args ((ctx lk/EvalCtx) (args (list p/FExpr)) (is-and bool) (a LogAgg) (srem i64)) -> (pair LogAgg i64)
     (cond
       ((or (not (null (logagg-err a))) (fx< srem 0) (fx< (logagg-vrem a) 0) (null args)) (cons a srem))
@@ -305,6 +312,7 @@
                 (t (let* ((ccells (at (lk/evalctx-col-sheets ctx) sidx))
                           (st (t/xlsx-col-lower-bound ccells c1 r1)))
                      (fold-log-args ctx (cdr args) is-and (scan-col-log ctx sidx ccells st (len ccells) r1 r2 c2 is-and a) srem))))))
+           ((p/FRefExpr rf) (fold-log-args ctx (cons (ref-as-range rf) (cdr args)) is-and a srem))
            ((p/FEmptyArg) (fold-log-args ctx (cdr args) is-and a srem))
            (expr
             (bind (v sr1 vr1) (xlsx-eval-ast ctx expr srem (logagg-vrem a))
