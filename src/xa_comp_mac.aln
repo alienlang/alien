@@ -1369,8 +1369,9 @@
         (let* ((raw (str p))
                (low (string-downcase raw)))
           (cond
-            ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0))
+            ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0) (equal (at raw 0) 32))
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
+            ((equal (at raw 0) 58) (error (cat "Type error: keyword " (cat raw " is not a type parameter"))))
             ((equal (at raw 0) 33)
              (let ((ename (if (> (len low) 1) (sub low 1 (len low)) "")))
                (cond
@@ -1406,11 +1407,20 @@
      (xa-hdr-effparams-only (cdr ps) (cons (sub (car ps) 1 (len (car ps))) acc)))
     (t (xa-hdr-effparams-only (cdr ps) acc))))
 
+;; Wave-T15 hardening of a declared type, trait or associated type name: a keyword (`:foo`) or a name starting
+;; with a space (spellable only as `| x|`) is rejected, so no declaration can collide with a keyword marker or with
+;; the reserved space-led encodings of the checker.
+(def xa-decl-name-bad-p (x)
+  (and (symbolp x) (not (null x)) (> (len (str x)) 0)
+    (or (equal (at (str x) 0) 58) (equal (at (str x) 0) 32))))
+
 ;; Parses a plain or generic `(Name T1 ... !e ...)` type header into
 ;; `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 ;; marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 (def xa-parse-type-hdr (hdr errpfx)
   (cond
+    ((xa-decl-name-bad-p (if (pairp hdr) (car hdr) hdr))
+     (error (cat "Type error: invalid type name " (str (if (pairp hdr) (car hdr) hdr)))))
     ((symbolp hdr) (list (string-downcase (str hdr)) 0 nil nil))
     ((and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
      (let ((nstr (string-downcase (str (car hdr)))))
@@ -1440,9 +1450,22 @@
     (t
      (error (cat "Type error: invalid type parameter " (cat (format-sexp p) (cat " in " nstr)))))))
 
+;; Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
+;; that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
+;; type parameter (zero uses in the repository).
+(def xa-hdr-kw-class (ps)
+  (let ((p (car ps)))
+    (cond
+      ((null (and (symbolp p) (not (null p)) (> (len (str p)) 0) (equal (at (str p) 0) 58))) nil)
+      ((null (equal (string-downcase (str p)) ":where"))
+       (error (cat "Type error: keyword " (cat (str p) " is not a type parameter"))))
+      ((null (pairp (cdr ps))) (error "Type error: :where needs at least one constraint"))
+      (t 'where))))
+
 ;; Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
+;; A Wave-T15 `:where` tail ends the parameter list; its constraints are read by the trait passes.
 (def xa-parse-fn-tparams-loop (ps nstr seen_tp seen_eff tp_acc eff_acc)
-  (if (null ps)
+  (if (or (null ps) (and (pairp ps) (xa-hdr-kw-class ps)))
     (list (reverse tp_acc) (reverse eff_acc))
     (let ((p (xa-tr-hdr-param-sym (car ps) nstr)))
       (if (null (symbolp p))
@@ -1450,7 +1473,7 @@
         (let* ((raw (str p))
                (low (string-downcase raw)))
           (cond
-            ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0))
+            ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0) (equal (at raw 0) 32))
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
             ((equal (at raw 0) 33)
              (let ((ename (if (> (len low) 1) (sub low 1 (len low)) "")))
@@ -1836,88 +1859,94 @@
                   (t
                    (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))))))))
         ((and (pairp expr) (xa-proper-list-p expr) (symbolp (car expr)))
-         (let* ((hs (string-downcase (str (car expr))))
-                (args (cdr expr))
-                (td (xa-lookup-tdecl-info hs stbl isstypes))
-                (got (xa-list-len args)))
-           (cond
-             ((xa-sym-type-quote-p expr)
-              (let ((_qn (xa-sym-type-quote-name expr)))
-                (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
-             ((not (null (xa-vecn-parse expr)))
-              (let* ((pr (xa-vecn-parse expr))
-                     (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
-                (cond
-                  ((and (equal (at hs 0) 33) (not (null intarg)))
-                   (error "Type error: uniqueness annotation ! is only allowed at top level"))
-                  ((equal (nth 0 pr) "vec")
-                   (xa-norm-type-validate-core (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp partial pending))
-                  (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
-             ((and (> (len hs) 0) (equal (at hs 0) 33))
-              (cond
-                ((and (not (null intarg)) (xa-eff-list-targ-p expr))
-                 (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
-                (intarg
-                 (error "Type error: uniqueness annotation ! is only allowed at top level"))
-                (t
-                 (let ((_ub (xa-type-unique-base expr)))
-                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))
-             ((and (not (null td)) (> (nth 1 td) 0))
-              (let ((want (nth 1 td)))
-                (if (not (equal want got))
-                  (error (cat "Type error: Type " (cat hs (cat " expects " (cat (str want) (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))
-                  (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
-             ((xa-builtin-type-ctor-p hs)
-              (cond
-                ((equal hs "struct")
-                 (if (or (not (equal got 1)) (null (symbolp (car args))))
-                   (error "Type error: invalid struct type specifier")
-                   (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
-                ((or (equal hs "vec") (equal hs "list") (equal hs "pvec") (equal hs "?") (equal hs "future") (equal hs "pid"))
-                 (if (not (equal got 1))
-                   (error (cat "Type error: Type " (cat hs (cat " expects 1 type argument, got " (str got)))))
-                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
-                ((equal hs "or")
-                 (let ((nn (xa-or-nonnil-args args nil)))
-                   (cond
-                     ((< got 2)
-                      (error (cat "Type error: Type or expects at least 2 type arguments, got " (str got))))
-                     ((null nn) (error "Type error: union type or cannot contain only nil"))
-                     (t (xa-norm-type-validate-core (xa-push-targs-tag (reverse nn) t rem) stbl isstypes tpset allow_alltp partial pending)))))
-                ((or (equal hs "map") (equal hs "pair"))
-                 (if (not (equal got 2))
-                   (error (cat "Type error: Type " (cat hs (cat " expects 2 type arguments, got " (str got)))))
-                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
-                ((equal hs "values")
-                 (cond
-                   ((< got 1)
-                    (error "Type error: Type values expects at least 1 type argument, got 0"))
-                   ((and intarg (not (eq intarg 'fnret)))
-                    (error (cat "Type error: (values ...) is only allowed as a return type, got " (format-sexp expr))))
-                   (t (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
-                ((equal hs "tuple")
-                 (if (< got 1)
-                   (error "Type error: tuple expects at least 1 type argument")
-                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
-                ((equal hs "fn")
-                 (if (or (and (not (equal got 2)) (not (equal got 3))) (null (xa-proper-list-p (car args))))
-                   (error "Type error: invalid fn type specifier")
-                   (let ((_eff (if (equal got 3) (xa-parse-fn-type-eff (nth 2 args) nil nil) nil)))
-                     (xa-norm-type-validate-core (xa-push-targs-tag (reverse (car args)) t (cons (cons (nth 1 args) 'fnret) rem)) stbl isstypes tpset allow_alltp partial pending))))
-                (t (error (cat "Type error: invalid type expression " (str expr))))))
-             ((null td)
-              (cond
-                ((xa-prim-type-name-p hs)
-                 (error (cat "Type error: Type " (cat hs (cat " expects 0 type arguments, got " (str got))))))
-                (partial
-                 (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial t))
-                (t (error (cat "Type error: unknown parameterized type " hs)))))
-             (t
-              (let ((want (nth 1 td)))
-                (if (not (equal want got))
-                  (error (cat "Type error: Type " (cat hs (cat " expects " (cat (str want) (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))
-                  (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))))
+         (xa-norm-type-validate-app expr intarg rem stbl isstypes tpset allow_alltp partial pending))
         (t (error (cat "Type error: invalid type expression " (str expr))))))))
+
+;; Validation arm of `xa-norm-type-validate-core` for a type application `(Head arg ...)`: dispatches on the head
+;; (symbol-type quotes, fixed-length vectors, uniqueness heads, declared generics and builtin constructors) and pushes
+;; the arguments to check onto the explicit stack; split out so the core loop stays under the function size cap.
+(def xa-norm-type-validate-app (expr intarg rem stbl isstypes tpset allow_alltp partial pending)
+  (let* ((hs (string-downcase (str (car expr))))
+         (args (cdr expr))
+         (td (xa-lookup-tdecl-info hs stbl isstypes))
+         (got (xa-list-len args)))
+    (cond
+      ((xa-sym-type-quote-p expr)
+       (let ((_qn (xa-sym-type-quote-name expr)))
+         (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
+      ((not (null (xa-vecn-parse expr)))
+       (let* ((pr (xa-vecn-parse expr))
+              (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
+         (cond
+           ((and (equal (at hs 0) 33) (not (null intarg)))
+            (error "Type error: uniqueness annotation ! is only allowed at top level"))
+           ((equal (nth 0 pr) "vec")
+            (xa-norm-type-validate-core (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp partial pending))
+           (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
+      ((and (> (len hs) 0) (equal (at hs 0) 33))
+       (cond
+         ((and (not (null intarg)) (xa-eff-list-targ-p expr))
+          (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
+         (intarg
+          (error "Type error: uniqueness annotation ! is only allowed at top level"))
+         (t
+          (let ((_ub (xa-type-unique-base expr)))
+            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))
+      ((and (not (null td)) (> (nth 1 td) 0))
+       (let ((want (nth 1 td)))
+         (if (not (equal want got))
+           (error (cat "Type error: Type " (cat hs (cat " expects " (cat (str want) (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))
+           (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
+      ((xa-builtin-type-ctor-p hs)
+       (cond
+         ((equal hs "struct")
+          (if (or (not (equal got 1)) (null (symbolp (car args))))
+            (error "Type error: invalid struct type specifier")
+            (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
+         ((or (equal hs "vec") (equal hs "list") (equal hs "pvec") (equal hs "?") (equal hs "future") (equal hs "pid"))
+          (if (not (equal got 1))
+            (error (cat "Type error: Type " (cat hs (cat " expects 1 type argument, got " (str got)))))
+            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
+         ((equal hs "or")
+          (let ((nn (xa-or-nonnil-args args nil)))
+            (cond
+              ((< got 2)
+               (error (cat "Type error: Type or expects at least 2 type arguments, got " (str got))))
+              ((null nn) (error "Type error: union type or cannot contain only nil"))
+              (t (xa-norm-type-validate-core (xa-push-targs-tag (reverse nn) t rem) stbl isstypes tpset allow_alltp partial pending)))))
+         ((or (equal hs "map") (equal hs "pair"))
+          (if (not (equal got 2))
+            (error (cat "Type error: Type " (cat hs (cat " expects 2 type arguments, got " (str got)))))
+            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
+         ((equal hs "values")
+          (cond
+            ((< got 1)
+             (error "Type error: Type values expects at least 1 type argument, got 0"))
+            ((and intarg (not (eq intarg 'fnret)))
+             (error (cat "Type error: (values ...) is only allowed as a return type, got " (format-sexp expr))))
+            (t (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
+         ((equal hs "tuple")
+          (if (< got 1)
+            (error "Type error: tuple expects at least 1 type argument")
+            (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
+         ((equal hs "fn")
+          (if (or (and (not (equal got 2)) (not (equal got 3))) (null (xa-proper-list-p (car args))))
+            (error "Type error: invalid fn type specifier")
+            (let ((_eff (if (equal got 3) (xa-parse-fn-type-eff (nth 2 args) nil nil) nil)))
+              (xa-norm-type-validate-core (xa-push-targs-tag (reverse (car args)) t (cons (cons (nth 1 args) 'fnret) rem)) stbl isstypes tpset allow_alltp partial pending))))
+         (t (error (cat "Type error: invalid type expression " (str expr))))))
+      ((null td)
+       (cond
+         ((xa-prim-type-name-p hs)
+          (error (cat "Type error: Type " (cat hs (cat " expects 0 type arguments, got " (str got))))))
+         (partial
+          (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial t))
+         (t (error (cat "Type error: unknown parameterized type " hs)))))
+      (t
+       (let ((want (nth 1 td)))
+         (if (not (equal want got))
+           (error (cat "Type error: Type " (cat hs (cat " expects " (cat (str want) (cat (if (equal want 1) " type argument, got " " type arguments, got ") (str got)))))))
+           (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))))
 
 ;; Validates a surface type expression against declared types and normalizes it to internal gradual-type form.
 (def xa-norm-type-val-in (typ stbl isstypes tpset allow_alltp)

@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: associated type key cannot be bound to the refined alias port; bind its base type

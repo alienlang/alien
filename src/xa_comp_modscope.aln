@@ -350,7 +350,7 @@
     (reverse acc)
     (let ((hn (xa-mpm-head (car forms))))
       (xa-mod-trait-forms (cdr forms)
-        (if (or (equal hn "trait") (equal hn "__xa_trait_meta")) (cons (car forms) acc) acc)))))
+        (if (xa-str-in hn "trait" "__xa_trait_meta" "__xa_trait_meta2") (cons (car forms) acc) acc)))))
 
 ;; Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
 (def xa-mod-unit-privmap (forms ifm xme)
