@@ -166,15 +166,21 @@
     ((xao-t15-ctype-ok-p (car ts)) (xao-t15-ctypes-ok-p (cdr ts) (fx+ n 1)))
     (t nil)))
 
+;; Trait or associated type name of a constraint head: a plain name or a module-qualified `M/Name` (design 2.8).
+(def- xao-t15-chead-p (x) -> bool
+  (and (xao-non-nil-sym-p x) (not (eq x t))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (not (fx= (at s 0) 32)) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 33))))))
+
 ;; One `:where` constraint: `(Trait T1 ... Tn)` or an equality `(= (Assoc T ...) T)`.
 (def xao-t15-constraint-ok-p (c) -> bool
   (and (pairp c) (xao-proper-list-p c)
        (if (xao-t15-sym-is-p (car c) "=")
          (and (xao-list-len-eq c 3)
-              (pairp (cadr c)) (xao-proper-list-p (cadr c)) (xao-t15-tvar-p (car (cadr c)))
+              (pairp (cadr c)) (xao-proper-list-p (cadr c)) (xao-t15-chead-p (car (cadr c)))
               (xao-t15-ctypes-ok-p (cdr (cadr c)) 0)
               (xao-t15-ctype-ok-p (nth 2 c)))
-         (and (xao-t15-tvar-p (car c)) (xao-t15-ctypes-ok-p (cdr c) 0)))))
+         (and (xao-t15-chead-p (car c)) (xao-t15-ctypes-ok-p (cdr c) 0)))))
 
 ;; Validate a non-empty `:where` tail (an empty one, or any non-constraint entry, is rejected).
 (def- xao-t15-constraints-ok-p (cs (n i64)) -> bool
@@ -276,51 +282,48 @@
          (or (has aliases (xao-t15-assoc-key s))
              (has aliases (xao-t15-assoc-key (xao-t15-name-tail s 0 0)))))))
 
-;; Explicit-stack scan: does a type mention `int`/`num` (or an alias or projection that may stand for one)? Exhausting
-;; the budget taints, so a pathological annotation can only block rewrites.
-(def- xao-t15-taint-scan ((stk (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
+;; Explicit-stack scan over `(type . alias-scope)` pairs. Mode `'taint`: does a type mention `int`/`num` or an
+;; associated type (anywhere, so `(? (Elem c))` and `(list Elem)` count)? Mode `'rec`: does it reach a structural
+;; record? Mode `'assoc`: does it mention an associated type anywhere? Aliases are followed in their defining module's scope and struct/data definitions through their field
+;; specs (so a generic `(Box num)` whose field is `(record (:v a))` is seen). Exhausting the budget answers t, so a
+;; pathological annotation can only block rewrites.
+(def- xao-t15-scan ((stk (list any)) (mode sym) (visiting xao-str-set) (budget i64)) -> bool
   (cond
     ((null stk) nil)
     ((fx<= budget 0) t)
     (t
-     (let ((e (car stk))
-           (rem (cdr stk)))
+     (let* ((e (car (car stk)))
+            (al (cdr (car stk)))
+            (rem (cdr stk)))
        (cond
          ((pairp e)
-          (if (xao-t15-assoc-name-p (car e) aliases)
-            t
-            (xao-t15-taint-scan (cons (car e) (cons (cdr e) rem)) aliases visiting (fx- budget 1))))
+          (cond
+            ((and (eq mode 'rec) (xao-t15-rec-head-p (car e))) t)
+            ((and (member mode '(taint assoc)) (xao-t15-assoc-name-p (car e) al)) t)
+            (t (xao-t15-scan (cons (cons (car e) al) (cons (cons (cdr e) al) rem)) mode visiting (fx- budget 1)))))
          ((xao-non-nil-sym-p e)
           (let ((s (string-downcase (str e))))
             (cond
-              ((or (equal s "int") (equal s "integer") (equal s "num") (equal s "number")) t)
-              ((xao-t15-assoc-name-p e aliases) t)
-              ((and (not (null aliases)) (has aliases s) (not (has visiting s))
-                    (eq (at (get aliases s) 0) 'alias))
-               (xao-t15-taint-scan (cons (at (get aliases s) 2) rem) aliases (put visiting s t) (fx- budget 1)))
-              (t (xao-t15-taint-scan rem aliases visiting (fx- budget 1))))))
-         (t (xao-t15-taint-scan rem aliases visiting (fx- budget 1))))))))
+              ((and (eq mode 'taint) (or (equal s "int") (equal s "integer") (equal s "num") (equal s "number"))) t)
+              ((and (member mode '(taint assoc)) (xao-t15-assoc-name-p e al)) t)
+              ((and (not (null al)) (has al s) (not (has visiting s)))
+               (let* ((entry (get al s))
+                      (eal (if (and (fx> (len entry) 3) (vecp entry) (not (symbolp (at entry 3))) (not (null (at entry 3)))) (at entry 3) al)))
+                 (xao-t15-scan (cons (cons (at entry 2) eal) rem) mode (put visiting s t) (fx- budget 1))))
+              (t (xao-t15-scan rem mode visiting (fx- budget 1))))))
+         (t (xao-t15-scan rem mode visiting (fx- budget 1))))))))
 
-;; True when a type (through aliases) contains a structural record anywhere.
-(def- xao-t15-has-rec-scan ((stk (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
-  (cond
-    ((null stk) nil)
-    ((fx<= budget 0) t)
-    (t
-     (let ((e (car stk))
-           (rem (cdr stk)))
-       (cond
-         ((pairp e)
-          (if (xao-t15-rec-head-p (car e))
-            t
-            (xao-t15-has-rec-scan (cons (car e) (cons (cdr e) rem)) aliases visiting (fx- budget 1))))
-         ((xao-non-nil-sym-p e)
-          (let ((s (string-downcase (str e))))
-            (if (and (not (null aliases)) (has aliases s) (not (has visiting s))
-                     (eq (at (get aliases s) 0) 'alias))
-              (xao-t15-has-rec-scan (cons (at (get aliases s) 2) rem) aliases (put visiting s t) (fx- budget 1))
-              (xao-t15-has-rec-scan rem aliases visiting (fx- budget 1)))))
-         (t (xao-t15-has-rec-scan rem aliases visiting (fx- budget 1))))))))
+;; Taint scan of a list of types under one alias map (see xao-t15-scan).
+(def- xao-t15-taint-scan ((tys (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
+  (xao-t15-scan (xao-t15-scoped tys aliases nil) 'taint visiting budget))
+
+;; Record-reachability scan of a list of types under one alias map (see xao-t15-scan).
+(def- xao-t15-has-rec-scan ((tys (list any)) aliases (visiting xao-str-set) (budget i64)) -> bool
+  (xao-t15-scan (xao-t15-scoped tys aliases nil) 'rec visiting budget))
+
+;; Pair every type with an alias scope.
+(def- xao-t15-scoped (tys al acc)
+  (if (not (pairp tys)) (reverse acc) (xao-t15-scoped (cdr tys) al (cons (cons (car tys) al) acc))))
 
 ;; Collect the bound types of a generic alias substitution, so a record body reached through `(Box int)` also sees
 ;; the `int` bound to its parameter.
@@ -341,6 +344,7 @@
 (def xao-t15-decl-kind (ty subst aliases)
   (cond
     ((xao-t15-assoc-name-p (if (pairp ty) (car ty) ty) aliases) 'num)
+    ((xao-t15-scan (list (cons ty aliases)) 'assoc (map) (xao-t15-taint-budget)) 'num)
     ((not (xao-t15-has-rec-scan (list ty) aliases (map) (xao-t15-taint-budget))) nil)
     ((xao-t15-taint-scan (cons ty (xao-t15-subst-vals subst)) aliases (map) (xao-t15-taint-budget)) 'num)
     (t nil)))
@@ -494,12 +498,38 @@
      (let ((s (xao-bind-var-sym (car bs))))
        (xao-t15-let-binders (cdr bs) (if (xao-non-nil-sym-p s) (put shadow s t) shadow))))))
 
-;; Every symbol of a pattern (conservatively treated as bound by a `match` clause).
+;; Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
+;; a bound, already-evaluated variable (a pattern also holds constructor names and literals).
 (def- xao-t15-pat-syms (p shadow)
   (cond
+    ((and (pairp p) (eq (car p) 'quote)) shadow)
     ((pairp p) (xao-t15-pat-syms (cdr p) (xao-t15-pat-syms (car p) shadow)))
-    ((and (xao-non-nil-sym-p p) (not (eq p t))) (put shadow p t))
+    ((and (xao-non-nil-sym-p p) (not (eq p t))) (put shadow p 'type))
     (t shadow)))
+
+;; Names a binding form introduces for its body (let binders, lambda / bind / mv-let parameters, match pattern
+;; symbols), or nil for any other form.
+(def xao-t15-binder-names (e)
+  (cond
+    ((not (and (pairp e) (pairp (cdr e)))) nil)
+    ((member (car e) '(let let* par-let)) (xao-t15-let-names (cadr e) nil))
+    ((member (car e) '(lambda bind mv-let)) (xao-t15-param-names (cadr e) nil))
+    ((eq (car e) 'match) (map-keys (xao-t15-pat-syms (cddr e) (map))))
+    (t nil)))
+
+;; Binder names of a let binding list.
+(def- xao-t15-let-names (bs acc)
+  (if (not (pairp bs)) acc
+    (let ((s (xao-bind-var-sym (car bs)))) (xao-t15-let-names (cdr bs) (if (xao-non-nil-sym-p s) (cons s acc) acc)))))
+
+;; Parameter names of a lambda / bind parameter list (type annotations are not names).
+(def- xao-t15-param-names (ps acc)
+  (if (not (pairp ps)) acc
+    (let ((s (xao-param-sym (car ps)))) (xao-t15-param-names (cdr ps) (if (xao-non-nil-sym-p s) (cons s acc) acc)))))
+
+;; Integer facts in force inside a binding form's body: a rebound name loses its outer i64 fact.
+(def xao-t15-form-iv (e int-vars)
+  (xao-intvars-del-syms (xao-t15-binder-names e) int-vars))
 
 ;; Rewrite the forms of a list under one shadow map, returning `(new-list . count)`.
 (def- xao-t15-lg-list (xs shadow int-vars impure-fns)
@@ -516,7 +546,8 @@
     (cons cls 0)
     (let* ((cl (car cls))
            (a (if (and (pairp cl) (xao-proper-list-p cl))
-                (let ((r (xao-t15-lg-list (cdr cl) (xao-t15-pat-syms (car cl) shadow) int-vars impure-fns)))
+                (let ((r (xao-t15-lg-list (cdr cl) (xao-t15-pat-syms (car cl) shadow)
+                                          (xao-intvars-del-syms (map-keys (xao-t15-pat-syms (car cl) (map))) int-vars) impure-fns)))
                   (cons (if (fx= (cdr r) 0) cl (cons (car cl) (car r))) (cdr r)))
                 (cons cl 0)))
            (d (xao-t15-lg-clauses (cdr cls) shadow int-vars impure-fns)))
@@ -547,13 +578,17 @@
     ((not (symbolp (car e))) (xao-t15-lg-list e shadow int-vars impure-fns))
     ((xao-t15-lg-opaque-head-p (car e)) (cons e 0))
     ((member (car e) '(let let* par-let))
-     (if (pairp (cdr e)) (xao-t15-lg-binding e 2 (xao-t15-let-binders (cadr e) shadow) shadow int-vars impure-fns) (cons e 0)))
+     (if (pairp (cdr e)) (xao-t15-lg-binding e 2 (xao-t15-let-binders (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns) (cons e 0)))
     ((eq (car e) 'lambda)
      (if (and (pairp (cdr e)) (xao-proper-list-p (cadr e)))
-       (xao-t15-lg-binding e 2 (xao-t15-pat-syms (cadr e) shadow) shadow int-vars impure-fns)
+       (xao-t15-lg-binding e 2 (xao-shadow-add-params (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns)
        (cons e 0)))
+    ;; The producer of `bind` / `mv-let` is outside its binders' scope: it is left untouched (element 2 stays in the
+    ;; head) and only the body sees the binders.
     ((member (car e) '(bind mv-let))
-     (if (pairp (cdr e)) (xao-t15-lg-binding e 2 (xao-t15-pat-syms (cadr e) shadow) shadow int-vars impure-fns) (cons e 0)))
+     (if (and (pairp (cdr e)) (pairp (cddr e)) (xao-proper-list-p (cadr e)))
+       (xao-t15-lg-binding e 3 (xao-shadow-add-params (cadr e) shadow) shadow (xao-t15-form-iv e int-vars) impure-fns)
+       (cons e 0)))
     ((eq (car e) 'match)
      (if (pairp (cdr e))
        (let ((s (xao-t15-lg-expr (cadr e) shadow int-vars impure-fns))
@@ -572,12 +607,13 @@
            (cons (car r) (fx+ (cdr r) 1))))))))
 
 ;; Shadow map in force for the subforms of `e`: the outer map extended by every binder `e` introduces when it is a
-;; binding form. The verifier uses it for all subforms, which can only make it stricter than the rewriter.
+;; binding form. The verifier uses it for all subforms; the rewriter never rewrites the subforms outside a binder's
+;; scope (initializers, producers), so a verified rewrite always lies inside the scope this map describes.
 (def xao-t15-form-shadow (e shadow)
   (cond
     ((not (and (pairp e) (pairp (cdr e)))) shadow)
     ((member (car e) '(let let* par-let)) (xao-t15-let-binders (cadr e) shadow))
-    ((member (car e) '(lambda bind mv-let)) (xao-t15-pat-syms (cadr e) shadow))
+    ((member (car e) '(lambda bind mv-let)) (if (xao-proper-list-p (cadr e)) (xao-shadow-add-params (cadr e) shadow) shadow))
     ((eq (car e) 'match) (xao-t15-pat-syms (cddr e) shadow))
     (t shadow)))
 
