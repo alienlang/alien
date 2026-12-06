@@ -328,6 +328,38 @@
               "Self-test failed: xal-iface-header-key did not fail closed on |...|")
              (t (xal-run-self-test-t7-types)))))))))
 
+;; Wave-T15 Feature B: signature stubs carrying record types must follow the record grammar (keyword keys, one type
+;; or `:opt` plus one type per field, no duplicate keys, `&open [r]` last, nested records too), and the
+;; `(__xa_xif_feat "t15")` marker validates and is never treated as a duplicate across units.
+(def xal-run-self-test-t15-records ()
+  (cond
+    ((not (xal-xif-valid-stub-p "f" "(def f ((c (record (:host str) (:t :opt i64) &open))) -> (record (:x result)) nil)"))
+     "Self-test failed: xal-xif-valid-stub-p rejected a well-formed record stub")
+    ((not (xal-xif-valid-stub-p "g" "(def (g r) ((c (!record (:a (record (:b i64))) &open r))) -> i64 nil)"))
+     "Self-test failed: xal-xif-valid-stub-p rejected a row-polymorphic nested record stub")
+    ((not (and (xal-xif-valid-stub-p "f" "(def f ((record i64)) -> i64 nil)")
+               (xal-xif-valid-stub-p "g" "(def g (record x) -> i64 nil)")))
+     "Self-test failed: xal-xif-valid-stub-p read a parameter named record as a record type")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (record (:a i64) &open t))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted t as a row variable")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (record (:k)))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted the malformed record field (:k)")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (record (:k i64) (:k str)))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted a duplicate record key")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (record &open (:k i64)))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted a misplaced &open")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (record (k i64)))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted a non-keyword record key")
+    ((xal-xif-valid-stub-p "f" "(def f ((c (list (record (:a (record (:b :maybe i64))))))) -> i64 nil)")
+     "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record")
+    ((not (xal-xif-valid-meta-p "(__xa_xif_feat \"t15\")"))
+     "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker")
+    ((xal-xif-valid-meta-p "(__xa_xif_feat \"t99\")")
+     "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker")
+    ((not (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t15\")")))
+     "Self-test failed: the t15 feature marker got a duplicate-detection key")
+    (t nil)))
+
 ;; Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
 (def xal-run-self-test-t7-types ()
   (let* ((stub-opt "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)")
@@ -405,7 +437,7 @@
             "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit")
            ((or (not mt3) (equal kt1 kt3))
             "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change")
-           (t (xal-run-self-test-t7-multi-unit-eff))))))))
+           (t (or (xal-run-self-test-t15-records) (xal-run-self-test-t7-multi-unit-eff)))))))))
 
 ;; Verify multi-unit XIF1/XSG8 propagation and !e -> (!io !e) header-key invalidation for effect-polymorphic apply-e.
 (def xal-run-self-test-t7-multi-unit-eff ()

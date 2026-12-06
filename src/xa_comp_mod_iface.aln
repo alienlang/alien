@@ -630,7 +630,9 @@
                                (equal (string-downcase (str t0)) "?")
                                (equal (string-downcase (str t0)) "or")
                                (equal (string-downcase (str t0)) "tuple")
-                               (equal (string-downcase (str t0)) "future")))
+                               (equal (string-downcase (str t0)) "future")
+                               (equal (string-downcase (str t0)) "record")
+                               (equal (string-downcase (str t0)) "!record")))
          rawret)
         ((xa-xif-union-type-arg-p p0 ment-res) rawret)
         ((or ment-res (xa-ret-pred-head-p p0)) t0)
@@ -764,13 +766,13 @@
          (params (nth 2 f))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
          (hasret (car sig))
-         (rawret (if hasret (xa-xif-strip-ret-ref (nth 1 sig) fntpset) nil))
+         (rawret (if hasret (xa-rec-sort-raw (xa-xif-strip-ret-ref (nth 1 sig) fntpset)) nil))
          (hascap (nth 2 sig))
          (rawcap (nth 3 sig))
          (mv-cnt (if hasret 1 (xa-xif-body-mv-count (nth 4 sig)))))
     (cond
       ((or isgen isgenfn hasret (xa-xif-params-typed-p params) (>= (xa-rest-marker-idx params 0) 0))
-       (let* ((sp (xa-xif-strip-params params nil))
+       (let* ((sp (xa-rec-sort-raw-params (xa-xif-strip-params params nil) nil))
               (pts (xa-xif-param-raw-types sp nil))
               (rawtypes (if hasret (cons rawret pts) pts))
               ;; A Wave-T9C impl helper keeps its capability spec too: no source scan sees the lowered name, so the
@@ -1017,9 +1019,13 @@
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
          ;; owner per trait and per `(trait, type)` impl.
          (trmetas (xa-xif-pub-trait-metas (xa-tr-metas mforms) privmap sig-types nil))
-         (metas (xa-append-fast mod-metas
-                  (xa-append-fast pub-metas
-                    (xa-append-fast (xa-append-fast (xa-trmp-feat-marker trmetas) trmetas) tgen))))
+         (metas0 (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast trmetas tgen))))
+         ;; Wave-T15: an interface with meta2 trait records or record-typed signatures carries ONE
+         ;; `(__xa_xif_feat "t15")` marker (Feature A and Feature B share it), placed before the trait records.
+         (feat (if (or (xa-trmp-has-meta2-p trmetas) (xa-rec-forms-use-p (list udefs gdefs metas0)))
+                 (list (list '__xa_xif_feat "t15"))
+                 nil))
+         (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          (atset (xa-trat-iface-names (xa-append-fast mforms ifm) nil))
          (r1 (xa-xif-sig-lines (reverse (xa-trat-iface-strip udefs atset nil)) stypes nil nil nil))
          (r2 (xa-xif-sig-lines (reverse (xa-trat-iface-strip gdefs atset nil)) stypes t (cdr r1) (car r1)))
