@@ -16112,3 +16112,4 @@
            (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
              txt
              (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))
+

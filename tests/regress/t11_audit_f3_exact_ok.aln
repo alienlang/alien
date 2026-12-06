@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T11 audit F3: the exactness rule rejects only mixed and `num` operand lists; all-exact and all-f64
+;; arithmetic, comparisons, `=` and `number-to-string` keep working and agree with the runtime.
+(def add-exact ((a i64) (b int)) -> int (+ a b))
+
+(def add-f64 ((a f64) (b f64)) -> f64 (+ a b))
+
+(def eq-exact ((a i64) (b i64)) -> bool (= a b))
+
+(def lt-f64 ((a f64) (b f64)) -> bool (< a b))
+
+(def main () -> (list any)
+  (list (add-exact 2 3) (add-f64 1.5 2.0) (eq-exact 4 4) (lt-f64 1.5 2.5) (number-to-string 123)))
