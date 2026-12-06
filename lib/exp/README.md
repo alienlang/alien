@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (105 documented package entries: 98 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, database, PDF, signal-processing, dense linear-algebra, sparse linear-algebra, ODE, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (106 documented package entries: 99 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, dense linear-algebra, sparse linear-algebra, ODE, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -282,6 +282,35 @@ Zero-dependency POSIX USTAR/PAX `.tar`, `.tar.gz`, and PKZIP `.zip` codec built 
 - **POSIX USTAR & PAX `.tar` / `.tar.gz`**: `tar-pack`, `tar-unpack`, `tar-unpack-opts`, `targz-pack`, `targz-pack-level`, `targz-unpack`, `targz-unpack-opts`. Emits exact 512-byte USTAR headers (`ustar\0` + `00`) with octal checksums, USTAR `prefix` splitting for `101..255 B` ASCII paths, PAX extended headers (`typeflag 'x'`) for `> 255 B` paths, UTF-8 names, or out-of-range sizes/mtimes, and two-zero-block EOF, failing closed before the 64 MiB string limit. Decoding verifies both unsigned and signed checksums, supports PAX `'x'`/`'g'` (including fractional `mtime`, forbidding `path`/`size` in `'g'` and rejecting `GNU.sparse.*`), GNU LongName `'L'`, and base-256 numeric fields, rejects symlinks/hardlinks/devices/FIFOs, enforces `max-entries`, `max-entry-bytes`, `max-total-bytes`, and duplicate-path rejection (`ArchiveUnpackOpts`), and bounds `.tar.gz` inflation through `exp.deflate/gzip-decompress-limit`.
 - **PKZIP `.zip`**: `zip-pack`, `zip-pack-opts`, `zip-unpack`, `zip-unpack-opts`, `zip-comment` (`ZipPackOpts`). Supports Stored (method 0) and DEFLATE (method 8, via `exp.deflate`), UTF-8 flag bit 11, MS-DOS and Info-ZIP UT (`0x5455`) timestamps, archive comments up to 65535 B (taking only the rightmost comment-length-matching EOCD without fallback and rejecting `PK\x05\x06` inside comments on pack and unpack), and 12-byte/16-byte Data Descriptors (flag bit 3). Cross-checks Central Directory vs Local Headers (names, methods, sizes, CRCs), verifies CRC-32, bounds compressed-to-uncompressed DEFLATE amplification, and blocks encrypted entries, unsupported methods, Unix symlinks, polyglot prefix/gap smuggling, and overlapping zip-bomb entries.
 - **Tests**: `./tests/run_exp_pkg_test.aln archive` runs the zero-caps compile check, `tests/exp_archive_test.aln` (-O1, -O2, GC64K, and AArch64 `-O2` under `qemu-aarch64`), and `tests/exp_archive_bomb_time.aln` (100 MiB `.tar.gz` and `.zip` bombs rejected in `< 5 ms`).
+
+### `exp.cp` ([`cp.aln`](cp.aln))
+
+Pure finite-domain constraint programming for exact integer domains (`--caps none --strict-types`).
+Import `(import exp.cp :as cp)`, create `(cp/cp-model (cp/cp-default-limits))`, and append domains with
+`cp-int-var` or `cp-bool-var`. Each builder returns a new model; `cp-last-var` names the newest variable.
+The first invalid builder call is sticky and readable via `cp-model-error`.
+
+- **Relations**: `cp-add-neq`, `cp-add-eq`, `cp-add-le`, `cp-add-lt`, `cp-add-distance-neq`,
+  `cp-add-linear-eq` and `cp-add-linear-le`. Linear terms use distinct variable IDs, an `i64-vec` of coefficients,
+  and an exact integer RHS. The builder checks the 58-bit absolute sum envelope before using fixnum arithmetic.
+- **Globals**: `cp-add-alldiff` uses a maximum matching and Tarjan SCCs for domain consistency; `cp-add-table`
+  takes an `i64-vec` of row-major allowed tuples and uses sparse Compact-Table support masks; `cp-add-element`
+  is a zero-based lookup in a constant packed array. `cp-add-cumulative` takes start IDs, constant durations,
+  demands and capacity, using half-open intervals. `cp-add-circuit` takes the successor variable IDs in vertex
+  order; successor values are zero-based. Variable scopes are packed `i64-vec`s. AllDifferent, Table,
+  Cumulative and Circuit reject repeated IDs with `CpInvalid`; Element allows `idx == value`.
+- **Search**: An event queue runs propagation; 60-bit words store exact reversible domains in a single affine
+  workspace. Search uses dom/wdeg with MRV ties and Luby restarts in first-solution mode. `cp-minimize` and
+  `cp-maximize` optimize one variable with strict incumbent cuts. `cp-verify-solution` checks the original
+  model independently; every result assignment is verified. `CpUnsat`, `CpInvalid`, `CpLimit`, and `CpInternal`
+  distinguish contradiction, invalid input, exhausted budget, and an internal certificate failure.
+- **Limits**: `make-cplimits` takes maximum variables, per-variable span, constraints, search nodes, propagator
+  wakes and solutions (in that order). Aggregate workspace/payload caps also apply. An empty valid model has one
+  empty assignment; exactly meeting an enumeration cap is complete if no additional solution exists. `CpLimit`
+  may carry previously checked assignments, but makes no completeness or optimality claim.
+- **Tests and benchmark**: `./tests/run_exp_pkg_test.aln cp` checks exact oracle and cross-target SHA-256 parity,
+  plus 50,000 malformed and edge models each under -O2 and GC64K. See the [six-language benchmark](../../bench/cp/README.md)
+  for workload definitions, checksums and reproduction instructions.
 
 ### `exp.sat` ([`sat.aln`](sat.aln))
 
