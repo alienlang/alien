@@ -647,9 +647,9 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1392) | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
-| [`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1877) | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
-| [`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1880) | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
+| [`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1393) | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
+| [`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1878) | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
+| [`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1881) | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
 | [`xa-jit-sandbox-isolated`](../src/xa_air_rt_w2_sb.aln#L914) | `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])` | `!jit` | Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap. |
 
 ---
