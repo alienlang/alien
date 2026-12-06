@@ -28,6 +28,7 @@
 #include "rt_qgemm_fp8.h"
 #include "rt_cuda_streams.h"
 #include "rt_hybrid_tbe.h"
+#include "rt_cuda_skinny_gemm.h"
 #include "rt_cuda_xform_ops.h"
 #include "rt_cuda_vit_fused.h"
 #include "rt_cuda_recsys_v2.h"
@@ -952,6 +953,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         st->cu.serve_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_serving_teardown;
     }
+    rt_sk_chain_teardown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
