@@ -3093,7 +3093,7 @@
           t1)))))
 ;; Runs zero-caps strict compiles of exp.{bech32,argon2,noise,age}, standards vectors with SHA-256 parity across all modes + AArch64, and hostile bombs + mutation fuzzing.
 (def run-cryptoproto ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((want-marker "ALL_TESTS_PASSED 232 checks DIGEST=b7ef70f718c1cba703501756a0078cbad44291d6006ae51decc0244bd0d166fa"))
+  (let ((want-marker "ALL_TESTS_PASSED 246 checks DIGEST=0c129c3c39109964b581a9c67b84687371d346b981dc2081deafd4916d5fbdb5"))
     (->> tally
       (run-marker-check repo-dir "exp.bech32 compiles with --caps none --strict-types -O2"
         (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/bech32.aln"
