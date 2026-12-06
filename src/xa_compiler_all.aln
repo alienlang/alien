@@ -94765,41 +94765,90 @@ nE U2 ^ !nE0 xA8w
             nil))
         (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)))))
 
-;; Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
-;; consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
-;; multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
-;; always preserves `'var` invariants after parameter substitution).
+;; Whitelist of non-reentrant, non-allocating leaf runtime routines that only read or write foreign/ffi
+;; memory and never capture continuations, inspect caller frames, mutate the sandbox TLS slot or invoke
+;; closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
+;; leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
+(def xa-air-opt-h-inline-leaf-rt-p (rt-name)
+  (if (not (stringp rt-name))
+    nil
+    (or (equal rt-name "rt_ffi_find_json_special") (equal rt-name "rt_ffi_skip_json_ws")
+        (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_copy_at")
+        (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
+        (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
+        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64"))))
+
+;; True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+;; `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+(def xa-air-opt-h-inline-call-rt-ok-p (ins valtbl data-kinds args attrs facts dsts)
+  (and (pairp args)
+       (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (xa-air-opt-h-inline-leaf-rt-p (str (xa-air-v-op-arg1 (car args))))
+       (not (xa-air-v-has-attr-p attrs "ret-guard"))
+       (not (xa-air-v-has-attr-p attrs "handler"))
+       (not (xa-air-v-has-attr-p attrs "noinline"))
+       (let ((ca (xa-air-v-get-attr attrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+       (not (xa-air-v-has-attr-p attrs "caps"))
+       (not (xa-air-v-has-attr-p attrs "safepoint"))
+       (not (xa-air-v-has-fact-p facts "unique"))
+       (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
+       (xa-air-opt-h-inline-data-ok-p args data-kinds)))
+
+;; Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
+;; only in multi-block DAG callees), `call.rt` to a whitelisted leaf runtime and the canonical
+;; `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
+;; small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
+;; existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
 (def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (info (xa-air-op-info op)))
     (if (null info)
       nil
-      (let ((flags (xa-air-v-op-flags info)))
+      (let* ((flags (xa-air-v-op-flags info))
+             (attrs (xa-air-inst-attrs ins))
+             (facts (xa-air-inst-facts ins))
+             (args (xa-air-inst-args ins))
+             (dsts (xa-air-inst-dsts ins)))
         (cond
+          ((equal opstr "call.rt")
+           (xa-air-opt-h-inline-call-rt-ok-p ins valtbl data-kinds args attrs facts dsts))
           ((xa-air-v-any-call-op-p opstr) nil)
           ((equal opstr "h.refine")
-           (let* ((args (xa-air-inst-args ins))
-                  (a0 (if (pairp args) (car args) nil))
+           (let* ((a0 (if (pairp args) (car args) nil))
                   (ty0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'var))
                          (xa-air-v-op-type a0 valtbl) nil)))
              (and allow-refine-p
                   (not (null ty0))
                   (equal (str ty0) "val")
-                  (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
-                  (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl)))))
+                  (not (xa-air-v-has-fact-p facts "unique"))
+                  (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl)))))
           ((or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit")
                (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")
                (equal opstr "h.clo.new")
                (equal opstr "h.case")
                (equal opstr "l.alloca") (equal opstr "l.clo.self")
-               (equal opstr "l.sys") (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+               (equal opstr "l.sys") (equal opstr "l.tc.store"))
            nil)
+          ;; Canonical read-only TLS mode probe emitted inline by `xa-air-l-emit-ffi-scalar`.
+          ((equal opstr "l.tc.load")
+           (and (pairp args) (pairp (cdr args)) (null (cddr args))
+                (eq (xa-air-v-op-tag (car args)) 'imm-type)
+                (equal (xa-air-v-op-arg1 (car args)) "i64")
+                (eq (xa-air-v-op-tag (cadr args)) 'imm-sym)
+                (equal (xa-air-v-op-arg1 (cadr args)) "sandbox")
+                (not (xa-air-v-has-fact-p facts "unique"))
+                (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))))
+          ((equal opstr "l.i64.to.ptr")
+           (let ((ca (xa-air-v-get-attr attrs "cap")))
+             (and (not (null ca)) (equal (str (cdr ca)) "ffi")
+                  (not (xa-air-v-has-fact-p facts "unique"))
+                  (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl)))))
           ((not (fx= (fxand flags 1510) 0)) nil)
           ((xa-air-v-is-consuming-p ins) nil)
-          ((xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique") nil)
-          ((xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl) nil)
-          ((not (xa-air-opt-h-inline-data-ok-p (xa-air-inst-args ins) data-kinds)) nil)
+          ((xa-air-v-has-fact-p facts "unique") nil)
+          ((xa-air-opt-h-inline-dsts-unique-p dsts valtbl) nil)
+          ((not (xa-air-opt-h-inline-data-ok-p args data-kinds)) nil)
           (t t))))))
 
 ;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
@@ -94914,8 +94963,11 @@ nE U2 ^ !nE0 xA8w
 
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 ;; `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-;; per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
+;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
+;; and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
+;; `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
+;; cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
+;; ceiling (pure) or 28-block, 160-instruction ceiling (impure).
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
   (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
     nil
@@ -94924,20 +94976,24 @@ nE U2 ^ !nE0 xA8w
            (valtbl (xa-air-fn-valtbl fn))
            (nrets (xa-list-len (xa-air-fn-rets fn)))
            (pure-p (equal (xa-air-fn-caps fn) 0))
-           (max-insts (if pure-p (if (fx> nrets 1) 64 320) 35)))
+           (max-insts
+             (cond
+               (pure-p (if (fx> nrets 1) 64 320))
+               ((fx> nrets 1) 160)
+               (t 180))))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0))
                 (insts (xa-air-blk-insts blk0))
                 (term (xa-air-blk-term blk0)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
-                (fx<= (vec-len insts) 20)
+                (fx<= (vec-len insts) (if pure-p 20 40))
                 (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil)
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (or (and pure-p (fx<= nb (if (fx> nrets 1) 12 48))) (fx<= nb 6)))
+              (if pure-p (fx<= nb (if (fx> nrets 1) 12 48)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -98196,6 +98252,70 @@ nE U2 ^ !nE0 xA8w
     acc
     (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
+;; True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+;; `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+;; classified by their underlying expression key so complementary branch facts stay consistent.
+(def xa-air-opt-gvn-key-mem-p ((key str))
+  (if (not (stringp key))
+    nil
+    (let* ((n (len key))
+           (off (if (and (fx> n 0) (fx= (char-code-at key 0) 63)) 1 0)))
+      (and (fx>= n (fx+ off 7))
+           (fx= (char-code-at key off) 108)
+           (fx= (char-code-at key (fx+ off 1)) 46)
+           (or (and (fx= (char-code-at key (fx+ off 2)) 108)
+                    (fx= (char-code-at key (fx+ off 3)) 111)
+                    (fx= (char-code-at key (fx+ off 4)) 97)
+                    (fx= (char-code-at key (fx+ off 5)) 100)
+                    (let ((c6 (char-code-at key (fx+ off 6))))
+                      (or (fx= c6 58)
+                          (and (fx= c6 120)
+                               (fx>= n (fx+ off 8))
+                               (fx= (char-code-at key (fx+ off 7)) 58)))))
+               (and (fx>= n (fx+ off 10))
+                    (fx= (char-code-at key (fx+ off 2)) 116)
+                    (fx= (char-code-at key (fx+ off 3)) 99)
+                    (fx= (char-code-at key (fx+ off 4)) 46)
+                    (fx= (char-code-at key (fx+ off 5)) 108)
+                    (fx= (char-code-at key (fx+ off 6)) 111)
+                    (fx= (char-code-at key (fx+ off 7)) 97)
+                    (fx= (char-code-at key (fx+ off 8)) 100)
+                    (fx= (char-code-at key (fx+ off 9)) 58)))))))
+
+;; True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+;; AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+;; are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+;; dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+(def xa-air-opt-gvn-entry-safe-across-call-p (ent)
+  (and (pairp ent) (pairp (cdr ent))
+       (let ((ty (nth 1 ent)))
+         (or (equal ty "val") (equal ty "b1")))))
+
+;; Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+;; whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+;; are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+(def xa-air-opt-gvn-filter-keys (keys src acc)
+  (if (null keys)
+    acc
+    (let* ((k (car keys))
+           (h (xa-sb-get k src))
+           (ent (if (null h) nil (cdr h)))
+           (keep (and (not (null ent))
+                      (not (xa-air-opt-gvn-key-mem-p k))
+                      (xa-air-opt-gvn-entry-safe-across-call-p ent))))
+      (xa-air-opt-gvn-filter-keys (cdr keys) src
+        (if keep (xa-air-opt-pmap-put acc k ent) acc)))))
+
+;; Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+;; (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+(def xa-air-opt-gvn-filter-pure (pm)
+  (let ((m (vec-ref pm 0)))
+    (if (fx= (map-len m) 0)
+      pm
+      (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty)))))
+
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
 (def xa-air-opt-gvn-sandbox-key (args attrs)
@@ -98245,8 +98365,8 @@ nE U2 ^ !nE0 xA8w
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
         (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
-                       (xa-air-opt-pmap-empty)
-                       av))
+                      (xa-air-opt-gvn-filter-pure av)
+                      av))
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))
@@ -102091,6 +102211,49 @@ nE U2 ^ !nE0 xA8w
     (and fn (fx= (xa-air-opt-st-count-op fn "call") calls)
          (or (fx= calls 1) (car (xa-air-verify-mod (cdr r)))))))
 
+;; Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+;; into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+(def- xa-air-opt-st-ffi-cap-isolated-p ()
+  (let* ((src (cat "(air-module t (attrs)
+"
+                   "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))
+"
+                   "      (ret r)))
+"
+                   "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r)))
+"
+                   "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r))))
+"))
+         (p (xa-air-parse-str src))
+         (m (if (xa-air-err-p p) nil (xa-air-opt-h-inline-mod (cdr p))))
+         (fp (if (null m) nil (xa-air-opt-st-find-fn m "pure_caller")))
+         (ff (if (null m) nil (xa-air-opt-st-find-fn m "ffi_caller"))))
+    (and fp ff (fx= (xa-air-opt-st-count-op fp "call") 1)
+         (fx= (xa-air-opt-st-count-op ff "call") 0)
+         (fx= (xa-air-opt-st-count-op ff "call.rt") 1))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -102098,6 +102261,19 @@ nE U2 ^ !nE0 xA8w
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "" 1) "ffi-guards-clean-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.ge" "" 1) "ffi-guards-nonnegative")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_sandbox_tick))" 2) "ffi-guard-call-diamond")
+        ;; Pure `b1` predicates (`l.gt x 0`) survive whitelisted calls; raw `i64` `l.tc.load:sandbox` is
+        ;; deliberately cleared across call barriers to uphold AIR MIR rule R1 (loads=2).
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_ffi_find_json_special) x x x)" 2) "ffi-guard-leaf-rt-call-diamond")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.load:var:0:i64:p") "gvn-mem-l-load")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.loadx:var:0:i64:p") "gvn-mem-l-loadx")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.tc.load:sandbox") "gvn-mem-tc-load")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.gt:i0:wp")) "gvn-pure-l-gt")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.and:7:wp")) "gvn-pure-l-and")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.load.imm:data:0:val:cst")) "gvn-pure-l-load-imm")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-cap-isolated-p) "ffi-inline-cap-isolated")
+        (xa-air-opt-st-check (xa-air-opt-h-inline-leaf-rt-p "rt_ffi_find_json_special") "h-inline-leaf-rt-ffi")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_sandbox_tick")) "h-inline-leaf-rt-not-tick")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_b_char_code_at")) "h-inline-leaf-rt-not-non-ffi")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 2) "ffi-guard-store-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2)
           "ffi-guard-tc-store-diamond")
