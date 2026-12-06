@@ -1655,6 +1655,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_rt_w1_sys.aln",
     "src/xa_air_rt_w1_fd.aln",
     "src/xa_air_rt_w2_sb.aln",
+    "src/xa_air_rt_w2_sb_iso.aln",
     "src/xa_air_rt_w2_par.aln",
     "src/xa_air_rt_w2_par_lock.aln",
     "src/xa_air_rt_w2_par_pool.aln",

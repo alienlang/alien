@@ -57,9 +57,13 @@
  *       graph-safe AdamW (PyTorch foreach order) + clip_grad_norm + optional bf16 shadow copy
  *   XFORM_CAST src dst n | XFORM_ZERO dst n | XFORM_ARGMAX logits ids N V ids_ld pos_ptr wr_off
  *   XFORM_GEMM A B C batch M N K ta tb lda ldb ldc sA sB sC alpha beta
- *       row-major strided-batched cuBLAS with offsets, alpha/beta and bf16 -> f32 outputs
+ *       row-major GEMM with offsets, strides and alpha/beta: matching f32/f16/bf16 or bf16 -> f32
+ *   CUDA_BF16_GEMV x w y M N K             packed x[M,K] @ w[N,K]^T, M <= 8
+ *       Single-row PTX, or shared cuBLAS for multiple rows when available.
+ *   CUDA_RMS_NORM_RESIDUAL x r rbias w xsum y inv_rms M D eps   alias of XFORM_RESIDUAL_RMSNORM_FWD
+ *   CUDA_BF16_GATE_UP_SWIGLU gate up y M F ld_in                alias of XFORM_SWIGLU_FWD
  *
- * RT_CUDA_XFORM_PTX below is generated from the CUDA C reference source kept in the
+ * Except for the hand-written fast kernel, RT_CUDA_XFORM_PTX is generated from the CUDA C reference in the
  * `#if 0` block (nvcc 12.8 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0; verified with
  * ptxas -arch=sm_80 -v and -arch=sm_90 -v: 0 bytes spill stores/loads for every entry).
  * ------------------------------------------------------------------------- */
@@ -1271,6 +1275,8 @@ static __device__ __forceinline__ float __xf_atomicAdd(float *p, float v) {
 #define __shfl_xor_sync __xf_shfl_xor_sync
 #define atomicAdd __xf_atomicAdd
 */
+
+#include "rt_cuda_bf16_gemv.h"
 
 static const char RT_CUDA_XFORM_PTX[] =
     ".version 7.0\n"
@@ -17451,7 +17457,31 @@ static const char RT_CUDA_XFORM_PTX[] =
     ");\n"
     "}\n"
     "  ret;\n"
-    "}\n";
+    "}\n"
+    XF_FAST_PTX;
+
+#undef XF_FAST_PTX
+#undef XF_FAST_SWI_PTX
+#undef XF_SWI_ELEM
+#undef XF_FAST_NORM_PTX
+#undef XF_NORM_UNROLL8
+#undef XF_NORM_UNROLL4
+#undef XF_NORM_MUL
+#undef XF_NORM_SQ
+#undef XF_FAST_VEC
+#undef XF_FAST_PACK
+#undef XF_FAST_BF_UNPACK_ALL
+#undef XF_FAST_BF_UNPACK
+#undef XF_FAST_MMA_PTX
+#undef XF_MMA_VEC_LOOP
+#undef XF_MMA_LDMATRIX
+#undef XF_MMA_STAGE
+#undef XF_GEMV_MMA_STORE
+#undef XF_MMA_DOT
+#undef XF_FAST_GEMV_PTX
+#undef XF_GEMV_FMA
+#undef XF_FAST_WARP_SUM
+#undef XF_FAST_SHFL_ADD
 
 /* -------------------------------------------------------------------------
  * Module loading
@@ -17481,6 +17511,7 @@ enum {
     XF_FN_ATTN_FWD,
     XF_FN_ATTN_BWD_DQ,
     XF_FN_ATTN_BWD_DKDV,
+    XF_FN_FAST,
     XF_FN_COUNT
 };
 
@@ -17490,7 +17521,7 @@ static const char *const RT_XF_FN_NAMES[XF_FN_COUNT] = {
     "alien_xf_swiglu_bwd",  "alien_xf_rope",        "alien_xf_kv_append",   "alien_xf_decode_attn",
     "alien_xf_embed_fwd",   "alien_xf_embed_bwd",   "alien_xf_pos_advance", "alien_xf_opt_begin",
     "alien_xf_grad_sumsq",  "alien_xf_adamw",       "alien_xf_cast",        "alien_xf_argmax",
-    "alien_xf_attn_fwd",    "alien_xf_attn_bwd_dq", "alien_xf_attn_bwd_dkdv",
+    "alien_xf_attn_fwd",    "alien_xf_attn_bwd_dq", "alien_xf_attn_bwd_dkdv", "alien_xf_fast",
 };
 
 typedef char rt_xf_fn_table_fits[(XF_FN_COUNT <= RT_XFORM_MAX_FNS) ? 1 : -1];
@@ -17505,10 +17536,23 @@ typedef char rt_xf_fn_table_fits[(XF_FN_COUNT <= RT_XFORM_MAX_FNS) ? 1 : -1];
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, __VA_ARGS__);      \
     } while (0)
 
+/* Only permanent module/JIT incompatibilities suppress future load attempts. */
+static bool rt_xf_ptx_permanently_unavailable(CUresult r) {
+    enum { NO_BINARY_FOR_GPU = 209, INVALID_PTX = 218, JIT_NOT_FOUND = 221,
+           UNSUPPORTED_PTX_VERSION = 222, JIT_DISABLED = 223 };
+    return r == NO_BINARY_FOR_GPU || r == INVALID_PTX || r == JIT_NOT_FOUND ||
+           r == UNSUPPORTED_PTX_VERSION || r == JIT_DISABLED;
+}
+
 static bool rt_cuda_ensure_xform_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.xform_mod) return true;
     if (!st->is_cuda || !st->cu.loaded) {
         XF_ERR("ERR_NO_CUDA", "CUDA not initialized");
+        return false;
+    }
+    /* This field is otherwise zero before loading and positive after loading. */
+    if (st->cu.xform_sm_count < 0) {
+        XF_ERR("ERR_CUDA", "XFORM PTX unavailable (cached CUDA error %d)", -st->cu.xform_sm_count);
         return false;
     }
     if (st->cu.is_capturing) {
@@ -17519,6 +17563,7 @@ static bool rt_cuda_ensure_xform_mod(RtState *st, char *errcode, char *errbuf, s
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_XFORM_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) {
+        if (rt_xf_ptx_permanently_unavailable(r)) st->cu.xform_sm_count = -r;
         XF_ERR("ERR_CUDA", "cuModuleLoadDataEx(xform) failed: %d", r);
         return false;
     }
@@ -17552,7 +17597,8 @@ typedef struct {
     RtDtype dt;
 } XfArg;
 
-enum { XF_F32 = 1, XF_BF16 = 2, XF_I32 = 4, XF_I64 = 8, XF_FLOAT = XF_F32 | XF_BF16, XF_IDX = XF_I32 | XF_I64 };
+enum { XF_F32 = 1, XF_BF16 = 2, XF_I32 = 4, XF_I64 = 8, XF_F16 = 16,
+       XF_FLOAT = XF_F32 | XF_BF16, XF_IDX = XF_I32 | XF_I64 };
 
 static bool rt_xf_arg(RtState *st, const char *tok, XfArg *a, char *errcode, char *errbuf, size_t errsz) {
     memset(a, 0, sizeof(*a));
@@ -17593,6 +17639,7 @@ static int rt_xf_dtmask(RtDtype dt) {
     switch (dt) {
         case DT_F32: return XF_F32;
         case DT_BF16: return XF_BF16;
+        case DT_F16: return XF_F16;
         case DT_I32: return XF_I32;
         case DT_I64: return XF_I64;
         default: return 0;
@@ -17712,6 +17759,32 @@ static bool rt_xf_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
     return true;
 }
 
+/* Launch a warmed, scratch-free fast kernel on the currently selected stream. */
+static bool rt_xf_fast(RtState *st, CUdeviceptr p0, CUdeviceptr p1, CUdeviceptr p2, CUdeviceptr p3, CUdeviceptr p4,
+                       unsigned a, unsigned b, unsigned c, float eps, float scale, unsigned mode,
+                       unsigned gx, unsigned gy, unsigned bx, const char *name,
+                       char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+    void *params[] = {&p0, &p1, &p2, &p3, &p4, &a, &b, &c, &eps, &scale, &mode};
+    return rt_xf_launch(st, XF_FN_FAST, gx, gy, bx, 1u, 0u, params, name, errcode, errbuf, errsz);
+}
+
+/* CUDA_BF16_GEMV x w y M N K, with packed weights [N,K] and FP32 accumulation. */
+static bool rt_xf_bf16_gemv(RtState *st, const XfArg *a, unsigned m, unsigned n, unsigned k,
+                             char *errcode, char *errbuf, size_t errsz) {
+    CUdeviceptr align = a[0].ptr | a[1].ptr;
+    unsigned mode = XF_FAST_GEMV_SCALAR, cols = 4u, gy = m;
+    if (m > 1u && k % 16u == 0 && (align & 3u) == 0) {
+        mode = k % 32u == 0 && (align & 15u) == 0 ? XF_FAST_GEMV_MMA_VEC : XF_FAST_GEMV_MMA;
+        cols = 16u;
+        gy = 1u;
+    } else if (k % 8u == 0 && (align & 15u) == 0) {
+        mode = XF_FAST_GEMV_VEC;
+    }
+    return rt_xf_fast(st, a[0].ptr, a[1].ptr, a[2].ptr, 0, 0, n, k, m, 0.0f, 0.0f, mode,
+                       (n + cols - 1u) / cols, gy, 128u, "CUDA_BF16_GEMV", errcode, errbuf, errsz);
+}
+
 static bool rt_xf_memset0(RtState *st, const XfArg *a, int64_t n, char *errcode, char *errbuf, size_t errsz) {
     if (!a->present || n <= 0) return true;
     size_t es = rt_dtype_size(a->dt);
@@ -17775,7 +17848,8 @@ static bool rt_xf_norm_geom(int D, int M, unsigned *tpr, unsigned *rpb) {
  * Kernel wrappers (each returns false with errcode/errbuf filled on error)
  * ------------------------------------------------------------------------- */
 
-/* kind: 0 = RMSNORM_FWD, 1 = RESIDUAL_RMSNORM_FWD, 2 = LAYERNORM_FWD */
+/* kind: 0 = RMSNORM_FWD, 1 = RESIDUAL_RMSNORM_FWD, 2 = LAYERNORM_FWD.
+ * CUDA_RMS_NORM_RESIDUAL is an alias of kind 1 (pass x for xsum to update in place). */
 static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
                            char *errcode, char *errbuf, size_t errsz) {
     int np = kind == 0 ? 4 : 7; /* pointer args */
@@ -17821,6 +17895,16 @@ static bool rt_xf_norm_fwd(RtState *st, int kind, char **toks, int ntoks,
             if (!rt_xf_check_exact_alias("XFORM_NORM_FWD", args[i], sizes[i], args[j], sizes[j],
                                          i < 7 && j < 2, errcode, errbuf, errsz)) return false;
         }
+    }
+    unsigned pack = x.dt == DT_BF16 ? 8u : 4u;
+    unsigned width = (unsigned)D / pack;
+    if (kind == 1 && r.present && !rb.present && w.present && !inv.present && r.dt == x.dt &&
+        w.dt == x.dt && y.dt == x.dt && (!xs.present || xs.dt == x.dt) && (unsigned)D % pack == 0 &&
+        width <= 1024u && ((x.ptr | r.ptr | w.ptr | y.ptr | rt_xf_p(&xs)) & 15u) == 0) {
+        unsigned mode = x.dt == DT_BF16 ? XF_FAST_NORM_BF16 : XF_FAST_NORM_F32;
+        return rt_xf_fast(st, x.ptr, r.ptr, w.ptr, y.ptr, rt_xf_p(&xs), width, 0, 0,
+                           (float)eps, 1.0f / (float)D, mode, (unsigned)M, 1u, (width + 31u) & ~31u,
+                           "CUDA_RMS_NORM_RESIDUAL", errcode, errbuf, errsz);
     }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&x, 0) | rt_xf_bit(&r, 1) | rt_xf_bit(&rb, 2) | rt_xf_bit(&w, 3) | rt_xf_bit(&b, 4) |
@@ -18126,6 +18210,14 @@ static bool rt_xf_swiglu_fwd(RtState *st, char **toks, int ntoks, char *errcode,
             XF_ERR("ERR_INVALID_ARG", "XFORM_SWIGLU_FWD: y overlaps %s with a different layout", i ? "up" : "gate");
             return false;
         }
+    }
+    unsigned tiles = ((unsigned)F + 1023u) / 1024u;
+    uint64_t grid = (uint64_t)M * tiles;
+    if (A[0].dt == DT_BF16 && A[1].dt == DT_BF16 && A[2].dt == DT_BF16 &&
+        (F | ld) % 8 == 0 && ((A[0].ptr | A[1].ptr | A[2].ptr) & 15u) == 0 && grid <= INT_MAX) {
+        return rt_xf_fast(st, A[0].ptr, A[1].ptr, A[2].ptr, 0, 0, (unsigned)F / 8u, (unsigned)ld / 8u, tiles,
+                           0.0f, 0.0f, XF_FAST_SWIGLU, (unsigned)grid, 1u, 128u,
+                           "CUDA_BF16_GATE_UP_SWIGLU", errcode, errbuf, errsz);
     }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1) | rt_xf_bit(&A[2], 2);
@@ -18812,9 +18904,69 @@ static bool rt_xf_batch_extent(int64_t batch, int64_t stride, int64_t one, int64
     return true;
 }
 
+/* View metadata for the packed GEMM entry point. The parent slot owns storage. */
+static RtSlot rt_xf_gemm_slot(const XfArg *arg) {
+    return (RtSlot){.dtype = arg->dt, .numel = arg->avail, .is_cuda = true, .dev_ptr = arg->ptr,
+                    .nbytes = (size_t)arg->avail * rt_dtype_size(arg->dt)};
+}
+
+/* Use the existing XFORM math policy (no TF32, fast BF16 heuristics) for both cuBLAS paths. */
+static bool rt_xf_cublas_default_math(RtState *st) {
+    return st->cublas.cublasSetMathMode &&
+           st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS;
+}
+
+static bool rt_xf_cublas_restore_math(RtState *st, bool changed,
+                                      char *errcode, char *errbuf, size_t errsz) {
+    if (!changed || st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_PEDANTIC_MATH) == CUBLAS_STATUS_SUCCESS)
+        return true;
+    /* The session-wide handle state is no longer trustworthy, even under capture. */
+    st->poisoned = true;
+    rt_cgraph_mark_failed(st);
+    XF_ERR("ERR_CUDA", "failed to restore CUBLAS_PEDANTIC_MATH after XFORM GEMM");
+    return false;
+}
+
+static bool rt_xf_gemm_packed(RtState *st, const XfArg *a, int64_t m, int64_t n, int64_t k, bool ta, bool tb,
+                              char *errcode, char *errbuf, size_t errsz) {
+    RtSlot x = rt_xf_gemm_slot(&a[0]), w = rt_xf_gemm_slot(&a[1]), y = rt_xf_gemm_slot(&a[2]);
+    bool changed = rt_xf_cublas_default_math(st);
+    bool ok = rt_cublas_gemm(st, &x, &w, &y, m, n, k, ta, tb, errbuf, errsz);
+    if (!rt_xf_cublas_restore_math(st, changed, errcode, errbuf, errsz)) return false;
+    if (!ok) {
+        if (errcode) snprintf(errcode, 64, "%s", "ERR_CUDA");
+        rt_cgraph_mark_failed(st);
+    }
+    return ok;
+}
+
+static bool rt_xf_gemv_verb(RtState *st, char **toks, int ntoks,
+                            char *errcode, char *errbuf, size_t errsz) {
+    if (ntoks != 9) {
+        XF_ERR("ERR_PARSE", "CUDA_BF16_GEMV expects x w y M N K");
+        return false;
+    }
+    XF_PARSE_ARGS(3)
+    int m = 0, n = 0, k = 0;
+    if (!rt_xf_int(toks[6], 1, 8, &m) || !rt_xf_int(toks[7], 1, INT_MAX, &n) ||
+        !rt_xf_int(toks[8], 1, INT_MAX, &k)) {
+        XF_ERR("ERR_PARSE", "CUDA_BF16_GEMV: bad M/N/K");
+        return false;
+    }
+    int64_t nx = (int64_t)m * k, nw = (int64_t)n * k, ny = (int64_t)m * n;
+    if (!rt_xf_need(&A[0], true, XF_BF16, nx, "x", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[1], true, XF_BF16, nw, "w", errcode, errbuf, errsz) ||
+        !rt_xf_need(&A[2], true, XF_BF16, ny, "y", errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("CUDA_BF16_GEMV", &A[2], ny, &A[0], nx, false, errcode, errbuf, errsz) ||
+        !rt_xf_check_exact_alias("CUDA_BF16_GEMV", &A[2], ny, &A[1], nw, false, errcode, errbuf, errsz)) return false;
+    if (m > 1 && st->cublas.loaded)
+        return rt_xf_gemm_packed(st, A, m, n, k, false, true, errcode, errbuf, errsz);
+    return rt_xf_bf16_gemv(st, A, (unsigned)m, (unsigned)n, (unsigned)k, errcode, errbuf, errsz);
+}
+
 /* XFORM_GEMM A B C batch M N K ta tb lda ldb ldc sA sB sC alpha beta
  * Row-major C[z] = alpha * op(A[z]) @ op(B[z]) + beta * C[z]; ld/stride -1 = packed default.
- * Dtypes: f32 x f32 -> f32 (CUBLAS_DEFAULT_MATH: never TF32 for f32 data) | bf16 x bf16 -> bf16 or f32. */
+ * Dtypes: f32 or f16 matching, or bf16 inputs with bf16/f32 output. */
 static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
     if (ntoks != 3 + 17) {
         XF_ERR("ERR_PARSE", "XFORM_GEMM expects 17 args");
@@ -18857,31 +19009,36 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         XF_ERR("ERR_INVALID_ARG", "XFORM_GEMM: bad batch strides");
         return false;
     }
-    int fl = XF_F32 | XF_BF16;
+    int fl = XF_F32 | XF_BF16 | XF_F16;
     if (!rt_xf_need(&A[0], true, fl, eA, "A", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[1], true, fl, eB, "B", errcode, errbuf, errsz) ||
         !rt_xf_need(&A[2], true, fl, eC, "C", errcode, errbuf, errsz))
         return false;
     RtDtype dab = A[0].dt, dc = A[2].dt;
-    if (A[1].dt != dab || (dab == DT_F32 && dc != DT_F32)) {
-        XF_ERR("ERR_DTYPE", "XFORM_GEMM: dtype combo must be f32xf32->f32 or bf16xbf16->{bf16,f32}");
+    if (A[1].dt != dab || (dc != dab && !(dab == DT_BF16 && dc == DT_F32))) {
+        XF_ERR("ERR_DTYPE", "XFORM_GEMM: requires matching f32/f16/bf16 or bf16xbf16->f32");
         return false;
     }
     if (!rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[0], eA, false, errcode, errbuf, errsz) ||
         !rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[1], eB, false, errcode, errbuf, errsz)) return false;
+    bool packed = batch == 1 && lda == ac && ldb == bc && ldc == N && alpha == 1.0 && beta == 0.0;
+    bool bf16_decode = M <= 8 && !ta && tb && dab == DT_BF16 && dc == DT_BF16;
+    /* cuBLAS wins on measured multi-row decode shapes. Also keep the library
+     * path if this device cannot load the PTX or a cold graph is capturing. */
+    if (packed && bf16_decode && M == 1 && rt_cuda_ensure_xform_mod(st, NULL, NULL, 0)) {
+        return rt_xf_bf16_gemv(st, A, (unsigned)M, (unsigned)N, (unsigned)K, errcode, errbuf, errsz);
+    }
     if (!st->cublas.loaded) {
         XF_ERR("ERR_NO_CUBLAS", "cuBLAS not initialized");
         return false;
     }
+    if (packed && dab == dc && (M > 8 || bf16_decode))
+        return rt_xf_gemm_packed(st, A, M, N, K, ta, tb, errcode, errbuf, errsz);
     /* Row-major -> column-major: C^T = op(B)^T op(A)^T */
     cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N, opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
     int m = (int)N, n = (int)M, k = (int)K;
     cublasStatus_t status;
-    /* PyTorch's allow_tf32=False configuration: CUBLAS_DEFAULT_MATH never lowers f32 data to TF32
-     * (it only picks algorithms with >= the requested mantissa bits) but, unlike the session-wide
-     * PEDANTIC mode, keeps the fast split-K / tensor-core bf16 heuristics. Restored after the call. */
-    bool mm = st->cublas.cublasSetMathMode &&
-              st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS;
+    bool mm = rt_xf_cublas_default_math(st);
     float fa = (float)alpha, fb = (float)beta;
     if (dab == DT_F32) {
         const float *pA = (const float *)(uintptr_t)A[0].ptr, *pB = (const float *)(uintptr_t)A[1].ptr;
@@ -18895,7 +19052,8 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         else
             status = (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
     } else {
-        cudaDataType_t tab = CUDA_R_16BF, tc = dc == DT_F32 ? CUDA_R_32F : CUDA_R_16BF;
+        cudaDataType_t tab = dab == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
+        cudaDataType_t tc = dc == DT_F32 ? CUDA_R_32F : tab;
         const void *pA = (const void *)(uintptr_t)A[0].ptr, *pB = (const void *)(uintptr_t)A[1].ptr;
         void *pC = (void *)(uintptr_t)A[2].ptr;
         if (batch == 1 && st->cublas.cublasGemmEx)
@@ -18910,13 +19068,7 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         else
             status = (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
     }
-    if (mm && st->cublas.cublasSetMathMode(st->cublas.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
-        /* The session-wide handle state is no longer trustworthy, even under capture. */
-        st->poisoned = true;
-        rt_cgraph_mark_failed(st);
-        XF_ERR("ERR_CUDA", "XFORM_GEMM: failed to restore CUBLAS_PEDANTIC_MATH");
-        return false;
-    }
+    if (!rt_xf_cublas_restore_math(st, mm, errcode, errbuf, errsz)) return false;
     if (status != CUBLAS_STATUS_SUCCESS) {
         rt_cgraph_mark_failed(st);
         XF_ERR("ERR_CUDA", "XFORM_GEMM cuBLAS failed: status=%d", (int)status);
@@ -18932,11 +19084,16 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
 static int rt_cuda_xform_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t payload_sz,
                                       char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "XFORM_", 6) != 0) return 0;
+    const char *v;
+    if (strncmp(verb, "XFORM_", 6) == 0) v = verb + 6;
+    else if (strcmp(verb, "CUDA_BF16_GEMV") == 0) v = "BF16_GEMV";
+    else if (strcmp(verb, "CUDA_RMS_NORM_RESIDUAL") == 0) v = "RESIDUAL_RMSNORM_FWD";
+    else if (strcmp(verb, "CUDA_BF16_GATE_UP_SWIGLU") == 0) v = "SWIGLU_FWD";
+    else return 0;
     if (payload && payload_sz > 0) payload[0] = '\0';
-    const char *v = verb + 6;
     bool ok;
-    if (strcmp(v, "RMSNORM_FWD") == 0) ok = rt_xf_norm_fwd(st, 0, toks, ntoks, errcode, errbuf, errsz);
+    if (strcmp(v, "BF16_GEMV") == 0) ok = rt_xf_gemv_verb(st, toks, ntoks, errcode, errbuf, errsz);
+    else if (strcmp(v, "RMSNORM_FWD") == 0) ok = rt_xf_norm_fwd(st, 0, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "RESIDUAL_RMSNORM_FWD") == 0) ok = rt_xf_norm_fwd(st, 1, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "LAYERNORM_FWD") == 0) ok = rt_xf_norm_fwd(st, 2, toks, ntoks, errcode, errbuf, errsz);
     else if (strcmp(v, "RMSNORM_BWD") == 0) ok = rt_xf_rmsnorm_bwd(st, toks, ntoks, errcode, errbuf, errsz);
