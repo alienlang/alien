@@ -7019,7 +7019,7 @@ fn xa_air_rt_w2p_pool_part_17() -> Val {
                 ],
                 vec![sym("portable")]
             ],
-            vec![sym("call-void"), "rt_w2p_fut_drain_dead", vec![sym("tc-load"), sym("base")]],
+            vec![sym("call-void"), "rt_w2p_fut_gc_pressure"],
             vec![
                 sym("let*"),
                 vec![
@@ -7312,10 +7312,88 @@ fn xa_air_rt_w2p_pool_part_17() -> Val {
     ]
 }
 
-/// Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_can_cache .. rt_w2p_fut_cache_and_free (2 routines).
+/// Part 18 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_fut_gc_pressure .. rt_w2p_fut_cache_and_free (4 routines).
 // local
 fn xa_air_rt_w2p_pool_part_18() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_w2p_fut_gc_pressure",
+            None,
+            sym("->"),
+            None,
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("tab"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 69720]],
+                            0
+                        ]
+                    ],
+                    vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("tab"), 0], vec![sym("ret")]],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("flen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 8]],
+                        vec![sym("fhd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tab")], 24]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("sb"), 1],
+                            vec![sym("!="), sym("sb"), 2],
+                            vec![sym(">="), sym("flen"), 64],
+                            vec![sym(">="), sym("flen"), vec![sym("shl"), vec![sym("shr"), sym("fhd"), 32], 1]]
+                        ],
+                        vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                    ]
+                ]
+            ],
+            vec![sym("call-void"), "rt_w2p_fut_drain_dead", vec![sym("tc-load"), sym("base")]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2p_hold_gc_pressure",
+            None,
+            sym("->"),
+            None,
+            vec![
+                sym("let"),
+                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("sb"), 1], vec![sym("!="), sym("sb"), 2]],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("stats"),
+                                sym("ptr"),
+                                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 69704]]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("u>="), vec![sym("load"), sym("i64"), sym("stats"), 0], 134217728],
+                                vec![sym("u>="), vec![sym("load"), sym("i64"), sym("stats"), 8], 256]
+                            ],
+                            vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
+                        ]
+                    ]
+                ]
+            ],
+            vec![sym("tailcall"), "rt_w2p_fut_gc_pressure"]
+        ],
         vec![
             sym("routine"),
             "rt_w2p_fut_can_cache",
