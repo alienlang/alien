@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 2 structs | 2 effectful]
+// [Alien pure view (go) | 114 fns, 2 structs | 3 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -158,7 +158,7 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, random32, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, random32, random32-pair, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, field, fp-small, fp-load, fp-to-bytes, fp-eq, fp-select-limb, scalar-bit, x25519-clamp-scalar, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-d2, ed-d, ed-by, ed-sqrt-minus-one, ed-bx, ed-identity, ed-table-store, ed-table-entry, ed-comb-digits, ed-comb-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import acr_net
 
@@ -210,6 +210,14 @@ func randomUuid() string {
 // !caps: !fs-ro
 func random32() string {
 	return sha256(alCat(randomUuid(), randomUuid(), randomUuid()))
+}
+
+// Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+// random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+// !caps: !fs-ro
+func random32Pair() struct{ Head string; Tail string } {
+	seed := random32()
+	return alCons(hkdfExpandLabelImpl(seed, "alien key share", "", 32), hkdfExpandLabelImpl(seed, "alien hello random", "", 32))
 }
 
 // XOR equal-length byte strings from end to front to produce a forward byte list.
@@ -556,51 +564,10 @@ func word64Add(a Word64, b Word64) Word64 {
 	return makeWord64(u32(alWrap((alWrap((word64Hi(a) + word64Hi(b))) + alShr(lo, 32)))), u32(lo))
 }
 
-// Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
-// local
-func word64Rotr(v Word64, n int64) Word64 {
-	lo := word64Lo(v)
-	hi := word64Hi(v)
-	a := func() any { if (n < 32) { return hi }; return lo }()
-	b := func() any { if (n < 32) { return lo }; return hi }()
-	k := (n & 31)
-	return makeWord64(
-		u32((alShr(a, k) | alWrap(alShl(b, alWrap((32 - k)))))),
-		u32((alShr(b, k) | alWrap(alShl(a, alWrap((32 - k)))))),
-	)
-}
-
-// Shift by the public schedule count, which is always strictly between zero and 32.
-// local
-func word64Shr(v Word64, n int64) Word64 {
-	return makeWord64(
-		alShr(word64Hi(v), n),
-		u32((alShr(word64Lo(v), n) | alWrap(alShl(word64Hi(v), alWrap((32 - n)))))),
-	)
-}
-
-// XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
-// local
-func word64Xor3(a Word64, b Word64, c Word64) Word64 {
-	return makeWord64(
-		((word64Hi(a) ^ word64Hi(b)) ^ word64Hi(c)),
-		((word64Lo(a) ^ word64Lo(b)) ^ word64Lo(c)),
-	)
-}
-
 // Select y or z bitwise with x as the per-lane mask.
 // local
 func choose32(x int64, y int64, z int64) int64 {
 	return (z ^ (x & (y ^ z)))
-}
-
-// Apply SHA-512's choose operation independently to the two lanes.
-// local
-func sha512Ch(x Word64, y Word64, z Word64) Word64 {
-	return makeWord64(
-		choose32(word64Hi(x), word64Hi(y), word64Hi(z)),
-		choose32(word64Lo(x), word64Lo(y), word64Lo(z)),
-	)
 }
 
 // Take the majority of three bits in parallel across a lane.
@@ -609,151 +576,264 @@ func majority32(x int64, y int64, z int64) int64 {
 	return ((x & y) | ((x | y) & z))
 }
 
-// Apply SHA-512's majority operation independently to the two lanes.
-// local
-func sha512Maj(x Word64, y Word64, z Word64) Word64 {
-	return makeWord64(
-		majority32(word64Hi(x), word64Hi(y), word64Hi(z)),
-		majority32(word64Lo(x), word64Lo(y), word64Lo(z)),
-	)
-}
-
-// SHA-512 lowercase sigma0 combines shifts used by the message schedule.
-// local
-func sha512S0(x Word64) Word64 {
-	return word64Xor3(word64Rotr(x, 1), word64Rotr(x, 8), word64Shr(x, 7))
-}
-
-// SHA-512 lowercase sigma1 combines shifts used by the message schedule.
-// local
-func sha512S1(x Word64) Word64 {
-	return word64Xor3(word64Rotr(x, 19), word64Rotr(x, 61), word64Shr(x, 6))
-}
-
-// SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
-// local
-func sha512CapS0(x Word64) Word64 {
-	return word64Xor3(word64Rotr(x, 28), word64Rotr(x, 34), word64Rotr(x, 39))
-}
-
-// SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
-// local
-func sha512CapS1(x Word64) Word64 {
-	return word64Xor3(word64Rotr(x, 14), word64Rotr(x, 18), word64Rotr(x, 41))
-}
-
 // Read a 32-bit word in SHA-512's big-endian wire order.
 // local
 func u32BeAt(s string, i int64) int64 {
 	return (alWrap(alShl(u16BeAt(s, i), 16)) | u16BeAt(s, alWrap((i + 2))))
 }
 
-// Read a full packed word without needing an unsigned integer type.
-// local
-func getU64Be(s string, i int64) Word64 {
-	return makeWord64(u32BeAt(s, i), u32BeAt(s, alWrap((i + 4))))
-}
-
-// SHA-512 round constants.
-// local
-func sha512K() []Word64 /* len=80 */ {
-	return []any{
-		makeWord64(1116352408, 3609767458),
-		makeWord64(1899447441, 602891725),
-		makeWord64(3049323471, 3964484399),
-		makeWord64(3921009573, 2173295548),
-		makeWord64(961987163, 4081628472),
-		makeWord64(1508970993, 3053834265),
-		makeWord64(2453635748, 2937671579),
-		makeWord64(2870763221, 3664609560),
-		makeWord64(3624381080, 2734883394),
-		makeWord64(310598401, 1164996542),
-		makeWord64(607225278, 1323610764),
-		makeWord64(1426881987, 3590304994),
-		makeWord64(1925078388, 4068182383),
-		makeWord64(2162078206, 991336113),
-		makeWord64(2614888103, 633803317),
-		makeWord64(3248222580, 3479774868),
-		makeWord64(3835390401, 2666613458),
-		makeWord64(4022224774, 944711139),
-		makeWord64(264347078, 2341262773),
-		makeWord64(604807628, 2007800933),
-		makeWord64(770255983, 1495990901),
-		makeWord64(1249150122, 1856431235),
-		makeWord64(1555081692, 3175218132),
-		makeWord64(1996064986, 2198950837),
-		makeWord64(2554220882, 3999719339),
-		makeWord64(2821834349, 766784016),
-		makeWord64(2952996808, 2566594879),
-		makeWord64(3210313671, 3203337956),
-		makeWord64(3336571891, 1034457026),
-		makeWord64(3584528711, 2466948901),
-		makeWord64(113926993, 3758326383),
-		makeWord64(338241895, 168717936),
-		makeWord64(666307205, 1188179964),
-		makeWord64(773529912, 1546045734),
-		makeWord64(1294757372, 1522805485),
-		makeWord64(1396182291, 2643833823),
-		makeWord64(1695183700, 2343527390),
-		makeWord64(1986661051, 1014477480),
-		makeWord64(2177026350, 1206759142),
-		makeWord64(2456956037, 344077627),
-		makeWord64(2730485921, 1290863460),
-		makeWord64(2820302411, 3158454273),
-		makeWord64(3259730800, 3505952657),
-		makeWord64(3345764771, 106217008),
-		makeWord64(3516065817, 3606008344),
-		makeWord64(3600352804, 1432725776),
-		makeWord64(4094571909, 1467031594),
-		makeWord64(275423344, 851169720),
-		makeWord64(430227734, 3100823752),
-		makeWord64(506948616, 1363258195),
-		makeWord64(659060556, 3750685593),
-		makeWord64(883997877, 3785050280),
-		makeWord64(958139571, 3318307427),
-		makeWord64(1322822218, 3812723403),
-		makeWord64(1537002063, 2003034995),
-		makeWord64(1747873779, 3602036899),
-		makeWord64(1955562222, 1575990012),
-		makeWord64(2024104815, 1125592928),
-		makeWord64(2227730452, 2716904306),
-		makeWord64(2361852424, 442776044),
-		makeWord64(2428436474, 593698344),
-		makeWord64(2756734187, 3733110249),
-		makeWord64(3204031479, 2999351573),
-		makeWord64(3329325298, 3815920427),
-		makeWord64(3391569614, 3928383900),
-		makeWord64(3515267271, 566280711),
-		makeWord64(3940187606, 3454069534),
-		makeWord64(4118630271, 4000239992),
-		makeWord64(116418474, 1914138554),
-		makeWord64(174292421, 2731055270),
-		makeWord64(289380356, 3203993006),
-		makeWord64(460393269, 320620315),
-		makeWord64(685471733, 587496836),
-		makeWord64(852142971, 1086792851),
-		makeWord64(1017036298, 365543100),
-		makeWord64(1126000580, 2618297676),
-		makeWord64(1288033470, 3409855158),
-		makeWord64(1501505948, 4234509866),
-		makeWord64(1607167915, 987167468),
-		makeWord64(1816402316, 1246189591),
+// Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
+// Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
+// macro
+func w64Rot(hi any, lo any, n any, half any, shr any) any {
+	swap := (n >= 32)
+	k := func() any { if alTruthy(swap) { return (n - 32) }; return n }()
+	a := func() any { if alTruthy(swap) { return lo }; return hi }()
+	b := func() any { if alTruthy(swap) { return hi }; return lo }()
+	if (alTruthy(shr) && (half == 0)) {
+		return []any{alSym("fxshr"), hi, n}
+	} else if alTruthy(shr) {
+		return []any{
+			alSym("fxand"),
+			[]any{alSym("fxor"), []any{alSym("fxshr"), lo, n}, []any{alSym("fxshl"), hi, (32 - n)}},
+			4294967295,
+		}
+	} else if (half == 0) {
+		return []any{
+			alSym("fxand"),
+			[]any{alSym("fxor"), []any{alSym("fxshr"), a, k}, []any{alSym("fxshl"), b, (32 - k)}},
+			4294967295,
+		}
+	} else {
+		return []any{
+			alSym("fxand"),
+			[]any{alSym("fxor"), []any{alSym("fxshr"), b, k}, []any{alSym("fxshl"), a, (32 - k)}},
+			4294967295,
+		}
 	}
 }
 
-// SHA-512 initial hash values.
-// local
-func sha512H0() []Word64 /* len=8 */ {
+// Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
+// lowercase sigmas, a shift) r3.
+// macro
+func w64Sigma(hi any, lo any, r1 any, r2 any, r3 any, half any, shr any) any {
 	return []any{
-		makeWord64(1779033703, 4089235720),
-		makeWord64(3144134277, 2227873595),
-		makeWord64(1013904242, 4271175723),
-		makeWord64(2773480762, 1595750129),
-		makeWord64(1359893119, 2917565137),
-		makeWord64(2600822924, 725511199),
-		makeWord64(528734635, 4215389547),
-		makeWord64(1541459225, 327033209),
+		alSym("fxxor"),
+		[]any{
+			alSym("fxxor"),
+			[]any{alSym("w64-rot"), hi, lo, r1, half, nil},
+			[]any{alSym("w64-rot"), hi, lo, r2, half, nil},
+		},
+		[]any{alSym("w64-rot"), hi, lo, r3, half, shr},
 	}
+}
+
+// Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads.
+// macro
+func u32TableLit(words ...any) any {
+	go_ := func(self any, ws any, acc any) any {
+		if (ws == nil) {
+			return bytesConcat(reverse(acc))
+		} else {
+			w := alHead(ws)
+			return self(
+				self,
+				alTail(ws),
+				alCons(alCat(bytesByte(alMod(w, 256)), bytesByte(alMod(alDiv(w, 256), 256)), bytesByte(alMod(alDiv(w, 65536), 256)), bytesByte(alDiv(w, 16777216))), acc),
+			)
+		}
+	}
+	return go_(go_, words, nil)
+}
+
+// SHA-512 round constants as (high, low) 32-bit word pairs.
+// local
+func sha512K() string {
+	return u32TableLit(
+		1116352408,
+		3609767458,
+		1899447441,
+		602891725,
+		3049323471,
+		3964484399,
+		3921009573,
+		2173295548,
+		961987163,
+		4081628472,
+		1508970993,
+		3053834265,
+		2453635748,
+		2937671579,
+		2870763221,
+		3664609560,
+		3624381080,
+		2734883394,
+		310598401,
+		1164996542,
+		607225278,
+		1323610764,
+		1426881987,
+		3590304994,
+		1925078388,
+		4068182383,
+		2162078206,
+		991336113,
+		2614888103,
+		633803317,
+		3248222580,
+		3479774868,
+		3835390401,
+		2666613458,
+		4022224774,
+		944711139,
+		264347078,
+		2341262773,
+		604807628,
+		2007800933,
+		770255983,
+		1495990901,
+		1249150122,
+		1856431235,
+		1555081692,
+		3175218132,
+		1996064986,
+		2198950837,
+		2554220882,
+		3999719339,
+		2821834349,
+		766784016,
+		2952996808,
+		2566594879,
+		3210313671,
+		3203337956,
+		3336571891,
+		1034457026,
+		3584528711,
+		2466948901,
+		113926993,
+		3758326383,
+		338241895,
+		168717936,
+		666307205,
+		1188179964,
+		773529912,
+		1546045734,
+		1294757372,
+		1522805485,
+		1396182291,
+		2643833823,
+		1695183700,
+		2343527390,
+		1986661051,
+		1014477480,
+		2177026350,
+		1206759142,
+		2456956037,
+		344077627,
+		2730485921,
+		1290863460,
+		2820302411,
+		3158454273,
+		3259730800,
+		3505952657,
+		3345764771,
+		106217008,
+		3516065817,
+		3606008344,
+		3600352804,
+		1432725776,
+		4094571909,
+		1467031594,
+		275423344,
+		851169720,
+		430227734,
+		3100823752,
+		506948616,
+		1363258195,
+		659060556,
+		3750685593,
+		883997877,
+		3785050280,
+		958139571,
+		3318307427,
+		1322822218,
+		3812723403,
+		1537002063,
+		2003034995,
+		1747873779,
+		3602036899,
+		1955562222,
+		1575990012,
+		2024104815,
+		1125592928,
+		2227730452,
+		2716904306,
+		2361852424,
+		442776044,
+		2428436474,
+		593698344,
+		2756734187,
+		3733110249,
+		3204031479,
+		2999351573,
+		3329325298,
+		3815920427,
+		3391569614,
+		3928383900,
+		3515267271,
+		566280711,
+		3940187606,
+		3454069534,
+		4118630271,
+		4000239992,
+		116418474,
+		1914138554,
+		174292421,
+		2731055270,
+		289380356,
+		3203993006,
+		460393269,
+		320620315,
+		685471733,
+		587496836,
+		852142971,
+		1086792851,
+		1017036298,
+		365543100,
+		1126000580,
+		2618297676,
+		1288033470,
+		3409855158,
+		1501505948,
+		4234509866,
+		1607167915,
+		987167468,
+		1816402316,
+		1246189591,
+	)
+}
+
+// SHA-512 initial hash values as (high, low) 32-bit word pairs.
+// local
+func sha512H0() string {
+	return u32TableLit(
+		1779033703,
+		4089235720,
+		3144134277,
+		2227873595,
+		1013904242,
+		4271175723,
+		2773480762,
+		1595750129,
+		1359893119,
+		2917565137,
+		2600822924,
+		725511199,
+		528734635,
+		4215389547,
+		1541459225,
+		327033209,
+	)
 }
 
 // Pad message for SHA-512.
@@ -770,169 +850,145 @@ func sha512Pad(msg string) string {
 	return padded_3
 }
 
-// Fill the 80-word message schedule, with the first 16 words loaded from the block.
+// Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block.
 // local
-func sha512Schedule(msg string, off int64, i int64, w []Word64 /* len=80 */) []Word64 /* len=80 */ {
+func sha512Schedule(msg string, off int64, i int64, w []int64 /* len=160 */) []int64 /* len=160 */ {
 	if (i == 80) {
 		return w
+	} else if (i < 16) {
+		p := alWrap((off + alWrap((i * 8))))
+		var w_2 []int64 /* len=160 */ = alPut(w, alWrap((i * 2)), u32BeAt(msg, p))
+		var w_3 []int64 /* len=160 */ = alPut(w_2, alWrap((alWrap((i * 2)) + 1)), u32BeAt(msg, alWrap((p + 4))))
+		return sha512Schedule(msg, off, alWrap((i + 1)), w_3)
 	} else {
-		x := func() any {
-			if (i < 16) {
-				return getU64Be(msg, alWrap((off + alWrap((i * 8)))))
-			} else {
-				return word64Add(
-					word64Add(sha512S1(alAt(w, alWrap((i - 2)))), alAt(w, alWrap((i - 7)))),
-					word64Add(sha512S0(alAt(w, alWrap((i - 15)))), alAt(w, alWrap((i - 16)))),
-				)
-			}
-		}()
-		return sha512Schedule(msg, off, alWrap((i + 1)), alPut(w, i, x))
+		j := alWrap((i * 2))
+		ah := alVecRef(w, alWrap((j - 4)))
+		al := alVecRef(w, alWrap((j - 3)))
+		bh := alVecRef(w, alWrap((j - 30)))
+		bl := alVecRef(w, alWrap((j - 29)))
+		lo := alWrap((alWrap((w64Sigma(ah, al, 19, 61, 6, 1, true) + alVecRef(w, alWrap((j - 13))))) + alWrap((w64Sigma(bh, bl, 1, 8, 7, 1, true) + alVecRef(w, alWrap((j - 31)))))))
+		hi := alWrap((alWrap((w64Sigma(ah, al, 19, 61, 6, 0, true) + alVecRef(w, alWrap((j - 14))))) + alWrap((alWrap((w64Sigma(bh, bl, 1, 8, 7, 0, true) + alVecRef(w, alWrap((j - 32))))) + alShr(lo, 32)))))
+		var w_2 []int64 /* len=160 */ = alPut(w, j, u32(hi))
+		var w_3 []int64 /* len=160 */ = alPut(w_2, alWrap((j + 1)), u32(lo))
+		return sha512Schedule(msg, off, alWrap((i + 1)), w_3)
 	}
 }
 
-// Compress 80 rounds, then add the chaining state modulo 2^64.
+// Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
+// nothing; returns the final working variables.
 // local
-func sha512Rounds(k []Word64 /* len=80 */, w []Word64 /* len=80 */, h []Word64 /* len=8 */, i int64, a Word64, b Word64, c Word64, d Word64, e Word64, f Word64, g Word64, hh Word64) []Word64 /* len=8 */ {
+func sha512Rounds(k string, w []int64 /* len=160 */, i int64, ah int64, al int64, bh int64, bl int64, ch int64, cl int64, dh int64, dl int64, eh int64, el int64, fh int64, fl int64, gh int64, gl int64, hh int64, hl int64) []int64 /* len=16 */ {
 	if (i == 80) {
-		return []any{
-			word64Add(alAt(h, 0), a),
-			word64Add(alAt(h, 1), b),
-			word64Add(alAt(h, 2), c),
-			word64Add(alAt(h, 3), d),
-			word64Add(alAt(h, 4), e),
-			word64Add(alAt(h, 5), f),
-			word64Add(alAt(h, 6), g),
-			word64Add(alAt(h, 7), hh),
-		}
+		return alVecFromList([]any{ah, al, bh, bl, ch, cl, dh, dl, eh, el, fh, fl, gh, gl, hh, hl})
 	} else {
-		t1 := word64Add(
-			word64Add(word64Add(hh, sha512CapS1(e)), sha512Ch(e, f, g)),
-			word64Add(alAt(k, i), alAt(w, i)),
+		t1l := alWrap((alWrap((alWrap((hl + w64Sigma(eh, el, 14, 18, 41, 1, nil))) + choose32(el, fl, gl))) + alWrap((bytesU32At(k, alWrap((alWrap((i * 8)) + 4))) + alVecRef(w, alWrap((alWrap((i * 2)) + 1)))))))
+		t1h := alWrap((alWrap((alWrap((hh + w64Sigma(eh, el, 14, 18, 41, 0, nil))) + choose32(eh, fh, gh))) + alWrap((alWrap((bytesU32At(k, alWrap((i * 8))) + alVecRef(w, alWrap((i * 2))))) + alShr(t1l, 32)))))
+		t2l := alWrap((w64Sigma(ah, al, 28, 34, 39, 1, nil) + majority32(al, bl, cl)))
+		t2h := alWrap((alWrap((w64Sigma(ah, al, 28, 34, 39, 0, nil) + majority32(ah, bh, ch))) + alShr(t2l, 32)))
+		nel := alWrap((dl + u32(t1l)))
+		nal := alWrap((u32(t1l) + u32(t2l)))
+		return sha512Rounds(
+			k,
+			w,
+			alWrap((i + 1)),
+			u32(alWrap((alWrap((t1h + t2h)) + alShr(nal, 32)))),
+			u32(nal),
+			ah,
+			al,
+			bh,
+			bl,
+			ch,
+			cl,
+			u32(alWrap((alWrap((dh + t1h)) + alShr(nel, 32)))),
+			u32(nel),
+			eh,
+			el,
+			fh,
+			fl,
+			gh,
+			gl,
 		)
-		t2 := word64Add(sha512CapS0(a), sha512Maj(a, b, c))
-		return sha512Rounds(k, w, h, alWrap((i + 1)), word64Add(t1, t2), a, b, c, word64Add(d, t1), e, f, g)
 	}
 }
 
-// Walk SHA-512 blocks without copying a block or rebuilding round constants.
+// Add the working variables to the chaining state lane pair by lane pair, modulo 2^64.
 // local
-func sha512Loop(msg string, off int64, k []Word64 /* len=80 */, h []Word64 /* len=8 */) string {
-	if (off >= alLen(msg)) {
-		return alCat(word64Be(alAt(h, 0)), word64Be(alAt(h, 1)), word64Be(alAt(h, 2)), word64Be(alAt(h, 3)), word64Be(alAt(h, 4)), word64Be(alAt(h, 5)), word64Be(alAt(h, 6)), word64Be(alAt(h, 7)))
+func sha512Add(h []int64 /* len=16 */, v []int64 /* len=16 */, i int64, out []int64 /* len=16 */) []int64 /* len=16 */ {
+	if (i == 16) {
+		return out
 	} else {
-		z := makeWord64(0, 0)
-		w := sha512Schedule(
-			msg,
-			off,
-			0,
-			[]any{
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-				z,
-			},
-		)
+		lo := alWrap((alVecRef(h, alWrap((i + 1))) + alVecRef(v, alWrap((i + 1)))))
+		var out_2 []int64 /* len=16 */ = alPut(out, i, u32(alWrap((alWrap((alVecRef(h, i) + alVecRef(v, i))) + alShr(lo, 32)))))
+		var out_3 []int64 /* len=16 */ = alPut(out_2, alWrap((i + 1)), u32(lo))
+		return sha512Add(h, v, alWrap((i + 2)), out_3)
+	}
+}
+
+// Serialize the sixteen state lanes big-endian.
+// local
+func sha512Out(h []int64 /* len=16 */, i int64, acc []string) string {
+	if (i < 0) {
+		return bytesConcat(acc)
+	} else {
+		return sha512Out(h, alWrap((i - 1)), alCons(bytesU32Be(alVecRef(h, i)), acc))
+	}
+}
+
+// Compress each 128-byte block of the padded message into the state h.
+// local
+func sha512Loop(msg string, off int64, k string, h []int64 /* len=16 */) string {
+	if (off >= alLen(msg)) {
+		return sha512Out(h, 15, nil)
+	} else {
+		w := sha512Schedule(msg, off, 0, i64VecMake(160, 0))
 		return sha512Loop(
 			msg,
 			alWrap((off + 128)),
 			k,
-			sha512Rounds(
-				k,
-				w,
+			sha512Add(
 				h,
+				sha512Rounds(
+					k,
+					w,
+					0,
+					alVecRef(h, 0),
+					alVecRef(h, 1),
+					alVecRef(h, 2),
+					alVecRef(h, 3),
+					alVecRef(h, 4),
+					alVecRef(h, 5),
+					alVecRef(h, 6),
+					alVecRef(h, 7),
+					alVecRef(h, 8),
+					alVecRef(h, 9),
+					alVecRef(h, 10),
+					alVecRef(h, 11),
+					alVecRef(h, 12),
+					alVecRef(h, 13),
+					alVecRef(h, 14),
+					alVecRef(h, 15),
+				),
 				0,
-				alAt(h, 0),
-				alAt(h, 1),
-				alAt(h, 2),
-				alAt(h, 3),
-				alAt(h, 4),
-				alAt(h, 5),
-				alAt(h, 6),
-				alAt(h, 7),
+				i64VecMake(16, 0),
 			),
 		)
 	}
 }
 
+// Initial state lanes read from the static table.
+// local
+func sha512Init(t0 string, i int64, v []int64 /* len=16 */) []int64 /* len=16 */ {
+	if (i == 16) {
+		return v
+	} else {
+		var v_2 []int64 /* len=16 */ = alPut(v, i, bytesU32At(t0, alWrap((i * 4))))
+		return sha512Init(t0, alWrap((i + 1)), v_2)
+	}
+}
+
 // Compute the raw, 64-byte SHA-512 digest.
 func sha512Impl(msg string) string {
-	return sha512Loop(sha512Pad(msg), 0, sha512K(), sha512H0())
+	return sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha512H0(), 0, i64VecMake(16, 0)))
 }
 
 // Twice the Edwards constant, used in the extended-coordinate addition formula.
@@ -1079,6 +1135,167 @@ func edTableEntry(tbl []int64 /* len=640 */, digit int64, secret bool) []Field {
 		edTableCoord(tbl, masks, digit, 2, i64VecMake(10, 0), 0),
 		edTableCoord(tbl, masks, digit, 3, i64VecMake(10, 0), 0),
 	}
+}
+
+// Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+// string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+// ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+// macro
+func edCombTableLit() any {
+	p := alBigInt("57896044618658097711785492504343953926634992332820282019728792003956564819949")
+	pow := func(self any, b any, e any, acc any) any {
+		if (e == 0) {
+			return acc
+		} else {
+			return self(
+				self,
+				alMod((b * b), p),
+				alDiv(e, 2),
+				func() any { if (alMod(e, 2) == 1) { return alMod((acc * b), p) }; return acc }(),
+			)
+		}
+	}
+	inv := func(x any) any {
+		return pow(pow, alMod(x, p), (p - 2), 1)
+	}
+	d := alMod((-121665 * inv(121666)), p)
+	add := func(a any, b any) any {
+		x1 := alHead(a)
+		y1 := alTail(a)
+		x2 := alHead(b)
+		y2 := alTail(b)
+		k := alMod((d * x1 * x2 * y1 * y2), p)
+		q := inv(((1 + k) * (1 - k)))
+		return alCons(alMod((((x1 * y2) + (y1 * x2)) * (1 - k) * q), p), alMod((((y1 * y2) + (x1 * x2)) * (1 + k) * q), p))
+	}
+	limbs := func(self any, v any, i any, acc any) any {
+		if (i == 10) {
+			return acc
+		} else {
+			w := func() any { if (alMod(i, 2) == 0) { return 67108864 }; return 33554432 }()
+			l := alMod(v, w)
+			return self(
+				self,
+				alDiv(v, w),
+				(i + 1),
+				alCons(bytesByte(alDiv(l, 16777216)), alCons(bytesByte(alMod(alDiv(l, 65536), 256)), alCons(bytesByte(alMod(alDiv(l, 256), 256)), alCons(bytesByte(alMod(l, 256)), acc)))),
+			)
+		}
+	}
+	niels := func(pt any, acc any) any {
+		x := alHead(pt)
+		y := alTail(pt)
+		return limbs(
+			limbs,
+			alMod((2 * d * x * y), p),
+			0,
+			limbs(limbs, alMod((y - x), p), 0, limbs(limbs, alMod((y + x), p), 0, acc)),
+		)
+	}
+	dbl := func(self any, pt any, n any) any {
+		if (n == 0) {
+			return pt
+		} else {
+			return self(self, add(pt, pt), (n - 1))
+		}
+	}
+	entries := func(self any, base any, cur any, k any, acc any) any {
+		acc_2 := niels(cur, acc)
+		if (k == 8) {
+			return alCons(dbl(dbl, cur, 5), acc_2)
+		} else {
+			return self(self, base, add(cur, base), (k + 1), acc_2)
+		}
+	}
+	tables := func(self any, base any, j any, acc any) any {
+		if (j == 32) {
+			return acc
+		} else {
+			r := entries(entries, base, base, 1, acc)
+			return self(self, alHead(r), (j + 1), alTail(r))
+		}
+	}
+	b := alCons(alBigInt("15112221349535400772501151409588531511454012693041857206046113283949847762202"), alBigInt("46316835694926478169428394003475163141307993866256225615783033603165251855960"))
+	return bytesConcat(reverse(tables(tables, b, 0, nil)))
+}
+
+// The comb table above as a static constant string.
+// local
+func edCombTable() string {
+	return edCombTableLit()
+}
+
+// Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+// arithmetic carries only, so no step branches on a secret nibble.
+// local
+func edCombRecode(s string, i int64, carry int64, e []int64 /* len=64 */) []int64 /* len=64 */ {
+	if (i == 64) {
+		return e
+	} else {
+		v := alWrap(((alShr(alAt(s, alShr(i, 1)), alWrap(alShl((i & 1), 2))) & 15) + carry))
+		c := func() any { if (i == 63) { return 0 }; return alShr(alWrap((v + 8)), 4) }()
+		var e_2 []int64 /* len=64 */ = alPut(e, i, alWrap((v - alWrap(alShl(c, 4)))))
+		return edCombRecode(s, alWrap((i + 1)), c, e_2)
+	}
+}
+
+// Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+// scalar, so the range check never depends on secret data.
+func edCombDigits(s string) []int64 /* len=64 */ {
+	if ((!(alLen(s) == 32)) || (alAt(s, 31) >= 128)) {
+		panic("Ed25519 comb scalar must be below 2^255")
+	} else {
+		return edCombRecode(s, 0, 0, i64VecMake(64, 0))
+	}
+}
+
+// All-ones when a equals b (both in 0..15), else zero, without a branch.
+// local
+func ctEqMask(a int64, b int64) int64 {
+	return alWrap((0 - (alShr(alWrap(((a ^ b) - 1)), 8) & 1)))
+}
+
+// One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
+// local
+func edCombLimb(tbl string, off int64, m []int64 /* len=9 */) int64 {
+	return ((((alVecRef(m, 1) & bytesU32At(tbl, off)) | (alVecRef(m, 2) & bytesU32At(tbl, alWrap((off + 120))))) | ((alVecRef(m, 3) & bytesU32At(tbl, alWrap((off + 240)))) | (alVecRef(m, 4) & bytesU32At(tbl, alWrap((off + 360)))))) | (((alVecRef(m, 5) & bytesU32At(tbl, alWrap((off + 480)))) | (alVecRef(m, 6) & bytesU32At(tbl, alWrap((off + 600))))) | ((alVecRef(m, 7) & bytesU32At(tbl, alWrap((off + 720)))) | (alVecRef(m, 8) & bytesU32At(tbl, alWrap((off + 840)))))))
+}
+
+// Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0].
+// local
+func edCombCoord(tbl string, off int64, m []int64 /* len=9 */, one int64, v []int64 /* len=10 */, i int64) Field {
+	if (i == 10) {
+		return v
+	} else {
+		var v_2 []int64 /* len=10 */ = alPut(v, i, (edCombLimb(tbl, alWrap((off + alWrap((i * 4)))), m) | func() any { if (i == 0) { return (one & alVecRef(m, 0)) }; return 0 }()))
+		return edCombCoord(tbl, off, m, one, v_2, alWrap((i + 1)))
+	}
+}
+
+// Masks selecting entry |digit| (0 meaning the identity) of a comb row.
+// local
+func edCombMasks(a int64, m []int64 /* len=9 */, j int64) []int64 /* len=9 */ {
+	if (j == 9) {
+		return m
+	} else {
+		var m_2 []int64 /* len=9 */ = alPut(m, j, ctEqMask(a, j))
+		return edCombMasks(a, m_2, alWrap((j + 1)))
+	}
+}
+
+// Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+// with a full masked scan of the row; the caller applies the sign with masked selection.
+func edCombEntry(row int64, digit int64) struct{ Head []Field; Tail int64 } {
+	neg := (alShr(alWrap((digit + 16)), 4) ^ 1)
+	a := alWrap((digit - alWrap((alWrap((2 * neg)) * digit))))
+	m := edCombMasks(a, i64VecMake(9, 0), 0)
+	tbl := edCombTable()
+	base := alWrap((row * 960))
+	return alCons([]any{
+		edCombCoord(tbl, base, m, 1, i64VecMake(10, 0), 0),
+		edCombCoord(tbl, alWrap((base + 40)), m, 1, i64VecMake(10, 0), 0),
+		edCombCoord(tbl, alWrap((base + 80)), m, 0, i64VecMake(10, 0), 0),
+	}, neg)
 }
 
 // Expand Ed25519 secret: returns (cons scalar prefix).

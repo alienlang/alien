@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 2 structs | 50 effectful]
+// [Alien pure view (ts) | 166 fns, 3 structs | 54 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,6 +46,11 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -468,10 +473,19 @@ export namespace acr_tls {
     }
   }
 
-  /** X25519 base-point multiplication (u = 9). */
+  /**
+   * X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+   * comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+   */
   export function x25519Base(k: string): string {
-    const base9 = (bytesByte(9n) + zeroBytes(31n));
-    return x25519Scalarmult(k, base9);
+    if ((!(al_len(k) === 32n))) {
+      throw new Error("X25519 requires 32-byte inputs");
+    } else {
+      const pt = edScalarmultBase(x25519ClampScalar(k));
+      const y = nth(1n, pt);
+      const z = nth(2n, pt);
+      return fpToBytes(fpMul(fpAdd(z, y), fpInv(fpSub(z, y))));
+    }
   }
 
   /** Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers. */
@@ -1434,15 +1448,78 @@ export namespace acr_tls {
     return edWindowLoop(scalar, tbl, secret, 63n, edIdentity());
   }
 
-  /** The masked and direct table walks must agree, including the all-ones digit and [L]B = identity. */
+  /**
+   * Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+   * swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+   */
+  // local
+  function edCombMadd(p: readonly Field[], entry: [readonly Field[], bigint]): readonly Field[] {
+    const n = head(entry);
+    const neg = tail(entry);
+    const ypx = nth(0n, n);
+    const ymx = nth(1n, n);
+    const t2d = nth(2n, n);
+    const qp = fpSelect(ypx, ymx, neg);
+    const qm = fpSelect(ymx, ypx, neg);
+    const qt = fpSelect(t2d, fpSub(fpSmall(0n), t2d), neg);
+    const x1 = nth(0n, p);
+    const y1 = nth(1n, p);
+    const z1 = nth(2n, p);
+    const a = fpMul(fpSub(y1, x1), qm);
+    const b = fpMul(fpAdd(y1, x1), qp);
+    const c = fpMul(nth(3n, p), qt);
+    const dd = fpAdd(z1, z1);
+    const e = fpSub(b, a);
+    const f = fpSub(dd, c);
+    const g = fpAdd(dd, c);
+    const h = fpAdd(b, a);
+    return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
+  }
+
+  /** Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc. */
+  // local
+  function edCombLoop(e: bigint[] /* len=64 */, i: bigint, acc: readonly Field[]): readonly Field[] {
+    if ((i > 63n)) {
+      return acc;
+    } else {
+      return edCombLoop(e, al_wrap((i + 2n)), edCombMadd(acc, edCombEntry((i >> 1n), al_vec_ref(e, i))));
+    }
+  }
+
+  /**
+   * Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+   * then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+   */
+  // local
+  function edScalarmultBase(s: string): readonly Field[] {
+    const e = edCombDigits(s);
+    const odd = edCombLoop(e, 1n, edIdentity());
+    return edCombLoop(e, 0n, edPointDouble(edPointDouble(edPointDouble(edPointDouble(odd)))));
+  }
+
+  /**
+   * The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+   * [L]B = identity.
+   */
   // local
   function edWindowSelfCheck(): boolean {
     const tbl = edTable(edB());
     const k = (bytesU64(-1n) + bytesU64(81985529216486895n) + zeroBytes(15n) + bytesByte(15n));
+    const k2 = (bytesU64(-1n) + bytesU64(-1n) + bytesU64(-1n) + bytesU64(9223372036854775807n));
     const lb = decimalToLe32("7237005577332262213973186563042994240857116359379907606001950938285454250989");
+    const kb = edEncodePoint(edScalarmult(k, tbl, true));
     return (
-      al_equal(edEncodePoint(edScalarmult(k, tbl, true)), edEncodePoint(edScalarmult(k, tbl, null))) &&
-      al_equal(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity()))
+      al_equal(kb, edEncodePoint(edScalarmult(k, tbl, null))) &&
+      (
+        al_equal(kb, edEncodePoint(edScalarmultBase(k))) &&
+        (
+          al_equal(edEncodePoint(edScalarmult(k2, tbl, null)), edEncodePoint(edScalarmultBase(k2))) &&
+          (
+            al_equal(edEncodePoint(edScalarmult(lb, tbl, true)), edEncodePoint(edIdentity())) &&
+            al_equal(edEncodePoint(edScalarmultBase(lb)), edEncodePoint(edIdentity()))
+          )
+        )
+      )
     );
   }
 
@@ -1511,7 +1588,7 @@ export namespace acr_tls {
   function ed25519Pubkey(seed: string): string {
     const expanded = edExpandSecret(seed);
     const a = head(expanded);
-    return edEncodePoint(edScalarmult(a, edTable(edB()), true));
+    return edEncodePoint(edScalarmultBase(a));
   }
 
   /** Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed. */
@@ -1533,11 +1610,10 @@ export namespace acr_tls {
     const expanded = edExpandSecret(seed);
     const a = head(expanded);
     const prefix = tail(expanded);
-    const btbl = edTable(edB());
-    const pub_2 = ((pub === null) ? edEncodePoint(edScalarmult(a, btbl, true)) : pub);
+    const pub_2 = ((pub === null) ? edEncodePoint(edScalarmultBase(a)) : pub);
     const rHash = sha512((prefix + msg));
     const rSc = edHashToScalar(rHash);
-    const rEnc = edEncodePoint(edScalarmult(rSc, btbl, true));
+    const rEnc = edEncodePoint(edScalarmultBase(rSc));
     const kHash = sha512((rEnc + pub_2 + msg));
     const k = edHashToScalar(kHash);
     const sv = decimalToLe32(al_str(al_mod((al_int(le32Decimal(rSc)) + (al_int(le32Decimal(k)) * al_int(le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
@@ -1581,7 +1657,7 @@ export namespace acr_tls {
           return null;
         } else {
           const k = edHashToScalar(sha512((rBytes + pub + msg)));
-          const sb = edScalarmult(sv, edTable(edB()), null);
+          const sb = edScalarmultBase(sv);
           const ka = edScalarmult(k, edTable(a), null);
           return edPointEq(sb, edPointAdd(r, ka));
         }
@@ -1644,9 +1720,26 @@ export namespace acr_tls {
   }
 
   /**
+   * Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+   * ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+   * (unread bytes of rbuf from offset roff).
+   */
+  export interface TLSConnMeta {
+    readonly updateOwed: boolean;
+    readonly cipher: bigint;
+    readonly alpn: string;
+    readonly peerCert: string;
+    readonly rbuf: string;
+    readonly roff: bigint;
+  }
+
+  /**
    * Opaque application traffic state; use only the latest returned state for each socket. It keeps
    * both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-   * interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+   * interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+   * The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+   * ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+   * right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
    */
   export interface TLSConnection {
     readonly fd: bigint;
@@ -1659,7 +1752,7 @@ export namespace acr_tls {
     readonly sSeq: Word64;
     readonly cSecret: string;
     readonly sSecret: string;
-    readonly meta: Tlsmeta;
+    readonly meta: TLSConnMeta;
   }
 
   /**
@@ -2044,10 +2137,11 @@ export namespace acr_tls {
       if ((fd === null)) {
         return null;
       } else {
-        const priv = random32();
+        const rnd = random32Pair();
+        const priv = head(rnd);
         const pub = x25519Base(priv);
         const ch = tlsBuildClientHello(
-          random32(),
+          tail(rnd),
           pub,
           tlsclientcfgSni(cfg),
           tlsclientcfgCiphers(cfg),
@@ -2473,7 +2567,7 @@ export namespace acr_tls {
       tlsSeqZero(),
       ak.get(sym("c-ap")),
       ak.get(sym("s-ap")),
-      makeTlsmeta(null, cipher, alpn, peer)
+      makeTlsconnmeta(null, cipher, alpn, peer, "", 0n)
     );
   }
 
@@ -2718,13 +2812,14 @@ export namespace acr_tls {
   // local
   /** @caps (!io !fs-ro) */
   function tlsServerHello(fd: bigint, cfg: TLSServerCfg, deadline: bigint, prefix: string, hello: Tlshello, cipher: bigint, ccsSent: boolean): TLSConnection | null {
-    const priv = random32();
+    const rnd = random32Pair();
+    const priv = head(rnd);
     const shared = tlsSharedSecret(priv, al_at(hello, 0n));
     const sid = al_at(hello, 1n);
     if ((shared === null)) {
       return tlsAbort(fd);
     } else {
-      const sh = tlsBuildServerHello(random32(), x25519Base(priv), sid, cipher);
+      const sh = tlsBuildServerHello(tail(rnd), x25519Base(priv), sid, cipher);
       const tr = (prefix + sh);
       const hk = tls13DeriveHsSecrets(shared, sha256(tr), tlsCipherKeyLen(cipher));
       if (((tlsWriteRecord(fd, 22n, sh) === null) ||
@@ -2845,7 +2940,7 @@ export namespace acr_tls {
   /** Whether this side still owes the peer its own KeyUpdate. */
   // local
   function tlsUpdateOwed(c: TLSConnection): boolean {
-    return tlsmetaUpdateOwed(tlsconnectionMeta(c));
+    return tlsconnmetaUpdateOwed(tlsconnectionMeta(c));
   }
 
   /** Copy the state with one direction's traffic secret, key, IV and sequence replaced. */
@@ -2862,10 +2957,7 @@ export namespace acr_tls {
       (al_truthy(clientDir) ? tlsconnectionSSeq(c) : seq),
       (al_truthy(clientDir) ? secret : tlsconnectionCSecret(c)),
       (al_truthy(clientDir) ? tlsconnectionSSecret(c) : secret),
-      (() => {
-        const m = tlsconnectionMeta(c);
-        return makeTlsmeta(owed, tlsmetaCipher(m), tlsmetaAlpn(m), tlsmetaPeerCert(m));
-      })()
+      tlsconnmetaWithUpdateOwed(tlsconnectionMeta(c), owed)
     );
   }
 
@@ -2882,7 +2974,7 @@ export namespace acr_tls {
   // local
   function tlsRotate(c: TLSConnection, clientDir: boolean, owed: boolean): TLSConnection {
     const next = hkdfExpandLabel((al_truthy(clientDir) ? tlsconnectionCSecret(c) : tlsconnectionSSecret(c)), "traffic upd", "", 32n);
-    return tlsSetDir(c, clientDir, next, hkdfExpandLabel(next, "key", "", tlsCipherKeyLen(tlsmetaCipher(tlsconnectionMeta(c)))), hkdfExpandLabel(next, "iv", "", 12n), tlsSeqZero(), owed);
+    return tlsSetDir(c, clientDir, next, hkdfExpandLabel(next, "key", "", tlsCipherKeyLen(acrTlsCipher(c))), hkdfExpandLabel(next, "iv", "", 12n), tlsSeqZero(), owed);
   }
 
   /** This endpoint's write sequence (the client direction for a client). */
@@ -2994,7 +3086,9 @@ export namespace acr_tls {
     if (((budget <= 0n) || (!al_truthy(tlsSeqOk(seq))))) {
       return null;
     } else {
-      const rec = tlsReadRecord(tlsconnectionFd(conn), deadline);
+      const m = tlsconnectionMeta(conn);
+      const rr = tlsBufRecord(tlsconnectionFd(conn), tlsconnmetaRbuf(m), tlsconnmetaRoff(m), deadline);
+      const rec = ((rr === null) ? null : al_at(rr, 0n));
       const dec = (
         (rec === null)
           ? null
@@ -3005,7 +3099,9 @@ export namespace acr_tls {
       } else {
         const ct = head(dec);
         const body = tail(dec);
-        const next = tlsUpdateSeq(conn, al_bool((!al_truthy(client))), tlsSeqNext(seq));
+        const c1 = tlsUpdateSeq(conn, al_bool((!al_truthy(client))), tlsSeqNext(seq));
+        const m1 = tlsconnmetaWithRbuf(tlsconnectionMeta(c1), ((rr === null) ? "" : al_at(rr, 1n)));
+        const next = tlsconnectionWithMeta(c1, tlsconnmetaWithRoff(m1, ((rr === null) ? 0n : al_at(rr, 2n))));
         if ((ct === 22n)) {
           const sp = tlsPhSplit(body, 0n, pend, have, want, null, client);
           if ((sp === null)) {
@@ -3031,6 +3127,82 @@ export namespace acr_tls {
   }
 
   /**
+   * Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+   * timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+   * A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+   */
+  // local
+  /** @caps !io */
+  function tlsFillLoop(fd: bigint, have: bigint, need: bigint, deadline: bigint, acc: readonly string[]): string | null {
+    if ((have >= need)) {
+      if ((tail(acc) === null)) {
+        return head(acc);
+      } else {
+        return bytesConcat(reverse(acc));
+      }
+    } else {
+      const miss = al_wrap((need - have));
+      const c = acrTcpReadOpt(fd, ((miss > 4096n) ? al_wrap((miss + 4096n)) : 4096n), tlsMsLeft(deadline));
+      if (((c === null) || (al_len(c) === 0n))) {
+        return null;
+      } else {
+        return tlsFillLoop(fd, al_wrap((have + al_len(c))), need, deadline, cons(c, acc));
+      }
+    }
+  }
+
+  /** Read-ahead buffer buf extended to at least need bytes. */
+  // local
+  /** @caps !io */
+  function tlsFill(fd: bigint, buf: string, need: bigint, deadline: bigint): string | null {
+    if ((al_len(buf) >= need)) {
+      return buf;
+    } else if ((al_len(buf) === 0n)) {
+      return tlsFillLoop(fd, 0n, need, deadline, null);
+    } else {
+      return tlsFillLoop(fd, al_len(buf), need, deadline, [buf]);
+    }
+  }
+
+  /** The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read). */
+  // local
+  /** @caps !io */
+  function tlsFillAt(fd: bigint, buf: string, off: bigint, need: bigint, deadline: bigint): string | null {
+    return tlsFill(fd, ((off === 0n) ? buf : al_sub(buf, off, al_len(buf))), need, deadline);
+  }
+
+  /**
+   * Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+   * the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+   * two per record, and slicing never copies the unread tail.
+   */
+  // local
+  /** @caps !io @ensures al_truthy(tuple(tlsrecord, str, i64)) */
+  function tlsBufRecord(fd: bigint, buf: string, off: bigint, deadline: bigint): P {
+    const ok5 = al_bool((al_wrap((al_len(buf) - off)) >= 5n));
+    const b0 = (al_truthy(ok5) ? buf : tlsFillAt(fd, buf, off, 5n, deadline));
+    const b: string = ((b0 === null) ? "" : b0);
+    const o = (al_truthy(ok5) ? off : 0n);
+    const hdr = ((b0 === null) ? "" : al_sub(b, o, al_wrap((o + 5n))));
+    if ((!al_truthy(tlsRecordHeaderOk(hdr)))) {
+      return null;
+    } else {
+      const n = al_wrap((5n + u16BeAt(hdr, 3n)));
+      const okb = al_bool((al_wrap((al_len(b) - o)) >= n));
+      const all = (al_truthy(okb) ? b : tlsFillAt(fd, b, o, n, deadline));
+      const o2 = (al_truthy(okb) ? o : 0n);
+      const end = al_wrap((o2 + n));
+      if ((all === null)) {
+        return null;
+      } else if ((end === al_len(all))) {
+        return [[al_at(hdr, 0n), hdr, al_sub(all, al_wrap((o2 + 5n)), end)], "", 0n];
+      } else {
+        return [[al_at(hdr, 0n), hdr, al_sub(all, al_wrap((o2 + 5n)), end)], all, end];
+      }
+    }
+  }
+
+  /**
    * Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
    * its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
    */
@@ -3049,7 +3221,7 @@ export namespace acr_tls {
       makeWord64(0n, 7n),
       sec,
       sec,
-      makeTlsmeta(null, 4867n, "", "")
+      makeTlsconnmeta(null, 4867n, "", "", "", 0n)
     );
     const ku = (bytesByte(24n) + bytesU24Be(1n) + bytesByte(1n));
     const nst = (bytesByte(4n) + bytesU24Be(15n) + bytesU32Be(3600n) + bytesU32Be(0n) + bytesByte(1n) + "a" + bytesU16Be(1n) + "b" + bytesU16Be(0n));
@@ -3144,17 +3316,17 @@ export namespace acr_tls {
 
   /** Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256). */
   export function acrTlsCipher(conn: TLSConnection): bigint {
-    return tlsmetaCipher(tlsconnectionMeta(conn));
+    return tlsconnmetaCipher(tlsconnectionMeta(conn));
   }
 
   /** Negotiated ALPN protocol, or "" when none was agreed. */
   export function acrTlsAlpn(conn: TLSConnection): string {
-    return tlsmetaAlpn(tlsconnectionMeta(conn));
+    return tlsconnmetaAlpn(tlsconnectionMeta(conn));
   }
 
   /** Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response. */
   export function acrTlsUpdateOwed(conn: TLSConnection): boolean {
-    return tlsmetaUpdateOwed(tlsconnectionMeta(conn));
+    return tlsUpdateOwed(conn);
   }
 
   /**
@@ -3162,7 +3334,7 @@ export namespace acr_tls {
    * verified client certificate on an mTLS server connection, or "" when the peer sent none.
    */
   export function acrTlsPeerCert(conn: TLSConnection): string {
-    return tlsmetaPeerCert(tlsconnectionMeta(conn));
+    return tlsconnmetaPeerCert(tlsconnectionMeta(conn));
   }
 
   /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
