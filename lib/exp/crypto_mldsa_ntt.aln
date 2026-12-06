@@ -4,7 +4,7 @@
   (import result :as res)
   (export mldsa-q montgomery-reduce reduce32 caddq freeze zeta ntt-at invntt-at
           product-at power2-round high-bits low-bits decompose make-hint use-hint
-          sign-mask eq-mask select-mask norm-mask z-norm-mask pack unpack hint-pack hint-unpack
+          sign-mask eq-mask select-mask norm-mask z-norm-mask reject-mask pack unpack hint-pack hint-unpack
           Parts parts-hi parts-lo)
 
   ;; Return the FIPS 204 prime modulus 2^23 - 2^13 + 1.
@@ -155,10 +155,15 @@
   ;; High and low parts of a canonical coefficient.
   (struct Parts (hi i64) (lo i64))
 
-  ;; Split r at d=13, rounding ties down so -4096 < r0 <= 4096.
+  ;; Round ties down at d=13; the scalar projection is also used by the Lean extractor.
+  (def- power-high ((r i64)) -> i64 (fxshr (fx+ r 4095) 13))
+
+  ;; Recover the low part from the rounded quotient without another division.
+  (def- power-low ((r i64) (hi i64)) -> i64 (fx- r (fxshl hi 13)))
+
+  ;; Split r at d=13 so -4096 < r0 <= 4096.
   (def power2-round ((r i64)) -> Parts
-    (let ((hi (fxshr (fx+ r 4095) 13)))
-      (make-parts hi (fx- r (fxshl hi 13)))))
+    (make-parts (power-high r) (power-low r (power-high r))))
 
   ;; Unwrapped high part: floor((r+gamma2-1)/(2*gamma2)), for canonical r and either FIPS gamma2.
   ;; The reciprocal is rounded down, and the quotient underestimates by at most one; correct with a mask.
@@ -213,6 +218,20 @@
   ;; Apply the same strict FIPS z bound in signing and verification.
   (def z-norm-mask ((z i64-vec) (count i64) (gamma1 i64) (beta i64)) -> i64
     (norm-mask z count (fx- gamma1 beta)))
+
+  ;; Count every hint bit without early termination.
+  (def- weight ((v i64-vec) (i i64) (end i64) (sum i64)) -> i64
+    (if (fx= i end) sum (weight v (fx+ i 1) end (fx+ sum (i64-vec-ref v i)))))
+
+  ;; Scan all four FIPS bounds: r0, ct0 and h have the same length, and h contains only bits.
+  (def reject-mask ((z i64-vec) (r0 i64-vec) (ct0 i64-vec) (h i64-vec)
+                    (gamma1 i64) (g i64) (beta i64) (omega i64)) -> i64
+    (let* ((kn (i64-vec-len r0))
+           (mz (z-norm-mask z (i64-vec-len z) gamma1 beta))
+           (mr (norm-mask r0 kn (fx- g beta)))
+           (mt (norm-mask ct0 kn g))
+           (mh (sign-mask (fx- omega (weight h 0 kn 0)))))
+      (fxor (fxor mz mr) (fxor mt mh))))
 
   ;; Pack coefficients with offset representation (top - x) or direct representation via public mul=1, top=0.
   (def- emit-bits ((v i64-vec) (i i64) (end i64) (d i64) (mul i64) (top i64) (a i64) (n i64) (s !strbuf))
@@ -275,9 +294,10 @@
         (res/Ok v)
         (res/Err "mldsa: noncanonical hint indices"))
       (let ((end (byte s (fx+ omega i))))
-        (if (or (fx< end used) (fx> end omega))
-          (res/Err "mldsa: invalid hint endpoint")
-          (hint-read s (fx+ i 1) k omega end (hint-row s used end -1 v (fxshl i 8)))))))
+        (cond
+          ((fx> end omega) (res/Err "mldsa: hint endpoint exceeds omega"))
+          ((fx< end used) (res/Err "mldsa: decreasing hint endpoint"))
+          (else (hint-read s (fx+ i 1) k omega end (hint-row s used end -1 v (fxshl i 8))))))))
 
   ;; Decode exactly omega+k bytes, rejecting noncanonical encodings. Result has one extra zero sentinel.
   (def hint-unpack ((s str) (k i64) (omega i64)) -> (res/Result i64-vec str)

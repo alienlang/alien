@@ -116,10 +116,18 @@ def trial(ossl, binary, work, params, seed, msg, ctx, rnd):
     # Encode z[0] = gamma1 - beta exactly, preserving the neighboring packed bits.
     z0 = int.from_bytes(valid[0][cbytes:cbytes + 3], "little")
     boundary = ((z0 & ~((1 << bits) - 1)) | beta).to_bytes(3, "little")
+    # A changed challenge also fails the lattice check. Assert these two failures at
+    # the decoder so the integration rejection cannot mask a missing structural check.
+    bad_z = valid[0][:cbytes] + boundary + valid[0][cbytes + 3:]
+    bad_endpoint = valid[0][:-k] + bytes([omega + 1]) + valid[0][1-k:]
+    check(rpc(binary, "oracle-decode", level, valid[0]) == "ok", f"{level}: valid signature did not decode")
+    check(rpc(binary, "oracle-decode", level, bad_z) == "mldsa: z out of range", f"{level}: decoder missed z bound")
+    check(rpc(binary, "oracle-decode", level, bad_endpoint) == "mldsa: hint endpoint exceeds omega",
+          f"{level}: decoder missed omega limit")
     bad_cases = (
         ("changed challenge", bytes([valid[0][0] ^ 1]) + valid[0][1:]),
-        ("z at strict bound", valid[0][:cbytes] + boundary + valid[0][cbytes + 3:]),
-        ("hint endpoint above omega", valid[0][:-k] + bytes([omega + 1]) + valid[0][1-k:]),
+        ("z at strict bound", bad_z),
+        ("hint endpoint above omega", bad_endpoint),
         *malformed_hints(valid, omega, k),
     )
     for label, bad in bad_cases:
@@ -141,7 +149,8 @@ def run_cases(ossl, binary, work, args, mode):
         for i in range(args.trials):
             count += trial(ossl, binary, work, params, rng.randbytes(32), rng.randbytes((1, 31, 513)[i % 3]),
                            rng.randbytes((0, 13, 255)[i % 3]), rng.randbytes(32))
-        print(f"[PASS] {mode} ML-DSA-{params[0]}: {count} OpenSSL 3.5.9 checks")
+        print(f"[PASS] {mode} ML-DSA-{params[0]}: {count} OpenSSL 3.5.9 checks, "
+              f"{3 * args.trials} production decoder checks", flush=True)
 
 
 def main():

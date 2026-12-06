@@ -35,6 +35,16 @@
 (def oracle-verify ((id i64) (pk str) (msg str) (ctx str) (signature str)) -> i64
   (if (m/mldsa-verify id (hx pk) (hx msg) (hx ctx) (hx signature)) 1 0))
 
+;; Report the production decoder's result separately from cryptographic verification.
+(def oracle-decode ((id i64) (signature str)) -> str
+  (decode-result id (hx signature)))
+
+;; Return a diagnostic from the same decoder that verification invokes.
+(def- decode-result ((id i64) (signature str)) -> str
+  (match (m/decode-signature id signature)
+    ((res/Ok _) "ok")
+    ((res/Err msg) msg)))
+
 ;; Create a repeated-byte fixture without embedding NULs in the source.
 (def- repeat-loop ((s !strbuf) (x i64) (i i64)) -> !strbuf
   (if (fx= i 0) s (repeat-loop (strbuf-push-byte! s x) x (fx- i 1))))
@@ -111,6 +121,41 @@
          (fx= (n/z-norm-mask (put good last b) count gamma1 beta) -1)
          (fx= (n/z-norm-mask (put good last (fx- 0 b)) count gamma1 beta) -1))))
 
+;; Test the inclusive hint limit and the strict norm cutoffs in the signing decision itself.
+(def- check-reject-mask ((g i64) (gamma1 i64) (beta i64) (omega i64)) -> bool
+  (let* ((size (fx+ omega 1))
+         (z (i64-vec-make size (fx- (fx- gamma1 beta) 1)))
+         (r0 (i64-vec-make size (fx- (fx- g beta) 1)))
+         (ct0 (i64-vec-make size (fx- 1 g)))
+         (h (put (i64-vec-make size 1) omega 0))
+         (bad-z (put z omega (fx- beta gamma1)))
+         (bad-r0 (put r0 omega (fx- g beta)))
+         (bad-ct0 (put ct0 omega (fx- 0 g)))
+         (bad-h (put h omega 1)))
+    (and (fx= (n/reject-mask z r0 ct0 h gamma1 g beta omega) 0)
+         (fx= (n/reject-mask bad-z r0 ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z bad-r0 ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z r0 bad-ct0 h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask z r0 ct0 bad-h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask bad-z bad-r0 bad-ct0 bad-h gamma1 g beta omega) -1))))
+
+;; Decode FIPS-sized zero-hint fixtures with only the last z value at or near the cutoff.
+(def- check-decode ((id i64) (count i64) (width i64) (gamma1 i64) (beta i64)
+                    (challenge-bytes i64) (omega i64) (rows i64)) -> bool
+  (let* ((last (fx- count 1))
+         (b (fx- gamma1 beta))
+         (z (i64-vec-make count 0))
+         (prefix (repeat-byte challenge-bytes 0))
+         (h (repeat-byte (fx+ omega rows) 0))
+         (legal (n/pack (put z last (fx- 1 b)) count width -1 gamma1))
+         (pos (n/pack (put z last b) count width -1 gamma1))
+         (neg (n/pack (put z last (fx- 0 b)) count width -1 gamma1))
+         (bad-h (cat (repeat-byte omega 0) (bytes-byte (fx+ omega 1)) (repeat-byte (fx- rows 1) 0))))
+    (and (equal (decode-result id (cat prefix legal h)) "ok")
+         (equal (decode-result id (cat prefix pos h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix neg h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix legal bad-h)) "mldsa: hint endpoint exceeds omega"))))
+
 ;; Check rounding ties, decomposition wraparound, canonical hints, and sampler failure paths.
 (def- boundaries () -> bool
   (let* ((a (n/power2-round 4096))
@@ -121,6 +166,10 @@
          (fx= (n/parts-hi c0) 0) (fx= (n/parts-lo c0) -1)
          (fx= (n/use-hint 1 8380416 95232) 43)
          (fx= (n/use-hint 1 8380416 261888) 15)
+         (fx= (n/use-hint 1 190464 95232) 0)
+         (fx= (n/use-hint 1 190465 95232) 2)
+         (fx= (n/use-hint 1 523776 261888) 0)
+         (fx= (n/use-hint 1 523777 261888) 2)
          (check-ntt) (check-zetas 0 (fxmod 4294967296 8380417))
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (small-fixture 2 0) (small-fixture 4 -3)
@@ -140,6 +189,12 @@
 (def main () -> str
   (cond
     ((not (boundaries)) (error "ML-DSA boundary, sampler or hint regression"))
+    ((not (and (check-decode 44 1024 18 131072 78 32 80 4)
+               (check-decode 65 1280 20 524288 196 48 55 6)
+               (check-decode 87 1792 20 524288 120 64 75 8))) (error "ML-DSA signature decoder bounds"))
+    ((not (and (check-reject-mask 95232 131072 78 80)
+               (check-reject-mask 261888 524288 196 55)
+               (check-reject-mask 261888 524288 120 75))) (error "ML-DSA signing reject mask"))
     ((not (roundtrip 44 1312 2560 2420 "")) (error "ML-DSA-44 round trip"))
     ((not (roundtrip 65 1952 4032 3309 "context")) (error "ML-DSA-65 round trip"))
     ((not (roundtrip 87 2592 4896 4627 (repeat-byte 255 165))) (error "ML-DSA-87 round trip"))
