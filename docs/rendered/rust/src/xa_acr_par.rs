@@ -958,7 +958,7 @@ fn xa_acr_par_future_abi() -> Val {
                 ]
             ],
             vec![sym("call-void"), "rt_acr_ensure_sched"],
-            vec![sym("call-void"), "rt_w2p_fut_drain_dead", vec![sym("tc-load"), sym("base")]],
+            vec![sym("call-void"), "rt_w2p_fut_gc_pressure"],
             vec![
                 sym("let*"),
                 vec![

@@ -2773,7 +2773,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
-        "bench/vision/run.aln"
+        "bench/vision/run.aln",
+        "bench/pathfind/driver.aln",
+        "bench/pathfind/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2977,7 +2979,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_vision_test.aln",
         "tests/exp_vision_regress_test.aln",
         "tests/exp_vision_hostile_test.aln",
-        "tests/exp_vision_oracle_test.aln"
+        "tests/exp_vision_oracle_test.aln",
+        "tests/exp_pathfind_test.aln",
+        "tests/exp_pathfind_hostile_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3795,6 +3799,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-vision-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["vision"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-pathfind-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pathfind"]),
             EnvS,
             Wd,
             nil
