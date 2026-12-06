@@ -594,9 +594,26 @@
                   (xa-be-a64-emit (list 'orr-r r-d r-d 17)))))))
     (xa-be-a64-store-gpr dst-xloc r-d s1)))
 
-;; Return `mt-opts` with slot 6 (`a64-lse-p`) set when `lse-p` is non-nil; otherwise return `mo` unchanged.
-(def xa-be-a64-mt-opts-with-lse (mo lse-p)
-  (if (null lse-p)
+;; Parse leading decimal digits from `s` starting at `i` until `.` or end of string.
+(def- xa-be-a64-parse-major-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xa-be-a64-parse-major-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+(def- xa-be-a64-minos-major (v)
+  (cond
+    ((null v) 17)
+    ((numberp v) (if (fx> v 0) (fxshr v 16) 17))
+    ((and (stringp v) (fx> (len v) 0)) (xa-be-a64-parse-major-loop v 0 (len v) 0))
+    (t 17)))
+
+;; Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
+(def xa-be-a64-mt-opts-with-lse (mo lse-mode)
+  (if (null lse-mode)
     mo
     (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
           (if (pairp mo) (xa-nth-safe 1 mo) nil)
@@ -604,40 +621,56 @@
           (if (pairp mo) (xa-nth-safe 3 mo) "")
           (if (pairp mo) (xa-nth-safe 4 mo) 0)
           (if (pairp mo) (xa-nth-safe 5 mo) 0)
-          t)))
+          (if (eq lse-mode 'off) 'off 'on))))
 
-;; Return `cmod` with ARMv8.1-A LSE atomics enabled in `mt-opts` slot 6 when `lse-p` is non-nil.
-(def xa-be-a64-cmod-with-lse (cmod lse-p)
-  (if (or (null lse-p) (null cmod))
+;; Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
+(def xa-be-a64-cmod-with-lse (cmod lse-mode)
+  (if (or (null lse-mode) (null cmod))
     cmod
     (let* ((cf (xa-cmod-cflags cmod))
-           (mo1 (xa-be-a64-mt-opts-with-lse (xa-cmod-mt-opts cmod) t)))
+           (mo1 (xa-be-a64-mt-opts-with-lse (xa-cmod-mt-opts cmod) lse-mode)))
       (xa-cmod-set-cflags cmod (xa-cflags-with-mt cf mo1)))))
 
-;; Return true when `cmod` should emit ARMv8.1-A LSE atomics (Apple Silicon targets or explicit `--a64-lse`).
+;; Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
+;; Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
 (def xa-be-a64-use-lse-p (cmod)
   (if (null cmod)
     nil
-    (let ((mo (xa-cmod-mt-opts cmod)))
-      (or (and (pairp mo) (not (null (xa-nth-safe 6 mo))))
-          (let ((td (xa-cmod-target-desc cmod)))
-            (and (not (null td)) (xa-tgt-apple-p td)))))))
+    (let* ((mo (xa-cmod-mt-opts cmod))
+           (mode (if (pairp mo) (xa-nth-safe 6 mo) nil)))
+      (cond
+        ((eq mode 'off) nil)
+        ((not (null mode)) t)
+        (t
+         (let ((td (xa-cmod-target-desc cmod)))
+           (if (null td)
+             nil
+             (let ((os (xa-tgt-os td)))
+               (cond
+                 ((or (equal os "darwin") (equal os "ios-sim")) t)
+                 ((equal os "ios")
+                  (fx>= (xa-be-a64-minos-major (if (pairp mo) (xa-nth-safe 4 mo) nil)) 16))
+                 (t nil))))))))))
 
-;; Scan argv tail for `--a64-lse` after `--` (so native runtime flag validation never rejects it).
-(def xa-be-a64-cli-lse-after-dd-p (argv seen-dd)
+;; Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+(def xa-be-a64-cli-lse-after-dd-p (argv seen-dd mode)
   (if (not (pairp argv))
-    nil
+    mode
     (let ((a (car argv)))
       (cond
-        ((and seen-dd (equal a "--a64-lse")) t)
-        ((equal a "--") (xa-be-a64-cli-lse-after-dd-p (cdr argv) t))
-        (t (xa-be-a64-cli-lse-after-dd-p (cdr argv) seen-dd))))))
+        ((and seen-dd (equal a "--a64-lse"))
+         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'on))
+        ((and seen-dd (equal a "--no-a64-lse"))
+         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t 'off))
+        ((equal a "--")
+         (xa-be-a64-cli-lse-after-dd-p (cdr argv) t mode))
+        (t (xa-be-a64-cli-lse-after-dd-p (cdr argv) seen-dd mode))))))
 
-;; Return true when `--a64-lse` (after `--`) is present in the compiler process argv (Stage-0 safe).
+;; Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 (def xa-be-a64-cli-lse-p () (!io !try)
   (let ((r (xa-try (lambda () (sys-argv)))))
     (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
-      (xa-be-a64-cli-lse-after-dd-p (cdr (vec-ref r 1)) nil)
+      (xa-be-a64-cli-lse-after-dd-p (cdr (vec-ref r 1)) nil nil)
       nil)))
 
 ;; Select the width-specific ARMv8.1-A LSE opcode for `kind` (`"cas"`, `"xadd"`, or `"xchg"`) and `mty`.

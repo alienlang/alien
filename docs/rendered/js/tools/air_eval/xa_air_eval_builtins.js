@@ -3412,6 +3412,7 @@ function xaireExecLConv(inst, st) {
       case sym("l.fdiv"):
       case sym("l.fsqrt"):
       case sym("l.fma"):
+      case sym("l.fmsub"):
       case sym("l.cvt.i64.f64"):
       case sym("l.cvt.f64.i64"):
       case sym("l.cvt.f32.f64"):
@@ -3988,6 +3989,7 @@ function xaireExecInst(inst, st) {
     case sym("l.fdiv"):
     case sym("l.fsqrt"):
     case sym("l.fma"):
+    case sym("l.fmsub"):
     case sym("l.cvt.i64.f64"):
     case sym("l.cvt.f64.i64"):
     case sym("l.cvt.f32.f64"):

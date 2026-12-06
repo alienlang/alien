@@ -1758,6 +1758,8 @@ pub fn xac_print_help() -> i64 {
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
     print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)");
+    print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)");
+    print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)");
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
@@ -2626,6 +2628,10 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_set_acr_workers((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--target") {
             xac_take_target(rest, opts)
+        } else if (a == "--a64-lse") {
+            xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
+        } else if (a == "--no-a64-lse") {
+            xac_parse_args_loop(rest, map_put(opts, "a64-lse", "off"))
         } else if (a == "--lib-prefix") {
             xac_take_lib_prefix(rest, opts)
         } else if (a == "--android-api") {

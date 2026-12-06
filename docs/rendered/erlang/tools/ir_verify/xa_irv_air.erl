@@ -1486,6 +1486,7 @@ xav_air_op_rows() ->
         ["l.fdiv", 2, 2, nil],
         ["l.fsqrt", 1, 1, nil],
         ["l.fma", 3, 3, nil],
+        ["l.fmsub", 3, 3, nil],
         ["l.fcmp", 2, 3, nil],
         ["l.fence", 0, 1, nil],
         ["l.fp.get", 0, 0, true],
@@ -2752,7 +2753,8 @@ xav_air_l_misc_typing_err(Dsts, Op, Args, ValTy) ->
                 (Op =:= "l.fmul") orelse
                 (Op =:= "l.fdiv") orelse
                 (Op =:= "l.fsqrt") orelse
-                (Op =:= "l.fma")) of
+                (Op =:= "l.fma") orelse
+                (Op =:= "l.fmsub")) of
                 true -> case xav_air_dst1_err(Dsts, "float", Op) of
                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                     _ ->

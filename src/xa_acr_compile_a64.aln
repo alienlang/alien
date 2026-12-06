@@ -982,8 +982,8 @@
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
                   (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
-                  (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
-                  (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
+                  (exp-ir (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil))
+                  (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b)))
                   (sa-p (xa-obj-sa-anchor-p lib-p1 exps cbs))
                   (main-ir0 (cond
                               (lib-p1 nil)

@@ -20827,20 +20827,23 @@ export function xaObjA64CompileFns(funcs: unknown, fnLblMap: unknown, dataMap: u
 }
 
 /** Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf. */
-export function xaObjA64EmitTrampsIndexed(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, acc: unknown): unknown {
+export function xaObjA64EmitTrampsIndexed(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, acc: unknown): unknown {
   if ((exps === null)) {
     return xaObjFlattenIrsRev(reverse(acc), null);
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const tir = xaBeA64EmitExportCTrampLblOpts(d, libPfx, tgtDesc, flbl, libP);
-    return xaObjA64EmitTrampsIndexed(tail(exps), libPfx, tgtDesc, fnLblMap, libP, idx, cons(xaBeA64LeafTramp(d, flbl, idx, tir), acc));
+    const tir = xaBeA64EmitExportCTrampLblOptsLse(d, libPfx, tgtDesc, flbl, libP, lseP);
+    return xaObjA64EmitTrampsIndexed(tail(exps), libPfx, tgtDesc, fnLblMap, libP, idx, lseP, cons(xaBeA64LeafTramp(d, flbl, idx, tir), acc));
   }
 }
 
 /** Preserve the general entry at call sites without matched AIR and MIR bodies. */
 export function xaObjA64EmitTrampsOpts(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, acc: unknown): unknown {
-  return xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, null, acc);
+  return xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, null, (
+    al_bool((!(tgtDesc === null))) &&
+    (al_equal(xaTgtOs(tgtDesc), "darwin") || al_equal(xaTgtOs(tgtDesc), "ios-sim"))
+  ), acc);
 }
 
 /** Emit AArch64 export-c trampolines for all exports using resolved AIR function labels from fn-lbl-map. */
@@ -21209,8 +21212,8 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       ? xaBeA64LeafIndex(xaAirModFuncs(lmod), uIrs, new Map())
       : null
   );
-  const expIr = xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, null);
-  const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
+  const expIr = xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, xaBeA64UseLseP(cmod0), null);
+  const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0));
   const saP = xaObjSaAnchorP(libP, exps, cbs);
   const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
   const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
@@ -21458,7 +21461,7 @@ export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outOb
       : true
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const mtOpts = xaMtOptsMk(td, true, libP, pfx, minos, sdk);
+  const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
   const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
@@ -21583,6 +21586,8 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(rest, mapPut(opts, "contracts", true));
     } else if (al_equal(a, "--eval-host")) {
       return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
+    } else if ((al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse"))) {
+      return xaObjCliParse(rest, mapPut(opts, "a64-lse", al_equal(a, "--a64-lse")));
     } else if (al_equal(a, "--file")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {

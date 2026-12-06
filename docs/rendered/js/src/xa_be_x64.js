@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1002 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 1008 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2144,92 +2144,95 @@ function xaBeX64InstMayUseTmpP(ins) {
                   (
                     al_equal(op, "l.fma") ||
                     (
-                      al_equal(op, "l.fsqrt") ||
+                      al_equal(op, "l.fmsub") ||
                       (
-                        al_equal(op, "l.fadd") ||
+                        al_equal(op, "l.fsqrt") ||
                         (
-                          al_equal(op, "l.fsub") ||
+                          al_equal(op, "l.fadd") ||
                           (
-                            al_equal(op, "l.fmul") ||
+                            al_equal(op, "l.fsub") ||
                             (
-                              al_equal(op, "l.fdiv") ||
+                              al_equal(op, "l.fmul") ||
                               (
-                                al_equal(op, "l.fcmp") ||
+                                al_equal(op, "l.fdiv") ||
                                 (
-                                  al_equal(op, "l.cvt.i64.f64") ||
+                                  al_equal(op, "l.fcmp") ||
                                   (
-                                    al_equal(op, "l.cvt.f64.i64") ||
+                                    al_equal(op, "l.cvt.i64.f64") ||
                                     (
-                                      al_equal(op, "l.cvt.f32.f64") ||
+                                      al_equal(op, "l.cvt.f64.i64") ||
                                       (
-                                        al_equal(op, "l.cvt.f64.f32") ||
+                                        al_equal(op, "l.cvt.f32.f64") ||
                                         (
-                                          al_equal(op, "l.add.ovf") ||
+                                          al_equal(op, "l.cvt.f64.f32") ||
                                           (
-                                            al_equal(op, "l.sub.ovf") ||
+                                            al_equal(op, "l.add.ovf") ||
                                             (
-                                              al_equal(op, "l.mul.ovf") ||
+                                              al_equal(op, "l.sub.ovf") ||
                                               (
-                                                al_equal(op, "l.add.c") ||
+                                                al_equal(op, "l.mul.ovf") ||
                                                 (
-                                                  al_equal(op, "l.sub.c") ||
+                                                  al_equal(op, "l.add.c") ||
                                                   (
-                                                    al_equal(op, "l.load") ||
+                                                    al_equal(op, "l.sub.c") ||
                                                     (
-                                                      al_equal(op, "l.load.imm") ||
+                                                      al_equal(op, "l.load") ||
                                                       (
-                                                        al_equal(op, "l.load.vol") ||
+                                                        al_equal(op, "l.load.imm") ||
                                                         (
-                                                          al_equal(op, "l.load.acq") ||
+                                                          al_equal(op, "l.load.vol") ||
                                                           (
-                                                            al_equal(op, "l.load.sc") ||
+                                                            al_equal(op, "l.load.acq") ||
                                                             (
-                                                              al_equal(op, "l.loadx") ||
+                                                              al_equal(op, "l.load.sc") ||
                                                               (
-                                                                al_equal(op, "l.store") ||
+                                                                al_equal(op, "l.loadx") ||
                                                                 (
-                                                                  al_equal(op, "l.store.rel") ||
+                                                                  al_equal(op, "l.store") ||
                                                                   (
-                                                                    al_equal(op, "l.store.sc") ||
+                                                                    al_equal(op, "l.store.rel") ||
                                                                     (
-                                                                      al_equal(op, "l.storex") ||
+                                                                      al_equal(op, "l.store.sc") ||
                                                                       (
-                                                                        al_equal(op, "l.tc.load") ||
+                                                                        al_equal(op, "l.storex") ||
                                                                         (
-                                                                          al_equal(op, "l.tc.store") ||
+                                                                          al_equal(op, "l.tc.load") ||
                                                                           (
-                                                                            al_equal(op, "v.load") ||
+                                                                            al_equal(op, "l.tc.store") ||
                                                                             (
-                                                                              al_equal(op, "v.store") ||
+                                                                              al_equal(op, "v.load") ||
                                                                               (
-                                                                                al_equal(op, "v.add") ||
+                                                                                al_equal(op, "v.store") ||
                                                                                 (
-                                                                                  al_equal(op, "v.mul") ||
+                                                                                  al_equal(op, "v.add") ||
                                                                                   (
-                                                                                    al_equal(op, "v.fma") ||
+                                                                                    al_equal(op, "v.mul") ||
                                                                                     (
-                                                                                      al_equal(op, "v.cmpeq") ||
+                                                                                      al_equal(op, "v.fma") ||
                                                                                       (
-                                                                                        al_equal(op, "v.movemask") ||
+                                                                                        al_equal(op, "v.cmpeq") ||
                                                                                         (
-                                                                                          al_equal(op, "v.broadcast") ||
+                                                                                          al_equal(op, "v.movemask") ||
                                                                                           (
-                                                                                            al_equal(op, "v.reduce") ||
+                                                                                            al_equal(op, "v.broadcast") ||
                                                                                             (
-                                                                                              al_equal(op, "l.eq") ||
+                                                                                              al_equal(op, "v.reduce") ||
                                                                                               (
-                                                                                                al_equal(op, "l.ne") ||
+                                                                                                al_equal(op, "l.eq") ||
                                                                                                 (
-                                                                                                  al_equal(op, "l.lt") ||
+                                                                                                  al_equal(op, "l.ne") ||
                                                                                                   (
-                                                                                                    al_equal(op, "l.le") ||
+                                                                                                    al_equal(op, "l.lt") ||
                                                                                                     (
-                                                                                                      al_equal(op, "l.gt") ||
+                                                                                                      al_equal(op, "l.le") ||
                                                                                                       (
-                                                                                                        al_equal(op, "l.ge") ||
+                                                                                                        al_equal(op, "l.gt") ||
                                                                                                         (
-                                                                                                          al_equal(op, "l.ult") ||
-                                                                                                          (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                          al_equal(op, "l.ge") ||
+                                                                                                          (
+                                                                                                            al_equal(op, "l.ult") ||
+                                                                                                            (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                          )
                                                                                                         )
                                                                                                       )
                                                                                                     )
@@ -8921,9 +8924,10 @@ function xaBeX64OpXmmReg(op, locMap, vmap, fr) {
   }
 }
 
-/** Emit the SSE2 fallback with private temporaries for its destructive multiply/add. */
-function xaBeX64EmitSoftFma(simd16P, ety, d0Xloc, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+/** Emit the SSE2 fallback for `l.fma` (`neg-b-p = nil`, `c + a*b`) or `l.fmsub` (`neg-b-p = t`, `c - a*b`). */
+function xaBeX64EmitSoftFmaEx(simd16P, negBP, ety, d0Xloc, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
   const f32P = al_equal(ety, "f32");
+  const addOp = (al_truthy(negBP) ? 87n : 86n);
   const dx = xaBeX64OpXmmId(d0Xloc);
   const rD = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));
   const bx = xaBeX64OpXmmReg(opB, locMap, vmap, fr);
@@ -8948,12 +8952,12 @@ function xaBeX64EmitSoftFma(simd16P, ety, d0Xloc, opA, opB, opC, locMap, vmap, f
     const __th_3 = xaBeX64Emit([116n, t2, t2], __th_2);
     const __th_4 = xaBeX64Emit([116n, rD, rD], __th_3);
     const __th_5 = xaBeX64Emit([88n, t1, t2], __th_4);
-    const __th_6 = xaBeX64Emit([86n, rD, t1], __th_5);
+    const __th_6 = xaBeX64Emit([addOp, rD, t1], __th_5);
     return xaBeX64Emit([117n, rD, rD], __th_6);
   })() : ((!al_truthy(simd16P)) ? (() => {
     const __th_1 = s1;
     const __th_2 = xaBeX64Emit([88n, t1, t2], __th_1);
-    return xaBeX64Emit([86n, rD, t1], __th_2);
+    return xaBeX64Emit([addOp, rD, t1], __th_2);
   })() : (() => {
     const __th_1 = s1;
     const __th_2 = xaBeX64Emit([100n, t1, t2], __th_1);
@@ -8972,11 +8976,26 @@ function xaBeX64EmitSoftFma(simd16P, ety, d0Xloc, opA, opB, opC, locMap, vmap, f
   }
 }
 
-/**
- * Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
- * Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
- */
-function xaBeX64EmitHwFma(packedP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+/** Emit the SSE2 fallback with private temporaries for its destructive multiply/add. */
+function xaBeX64EmitSoftFma(simd16P, ety, d0Xloc, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+  return xaBeX64EmitSoftFmaEx(simd16P, null, ety, d0Xloc, opA, opB, opC, locMap, vmap, fr, dataMap, st);
+}
+
+/** Flip the IEEE-754 sign bit of scalar XMM `rb` (bit 31 for f32, bit 63 for f64) using r11 and saved r10. */
+// local
+function xaBeX64NegXmmSign(rb, ety, tmp3, st) {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([3n, 5n, tmp3, 10n], __th_1);
+  const __th_3 = xaBeX64Emit([80n, 11n, rb], __th_2);
+  const __th_4 = xaBeX64Emit([4n, 10n, 1n], __th_3);
+  const __th_5 = xaBeX64Emit([34n, 10n, (al_equal(ety, "f32") ? 31n : 63n)], __th_4);
+  const __th_6 = xaBeX64Emit([27n, 11n, 10n], __th_5);
+  const __th_7 = xaBeX64Emit([79n, rb, 11n], __th_6);
+  return xaBeX64Emit([2n, 10n, 5n, tmp3], __th_7);
+}
+
+/** Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for `l.fma` (`neg-b-p = nil`) or `l.fmsub` (`neg-b-p = t`). */
+function xaBeX64EmitHwFmaEx(packedP, negBP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
   const dx = xaBeX64OpXmmId(dst);
   const ax = xaBeX64OpXmmReg(opA, locMap, vmap, fr);
   const bx = xaBeX64OpXmmReg(opB, locMap, vmap, fr);
@@ -8985,15 +9004,20 @@ function xaBeX64EmitHwFma(packedP, ety, dst, opA, opB, opC, locMap, vmap, fr, da
   const forbid = [rd, ax, bx, cx];
   const saveA = (al_bool((ax < 0n)) || (al_bool((ax === rd)) && al_bool((!(cx === rd)))));
   const ra = (al_truthy(saveA) ? xaBeX64PickXmmTemp(forbid) : ax);
-  const sameAb = (al_truthy(saveA) ? al_equal(opA, opB) : null);
+  const sameAb = ((!al_truthy(negBP)) ? (al_truthy(saveA) ? al_equal(opA, opB) : null) : null);
   const saveB = (
-    al_bool((!al_truthy(sameAb))) &&
-    (al_bool((bx < 0n)) || (al_bool((bx === rd)) && al_bool((!(cx === rd)))))
+    al_truthy(negBP)
+      ? negBP
+      : (
+        al_bool((!al_truthy(sameAb))) &&
+        (al_bool((bx < 0n)) || (al_bool((bx === rd)) && al_bool((!(cx === rd)))))
+      )
   );
   const rb = (al_truthy(sameAb) ? ra : (al_truthy(saveB) ? xaBeX64PickXmmTemp(cons(ra, forbid)) : bx));
   const tmp0 = xaBeX64FrTmp0(fr);
   const tmp1 = xaBeX64FrTmp1(fr);
   const tmp2 = xaBeX64FrTmp2(fr);
+  const tmp3 = xaBeX64FrTmp3(fr);
   const s0 = ((dx < 0n) ? xaBeX64Emit(xaBeX64XmmSaveIns(fr, 5n, tmp0, rd), st) : st);
   const s1 = (
     al_truthy(saveA)
@@ -9013,9 +9037,10 @@ function xaBeX64EmitHwFma(packedP, ety, dst, opA, opB, opC, locMap, vmap, fr, da
       })()
       : s1
   );
+  const s2b = (al_truthy(negBP) ? xaBeX64NegXmmSign(rb, ety, tmp3, s2) : s2);
   const opc = (al_truthy(packedP) ? (al_equal(ety, "f32") ? 125n : 110n) : (al_equal(ety, "f32") ? 162n : 161n));
   const s3 = (() => {
-    const __th_1 = s2;
+    const __th_1 = s2b;
     const __th_2 = xaBeX64LoadOpXmmTyped(opC, ety, rd, locMap, vmap, fr, dataMap, __th_1);
     return xaBeX64Emit([opc, rd, ra, rb], __th_2);
   })();
@@ -9030,8 +9055,13 @@ function xaBeX64EmitHwFma(packedP, ety, dst, opA, opB, opC, locMap, vmap, fr, da
   }
 }
 
-/** Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path. */
-function xaBeX64EmitHwFmaCore(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+/** Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result. */
+function xaBeX64EmitHwFma(packedP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+  return xaBeX64EmitHwFmaEx(packedP, null, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st);
+}
+
+/** Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path (`neg-b-p` for `l.fmsub`). */
+function xaBeX64EmitHwFmaCoreEx(simd16P, negBP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
   const ls = xaBeX64NewLbl(".Lfmasf_", st);
   const ld = xaBeX64NewLbl(".Lfmadn_", tail(ls));
   const s0 = (() => {
@@ -9039,16 +9069,21 @@ function xaBeX64EmitHwFmaCore(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr
     const __th_2 = xaBeX64Emit([16n, 11n, "rt_has_avx2_fma"], __th_1);
     const __th_3 = xaBeX64Emit([28n, 11n, 11n], __th_2);
     const __th_4 = xaBeX64Emit([5n, "e", head(ls)], __th_3);
-    const __th_5 = xaBeX64EmitHwFma(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, __th_4);
+    const __th_5 = xaBeX64EmitHwFmaEx(simd16P, negBP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, __th_4);
     return xaBeX64Emit([0n, head(ld)], __th_5);
   })();
   const s1 = [[[0n, head(ls)]], null, nth(2n, s0)];
   const s2 = (
     (al_truthy(simd16P) && al_equal(ety, "f32"))
       ? xaBeX64EmitVLaneOp("v.fma", dst, [sym("vec"), sym("f32"), 4n], opA, opB, opC, locMap, vmap, fr, dataMap, s1)
-      : xaBeX64EmitSoftFma(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, s1)
+      : xaBeX64EmitSoftFmaEx(simd16P, negBP, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, s1)
   );
   return [nth(0n, s0), xaAppendFast(cons([7n, head(ld)], nth(0n, s2)), nth(1n, s0)), nth(2n, s2)];
+}
+
+/** Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path. */
+function xaBeX64EmitHwFmaCore(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+  return xaBeX64EmitHwFmaCoreEx(simd16P, null, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, st);
 }
 
 /** Lower v.fma using runtime-checked FMA3 for (vec f64 2) and (vec f32 4), or lane emulation for other vector types. */
@@ -10907,8 +10942,12 @@ function xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2) {
           } else {
             return s5;
           }
-        } else if (al_equal(opstr, "l.fma")) {
-          return xaBeX64EmitFma(d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
+        } else if ((al_equal(opstr, "l.fma") || al_equal(opstr, "l.fmsub"))) {
+          if (al_equal(opstr, "l.fmsub")) {
+            return xaBeX64EmitFmsub(d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
+          } else {
+            return xaBeX64EmitFma(d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
+          }
         } else if (al_equal(opstr, "l.fcmp")) {
           return xaBeX64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
         } else if (al_equal(opstr, "l.fence")) {
@@ -11438,6 +11477,12 @@ function xaBeX64SysNum(sname) {
 function xaBeX64EmitFma(dstXloc, d0Ty, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
   const ety = (al_equal(al_str(d0Ty), "f32") ? "f32" : "f64");
   return xaBeX64EmitHwFmaCore(null, ety, dstXloc, opA, opB, opC, locMap, vmap, fr, dataMap, st);
+}
+
+/** Exact hardware fused multiply-subtract (`c - a*b` via sign-flipped `b` + FMA3) + clean scalar SSE2 fallback. */
+function xaBeX64EmitFmsub(dstXloc, d0Ty, opA, opB, opC, locMap, vmap, fr, dataMap, st) {
+  const ety = (al_equal(al_str(d0Ty), "f32") ? "f32" : "f64");
+  return xaBeX64EmitHwFmaCoreEx(null, true, ety, dstXloc, opA, opB, opC, locMap, vmap, fr, dataMap, st);
 }
 
 /**
@@ -14139,12 +14184,16 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
           } else {
             const ipos = al_wrap((bstart + al_wrap((2n * al_wrap((i + 1n))))));
             const st1 = (
-              ((c0 === 108n) && (c2 === 102n) && al_equal(opstr, "l.fma"))
+              ((c0 === 108n) && (c2 === 102n) && (al_equal(opstr, "l.fma") || al_equal(opstr, "l.fmsub")))
                 ? (() => {
                   const args = xaAirInstArgs(ins);
                   const d0 = head(xaAirInstDsts(ins));
                   const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
-                  return xaBeX64EmitFma(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st);
+                  if (al_equal(opstr, "l.fmsub")) {
+                    return xaBeX64EmitFmsub(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st);
+                  } else {
+                    return xaBeX64EmitFma(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st);
+                  }
                 })()
                 : xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2)
             );
@@ -28257,6 +28306,24 @@ function xaBeX64NogcFixtureCli() {
   const obj = xaEmitX64ObjBundle(code, null, 0n, null, exts, null);
   xaObjWriteFile(head(tail(args)), xaObjElfEmit(obj));
   return 0n;
+}
+
+/** Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary. */
+function xaBeX64EmitAirRawElf(forms) {
+  const pr = xaAirParseMod(head(forms));
+  const cr = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr(("parse: " + al_str(tail(pr))))
+  );
+  if (al_truthy(xaAirErrP(cr))) {
+    throw new Error(("xa-be-x64-emit-air-raw-elf: " + al_str(tail(cr))));
+  } else {
+    const drv = xaNormInsts(head(tail(forms)));
+    const dat = xaAppendFast(xaNormInsts(nth(2n, forms)), xaNormInsts(reverse(xaCmodXcmdata(nth(1n, tail(cr))))));
+    const code = xaAppendFast(drv, xaNormInsts(xaObjFlattenIrsRev(nth(0n, tail(cr)), null)));
+    return xaEmitElfPacked(code, dat, 0n);
+  }
 }
 
 /** Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist. */

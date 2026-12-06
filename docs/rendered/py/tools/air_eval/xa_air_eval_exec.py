@@ -1011,6 +1011,22 @@ def xaire_eval_l_float(op: str, args: XaaeAnyList, d0ty: Any):
                     (True, xaire_mk_f64((xaire_f32_fma(a, b, c) if al_truthy(is_f32) else xaire_f64_fma(a, b, c))))
                 )
             )
+        case "l.fmsub":
+            return xaire_req_min_arity(
+                3,
+                "l.fmsub",
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(
+                        b(xaire_req_f64(nth(1, args), op)),
+                        c(xaire_req_f64(nth(2, args), op))
+                    ),
+                    (
+                        lambda nb:
+                            (True, xaire_mk_f64((xaire_f32_fma(a, nb, c) if al_truthy(is_f32) else xaire_f64_fma(a, nb, c))))
+                    )(xaire_f64_neg_bits(b))
+                )
+            )
         case "l.cvt.i64.f64":
             return xaire_req_min_arity(
                 1,

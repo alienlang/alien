@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 88 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -839,9 +839,36 @@ def xa_be_a64_emit_fcmp(dst_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     )(s0)))
     return xa_be_a64_store_gpr(dst_xloc, r_d, s1)
 
-# Return `mt-opts` with slot 6 (`a64-lse-p`) set when `lse-p` is non-nil; otherwise return `mo` unchanged.
-def xa_be_a64_mt_opts_with_lse(mo, lse_p):
-    if (lse_p is None):
+# Parse leading decimal digits from `s` starting at `i` until `.` or end of string.
+# local
+def xa_be_a64_parse_major_loop(s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xa_be_a64_parse_major_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return acc
+
+# Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+# local
+def xa_be_a64_minos_major(v):
+    if (v is None):
+        return 17
+    elif numberp(v):
+        if (v > 0):
+            return (v >> 16)
+        else:
+            return 17
+    elif (stringp(v) and (al_len(v) > 0)):
+        return xa_be_a64_parse_major_loop(v, 0, al_len(v), 0)
+    else:
+        return 17
+
+# Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
+def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
+    if (lse_mode is None):
         return mo
     else:
         return [
@@ -851,49 +878,64 @@ def xa_be_a64_mt_opts_with_lse(mo, lse_p):
             (xa_nth_safe(3, mo) if pairp(mo) else ""),
             (xa_nth_safe(4, mo) if pairp(mo) else 0),
             (xa_nth_safe(5, mo) if pairp(mo) else 0),
-            True
+            (sym("off") if al_eq(lse_mode, sym("off")) else sym("on"))
         ]
 
-# Return `cmod` with ARMv8.1-A LSE atomics enabled in `mt-opts` slot 6 when `lse-p` is non-nil.
-def xa_be_a64_cmod_with_lse(cmod, lse_p):
-    if ((lse_p is None) or (cmod is None)):
+# Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
+def xa_be_a64_cmod_with_lse(cmod, lse_mode):
+    if ((lse_mode is None) or (cmod is None)):
         return cmod
     else:
         cf = xa_cmod_cflags(cmod)
-        mo1 = xa_be_a64_mt_opts_with_lse(xa_cmod_mt_opts(cmod), True)
+        mo1 = xa_be_a64_mt_opts_with_lse(xa_cmod_mt_opts(cmod), lse_mode)
         return xa_cmod_set_cflags(cmod, xa_cflags_with_mt(cf, mo1))
 
-# Return true when `cmod` should emit ARMv8.1-A LSE atomics (Apple Silicon targets or explicit `--a64-lse`).
+# Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
+# Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
 def xa_be_a64_use_lse_p(cmod):
     if (cmod is None):
         return None
     else:
         mo = xa_cmod_mt_opts(cmod)
-        return (
-            True
-            if (pairp(mo) and (not (xa_nth_safe(6, mo) is None)))
-            else (lambda td: (xa_tgt_apple_p(td) if (not (td is None)) else None))(xa_cmod_target_desc(cmod))
-        )
+        mode = (xa_nth_safe(6, mo) if pairp(mo) else None)
+        if al_eq(mode, sym("off")):
+            return None
+        elif (not (mode is None)):
+            return True
+        else:
+            td = xa_cmod_target_desc(cmod)
+            if (td is None):
+                return None
+            else:
+                os = xa_tgt_os(td)
+                if (al_equal(os, "darwin") or al_equal(os, "ios-sim")):
+                    return True
+                elif al_equal(os, "ios"):
+                    return al_bool((xa_be_a64_minos_major((xa_nth_safe(4, mo) if pairp(mo) else None)) >= 16))
+                else:
+                    return None
 
-# Scan argv tail for `--a64-lse` after `--` (so native runtime flag validation never rejects it).
-def xa_be_a64_cli_lse_after_dd_p(argv, seen_dd):
+# Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+def xa_be_a64_cli_lse_after_dd_p(argv, seen_dd, mode):
     if (not pairp(argv)):
-        return None
+        return mode
     else:
         a = head(argv)
         if (al_truthy(seen_dd) and al_equal(a, "--a64-lse")):
-            return True
+            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, sym("on"))
+        elif (al_truthy(seen_dd) and al_equal(a, "--no-a64-lse")):
+            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, sym("off"))
         elif al_equal(a, "--"):
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True)
+            return xa_be_a64_cli_lse_after_dd_p(tail(argv), True, mode)
         else:
-            return xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd)
+            return xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd, mode)
 
-# Return true when `--a64-lse` (after `--`) is present in the compiler process argv (Stage-0 safe).
+# Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 # !caps: (!io !try)
 def xa_be_a64_cli_lse_p():
     r = xa_try((lambda : sys_argv()))
     if (al_eq(r[0], sym("ok")) and pairp(r[1])):
-        return xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None)
+        return xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None, None)
     else:
         return None
 
