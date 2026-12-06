@@ -1259,7 +1259,8 @@
       (xa-air-rt-jit-filter-keys (cdr xs)
         (if (xa-air-rt-jit-skip-key-p x) acc (cons x acc))))))
 
-;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+;; every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 (def xa-air-rt-jit-syms-from (lmap)
   (let* ((bclo (xa-air-rt-bclo-table))
          (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
@@ -1429,7 +1430,8 @@
     (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
 
 ;; Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
-;; and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+;; that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+;; symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
 (def xa-air-rt-m4b-selftest ()
   (let* ((m-x64 (xa-air-rt-full-mod "x86-64"))
          (m-a64 (xa-air-rt-full-mod "aarch64"))
@@ -1483,10 +1485,28 @@
                ((not (and (xa-air-rt-m4b-str-in-p "rt_sb_catch" pads) (xa-air-rt-m4b-str-in-p "rt_try_catch" pads)))
                 (cons (cat "m4b unwind landing pads not found: " (str pads)) e3))
                ((null stale) e3)
-               (t (cons (cat "m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " (str stale)) e3)))))
-    (if (null e4)
+               (t (cons (cat "m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " (str stale)) e3))))
+         ;; R91 regression: no exported JIT symbol (hand-assembled leaves and RW globals included) may be skip-listed
+         ;; or name an `_ffi_` routine, so rt_jit_symtab never lets a JIT or Tier-1 sandbox unit link raw-memory code.
+         (leaks (xa-air-rt-jit-raw-leaks (xa-air-rt-jit-syms-from lmap) nil))
+         (e5 (if (null leaks) e4 (cons (cat "rt_jit_symtab exports raw-memory/--lib/PAL symbols: " (str leaks)) e4)))
+         ;; R91 regression: the BMI2 probe's stack copy of its env key must spell ALIEN_NO_BMI2= exactly.
+         (bkey (xa-rt-bmi2-probe-key (xa-rt-ffi-bmi2-x64-ir) 0 nil 0))
+         (e6 (if (equal bkey "ALIEN_NO_BMI2=")
+               e5
+               (cons (cat "rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: " (str bkey)) e5))))
+    (if (null e6)
       (list t "xa-air-rt-m4b-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
-      (list nil "xa-air-rt-m4b-selftest" (reverse e4)))))
+      (list nil "xa-air-rt-m4b-selftest" (reverse e6)))))
+
+;; JIT-exported names (in order) that the skip filter rejects or that contain `_ffi_`, the raw-memory FFI marker
+;; also carried by escaped namespaces such as `rt_fbip_ffi_*`; nil when `rt_jit_symtab` is clean.
+(def xa-air-rt-jit-raw-leaks (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (car xs)))
+      (xa-air-rt-jit-raw-leaks (cdr xs)
+        (if (or (xa-air-rt-jit-skip-key-p s) (and (stringp s) (fx>= (string-find s "_ffi_" 0) 0))) (cons s acc) acc)))))
 
 ;;; ============================================================================
 ;;; 7. Self-Test (xa-air-rt-selftest)
