@@ -425,7 +425,7 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-;; Generates all 7 SVG charts and all 12 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 7 SVG charts and all 13 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results verif conc ml)
   (let ((svg-outputs
           (list
@@ -444,9 +444,10 @@
             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
                   (bsvg/build-svg-code-and-binary results))))
         (blocks
-          (put (put (put (put (put (put (put (put (put (put (put (put (map)
+          (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
             "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
             "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
+            "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
             "HEADLINE_TABLE" (bmd/build-headline-table results verif))
             "STEADY_SUMMARY" (bmd/build-steady-summary results))
             "STEADY_TABLE" (bmd/build-steady-table results))
@@ -506,6 +507,7 @@
                                      (list
                                        (cons (sh/path-join root "README.md")
                                              (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
+                                                   "HIGHLIGHTS_CONC"
                                                    "HEADLINE_TABLE" "STEADY_SUMMARY"
                                                    "CONCURRENCY_SUMMARY" "ML_BENCH_SUMMARY"))
                                        (cons (sh/path-join root "docs/benchmarks.md")
