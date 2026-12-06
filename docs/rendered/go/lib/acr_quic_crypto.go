@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 1 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 1 structs | 0 effectful]
 package acr_quic_crypto
 
 // Alien semantics helpers used below
@@ -430,11 +430,28 @@ func protectLongRaw(ptype int64, dcid string, scid string, token string, pn int6
 	)
 }
 
+// True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+// matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+// local
+func unprotectArgsOk(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string) bool {
+	klen := quicKeyLen(cipher)
+	return (((cipher == cipherAes128Gcm()) ||
+			(cipher == cipherAes256Gcm()) ||
+			(cipher == cipherChacha20Poly1305())) &&
+		(alLen(key) == klen) &&
+		(alLen(hp) == klen) &&
+		(alLen(iv) == 12) &&
+		(pnoff >= 1) &&
+		(alWrap((pnoff + 20)) <= end) &&
+		(end <= alLen(pkt)) &&
+		alEq(long, (!((alAt(pkt, 0) & 128) == 0))))
+}
+
 // Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
 // nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
 // local
 func unprotectCore(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64, kpOk bool) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
-	if ((!(alLen(key) == quicKeyLen(cipher))) || (alWrap((pnoff + 20)) > end) || (end > alLen(pkt))) {
+	if (!(alTruthy(unprotectArgsOk(cipher, pkt, pnoff, end, long, key, iv, hp)))) {
 		return nil
 	} else {
 		mask := quicHpMaskFor(cipher, hp, alSub(pkt, alWrap((pnoff + 4)), alWrap((pnoff + 20))))
@@ -459,8 +476,8 @@ func unprotectCore(cipher int64, pkt string, pnoff int64, end int64, long bool, 
 // True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
 // strict additionally rejects a short header Key Phase of 1.
 // local
-func reservedOk(b0 int64, strict bool) bool {
-	if (!((b0 & 128) == 0)) {
+func reservedOk(b0 int64, long bool, strict bool) bool {
+	if alTruthy(long) {
 		return ((b0 & 12) == 0)
 	} else {
 		return ((b0 & func() any { if alTruthy(strict) { return 28 }; return 24 }()) == 0)
@@ -480,7 +497,7 @@ func unprotectRawAny(pkt string, pnoff int64, end int64, long bool, key string, 
 // Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 func unprotectRaw(pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
 	r := unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest)
-	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), true))))) {
+	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), long, true))))) {
 		return nil
 	} else {
 		return r
@@ -491,7 +508,7 @@ func unprotectRaw(pkt string, pnoff int64, end int64, long bool, key string, iv 
 // Section 6) and rejects non-zero reserved bits; nil on any failure.
 func unprotectCipher(cipher int64, pkt string, pnoff int64, end int64, long bool, key string, iv string, hp string, largest int64) *struct{ Head int64; Tail struct{ Head string; Tail int64 } } {
 	r := unprotectCore(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true)
-	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), nil))))) {
+	if ((r == nil) || (!(alTruthy(reservedOk(alTail(alTail(r)), long, nil))))) {
 		return nil
 	} else {
 		return r

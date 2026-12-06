@@ -656,7 +656,7 @@ See the auto-updated 6-language benchmark table directly above for the latest cr
 - **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`)**: 64 simultaneous IPv4 TCP clients + 16 concurrent Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + accept/read timeouts **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
 - **Verification gates**:
   - x86-64 `tests/acr/run-acr-tests.aln`: **623 configured top-level checks** (including 568 matrix cells across core, library, and `--strict-types` suites: `recv-match` TCO, Distributed ACR v2 `t30_acr_dist_v2`, Internet-grade TLS 1.3 + HW AES-NI/AVX2 AEAD + PSK `t62_acr_hw_aead_tls_psk`, RFC 9001 QUIC/HTTP/3 `t63_acr_quic_rfc9001`, QUIC hardware AEAD + `X25519MLKEM768` `t64_acr_quic_pq_hw_aead`, `-g` DWARF 4 + `--caps` `t64_acr_dwarf_caps`, old-gen slab pool + inline poll `t65_acr_oldgen_pool_inline_poll`, and `io_uring` Phase 2 `t66_acr_uring_p2`).
-  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **150 configured top-level checks** under QEMU.
+  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **151 configured top-level checks** under QEMU.
 
 ---
 
