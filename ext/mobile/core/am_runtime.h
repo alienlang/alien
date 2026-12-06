@@ -137,9 +137,15 @@ size_t am_app_required_bytes_for(const AmSlabConfig *cfg);
  * failure (never crashes), matching am_app_create_in_buffer semantics. */
 AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t slab_bytes,
                                const AmSlabConfig *cfg);
+AmApp *am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
+                                       void *slab, size_t slab_bytes,
+                                       const AmSlabConfig *cfg);
 /* Allocates via am_set_allocator() hook and initializes with cfg. Returns NULL
  * when the allocator is absent, the config is invalid, or allocation fails. */
 AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg);
+AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
+                                         const AmSlabConfig *cfg);
+uint32_t am_app_profile(const AmApp *app);
 
 /* ========================================================================= */
 /* Codec (am_codec.c)                                                        */
@@ -167,10 +173,17 @@ typedef struct {
 
 int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
                    AmEvRec *recs, uint32_t max_recs);
+int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
+                           AmEvRec *recs, uint32_t max_recs);
 /* Encoder helpers (hosts/tests): returns bytes written or negative error. */
 int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view_epoch,
                          uint32_t frame_seq, uint32_t event_count);
 int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *rec);
+
+/* Independent validation helpers for AM_VIEW_NATIVE and AM_EFF_NATIVE. */
+bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len);
+bool am_bytes_have_nul(const uint8_t *s, uint32_t len);
+int  am_eff_native_validate_payload(const uint8_t *s, uint32_t len);
 
 typedef struct {
     uint8_t *buf;
@@ -244,6 +257,8 @@ typedef struct {
 int am_ambp_parse_header(const uint8_t *buf, size_t len, uint16_t *flags,
                          uint32_t *view_epoch, uint32_t *frame_seq, uint32_t *op_count);
 int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op);
+int am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                            size_t *pos, AmBpOp *op);
 
 /* AMSD schema + AMST state serialization */
 int  am_schema_check(const uint8_t *desc, uint32_t len);
@@ -457,8 +472,13 @@ typedef struct {
  * overlap bitmap; am_bc_verify() assumes scratch >= AM_BC_VERIFY_SCRATCH. */
 int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
                        uint8_t *scratch, size_t scratch_bytes, AmBcView *out);
+int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                               uint32_t host_policy_mask, uint8_t *scratch,
+                               size_t scratch_bytes, AmBcView *out);
 int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
                  uint8_t *scratch, AmBcView *out);
+int am_bc_verify_profile(uint32_t profile, const uint8_t *buf, size_t len,
+                         uint32_t host_policy_mask, uint8_t *scratch, AmBcView *out);
 /* Copies, verifies and materializes a module into slot. */
 int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len);
 /* Invokes fn_idx with argc args (exact arity) under ctx metering. */
@@ -613,6 +633,7 @@ struct AmApp {
     bool            has_tree;
     bool            force_full_reset;
     bool            unacked_effects;
+    uint8_t         profile;                 /* AmProfile (occupies existing 1B pad) */
     uint32_t        committed_view_epoch;
     uint32_t        next_view_epoch;
     uint32_t        committed_code_epoch;

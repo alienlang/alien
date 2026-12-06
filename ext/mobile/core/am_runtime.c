@@ -320,8 +320,9 @@ size_t am_app_required_bytes(void) {
     return slab_plan(NULL, NULL, &AM_SLAB_MAX);
 }
 
-static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmFreeFn fr,
-                          const AmSlabConfig *cfg) {
+static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t policy,
+                          bool owns, AmFreeFn fr, const AmSlabConfig *cfg) {
+    if (!am_profile_valid(profile)) return NULL;
     if (cfg == NULL || !am_slab_config_valid(cfg)) return NULL;
     if (mem == NULL || ((uintptr_t)mem & 15U) != 0U) return NULL;
     size_t need = slab_plan(NULL, NULL, cfg);
@@ -333,6 +334,7 @@ static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmF
     app->slab_bytes = need;
     (void)slab_plan(app, (uint8_t *)mem, cfg);
     app->magic = AM_APP_MAGIC;
+    app->profile = (uint8_t)profile;
     app->host_policy_mask = policy;
     app->owner_tid = am_current_tid();
     atomic_store(&app->busy, 0U);
@@ -363,19 +365,27 @@ static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmF
 }
 
 AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len) {
-    return app_init_in(buf, len, host_policy_mask, false, NULL, &AM_SLAB_MAX);
+    return app_init_in(AM_PROFILE_LEGACY_V1, buf, len, host_policy_mask, false, NULL, &AM_SLAB_MAX);
+}
+
+AmApp *am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
+                                       void *slab, size_t slab_bytes,
+                                       const AmSlabConfig *cfg) {
+    return app_init_in(profile, slab, slab_bytes, host_policy_mask, false, NULL, cfg);
 }
 
 AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t slab_bytes,
                                const AmSlabConfig *cfg) {
-    return app_init_in(slab, slab_bytes, host_policy_mask, false, NULL, cfg);
+    return app_init_in(AM_PROFILE_LEGACY_V1, slab, slab_bytes, host_policy_mask, false, NULL, cfg);
 }
 
 AmApp *am_app_create(uint32_t host_policy_mask) {
     return am_app_create_with_config(host_policy_mask, &AM_SLAB_MAX);
 }
 
-AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg) {
+AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
+                                         const AmSlabConfig *cfg) {
+    if (!am_profile_valid(profile)) return NULL;
     AmAllocFn a = g_alloc_fn;
     AmFreeFn f = g_free_fn;
     if (a == NULL || f == NULL) return NULL;
@@ -383,9 +393,17 @@ AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *
     if (need == 0U) return NULL;
     void *mem = a(need);
     if (mem == NULL) return NULL;
-    AmApp *app = app_init_in(mem, need, host_policy_mask, true, f, cfg);
+    AmApp *app = app_init_in(profile, mem, need, host_policy_mask, true, f, cfg);
     if (app == NULL) f(mem);
     return app;
+}
+
+AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg) {
+    return am_app_create_with_config_profile(AM_PROFILE_LEGACY_V1, host_policy_mask, cfg);
+}
+
+uint32_t am_app_profile(const AmApp *app) {
+    return (app != NULL && app->magic == AM_APP_MAGIC) ? (uint32_t)app->profile : 0U;
 }
 
 void am_app_destroy(AmApp *app) {
@@ -942,6 +960,7 @@ static uint32_t effect_cap_bit(uint32_t kind) {
         case AM_EFF_HAPTIC:  return AM_CAP_HAPTIC;
         case AM_EFF_HTTP:    return AM_CAP_NET;
         case AM_EFF_STORAGE: return AM_CAP_STORAGE;
+        case AM_EFF_NATIVE:  return AM_CAP_NATIVE;
         default:             return 0;
     }
 }
@@ -953,15 +972,25 @@ static int add_effect(AmApp *app, AmVal e) {
     AmStructObj *so = (AmStructObj *)am_val_obj(ctx, e, AM_TAG_STRUCT);
     if (so == NULL || (so->type_tag >> 16) != AM_EFFECT_TYPE_ID || so->field_count != 1U) return AM_ERR_INVALID;
     uint32_t kind = so->type_tag & 0xFFFFU;
+    if (!am_profile_effect_admitted((uint32_t)app->profile, kind)) return AM_ERR_INVALID;
     uint32_t cap = effect_cap_bit(kind);
     if (cap == 0U) return AM_ERR_INVALID;
     if ((slot->cap_mask & cap) == 0U || (app->host_policy_mask & cap) == 0U) return AM_ERR_CAP_DENIED;
     const uint8_t *s;
     uint32_t l;
     if (!am_val_get_str(ctx, am_struct_fields(so)[0], &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
+    if (kind == AM_EFF_NATIVE) {
+        int frc = am_eff_native_validate_payload(s, l);
+        if (frc != AM_OK) return frc;
+    }
     if (t->staged_next_effect_id >= AM_ROLLOVER_LIMIT || t->staged_next_effect_id == 0U) return AM_ERR_EFFECT_CAP;
-    bool tracks = kind == AM_EFF_TIMER || kind == AM_EFF_HTTP || kind == AM_EFF_STORAGE;
+    bool tracks = kind == AM_EFF_TIMER || kind == AM_EFF_HTTP ||
+                  kind == AM_EFF_STORAGE || kind == AM_EFF_NATIVE;
     if (tracks && t->pending_async_count >= AM_PENDING_ASYNC_MAX) return AM_ERR_EFFECT_CAP;
+    if (app->profile == AM_PROFILE_UI_V1 &&
+        (t->ef.len > t->ef.cap || 8U + l > t->ef.cap - t->ef.len)) {
+        return AM_ERR_OOM;
+    }
     uint32_t id = t->staged_next_effect_id;
     int rc = am_amef_add(&t->ef, id, (uint8_t)kind, s, l);
     if (rc != AM_OK) return rc;
@@ -1001,6 +1030,7 @@ static int collect_effects(AmApp *app, AmVal effs) {
 
 /* update(state, ev) -> (new_state . effects), conformance-checked. */
 static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
+    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
     AmTurn *t = &app->turn;
     AmExecCtx *ctx = &app->ctx;
     AmCodeSlot *slot = &app->code[t->staged_code_slot];
@@ -1009,16 +1039,13 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
     f[0] = am_val_from_i59((int64_t)r->target_node_id);
     f[1] = am_val_from_i59((int64_t)r->handler_id);
     f[2] = am_val_from_i59(r->arg0);
-    /* arg1/arg3/arg4 carry raw u32 slots (host_text_rev, effect_id, timer_id,
-     * origin_view_epoch, origin_code_epoch, origin_scroll_gen; EXP-MOBILE
-     * 3.2), so update() sees the decoded unsigned bits exactly like the
-     * admission checks above; arg2 (velocity / status) stays signed (R15 M-6). */
     f[3] = am_val_from_i59((int64_t)r->arg1_u);
     f[4] = am_val_from_i59((int64_t)r->arg2);
     f[5] = am_val_from_i59((int64_t)r->arg3_u);
     f[6] = am_val_from_i59((int64_t)r->arg4_u);
     f[7] = AM_NIL;
-    if (r->kind == AM_EV_TEXT_CHANGE || r->kind == AM_EV_EFFECT_RESULT) {
+    if (r->kind == AM_EV_TEXT_CHANGE || r->kind == AM_EV_EFFECT_RESULT ||
+        r->kind == AM_EV_DEEP_LINK || r->kind == AM_EV_NATIVE_EVENT) {
         f[7] = am_rt_mk_str(ctx, r->str, r->str_len, &err);
         if (err != 0) return err;
     }
@@ -1211,6 +1238,9 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
             }
             return AM_OK;
         }
+        case AM_EV_NATIVE_EVENT:
+            if (n->kind != AM_VIEW_NATIVE || !fire) return AM_OK;
+            return run_update(app, r, state);
         default:
             return fire ? run_update(app, r, state) : AM_OK;
     }
@@ -1268,6 +1298,9 @@ int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {
     if (rc == AM_OK && (vt->abi_version != 1U || vt->fn_init == NULL || vt->fn_update == NULL ||
                         vt->fn_view == NULL || vt->schema_desc == NULL)) {
         rc = AM_ERR_INVALID;
+    }
+    if (rc == AM_OK && (vt->cap_mask & ~am_profile_cap_mask((uint32_t)app->profile)) != 0U) {
+        rc = AM_ERR_VERIFY;
     }
     if (rc == AM_OK && (vt->cap_mask & ~app->host_policy_mask) != 0U) rc = AM_ERR_CAP_DENIED;
     if (rc == AM_OK && (am_schema_check(vt->schema_desc, vt->schema_desc_len) != AM_OK ||
@@ -1354,7 +1387,8 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
     if (rc != AM_OK) return rc;
     if (!app->code[app->code_active].loaded || amev == NULL) return AM_ERR_INVALID;
     AmEvHdr hdr;
-    rc = am_amev_decode(amev, len, &hdr, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+    rc = am_amev_decode_profile((uint32_t)app->profile, amev, len, &hdr, app->ev_recs,
+                                AM_MAX_EVENTS_PER_BATCH);
     if (rc != AM_OK) return rc;
     bool req_reset = (hdr.flags & AM_EV_FLAG_REQUEST_RESET) != 0U;
     bool quar = (hdr.flags & AM_EV_FLAG_QUARANTINE_ASYNC) != 0U;
