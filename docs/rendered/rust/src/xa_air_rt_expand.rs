@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1087,11 +1087,20 @@ pub fn xa_air_rt_s_check_mode(idx: Val, sl: Val, w: Val, env: Val, fs: Val) -> V
         sym("neg")
     } else if ((w > 1) && al_truthy(&(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), n, (0 - w))))) {
         sym("range")
+    } else if (al_truthy(&(lo)) && (w > 1) && al_truthy(&(xa_air_rt_s_small_top_p(fs, l, w)))) {
+        sym("bounded")
     } else if al_truthy(&(lo)) {
         sym("end")
     } else {
         sym("both")
     }
+}
+
+/// True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
+/// guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+pub fn xa_air_rt_s_small_top_p(fs: Val, l: Val, w: Val) -> Val {
+    let u = xa_air_rt_s_bound(fs, head(l), xa_air_rt_s_zero());
+    ((!u.is_none()) && ((u + (tail(l) + w)) <= 4611686018427387904))
 }
 
 /// Keeps the facts of cands that still follow from fs.
