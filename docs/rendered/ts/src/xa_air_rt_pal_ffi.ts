@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 29 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 30 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4948,6 +4948,94 @@ function xaAirRtPalFfiFdBuffers(): unknown {
   ];
 }
 
+/** GC-rooted single-instance FFI state cell (rt_ffi_state_root in rt_static_roots_start..end). */
+// local
+function xaAirRtPalFfiState(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_ffi_state_get",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("tc-load"), sym("non-main")], 0n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_state_thread"]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [
+        sym("ret"),
+        [sym("load"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_state_set",
+      [[sym("v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("tc-load"), sym("non-main")], 0n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_state_thread"]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [
+        sym("let"),
+        [[sym("depth"), sym("i64"), [sym("tc-load"), sym("arena-depth")]]],
+        [
+          sym("if"),
+          [sym(">"), sym("depth"), 0n],
+          [
+            sym("let"),
+            [
+              [sym("arr"), sym("i64"), [sym("+"), [sym("tc-load"), sym("base")], 63424n]],
+              [sym("i"), sym("i64"), 0n]
+            ],
+            [
+              sym("while"),
+              [sym("<"), sym("i"), sym("depth")],
+              [
+                sym("let"),
+                [[sym("ent"), sym("i64"), [sym("+"), sym("arr"), [sym("shl"), sym("i"), 5n]]]],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), sym("ent")],
+                  16n,
+                  [sym("or"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16n], 1n]
+                ]
+              ],
+              [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+            ]
+          ]
+        ]
+      ],
+      [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, sym("v")],
+      [sym("ret"), sym("v")]
+    ]
+  ];
+}
+
 /**
  * Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
  * reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
@@ -4958,21 +5046,22 @@ function xaAirRtPalFfiFdBuffers(): unknown {
  */
 export function xaAirRtPalFfiRoutines(): unknown {
   const __th_1 = xaAirRtPalFfiFdBuffers();
-  const __th_2 = xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_1);
-  const __th_3 = xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_2);
-  const __th_4 = xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_3);
-  const __th_5 = xaAppendFast(xaAirRtPalFfiDotSse(), __th_4);
-  const __th_6 = xaAppendFast(xaAirRtPalFfiDotAvx(), __th_5);
-  const __th_7 = xaAppendFast(xaAirRtPalFfiI64Vectors(), __th_6);
-  const __th_8 = xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7);
-  const __th_9 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8);
-  const __th_10 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9);
-  const __th_11 = xaAppendFast(xaAirRtPalFfiI32AndFxScalars(), __th_10);
-  const __th_12 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_11);
-  const __th_13 = xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_12);
-  const __th_14 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_13);
-  const __th_15 = xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_14);
-  return xaAppendFast(xaAirRtPalFfiScalars(), __th_15);
+  const __th_2 = xaAppendFast(xaAirRtPalFfiState(), __th_1);
+  const __th_3 = xaAppendFast(xaAirRtPalFfiDotAndAllocation(), __th_2);
+  const __th_4 = xaAppendFast(xaAirRtPalFfiDotNormSse(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtPalFfiDotNormAvx(), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtPalFfiDotSse(), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtPalFfiDotAvx(), __th_6);
+  const __th_8 = xaAppendFast(xaAirRtPalFfiI64Vectors(), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtPalFfiI32AndFxScalars(), __th_11);
+  const __th_13 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_12);
+  const __th_14 = xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_13);
+  const __th_15 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_14);
+  const __th_16 = xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_15);
+  return xaAppendFast(xaAirRtPalFfiScalars(), __th_16);
 }
 
 /** Scan the remaining JSON string with bounded word loads, then copy only after validation. */

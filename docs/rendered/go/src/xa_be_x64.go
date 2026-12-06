@@ -1085,12 +1085,15 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return -1
 		}
 	case 102:
-		if (alEqual(rtName, "rt_f64_unbox") ||
+		if alEqual(rtName, "rt_ffi_state_get") {
+			return 0
+		} else if (alEqual(rtName, "rt_f64_unbox") ||
 			alEqual(rtName, "rt_f64_box") ||
 			alEqual(rtName, "rt_f64_box_slow") ||
 			alEqual(rtName, "rt_f64_to_str_raw") ||
 			alEqual(rtName, "rt_fbip_reverse") ||
 			alEqual(rtName, "rt_ffi_alloc_buf") ||
+			alEqual(rtName, "rt_ffi_state_set") ||
 			alEqual(rtName, "rt_ffi_secret_alloc")) {
 			return 1
 		} else if (alEqual(rtName, "rt_ffi_free_buf") || alEqual(rtName, "rt_ffi_zeroize")) {

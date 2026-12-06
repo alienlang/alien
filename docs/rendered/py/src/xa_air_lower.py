@@ -2618,6 +2618,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [1, 1, "rt_ffi_alloc_buf", "ffi"]
     elif al_equal(hn, "ffi-free-buf"):
         return [2, 2, "rt_ffi_free_buf", "ffi"]
+    elif al_equal(hn, "ffi-state-get"):
+        return [0, 0, "rt_ffi_state_get", "ffi"]
+    elif al_equal(hn, "ffi-state-set"):
+        return [1, 1, "rt_ffi_state_set", "ffi"]
     elif al_equal(hn, "ffi-secret-alloc"):
         return [1, 1, "rt_ffi_secret_alloc", "ffi"]
     elif al_equal(hn, "ffi-zeroize!"):

@@ -306,6 +306,8 @@ xa_be_a64_rt_data_globals_base_core() ->
         [u64, 7],
         [lbl, "rt_cli_call_args"],
         [u64, 7],
+        [lbl, "rt_ffi_state_root"],
+        [u64, 7],
         [lbl, "rt_static_roots_end"],
         [lbl, "rt_cli_argc"],
         [u64, 0],

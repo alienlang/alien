@@ -2028,6 +2028,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-alloc-buf") ||
                     (nm == "ffi-free-buf") ||
                     (nm == "ffi-read-u8") ||
+                    (nm == "ffi-state-get") ||
+                    (nm == "ffi-state-set") ||
                     (nm == "ffi-secret-alloc") ||
                     (nm == "ffi-zeroize!") ||
                     (nm == "ffi-write-u8") ||

@@ -2339,6 +2339,10 @@ export function xaBeA64PeepAligned8LblP(lbl: unknown): unknown {
                   (al_equal(lbl, "rt_dead_thr_head") || al_equal(lbl, "rt_dead_thr_lock"))
                 );
               }
+              case 102n:
+              {
+                return (al_bool((n === 17n)) && al_equal(lbl, "rt_ffi_state_root"));
+              }
               case 104n:
               {
                 switch (n) {

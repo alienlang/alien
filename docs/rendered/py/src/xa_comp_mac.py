@@ -1039,6 +1039,10 @@ def xa_builtin_info_ffi(name):
         return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
     elif al_equal(name, "ffi-free-buf"):
         return [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
+    elif al_equal(name, "ffi-state-get"):
+        return [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
+    elif al_equal(name, "ffi-state-set"):
+        return [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
     elif al_equal(name, "ffi-secret-alloc"):
         return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     elif al_equal(name, "ffi-zeroize!"):

@@ -1327,6 +1327,13 @@ func xaAirRtPalLibInitAndRollback() any {
 						},
 					},
 					[]any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_ffi_state_root"}},
+						0,
+						7,
+					},
+					[]any{
 						alSym("store-rel"),
 						alSym("i64"),
 						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_const_frozen"}},

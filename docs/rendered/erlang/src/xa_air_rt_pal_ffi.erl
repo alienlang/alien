@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
@@ -2869,6 +2869,65 @@ xa_air_rt_pal_ffi_fd_buffers() ->
         ]
     ].
 
+%% GC-rooted single-instance FFI state cell (rt_ffi_state_root in rt_static_roots_start..end).
+% local
+xa_air_rt_pal_ffi_state() ->
+    [
+        [
+            routine,
+            "rt_ffi_state_get",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'if',
+                ['!=', ['tc-load', 'non-main'], 0],
+                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_state_thread"]], [ret, [nil]]]
+            ],
+            [ret, [load, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0]]
+        ],
+        [
+            routine,
+            "rt_ffi_state_set",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'if',
+                ['!=', ['tc-load', 'non-main'], 0],
+                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_state_thread"]], [ret, [nil]]]
+            ],
+            [
+                'let',
+                [[depth, i64, ['tc-load', 'arena-depth']]],
+                [
+                    'if',
+                    ['>', depth, 0],
+                    [
+                        'let',
+                        [[arr, i64, ['+', ['tc-load', base], 63424]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, depth],
+                            [
+                                'let',
+                                [[ent, i64, ['+', arr, [shl, i, 5]]]],
+                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [store, val, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, v],
+            [ret, v]
+        ]
+    ].
+
 %% Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 %% reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 %% Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
@@ -2877,21 +2936,22 @@ xa_air_rt_pal_ffi_fd_buffers() ->
 %% and the scalar marshalers only compute, compare or convert integers and floats.
 xa_air_rt_pal_ffi_routines() ->
     _Th1 = xa_air_rt_pal_ffi_fd_buffers(),
-    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th12),
-    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th13),
-    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th14),
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th15).
+    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_state(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_i64_vectors(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_i32_and_fx_scalars(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th13),
+    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th14),
+    _Th16 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th15),
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th16).
 
 %% Scan the remaining JSON string with bounded word loads, then copy only after validation.
 % local

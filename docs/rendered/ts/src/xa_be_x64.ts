@@ -1309,12 +1309,15 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
     }
     case 102n:
     {
-      if ((al_equal(rtName, "rt_f64_unbox") ||
+      if (al_equal(rtName, "rt_ffi_state_get")) {
+        return 0n;
+      } else if ((al_equal(rtName, "rt_f64_unbox") ||
         al_equal(rtName, "rt_f64_box") ||
         al_equal(rtName, "rt_f64_box_slow") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
         al_equal(rtName, "rt_fbip_reverse") ||
         al_equal(rtName, "rt_ffi_alloc_buf") ||
+        al_equal(rtName, "rt_ffi_state_set") ||
         al_equal(rtName, "rt_ffi_secret_alloc"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_ffi_free_buf") || al_equal(rtName, "rt_ffi_zeroize"))) {
