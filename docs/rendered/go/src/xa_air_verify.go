@@ -1725,6 +1725,7 @@ func xaAirVKnownSysP(sname any) any {
 		alEqual(sname, "fsync") ||
 		alEqual(sname, "fdatasync") ||
 		alEqual(sname, "ftruncate") ||
+		alEqual(sname, "fallocate") ||
 		alEqual(sname, "getcwd") ||
 		alEqual(sname, "chdir") ||
 		alEqual(sname, "rename") ||

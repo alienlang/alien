@@ -10048,6 +10048,7 @@
     (xa-rt-data-q "m4b_opt_sfile" 0)
     (xa-rt-data-q "rt_has_avx2_fma" 0)
     (xa-rt-data-q "rt_has_sha_ni" 0)
+    (xa-rt-data-q "rt_has_sse42" 0)
     (xa-rt-data-q "rt_nur_rsv_base" 0)
     (xa-rt-data-q "rt_nur_rsv_end" 0)))
 
@@ -10192,10 +10193,8 @@
       (zero-bytes 2048)
       (label "rt_hs_slots")
       (zero-bytes 256)
-      (label "rt_unix_fd_tab")
-      (zero-bytes 32768)
-      (label "rt_shm_tab")
-      (zero-bytes 2048)
+      (label "rt_unix_fd_tab") (zero-bytes 32768)
+      (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
       (align8)
       (label "m4b_shani_shuf")
@@ -10481,8 +10480,9 @@
 ;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 (def xa-air-m4b-tramp-cli-helpers-ir (acc)
   (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
+    ;; m4b_detect_cpu_features(): sets rt_has_sse42 (m4b_detect_sse42), rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
     (label "m4b_detect_cpu_features")
+    (call "m4b_detect_sse42")
     (push 3)
     (mov-ri 0 0)
     (mov-ripr "rt_has_avx2_fma" 0)
@@ -12311,10 +12311,10 @@
     (pop 5)
     (ret)))
 
-;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Emit the SSE4.2 `rt_crc32c_hw` leaf, then the M4b x86-64 SHA-NI multi-block SHA-256 trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 ;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
 (def xa-air-m4b-tramp-shani-ir (acc)
-  (xa-asm acc
+  (xa-asm (xa-rt-crc32c-hw-onto acc)
     (label "rt_sha256_blocks_shani")
     (cmp-ri 2 0)
     (jcc "le" ".Lm4b_shani_ret")

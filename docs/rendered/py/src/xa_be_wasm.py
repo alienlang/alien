@@ -1331,6 +1331,7 @@ def xa_be_wasm_stub_specs():
         ["rt_call_clo", ["val", "i64", "ptr"], ["val"], [126, 126, 126], [126]],
         ["rt_call_clo_vec", ["val", "val"], ["val"], [126, 126], [126]],
         ["rt_sha256_blocks_shani", ["i64", "i64", "i64"], None, [126, 126, 126], None],
+        ["rt_crc32c_hw", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
         ["rt_wasm_memory_size", None, ["i64"], None, [126]],
         ["rt_wasm_memory_grow", ["i64"], ["i64"], [126], [126]],
         ["rt_wasm_host_write", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
@@ -1406,7 +1407,7 @@ def xa_be_wasm_stub_body(nm, mc):
             [126],
             xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, map_put({}, "ta", 3), mc), ricall(xa_be_wasm_clo_type()))
         ]
-    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([None, xa_obj_wasm_unreachable(None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
+    ), "rt_call_clo_vec"(xa_be_wasm_call_vector_body(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([None, xa_obj_wasm_unreachable(None)]), "rt_crc32c_hw"([None, xa_obj_wasm_i64_const(0, None)]), "rt_clone_thread"([None, xa_obj_wasm_i64_const(-38, None)]), "rt_wasm_memory_size"([[126], xa_be_wasm_asm(None, msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0))]), "rt_wasm_memory_grow"(
         [
             [127],
             xa_be_wasm_asm(None, lget(0), op(167), mgrow(), ltee(1), i32(-1), op(71), if_(64), msize(), op(173), xa_be_wasm_sync_memlim(), end(), lget(1), op(172))

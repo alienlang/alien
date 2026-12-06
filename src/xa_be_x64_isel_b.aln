@@ -2108,6 +2108,7 @@
     ((equal sname "io_uring_setup") 425)
     ((equal sname "io_uring_enter") 426)
     ((equal sname "ftruncate") 77)
+    ((equal sname "fallocate") 285)
     ((equal sname "getcwd") 79)
     ((equal sname "chdir") 80)
     ((equal sname "rename") 82)

@@ -1780,7 +1780,9 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                             false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
                                                 ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
                                                 ((Argc =:= 3) andalso
-                                                    al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) of
+                                                    al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
+                                                ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
+                                                ((Argc =:= 5) andalso al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice")))) of
                                                 true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
                                                 false -> Tidx = xa_uq_upd_target_idx(Bhn, Argc),
                                                 case (Tidx >= 0) of

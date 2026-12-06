@@ -2125,6 +2125,8 @@ pub fn xa_be_a64_sys_num(sname: Val) -> Val {
         38
     } else if (sname == "ftruncate") {
         46
+    } else if (sname == "fallocate") {
+        47
     } else if (sname == "chdir") {
         49
     } else if (sname == "fchmod") {

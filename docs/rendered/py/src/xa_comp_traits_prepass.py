@@ -1826,8 +1826,11 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "fd-pwrite") or
                 al_equal(nm, "fd-write-append") or
                 al_equal(nm, "fd-pwrite-u8") or
+                al_equal(nm, "fd-pwrite-u8-slice") or
                 al_equal(nm, "fd-fdatasync") or
                 al_equal(nm, "fd-ftruncate") or
+                al_equal(nm, "fd-fallocate") or
+                al_equal(nm, "fd-fallocate-keep-size") or
                 al_equal(nm, "fd-fsync-dir") or
                 al_equal(nm, "fd-flock")):
                 return "fs-rw"

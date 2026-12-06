@@ -108,7 +108,8 @@
     (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
     (xa-sb-put "rt_lib_run_init_on_tc" (list "rt_lib_run_init_on_tc" nil 1))
     (xa-sb-put "xa_init_program" (list "xa_init_program" nil 0))
-    (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
+    (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))
+    (xa-sb-put "rt_crc32c_hw" (list "rt_crc32c_hw" nil 3))))
 
 ;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
 (def xa-air-rt-full-merged-forms-for (target)
@@ -287,7 +288,8 @@
                '(("fd_open" 3) ("fd_close" 1) ("fd_size" 1)
                  ("fd_pread" 3) ("fd_pwrite" 3) ("fd_write_append" 2)
                  ("fd_pread_u8" 3) ("fd_pwrite_u8" 5)
-                 ("fd_fdatasync" 1) ("fd_ftruncate" 2)
+                 ("fd_fdatasync" 1) ("fd_ftruncate" 2) ("fd_fallocate" 3) ("fd_fallocate_keep_size" 3)
+                 ("fd_pwrite_u8_slice" 5 "rt_b_fd_pwrite_u8") ("crc32c_u8_vec" 4) ("crc32c_str" 4)
                  ("fd_fsync_dir" 1) ("fd_flock" 2)
                  ("fd_mmap_ro" 3) ("fd_munmap" 1) ("fd_mmap_len" 1)
                  ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)
@@ -1174,7 +1176,7 @@
                        "rt_tail_guard" "rt_tail_guard_chk"
                        "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
-                       "rt_sha256_blocks_shani"
+                       "rt_sha256_blocks_shani" "rt_crc32c_hw"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
@@ -1204,7 +1206,7 @@
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
-                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_mmap_tab" "rt_uring_tab"))
+                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
                   (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
@@ -1355,7 +1357,8 @@
              (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
              (xa-sb-put "rt_lib_run_init_on_tc" (list "rt_lib_run_init_on_tc" nil 1))
              (xa-sb-put "xa_init_program" (list "xa_init_program" nil 0))
-             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
+             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))
+             (xa-sb-put "rt_crc32c_hw" (list "rt_crc32c_hw" nil 3))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))
