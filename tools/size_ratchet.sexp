@@ -54,8 +54,6 @@
     ("src/xa_comp_types.aln" top "xa-gtyp-eval-bi-poly" 473)
     ("src/xa_comp_types.aln" top "xa-gtyp-join-eval" 165)
     ("src/xa_comp_types.aln" top "xa-gtyp-unify-loop-n" 243)
-    ("src/xa_stdlib_embed.aln" top "xa-std-embedded-chunks" 471)
-    ("src/xa_stdlib_embed.aln" top "xa-std-pvec-chunks" 1020)
     ("tools/xa_eval_ext.aln" top "xae-dispatch-pure-2" 162)
     ("tools/xa_eval_ext.aln" top "xae-eval-special-d" 308)
     ("tools/xa_eval_ext.aln" top "xae-parity-t7-types" 1000)
