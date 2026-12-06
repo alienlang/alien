@@ -685,6 +685,16 @@ typedef struct {
     CUfunction quant_fn[8];
     /* PagedAttention decode + paged KV write state (RtPagedAttnState*, rt_cuda_paged_attn.h) */
     void *paged_attn;
+    /* Quantized INT8/FP8 PagedAttention state (rt_cuda_kv_quant.h). */
+    void *kv_quant;
+    void (*kvq_lora_prior_teardown)(void *st);
+    /* LoRA/QLoRA modules and stream-ordered eager scratch (rt_cuda_lora.h). */
+    CUmodule lora_mod[2];
+    CUfunction lora_fn[9];
+    CUdeviceptr lora_scratch;
+    size_t lora_scratch_bytes;
+    CUevent lora_scratch_done;
+    CUstream lora_scratch_stream;
     /* On-GPU sampling engine (rt_cuda_sampling.h): opaque ctx + teardown hook */
     void *sampling;
     void (*sampling_teardown)(void *st);
@@ -722,6 +732,8 @@ typedef struct {
     int ref_active_handles;
     uint64_t ref_allocations;
     uint64_t cap_seq; /* capture order: later graphs may reference blocks owned by earlier ones */
+    /* Non-overlapping engine workspaces pinned for the lifetime of this graph. */
+    CudaPoolEntry kv_quant_ws, lora_ws;
 } RtCudaGraph;
 
 typedef struct {
