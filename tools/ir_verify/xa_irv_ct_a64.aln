@@ -106,6 +106,12 @@
 (def xca-wide-av (u (lo i64))
   (if (xct-fix-p u) (xct-const u) (xct-mk nil (fxxor lo 65535) lo nil nil nil nil)))
 
+;; Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+;; lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+(def xca-keep-rs (r a)
+  (let ((rs (if (null (xct-so a)) (xct-rs a) (xct-rs-add-unk (xct-rs a)))))
+    (if (null rs) r (xct-with-po (xct-with-rs r rs nil) nil))))
+
 ;; movz / movn / movk rd, imm, lsl #16*hw.
 (def xca-step-movw ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (car ins))
@@ -117,10 +123,10 @@
          (r (cond
               ((eq op 'movz) (xca-wide-av u (if (fx= hw 0) imm 0)))
               ((eq op 'movn) (xca-wide-av (- -1 u) (if (fx= hw 0) (fxxor imm 65535) 65535)))
-              ((and (fx= hw 0) (xct-hz old)) (xct-const imm))
-              ((fx= hw 0) (xct-mk (xct-s old) (fxxor imm 65535) imm nil nil nil nil))
-              ((xct-known-p old) (xca-wide-av (+ (xct-ko old) u) (xct-ko old)))
-              (t (xct-mk (xct-s old) (xct-kz old) (xct-ko old) nil nil nil nil)))))
+              ((and (fx= hw 0) (xct-hz old)) (xca-keep-rs (xct-const imm) old))
+              ((fx= hw 0) (xca-keep-rs (xct-mk (xct-s old) (fxxor imm 65535) imm nil nil nil nil) old))
+              ((xct-known-p old) (xca-keep-rs (xca-wide-av (+ (xct-ko old) u) (xct-ko old)) old))
+              (t (xca-keep-rs (xct-mk (xct-s old) (xct-kz old) (xct-ko old) nil nil nil nil) old)))))
     (values c (xca-wz st d r (xcb-fresh idx)) 0 nil)))
 
 ;;; ---------------------------------------------------------------------------
@@ -258,8 +264,8 @@
          (fx (and (fx>= imms immr) (fx<= w 60))))
     (if (fx= immr 0)
       (let ((m (if (fx>= w 16) 65535 (fx- (fxshl 1 w) 1))))
-        (xct-mk (xct-s a) (fxand (xct-kz a) m) (fxand (xct-ko a) m) nil fx nil nil))
-      (xct-mk (xct-s a) 0 0 nil fx nil nil))))
+        (xca-keep-rs (xct-mk (xct-s a) (fxand (xct-kz a) m) (fxand (xct-ko a) m) nil fx nil nil) a))
+      (xca-keep-rs (xct-mk (xct-s a) 0 0 nil fx nil nil) a))))
 
 ;; Constant rotates (ror-i32 zero-extends), bit reversal, byte reversal and count-leading-zeros: data flow.
 (def xca-step-bits ((c xai-cfg-map) st ins (idx i64))
@@ -324,7 +330,8 @@
          (imm-p (or (eq op 'cmp-i) (eq op 'cmp-i12) (eq op 'cmn-i) (eq op 'cmn-i12) (eq op 'ccmp-i)))
          (bm-p (or (eq op 'tst-bm) (eq op 'tst-bm0)))
          (n (nth 1 ins))
-         (a (if (or imm-p (eq op 'cmp-sp)) (xcb-reg st n) (xca-rz st n)))
+         (sp-n (and (or imm-p (eq op 'cmp-sp)) (not (eq op 'ccmp-i))))
+         (a (if sp-n (xcb-reg st n) (xca-rz st n)))
          (kind (cond ((eq op 'cmp-r-asr63) "asr") (t (xca-sh-kind op))))
          (k (cond ((eq op 'cmp-r-asr63) 63) ((null kind) 0) (t (nth 3 ins))))
          (b (cond
@@ -332,8 +339,8 @@
               (imm-p (xct-const (nth 2 ins)))
               (bm-p (xca-bm-av (if (eq op 'tst-bm0) 0 1) (nth 2 ins) (nth 3 ins)))
               (t (xca-shift-av (xca-rz st (nth 2 ins)) (if (null kind) "lsl" kind) k))))
-         (va (xcb-vn st n))
-         (vm (if (or imm-p bm-p) nil (xcb-vn st (nth 2 ins))))
+         (va (if (and (fx= n 31) (not sp-n)) nil (xcb-vn st n)))
+         (vm (if (or imm-p bm-p (fx= (nth 2 ins) 31)) nil (xcb-vn st (nth 2 ins))))
          (sh3 (and (equal kind "asr") (fx= k 3) (not (null vm)) (not (null va)) (equal (get (at st 3) (cat "h" (str vm))) va)))
          (same (or sh3 (and (not imm-p) (not bm-p) (null kind) (fx= n (nth 2 ins)) (not (fx= n 31))) (and (null kind) (not (null va)) (equal va vm))))
          (fs (or (xct-s a) (xct-s b))))
@@ -397,18 +404,35 @@
 (def xca-ld ((c xai-cfg-map) st (idx i64) (dst i64) (b i64) (ix i64) (disp i64) (w i64) (signed-p bool) (vn str))
   (let ((tco (if (fx< ix 0) (xca-tc-off (xcb-reg st b) disp) nil)))
     (cond
-      ((not (null tco)) (values c (if (fx= dst 31) st (xcb-set-vn st dst (get-or (get c "gs") tco (xct-pub)) vn)) 0 nil))
+      ((not (null tco))
+       (let ((v (xca-tc-region-join c (get-or (get c "gs") tco (xct-pub)))))
+         (values (xcb-addr-check c st b ix idx) (if (fx= dst 31) st (xcb-set-vn st dst v vn)) 0 nil)))
       (t (bind (c2 av) (xcb-load c st b ix disp w signed-p idx)
            (values c2 (if (fx= dst 31) st (xcb-set-vn st dst av vn)) 0 nil))))))
 
-;; Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink.
+;; An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+;; TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+(def xca-tc-region-join ((c xai-cfg-map) v)
+  (let ((r (get (get c "store") "tcb")))
+    (if (or (null r) (null (or (at r 0) (at r 1)))) v (xct-join v (xct-mk t 0 0 nil nil nil nil)))))
+
+;; True when base value b may point into the thread control block.
+(def xca-tc-p (b) -> bool
+  (let ((rs (xct-rs b))) (and (not (null rs)) (has rs "tcb"))))
+
+;; Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+;; block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
 (def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (disp i64) (w i64) v)
-  (let ((tco (if (fx< ix 0) (xca-tc-off (xcb-reg st b) disp) nil)))
+  (let* ((base (xcb-reg st b))
+         (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
+         (c1 (if (and (xca-tc-p base) (or (xct-s v) (xct-store-taint c v)))
+               (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
+               c)))
     (cond
       ((not (null tco))
-       (let ((c1 (if (xct-s v) (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block")) c)))
-         (values (put c1 "gs" (put (get c1 "gs") tco (xct-join (get (get c1 "gs") tco) v))) st 0 nil)))
-      (t (bind (c2 st2) (xcb-store c st b ix disp w v idx) (values c2 st2 0 nil))))))
+       (let ((c2 (xcb-addr-check c1 st b ix idx)))
+         (values (put c2 "gs" (put (get c2 "gs") tco (xct-join (get (get c2 "gs") tco) v))) st 0 nil)))
+      (t (bind (c2 st2) (xcb-store c1 st b ix disp w v idx) (values c2 st2 0 nil))))))
 
 ;; Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
 ;; (ldr-r*/str-r*, index 31 = xzr) and acquire/release (ldar/stlr at [rn]).
