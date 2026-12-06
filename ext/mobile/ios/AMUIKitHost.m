@@ -61,7 +61,7 @@ static UIFontWeight weight(int32_t w) {
 @implementation AMUIKitNativeFactory
 @end
 
-@interface AMUIKitSheetController : UIViewController <UIAdaptivePresentationControllerDelegate>
+@interface AMUIKitSheetController : UIViewController <UISheetPresentationControllerDelegate>
 @property(nonatomic, weak) AMUIKitViewController *hostVC;
 @property(nonatomic) uint32_t screenId;
 @property(nonatomic) uint32_t viewEpoch;
@@ -115,6 +115,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) int32_t animDurationMs;
 @property(nonatomic) int32_t animCurve;
 @property(nonatomic) int32_t sheetDetent;
+@property(nonatomic) uint8_t navTransition;
 @property(nonatomic) uint64_t mountGen;
 @property(nonatomic) uint64_t bindGen;
 @property(nonatomic, copy) NSString *nativeKind;
@@ -865,6 +866,9 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_SHEET_DETENT:
     n.sheetDetent = x;
     break;
+  case AM_PROP_NAV_TRANSITION:
+    n.navTransition = (uint8_t)x;
+    break;
   default:
     break;
   }
@@ -1086,9 +1090,150 @@ static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
   applyFrame(vc, n);
 }
 
+static BOOL nodeHasChromeNav(AMUIKitNode *n) {
+  if (!n) return NO;
+  if ([n.chromeRole isEqualToString:@"chrome:nav"]) return YES;
+  for (AMUIKitNode *c in n.children) {
+    if ([c.chromeRole isEqualToString:@"chrome:nav"]) return YES;
+  }
+  return NO;
+}
+
+static void animateNavPush(UIView *entering, UIView *underlay, uint8_t tx, CGFloat width) {
+  if (tx == 0 || UIAccessibilityIsReduceMotionEnabled()) return;
+  if (tx == 1) {
+    entering.alpha = 0.0;
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{ entering.alpha = 1.0; } completion:nil];
+    return;
+  }
+  entering.transform = CGAffineTransformMakeTranslation(width, 0);
+  entering.layer.shadowColor = UIColor.blackColor.CGColor;
+  entering.layer.shadowOpacity = 0.32f;
+  entering.layer.shadowRadius = 16.0;
+  entering.layer.shadowOffset = CGSizeMake(-6.0, 0);
+  UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.92 initialVelocity:CGVectorMake(0, 0)];
+  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.34 timingParameters:tp];
+  [anim addAnimations:^{
+    entering.transform = CGAffineTransformIdentity;
+    if (underlay) underlay.transform = CGAffineTransformMakeTranslation(-width * 0.24, 0);
+  }];
+  [anim startAnimation];
+}
+
+static void animateNavPop(UIView *hostView, UIView *departing, UIView *underlay, uint8_t tx, CGFloat width) {
+  if (!hostView || !departing || tx == 0 || UIAccessibilityIsReduceMotionEnabled()) {
+    if (underlay) underlay.transform = CGAffineTransformIdentity;
+    return;
+  }
+  UIView *snap = [departing snapshotViewAfterScreenUpdates:NO];
+  if (!snap) {
+    if (underlay) underlay.transform = CGAffineTransformIdentity;
+    return;
+  }
+  snap.frame = departing.frame;
+  snap.userInteractionEnabled = NO;
+  snap.accessibilityElementsHidden = YES;
+  [hostView addSubview:snap];
+  if (underlay && tx == 2) underlay.transform = CGAffineTransformMakeTranslation(-width * 0.24, 0);
+  UISpringTimingParameters *tp = [[UISpringTimingParameters alloc] initWithDampingRatio:0.94 initialVelocity:CGVectorMake(0, 0)];
+  UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:0.30 timingParameters:tp];
+  [anim addAnimations:^{
+    if (tx == 1) snap.alpha = 0.0;
+    else snap.transform = CGAffineTransformMakeTranslation(width, 0);
+    if (underlay) underlay.transform = CGAffineTransformIdentity;
+  }];
+  [anim addCompletion:^(UIViewAnimatingPosition pos) {
+    (void)pos;
+    [snap removeFromSuperview];
+  }];
+  [anim startAnimation];
+}
+
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                       uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
+  NSUInteger oldNavCount = vc.modalViews.count;
+  UIView *prevTop = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
+  uint8_t prevTopTx = prevTop ? (uint8_t)prevTop.tag : 0;
+  NSArray<NSNumber *> *oldIds = [vc.modalScreenIds copy];
+  BOOL samePrefix = (depth >= oldNavCount && oldNavCount > 0);
+  if (samePrefix) {
+    for (NSUInteger i = 0; i < oldNavCount; i++) {
+      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
+        samePrefix = NO;
+        break;
+      }
+    }
+  }
+  /* Fast path: identical AM_PRES_NAV stack prefix — preserve existing overlays in place
+   * so likes/comments/scroll never flash, and animate only newly pushed nav screens! */
+  if (samePrefix && vc.presentedSheets.count == 0) {
+    BOOL allNav = YES;
+    for (uint32_t i = 0; i < depth; i++) {
+      if (es[i].pres_kind != AM_PRES_NAV) { allNav = NO; break; }
+    }
+    if (allNav) {
+      for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
+        AMUIKitNode *n = N(vc, es[i].root_node_id);
+        if (!n) return AM_ERR_INVALID;
+        UIView *underlay = vc.modalViews.count > 0 ? vc.modalViews.lastObject : vc.rootView;
+        UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        overlay.accessibilityViewIsModal = (i + 1U == depth);
+        overlay.backgroundColor = UIColor.systemBackgroundColor;
+        overlay.tag = n.navTransition;
+        [overlay addSubview:n.view];
+        applyFrame(vc, n);
+        if (!nodeHasChromeNav(n)) {
+          NSString *title = S(es[i].title_utf8, es[i].title_len);
+          AMUIKitDismissControl *dismiss = dismissControl(vc, &es[i], i, @"Back");
+          dismiss.viewEpoch = ep;
+          UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
+          bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+          bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+          UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144), 56)];
+          label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+          label.textAlignment = NSTextAlignmentCenter;
+          label.text = title;
+          dismiss.frame = CGRectMake(8, 8, 64, 40);
+          [bar addSubview:label];
+          [bar addSubview:dismiss];
+          [overlay addSubview:bar];
+        }
+        [vc.view addSubview:overlay];
+        [vc.modalViews addObject:overlay];
+        [vc.modalScreenIds addObject:@(es[i].screen_id)];
+        animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
+      }
+      for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
+        vc.modalViews[i].accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
+      }
+      return AM_OK;
+    }
+  }
+  /* Pop path: strict prefix pop of AM_PRES_NAV stack -> snapshot & slide departing screen out! */
+  BOOL isNavPop = (oldNavCount > depth && vc.presentedSheets.count == 0);
+  if (isNavPop) {
+    for (uint32_t i = 0; i < depth; i++) {
+      if (oldIds[i].unsignedIntValue != es[i].screen_id || es[i].pres_kind != AM_PRES_NAV) {
+        isNavPop = NO;
+        break;
+      }
+    }
+  }
+  if (isNavPop && prevTop) {
+    UIView *underlay = depth > 0 ? vc.modalViews[depth - 1] : vc.rootView;
+    animateNavPop(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width);
+    while (vc.modalViews.count > depth) {
+      [vc.modalViews.lastObject removeFromSuperview];
+      [vc.modalViews removeLastObject];
+      [vc.modalScreenIds removeLastObject];
+    }
+    if (vc.modalViews.count > 0) vc.modalViews.lastObject.accessibilityViewIsModal = YES;
+    return AM_OK;
+  }
+
   for (AMUIKitSheetController *sc in vc.presentedSheets) {
     if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
   }
@@ -1097,6 +1242,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     [v removeFromSuperview];
   [vc.modalViews removeAllObjects];
   [vc.modalScreenIds removeAllObjects];
+  if (vc.rootView) vc.rootView.transform = CGAffineTransformIdentity;
   for (uint32_t i = 0; i < depth; i++) {
     AMUIKitNode *n = N(vc, es[i].root_node_id);
     if (!n)
@@ -1112,23 +1258,30 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
 
     if (es[i].pres_kind == AM_PRES_NAV) {
       overlay.backgroundColor = UIColor.systemBackgroundColor;
+      overlay.tag = n.navTransition;
       [overlay addSubview:n.view];
       applyFrame(vc, n);
-      UIView *bar = [[UIView alloc]
-          initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
-      bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-      bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
-      UILabel *label = [[UILabel alloc]
-          initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144),
-                                   56)];
-      label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-      label.textAlignment = NSTextAlignmentCenter;
-      label.text = title;
-      dismiss.frame = CGRectMake(8, 8, 64, 40);
-      [dismiss setTitle:@"Back" forState:UIControlStateNormal];
-      [bar addSubview:label];
-      [bar addSubview:dismiss];
-      [overlay addSubview:bar];
+      if (!nodeHasChromeNav(n)) {
+        UIView *bar = [[UIView alloc]
+            initWithFrame:CGRectMake(0, 0, overlay.bounds.size.width, 56)];
+        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        bar.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        UILabel *label = [[UILabel alloc]
+            initWithFrame:CGRectMake(72, 0, MAX(0, bar.bounds.size.width - 144),
+                                     56)];
+        label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.text = title;
+        dismiss.frame = CGRectMake(8, 8, 64, 40);
+        [dismiss setTitle:@"Back" forState:UIControlStateNormal];
+        [bar addSubview:label];
+        [bar addSubview:dismiss];
+        [overlay addSubview:bar];
+      }
+      if (oldNavCount == 0 && i + 1U == depth) {
+        UIView *underlay = i > 0 ? vc.modalViews.lastObject : vc.rootView;
+        animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
+      }
     } else if (es[i].pres_kind == AM_PRES_SHEET) {
       /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
        * native UISheetPresentationController (custom detent + dismiss guard).
