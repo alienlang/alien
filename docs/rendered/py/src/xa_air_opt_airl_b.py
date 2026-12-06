@@ -3685,22 +3685,51 @@ def xa_air_opt_l_fn_core(fn0):
         if (nb <= 1)
         else xa_air_opt_l_sb_pos_core(head(tr), blkidx0, rr0, has_hnd, has_hcase)
     )
-    tr0 = (
-        xa_air_opt_l_jump_thread_core_opt(head(sp), has_hcase)
-        if al_truthy(tail(sp))
-        else cons(head(sp), None)
+    sp_blks = head(sp)
+    sp_nb = al_len(sp_blks)
+    sp_grown = al_bool((not al_num_eq(sp_nb, nb)))
+    blkidx1 = (xa_air_opt_l_build_blkidx(sp_blks, 0, sp_nb, {}) if al_truthy(sp_grown) else blkidx0)
+    valtbl1 = (
+        (
+            lambda vr1:
+                (valtbl0 if (vr1 is None) else nth(0, vr1))
+        )(xa_air_opt_rebuild_vt_loop(sp_blks, 0, sp_nb, {}, None, 0))
+        if al_truthy(sp_grown)
+        else valtbl0
     )
-    rr1 = (None if al_truthy(tail(sp)) else rr0)
+    sp2 = (
+        xa_air_opt_l_sb_pos_core(sp_blks, blkidx1, None, has_hnd, has_hcase)
+        if al_truthy(tail(sp))
+        else cons(sp_blks, None)
+    )
+    sp_blks2 = head(sp2)
+    sp2_nb = al_len(sp_blks2)
+    sp2_grown = al_bool((not al_num_eq(sp2_nb, sp_nb)))
+    blkidx2 = (xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, {}) if al_truthy(sp2_grown) else blkidx1)
+    valtbl2 = (
+        (
+            lambda vr2:
+                (valtbl1 if (vr2 is None) else nth(0, vr2))
+        )(xa_air_opt_rebuild_vt_loop(sp_blks2, 0, sp2_nb, {}, None, 0))
+        if al_truthy(sp2_grown)
+        else valtbl1
+    )
+    tr0 = (
+        xa_air_opt_l_jump_thread_core_opt(sp_blks2, has_hcase)
+        if (al_truthy(tail(sp)) or al_truthy(tail(sp2)))
+        else cons(sp_blks2, None)
+    )
+    rr1 = (None if (al_truthy(tail(sp)) or al_truthy(tail(sp2))) else rr0)
     sc = (
-        [head(tr0), blkidx0, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(nb, 1) else None)]
-        if (nb <= 1)
-        else xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx0, valtbl0, rr1, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
+        [head(tr0), blkidx2, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(sp2_nb, 1) else None)]
+        if (sp2_nb <= 1)
+        else xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx2, valtbl2, rr1, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
     )
     sc_blks = nth(0, sc)
     sc_blkidx = nth(1, sc)
     sc_chg = nth(2, sc)
     sc_rr = nth(3, sc)
-    gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl0, has_hnd, has_hcase)
+    gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase)
     tr1 = (
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
         if al_truthy(nth(2, gv))

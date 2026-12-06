@@ -804,7 +804,12 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
   const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
-  const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
+  const trampIr0 = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
+  const trampIr = (
+    ((!al_truthy(win64P)) && al_truthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod))))
+      ? xaAppendFast(trampIr0, xaRtFfiBmi2X64Ir())
+      : trampIr0
+  );
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);

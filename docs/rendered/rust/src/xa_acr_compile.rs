@@ -2930,9 +2930,12 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let t0 = xa_air_m4b_tramp_clo_ir_opts(None, true);
             let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, true, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }));
             let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
-            let tramp_ir = xa_append_fast(
-                xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
-                tail(pswap)
+            let tramp_ir = xa_rt_ffi_bmi2_maybe_append(
+                xa_append_fast(
+                    xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
+                    tail(pswap)
+                ),
+                rt_mod
             );
             let exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs);
             let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map);

@@ -546,7 +546,10 @@ xa_air_rt_nogc_ext_p(Fnm) ->
         (Fnm =:= "rt_aead_hw_probe") orelse
         (Fnm =:= "rt_aead_aes128_ecb_hw") orelse
         (Fnm =:= "rt_aead_aes128_gcm_hw") orelse
-        (Fnm =:= "rt_aead_chacha20_avx2")).
+        (Fnm =:= "rt_aead_chacha20_avx2") orelse
+        (Fnm =:= "rt_ffi_bmi2_probe") orelse
+        (Fnm =:= "rt_ffi_leb128_dec_bmi2") orelse
+        (Fnm =:= "rt_ffi_leb128_enc_bmi2")).
 
 %% Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 xa_air_rt_default_sigs() ->
@@ -565,12 +568,15 @@ xa_air_rt_default_sigs() ->
     M_12 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], M_11),
     M_13 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], M_12),
     M_14 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], M_13),
-    M_15 = xa_sb_put("rt_b_xa_try", ["val"], M_14),
-    M_16 = xa_sb_put("rt_unwind_return", nil, M_15),
-    M_17 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_16),
-    M_18 = xa_sb_put("rt_restore_heap_regs", nil, M_17),
-    M_19 = xa_sb_put("xa_init_program", nil, M_18),
-    M_19.
+    M_15 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], M_14),
+    M_16 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], M_15),
+    M_17 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], M_16),
+    M_18 = xa_sb_put("rt_b_xa_try", ["val"], M_17),
+    M_19 = xa_sb_put("rt_unwind_return", nil, M_18),
+    M_20 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_19),
+    M_21 = xa_sb_put("rt_restore_heap_regs", nil, M_20),
+    M_22 = xa_sb_put("xa_init_program", nil, M_21),
+    M_22.
 
 %% Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 xa_air_rt_scan_mod_sigs(Forms, Sigs) ->

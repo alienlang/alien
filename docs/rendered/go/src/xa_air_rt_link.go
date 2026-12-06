@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -262,7 +262,10 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_14 := xaSbPut("rt_aead_hw_probe", []any{"rt_aead_hw_probe", nil, 1}, __th_13)
 	__th_15 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"rt_aead_aes128_ecb_hw", nil, 1}, __th_14)
 	__th_16 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"rt_aead_aes128_gcm_hw", nil, 1}, __th_15)
-	return xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_16)
+	__th_17 := xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_16)
+	__th_18 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_17)
+	__th_19 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_18)
+	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_19)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -280,7 +283,13 @@ func xaAirRtTargetX64SysvP(target any) any {
 	)
 }
 
-// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
+// True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
+func xaAirRtTargetX64SysvBmi2P(target any) any {
+	ch := xaAirRtTargetChain(target)
+	return ((!(xaAirRtInListP("x86-64", ch) == nil)) && (xaAirRtInListP("windows", ch) == nil))
+}
+
+// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
 func xaAirRtFullMergedFormsFor(target any) any {
 	if alTruthy(xaAirRtTargetWindowsP(target)) {
 		dataList := []any{
@@ -306,15 +315,20 @@ func xaAirRtFullMergedFormsFor(target any) any {
 			xaAirRtW2sRoutines(),
 			xaAirRtW2pRoutines(),
 			xaAirRtPalRoutines(),
+			xaAirRtPalFfiBmi2Nonx64Stubs(),
 			xaAirRtPalWinRoutines(),
 		}
 		dlist := xaAirRtFlattenData(dataList, nil)
 		routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 		return xaAppendFast(dlist, routines)
-	} else if (!alTruthy(xaAirRtTargetX64SysvP(target))) {
-		return xaAppendFast(xaAirRtFullMergedForms(), xaAirRtW1dAeadNonx64Stubs())
 	} else {
-		return xaAirRtFullMergedForms()
+		f0 := xaAirRtFullMergedForms()
+		f1 := func() any { if alTruthy(xaAirRtTargetX64SysvP(target)) { return f0 }; return xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()) }()
+		if alTruthy(xaAirRtTargetX64SysvBmi2P(target)) {
+			return f1
+		} else {
+			return xaAppendFast(f1, xaAirRtPalFfiBmi2Nonx64Stubs())
+		}
 	}
 }
 
@@ -2192,6 +2206,9 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_aead_aes128_ecb_hw",
 		"rt_aead_aes128_gcm_hw",
 		"rt_aead_chacha20_avx2",
+		"rt_ffi_bmi2_probe",
+		"rt_ffi_leb128_dec_bmi2",
+		"rt_ffi_leb128_enc_bmi2",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",

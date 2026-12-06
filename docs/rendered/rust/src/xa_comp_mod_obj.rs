@@ -778,7 +778,13 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         tc_r15_p,
         (if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None })
     );
-    let tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
+    let tramp_ir0 = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
+    let tramp_ir = if ((!al_truthy(&(win64_p))) &&
+            al_truthy(&(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))) {
+        xa_append_fast(tramp_ir0, xa_rt_ffi_bmi2_x64_ir())
+    } else {
+        tramp_ir0
+    };
     let exp_ir = xa_be_x64_emit_export_c_tramps_td(
         exps,
         lib_pfx,

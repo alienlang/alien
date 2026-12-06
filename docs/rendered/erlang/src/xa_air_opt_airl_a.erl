@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_keys_in_p/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_sb_pos_core/5]).
+-export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_keys_in_p/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_sb_pos_core/5]).
 
 %% Tag-0 & constant-i64 helpers
 %% Checks whether an i64 operand is provably a multiple of 8 (low 3 tag bits == 0) for tag0/mask optimizations.
@@ -5711,14 +5711,14 @@ xa_air_opt_l_sbpos_solve_rpo(Rpo, Blocks, Preds, Blkidx, Info, InitBot, InM, Out
             )
     end.
 
-%% Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
+%% Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 xa_air_opt_l_sbpos_fixpoint(Iter, MaxIter, Rpo, Blocks, Preds, Blkidx, Info, InitBot, InM, OutM) ->
     case (Iter >= MaxIter) of
         true -> nil;
         false ->
             R = xa_air_opt_l_sbpos_solve_rpo(Rpo, Blocks, Preds, Blkidx, Info, InitBot, InM, OutM, nil),
             case (not al_truthy(al_nth(2, R))) of
-                true -> al_nth(0, R);
+                true -> al_cons(al_nth(0, R), al_nth(1, R));
                 false ->
                     xa_air_opt_l_sbpos_fixpoint(
                         al_wrap((Iter + 1)),
@@ -6037,7 +6037,496 @@ xa_air_opt_l_sbpos_rw_rpo(Rpo, Blocks, InM, Info, FoldedB1, BlksM) ->
             xa_air_opt_l_sbpos_rw_rpo(al_cdr(Rpo), Blocks, InM, Info, Fb1, Bm1)
     end.
 
-%% Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants.
+%% Builds a block-name -> block-index map across `blocks[i..n)`.
+xa_air_opt_l_build_blkidx(Blocks, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_air_opt_l_build_blkidx(
+                Blocks,
+                al_wrap((I + 1)),
+                N,
+                al_put(Acc, xa_air_blk_name(al_at(Blocks, I)), I)
+            )
+    end.
+
+%% Copies `blocks[0..nb)` into a list with `extra` appended.
+% local
+xa_air_opt_l_append_blks(Blocks, I, Nb, Extra, Acc) ->
+    case (I >= Nb) of
+        true -> xa_air_list_to_vec(xa_append_fast(lists:reverse(Acc), Extra));
+        false -> xa_air_opt_l_append_blks(Blocks, al_wrap((I + 1)), Nb, Extra, al_cons(al_at(Blocks, I), Acc))
+    end.
+
+%% True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
+% local
+xa_air_opt_l_sbpos_ops_use2_p(Ops, V1, V2) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> nil;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case ((Tg =:= var) andalso
+                al_truthy(begin
+                    Nm = xa_air_v_op_arg1(O),
+                    ((Nm =:= V1) orelse (Nm =:= V2))
+                end)) of
+                true -> true;
+                false -> case (Tg =:= 'blk-ref') of
+                    true -> xa_air_opt_l_sbpos_ops_use2_p(xa_append_fast(xa_air_v_op_arg2(O), al_cdr(Ops)), V1, V2);
+                    false -> case (Tg =:= 'sw-arm') of
+                        true -> xa_air_opt_l_sbpos_ops_use2_p(al_cons(xa_air_v_op_arg2(O), al_cdr(Ops)), V1, V2);
+                        false -> xa_air_opt_l_sbpos_ops_use2_p(al_cdr(Ops), V1, V2)
+                    end
+                end
+            end
+    end.
+
+%% True when any instruction in `insts[i..n)` references SSA name `v1` or `v2`.
+% local
+xa_air_opt_l_sbpos_insts_use2_p(Insts, I, N, V1, V2) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            case al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_inst_args(al_at(Insts, I)), V1, V2)) of
+                true -> true;
+                false -> xa_air_opt_l_sbpos_insts_use2_p(Insts, al_wrap((I + 1)), N, V1, V2)
+            end
+    end.
+
+%% True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+% local
+xa_air_opt_l_sbpos_entries_hit_p(Es, Pfx, Pn, V1, V2) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> nil;
+        false ->
+            Nm = al_car(al_car(Es)),
+            case ((Nm =:= V1) orelse
+                (Nm =:= V2) orelse
+                (is_list(Nm) andalso (al_len(Nm) >= Pn) andalso (al_sub(Nm, 0, Pn) =:= Pfx))) of
+                true -> true;
+                false -> xa_air_opt_l_sbpos_entries_hit_p(al_cdr(Es), Pfx, Pn, V1, V2)
+            end
+    end.
+
+%% True when any instruction in `insts[i..n)` defines a name hitting `pfx`/`v1`/`v2`.
+% local
+xa_air_opt_l_sbpos_insts_def_hit_p(Insts, I, N, Pfx, Pn, V1, V2) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            case al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_inst_dsts(al_at(Insts, I)), Pfx, Pn, V1, V2)) of
+                true -> true;
+                false -> xa_air_opt_l_sbpos_insts_def_hit_p(Insts, al_wrap((I + 1)), N, Pfx, Pn, V1, V2)
+            end
+    end.
+
+%% True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
+% local
+xa_air_opt_l_sbpos_ssa_clash_p(Blocks, I, Nb, Pfx, Pn, V1, V2) ->
+    case (I >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, I),
+            Insts = xa_air_blk_insts(Blk),
+            case (al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_blk_params(Blk), Pfx, Pn, V1, V2)) orelse
+                al_truthy(xa_air_opt_l_sbpos_insts_def_hit_p(Insts, 0, al_len(Insts), Pfx, Pn, V1, V2))) of
+                true -> true;
+                false -> xa_air_opt_l_sbpos_ssa_clash_p(Blocks, al_wrap((I + 1)), Nb, Pfx, Pn, V1, V2)
+            end
+    end.
+
+%% True when any block other than `skip-b` references `v1` or `v2`.
+% local
+xa_air_opt_l_sbpos_used_other_p(Blocks, I, Nb, SkipB, V1, V2) ->
+    case (I >= Nb) of
+        true -> nil;
+        false ->
+            case (I =:= SkipB) of
+                true -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2);
+                false ->
+                    Blk = al_at(Blocks, I),
+                    Insts = xa_air_blk_insts(Blk),
+                    Term = xa_air_blk_term(Blk),
+                    case (al_truthy(xa_air_opt_l_sbpos_insts_use2_p(Insts, 0, al_len(Insts), V1, V2)) orelse
+                        ((not (Term =:= nil orelse Term =:= [])) andalso
+                            al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_term_args(Term), V1, V2)))) of
+                        true -> true;
+                        false -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2)
+                    end
+            end
+    end.
+
+%% Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.
+% local
+xa_air_opt_l_sbpos_lead_gated_call_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            case (((Op =:= "call.rt") orelse (Op =:= "tailcall.rt")) andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                true -> xa_air_opt_l_sbpos_rt_gated_p(al_str(xa_air_v_op_arg1(al_car(Args))));
+                false -> case al_truthy(xa_air_opt_l_sbpos_safe_op_p(Op)) of
+                    true -> xa_air_opt_l_sbpos_lead_gated_call_p(Insts, al_wrap((I + 1)), N);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
+% local
+xa_air_opt_l_sbpos_is_sbtrap_blk_p(Blocks, LtIdx) ->
+    case (LtIdx =:= nil orelse LtIdx =:= []) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, LtIdx),
+            Insts = xa_air_blk_insts(Blk),
+            N = al_len(Insts),
+            Term = xa_air_blk_term(Blk),
+            case ((N =:= 0) andalso
+                (not (Term =:= nil orelse Term =:= [])) andalso
+                (al_str(xa_air_term_op(Term)) =:= "trap") andalso
+                al_pairp(xa_air_term_args(Term)) andalso
+                (xa_air_v_op_tag(al_car(xa_air_term_args(Term))) =:= 'imm-sym') andalso
+                (al_str(xa_air_v_op_arg1(al_car(xa_air_term_args(Term)))) =:= "cap")) of
+                true -> true;
+                false -> case (N >= 1) of
+                    true -> xa_air_opt_l_sbpos_lead_gated_call_p(Insts, 0, N);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
+%% with computed exit state, else `nil`.
+% local
+xa_air_opt_l_sbpos_pred_sb_mix(Ps, DstB, Blocks, OutM, Blkidx, Info, HasT, HasNil) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true ->
+            case (al_truthy(HasT) andalso al_truthy(HasNil)) of
+                true -> al_cons(HasT, HasNil);
+                false -> nil
+            end;
+        false ->
+            P = al_car(Ps),
+            Op = maps:get(P, OutM, nil),
+            Term = xa_air_blk_term(al_at(Blocks, P)),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            case (Op =:= nil orelse Op =:= []) of
+                true -> nil;
+                false -> case ((Top =:= "jump") andalso
+                    (is_list(Targs) andalso Targs =/= []) andalso
+                    (xa_air_v_op_tag(al_car(Targs)) =:= 'blk-ref') andalso
+                    (maps:get(xa_air_v_op_arg1(al_car(Targs)), Blkidx, nil) =:= DstB)) of
+                    true -> Sb = al_nth(0, al_car(Op)),
+                    xa_air_opt_l_sbpos_pred_sb_mix(
+                        al_cdr(Ps),
+                        DstB,
+                        Blocks,
+                        OutM,
+                        Blkidx,
+                        Info,
+                        case HasT of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Sb end,
+                        case HasNil of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (not al_truthy(Sb))
+                        end
+                    );
+                    false -> case ((Top =:= "br") andalso
+                        (is_list(Targs) andalso Targs =/= []) andalso
+                        al_pairp(al_cdr(Targs)) andalso
+                        al_pairp(al_cdr(al_cdr(Targs)))) of
+                        true -> COp = al_nth(0, Targs),
+                        Bt = case (xa_air_v_op_tag(al_nth(1, Targs)) =:= 'blk-ref') of
+                            true -> maps:get(xa_air_v_op_arg1(al_nth(1, Targs)), Blkidx, nil);
+                            false -> nil
+                        end,
+                        Bf = case (xa_air_v_op_tag(al_nth(2, Targs)) =:= 'blk-ref') of
+                            true -> maps:get(xa_air_v_op_arg1(al_nth(2, Targs)), Blkidx, nil);
+                            false -> nil
+                        end,
+                        Ht = (Bt =:= DstB),
+                        Hf = (Bf =:= DstB),
+                        Sbt = case al_truthy(Ht) of
+                            true -> al_nth(0, xa_air_opt_l_sbpos_br_arm_state(Op, COp, true, Bt, Bf, Info));
+                            false -> nil
+                        end,
+                        Sbf = case al_truthy(Hf) of
+                            true -> al_nth(0, xa_air_opt_l_sbpos_br_arm_state(Op, COp, nil, Bt, Bf, Info));
+                            false -> nil
+                        end,
+                        case (not (al_truthy(Ht) orelse al_truthy(Hf))) of
+                            true -> nil;
+                            false ->
+                                xa_air_opt_l_sbpos_pred_sb_mix(
+                                    al_cdr(Ps),
+                                    DstB,
+                                    Blocks,
+                                    OutM,
+                                    Blkidx,
+                                    Info,
+                                    case HasT of
+                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                        _ ->
+                                            case case al_truthy(Ht) of true -> Sbt; false -> nil end of
+                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                _ ->
+                                                    case al_truthy(Hf) of true -> Sbf; false -> nil end
+                                            end
+                                    end,
+                                    case HasNil of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case case al_truthy(Ht) of true -> (not al_truthy(Sbt)); false -> nil end of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case al_truthy(Hf) of true -> (not al_truthy(Sbf)); false -> nil end
+                                            end
+                                    end
+                                )
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
+% local
+xa_air_opt_l_sbpos_mk_pre_params(Bparams, Pfx, K, Pacc, Aacc) ->
+    case (Bparams =:= nil orelse Bparams =:= []) of
+        true -> al_cons(lists:reverse(Pacc), lists:reverse(Aacc));
+        false ->
+            P = al_car(Bparams),
+            Qnm = (Pfx ++ al_str(K)),
+            Pt = xa_air_v_param_type(P),
+            Pf = xa_air_v_param_facts(P),
+            Qp = case (Pf =:= nil orelse Pf =:= []) of
+                true -> [Qnm, Pt];
+                false -> [Qnm, Pt, Pf]
+            end,
+            xa_air_opt_l_sbpos_mk_pre_params(
+                al_cdr(Bparams),
+                Pfx,
+                al_wrap((K + 1)),
+                al_cons(Qp, Pacc),
+                al_cons([var, Qnm], Aacc)
+            )
+    end.
+
+%% Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
+% local
+xa_air_opt_l_sbpos_redir_preds(Ps, DstB, PreName, Blocks, OutM, Blkidx, Info, BlksM) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> BlksM;
+        false ->
+            P = al_car(Ps),
+            Blk = begin
+                M = maps:get(P, BlksM, nil),
+                case (M =:= nil orelse M =:= []) of
+                    true -> al_at(Blocks, P);
+                    false -> M
+                end
+            end,
+            Op = maps:get(P, OutM, nil),
+            Term = xa_air_blk_term(Blk),
+            Top = al_str(xa_air_term_op(Term)),
+            Targs = xa_air_term_args(Term),
+            Nterm = case (Top =:= "jump") of
+                true -> case (al_truthy(al_nth(0, al_car(Op))) orelse
+                    (not ((is_list(Targs) andalso Targs =/= []) andalso
+                        (xa_air_v_op_tag(al_car(Targs)) =:= 'blk-ref') andalso
+                        (maps:get(xa_air_v_op_arg1(al_car(Targs)), Blkidx, nil) =:= DstB)))) of
+                    true -> Term;
+                    false ->
+                        xa_air_mk_term(
+                            "jump",
+                            [['blk-ref', PreName, xa_air_v_op_arg2(al_car(Targs))]],
+                            xa_air_term_src(Term),
+                            xa_air_term_attrs(Term)
+                        )
+                end;
+                false -> case (Top =:= "br") of
+                    true -> COp = al_nth(0, Targs),
+                    BtOp = al_nth(1, Targs),
+                    BfOp = al_nth(2, Targs),
+                    Bt = maps:get(xa_air_v_op_arg1(BtOp), Blkidx, nil),
+                    Bf = maps:get(xa_air_v_op_arg1(BfOp), Blkidx, nil),
+                    Rt = ((Bt =:= DstB) andalso
+                        (not al_truthy(al_nth(0, xa_air_opt_l_sbpos_br_arm_state(Op, COp, true, Bt, Bf, Info))))),
+                    Rf = ((Bf =:= DstB) andalso
+                        (not al_truthy(al_nth(0, xa_air_opt_l_sbpos_br_arm_state(Op, COp, nil, Bt, Bf, Info))))),
+                    case (al_truthy(Rt) orelse al_truthy(Rf)) of
+                        true ->
+                            xa_air_mk_term(
+                                "br",
+                                [
+                                    COp,
+                                    case al_truthy(Rt) of
+                                        true -> ['blk-ref', PreName, xa_air_v_op_arg2(BtOp)];
+                                        false -> BtOp
+                                    end,
+                                    case al_truthy(Rf) of
+                                        true -> ['blk-ref', PreName, xa_air_v_op_arg2(BfOp)];
+                                        false -> BfOp
+                                    end
+                                ],
+                                xa_air_term_src(Term),
+                                xa_air_term_attrs(Term)
+                            );
+                        false -> Term
+                    end;
+                    false -> Term
+                end
+            end,
+            xa_air_opt_l_sbpos_redir_preds(
+                al_cdr(Ps),
+                DstB,
+                PreName,
+                Blocks,
+                OutM,
+                Blkidx,
+                Info,
+                case (Nterm =:= Term) of
+                    true -> BlksM;
+                    false ->
+                        al_put(BlksM, P, xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_blk_insts(Blk),
+                    Nterm,
+                    xa_air_blk_attrs(Blk)
+                ))
+                end
+            )
+    end.
+
+%% Finds the first loop-header sandbox-check block with mixed `sb == nil` (entry) and `sb == t` (back-edge)
+%% predecessors and peels a pre-check block on entry edges so back-edges skip `tc.load sandbox` (W12C).
+% local
+xa_air_opt_l_sbpos_try_split_loop(Rpo, Blocks, Preds, InM, OutM, Blkidx, Info, Nb) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> nil;
+        false ->
+            B = al_car(Rpo),
+            St = maps:get(B, InM, nil),
+            Ps = maps:get(B, Preds, nil),
+            case ((B =:= 0) orelse
+                (St =:= nil orelse St =:= []) orelse
+                al_truthy(al_nth(0, St)) orelse
+                (Ps =:= handler) orelse
+                (not (is_list(Ps) andalso Ps =/= [])) orelse
+                (not al_pairp(al_cdr(Ps)))) of
+                true -> xa_air_opt_l_sbpos_try_split_loop(al_cdr(Rpo), Blocks, Preds, InM, OutM, Blkidx, Info, Nb);
+                false ->
+                    Blk = al_at(Blocks, B),
+                    Bn = xa_air_blk_name(Blk),
+                    Insts = xa_air_blk_insts(Blk),
+                    Term = xa_air_blk_term(Blk),
+                    PreName = ("__sbpre_" ++ al_str(Nb)),
+                    TrpName = ("__sbtrp_" ++ al_str(Nb)),
+                    Ppfx = ("__sbp_" ++ al_str(Nb) ++ "_"),
+                    VSb2 = ("__sbv_" ++ al_str(Nb)),
+                    VEq2 = ("__sbe_" ++ al_str(Nb)),
+                    case ((not (al_len(Insts) =:= 2)) orelse
+                        (Term =:= nil orelse Term =:= []) orelse
+                        (not (al_str(xa_air_term_op(Term)) =:= "br")) orelse
+                        maps:is_key(PreName, Blkidx) orelse
+                        maps:is_key(TrpName, Blkidx) orelse
+                        al_truthy(xa_air_opt_l_sbpos_ssa_clash_p(Blocks, 0, Nb, Ppfx, al_len(Ppfx), VSb2, VEq2))) of
+                        true -> xa_air_opt_l_sbpos_try_split_loop(al_cdr(Rpo), Blocks, Preds, InM, OutM, Blkidx, Info, Nb);
+                        false ->
+                            I0 = al_at(Insts, 0),
+                            I1 = al_at(Insts, 1),
+                            D0s = xa_air_inst_dsts(I0),
+                            D1s = xa_air_inst_dsts(I1),
+                            Vsb = case ((is_list(D0s) andalso D0s =/= []) andalso al_null(al_cdr(D0s))) of
+                                true -> xa_air_v_dst_name(al_car(D0s));
+                                false -> nil
+                            end,
+                            Veq = case ((is_list(D1s) andalso D1s =/= []) andalso al_null(al_cdr(D1s))) of
+                                true -> xa_air_v_dst_name(al_car(D1s));
+                                false -> nil
+                            end,
+                            Targs = xa_air_term_args(Term),
+                            COp = al_nth(0, Targs),
+                            BtOp = al_nth(1, Targs),
+                            BfOp = al_nth(2, Targs),
+                            case ((not (Vsb =:= nil orelse Vsb =:= [])) andalso
+                                (not (Veq =:= nil orelse Veq =:= [])) andalso
+                                al_truthy(xa_air_opt_l_sbpos_tc_sb_p(al_str(xa_air_inst_op(I0)), xa_air_inst_args(I0), xa_air_inst_attrs(I0))) andalso
+                                (al_str(xa_air_inst_op(I1)) =:= "l.eq") andalso
+                                (xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(I1), 2) =:= Vsb) andalso
+                                (xa_air_v_op_tag(COp) =:= var) andalso
+                                (xa_air_v_op_arg1(COp) =:= Veq) andalso
+                                (xa_air_v_op_tag(BtOp) =:= 'blk-ref') andalso
+                                (xa_air_v_op_tag(BfOp) =:= 'blk-ref') andalso
+                                (not (xa_air_v_op_arg1(BtOp) =:= Bn)) andalso
+                                (not (xa_air_v_op_arg1(BfOp) =:= Bn)) andalso
+                                (not (xa_air_v_op_arg1(BtOp) =:= xa_air_v_op_arg1(BfOp))) andalso
+                                al_truthy(xa_air_opt_l_sbpos_is_sbtrap_blk_p(Blocks, maps:get(xa_air_v_op_arg1(BtOp), Blkidx, nil))) andalso
+                                (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(BtOp), Vsb, Veq))) andalso
+                                (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(BfOp), Vsb, Veq))) andalso
+                                (not al_truthy(xa_air_opt_l_sbpos_used_other_p(Blocks, 0, Nb, B, Vsb, Veq))) andalso
+                                (not al_null(xa_air_opt_l_sbpos_pred_sb_mix(Ps, B, Blocks, OutM, Blkidx, Info, nil, nil)))) of
+                                true ->
+                                    Pp = xa_air_opt_l_sbpos_mk_pre_params(xa_air_blk_params(Blk), Ppfx, 0, nil, nil),
+                                    Pi0 = xa_air_mk_inst(
+                                        [[VSb2, "i64"]],
+                                        "l.tc.load",
+                                        [['imm-type', "i64"], ['imm-sym', "sandbox"]],
+                                        nil,
+                                        nil,
+                                        nil
+                                    ),
+                                    Pi1 = xa_air_mk_inst([[VEq2, "b1"]], "l.eq", [[var, VSb2], ['imm-i', 2]], nil, nil, nil),
+                                    Pterm = xa_air_mk_term(
+                                        "br",
+                                        [[var, VEq2], ['blk-ref', TrpName, nil], ['blk-ref', Bn, al_cdr(Pp)]],
+                                        nil,
+                                        nil
+                                    ),
+                                    BPre = xa_air_mk_blk(Nb, PreName, al_car(Pp), xa_air_list_to_vec([Pi0, Pi1]), Pterm, nil),
+                                    BTrp = xa_air_mk_blk(
+                                        al_wrap((Nb + 1)),
+                                        TrpName,
+                                        nil,
+                                        xa_air_list_to_vec(nil),
+                                        xa_air_mk_term("trap", [['imm-sym', "cap"]], nil, nil),
+                                        ["cold"]
+                                    ),
+                                    BNew = xa_air_mk_blk(
+                                        xa_air_blk_id(Blk),
+                                        Bn,
+                                        xa_air_blk_params(Blk),
+                                        xa_air_list_to_vec(nil),
+                                        xa_air_mk_term("jump", [BfOp], xa_air_term_src(Term), xa_air_term_attrs(Term)),
+                                        xa_air_blk_attrs(Blk)
+                                    ),
+                                    Bm0 = xa_air_opt_l_sbpos_redir_preds(Ps, B, PreName, Blocks, OutM, Blkidx, Info, al_put(#{}, B, BNew)),
+                                    Merged = xa_air_opt_h_merge_blks(Blocks, 0, Nb, Bm0, nil),
+                                    xa_air_opt_l_append_blks(Merged, 0, Nb, [BPre, BTrp], nil);
+                                false -> xa_air_opt_l_sbpos_try_split_loop(al_cdr(Rpo), Blocks, Preds, InM, OutM, Blkidx, Info, Nb)
+                            end
+                    end
+            end
+    end.
+
+%% Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
+%% plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 xa_air_opt_l_sb_pos_core(Blocks, Blkidx, RrOpt, HasHnd, HasHcase) ->
     Nb = al_len(Blocks),
     case ((Nb =< 1) orelse al_truthy(HasHcase)) of
@@ -6058,14 +6547,21 @@ xa_air_opt_l_sb_pos_core(Blocks, Blkidx, RrOpt, HasHnd, HasHcase) ->
                         false ->
                             InitFixV = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(al_at(Blocks, 0)), #{}),
                             InitBot = xa_air_opt_l_sbpos_bot_init(InitFixV),
-                            InM = xa_air_opt_l_sbpos_fixpoint(0, 12, Rpo, Blocks, Preds, Blkidx, Info, InitBot, #{}, #{}),
-                            case (InM =:= nil orelse InM =:= []) of
+                            Fxp = xa_air_opt_l_sbpos_fixpoint(0, 12, Rpo, Blocks, Preds, Blkidx, Info, InitBot, #{}, #{}),
+                            case (Fxp =:= nil orelse Fxp =:= []) of
                                 true -> [Blocks];
                                 false ->
+                                    InM = al_car(Fxp),
+                                    OutM = al_cdr(Fxp),
                                     BlksM = xa_air_opt_l_sbpos_rw_rpo(Rpo, Blocks, InM, Info, #{}, #{}),
-                                    case (al_len(BlksM) =:= 0) of
-                                        true -> [Blocks];
-                                        false -> al_cons(xa_air_opt_h_merge_blks(Blocks, 0, Nb, BlksM, nil), true)
+                                    case (al_len(BlksM) > 0) of
+                                        true -> al_cons(xa_air_opt_h_merge_blks(Blocks, 0, Nb, BlksM, nil), true);
+                                        false ->
+                                            Sblks = xa_air_opt_l_sbpos_try_split_loop(Rpo, Blocks, Preds, InM, OutM, Blkidx, Info, Nb),
+                                            case (Sblks =:= nil orelse Sblks =:= []) of
+                                                true -> [Blocks];
+                                                false -> al_cons(Sblks, true)
+                                            end
                                     end
                             end
                     end
@@ -6121,6 +6617,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

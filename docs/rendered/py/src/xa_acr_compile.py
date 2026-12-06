@@ -2297,9 +2297,12 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             t0 = xa_air_m4b_tramp_clo_ir_opts(None, True)
             t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, True, (lib_p if al_truthy(lib_p) else has_ffi))
             t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, True, True)
-            tramp_ir = xa_append_fast(
-                xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
-                tail(pswap)
+            tramp_ir = xa_rt_ffi_bmi2_maybe_append(
+                xa_append_fast(
+                    xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
+                    tail(pswap)
+                ),
+                rt_mod
             )
             exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
             cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map)

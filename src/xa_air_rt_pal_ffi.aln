@@ -2157,17 +2157,46 @@
                               (== (zext i64 (load i16 (i64->ptr a1) (- n 2))) (zext i64 (load i16 (i64->ptr a2) (- n 2)))))
                        (true) (nil))))
               (ret (if (== (zext i64 (load i8 (i64->ptr a1) 0)) (zext i64 (load i8 (i64->ptr a2) 0))) (true) (nil)))))
+          (if (u<= n 32)
+            (let ((p1 ptr (i64->ptr a1)) (p2 ptr (i64->ptr a2)))
+              (if (u<= n 16)
+                (ret (if (== (or (xor (load i64 p1 0) (load i64 p2 0))
+                                 (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8)))) 0)
+                       (true) (nil)))
+                (ret (if (== (or (or (xor (load i64 p1 0) (load i64 p2 0))
+                                     (xor (load i64 p1 8) (load i64 p2 8)))
+                                 (or (xor (load i64 p1 (- n 16)) (load i64 p2 (- n 16)))
+                                     (xor (load i64 p1 (- n 8)) (load i64 p2 (- n 8))))) 0)
+                       (true) (nil))))))
           (tailcall "rt_w1d_eq_bytes_val" a1 n a2 n))))
+   ))
+
+;; Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets.
+(def xa-air-rt-pal-ffi-bmi2-nonx64-stubs ()
+  '(
+    (routine "rt_ffi_bmi2_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 2))
+    (routine "rt_ffi_leb128_dec_bmi2" ((s i64) (pos i64) (end i64) (dst i64) (mc i64)) -> (val)
+      (attrs noguard) (ret (fix-word -8)))
+    (routine "rt_ffi_leb128_enc_bmi2" ((src i64) (mc i64) (out i64) (pos i64) (cap i64)) -> (val)
+      (attrs noguard) (ret (fix-word -8)))
    ))
 
 ;; Frameless LEB128 and ZigZag varint decoders writing full 64-bit words directly to foreign memory.
 (def- xa-air-rt-pal-ffi-leb128-read-routines ()
   '(
     ;; Shared 64-bit LEB128/ZigZag decoder (`zz == 0` unsigned, `zz != 0` zigzag signed).
-    ;; Uses a single unaligned 8-byte register load when `end - pos >= 10`, with bounded byte fallback at tail.
+    ;; Lazily probes BMI1+BMI2 on first use and dispatches to the PEXT hardware leaf when available.
     ;; Returns `(fix-word -8)` (-1) on truncation or >10-byte / 64-bit overflow without modifying `out`.
     (routine "rt_ffi_read_leb128_core" ((s i64) (pos i64) (end i64) (out i64) (zz i64)) -> (val)
       (attrs noguard)
+      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+             (bf i64 (load i64 fp 0)))
+        (if (== bf 0)
+          (progn
+            (set! bf (call "rt_ffi_bmi2_probe" 0))
+            (store i64 fp 0 bf)))
+        (if (== bf 1)
+          (tailcall "rt_ffi_leb128_dec_bmi2" s pos end out (if (== zz 0) -1 -2))))
       (if (>= pos end) (ret (fix-word -8)))
       (let ((b0 i64 (zext i64 (load i8 (i64->ptr s) pos))))
         (if (< b0 128)
@@ -2236,6 +2265,8 @@
         (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
                 (<= ws 0) (<= wo 0) (<= wf (- 0 wo)) (u> wp we) (u> we 2147483648))
           (tailcall "rt_ffi_read_leb128_slow" sv pv ev ov ofv 0))
+        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -1))
         (tailcall "rt_ffi_read_leb128_core" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) 0)))
 
     (routine "rt_ffi_read_zigzag_to" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
@@ -2246,6 +2277,8 @@
         (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
                 (<= ws 0) (<= wo 0) (<= wf (- 0 wo)) (u> wp we) (u> we 2147483648))
           (tailcall "rt_ffi_read_leb128_slow" sv pv ev ov ofv 1))
+        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) -2))
         (tailcall "rt_ffi_read_leb128_core" (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)) 1)))
    ))
 
@@ -2254,6 +2287,14 @@
   '(
     (routine "rt_ffi_write_leb128_core" ((out i64) (pos i64) (cap i64) (u i64)) -> (val)
       (attrs noguard)
+      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+             (bf i64 (load i64 fp 0)))
+        (if (== bf 0)
+          (progn
+            (set! bf (call "rt_ffi_bmi2_probe" 0))
+            (store i64 fp 0 bf)))
+        (if (== bf 1)
+          (tailcall "rt_ffi_leb128_enc_bmi2" u -1 out pos cap)))
       (if (>= pos cap) (ret (fix-word -8)))
       (if (u< u 128)
         (progn
@@ -2304,6 +2345,8 @@
         (if (or (!= (and (or (or wo wp) (or wc wv)) 7) 0)
                 (<= wo 0) (< wv 0) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_leb128_slow" ov pv cv vv 0))
+        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+          (tailcall "rt_ffi_leb128_enc_bmi2" (shr wv 3) -1 (shr wo 3) (shr wp 3) (shr wc 3)))
         (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (shr wv 3))))
 
     (routine "rt_ffi_write_zigzag" ((ov val) (pv val) (cv val) (vv val)) -> (val)
@@ -2314,6 +2357,8 @@
                 (<= wo 0) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_leb128_slow" ov pv cv vv 1))
         (let ((v i64 (sar wv 3)))
+          (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+            (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3)))
           (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (xor (shl v 1) (sar v 63))))))
 
     (routine "rt_ffi_write_zigzag_from_slow" ((sv val) (sfv val) (ov val) (pv val) (cv val)) -> (val)
@@ -2344,17 +2389,27 @@
                 (<= ws 0) (<= wo 0) (<= wsf (- 0 ws)) (u> wp wc) (u> wc 2147483648))
           (tailcall "rt_ffi_write_zigzag_from_slow" sv sfv ov pv cv))
         (let ((v i64 (load i64 (i64->ptr (+ (shr ws 3) (sar wsf 3))) 0)))
+          (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+            (tailcall "rt_ffi_leb128_enc_bmi2" v -2 (shr wo 3) (shr wp 3) (shr wc 3)))
           (tailcall "rt_ffi_write_leb128_core" (shr wo 3) (shr wp 3) (shr wc 3) (xor (shl v 1) (sar v 63))))))
    ))
 
-;; Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+;; Bulk frameless non-overlapping ZigZag LEB128 array decoder (`ffi-read-zigzag-array`).
 ;; Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
-(def- xa-air-rt-pal-ffi-leb128-array-routines ()
+(def- xa-air-rt-pal-ffi-leb128-read-array-routines ()
   '(
     ;; Decode `cnt` consecutive zigzag LEB128 signed 64-bit integers from `s[pos..end)` into `dst[0..cnt)`.
-    ;; Fast path when `end - p >= 10` performs a single 8-byte register load per varint with zero per-byte bounds checks.
+    ;; Lazily probes BMI1+BMI2 on first use and dispatches to the PEXT hardware leaf when available.
     (routine "rt_ffi_read_zigzag_arr_core" ((s i64) (pos i64) (end i64) (dst i64) (cnt i64)) -> (val)
       (attrs noguard)
+      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+             (bf i64 (load i64 fp 0)))
+        (if (== bf 0)
+          (progn
+            (set! bf (call "rt_ffi_bmi2_probe" 0))
+            (store i64 fp 0 bf)))
+        (if (== bf 1)
+          (tailcall "rt_ffi_leb128_dec_bmi2" s pos end dst cnt)))
       (let ((p i64 pos) (d i64 dst) (rem i64 cnt) (safe i64 (- end 10)))
         (while (and (> rem 0) (<= p safe))
           (let ((w i64 (load i64 (i64->ptr s) p)))
@@ -2429,11 +2484,25 @@
         (if (or (!= (and (or (or ws wp) (or we (or wd wc))) 7) 0)
                 (<= ws 0) (<= wd 0) (u> wp we) (u> we 2147483648) (u> wc 268435456))
           (tailcall "rt_ffi_read_zigzag_arr_slow" sv pv ev dv cv))
+        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+          (tailcall "rt_ffi_leb128_dec_bmi2" (shr ws 3) (shr wp 3) (shr we 3) (shr wd 3) (shr wc 3)))
         (tailcall "rt_ffi_read_zigzag_arr_core" (shr ws 3) (shr wp 3) (shr we 3) (shr wd 3) (shr wc 3))))
+   ))
 
+;; Bulk frameless non-overlapping ZigZag LEB128 array encoder (`ffi-write-zigzag-array`).
+(def- xa-air-rt-pal-ffi-leb128-write-array-routines ()
+  '(
     ;; Encode `cnt` consecutive raw signed 64-bit integers from `src[0..cnt)` as zigzag LEB128 into `out[pos..cap)`.
     (routine "rt_ffi_write_zigzag_arr_core" ((src i64) (cnt i64) (out i64) (pos i64) (cap i64)) -> (val)
       (attrs noguard)
+      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))))
+             (bf i64 (load i64 fp 0)))
+        (if (== bf 0)
+          (progn
+            (set! bf (call "rt_ffi_bmi2_probe" 0))
+            (store i64 fp 0 bf)))
+        (if (== bf 1)
+          (tailcall "rt_ffi_leb128_enc_bmi2" src cnt out pos cap)))
       (let ((s i64 src) (rem i64 cnt) (p i64 pos))
         (while (> rem 0)
           (let* ((sv i64 (load i64 (i64->ptr s) 0))
@@ -2486,6 +2555,8 @@
         (if (or (!= (and (or (or ws wc) (or wo (or wp wcap))) 7) 0)
                 (<= ws 0) (<= wo 0) (u> wc 268435456) (u> wp wcap) (u> wcap 2147483648))
           (tailcall "rt_ffi_write_zigzag_arr_slow" sv cv ov pv capv))
+        (if (== (load i64 (i64->ptr (val->i64 (data "rt_d_ffi_bmi2_flags"))) 0) 1)
+          (tailcall "rt_ffi_leb128_enc_bmi2" (shr ws 3) (shr wc 3) (shr wo 3) (shr wp 3) (shr wcap 3)))
         (tailcall "rt_ffi_write_zigzag_arr_core" (shr ws 3) (shr wc 3) (shr wo 3) (shr wp 3) (shr wcap 3))))
    ))
 
@@ -2582,7 +2653,8 @@
                     (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
                 (tailcall "rt_ffi_memcpy_raw" d s n))))))
      )
-    (->> (xa-air-rt-pal-ffi-leb128-array-routines)
+    (->> (xa-air-rt-pal-ffi-leb128-write-array-routines)
+      (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-array-routines))
       (xa-append-fast (xa-air-rt-pal-ffi-leb128-write-routines))
       (xa-append-fast (xa-air-rt-pal-ffi-leb128-read-routines))
       (xa-append-fast (xa-air-rt-pal-ffi-memeq-routines))

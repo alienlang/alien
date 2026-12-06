@@ -733,10 +733,15 @@ pub fn xa_air_m4b_nonjit_stubs_ir(rt_names: Val) -> Val {
         a2
     };
     let base = reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3));
-    if al_truthy(&(xa_rt_aead_needed_p(rt_names))) {
+    let with_aead = if al_truthy(&(xa_rt_aead_needed_p(rt_names))) {
         xa_append_fast(base, xa_rt_aead_x64_ir())
     } else {
         base
+    };
+    if al_truthy(&(xa_rt_ffi_bmi2_needed_p(rt_names))) {
+        xa_append_fast(with_aead, xa_rt_ffi_bmi2_x64_ir())
+    } else {
+        with_aead
     }
 }
 
@@ -776,7 +781,7 @@ pub fn xa_air_m4b_jit_compat_ir() -> Val {
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_rt_aead_x64_ir()
+        xa_append_fast(xa_rt_aead_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
     )
 }
 

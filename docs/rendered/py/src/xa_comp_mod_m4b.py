@@ -707,10 +707,15 @@ def xa_air_m4b_nonjit_stubs_ir(rt_names):
         else a2
     )
     base = reverse(xa_air_m4b_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), rt_names, a3))
-    if al_truthy(xa_rt_aead_needed_p(rt_names)):
-        return xa_append_fast(base, xa_rt_aead_x64_ir())
+    with_aead = (
+        xa_append_fast(base, xa_rt_aead_x64_ir())
+        if al_truthy(xa_rt_aead_needed_p(rt_names))
+        else base
+    )
+    if al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names)):
+        return xa_append_fast(with_aead, xa_rt_ffi_bmi2_x64_ir())
     else:
-        return base
+        return with_aead
 
 # Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
 def xa_air_m4b_jit_err_i64_stubs(i, acc):
@@ -746,7 +751,7 @@ def xa_air_m4b_jit_compat_ir():
                 jmp("rt_i64_to_val")
             ))
         ),
-        xa_rt_aead_x64_ir()
+        xa_append_fast(xa_rt_aead_x64_ir(), xa_rt_ffi_bmi2_x64_ir())
     )
 
 # Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.

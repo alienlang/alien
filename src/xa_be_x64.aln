@@ -237,7 +237,8 @@
       (equal nm "rt_ffi_parse_f64_to")
       (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
       (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
-      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
+      (equal nm "rt_ffi_bmi2_probe") (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")))
 
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
@@ -519,10 +520,12 @@
            ((or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_box")
                 (equal rt-name "rt_f64_box_slow") (equal rt-name "rt_f64_to_str_raw")
                 (equal rt-name "rt_fbip_reverse") (equal rt-name "rt_ffi_alloc_buf")
-                (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_ffi_secret_alloc")) 1)
+                (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_ffi_secret_alloc")
+                (equal rt-name "rt_ffi_bmi2_probe")) 1)
            ((or (equal rt-name "rt_ffi_free_buf") (equal rt-name "rt_ffi_zeroize")) 2)
            ((or (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
                 (equal rt-name "rt_fbip_ffi_read_f64_vec_into")) 3)
+           ((or (equal rt-name "rt_ffi_leb128_dec_bmi2") (equal rt-name "rt_ffi_leb128_enc_bmi2")) 5)
            (t -1)))
     (105 (if (equal rt-name "rt_i64_to_val") 1 -1))
     (106 (if (equal rt-name "rt_jit_invoke_tramp") 7 -1))

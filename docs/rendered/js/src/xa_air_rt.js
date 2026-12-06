@@ -620,7 +620,16 @@ function xaAirRtNogcExtP(fnm) {
         al_equal(fnm, "rt_aead_hw_probe") ||
         (
           al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
-          (al_equal(fnm, "rt_aead_aes128_gcm_hw") || al_equal(fnm, "rt_aead_chacha20_avx2"))
+          (
+            al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
+            (
+              al_equal(fnm, "rt_aead_chacha20_avx2") ||
+              (
+                al_equal(fnm, "rt_ffi_bmi2_probe") ||
+                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+              )
+            )
+          )
         )
       )
     )
@@ -644,12 +653,15 @@ function xaAirRtDefaultSigs() {
   const m_13 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_12);
   const m_14 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_13);
   const m_15 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_14);
-  const m_16 = xaSbPut("rt_b_xa_try", ["val"], m_15);
-  const m_17 = xaSbPut("rt_unwind_return", null, m_16);
-  const m_18 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_17);
-  const m_19 = xaSbPut("rt_restore_heap_regs", null, m_18);
-  const m_20 = xaSbPut("xa_init_program", null, m_19);
-  return m_20;
+  const m_16 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_15);
+  const m_17 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_16);
+  const m_18 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_17);
+  const m_19 = xaSbPut("rt_b_xa_try", ["val"], m_18);
+  const m_20 = xaSbPut("rt_unwind_return", null, m_19);
+  const m_21 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_20);
+  const m_22 = xaSbPut("rt_restore_heap_regs", null, m_21);
+  const m_23 = xaSbPut("xa_init_program", null, m_22);
+  return m_23;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
