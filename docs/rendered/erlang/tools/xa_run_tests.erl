@@ -2765,7 +2765,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/h2_ws/fixtures.aln",
         "bench/peg/fixtures.aln",
         "bench/peg/peg_alien.aln",
-        "bench/peg/run.aln"
+        "bench/peg/run.aln",
+        "bench/scicomp/run.aln",
+        "bench/scicomp/bench_scicomp.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2956,7 +2958,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_h2_ws_hostile_test.aln",
         "tests/exp_h2_ws_regress_test.aln",
         "tests/exp_peg_test.aln",
-        "tests/exp_peg_hostile_test.aln"
+        "tests/exp_peg_hostile_test.aln",
+        "tests/exp_scicomp_test.aln",
+        "tests/exp_scicomp_oracle_test.aln",
+        "tests/exp_scicomp_fuzz_test.aln",
+        "tests/exp_scicomp_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3742,6 +3748,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-peg-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["peg"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-scicomp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["scicomp"]),
             EnvS,
             Wd,
             nil

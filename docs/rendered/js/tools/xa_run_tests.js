@@ -2739,7 +2739,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/h2_ws/fixtures.aln",
     "bench/peg/fixtures.aln",
     "bench/peg/peg_alien.aln",
-    "bench/peg/run.aln"
+    "bench/peg/run.aln",
+    "bench/scicomp/run.aln",
+    "bench/scicomp/bench_scicomp.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2930,7 +2932,11 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_h2_ws_hostile_test.aln",
     "tests/exp_h2_ws_regress_test.aln",
     "tests/exp_peg_test.aln",
-    "tests/exp_peg_hostile_test.aln"
+    "tests/exp_peg_hostile_test.aln",
+    "tests/exp_scicomp_test.aln",
+    "tests/exp_scicomp_oracle_test.aln",
+    "tests/exp_scicomp_fuzz_test.aln",
+    "tests/exp_scicomp_regress_test.aln"
   ];
   return append(
     srcFs,
@@ -3073,7 +3079,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-cryptoproto-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]), envS, wd, null),
     xrtCmdJob("exp-ropecrdt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ropecrdt"]), envS, wd, null),
     xrtCmdJob("exp-http2-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["http2"]), envS, wd, null),
-    xrtCmdJob("exp-peg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["peg"]), envS, wd, null)
+    xrtCmdJob("exp-peg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["peg"]), envS, wd, null),
+    xrtCmdJob("exp-scicomp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), envS, wd, null)
   ];
 }
 
