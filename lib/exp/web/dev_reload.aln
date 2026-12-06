@@ -449,6 +449,12 @@
     (let ((fd (get active p)))
       (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
 
+  ;; Drain all queued DOWN notifications non-blockingly (selective receive preserves DevRelAccStop).
+  (def- reap-pending-downs ((active (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
+    (recv-match
+      ((list 'down p _reason) (reap-pending-downs (reap-worker active p)))
+      ((:after 0) active)))
+
   ;; Kill every remaining worker after the shutdown grace period.
   (def- kill-workers ((ps (list (pid sym)))) -> bool !actors
     (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-workers (cdr ps)))))
@@ -483,15 +489,18 @@
        (acceptor-loop lfd port hub (reap-worker active p)))
       ((:after 0)
        (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
-         (cond
-           ((null cfd) (acceptor-loop lfd port hub active))
-           ((fx>= (len (map-keys active)) (DEV-RELOAD-MAX-CONNS))
-            (net/acr-tcp-close cfd)
-            (acceptor-loop lfd port hub active))
-           (t
-            (let (((w (pid sym)) (spawn (lambda () (handle-reload-conn cfd port hub)) nil)))
-              (monitor w)
-              (acceptor-loop lfd port hub (put active w cfd)))))))))
+         (if (null cfd)
+           (acceptor-loop lfd port hub active)
+           (let ((a1 (if (fx>= (len (map-keys active)) (DEV-RELOAD-MAX-CONNS))
+                       (reap-pending-downs active)
+                       active)))
+             (if (fx>= (len (map-keys a1)) (DEV-RELOAD-MAX-CONNS))
+               (progn
+                 (net/acr-tcp-close cfd)
+                 (acceptor-loop lfd port hub a1))
+               (let (((w (pid sym)) (spawn (lambda () (handle-reload-conn cfd port hub)) nil)))
+                 (monitor w)
+                 (acceptor-loop lfd port hub (put a1 w cfd))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Public Server Lifecycle & Publish API
