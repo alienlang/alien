@@ -1,5 +1,5 @@
 ;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for exp.crypto_slhdsa (FIPS 205) and
-;;; exp.crypto_hpke (RFC 9180 + PQC X25519MLKEM768 0x647A).
+;;; exp.crypto_hpke (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_slhdsa_hpke_test.aln --run main
@@ -89,8 +89,8 @@
 ;; 2. NIST FIPS 205 SLH-DSA tests (SHAKE-128f, SHA2-128f, SHAKE-128s)
 ;; ---------------------------------------------------------------------------
 
-;; Exercise keygen, deterministic/hedged sign, verify, context framing and tamper rejection for one SLH-DSA set.
-(def- t-slh-suite ((name str) (p slh/SlhParams) (want-sig-len i64) (seed i64) (tl Tally)) -> Tally
+;; Exercise keygen, deterministic/hedged sign, verify, OpenSSL 3.5.9 KATs, context framing and tamper rejection.
+(def- t-slh-suite ((name str) (p slh/SlhParams) (want-sig-len i64) (seed i64) (want-pk str) (want-sig-sha256 str) (tl Tally)) -> Tally
   (let* ((sk-seed (pat 16 seed))
          (sk-prf (pat 16 (fx+ seed 17)))
          (pk-seed (pat 16 (fx+ seed 33)))
@@ -110,6 +110,8 @@
       (ckb (cat name " pk len 32") (fx= (len pk) 32))
       (ckb (cat name " sk len 64") (fx= (len sk) 64))
       (ckb (cat name " sig len") (fx= (len sig-det) want-sig-len))
+      (ck (cat name " KAT pk") want-pk (he pk))
+      (ck (cat name " KAT sha256(sig-det)") want-sig-sha256 (he (c/sha256 sig-det)))
       (ckb (cat name " hedged sig differs") (not (equal sig-det sig-hdg)))
       (ckb (cat name " verify det") (slh/slh-verify p msg sig-det ctx pk))
       (ckb (cat name " verify hdg") (slh/slh-verify p msg sig-hdg ctx pk))
@@ -128,7 +130,7 @@
            (let ((s255 (ok-str (cat name " ctx255") (slh/slh-sign p "" ctx255 sk ""))))
              (slh/slh-verify p "" s255 ctx255 pk))))))
 
-;; Compact check for SLH-DSA-SHAKE-128s (7,856-byte signature, slower signing so run one sign + tamper checks).
+;; Compact check + OpenSSL 3.5.9 KATs for SLH-DSA-SHAKE-128s (7,856-byte signature).
 (def- t-slh-shake-128s ((tl Tally)) -> Tally
   (let* ((p (slh/slh-params-shake-128s))
          (kp (ok-slh "128s keygen" (slh/slh-shake-128s-keygen (pat 16 5) (pat 16 21) (pat 16 37))))
@@ -141,6 +143,8 @@
       (ckb "128s pk len 32" (fx= (len pk) 32))
       (ckb "128s sk len 64" (fx= (len sk) 64))
       (ckb "128s sig len 7856" (fx= (len sig) 7856))
+      (ck "128s KAT pk" "25cc731ac1680fb65d04ab52f9a047eea5df5e945472d9759cc908b28539f8bc" (he pk))
+      (ck "128s KAT sha256(sig)" "1dd41430aa0685daf10432d31c1105afc8118e71f3edf70aeaf30594618ba749" (he (c/sha256 sig)))
       (ckb "128s verify ok" (slh/slh-shake-128s-verify msg sig ctx pk))
       (ckb "128s reject bad R" (not (slh/slh-shake-128s-verify msg (flip sig 0 1) ctx pk)))
       (ckb "128s reject bad HT" (not (slh/slh-shake-128s-verify msg (flip sig 7850 4) ctx pk)))
@@ -215,7 +219,7 @@
       (ck "A.2.1 export empty" "ac737e22f79a64fae5e80e7ce39fcffd40add5c8bf47274832307eb110b9f97f" (he exp0))
       (ck "A.2.1 export ctx" "2d3cb5e5f6f09d209da435d0c27b961e1acebcbf51e8f707fe44bca70fd8aa6d" (he exp1)))))
 
-;; Independently verified RFC 9180 mode_psk and mode_auth KATs plus single-shot and negative checks.
+;; Independently verified RFC 9180 mode_psk, mode_auth and mode_auth_psk KATs plus negative checks.
 (def- t-hpke-psk-auth ((tl Tally)) -> Tally
   (let* ((s (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
          (ikm-e (hx "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234"))
@@ -231,7 +235,13 @@
          (so-psk (ok-seal "mode_psk seal" (hpke/hpke-seal-psk s (hpke/hpkekp-pk kpr) info aad0 pt psk psk-id ikm-e)))
          (pt-psk (ok-str "mode_psk open" (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) psk psk-id)))
          (so-auth (ok-seal "mode_auth seal" (hpke/hpke-seal-auth s (hpke/hpkekp-pk kpr) info aad0 pt (hpke/hpkekp-sk kps) ikm-e)))
-         (pt-auth (ok-str "mode_auth open" (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kps)))))
+         (pt-auth (ok-str "mode_auth open" (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kps))))
+         (ap-s (ok-setup "auth_psk setupS" (hpke/hpke-setup-auth-psk-s s (hpke/hpkekp-pk kpr) info psk psk-id (hpke/hpkekp-sk kps) ikm-e)))
+         (ap-cs (hpke/hpkesetup-ctx ap-s))
+         (ap-cr (ok-ctx "auth_psk setupR" (hpke/hpke-setup-auth-psk-r s (hpke/hpkesetup-enc ap-s) (hpke/hpkekp-sk kpr) info psk psk-id (hpke/hpkekp-pk kps))))
+         (ap-s0 (ok-step "auth_psk seal0" (hpke/hpke-ctx-seal ap-cs aad0 pt)))
+         (ap-r0 (ok-step "auth_psk open0" (hpke/hpke-ctx-open ap-cr aad0 (cdr ap-s0))))
+         (ap-bad-psk (ok-ctx "auth_psk bad psk" (hpke/hpke-setup-auth-psk-r s (hpke/hpkesetup-enc ap-s) (hpke/hpkekp-sk kpr) info (flip psk 0 0) psk-id (hpke/hpkekp-pk kps)))))
     (->> tl
       (ck "mode_psk ct0" "f6662c9cff7bfb70e4c525fc49d03ee55b9d784f3a6922b7eb79865ea22c88fd22aa40af6a488a98242c79466a" (he (hpke/hpkeseal-ct so-psk)))
       (ck "mode_psk open" pt pt-psk)
@@ -240,7 +250,13 @@
       (ck "mode_auth pkS" "06a0dd46aa0b78166e1141a7164a9312c13917acf225ac061a0c48461eeef820" (he (hpke/hpkekp-pk kps)))
       (ck "mode_auth ct0" "ceab9be69e889374decff0916c7fed3cea5b26592f583a08086c11d1b6e08fe1417a0e52ea26ad27f9527e58ed" (he (hpke/hpkeseal-ct so-auth)))
       (ck "mode_auth open" pt pt-auth)
-      (ckb "mode_auth reject wrong pkS" (str-err? (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kpr)))))))
+      (ckb "mode_auth reject wrong pkS" (str-err? (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kpr))))
+      (ck "mode_auth_psk key" "49dcb5be78d7754c8b5b3aa8446508de" (he (hpke/hpkectx-key ap-cs)))
+      (ck "mode_auth_psk base_nonce" "ce59b92c770eb777cf54a341" (he (hpke/hpkectx-base-nonce ap-cs)))
+      (ck "mode_auth_psk exp_secret" "b9e566feca50893c69a5ff68c542e89b2d815d1699556ab602bb6496413c085f" (he (hpke/hpkectx-exporter-secret ap-cs)))
+      (ck "mode_auth_psk ct0" "94fdcc63318c9fb1528ea28b84c7612a1aeacf074d6fcc68d4647983dee6d60f6fa3a0d243bbbb4abc6601408b" (he (cdr ap-s0)))
+      (ck "mode_auth_psk open0" pt (cdr ap-r0))
+      (ckb "mode_auth_psk reject wrong psk" (match (hpke/hpke-ctx-open ap-bad-psk aad0 (cdr ap-s0)) ((res/Ok _v) nil) ((res/Err _e) t))))))
 
 ;; Sequence-number monotonicity, fail-closed overflow cap, role isolation, and Export-only mode.
 (def- t-hpke-seq-and-roles ((tl Tally)) -> Tally
@@ -281,14 +297,16 @@
 (def- seq-bytes ((lo i64) (hi i64)) -> str
   (strbuf-to-str (seq-bytes-loop (strbuf-new (fx- hi lo)) lo hi)))
 
-;; PQC hybrid X-Wing / X25519MLKEM768 (0x647A, draft-connolly-cfrg-xwing-kem-09) independent OpenSSL 3.5.9 +
-;; cryptography KATs (verifying combiner label, ordering, keys, multi-message AES-GCM, Export, ChaCha20 PSK) + tamper tests.
+;; PQC hybrid X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) independent OpenSSL 3.5.9 +
+;; cryptography KATs (GenerateKeyPairDerand, DeriveKeyPair(ikm) = SHAKE256(ikm, 32), combiner, AES-GCM, ChaCha20 PSK).
 (def- t-hpke-pqc-hybrid ((tl Tally)) -> Tally
-  (let* ((s-aes (hpke/hpke-suite (hpke/hpke-kem-x25519-mlkem768) 1 (hpke/hpke-aead-aes-128-gcm)))
-         (s-chacha (hpke/hpke-suite (hpke/hpke-kem-x25519-mlkem768) 1 (hpke/hpke-aead-chacha20-poly1305)))
+  (let* ((s-aes (hpke/hpke-suite (hpke/hpke-kem-xwing) 1 (hpke/hpke-aead-aes-128-gcm)))
+         (s-chacha (hpke/hpke-suite (hpke/hpke-kem-xwing) 1 (hpke/hpke-aead-chacha20-poly1305)))
          (sk-seed (seq-bytes 0 32))
          (ikm-e (seq-bytes 32 96))
-         (kpr (ok-kp "pq dkp" (hpke/hpke-derive-keypair (hpke/hpke-kem-x25519-mlkem768) sk-seed)))
+         (kpr (ok-kp "pq keygen-derand" (hpke/hpke-xwing-keygen-derand sk-seed)))
+         (kp-dkp32 (ok-kp "pq dkp 32B" (hpke/hpke-derive-keypair (hpke/hpke-kem-xwing) sk-seed)))
+         (kp-dkp48 (ok-kp "pq dkp 48B" (hpke/hpke-derive-keypair (hpke/hpke-kem-xwing) "X-Wing HPKE DeriveKeyPair arbitrary length ikm!!")))
          (pk-r (hpke/hpkekp-pk kpr))
          (sk-r (hpke/hpkekp-sk kpr))
          (info "X-Wing HPKE KAT")
@@ -306,12 +324,19 @@
          (psk (seq-bytes 128 160))
          (so-ch (ok-seal "pq chacha psk seal" (hpke/hpke-seal-psk s-chacha pk-r info "aad-0" pt psk "xwing-psk-id" ikm-e)))
          (pt-ch (ok-str "pq chacha psk open" (hpke/hpke-open-psk s-chacha (hpke/hpkeseal-enc so-ch) sk-r info "aad-0" (hpke/hpkeseal-ct so-ch) psk "xwing-psk-id")))
+         (so-dkp48 (ok-seal "pq dkp48 seal" (hpke/hpke-seal-base s-aes (hpke/hpkekp-pk kp-dkp48) info "aad-48" pt ikm-e)))
+         (pt-dkp48 (ok-str "pq dkp48 open" (hpke/hpke-open-base s-aes (hpke/hpkeseal-enc so-dkp48) (hpke/hpkekp-sk kp-dkp48) info "aad-48" (hpke/hpkeseal-ct so-dkp48))))
          (auth-res (hpke/hpke-setup-auth-s s-aes pk-r "info" sk-r ikm-e)))
     (->> tl
       (ckb "pq pk len 1216" (fx= (len pk-r) 1216))
       (ckb "pq sk len 32" (fx= (len sk-r) 32))
       (ckb "pq enc len 1120" (fx= (len enc) 1120))
       (ck "pq KAT sha256(pkR)" "c9a3565ffde4f72b51661be391ee13e46378d7f06dd5c8bf5af9d2cfb5b8336b" (he (c/sha256 pk-r)))
+      (ck "pq KAT DKP(32B) sk" "69f07c8840ce80024db30939882c3d5bbc9c98b3e31e4513ebd2ca9b4503cdd3" (he (hpke/hpkekp-sk kp-dkp32)))
+      (ck "pq KAT DKP(32B) sha256(pk)" "e735f8e75ba7883aae5d6456ae03c14086b769d73502147370f2963b397e4d4a" (he (c/sha256 (hpke/hpkekp-pk kp-dkp32))))
+      (ck "pq KAT DKP(48B) sk" "e0e56ee12d06ae91797936c6a8a3c85f4b85e616fde092e49e902d942e57cea5" (he (hpke/hpkekp-sk kp-dkp48)))
+      (ck "pq KAT DKP(48B) sha256(pk)" "43b104dbac985466b593a12f7decf38aad40833656d1e31b9fba698b94bbf1cc" (he (c/sha256 (hpke/hpkekp-pk kp-dkp48))))
+      (ck "pq DKP(48B) roundtrip" pt pt-dkp48)
       (ck "pq KAT sha256(enc)" "67eb40cd5d72deddbbfb5a6ff826a776b53e4406d46caea66412ebe1bbf6c5fb" (he (c/sha256 enc)))
       (ck "pq KAT key" "64244a5265a32c30d542b93c7279accb" (he (hpke/hpkectx-key cs0)))
       (ck "pq KAT base_nonce" "45e3db6b5b41954a4187fbfd" (he (hpke/hpkectx-base-nonce cs0)))
@@ -385,8 +410,12 @@
 ;; Run the full SLH-DSA + RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
-              (t-slh-suite "SLH-DSA-SHAKE-128f" (slh/slh-params-shake-128f) 17088 1)
-              (t-slh-suite "SLH-DSA-SHA2-128f" (slh/slh-params-sha2-128f) 17088 3)
+              (t-slh-suite "SLH-DSA-SHAKE-128f" (slh/slh-params-shake-128f) 17088 1
+                           "22c97017be650cb35a01a84ff69d44ebf810913476dfabbbeb38faaafc0dca02"
+                           "e7ca0f532dcbe05c9c2c25038816d7691dd1cf8d5ff6d988b286ba6d25451e68")
+              (t-slh-suite "SLH-DSA-SHA2-128f" (slh/slh-params-sha2-128f) 17088 3
+                           "24cb7219c0670eb55c03aa51f89f46ed05573342da081402e6c6de628d37711b"
+                           "aed9a14e673b5bf99feb8120d63df5e910383f10c6ad7617ff5f744677b4acde")
               (t-slh-shake-128s)
               (t-hpke-rfc-a1-base)
               (t-hpke-rfc-a2-base)
