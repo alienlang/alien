@@ -1,0 +1,75 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/build_os_wasm.aln -- Build zero-server AlienOS WebAssembly demo bundle
+;;; Compiles `examples/alien_os/os_wasm.aln` via `build/alien --target wasm32-web -O2` and emits
+;;; both a multi-file static site (`index.html`, `alien_os.wasm`, `os_demo.{mjs,css}`) and a
+;;; portable single-file HTML (`alien_os_standalone.html`) with inlined base64 Wasm.
+
+(import exp.sh :as sh)
+(import exp.crypto :as crypto)
+
+;; Abort build with diagnostic message if condition `ok` is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_os_wasm: " msg))))
+
+;; Run subprocess `argv` and return stdout, aborting on nonzero exit.
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "build_os_wasm: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Replace first occurrence of `needle` in `haystack` with `repl`.
+(def- replace-once ((haystack str) (needle str) (repl str)) -> str
+  (let ((pos (string-find haystack needle 0)))
+    (if (fx< pos 0)
+      haystack
+      (cat (sub haystack 0 pos) repl (sub haystack (fx+ pos (len needle)) (len haystack))))))
+
+;; Build standalone single-file HTML by inlining CSS, base64 `.wasm`, and JS into `index.html`.
+(def- make-standalone-html ((html str) (css str) (js str) (wasm-bytes str)) -> str
+  (let* ((b64 (crypto/base64-encode wasm-bytes))
+         (h1 (replace-once html "<link rel=\"stylesheet\" href=\"./os_demo.css\" />"
+               (cat "<style>\n" css "\n</style>")))
+         (h2 (replace-once h1 "<script type=\"module\" src=\"./os_demo.mjs\"></script>"
+               (cat "<script>window.__ALIEN_OS_WASM_B64__ = \"" b64 "\";</script>\n"
+                    "<script type=\"module\">\n" js "\n</script>"))))
+    h2))
+
+;; Compile `os_wasm.aln -> alien_os.wasm` and assemble both static and standalone HTML outputs in `out-dir`.
+(def- build-bundle ((root str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((os-dir (cat root "/examples/alien_os"))
+         (web-dir (cat os-dir "/web"))
+         (alien-bin (let ((b (cat root "/build/alien"))) (if (sh/file-p b) b "alien")))
+         (wasm-out (cat out-dir "/alien_os.wasm")))
+    (need (sh/mkdir-p out-dir) (cat "mkdir failed: " out-dir))
+    (run-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2"
+                   "--lib-dir" (cat root "/lib")
+                   "--file" (cat os-dir "/os_wasm.aln")
+                   "--out-obj" wasm-out))
+    (let* ((html (read-file (cat web-dir "/index.html")))
+           (css (read-file (cat web-dir "/os_demo.css")))
+           (js (read-file (cat web-dir "/os_demo.mjs")))
+           (wasm-raw (read-file wasm-out))
+           (standalone (make-standalone-html html css js wasm-raw)))
+      (need (sh/write-atomic (cat out-dir "/index.html") html 420) "write index.html failed")
+      (need (sh/write-atomic (cat out-dir "/os_demo.css") css 420) "write os_demo.css failed")
+      (need (sh/write-atomic (cat out-dir "/os_demo.mjs") js 420) "write os_demo.mjs failed")
+      (need (sh/write-atomic (cat out-dir "/alien_os_standalone.html") standalone 420) "write standalone html failed")
+      (print (cat "AlienOS Wasm32 demo built: out=" out-dir
+                  " alien_os.wasm=" (str (len wasm-raw)) " B"
+                  " standalone_html=" (str (len standalone)) " B"))
+      0)))
+
+;; CLI entrypoint accepting optional `[--out-dir DIR]` (default: `dist/alien-os-demo`).
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (out-dir (cond
+                    ((null args) "dist/alien-os-demo")
+                    ((and (fx= (len args) 2) (equal (car args) "--out-dir")) (car (cdr args)))
+                    (t ""))))
+    (cond
+      ((equal script "") (progn (print-err "build_os_wasm: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
+      ((equal out-dir "") (progn (print-err "usage: build_os_wasm.aln [--out-dir DIR]") 2))
+      (t (let ((root (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+           (build-bundle root out-dir))))))
