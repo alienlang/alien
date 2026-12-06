@@ -473,6 +473,8 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
     return 1n;
   } else if (al_truthy(xaWordRtArity4P(rtName))) {
     return 4n;
+  } else if (al_truthy(xaWordRtArity3P(rtName))) {
+    return 3n;
   } else {
     switch (al_len(rtName)) {
       case 6n:
@@ -663,7 +665,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
           al_equal(rtName, "rt_b_sys_exec") ||
           al_equal(rtName, "rt_equal_bool"))) {
           return 2n;
-        } else if (al_equal(rtName, "rt_ryu_format")) {
+        } else if ((al_equal(rtName, "rt_b_map_fold") || al_equal(rtName, "rt_ryu_format"))) {
           return 3n;
         } else {
           return -1n;

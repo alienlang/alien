@@ -740,7 +740,7 @@ xa_acr_c_stage2_rt(URefs, Cmod0b, BcloRefs0) ->
     RtFnLblMap = al_nth(3, Raw),
     CliMainP = xa_air_m4b_main_export_p(Cmod0b),
     Tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(CliMainP), nil, nil),
-    Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(176, nil)),
+    Sst1a = xa_stream_add_ir(Tramp, 4194304, xa_stream_new(xa_elf_code_off(), nil)),
     Stubs = xa_air_m4b_nonjit_stubs_ir(al_nth(4, Raw)),
     Sst1 = case (Stubs =:= nil orelse Stubs =:= []) of
         true -> Sst1a;

@@ -1187,7 +1187,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_concat") ||
 			alEqual(nm, "rt_b_bytes_crc32c") ||
 			alEqual(nm, "rt_b_bytes_ascii_upcase") ||
-			alEqual(nm, "rt_b_bytes_ascii_downcase")) {
+			alEqual(nm, "rt_b_bytes_ascii_downcase") ||
+			alEqual(nm, "rt_b_bytes_keccak_f1600")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
 			alEqual(nm, "rt_b_bytes_u64_at") ||
@@ -1213,7 +1214,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_to_i64_vec") ||
 			alEqual(nm, "rt_b_bytes_to_f64_vec") ||
 			alEqual(nm, "rt_b_bytes_to_i32_vec") ||
-			alEqual(nm, "rt_b_bytes_to_f32_vec")) {
+			alEqual(nm, "rt_b_bytes_to_f32_vec") ||
+			alEqual(nm, "rt_b_bytes_keccak_absorb")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_bytes_find_byte_in") ||
 			alEqual(nm, "rt_b_bytes_xxh32") ||
@@ -1224,7 +1226,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_seal") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_open") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
-			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open")) {
+			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+			alEqual(nm, "rt_b_bytes_keccak_sponge")) {
 			return 4
 		} else {
 			return -1
@@ -1314,6 +1317,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return 1
 		} else if (alEqual(nm, "rt_b_i64_vec_set") || alEqual(nm, "rt_b_i32_vec_set")) {
 			return 3
+		} else if alEqual(nm, "rt_b_i64_vec_ntt") {
+			return 4
 		} else if (alTruthy(xavStrStartsWithP(nm, "rt_b_i64_vec_")) ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_i32_vec_"))) {
 			return 2
@@ -1343,7 +1348,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 0
 		} else if alEqual(nm, "rt_b_monotonic_ns") {
 			return 0
-		} else if alEqual(nm, "rt_b_map_put") {
+		} else if (alEqual(nm, "rt_b_map_put") || alEqual(nm, "rt_b_map_fold")) {
 			return 3
 		} else if (alEqual(nm, "rt_b_mapp") ||
 			alEqual(nm, "rt_b_map_len") ||

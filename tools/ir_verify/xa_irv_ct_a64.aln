@@ -372,7 +372,7 @@
       ((eq op 'ccmp-i) (values c (xcb-set-flags st (or fs (at (xcb-flags st) 0)) nil) 0 nil))
       ((or (eq op 'cmn-i) (eq op 'cmn-i12)) (values c (xcb-set-flags st fs (xcb-arith-src (xct-addsub a b nil))) 0 nil))
       ((xav-str-starts-with-p s "tst") (values c (xcb-set-flags st fs (xca-logic-src (if same a (xct-and a b)))) 0 nil))
-      (t (values c (xcb-set-flags-x st fs (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b)))) 0 nil)))))
+      (t (values c (xcb-set-flags-xk st fs (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b))) (xcb-small-k b)) 0 nil)))))
 
 ;; csel/csinc/csinv/csneg and cset: constant-time selects whose result joins both arms and the flags taint.
 (def xca-step-csel ((c xai-cfg-map) st ins (idx i64))
@@ -652,11 +652,13 @@
       (t nil))))
 
 ;; Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail).
-(def xca-cond-out ((c xai-cfg-map) st (idx i64) (dec i64) tgt)
-  (let ((local (has (get c "lmap") tgt)))
+(def xca-cond-out ((c xai-cfg-map) sts (idx i64) (dec i64) tgt)
+  (let ((local (has (get c "lmap") tgt))
+        (st (car sts)))
     (cond
       ((fx= dec 0) (values c st 0 nil))
-      (local (values c st (if (fx= dec 1) 2 1) (get (get c "lmap") tgt)))
+      ((and local (fx= dec 1)) (values c (cdr sts) 2 (get (get c "lmap") tgt)))
+      (local (values (xcb-propagate c (get (get c "lmap") tgt) (cdr sts)) st 0 nil))
       ((and (stringp tgt) (equal (xct-rt-kind tgt) "abort")) (values c st (if (fx= dec 1) 3 0) nil))
       ((stringp tgt) (values (xca-tail c st tgt idx) st (if (fx= dec 1) 3 0) nil))
       (t (values (xct-viol c (cat (xcb-where c idx) ": branch to unknown label " (str tgt))) st 3 nil)))))
@@ -689,8 +691,8 @@
                ((or (fx>= dec 0) (not secret) sel) c)
                (bc (xct-viol c (cat (xcb-where c idx) ": b." (str (nth 1 ins)) " on secret NZCV flags (secret branch)")))
                (t (xct-viol c (cat (xcb-where c idx) ": " (str op) " on secret register x" (str (nth 1 ins)) " (secret branch)")))))
-         (st1 (if bc (xcb-fall-facts st (xca-cc (nth 1 ins)) fl) st)))
-    (xca-cond-out c1 st1 idx dec tgt)))
+         (sts (if bc (xcb-edge-states st (xca-cc (nth 1 ins)) fl) (cons st st))))
+    (xca-cond-out c1 sts idx dec tgt)))
 
 ;; Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
 ;; target of the function's jump-table manifest, blr and secret targets (fail closed), brk (trap stop).

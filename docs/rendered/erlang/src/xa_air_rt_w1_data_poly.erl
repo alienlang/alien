@@ -711,7 +711,17 @@ xa_air_rt_w1d_poly_part_03() ->
                         [
                             'if',
                             ['==', sub, 168],
-                            ['if', ['==', [load, i64, op, 8], 0], [ret, 1], [tailcall, "rt_w1d_has_nan_eq", w]]
+                            [
+                                'if',
+                                ['==', [load, i64, op, 8], 0],
+                                [ret, 1],
+                                [
+                                    'let',
+                                    [[r, i64, [call, "rt_w1d_hnode_no_nan", [load, val, op, 16]]]],
+                                    ['if', ['!=', r, 2], [ret, r]],
+                                    [tailcall, "rt_w1d_has_nan_eq", w]
+                                ]
+                            ]
                         ],
                         [
                             'if',
@@ -1473,9 +1483,23 @@ xa_air_rt_w1d_eq_rec_piece_2() ->
                 [
                     'if',
                     ['==', ['tc-load', sandbox], 2],
-                    [tailcall, "rt_w1d_hnode_subset_sb", [load, val, ['i64->ptr', pa_i], 16], cb, nrem, slim]
+                    [
+                        tailcall,
+                        "rt_w1d_hnode_eq_sb",
+                        [load, val, ['i64->ptr', pa_i], 16],
+                        [load, val, ['i64->ptr', pb_i], 16],
+                        nrem,
+                        slim
+                    ]
                 ],
-                [tailcall, "rt_w1d_hnode_subset", [load, val, ['i64->ptr', pa_i], 16], cb, nrem, slim]
+                [
+                    tailcall,
+                    "rt_w1d_hnode_eq",
+                    [load, val, ['i64->ptr', pa_i], 16],
+                    [load, val, ['i64->ptr', pb_i], 16],
+                    nrem,
+                    slim
+                ]
             ]
         ],
         [

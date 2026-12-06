@@ -2137,7 +2137,7 @@ xa_dw_elf_sections(Lay, Dw, Fs, Frames) ->
             al_wrap((al_at(Lay, 1) - Codeoff)),
             0,
             0,
-            16,
+            32,
             0,
             nil
         ),
@@ -2180,7 +2180,7 @@ xa_dwarf_elf_from_capture(Cap, Dbg, A64) ->
     Tbl = al_at(Parts, 1),
     Codeoff = case al_truthy(al_at(Parts, 6)) of
         true -> xa_elf_air_jit_code_off();
-        false -> 176
+        false -> xa_elf_code_off()
     end,
     Lo = al_wrap((4194304 + Codeoff)),
     Hi = al_wrap((4194304 + al_at(Parts, 2))),

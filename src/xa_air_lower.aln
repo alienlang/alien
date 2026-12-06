@@ -1981,6 +1981,7 @@
     ((equal hn "map-keys")         (list 1 1  "rt_b_map_keys" nil))
     ((equal hn "map-from-pairs")   (list 1 1  "rt_b_map_from_pairs" nil))
     ((equal hn "map-merge")        (list 2 2  "rt_b_map_merge" nil))
+    ((equal hn "map-fold")         (list 3 3  "rt_b_map_fold" nil))
     ((equal hn "number-to-string") (list 1 1  "rt_b_number_to_string" nil))
     ((equal hn "numberp")          (list 1 1  "rt_b_numberp" nil))
     ((equal hn "parse-lisp")       (list 1 1  "rt_b_parse_lisp" nil))

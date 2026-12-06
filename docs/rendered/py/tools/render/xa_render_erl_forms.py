@@ -61,6 +61,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
     if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
     if type(i) is not int: raise TypeError("index must be an integer")
@@ -939,6 +945,11 @@ def xar_erl_render_helpers(body):
                 "        error -> D\n",
                 "    end;\n",
                 "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n"
+            ),
+            "al_map_fold"(
+                "al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->\n",
+                "    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);\n",
+                "al_map_fold(_, _, _) -> erlang:error(badarg).\n\n"
             ),
             "al_vec_get_or"(
                 "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n",

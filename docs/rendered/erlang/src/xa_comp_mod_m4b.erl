@@ -2805,7 +2805,7 @@ xa_air_m4b_stage2_rt_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, JitNoteP
                 xa_stream_new(
                     case al_truthy(JitNoteP) of
                         true -> xa_elf_air_jit_code_off();
-                        false -> 176
+                        false -> xa_elf_code_off()
                     end,
                     nil
                 )
@@ -3618,7 +3618,11 @@ xa_air_m4b_rt_prep_index(Task, Index) ->
     CompactP = (not al_truthy(al_nth(3, Task))),
     Li = xa_air_m4b_tmpl_standalone_link_info(Index, CompactP),
     al_vec([
-        xa_stream_add_ir(xa_air_m4b_trampoline_ir_opts(CliMainP), 4194304, xa_stream_new(176, nil)),
+        xa_stream_add_ir(
+            xa_air_m4b_trampoline_ir_opts(CliMainP),
+            4194304,
+            xa_stream_new(xa_elf_code_off(), nil)
+        ),
         xa_air_rt_static_data_items(
             xa_air_rt_full_data_forms_pal(Pal),
             xa_air_m4b_static_pal_labels(Pal),
@@ -3721,7 +3725,7 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
     Sst0 = xa_stream_new(
         case al_truthy(JitNoteP) of
             true -> xa_elf_air_jit_code_off();
-            false -> 176
+            false -> xa_elf_code_off()
         end,
         nil
     ),

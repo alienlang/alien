@@ -3499,18 +3499,41 @@ def xa_be_a64_lower_inst_op_g6(st, opstr, args, dsts, data_map, loc_map, vmap, f
         elif al_equal(opstr, "l.cvt.f64.f32"):
             return xa_be_a64_emit_fcvt(sym("fcvt-ds"), "f32", d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.ctz"):
+            a0 = head(args)
             r_d = (xa_be_a64_op_gpr_id(d0_xloc) if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) else 16)
-            __th_1 = st
-            __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1)
-            __th_3 = xa_be_a64_emit([sym("rbit"), r_d, r_d], __th_2)
-            __th_4 = xa_be_a64_emit([sym("clz"), r_d, r_d], __th_3)
-            return xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
+            ag = (
+                xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                if al_eq(xa_air_v_op_tag(a0), sym("var"))
+                else -1
+            )
+            if (ag >= 0):
+                __th_1 = st
+                __th_2 = xa_be_a64_emit([sym("rbit"), r_d, ag], __th_1)
+                __th_3 = xa_be_a64_emit([sym("clz"), r_d, r_d], __th_2)
+                return xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+            else:
+                __th_1 = st
+                __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1)
+                __th_3 = xa_be_a64_emit([sym("rbit"), r_d, r_d], __th_2)
+                __th_4 = xa_be_a64_emit([sym("clz"), r_d, r_d], __th_3)
+                return xa_be_a64_store_gpr(d0_xloc, r_d, __th_4)
         elif al_equal(opstr, "l.clz"):
+            a0 = head(args)
             r_d = (xa_be_a64_op_gpr_id(d0_xloc) if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) else 16)
-            __th_1 = st
-            __th_2 = xa_be_a64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1)
-            __th_3 = xa_be_a64_emit([sym("clz"), r_d, r_d], __th_2)
-            return xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
+            ag = (
+                xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(a0), loc_map, vmap, fr))
+                if al_eq(xa_air_v_op_tag(a0), sym("var"))
+                else -1
+            )
+            if (ag >= 0):
+                __th_1 = st
+                __th_2 = xa_be_a64_emit([sym("clz"), r_d, ag], __th_1)
+                return xa_be_a64_store_gpr(d0_xloc, r_d, __th_2)
+            else:
+                __th_1 = st
+                __th_2 = xa_be_a64_load_op_gpr(a0, r_d, loc_map, vmap, fr, None, data_map, __th_1)
+                __th_3 = xa_be_a64_emit([sym("clz"), r_d, r_d], __th_2)
+                return xa_be_a64_store_gpr(d0_xloc, r_d, __th_3)
         elif al_equal(opstr, "l.cycles"):
             r_d = (xa_be_a64_op_gpr_id(d0_xloc) if (xa_be_a64_op_gpr_id(d0_xloc) >= 0) else 16)
             __th_1 = st
