@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1002 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 1008 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1691,92 +1691,95 @@ def xa_be_x64_inst_may_use_tmp_p(ins):
                                     (
                                         al_equal(op, "l.fma") or
                                         (
-                                            al_equal(op, "l.fsqrt") or
+                                            al_equal(op, "l.fmsub") or
                                             (
-                                                al_equal(op, "l.fadd") or
+                                                al_equal(op, "l.fsqrt") or
                                                 (
-                                                    al_equal(op, "l.fsub") or
+                                                    al_equal(op, "l.fadd") or
                                                     (
-                                                        al_equal(op, "l.fmul") or
+                                                        al_equal(op, "l.fsub") or
                                                         (
-                                                            al_equal(op, "l.fdiv") or
+                                                            al_equal(op, "l.fmul") or
                                                             (
-                                                                al_equal(op, "l.fcmp") or
+                                                                al_equal(op, "l.fdiv") or
                                                                 (
-                                                                    al_equal(op, "l.cvt.i64.f64") or
+                                                                    al_equal(op, "l.fcmp") or
                                                                     (
-                                                                        al_equal(op, "l.cvt.f64.i64") or
+                                                                        al_equal(op, "l.cvt.i64.f64") or
                                                                         (
-                                                                            al_equal(op, "l.cvt.f32.f64") or
+                                                                            al_equal(op, "l.cvt.f64.i64") or
                                                                             (
-                                                                                al_equal(op, "l.cvt.f64.f32") or
+                                                                                al_equal(op, "l.cvt.f32.f64") or
                                                                                 (
-                                                                                    al_equal(op, "l.add.ovf") or
+                                                                                    al_equal(op, "l.cvt.f64.f32") or
                                                                                     (
-                                                                                        al_equal(op, "l.sub.ovf") or
+                                                                                        al_equal(op, "l.add.ovf") or
                                                                                         (
-                                                                                            al_equal(op, "l.mul.ovf") or
+                                                                                            al_equal(op, "l.sub.ovf") or
                                                                                             (
-                                                                                                al_equal(op, "l.add.c") or
+                                                                                                al_equal(op, "l.mul.ovf") or
                                                                                                 (
-                                                                                                    al_equal(op, "l.sub.c") or
+                                                                                                    al_equal(op, "l.add.c") or
                                                                                                     (
-                                                                                                        al_equal(op, "l.load") or
+                                                                                                        al_equal(op, "l.sub.c") or
                                                                                                         (
-                                                                                                            al_equal(op, "l.load.imm") or
+                                                                                                            al_equal(op, "l.load") or
                                                                                                             (
-                                                                                                                al_equal(op, "l.load.vol") or
+                                                                                                                al_equal(op, "l.load.imm") or
                                                                                                                 (
-                                                                                                                    al_equal(op, "l.load.acq") or
+                                                                                                                    al_equal(op, "l.load.vol") or
                                                                                                                     (
-                                                                                                                        al_equal(op, "l.load.sc") or
+                                                                                                                        al_equal(op, "l.load.acq") or
                                                                                                                         (
-                                                                                                                            al_equal(op, "l.loadx") or
+                                                                                                                            al_equal(op, "l.load.sc") or
                                                                                                                             (
-                                                                                                                                al_equal(op, "l.store") or
+                                                                                                                                al_equal(op, "l.loadx") or
                                                                                                                                 (
-                                                                                                                                    al_equal(op, "l.store.rel") or
+                                                                                                                                    al_equal(op, "l.store") or
                                                                                                                                     (
-                                                                                                                                        al_equal(op, "l.store.sc") or
+                                                                                                                                        al_equal(op, "l.store.rel") or
                                                                                                                                         (
-                                                                                                                                            al_equal(op, "l.storex") or
+                                                                                                                                            al_equal(op, "l.store.sc") or
                                                                                                                                             (
-                                                                                                                                                al_equal(op, "l.tc.load") or
+                                                                                                                                                al_equal(op, "l.storex") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(op, "l.tc.store") or
+                                                                                                                                                    al_equal(op, "l.tc.load") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(op, "v.load") or
+                                                                                                                                                        al_equal(op, "l.tc.store") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(op, "v.store") or
+                                                                                                                                                            al_equal(op, "v.load") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(op, "v.add") or
+                                                                                                                                                                al_equal(op, "v.store") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(op, "v.mul") or
+                                                                                                                                                                    al_equal(op, "v.add") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(op, "v.fma") or
+                                                                                                                                                                        al_equal(op, "v.mul") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(op, "v.cmpeq") or
+                                                                                                                                                                            al_equal(op, "v.fma") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(op, "v.movemask") or
+                                                                                                                                                                                al_equal(op, "v.cmpeq") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(op, "v.broadcast") or
+                                                                                                                                                                                    al_equal(op, "v.movemask") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(op, "v.reduce") or
+                                                                                                                                                                                        al_equal(op, "v.broadcast") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(op, "l.eq") or
+                                                                                                                                                                                            al_equal(op, "v.reduce") or
                                                                                                                                                                                             (
-                                                                                                                                                                                                al_equal(op, "l.ne") or
+                                                                                                                                                                                                al_equal(op, "l.eq") or
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    al_equal(op, "l.lt") or
+                                                                                                                                                                                                    al_equal(op, "l.ne") or
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        al_equal(op, "l.le") or
+                                                                                                                                                                                                        al_equal(op, "l.lt") or
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            al_equal(op, "l.gt") or
+                                                                                                                                                                                                            al_equal(op, "l.le") or
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                al_equal(op, "l.ge") or
+                                                                                                                                                                                                                al_equal(op, "l.gt") or
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    al_equal(op, "l.ult") or
-                                                                                                                                                                                                                    (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                                                                                                                                                                                                                    al_equal(op, "l.ge") or
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        al_equal(op, "l.ult") or
+                                                                                                                                                                                                                        (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                                                                                                                                                                                                                    )
                                                                                                                                                                                                                 )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
@@ -8898,9 +8901,10 @@ def xa_be_x64_op_xmm_reg(op, loc_map, vmap, fr):
     else:
         return -1
 
-# Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
-def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Emit the SSE2 fallback for `l.fma` (`neg-b-p = nil`, `c + a*b`) or `l.fmsub` (`neg-b-p = t`, `c - a*b`).
+def xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     f32_p = al_equal(ety, "f32")
+    add_op = (87 if al_truthy(neg_b_p) else 86)
     dx = xa_be_x64_op_xmm_id(d0_xloc)
     r_d = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(None))
     bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr)
@@ -8937,14 +8941,17 @@ def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, v
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            (lambda __th_6: xa_be_x64_emit([117, r_d, r_d], __th_6))(xa_be_x64_emit([86, r_d, t1], __th_5))
+                                            (
+                                                lambda __th_6:
+                                                    xa_be_x64_emit([117, r_d, r_d], __th_6)
+                                            )(xa_be_x64_emit([add_op, r_d, t1], __th_5))
                                     )(xa_be_x64_emit([88, t1, t2], __th_4))
                             )(xa_be_x64_emit([116, r_d, r_d], __th_3))
                     )(xa_be_x64_emit([116, t2, t2], __th_2))
             )(xa_be_x64_emit([116, t1, t1], __th_1))
     )(s1) if al_truthy(f32_p) else ((
         lambda __th_1:
-            (lambda __th_2: xa_be_x64_emit([86, r_d, t1], __th_2))(xa_be_x64_emit([88, t1, t2], __th_1))
+            (lambda __th_2: xa_be_x64_emit([add_op, r_d, t1], __th_2))(xa_be_x64_emit([88, t1, t2], __th_1))
     )(s1) if (not al_truthy(simd16_p)) else (
         lambda __th_1:
             (lambda __th_2: xa_be_x64_emit([99, r_d, t1], __th_2))(xa_be_x64_emit([100, t1, t2], __th_1))
@@ -8964,9 +8971,24 @@ def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, v
     else:
         return s3
 
-# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
-# Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
-def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
+def xa_be_x64_emit_soft_fma(simd16_p, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_soft_fma_ex(simd16_p, None, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
+# Flip the IEEE-754 sign bit of scalar XMM `rb` (bit 31 for f32, bit 63 for f64) using r11 and saved r10.
+# local
+def xa_be_x64_neg_xmm_sign(rb, ety, tmp3, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([3, 5, tmp3, 10], __th_1)
+    __th_3 = xa_be_x64_emit([80, 11, rb], __th_2)
+    __th_4 = xa_be_x64_emit([4, 10, 1], __th_3)
+    __th_5 = xa_be_x64_emit([34, 10, (31 if al_equal(ety, "f32") else 63)], __th_4)
+    __th_6 = xa_be_x64_emit([27, 11, 10], __th_5)
+    __th_7 = xa_be_x64_emit([79, rb, 11], __th_6)
+    return xa_be_x64_emit([2, 10, 5, tmp3], __th_7)
+
+# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for `l.fma` (`neg-b-p = nil`) or `l.fmsub` (`neg-b-p = t`).
+def xa_be_x64_emit_hw_fma_ex(packed_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     dx = xa_be_x64_op_xmm_id(dst)
     ax = xa_be_x64_op_xmm_reg(op_a, loc_map, vmap, fr)
     bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr)
@@ -8975,15 +8997,20 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
     forbid = [rd, ax, bx, cx]
     save_a = (al_bool((ax < 0)) or (al_bool(al_num_eq(ax, rd)) and al_bool((not al_num_eq(cx, rd)))))
     ra = (xa_be_x64_pick_xmm_temp(forbid) if al_truthy(save_a) else ax)
-    same_ab = (al_equal(op_a, op_b) if al_truthy(save_a) else None)
+    same_ab = ((al_equal(op_a, op_b) if al_truthy(save_a) else None) if (not al_truthy(neg_b_p)) else None)
     save_b = (
-        al_bool((not al_truthy(same_ab))) and
-        (al_bool((bx < 0)) or (al_bool(al_num_eq(bx, rd)) and al_bool((not al_num_eq(cx, rd)))))
+        neg_b_p
+        if al_truthy(neg_b_p)
+        else (
+            al_bool((not al_truthy(same_ab))) and
+            (al_bool((bx < 0)) or (al_bool(al_num_eq(bx, rd)) and al_bool((not al_num_eq(cx, rd)))))
+        )
     )
     rb = (ra if al_truthy(same_ab) else (xa_be_x64_pick_xmm_temp(cons(ra, forbid)) if al_truthy(save_b) else bx))
     tmp0 = xa_be_x64_fr_tmp0(fr)
     tmp1 = xa_be_x64_fr_tmp1(fr)
     tmp2 = xa_be_x64_fr_tmp2(fr)
+    tmp3 = xa_be_x64_fr_tmp3(fr)
     s0 = (xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, rd), st) if (dx < 0) else st)
     s1 = (
         (
@@ -9007,6 +9034,7 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
         if al_truthy(save_b)
         else s1
     )
+    s2b = (xa_be_x64_neg_xmm_sign(rb, ety, tmp3, s2) if al_truthy(neg_b_p) else s2)
     opc = ((125 if al_equal(ety, "f32") else 110) if al_truthy(packed_p) else (162 if al_equal(ety, "f32") else 161))
     s3 = (
         lambda __th_1:
@@ -9014,7 +9042,7 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
                 lambda __th_2:
                     xa_be_x64_emit([opc, rd, ra, rb], __th_2)
             )(xa_be_x64_load_op_xmm_typed(op_c, ety, rd, loc_map, vmap, fr, data_map, __th_1))
-    )(s2)
+    )(s2b)
     s3a = (xa_be_x64_emit([105], s3) if al_truthy(packed_p) else s3)
     s4 = (xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, rb, 5, tmp2), s3a) if al_truthy(save_b) else s3a)
     s5 = (xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, ra, 5, tmp1), s4) if al_truthy(save_a) else s4)
@@ -9024,8 +9052,12 @@ def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, f
     else:
         return s6
 
-# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
-def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+# Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+def xa_be_x64_emit_hw_fma(packed_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_hw_fma_ex(packed_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
+# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path (`neg-b-p` for `l.fmsub`).
+def xa_be_x64_emit_hw_fma_core_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     ls = xa_be_x64_new_lbl(".Lfmasf_", st)
     ld = xa_be_x64_new_lbl(".Lfmadn_", tail(ls))
     s0 = (
@@ -9039,7 +9071,7 @@ def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vm
                                     (
                                         lambda __th_5:
                                             xa_be_x64_emit([0, head(ld)], __th_5)
-                                    )(xa_be_x64_emit_hw_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4))
+                                    )(xa_be_x64_emit_hw_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4))
                             )(xa_be_x64_emit([5, "e", head(ls)], __th_3))
                     )(xa_be_x64_emit([28, 11, 11], __th_2))
             )(xa_be_x64_emit([16, 11, "rt_has_avx2_fma"], __th_1))
@@ -9048,9 +9080,13 @@ def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vm
     s2 = (
         xa_be_x64_emit_v_lane_op("v.fma", dst, [sym("vec"), sym("f32"), 4], op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
         if (al_truthy(simd16_p) and al_equal(ety, "f32"))
-        else xa_be_x64_emit_soft_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
+        else xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     )
     return [nth(0, s0), xa_append_fast(cons([7, head(ld)], nth(0, s2)), nth(1, s0)), nth(2, s2)]
+
+# Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
+def xa_be_x64_emit_hw_fma_core(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_hw_fma_core_ex(simd16_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 
 # Lower v.fma using runtime-checked FMA3 for (vec f64 2) and (vec f32 4), or lane emulation for other vector types.
 def xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st):
@@ -10806,8 +10842,11 @@ def xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx: list[Any], st, opstr, c0, c2
                     return xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, tx, 5, tmp0), s5)
                 else:
                     return s5
-            elif al_equal(opstr, "l.fma"):
-                return xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+            elif (al_equal(opstr, "l.fma") or al_equal(opstr, "l.fmsub")):
+                if al_equal(opstr, "l.fmsub"):
+                    return xa_be_x64_emit_fmsub(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+                else:
+                    return xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
             elif al_equal(opstr, "l.fcmp"):
                 return xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
             elif al_equal(opstr, "l.fence"):
@@ -11340,6 +11379,11 @@ def xa_be_x64_sys_num(sname):
 def xa_be_x64_emit_fma(dst_xloc, d0_ty, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
     ety = ("f32" if al_equal(str(d0_ty), "f32") else "f64")
     return xa_be_x64_emit_hw_fma_core(None, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+
+# Exact hardware fused multiply-subtract (`c - a*b` via sign-flipped `b` + FMA3) + clean scalar SSE2 fallback.
+def xa_be_x64_emit_fmsub(dst_xloc, d0_ty, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
+    ety = ("f32" if al_equal(str(d0_ty), "f32") else "f64")
+    return xa_be_x64_emit_hw_fma_core_ex(None, True, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 
 # Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge; 32-byte vector
 # params move as "ymmN" register pairs (all 256 bits), never through 16-byte slots.
@@ -13983,11 +14027,17 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st):
                                         lambda d0:
                                             (
                                                 lambda d0_xloc:
-                                                    xa_be_x64_emit_fma(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                                    (
+                                                        xa_be_x64_emit_fmsub(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                                        if al_equal(opstr, "l.fmsub")
+                                                        else xa_be_x64_emit_fma(d0_xloc, xa_air_v_dst_type(d0), nth(0, args), nth(1, args), nth(2, args), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), al_at(ctx, 1), st)
+                                                    )
                                             )(xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)))
                                     )(head(xa_air_inst_dsts(ins)))
                             )(xa_air_inst_args(ins))
-                            if (al_num_eq(c0, 108) and al_num_eq(c2, 102) and al_equal(opstr, "l.fma"))
+                            if (al_num_eq(c0, 108) and
+                                al_num_eq(c2, 102) and
+                                (al_equal(opstr, "l.fma") or al_equal(opstr, "l.fmsub")))
                             else xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0, c2)
                         )
                         return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st1)
@@ -24242,6 +24292,25 @@ def xa_be_x64_nogc_fixture_cli():
     obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None)
     xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj))
     return 0
+
+# Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+def xa_be_x64_emit_air_raw_elf(forms):
+    pr = xa_air_parse_mod(head(forms))
+    cr = (
+        xa_be_x64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), None, True)
+        if al_truthy(head(pr))
+        else xa_air_err(("parse: " + str(tail(pr))))
+    )
+    if al_truthy(xa_air_err_p(cr)):
+        raise RuntimeError(("xa-be-x64-emit-air-raw-elf: " + str(tail(cr))))
+    else:
+        drv = xa_norm_insts(head(tail(forms)))
+        dat = xa_append_fast(
+            xa_norm_insts(nth(2, forms)),
+            xa_norm_insts(reverse(xa_cmod_xcmdata(nth(1, tail(cr)))))
+        )
+        code = xa_append_fast(drv, xa_norm_insts(xa_obj_flatten_irs_rev(nth(0, tail(cr)), None)))
+        return xa_emit_elf_packed(code, dat, 0)
 
 # Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
 def xa_be_x64_jit_ext_tbl(symalist, tbl):

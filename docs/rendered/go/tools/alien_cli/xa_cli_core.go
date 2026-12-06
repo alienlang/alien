@@ -1865,6 +1865,8 @@ func xacPrintHelp() int64 {
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
+	print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+	print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
 	print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
 	print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -2658,6 +2660,10 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacSetAcrWorkers(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
+		} else if alEqual(a, "--a64-lse") {
+			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "on"))
+		} else if alEqual(a, "--no-a64-lse") {
+			return xacParseArgsLoop(rest, alPut(opts, "a64-lse", "off"))
 		} else if alEqual(a, "--lib-prefix") {
 			return xacTakeLibPrefix(rest, opts)
 		} else if alEqual(a, "--android-api") {

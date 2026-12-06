@@ -1381,6 +1381,23 @@ xaire_eval_l_float(Op, Args, D0ty) ->
                 )}
             )
         );
+        "l.fmsub" -> xaire_req_min_arity(
+            3,
+            "l.fmsub",
+            Args,
+            xaire_ok_star_(
+                (a(xaire_req_f64(al_nth(0, Args), Op)))(b(xaire_req_f64(al_nth(1, Args), Op)), c(xaire_req_f64(al_nth(2, Args), Op))),
+                begin
+                    Nb = xaire_f64_neg_bits(b),
+                    {values, true, xaire_mk_f64(
+                    case al_truthy(IsF32) of
+                        true -> xaire_f32_fma(a, Nb, c);
+                        false -> xaire_f64_fma(a, Nb, c)
+                    end
+                )}
+                end
+            )
+        );
         "l.cvt.i64.f64" -> xaire_req_min_arity(
             1,
             "l.cvt.i64.f64",

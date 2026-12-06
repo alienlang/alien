@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 88 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -802,9 +802,42 @@ pub fn xa_be_a64_emit_fcmp(dst_xloc: Val, args: Val, valtbl: Val, loc_map: Val, 
     xa_be_a64_store_gpr(dst_xloc, r_d, s1)
 }
 
-/// Return `mt-opts` with slot 6 (`a64-lse-p`) set when `lse-p` is non-nil; otherwise return `mo` unchanged.
-pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_p: Val) -> Val {
-    if lse_p.is_none() {
+/// Parse leading decimal digits from `s` starting at `i` until `.` or end of string.
+// local
+fn xa_be_a64_parse_major_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_be_a64_parse_major_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            acc
+        }
+    }
+}
+
+/// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+// local
+fn xa_be_a64_minos_major(v: Val) -> Val {
+    if v.is_none() {
+        17
+    } else if numberp(v) {
+        if (v > 0) {
+            (v >> 16)
+        } else {
+            17
+        }
+    } else if (stringp(v) && (v.len() > 0)) {
+        xa_be_a64_parse_major_loop(v, 0, v.len(), 0)
+    } else {
+        17
+    }
+}
+
+/// Return `mt-opts` with slot 6 (`a64-lse-mode`: `'on` or `'off`) set when `lse-mode` is non-nil; else `mo` unchanged.
+pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_mode: Val) -> Val {
+    if lse_mode.is_none() {
         mo
     } else {
         vec![
@@ -814,56 +847,71 @@ pub fn xa_be_a64_mt_opts_with_lse(mo: Val, lse_p: Val) -> Val {
             (if pairp(mo) { xa_nth_safe(3, mo) } else { "" }),
             (if pairp(mo) { xa_nth_safe(4, mo) } else { 0 }),
             (if pairp(mo) { xa_nth_safe(5, mo) } else { 0 }),
-            true
+            (if al_eq(lse_mode, sym("off")) { sym("off") } else { sym("on") })
         ]
     }
 }
 
-/// Return `cmod` with ARMv8.1-A LSE atomics enabled in `mt-opts` slot 6 when `lse-p` is non-nil.
-pub fn xa_be_a64_cmod_with_lse(cmod: Val, lse_p: Val) -> Val {
-    if (lse_p.is_none() || cmod.is_none()) {
+/// Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
+pub fn xa_be_a64_cmod_with_lse(cmod: Val, lse_mode: Val) -> Val {
+    if (lse_mode.is_none() || cmod.is_none()) {
         cmod
     } else {
         let cf = xa_cmod_cflags(cmod);
-        let mo1 = xa_be_a64_mt_opts_with_lse(xa_cmod_mt_opts(cmod), true);
+        let mo1 = xa_be_a64_mt_opts_with_lse(xa_cmod_mt_opts(cmod), lse_mode);
         xa_cmod_set_cflags(cmod, xa_cflags_with_mt(cf, mo1))
     }
 }
 
-/// Return true when `cmod` should emit ARMv8.1-A LSE atomics (Apple Silicon targets or explicit `--a64-lse`).
+/// Return true when `cmod` should emit ARMv8.1-A LSE atomics (explicit `--a64-lse`/`--no-a64-lse`, else auto on
+/// Darwin, iOS-sim, and iOS with `minos >= 16`; iOS `< 16` and Linux/Android default to ARMv8.0 LL/SC).
 pub fn xa_be_a64_use_lse_p(cmod: Val) -> Val {
     if cmod.is_none() {
         None
     } else {
         let mo = xa_cmod_mt_opts(cmod);
-        if (pairp(mo) && (!(xa_nth_safe(6, mo)).is_none())) {
+        let mode = (if pairp(mo) { xa_nth_safe(6, mo) } else { None });
+        if al_eq(mode, sym("off")) {
+            None
+        } else if (!mode.is_none()) {
             true
         } else {
-            {
-                let td = xa_cmod_target_desc(cmod);
-                (if (!td.is_none()) { xa_tgt_apple_p(td) } else { None })
+            let td = xa_cmod_target_desc(cmod);
+            if td.is_none() {
+                None
+            } else {
+                let os = xa_tgt_os(td);
+                if ((os == "darwin") || (os == "ios-sim")) {
+                    true
+                } else if (os == "ios") {
+                    (xa_be_a64_minos_major((if pairp(mo) { xa_nth_safe(4, mo) } else { None })) >= 16)
+                } else {
+                    None
+                }
             }
         }
     }
 }
 
-/// Scan argv tail for `--a64-lse` after `--` (so native runtime flag validation never rejects it).
-pub fn xa_be_a64_cli_lse_after_dd_p(argv: Val, seen_dd: Val) -> Val {
+/// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), last flag wins, else `nil`.
+pub fn xa_be_a64_cli_lse_after_dd_p(argv: Val, seen_dd: Val, mode: Val) -> Val {
     if (!pairp(argv)) {
-        None
+        mode
     } else {
         let a = head(argv);
         if (al_truthy(&(seen_dd)) && (a == "--a64-lse")) {
-            true
+            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, sym("on"))
+        } else if (al_truthy(&(seen_dd)) && (a == "--no-a64-lse")) {
+            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, sym("off"))
         } else if (a == "--") {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), true)
+            xa_be_a64_cli_lse_after_dd_p(tail(argv), true, mode)
         } else {
-            xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd)
+            xa_be_a64_cli_lse_after_dd_p(tail(argv), seen_dd, mode)
         }
     }
 }
 
-/// Return true when `--a64-lse` (after `--`) is present in the compiler process argv (Stage-0 safe).
+/// Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // !caps: (!io !try)
 pub fn xa_be_a64_cli_lse_p() -> Val {
     let r = xa_try(
@@ -872,7 +920,7 @@ pub fn xa_be_a64_cli_lse_p() -> Val {
         })
     );
     if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
-        xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None)
+        xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None, None)
     } else {
         None
     }
