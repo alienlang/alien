@@ -599,7 +599,12 @@ export function xcbStepAlu(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   } else {
     const [r0, src] = xcbAlu(op, a, b);
     const r = ((op === 11n) ? xcbSoImm(r0, a, nth(2n, ins)) : ((op === 12n) ? xcbSoImm(r0, a, al_wrap((0n - nth(2n, ins)))) : r0));
-    const st2 = xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), al_or(xctS(a), () => xctS(b)), src);
+    const fs = (
+      (op === 37n)
+        ? al_or(al_at(xcbFlags(st), 0n), () => al_or(xctS(a), () => xctS(b)))
+        : al_or(xctS(a), () => xctS(b))
+    );
+    const st2 = xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), fs, src);
     return [c, st2, 0n, null];
   }
 }
@@ -624,7 +629,7 @@ export function xcbStepShiftK(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigi
       ? xcbSetSh3(st1, nvn, vn)
       : st1
   );
-  return [c, ((k === 0n) ? st2 : xcbSetFlags(st2, xctS(a), xcbArithSrc(r))), 0n, null];
+  return [c, ((k === 0n) ? st2 : ((k > 1n) ? xcbSetFlags(st2, al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), null) : xcbSetFlags(st2, xctS(a), xcbArithSrc(r)))), 0n, null];
 }
 
 /** Variable shifts by cl: a secret count is a sink. */
@@ -754,7 +759,7 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
     const b = xcbReg(st, nth(1n, ins));
     const lo = xctMul(a, b);
     const hi = xctData([a, b]);
-    return [c, xcbSetFlags(xcbSet(xcbSet(st, 0n, lo), 2n, hi), xctS(hi), null), 0n, null];
+    return [c, xcbSetFlags(xcbSet(xcbSet(st, 0n, lo), 2n, hi), al_or(al_at(xcbFlags(st), 0n), () => xctS(hi)), null), 0n, null];
   } else if (((op === 65n) || (op === 66n))) {
     const avs = [xcbReg(st, 0n), xcbReg(st, 2n), xcbReg(st, nth(1n, ins))];
     const r = xctData(avs);
@@ -766,11 +771,11 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
         )
         : c
     );
-    return [c1, xcbSetFlags(xcbSet(xcbSet(st, 0n, r), 2n, r), xctS(r), null), 0n, null];
+    return [c1, xcbSetFlags(xcbSet(xcbSet(st, 0n, r), 2n, r), al_or(al_at(xcbFlags(st), 0n), () => xctS(r)), null), 0n, null];
   } else if ((op === 52n)) {
     return [c, xcbSet(st, 2n, xctMk(xctS(xcbReg(st, 0n)), 0n, 0n, null, true, null, null)), 0n, null];
   } else if ((op === 77n)) {
-    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMul(xcbReg(st, nth(2n, ins)), xctConst(nth(3n, ins)))), xctS(xcbReg(st, nth(2n, ins))), null), 0n, null];
+    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMul(xcbReg(st, nth(2n, ins)), xctConst(nth(3n, ins)))), al_or(al_at(xcbFlags(st), 0n), () => xctS(xcbReg(st, nth(2n, ins)))), null), 0n, null];
   } else if ((op === 69n)) {
     const a = xcbReg(st, nth(2n, ins));
     return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMk(xctS(a), 65408n, 0n, true, true, null, null)), xctS(a), null), 0n, null];
@@ -782,7 +787,7 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
         ? xctJoin(old, xctMk(xctS(a), 65408n, 0n, true, true, null, null))
         : xctMk(xctS(a), 65408n, 0n, true, true, null, null)
     );
-    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctWithS(r, al_or(xctS(r), () => xctS(a)))), xctS(a), null), 0n, null];
+    return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctWithS(r, al_or(xctS(r), () => xctS(a)))), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), null), 0n, null];
   } else {
     return xcbStepRot(c, st, ins, idx);
   }
@@ -938,7 +943,13 @@ export function xcbStepGlobal(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigi
     const [s, fx_2] = xctRgReadLoop(c, [("g:" + al_str(nth(2n, ins)))], null, null, true);
     return [c, xcbSetVn(st, al_wrap((nth(1n, ins) + ((op === 180n) ? 16n : 0n))), xctMk(s, 0n, 0n, null, fx_2, xctUnkRs(), null), xcbFresh(idx)), 0n, null];
   } else {
-    return [xctRgWriteLoop(c, [("g:" + al_str(nth(1n, ins)))], null, xctS(xcbReg(st, nth(2n, ins))), null), st, 0n, null];
+    return [xctRgWriteLoop(
+      c,
+      [("g:" + al_str(nth(1n, ins)))],
+      null,
+      xctStoreTaint(c, xcbReg(st, nth(2n, ins))),
+      null
+    ), st, 0n, null];
   }
 }
 

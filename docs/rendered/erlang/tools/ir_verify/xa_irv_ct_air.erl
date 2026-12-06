@@ -403,13 +403,7 @@ end band M),
             false -> nil
         end
     end,
-    Rs = xct_rs_union(
-        xct_rs(A),
-        case al_truthy(SubP) of
-            true -> nil;
-            false -> xct_rs(B)
-        end
-    ),
+    Rs = xct_rs_union(xct_rs(A), xct_rs(B)),
     Rs2 = case ((So =:= nil orelse So =:= []) andalso
         ((not al_null(xct_so(A))) orelse (not al_null(xct_so(B))))) of
         true -> xct_rs_add_unk(Rs);
@@ -450,8 +444,9 @@ xct_mul(A, B) ->
         true -> 16;
         false -> al_wrap((Za + Zb))
     end,
+    Rs = xct_rs_union(xct_rs(A), xct_rs(B)),
     case (al_truthy(xct_known_p(A)) andalso al_truthy(xct_known_p(B))) of
-        true -> xct_const((xct_ko(A) * xct_ko(B)));
+        true -> xct_with_rs(xct_const((xct_ko(A) * xct_ko(B))), Rs, nil);
         false ->
             xct_mk(
                 case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
@@ -459,7 +454,7 @@ xct_mul(A, B) ->
                 0,
                 nil,
                 nil,
-                nil,
+                Rs,
                 nil
             )
     end.
@@ -481,14 +476,14 @@ xct_shl_k(A, K) ->
     case (K =< 0) of
         true -> A;
         false -> case (K >= 16) of
-            true -> xct_mk(xct_s(A), 65535, 0, nil, nil, nil, nil);
+            true -> xct_mk(xct_s(A), 65535, 0, nil, nil, xct_rs(A), nil);
             false -> xct_mk(
                 xct_s(A),
                 ((al_wrap((xct_kz(A) bsl (K band 63))) bor xct_lomask(K)) band 65535),
                 (al_wrap((xct_ko(A) bsl (K band 63))) band 65535),
                 nil,
                 nil,
-                nil,
+                xct_rs(A),
                 nil
             )
         end
@@ -510,12 +505,13 @@ xct_shr_k(A, K, ArithP) ->
                     end
             end
     end,
+    Rs = xct_rs(A),
     case (K =< 0) of
         true -> A;
         false -> case ((K >= 16) andalso al_truthy(xct_hz(A))) of
-            true -> xct_const(0);
+            true -> xct_with_rs(xct_const(0), Rs, nil);
             false -> case (K >= 16) of
-                true -> xct_mk(xct_s(A), 0, 0, nil, Fx, nil, nil);
+                true -> xct_mk(xct_s(A), 0, 0, nil, Fx, Rs, nil);
                 false -> case al_truthy(xct_hz(A)) of
                     true -> xct_mk(
                         xct_s(A),
@@ -523,12 +519,12 @@ xct_shr_k(A, K, ArithP) ->
                         (xct_ko(A) bsr (K band 63)),
                         true,
                         true,
-                        nil,
+                        Rs,
                         nil
                     );
                     false -> case (al_truthy(ArithP) orelse (not al_truthy(xct_nn(A)))) of
-                        true -> xct_mk(xct_s(A), (xct_kz(A) bsr (K band 63)), (xct_ko(A) bsr (K band 63)), nil, Fx, nil, nil);
-                        false -> xct_with_nn(xct_mk(xct_s(A), (xct_kz(A) bsr (K band 63)), (xct_ko(A) bsr (K band 63)), nil, Fx, nil, nil))
+                        true -> xct_mk(xct_s(A), (xct_kz(A) bsr (K band 63)), (xct_ko(A) bsr (K band 63)), nil, Fx, Rs, nil);
+                        false -> xct_with_nn(xct_mk(xct_s(A), (xct_kz(A) bsr (K band 63)), (xct_ko(A) bsr (K band 63)), nil, Fx, Rs, nil))
                     end
                 end
             end
@@ -537,24 +533,26 @@ xct_shr_k(A, K, ArithP) ->
 
 %% Bitwise not.
 xct_not(A) ->
-    xct_mk(xct_s(A), xct_ko(A), xct_kz(A), nil, xct_fx(A), nil, nil).
+    xct_mk(xct_s(A), xct_ko(A), xct_kz(A), nil, xct_fx(A), xct_rs(A), nil).
 
 %% A data-dependent scalar result of the given operands with no known bits.
 % -spec xct_data(list()) -> any().
 xct_data(Avs) ->
-    xct_mk(xav_list_any_p(fun(V) -> (not al_null(xct_s(V))) end, Avs), 0, 0, nil, nil, nil, nil).
+    Rs = xav_list_fold(fun(Acc, V) -> xct_rs_union(Acc, xct_rs(V)) end, nil, Avs),
+    xct_mk(xav_list_any_p(fun(V_1) -> (not al_null(xct_s(V_1))) end, Avs), 0, 0, nil, nil, Rs, nil).
 
 %% Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 % -spec xct_zext(any(), integer()) -> any().
 xct_zext(A, W) ->
+    Rs = xct_rs(A),
     case (W =< 1) of
-        true -> xct_mk(xct_s(A), (xct_kz(A) bor 65534), (xct_ko(A) band 1), true, true, nil, nil);
+        true -> xct_mk(xct_s(A), (xct_kz(A) bor 65534), (xct_ko(A) band 1), true, true, Rs, nil);
         false -> case (W =< 8) of
-            true -> xct_mk(xct_s(A), (xct_kz(A) bor 65280), (xct_ko(A) band 255), true, true, nil, nil);
+            true -> xct_mk(xct_s(A), (xct_kz(A) bor 65280), (xct_ko(A) band 255), true, true, Rs, nil);
             false -> case (W =< 16) of
-                true -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), true, true, nil, nil);
+                true -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), true, true, Rs, nil);
                 false -> case (W =< 32) of
-                    true -> xct_with_nn(xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, true, nil, nil));
+                    true -> xct_with_nn(xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, true, Rs, nil));
                     false -> A
                 end
             end

@@ -568,11 +568,16 @@ xcb_step_alu(C, St, Ins, Idx) ->
                     false -> R0
                 end
             end,
-            St2 = xcb_set_flags(
-                xcb_set_vn(St, D, R, xcb_fresh(Idx)),
-                case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
-                Src
-            ),
+            Fs = case (Op =:= 37) of
+                true ->
+                    case al_at(xcb_flags(St), 0) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case xct_s(A) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xct_s(B) end
+                    end;
+                false -> case xct_s(A) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xct_s(B) end
+            end,
+            St2 = xcb_set_flags(xcb_set_vn(St, D, R, xcb_fresh(Idx)), Fs, Src),
             {values, C, St2, 0, nil}
     end.
 
@@ -609,7 +614,18 @@ xcb_step_shift_k(C, St, Ins, Idx) ->
     end,
     {values, C, case (K =:= 0) of
     true -> St2;
-    false -> xcb_set_flags(St2, xct_s(A), xcb_arith_src(R))
+    false -> case (K > 1) of
+        true -> xcb_set_flags(
+            St2,
+            case al_at(xcb_flags(St), 0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xct_s(A)
+            end,
+            nil
+        );
+        false -> xcb_set_flags(St2, xct_s(A), xcb_arith_src(R))
+    end
 end, 0, nil}.
 
 %% Variable shifts by cl: a secret count is a sink.
@@ -825,7 +841,15 @@ xcb_step_unary(C, St, Ins, Idx) ->
                 B = xcb_reg(St, al_nth(1, Ins)),
                 Lo = xct_mul(A_1, B),
                 Hi = xct_data([A_1, B]),
-                {values, C, xcb_set_flags(xcb_set(xcb_set(St, 0, Lo), 2, Hi), xct_s(Hi), nil), 0, nil};
+                {values, C, xcb_set_flags(
+    xcb_set(xcb_set(St, 0, Lo), 2, Hi),
+    case al_at(xcb_flags(St), 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xct_s(Hi)
+    end,
+    nil
+), 0, nil};
                 false -> case ((Op =:= 65) orelse (Op =:= 66)) of
                     true -> Avs = [xcb_reg(St, 0), xcb_reg(St, 2), xcb_reg(St, al_nth(1, Ins))],
                     R = xct_data(Avs),
@@ -840,13 +864,25 @@ xcb_step_unary(C, St, Ins, Idx) ->
                             );
                         false -> C
                     end,
-                    {values, C1, xcb_set_flags(xcb_set(xcb_set(St, 0, R), 2, R), xct_s(R), nil), 0, nil};
+                    {values, C1, xcb_set_flags(
+    xcb_set(xcb_set(St, 0, R), 2, R),
+    case al_at(xcb_flags(St), 0) of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            xct_s(R)
+    end,
+    nil
+), 0, nil};
                     false -> case (Op =:= 52) of
                         true -> {values, C, xcb_set(St, 2, xct_mk(xct_s(xcb_reg(St, 0)), 0, 0, nil, true, nil, nil)), 0, nil};
                         false -> case (Op =:= 77) of
                             true -> {values, C, xcb_set_flags(
     xcb_set(St, al_nth(1, Ins), xct_mul(xcb_reg(St, al_nth(2, Ins)), xct_const(al_nth(3, Ins)))),
-    xct_s(xcb_reg(St, al_nth(2, Ins))),
+    case al_at(xcb_flags(St), 0) of
+        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+        _ ->
+            xct_s(xcb_reg(St, al_nth(2, Ins)))
+    end,
     nil
 ), 0, nil};
                             false -> case (Op =:= 69) of
@@ -869,10 +905,14 @@ xcb_step_unary(C, St, Ins, Idx) ->
         al_nth(1, Ins),
         xct_with_s(
             R_1,
-            case xct_s(R_1) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(A_3) end
+            case xct_s(R_1) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xct_s(A_3) end
         )
     ),
-    xct_s(A_3),
+    case al_at(xcb_flags(St), 0) of
+        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+        _ ->
+            xct_s(A_3)
+    end,
     nil
 ), 0, nil};
                                     false -> xcb_step_rot(C, St, Ins, Idx)
@@ -1125,7 +1165,7 @@ xcb_step_global(C, St, Ins, Idx) ->
     C,
     [("g:" ++ al_str(al_nth(1, Ins)))],
     nil,
-    xct_s(xcb_reg(St, al_nth(2, Ins))),
+    xct_store_taint(C, xcb_reg(St, al_nth(2, Ins))),
     nil
 ), St, 0, nil}
                     end
