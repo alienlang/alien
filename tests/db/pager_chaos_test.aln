@@ -156,7 +156,7 @@
 (def- perm ((i i64) (n i64)) -> i64 (fxmod (fx* i 7919) n))
 
 ;; Put keys perm(i) for i in [i, hi) of 0..n-1 with value key * mul + add, committing every step puts.
-(def- put-perm ((st !i64-vec) (i i64) (hi i64) (n i64) (mul i64) (add i64) (step i64)) -> !i64-vec (!fs !fs-ro)
+(def- put-perm ((st !i64-vec) (i i64) (hi i64) (n i64) (mul i64) (add i64) (step i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i hi)
     st
     (let* ((k (perm i n))
@@ -164,7 +164,7 @@
       (put-perm (if (fx= (fxmod i step) (fx- step 1)) (pg/pager-commit s1) s1) (fx+ i 1) hi n mul add step))))
 
 ;; Count keys in [k, hi) missing or not equal to k * mul + add; the count goes to scan-n.
-(def- count-bad ((st !i64-vec) (k i64) (hi i64) (mul i64) (add i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-bad ((st !i64-vec) (k i64) (hi i64) (mul i64) (add i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
@@ -173,7 +173,7 @@
       (count-bad s1 (fx+ k 1) hi mul add (if ok bad (fx+ bad 1))))))
 
 ;; Count keys in [k, hi) that are present; the count goes to scan-n.
-(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-present ((st !i64-vec) (k i64) (hi i64) (cnt i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) cnt)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
@@ -182,7 +182,7 @@
 
 ;; Count lookups of keys in [k, hi) that returned a value other than k * mul + add while no error was set (garbage
 ;; served); the count goes to scan-n.
-(def- count-garbage ((st !i64-vec) (k i64) (hi i64) (mul i64) (add i64) (bad i64)) -> !i64-vec (!fs !fs-ro)
+(def- count-garbage ((st !i64-vec) (k i64) (hi i64) (mul i64) (add i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi)
     (i64-vec-set st (pg/pager-ix-scan-n) bad)
     (let* (((s1 !i64-vec) (pg/pager-get st k))
@@ -191,7 +191,7 @@
       (count-garbage s1 (fx+ k 1) hi mul add (if wrong (fx+ bad 1) bad)))))
 
 ;; Full range scan over every possible key (the visited row count lands in scan-n).
-(def- scan-all ((st !i64-vec)) -> !i64-vec (!fs !fs-ro)
+(def- scan-all ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
   (pg/pager-scan-range st -1 1152921504606846975 100000000))
 
 ;; Open dir, load keys 0..n-1 (value k * 11) through a 64-frame pool and close cleanly; returns the close code.
@@ -322,13 +322,20 @@
 (def- forge-wal-case ((work str) (tag str) ws) -> bool (!fs !fs-ro !try)
   (forge-wal-case-ex work tag ws (pg/PG-ERR-WAL)))
 
+;; ws with the placeholder LSN 1125899906842625 replaced by lsn, so a forged record carries the LSN right after the
+;; checkpoint and replay reaches its content checks instead of rejecting the LSN gap first (deliberately untyped).
+(def- with-lsn (ws (lsn i64))
+  (if (null ws) nil (cons (if (equal (car ws) 1125899906842625) lsn (car ws)) (with-lsn (cdr ws) lsn))))
+
 ;; forge-wal-case with expected error code ex.
 (def- forge-wal-case-ex ((work str) (tag str) ws (ex i64)) -> bool (!fs !fs-ro !try)
   (let* ((dir (cat work "/" tag))
          (rc0 (make-db dir 2000))
+         (db (cat dir "/pager.db"))
+         (ck (bytes-i64-at (file-peek db (fx+ (fx* (newest-slot db) 4096) 16) 8) 0))
          (wal (cat dir "/pager.wal"))
          (fd (fd-open wal 33 420))
-         (w (if (fx>= fd 0) (fd-write-append fd (wal-block 1125899906842624 ws)) -1))
+         (w (if (fx>= fd 0) (fd-write-append fd (wal-block (fx+ ck 1) (with-lsn ws (fx+ ck 1)))) -1))
          (_c (if (fx>= fd 0) (fd-close fd) 0))
          (fd0 (next-fd))
          ((s0 !i64-vec) (pg/pager-open dir 64 0))
@@ -425,7 +432,7 @@
     (wal-batch-loop s0 0 nil)))
 
 ;; Commit batch j and the following ones, recording the WAL size after each commit, then crash.
-(def- wal-batch-loop ((st !i64-vec) (j i64) (acc (list i64))) -> (list i64) (!fs !fs-ro)
+(def- wal-batch-loop ((st !i64-vec) (j i64) (acc (list i64))) -> (list i64) (!fs !fs-ro !try)
   (if (fx>= j 5)
     (let ((_c (pg/pager-crash-close st))) acc)
     (let* (((s1 !i64-vec) (pg/pager-commit (wal-put-range st (fx* j 100) (fx* (fx+ j 1) 100))))
@@ -433,7 +440,7 @@
       (wal-batch-loop s1 (fx+ j 1) (cons wb acc)))))
 
 ;; Put keys [k, hi) with value 11k.
-(def- wal-put-range ((st !i64-vec) (k i64) (hi i64)) -> !i64-vec (!fs !fs-ro)
+(def- wal-put-range ((st !i64-vec) (k i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= k hi) st (wal-put-range (pg/pager-put st k (fx* k 11)) (fx+ k 1) hi)))
 
 ;; Damage the WAL of a fresh 5-batch database with dmg (0 flip a byte inside block blk, 1 cut the file 10 bytes into
@@ -492,7 +499,7 @@
 
 ;; Apply round r's operation for permutation positions [i, hi), committing every 97 operations; a checkpoint is
 ;; taken at position ck (-1 for none).
-(def- round-ops ((st !i64-vec) (r i64) (i i64) (hi i64) (ck i64)) -> !i64-vec (!fs !fs-ro)
+(def- round-ops ((st !i64-vec) (r i64) (i i64) (hi i64) (ck i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i hi)
     st
     (let* ((k (perm i (tn)))
@@ -503,7 +510,7 @@
       (round-ops s3 r (fx+ i 1) hi ck))))
 
 ;; State of key k against rounds r (0), r + 1 (1) or neither (-1).
-(def- key-state ((st !i64-vec) (k i64) (r i64)) -> !i64-vec (!fs !fs-ro)
+(def- key-state ((st !i64-vec) (k i64) (r i64)) -> !i64-vec (!fs !fs-ro !try)
   (let* (((s1 !i64-vec) (pg/pager-get st k))
          (got (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) -1))
          (s (cond ((fx= got (tval k (fx+ r 1))) 1) ((fx= got (tval k r)) 0) (t -1))))
@@ -512,7 +519,7 @@
 ;; Walk permutation positions from i: positions before the lost tail's surviving prefix must be in round r + 1, the
 ;; rest in round r, with the switch at most once and only inside [0, tail). Leaves (switch position or -1 when the
 ;; recovered state is not such a prefix) in scan-n.
-(def- prefix-walk ((st !i64-vec) (i i64) (r i64) (tail i64) (sw i64)) -> !i64-vec (!fs !fs-ro)
+(def- prefix-walk ((st !i64-vec) (i i64) (r i64) (tail i64) (sw i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i (tn))
     (i64-vec-set st (pg/pager-ix-scan-n) (if (fx< sw 0) tail sw))
     (let* (((s1 !i64-vec) (key-state st (perm i (tn)) r))
@@ -579,7 +586,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Update keys 0..99 to value 1000 * j + k for j in [j, hi), committing after each pass.
-(def- dup-passes ((st !i64-vec) (j i64) (hi i64)) -> !i64-vec (!fs !fs-ro)
+(def- dup-passes ((st !i64-vec) (j i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= j hi) st (dup-passes (pg/pager-commit (put-perm st 0 100 100 1 (fx* 1000 j) 1000000)) (fx+ j 1) hi)))
 
 ;; 50 committed passes over the same 100 keys, then an uncommitted pass and a crash: every key holds pass 49's value
@@ -599,7 +606,7 @@
     (chk "duplicate-key-updates-last-commit-or-lost-tail" (and (fx= (fx+ old new) 100) (fx= rows 100) (fx= rc 0)))))
 
 ;; Delete keys perm(i) for i in [i, hi) of 0..n-1, committing every 500.
-(def- del-perm ((st !i64-vec) (i i64) (hi i64) (n i64)) -> !i64-vec (!fs !fs-ro)
+(def- del-perm ((st !i64-vec) (i i64) (hi i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= i hi)
     st
     (let (((s1 !i64-vec) (pg/pager-del st (perm i n))))
