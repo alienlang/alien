@@ -1108,7 +1108,7 @@ export namespace acr_quic {
     } else {
       const cipher = head(sh);
       const shared = tls.x25519Scalarmult(qhsPriv(hs), tail(sh));
-      if (al_equal(shared, zeros(32n))) {
+      if (al_truthy(ctEq(shared, zeros(32n)))) {
         return fail(c, 303n, "degenerate X25519 share");
       } else {
         const tr = (qhsTranscript(hs) + raw);
@@ -1214,7 +1214,7 @@ export namespace acr_quic {
       const shared = tls.x25519Scalarmult(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
       if ((tpm === null)) {
         return fail(c, 8n, "malformed transport parameters");
-      } else if (al_equal(shared, zeros(32n))) {
+      } else if (al_truthy(ctEq(shared, zeros(32n)))) {
         return fail(c, 303n, "degenerate X25519 share");
       } else {
         return srvFlight(applyPeerTp(c, tpm), hs, shared, ch, raw);
