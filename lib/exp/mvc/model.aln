@@ -223,6 +223,64 @@
       (let* ((pk (car pks)) (v (dbt/DbInt pk)))
         (preload-fk-loop snap ctid ix (cdr pks) lim (put acc pk (st/db-index-range snap ctid ix v v lim))))))
 
+  ;; Smallest and largest key of pks (lo / hi seed the fold).
+  (def- pk-bounds ((pks (list i64)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null pks) (cons lo hi)
+      (pk-bounds (cdr pks) (if (fx< (car pks) lo) (car pks) lo) (if (fx> (car pks) hi) (car pks) hi))))
+
+  ;; Every requested key mapped to an empty group, as the per-key loop leaves keys without child rows.
+  (def- empty-groups ((pks (list i64)) (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null pks) acc (empty-groups (cdr pks) (put acc (car pks) nil))))
+
+  ;; Group rows ordered by their integer FK at column ci into acc (requested keys only), keeping each key's first
+  ;; lim rows in index order: the same groups the per-key range scans produce.
+  (def- group-fk-rows ((rows (list dbt/DbRow)) (ci i64) (lim i64) (cur i64) (grp (list dbt/DbRow)) (n i64)
+                       (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null rows) (flush-group cur grp acc)
+      (let ((r (car rows)))
+        (match (if (fx< ci (len (dbt/dbrow-vals r))) (at (dbt/dbrow-vals r) ci) (dbt/DbNull))
+          ((dbt/DbInt fk)
+           (cond
+             ((and (pairp grp) (fx= fk cur)) (group-fk-rows (cdr rows) ci lim cur (if (fx< n lim) (cons r grp) grp) (fx+ n 1) acc))
+             (t (let ((acc1 (flush-group cur grp acc)))
+                  (if (has acc1 fk) (group-fk-rows (cdr rows) ci lim fk (list r) 1 acc1)
+                    (group-fk-rows (cdr rows) ci lim fk nil 0 acc1))))))
+          (_ (group-fk-rows (cdr rows) ci lim cur grp n acc))))))
+
+  ;; acc with the finished group of key cur (rows newest first) stored in index order.
+  (def- flush-group ((cur i64) (grp (list dbt/DbRow)) (acc (map i64 (list dbt/DbRow)))) -> (map i64 (list dbt/DbRow))
+    (if (null grp) acc (put acc cur (reverse grp))))
+
+  ;; Column position of ordered index ix's column on table ctid, or -1.
+  (def- index-col-pos ((snap st/DbSnap) (ctid i64) (ix str)) -> i64
+    (match (st/db-table-by-id snap ctid)
+      ((res/Err _) -1)
+      ((res/Ok td)
+       (let* ((sc (st/tabledata-schema td)) (col (find-idx-col (dbt/tableschema-indexes sc) ix)))
+         (if (null col) -1 (find-col-idx (dbt/tableschema-cols sc) col 0))))))
+
+  ;; Column of the index named ix, or nil.
+  (def- find-idx-col ((idxs (list dbt/IndexDef)) (ix str)) -> (? str)
+    (cond ((null idxs) nil) ((equal (dbt/indexdef-name (car idxs)) ix) (dbt/indexdef-col (car idxs))) (t (find-idx-col (cdr idxs) ix))))
+
+  ;; Preload child rows for parent keys pks: dense key sets (the common page of consecutive parents) use one
+  ;; ordered range scan grouped in a single pass; sparse sets, wide opposite-sign ranges (preventing 61-bit
+  ;; fixnum subtraction wrap), unknown column layouts and truncated scans use one range scan per key.
+  (def- preload-fk ((snap st/DbSnap) (ctid i64) (ix str) (pks (list i64)) (lim i64)) -> (map i64 (list dbt/DbRow))
+    (if (null pks) (map)
+      (let* ((b (pk-bounds (cdr pks) (car pks) (car pks)))
+             (lo (car b)) (hi (cdr b))
+             (max-span (fx+ 8 (fx* 2 (len pks))))
+             (dense (and (or (fx>= lo 0) (fx< hi 0) (fx< (fx- hi max-span) lo))
+                         (fx<= (fx- hi lo) (fx- max-span 1))))
+             (span (if dense (fx+ (fx- hi lo) 1) 0))
+             (ci (if dense (index-col-pos snap ctid ix) -1))
+             (cap (if dense (fx* span lim) 0))
+             (rows (if (or (fx< ci 0) (fx<= cap 0)) nil (st/db-index-range snap ctid ix (dbt/DbInt lo) (dbt/DbInt hi) cap))))
+        (if (or (fx< ci 0) (fx<= cap 0) (fx>= (len rows) cap))
+          (preload-fk-loop snap ctid ix pks lim (map))
+          (group-fk-rows rows ci lim 0 nil 0 (empty-groups pks (map)))))))
+
   (def- find-ord-idx-by-name ((idxs (list dbt/IndexDef)) (iname str)) -> (? str)
     (cond
       ((null idxs) nil)
@@ -267,7 +325,7 @@
        (let ((ix (resolve-fk-idx-name snap ctid fk-spec)))
          (if (null ix)
            (ValGroupedRows (map))
-           (ValGroupedRows (preload-fk-loop snap ctid ix pks (clamp-limit lim) (map))))))))
+           (ValGroupedRows (preload-fk snap ctid ix pks (clamp-limit lim))))))))
 
   (def- exec-compound-loop ((snap st/DbSnap) (ops (list ReadSubOp)) (acc (list ReadSubVal))) -> (list ReadSubVal)
     (if (null ops) (reverse acc) (exec-compound-loop snap (cdr ops) (cons (exec-read-subop snap (car ops)) acc))))
