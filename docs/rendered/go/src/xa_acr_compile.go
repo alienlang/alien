@@ -753,7 +753,7 @@ func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
 			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
 			asmRefs := xaAcrRtStockAsmRefs()
 			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
-			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmod0b, nil, bcloRefs1, nil, nil)
+			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmod0b, nil, bcloRefs1, nil, nil, nil)
 			cmod0d := nth(0, s2)
 			sst2 := nth(1, s2)
 			bcloRefs := nth(2, s2)

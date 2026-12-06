@@ -1367,6 +1367,23 @@
     ;; comp_clo, whose OOM recovery runs rt_sb_unlock_locks and would munmap TC+88 out from under us.
    ))
 
+;; Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler.
+(def- xa-air-rt-w2s-unbacked-jit-routines ()
+  '((routine "rt_aot_jit_call" ((forms val) (fn_name val) (args val)) -> (val)
+      (if (== (tc-load sandbox) 2)
+        (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_sb_jitcall")) (ret (nil))))
+      (if (!= (and (val->i64 fn_name) 7) 2)
+        (progn (call-void "rt_err_not_str") (ret (nil))))
+      (call-void "rt_w2s_check_no_nul" fn_name)
+      (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit"))
+      (ret (nil)))
+    (routine "rt_aot_jit_cli_exec" ((forms val) (fn_name i64) (args val)) -> (val)
+      (call-void "rt_fatal_str" (data "rt_d_w2s_msg_nojit"))
+      (ret (nil)))
+    (routine "rt_aot_jit_unwind" ((msg val)) -> (val)
+      (attrs noguard)
+      (ret msg))))
+
 ;; Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.
 (def- xa-air-rt-w2s-sb-part-02 ()
   '(
@@ -1868,6 +1885,7 @@
   (xa-air-rt-w2s-concat
     (list
       (xa-air-rt-w2s-sb-part-01)
+      (xa-air-rt-w2s-unbacked-jit-routines)
       (xa-air-rt-w2s-sb-part-02)
       (xa-air-rt-w2s-sb-part-03)
       (xa-air-rt-w2s-sb-part-04)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -524,24 +524,36 @@ function xaBeA64RtData() {
  * mmaps TC (`x28`/TPIDR_EL0) and 4 MiB nursery, runs `xa_init_program`, and dispatches `xa-cli-main` or `--call`/`--jit-aln`/`--bench`/`--gc-stats`.
  */
 function xaBeA64TrampStartIr() {
+  return xaBeA64TrampStartIrOpts(null);
+}
+
+/** Omit generic dispatch when the export table is known to contain the custom CLI entry. */
+function xaBeA64TrampStartIrOpts(cliMainP) {
   return xaAppendFast(
     xaBeA64TrampStartIrP1(),
     xaAppendFast(
       xaBeA64TrampStartIrP2(),
       xaAppendFast(
-        xaBeA64TrampStartIrP3(),
-        xaAppendFast(
-          xaBeA64TrampStartIrP4(),
-          xaAppendFast(
-            xaBeA64TrampStartIrP5(),
-            xaAppendFast(
-              xaBeA64TrampStartIrP6(),
+        xaBeA64TrampStartIrP3(cliMainP),
+        (
+          al_truthy(cliMainP)
+            ? xaBeA64TrampStartExitIr()
+            : xaAppendFast(
+              xaBeA64TrampStartCliScanIr(),
               xaAppendFast(
-                xaBeA64TrampStartIrP7(),
-                xaAppendFast(xaBeA64TrampStartIrP8(), xaBeA64TrampStartIrP9())
+                xaBeA64TrampStartIrP4(),
+                xaAppendFast(
+                  xaBeA64TrampStartIrP5(),
+                  xaAppendFast(
+                    xaBeA64TrampStartIrP6(),
+                    xaAppendFast(
+                      xaBeA64TrampStartIrP7(),
+                      xaAppendFast(xaBeA64TrampStartIrP8(), xaBeA64TrampStartIrP9())
+                    )
+                  )
+                )
               )
             )
-          )
         )
       )
     )
@@ -779,9 +791,9 @@ function xaBeA64TrampStartIrP2() {
   ];
 }
 
-/** Part 3 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, us... */
+/** Initialize telemetry, the top-level program and argv, then look up the custom CLI entry. */
 // local
-function xaBeA64TrampStartIrP3() {
+function xaBeA64TrampStartIrP3(cliMainP) {
   return [
     [sym("bl"), "rt_sigaction_ign_pipe"],
     [sym("bl"), "rt_init_main_stk"],
@@ -851,12 +863,19 @@ function xaBeA64TrampStartIrP3() {
     [sym("adr-lbl"), 1n, "a64_cstr_xa_cli_main"],
     [sym("bl"), "rt_find_export"],
     [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "eq", ".La_cli_nocli"],
+    [sym("bcond"), "eq", (al_truthy(cliMainP) ? ".La_cli_exit0" : ".La_cli_nocli")],
     [sym("movz"), 1n, 0n, 0n],
     [sym("mov-rr"), 2n, 31n],
     [sym("bl"), "rt_call_clo"],
     [sym("mov-rr"), 25n, 0n],
-    [sym("b"), ".La_cli_after_call"],
+    [sym("b"), ".La_cli_after_call"]
+  ];
+}
+
+/** Without a custom CLI, validate and scan the native runtime options. */
+// local
+function xaBeA64TrampStartCliScanIr() {
+  return [
     [sym("lbl"), ".La_cli_nocli"],
     [sym("bl"), "rt_cli_validate_flags"],
     [sym("movz"), 23n, 1n, 0n],
@@ -1453,9 +1472,15 @@ function xaBeA64TrampStartIrP8() {
   ];
 }
 
-/** Part 9 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Emit/print result via portable helper and clean up CLI JIT buffer if any. */
+/** Emit/print the generic call result, clean up any JIT buffer, then emit the common epilogue. */
 // local
 function xaBeA64TrampStartIrP9() {
+  return xaAppendFast(xaBeA64TrampStartResultIr(), xaBeA64TrampStartExitIr());
+}
+
+/** Emit the generic dispatcher's result and release any CLI-owned JIT buffer. */
+// local
+function xaBeA64TrampStartResultIr() {
   return [
     [sym("lbl"), ".La_cli_print_res"],
     [sym("ldur-x"), 0n, 29n, -24n],
@@ -1476,7 +1501,14 @@ function xaBeA64TrampStartIrP9() {
     [sym("adr-lbl"), 16n, "a64_opt_outelfhex_cstr"],
     [sym("ldr-x"), 4n, 16n, 0n],
     [sym("bl"), "rt_cli_emit_result"],
-    [sym("bl"), "rt_w2s_jit_cli_cleanup"],
+    [sym("bl"), "rt_w2s_jit_cli_cleanup"]
+  ];
+}
+
+/** Share profile/GC reports, process exit, and startup failure handling across CLI layouts. */
+// local
+function xaBeA64TrampStartExitIr() {
+  return [
     [sym("lbl"), ".La_cli_after_call"],
     [sym("adr-lbl"), 16n, "a64_opt_profile"],
     [sym("ldr-x"), 0n, 16n, 0n],

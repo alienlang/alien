@@ -731,10 +731,9 @@
 ;; Require the template-only runtime selection, alone and with a fused wave's runtime preparation `prep`, to reproduce
 ;; the raw-form selection for one root set: the same live data records, the kept routines (as names) in the same order,
 ;; the same fallback stubs and, from the prepared per-record closure lists, the same data closures.
-(def xa-air-m4b-gen-verify-select (u-refs bclos has-quos-p index bclo-tbl prep what)
-  (let* ((cmod (xa-cmod-new))
-         (fast (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl index))
-         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep))
+(def xa-air-m4b-gen-verify-select (u-refs bclos has-quos-p index bclo-tbl prep cmod what)
+  (let* ((fast (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl index))
+         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep (not (xa-cmod-o2-p cmod))))
          (slow (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl nil))
          (names (xa-air-m4b-gen-routine-names (nth 1 slow) nil))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 slow))))
@@ -748,7 +747,19 @@
              (equal (xa-air-rt-bclo-refs-from-lists nil (car (nth 5 fastp)))
                     (xa-air-rt-bclo-refs-from-fn-lists nil (nth 0 slow) nil bclo-tbl)))
       t
-      (error (cat "AIR M4b template-only runtime selection differs from the raw-form selection (" what ")")))))
+      (error (cat "AIR M4b template-only runtime selection differs from the raw-form selection ("
+               (if (xa-cmod-o2-p cmod) "-O2: " "-O1: ") what ")")))))
+
+;; Exercise both the stand-alone and prepared template selectors for one ELF tier.
+(def xa-air-m4b-gen-verify-link-tier (index names bclo-tbl o2-p)
+  (let* ((cmod (if o2-p (xa-air-m4b-gen-o2-mod) (xa-cmod-new)))
+         (prep (xa-air-m4b-rt-prep-index (list nil nil nil o2-p) index)))
+    (and (xa-air-m4b-gen-verify-select nil nil nil index bclo-tbl prep cmod "static ELF roots")
+         (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_call") (list "rt_clo_xa_jit_call") nil index bclo-tbl prep cmod
+           "xa-jit-call")
+         (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_sandbox_isolated") nil t index bclo-tbl prep cmod
+           "sandbox re-walk")
+         (xa-air-m4b-gen-verify-select names nil t index bclo-tbl prep cmod "whole runtime"))))
 
 ;; Require the shards' link lines to reproduce the merged runtime's routine order and alias map, then check the
 ;; template-only selection (alone and with a wave's runtime preparation over these tables) against the raw-form one
@@ -765,13 +776,8 @@
       ((xa-air-m4b-gen-alias-clash-p (map-keys (cdr li)) (at index 3))
        (error "AIR M4b runtime entry alias is also a routine name"))
       (t
-       (let ((prep (xa-air-m4b-rt-prep-index (list nil nil) index)))
-         (and (xa-air-m4b-gen-verify-select nil nil nil index bclo-tbl prep "static ELF roots")
-              (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_call") (list "rt_clo_xa_jit_call") nil index bclo-tbl prep
-                "xa-jit-call")
-              (xa-air-m4b-gen-verify-select (list "rt_b_xa_jit_sandbox_isolated") nil t index bclo-tbl prep
-                "sandbox re-walk")
-              (xa-air-m4b-gen-verify-select names nil t index bclo-tbl prep "whole runtime")))))))
+       (and (xa-air-m4b-gen-verify-link-tier index names bclo-tbl nil)
+            (xa-air-m4b-gen-verify-link-tier index names bclo-tbl t))))))
 
 ;; Build the generated region of every shard for the current compiler source, after requiring the combined index to
 ;; reproduce a live compile of each routine.

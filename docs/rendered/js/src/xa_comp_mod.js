@@ -18008,7 +18008,8 @@ function xaAirM4bNonjitStubsIr(rtNames) {
       : a0
   );
   const a2 = (
-    (xaSbHasP("rt_w2s_jit_cli_exec", rtNames) === null)
+    (!(al_truthy(xaSbHasP("rt_w2s_jit_cli_exec", rtNames)) ||
+      al_truthy(xaSbHasP("rt_aot_jit_cli_exec", rtNames))))
       ? xaAsm(a1, label("rt_w2s_jit_cli_exec"), movRi(7n, 1n), movRi(0n, 231n), syscall())
       : a1
   );
@@ -18017,7 +18018,7 @@ function xaAirM4bNonjitStubsIr(rtNames) {
       ? xaAsm(a2, label("rt_w2s_jit_cli_cleanup"), ret())
       : a2
   );
-  return reverse(a3);
+  return reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
 }
 
 /** Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries. */
@@ -18942,14 +18943,11 @@ function xaAirM4bSelectRtRaw(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloT
  * selects, orders and filters the runtime from the tables alone (`xa-air-m4b-select-rt-tmpl`).
  */
 function xaAirM4bSelectRtRawIndexed(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index) {
-  return xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, null);
+  return xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, null, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
 }
 
-/**
- * `xa-air-m4b-select-rt-raw-indexed` handing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil)
- * to the template-only selection.
- */
-function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep) {
+/** Select the runtime using the fused wave's preparation `prep` when available. */
+function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep, compactP) {
   if (al_truthy(usesJitP)) {
     if (al_truthy(xaAirM4bTmplHaveP())) {
       return xaCompRtFullFast();
@@ -18957,6 +18955,7 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
       return xaAirRtFullRawAndLblMap();
     }
   } else {
+    const linkMode = (al_truthy(compactP) ? sym("compact") : true);
     const er0 = xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null);
     const extraRoots = (
       al_truthy(hasQuosP)
@@ -18966,21 +18965,27 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
     const roots = (
       al_truthy(xaAirM4bMainExportP(cmod0b))
         ? extraRoots
-        : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots)
+        : xaAirM4bUnbackedJitRoots(uRefs, bcloRefs0, extraRoots, compactP)
     );
     const fast = (
       ((index === null) || al_truthy(xaCmodSandboxP(cmod0b)))
         ? null
-        : xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep)
+        : xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP)
     );
     if ((!(fast === null))) {
       return fast;
     } else {
-      const r1 = xaAirRtShakenRawFromRefsOpts("x86-64", uRefs, roots, true, index);
+      const r1 = xaAirRtShakenRawFromRefsOpts("x86-64", uRefs, roots, linkMode, index);
       const nm1 = xaAirRtRformNamesMap(nth(1n, r1), new Map());
       if ((al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", nm1)) &&
         (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", nm1)))))) {
-        const r2 = xaAirRtShakenRawFromRefsOpts("x86-64", uRefs, cons("rt_sandbox_worker_main", roots), true, index);
+        const r2 = xaAirRtShakenRawFromRefsOpts(
+          "x86-64",
+          uRefs,
+          cons("rt_sandbox_worker_main", roots),
+          linkMode,
+          index
+        );
         return xaAppendFast(r2, [xaAirRtRformNamesMap(nth(1n, r2), new Map())]);
       } else {
         return xaAppendFast(r1, [nm1]);
@@ -18999,19 +19004,23 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
  * wave's preparation `prep` the walk starts from its closed set, the data records come pre-parsed and a sixth element
  * holds (per-record-closure-lists) for the closure merge.
  */
-function xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep) {
-  const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
+function xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP) {
+  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
   if ((li === null)) {
     return null;
   } else {
     const rnames = head(li);
-    const recs = al_at(index, 3n);
+    const recs = nth(2n, li);
     const wl0 = xaAirM4bTmplErrRoots(rnames, xaRevPrepend(xaAirRtShakeCoreRoots(), xaRevPrepend(roots, uRefs)));
     const v0 = xaAirM4bTmplReach(
       wl0,
-      (((prep === null) || (al_at(prep, 4n) === null)) ? new Map() : al_at(prep, 4n)),
+      (
+        ((prep === null) || (al_at(prep, 4n) === null) || (!(al_eq(compactP, al_at(prep, 7n)))))
+          ? new Map()
+          : al_at(prep, 4n)
+      ),
       recs,
-      tail(li),
+      head(tail(li)),
       bcloTbl,
       index
     );
@@ -19019,7 +19028,7 @@ function xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep) {
       ((!(v0 === null)) &&
         al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", v0)) &&
         (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", v0)))))
-        ? xaAirM4bTmplReach(["rt_sandbox_worker_main"], v0, recs, tail(li), bcloTbl, index)
+        ? xaAirM4bTmplReach(["rt_sandbox_worker_main"], v0, recs, head(tail(li)), bcloTbl, index)
         : v0
     );
     const kept = ((v1 === null) ? null : xaAirM4bTmplKept(rnames, v1, recs, null));
@@ -19046,19 +19055,18 @@ function xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep) {
  * stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
  * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
  */
-function xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP) {
-  return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null);
+function xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, compactP) {
+  return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null, compactP);
 }
 
 /**
- * `xa-air-m4b-stage2-rt-from-refs` reusing a fused wave's runtime preparation `prep` (`xa-air-m4b-rt-prep`, or nil):
- * its template index, its trampoline stream when no JIT note moves the code offset, and its closed root set and parsed
- * data records for the selection.
+ * Link the selected runtime, reusing the fused wave's prepared index, trampolines, roots and data when available.
+ * A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
  */
-function xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep) {
+function xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, compactP) {
   const bcloTbl = xaAirRtBcloTable();
   const index = ((prep === null) ? xaCompTmplIndex(xaAirM4bTmplTexts()) : al_at(prep, 5n));
-  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep);
+  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep, compactP);
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
   const rtFnLblMap = nth(3n, raw);
@@ -19198,7 +19206,7 @@ function xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP) {
       ? null
       : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
   );
-  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null, jitNoteP);
+  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, null, jitNoteP, al_bool((!al_truthy(xaCmodO2P(cmod0b)))));
 }
 
 /**
@@ -19745,8 +19753,8 @@ function xaAirM4bChkWaveWorker(task) {
  * after the wave: the trampoline stream at the static code offset, the parsed non-PAL portable data records with their
  * builtin closures, the builtin closures of a module's data and quotes and of AIR data, the template index and the
  * template reachability closure of the roots every static ELF keeps (nil without complete templates). Transferring
- * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p).
- * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p).
+ * them back costs the main thread far less than building them. `task` is (cmodp-or-nil ir-data-or-nil cli-main-p o2-p).
+ * Returns #(trampoline-sst data-items cmod-bclos data-bclos visited index cli-main-p compact-p).
  */
 function xaAirM4bRtPrep(task) {
   return xaAirM4bRtPrepIndex(task, xaCompTmplIndex(xaAirM4bTmplTexts()));
@@ -19759,7 +19767,8 @@ function xaAirM4bRtPrepIndex(task, index) {
   const cliMainP = nth(2n, task);
   const bcloTbl = xaAirRtBcloTable();
   const pal = xaAirRtPalData();
-  const li = xaAirM4bTmplLinkInfo(index, 0n, null, new Map());
+  const compactP = al_bool((!(al_truthy(nth(3n, task)))));
+  const li = xaAirM4bTmplStandaloneLinkInfo(index, compactP);
   return [
     xaStreamAddIr(xaAirM4bTrampolineIrOpts(cliMainP), 4194304n, xaStreamNew(176n, null)),
     xaAirRtStaticDataItems(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), bcloTbl, null),
@@ -19771,14 +19780,15 @@ function xaAirM4bRtPrepIndex(task, index) {
         : xaAirM4bTmplReach(
           xaAirM4bTmplErrRoots(head(li), xaRevPrepend(xaAirRtShakeCoreRoots(), xaAirM4bStaticRtRoots())),
           new Map(),
-          al_at(index, 3n),
-          tail(li),
+          nth(2n, li),
+          head(tail(li)),
           bcloTbl,
           index
         )
     ),
     index,
-    cliMainP
+    cliMainP,
+    compactP
   ];
 }
 
@@ -19927,7 +19937,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
           : uTasks
       )
     );
-    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp)]);
+    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
     const rawVec = head(wave);
     const prep = tail(wave);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -19959,7 +19969,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
     const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
     const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep);
+    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
     const cmod0d = nth(0n, s2);
     const sst2 = nth(1n, s2);
     const bcloRefs = nth(2n, s2);
@@ -20144,7 +20154,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
               : uTasks
           )
         );
-        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp)]);
+        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
         const rawVec = head(wave);
         const prep = tail(wave);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
@@ -20171,7 +20181,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
         const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
         const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep);
+        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, al_bool((!al_truthy(xaCmodO2P(cmodRt0)))));
         const cmod0d = nth(0n, s2);
         const sst2 = nth(1n, s2);
         const bcloRefs = nth(2n, s2);
