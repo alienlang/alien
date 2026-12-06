@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -187,6 +187,15 @@ def xca_wide_av(u, lo: int):
     else:
         return xct_mk(None, (lo ^ 65535), lo, None, None, None, None)
 
+# Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+# lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+def xca_keep_rs(r, a):
+    rs = (xct_rs(a) if (xct_so(a) is None) else xct_rs_add_unk(xct_rs(a)))
+    if (rs is None):
+        return r
+    else:
+        return xct_with_po(xct_with_rs(r, rs, None), None)
+
 # movz / movn / movk rd, imm, lsl #16*hw.
 def xca_step_movw(c: XaiCfgMap, st, ins, idx: int):
     op = head(ins)
@@ -195,7 +204,7 @@ def xca_step_movw(c: XaiCfgMap, st, ins, idx: int):
     hw = nth(3, ins)
     u = (imm * xca_pow16(hw))
     old = xca_rz(st, d)
-    r = (xca_wide_av(u, (imm if al_num_eq(hw, 0) else 0)) if al_eq(op, sym("movz")) else (xca_wide_av((-1 - u), ((imm ^ 65535) if al_num_eq(hw, 0) else 65535)) if al_eq(op, sym("movn")) else (xct_const(imm) if (al_num_eq(hw, 0) and al_truthy(xct_hz(old))) else (xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None) if al_num_eq(hw, 0) else (xca_wide_av((xct_ko(old) + u), xct_ko(old)) if al_truthy(xct_known_p(old)) else xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None))))))
+    r = (xca_wide_av(u, (imm if al_num_eq(hw, 0) else 0)) if al_eq(op, sym("movz")) else (xca_wide_av((-1 - u), ((imm ^ 65535) if al_num_eq(hw, 0) else 65535)) if al_eq(op, sym("movn")) else (xca_keep_rs(xct_const(imm), old) if (al_num_eq(hw, 0) and al_truthy(xct_hz(old))) else (xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) if al_num_eq(hw, 0) else (xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) if al_truthy(xct_known_p(old)) else xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old))))))
     return (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 
 # Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
@@ -390,9 +399,9 @@ def xca_sext(a, immr: int, imms: int):
     fx = (al_bool((imms >= immr)) and al_bool((w <= 60)))
     if al_num_eq(immr, 0):
         m = (65535 if (w >= 16) else al_wrap((al_wrap((1 << (w & 63))) - 1)))
-        return xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None)
+        return xca_keep_rs(xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None), a)
     else:
-        return xct_mk(xct_s(a), 0, 0, None, fx, None, None)
+        return xca_keep_rs(xct_mk(xct_s(a), 0, 0, None, fx, None, None), a)
 
 # Constant rotates (ror-i32 zero-extends), bit reversal, byte reversal and count-leading-zeros: data flow.
 def xca_step_bits(c: XaiCfgMap, st, ins, idx: int):
@@ -457,12 +466,21 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     )
     bm_p = (al_eq(op, sym("tst-bm")) or al_eq(op, sym("tst-bm0")))
     n = nth(1, ins)
-    a = (xcb_reg(st, n) if (al_truthy(imm_p) or al_eq(op, sym("cmp-sp"))) else xca_rz(st, n))
+    sp_n = (
+        al_bool((not al_eq(op, sym("ccmp-i"))))
+        if al_truthy((imm_p if al_truthy(imm_p) else al_eq(op, sym("cmp-sp"))))
+        else None
+    )
+    a = (xcb_reg(st, n) if al_truthy(sp_n) else xca_rz(st, n))
     kind = ("asr" if al_eq(op, sym("cmp-r-asr63")) else xca_sh_kind(op))
     k = (63 if al_eq(op, sym("cmp-r-asr63")) else (0 if (kind is None) else nth(3, ins)))
     b = (xct_const(al_wrap((nth(2, ins) * 4096))) if al_truthy(xav_str_ends_with_p(s, "12")) else (xct_const(nth(2, ins)) if al_truthy(imm_p) else (xca_bm_av((0 if al_eq(op, sym("tst-bm0")) else 1), nth(2, ins), nth(3, ins)) if al_truthy(bm_p) else xca_shift_av(xca_rz(st, nth(2, ins)), ("lsl" if (kind is None) else kind), k))))
-    va = xcb_vn(st, n)
-    vm = (None if (al_truthy(imm_p) or al_truthy(bm_p)) else xcb_vn(st, nth(2, ins)))
+    va = (None if (al_num_eq(n, 31) and (not al_truthy(sp_n))) else xcb_vn(st, n))
+    vm = (
+        None
+        if (al_truthy(imm_p) or al_truthy(bm_p) or al_num_eq(nth(2, ins), 31))
+        else xcb_vn(st, nth(2, ins))
+    )
     sh3 = (
         al_equal(kind, "asr") and
         (
@@ -559,27 +577,41 @@ def xca_st_val(st, rt: int, vec_p: bool):
 def xca_ld(c: XaiCfgMap, st, idx: int, dst: int, b: int, ix: int, disp: int, w: int, signed_p: bool, vn: str):
     tco = (xca_tc_off(xcb_reg(st, b), disp) if (ix < 0) else None)
     if (not (tco is None)):
-        return (c, (
-            st
-            if al_num_eq(dst, 31)
-            else xcb_set_vn(st, dst, al_map_get_or(c.get("gs"), tco, xct_pub()), vn)
-        ), 0, None)
+        v = xca_tc_region_join(c, al_map_get_or(c.get("gs"), tco, xct_pub()))
+        return (xcb_addr_check(c, st, b, ix, idx), (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, v, vn)), 0, None)
     else:
         c2, av = xcb_load(c, st, b, ix, disp, w, signed_p, idx)
         return (c2, (st if al_num_eq(dst, 31) else xcb_set_vn(st, dst, av, vn)), 0, None)
 
-# Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink.
-def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
-    tco = (xca_tc_off(xcb_reg(st, b), disp) if (ix < 0) else None)
-    if (not (tco is None)):
-        c1 = (
-            xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
-            if al_truthy(xct_s(v))
-            else c
-        )
-        return (map_put(c1, "gs", map_put(c1.get("gs"), tco, xct_join(c1.get("gs").get(tco), v))), st, 0, None)
+# An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+# TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+def xca_tc_region_join(c: XaiCfgMap, v):
+    r = c.get("store").get("tcb")
+    if ((r is None) or (al_or(al_at(r, 0), lambda: al_at(r, 1)) is None)):
+        return v
     else:
-        c2, st2 = xcb_store(c, st, b, ix, disp, w, v, idx)
+        return xct_join(v, xct_mk(True, 0, 0, None, None, None, None))
+
+# True when base value b may point into the thread control block.
+def xca_tc_p(b) -> bool:
+    rs = xct_rs(b)
+    return (al_bool((not (rs is None))) and al_bool(("tcb" in rs)))
+
+# Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+# block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, disp: int, w: int, v):
+    base = xcb_reg(st, b)
+    tco = (xca_tc_off(base, disp) if (ix < 0) else None)
+    c1 = (
+        xct_viol(c, (xcb_where(c, idx) + ": secret store into the thread control block"))
+        if (al_truthy(xca_tc_p(base)) and (al_truthy(xct_s(v)) or al_truthy(xct_store_taint(c, v))))
+        else c
+    )
+    if (not (tco is None)):
+        c2 = xcb_addr_check(c1, st, b, ix, idx)
+        return (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), st, 0, None)
+    else:
+        c2, st2 = xcb_store(c1, st, b, ix, disp, w, v, idx)
         return (c2, st2, 0, None)
 
 # Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
