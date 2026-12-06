@@ -3572,7 +3572,9 @@ fn xac_macro_modules_loop(runner: Val, ctx: Val, parts: Vec<Val>, amb: Val, clea
     }
 }
 
-/// Materialize imports and carry one cache context through both expansion tiers.
+/// Materialize imports and carry one cache context through both expansion tiers. The bundle record is
+/// (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
+/// `--verify` can tell entry modules from library modules without re-reading the entry file.
 // local
 // !caps: (!fs !exec !try)
 fn xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: String, lib_ok: bool, self_dir: String, runner: Val) -> XacTagged<Val> {
@@ -3615,7 +3617,7 @@ fn xac_prepare_bundled_file_ex(opts: XacOpts, entry_path: String, lib_ok: bool, 
         xac_let_ok_with(
             e(cons(sym("err"), e)),
             stage(xac_stage_source(src))(),
-            cons(sym("bundled"), cons(vec![stage, ctx, mac_runner], tail(stage)))
+            cons(sym("bundled"), cons(vec![stage, ctx, mac_runner, tail(head(reverse(pairs)))], tail(stage)))
         )
     }
 }
