@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 27 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2777,6 +2777,136 @@ pub fn xa_dump_air_mir_o2_to(forms: Val, out_path: Val) -> Val {
 // !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_m4b_mir_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_air_mir_sexp_core(forms, true, None);
+    let _ = write_file(out_path, src);
+    "OK"
+}
+
+/// Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
+pub fn xa_dump_air_a64_inst(ins: Val) -> Val {
+    let op = head(ins);
+    let args = tail(ins);
+    if args.is_none() {
+        xa_cat3("(", op.to_string(), ")\n")
+    } else {
+        xa_ir_sexp_args_loop(args, cons(op.to_string(), cons("(", None)))
+    }
+}
+
+/// Serialize a list of symbolic AArch64 MIR instructions into an S-expression list body.
+pub fn xa_dump_air_a64_insts_loop(insts: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        xa_join_rev(cons(")", acc))
+    } else {
+        xa_dump_air_a64_insts_loop(tail(insts), cons(xa_dump_air_a64_inst(head(insts)), acc))
+    }
+}
+
+/// Serialize a symbolic AArch64 MIR instruction sequence as a parenthesized S-expression list.
+pub fn xa_dump_air_a64_insts(insts: Val) -> Val {
+    if insts.is_none() {
+        "()"
+    } else {
+        xa_dump_air_a64_insts_loop(insts, cons("(\n", None))
+    }
+}
+
+/// Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, target: Val, sv_m: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        xa_join_rev(cons(")", acc))
+    } else {
+        let afn = head(funcs);
+        let old_data = xa_cmod_xcmdata(cmod);
+        let res = xa_be_a64_compile_fn_with_tgt_sv(afn, fn_lbl_map, data_map, cmod, None, true, target, sv_m);
+        if al_truthy(&(xa_air_err_p(res))) {
+            panic!("{}", tail(res));
+        } else {
+            let payload = tail(res);
+            let ir_list = nth(0, payload);
+            let new_cmod = nth(1, payload);
+            let meta = nth(2, payload);
+            let n_gc_slots = nth(1, meta);
+            let tot_bytes = nth(2, meta);
+            let noguard_p = xa_air_v_has_attr_p(xa_air_fn_attrs(afn), "noguard");
+            let flbl = xa_be_a64_fn_lbl(xa_air_fn_name(afn), fn_lbl_map);
+            let jtbls = xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new(), None);
+            let entry = xa_cat5(
+                xa_cat5("(", xa_ir_sexp_esc(flbl), " ", n_gc_slots.to_string(), " "),
+                tot_bytes.to_string(),
+                (if al_truthy(&(noguard_p)) { " t\n" } else { " nil\n" }),
+                xa_dump_air_a64_insts(ir_list),
+                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+            );
+            xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, cons(entry, acc))
+        }
+    }
+}
+
+/// Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
+/// `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+// !caps: (!jit !io !try)
+pub fn xa_dump_air_a64_mir_sexp_core(forms: Val, o2: Val) -> Val {
+    let cmod0 = xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true);
+    let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
+    let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+    let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
+    let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
+    let hfuncs0 = xa_air_mod_funcs(hmod);
+    let mod_data = xa_air_mod_data(hmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
+    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
+    let lmod = xa_air_opt_compile_hmod(None, hmod);
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let sv_m = xa_be_a64_compute_sv_lbls(lfuncs, fn_lbl_map);
+    let sh = xa_air_print_mod(hmod);
+    let sl = xa_air_print_mod(lmod);
+    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, cons("(\n", None));
+    let mode_str = (if al_truthy(&(o2)) { "\"a64-o2\"" } else { "\"a64\"" });
+    xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", concat(smir, ")\n"))
+}
+
+/// Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
+// !caps: (!fs-rw !jit !io !try)
+pub fn xa_dump_air_a64_mir_to(forms: Val, out_path: Val) -> Val {
+    let src = xa_dump_air_a64_mir_sexp_core(forms, None);
+    let _ = write_file(out_path, src);
+    "OK"
+}
+
+/// Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
+// !caps: (!fs-rw !jit !io !try)
+pub fn xa_dump_air_a64_mir_o2_to(forms: Val, out_path: Val) -> Val {
+    let src = xa_dump_air_a64_mir_sexp_core(forms, true);
+    let _ = write_file(out_path, src);
+    "OK"
+}
+
+/// Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
+pub fn xa_dump_air_a64_s_lbls(routines: Val, m: Val) -> Val {
+    if routines.is_none() {
+        m
+    } else {
+        let hdr = xa_air_rt_parse_routine_hdr(head(routines));
+        let nm = nth(0, hdr);
+        let arity = xa_list_len(nth(1, hdr));
+        xa_dump_air_a64_s_lbls(tail(routines), xa_sb_put(nm, vec![nm, None, arity], m))
+    }
+}
+
+/// Expand, lower, optimize, AIR-verify (Layer-0 privileged leaves), and dump a Typed Alien-S module's AArch64 MIR.
+// !caps: (!fs-rw !jit !io !try)
+pub fn xa_dump_air_a64_s_mir_to(s_forms: Val, out_path: Val) -> Val {
+    let routines = xa_air_rt_s_expand_mod(s_forms);
+    let m0 = xa_air_rt_lower_mod("alien_s_a64", routines, "aarch64");
+    let opt = xa_air_opt_l_mod(m0);
+    let lmod = (if al_truthy(&(xa_air_err_p(opt))) { panic!("{}", tail(opt)) } else { tail(opt) });
+    let vr = xa_air_verify_mod_opts(lmod, true);
+    let _chk = (if head(vr).is_none() { panic!("{}", xa_air_drv_join_errs(nth(1, vr), "")) } else { true });
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_dump_air_a64_s_lbls(routines, HashMap::new());
+    let smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, HashMap::new(), xa_cmod_new(), xa_air_ra_target_a64(), None, cons("(\n", None));
+    let src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n");
     let _ = write_file(out_path, src);
     "OK"
 }
